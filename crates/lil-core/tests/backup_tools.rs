@@ -541,6 +541,13 @@ fn add_drive(app: &mut TestApp) -> Value {
         json!({"kind": "drive", "volume_guid": GUID}),
     );
     assert_eq!(added["status"], "ok", "{added}");
+    // A new password's destination is listed once its answer is known delivered.
+    let id = added["structured"]["destination"]["id"].clone();
+    wait_until("the new drive is listed", || {
+        status(app)["destinations"]
+            .as_array()
+            .is_some_and(|d| d.iter().any(|d| d["id"] == id))
+    });
     added["structured"].clone()
 }
 
@@ -2228,8 +2235,8 @@ fn unseen_marks(env: &TestEnv) -> Vec<String> {
 
 /// Adds the drive from a caller that leaves before its answer, with the fail point
 /// `backup.before_unseen_undo` standing in for a core that stops before it undoes the add: the
-/// record, its entry and its folder stay, and so does its mark once the core is stopped. The
-/// destination's id and the add's key.
+/// record, its entry and its folder stay, hidden, and so does its mark once the core is
+/// stopped. The destination's id and the add's key.
 fn leave_unseen(fx: &mut Fx) -> (String, String) {
     let skipped = Arc::new(AtomicBool::new(false));
     {
@@ -2256,11 +2263,12 @@ fn leave_unseen(fx: &mut Fx) -> (String, String) {
     drop(gone);
     write_file(&release, b"");
     wait_until("the undo is skipped", || skipped.load(Ordering::SeqCst));
+    // The add stands till the core stops, hidden while it is marked.
+    let saved = lil_core::backup::records::load(&fx.env.env).unwrap();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    let id = saved[0].id.clone();
     let listed = app.tool("backup.destinations", json!({}), None);
-    let id = listed["structured"]["destinations"][0]["id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("the add stands till the core stops: {listed}"))
-        .to_string();
+    assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
     assert!(fx.store.get(&entry(&id)).unwrap().is_some());
     assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
     drop(app);
@@ -2412,6 +2420,20 @@ fn an_unseen_add_whose_backups_cant_be_read_stays_hidden() {
     assert_eq!(status(&mut app)["destinations"], json!([]));
     let run = app.tool("backup.run", json!({"destination": id}), Some(&next_key()));
     assert_eq!(run["error"]["code"], "backup.no_destination", "{run}");
+    // Hidden, its drive is still taken: a second destination there is refused.
+    let again = app.tool(
+        "backup.destination_add",
+        json!({"kind": "drive", "volume_guid": GUID}),
+        Some(&next_key()),
+    );
+    assert_eq!(again["error"]["code"], "params.invalid", "{again}");
+    assert!(
+        again["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("holds a backup destination already"),
+        "{again}"
+    );
     drop(app);
     fx.stop();
     assert_eq!(
@@ -2421,6 +2443,63 @@ fn an_unseen_add_whose_backups_cant_be_read_stays_hidden() {
     );
     assert!(fx.store.get(&entry(&id)).unwrap().is_some());
     assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
+}
+
+/// A drive being added that made the password is hidden from its mark till its answer is known
+/// delivered: held there (its answer with the sheet written, its mark not yet cleared), another
+/// caller's `backup.run {}` and named run are refused and touch nothing, its `backup.list` finds
+/// no such destination, and `backup.status` lists none. Once its mark is cleared it is listed.
+#[test] // spec: OPS-050
+fn a_drive_being_added_is_hidden_till_its_sheet_is_delivered() {
+    let mut fx = Fx::new();
+    let holding = Arc::new(AtomicBool::new(true));
+    let reached = Arc::new(AtomicBool::new(false));
+    {
+        let (holding, reached) = (holding.clone(), reached.clone());
+        fx.fp.on(
+            "backup.before_unseen_clear",
+            Box::new(move || {
+                reached.store(true, Ordering::SeqCst);
+                if holding.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test holds the add"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    let mut app = fx.app();
+    let mut cli = fx.cli();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    approve_from(&mut app, &mut cli, &args, &key);
+    let added = cli.tool("backup.destination_add", args, Some(&key));
+    assert_eq!(added["status"], "ok", "{added}");
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    let id = added["structured"]["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_until("the add is held", || reached.load(Ordering::SeqCst));
+
+    for args in [json!({}), json!({"destination": id})] {
+        let run = app.tool("backup.run", args, Some(&next_key()));
+        assert_eq!(run["error"]["code"], "backup.no_destination", "{run}");
+    }
+    let list = app.tool("backup.list", json!({"destination": id}), None);
+    assert_eq!(list["error"]["code"], "params.invalid", "{list}");
+    assert_eq!(status(&mut app)["destinations"], json!([]));
+    assert_eq!(restic_calls(&fx.drive, "backup"), 0);
+    assert_eq!(restic_calls(&fx.drive, "snapshots"), 0);
+
+    holding.store(false, Ordering::SeqCst);
+    wait_until("the drive is listed", || {
+        status(&mut app)["destinations"][0]["id"] == json!(id)
+    });
+    drop(cli);
+    drop(app);
+    fx.stop();
+    assert!(unseen_marks(&fx.env).is_empty());
 }
 
 /// An add whose sheet reached the app that asked leaves no mark: the next start keeps it.

@@ -71,6 +71,9 @@ pub const NAMES: &[&str] = &[
     // core undoes the add: an error skips that undo, as if the core had stopped there (its
     // next start undoes the add).
     "backup.before_unseen_undo",
+    // Plan 6c: after a new backup drive's answer with its sheet was written, before its mark is
+    // cleared and it is listed: the add waits while it errs, a minute at most.
+    "backup.before_unseen_clear",
     // Plan 6c: after a restored workspace's local data was copied into its temporary folder,
     // before that folder is renamed into place (a test fails the fill here; Appendix L
     // "Bringing work back").

@@ -272,8 +272,10 @@ pub struct Backups {
     needed: Mutex<Vec<(CallKey, u64)>>,
     /// The restore out, from its call to its job (module docs, "Restore").
     restoring: Mutex<Option<RestoreSlot>>,
-    /// The new drives a stopped core left marked, from this start till each is undone or kept
-    /// ([`Backups::hide_unseen`]): listed nowhere and never backed up to.
+    /// The new drives marked as unseen ([`records::Unseen`]): from an add's mark till its
+    /// answer is known delivered or it is undone, and those a stopped core left, from this start
+    /// till each is undone or kept ([`Backups::hide_unseen`]). Listed nowhere and never backed up
+    /// to ([`Backups::records`]).
     unseen_hidden: Mutex<Vec<String>>,
 }
 
@@ -580,15 +582,37 @@ impl Backups {
         self.slot.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The destinations, but for those hidden at this start ([`Backups::hide_unseen`]).
+    /// The destinations `backup.run`, `backup.list`, `backup.status` and the others list: all
+    /// but those marked as unseen (`unseen_hidden`).
     fn records(&self, trace_id: &str) -> Result<Vec<Record>, ErrorBody> {
-        let mut records = records::load(&self.env).map_err(|e| e.to_error(trace_id))?;
-        let kept = self
+        let mut records = self.all_records(trace_id)?;
+        let hidden = self.hidden();
+        records.retain(|r| !hidden.contains(&r.id));
+        Ok(records)
+    }
+
+    /// Every destination in `suite.toml`, hidden ones too: for the checks of a drive's and an
+    /// id's identity.
+    fn all_records(&self, trace_id: &str) -> Result<Vec<Record>, ErrorBody> {
+        records::load(&self.env).map_err(|e| e.to_error(trace_id))
+    }
+
+    fn hidden(&self) -> Vec<String> {
+        self.unseen_hidden
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Lists the destination `id` nowhere till it is unhidden ([`Backups::records`]).
+    fn hide(&self, id: &str) {
+        let mut hidden = self
             .unseen_hidden
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        records.retain(|r| !kept.contains(&r.id));
-        Ok(records)
+        if !hidden.iter().any(|h| h == id) {
+            hidden.push(id.to_string());
+        }
     }
 
     async fn volumes(&self) -> Vec<Volume> {
@@ -834,7 +858,11 @@ impl Backups {
         let records = self.records(trace_id)?;
         let volumes = self.volumes().await;
         let protected = self.protected(workspace, None).await;
-        let taken: Vec<_> = records.iter().map(Record::drive).collect();
+        let taken: Vec<_> = self
+            .all_records(trace_id)?
+            .iter()
+            .map(Record::drive)
+            .collect();
         let synced_by = self.setup.facts.synced_by.clone();
         let candidates = blocking(move || {
             drive::candidates(&protected, &taken, &volumes, |p: &Path| synced_by(p))
@@ -1296,7 +1324,8 @@ impl Backups {
                 trace_id,
             ));
         }
-        let records = self.records(trace_id)?;
+        // A hidden destination's drive is taken too.
+        let records = self.all_records(trace_id)?;
         if records
             .iter()
             .any(|r| r.volume_guid.eq_ignore_ascii_case(&args.volume_guid))
@@ -1340,7 +1369,10 @@ impl Backups {
         Ok(AddPlan {
             volume,
             label,
-            first: records.into_iter().next(),
+            first: {
+                let hidden = self.hidden();
+                records.into_iter().find(|r| !hidden.contains(&r.id))
+            },
         })
     }
 
@@ -1414,7 +1446,7 @@ impl Backups {
                 }
             },
         };
-        let taken = self.records(trace)?;
+        let taken = self.all_records(trace)?;
         let id = records::new_id(&taken);
         // An existing `LILITH-Backups` folder is left as it is, even when empty.
         let existed = {
@@ -1444,6 +1476,7 @@ impl Backups {
                     .await;
                 return Err(state_error(&e, trace));
             }
+            self.hide(&id);
         }
         if let Err(e) = records::add(&self.env, &record, &self.fp).await {
             self.undo(&plan.volume.root, Some(&record.repo_id), &id, existed)
@@ -1499,8 +1532,10 @@ impl Backups {
             });
         } else {
             drop(changing);
+            self.changed(Some(&id), None, None).await;
         }
-        self.changed(Some(&id), None, None).await;
+        // A new password's destination is announced once it is listed: its answer delivered
+        // ([`Backups::finish_add`]), or its undo.
         let summary = format!("Added {} as a backup drive.", record.label);
         Ok((
             AddResult {
@@ -1538,7 +1573,18 @@ impl Backups {
             let (delivery, release) = (call.delivery, call.release);
             tokio::spawn(async move {
                 if delivery.delivered().await {
+                    // A test may hold the add here, its answer written and its destination
+                    // still hidden: it waits while the fail point errs, a minute at most.
+                    let _ = tokio::time::timeout(SUBMITTED_HOLD, async {
+                        while backups.fp.hit("backup.before_unseen_clear").is_err() {
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await;
+                    // Listed first, so the app that asked finds it at once; then the mark goes.
+                    backups.unhide(&undo.id);
                     backups.forget_unseen(&undo.id).await;
+                    backups.changed(Some(&undo.id), None, None).await;
                     return;
                 }
                 tracing::warn!(destination = %undo.id, "a new backup drive's recovery sheet never reached the app that asked: the add is undone");
@@ -1573,7 +1619,10 @@ impl Backups {
     }
 
     /// Undoes an add that made the password: its record, then its entry and folders (a record
-    /// that can't be removed keeps its entry too); whether it was undone.
+    /// that can't be removed keeps its entry too); whether it was undone. Unlike a start's undo
+    /// ([`Backups::undo_unseen`]), it reads no `snapshots` first: from its mark until this undo
+    /// the destination is hidden from `backup.run`, `backup.list` and `backup.status`
+    /// ([`Backups::records`]), so no run can have used its repository.
     async fn undo_add(&self, undo: &AddUndo) -> bool {
         let id = undo.id.as_str();
         if let Err(e) = records::remove(&self.env, id, &self.fp).await {
@@ -1592,10 +1641,12 @@ impl Backups {
 
     /// Forgets the mark of the new drive `id` ([`records::clear_unseen`]): its sheet reached the
     /// app that asked, or its add is undone. A mark that stays is undone at the next start.
+    /// It is listed again ([`Backups::records`]).
     async fn forget_unseen(&self, id: &str) {
         if let Err(e) = records::clear_unseen(self.states.suite(), id).await {
             tracing::error!(destination = id, error = %e, "a new backup drive's mark can't be cleared; the next start undoes the add");
         }
+        self.unhide(id);
     }
 
     /// At the core's start, before anything is served: hides each new drive whose add made the
@@ -1626,10 +1677,9 @@ impl Backups {
                 tracing::warn!(destination = %mark.id, "an undone add's released key can't be recorded");
             }
         }
-        *self
-            .unseen_hidden
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = marks.iter().map(|m| m.id.clone()).collect();
+        for mark in &marks {
+            self.hide(&mark.id);
+        }
         marks
     }
 
@@ -1674,7 +1724,6 @@ impl Backups {
                         "a new backup drive whose sheet wasn't known to be seen holds a backup: it is kept"
                     );
                     self.forget_unseen(id).await;
-                    self.unhide(id);
                     self.changed(Some(id), None, None).await;
                     continue;
                 }
@@ -1722,7 +1771,6 @@ impl Backups {
                 continue;
             }
             self.forget_unseen(id).await;
-            self.unhide(id);
             self.changed(Some(id), None, None).await;
         }
     }

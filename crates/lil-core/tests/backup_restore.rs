@@ -315,10 +315,23 @@ fn add_drive(app: &mut TestApp) -> String {
     assert_eq!(answered["result"]["status"], "ok", "{answered}");
     let added = app.tool("backup.destination_add", args, Some(&key));
     assert_eq!(added["status"], "ok", "{added}");
-    added["structured"]["destination"]["id"]
+    let id = added["structured"]["destination"]["id"]
         .as_str()
         .unwrap()
-        .to_string()
+        .to_string();
+    // A new password's destination is listed once its answer is known delivered.
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = app.tool("backup.status", json!({}), None);
+        let listed = status["structured"]["destinations"]
+            .as_array()
+            .is_some_and(|d| d.iter().any(|d| d["id"] == id.as_str()));
+        if listed {
+            break id;
+        }
+        assert!(std::time::Instant::now() < until, "never listed: {status}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// `path` as restic names it in a backup (`/C/a/b`).
