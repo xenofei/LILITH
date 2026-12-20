@@ -1,7 +1,24 @@
-// The Backups panel (APP-133, opened from Diagnostics): its empty state until backups arrive.
+// The Backups panel (OPS-084, OPS-085, APP-133; Appendix L "Words"), opened from Diagnostics. Its
+// main view: the status line as the core words it (`backup.status`' `line`), with no destination
+// what a backup drive is for, "Back up now", "Add a backup drive" and "Restore…", a running
+// backup's phase and percent, and one card per destination (DestinationCard). "Add a backup
+// drive" shows AddDrive, then, after the add that made the password, the recovery sheet
+// (RecoverySheet), once; "Restore…" shows RestoreView.
+//
+// It reads `backup.status` when it is first shown and each time it is shown again, and follows
+// the `backups` topic while shown (ToolRead): each `backup_changed` reads the status again. A run's
+// phase comes from those events and the status; its percent from its job's progress on `job:<id>`
+// (the event's `job`, or `backup.run`'s answer), followed while the run is out.
+//
+// Adding and removing a drive ask a confirmation of every caller (CORE-109): the shell's
+// Confirmations panel shows it (`shell.openPanelOn`), and the call stays open until it is
+// answered. A refusal says the core's words in the banner. Nothing here logs anything: a label, a
+// path and the recovery sheet's words reach only the screen, as plain text.
+pragma ComponentBehavior: Bound
 import QtQuick
+import Lilith.Core
 import Lilith.UiKit
-import "../diagnostics/DiagnosticsText.js" as Words
+import "BackupWords.js" as Words
 
 Rectangle {
     id: root
@@ -9,37 +26,468 @@ Rectangle {
     required property var core
     required property string title
 
+    // The shell (openPanelOn), or null.
+    property var shell: null
+    // What "Open folder" opens: Qt's own, or a test's fake.
+    property var openExternally: url => Qt.openUrlExternally(url)
+    // What prints and saves the recovery sheet (RecoverySheet), or null: the kit has neither yet.
+    property var sheetOut: null
+
+    // "main", "add", "restore" or "sheet".
+    property string view: "main"
+
+    // Whether the panel is live. A flicker (floating and re-docking moves the item) isn't a hide.
+    property bool shown: false
+    readonly property bool isOnScreen: visible && width > 0 && height > 0
+                                       && Window.window !== null && Window.window.visible
+    property real nowMs: Date.now()
+
+    readonly property var status: statusRead.result
+    readonly property var destinations: status && status.destinations ? status.destinations : []
+    readonly property bool running: !!status && status.state === "running" && !!status.running
+    // The run that is out: its job (followed for its percent), the phase the newest change or read
+    // gave, and the percent its job reported in that phase (null for none yet).
+    property string runJob: ""
+    property string runPhase: ""
+    property var runPercent: null
+    property var _runSubscription: null
+    property var _runCall: null
+    // The destination whose remove is out, "" for none.
+    property string removingId: ""
+
+    // The status's percent only for the phase shown: a change of phase comes before the read.
+    readonly property string runningText: {
+        if (!running)
+            return ""
+        const phase = runPhase !== "" ? runPhase : status.running.phase
+        return Words.runningLine(phase, runPercent !== null ? runPercent
+                                        : status.running.phase === phase ? status.running.percent : null)
+    }
+
+    readonly property alias statusRead: statusRead
+    readonly property alias banner: banner
+    readonly property alias scroller: scroller
+    readonly property alias statusText: statusText
+    readonly property alias introText: introText
+    readonly property alias runningLine: runningLine
+    readonly property alias backUpButton: backUpButton
+    readonly property alias addButton: addButton
+    readonly property alias restoreButton: restoreButton
+    readonly property alias cardRepeater: cardRepeater
+    readonly property alias addDrive: addDrive
+    readonly property alias restoreView: restoreView
+    readonly property alias sheetLoader: sheetLoader
+
     color: Theme.surface
 
     Accessible.role: Accessible.Pane
     Accessible.name: title
 
-    Column {
-        anchors.centerIn: parent
-        width: Math.min(parent.width - 2 * Theme.spacing, 420)
-        spacing: Theme.spacing
+    onIsOnScreenChanged: settle.restart()
+    Component.onCompleted: settle.restart()
 
-        Text {
-            width: parent.width
-            text: root.title
-            textFormat: Text.PlainText
-            color: Theme.text
-            font.pixelSize: Theme.fontSize + 4
-            font.bold: true
-            horizontalAlignment: Text.AlignHCenter
-            elide: Text.ElideRight
+    Timer {
+        id: settle
+        interval: root.isOnScreen ? 50 : 500
+        onTriggered: root.shown = root.isOnScreen
+    }
+
+    // `<when>` moves on while shown.
+    Timer {
+        interval: 30000
+        repeat: true
+        running: root.shown
+        onTriggered: root.nowMs = Date.now()
+    }
+
+    ToolRead {
+        id: statusRead
+        core: root.core
+        tool: "backup.status"
+        topic: "backups"
+        active: root.shown
+        onTopicEvent: data => root.changed(data)
+        onAnswered: (structured, current) => root.statusAnswered(structured, current)
+    }
+
+    // A `backup_changed` event.
+    function changed(data) {
+        if (!data || data.kind !== "backup_changed")
+            return
+        statusRead.eventApplied()
+        if (data.state === "running") {
+            if (typeof data.job === "string" && data.job !== "")
+                followRun(data.job)
+            if (typeof data.phase === "string" && data.phase !== runPhase) {
+                runPhase = data.phase
+                runPercent = null
+            }
+        } else {
+            endRun()
+        }
+        statusRead.request()
+    }
+
+    // A status read: one that was out when a change came is older than that change.
+    function statusAnswered(s, current) {
+        nowMs = Date.now()
+        if (!current || !s)
+            return
+        if (s.state === "running" && s.running) {
+            if (s.running.phase !== runPhase) {
+                runPhase = s.running.phase
+                runPercent = null
+            }
+        } else {
+            endRun()
+        }
+    }
+
+    // Follows the run's job for its percent.
+    function followRun(job) {
+        if (job === runJob)
+            return
+        if (_runSubscription)
+            _runSubscription.unsubscribe()
+        runJob = job
+        _runSubscription = CoreCall.subscribe(core, "job:" + job, root, (kind, seq, data) => {
+            if (kind !== "event" || !data || job !== root.runJob)
+                return
+            if (data.kind === "progress" && Number(data.max) > 0)
+                root.runPercent = Math.floor(100 * Number(data.value) / Number(data.max))
+        })
+    }
+
+    function endRun() {
+        if (_runSubscription) {
+            _runSubscription.unsubscribe()
+            _runSubscription = null
+        }
+        runJob = ""
+        runPhase = ""
+        runPercent = null
+    }
+
+    function showProblem(error) {
+        banner.kind = "danger"
+        banner.show(Words.shown(core, error && error.message ? error.message : "The core didn't answer.", 400))
+    }
+
+    // A call waits for its confirmation: the shared dialog shows it.
+    function askConfirmation(id) {
+        if (shell && typeof shell.openPanelOn === "function")
+            shell.openPanelOn("confirmations", "showConfirmation", id, true)
+    }
+
+    function backUp() {
+        if (_runCall)
+            return
+        banner.close()
+        _runCall = CoreCall.call(core, "backup.run", {}, {
+            owner: root,
+            ok: r => {
+                root._runCall = null
+                const job = r.structured && r.structured.job ? r.structured.job.job_id : ""
+                if (typeof job === "string" && job !== "")
+                    root.followRun(job)
+                root.statusRead.request()
+            },
+            error: e => {
+                root._runCall = null
+                root.showProblem(e)
+            }
+        })
+    }
+
+    function remove(id) {
+        if (removingId !== "")
+            return
+        banner.close()
+        removingId = id
+        CoreCall.call(core, "backup.destination_remove", {id: id}, {
+            owner: root,
+            pending: p => {
+                if (p && typeof p.confirmation_id === "string")
+                    root.askConfirmation(p.confirmation_id)
+            },
+            ok: () => {
+                root.removingId = ""
+                root.statusRead.request()
+            },
+            error: e => {
+                root.removingId = ""
+                root.showProblem(e)
+            }
+        })
+    }
+
+    function showView(v) {
+        banner.close()
+        view = v
+        if (v === "add")
+            addDrive.open()
+        else if (v === "restore")
+            restoreView.open()
+        Qt.callLater(focusView)
+    }
+
+    function focusView() {
+        if (view === "add")
+            addDrive.backButton.forceActiveFocus(Qt.TabFocusReason)
+        else if (view === "restore")
+            restoreView.focusFirst()
+        else if (view === "sheet" && sheetLoader.item)
+            sheetLoader.item.focusFirst()
+        else
+            addButton.forceActiveFocus(Qt.TabFocusReason)
+    }
+
+    // The add's answer: the recovery sheet when it made the password, once. `sheetText` goes to
+    // the sheet and nowhere else.
+    function added(sheetText) {
+        statusRead.request()
+        if (sheetText === "") {
+            showView("main")
+            return
+        }
+        sheetLoader.active = true
+        sheetLoader.item.text = sheetText
+        if (shell && typeof shell.openPanelOn === "function")
+            shell.openPanelOn("backups", "", "", true)
+        showView("sheet")
+    }
+
+    function sheetClosed() {
+        sheetLoader.active = false
+        showView("main")
+    }
+
+    LBanner {
+        id: banner
+        width: parent.width
+    }
+
+    Flickable {
+        id: scroller
+
+        anchors.top: banner.visible ? banner.bottom : parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.margins: Theme.spacing
+        clip: true
+        contentWidth: width
+        contentHeight: content.height
+        boundsBehavior: Flickable.StopAtBounds
+        // The keyboard scrolls it: one tab stop, then the arrows, Page Up and Page Down, Home and
+        // End.
+        activeFocusOnTab: true
+
+        Accessible.role: Accessible.Pane
+        Accessible.name: root.title
+
+        function scrollBy(dy) {
+            contentY = Math.max(0, Math.min(contentHeight - height, contentY + dy))
         }
 
-        Text {
-            width: parent.width
-            text: Words.noBackups
-            textFormat: Text.PlainText
-            color: Theme.textMuted
-            font.pixelSize: Theme.fontSize
-            horizontalAlignment: Text.AlignHCenter
-            wrapMode: Text.Wrap
-            Accessible.role: Accessible.StaticText
-            Accessible.name: text
+        // A tab stop that is scrolled away comes into view.
+        function reveal(item) {
+            if (!item || item === scroller)
+                return
+            let inside = false
+            for (let p = item.parent; p && !inside; p = p.parent)
+                inside = p === content
+            if (!inside)
+                return
+            const top = item.mapToItem(content, 0, 0).y
+            if (top < contentY)
+                contentY = Math.max(0, top)
+            else if (top + item.height > contentY + height)
+                contentY = Math.min(Math.max(0, contentHeight - height), top + item.height - height)
         }
+
+        Keys.onUpPressed: scrollBy(-40)
+        Keys.onDownPressed: scrollBy(40)
+        Keys.onPressed: event => {
+            if (event.key === Qt.Key_PageUp)
+                scrollBy(-height)
+            else if (event.key === Qt.Key_PageDown)
+                scrollBy(height)
+            else if (event.key === Qt.Key_Home)
+                contentY = 0
+            else if (event.key === Qt.Key_End)
+                scrollBy(contentHeight)
+            else
+                return
+            event.accepted = true
+        }
+
+        Connections {
+            target: root.Window.window
+            function onActiveFocusItemChanged() {
+                scroller.reveal(root.Window.window.activeFocusItem)
+            }
+        }
+
+        Column {
+            id: content
+            width: Math.min(scroller.width, 720)
+            spacing: Theme.spacing
+
+            // The main view.
+            Column {
+                id: mainView
+                width: parent.width
+                visible: root.view === "main"
+                spacing: Theme.spacing
+
+                Text {
+                    width: parent.width
+                    text: root.title
+                    textFormat: Text.PlainText
+                    color: Theme.text
+                    font.pixelSize: Theme.fontSize + 2
+                    font.bold: true
+                    Accessible.role: Accessible.Heading
+                    Accessible.name: text
+                }
+
+                Text {
+                    id: statusText
+                    width: parent.width
+                    visible: text !== ""
+                    text: root.status ? Words.shown(root.core, root.status.line, 400)
+                          : statusRead.error ? Words.shown(root.core, statusRead.error.message || "", 400) : ""
+                    textFormat: Text.PlainText
+                    color: !root.status || root.status.state === "warning" || root.status.state === "failed"
+                           || root.status.state === "none" ? Theme.warning : Theme.text
+                    font.pixelSize: Theme.fontSize
+                    wrapMode: Text.Wrap
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
+                }
+
+                Text {
+                    id: introText
+                    width: parent.width
+                    visible: !!root.status && root.destinations.length === 0
+                    text: "Keep a copy of your work on a second drive: an external drive, or another disk in this PC. "
+                          + "Backups are encrypted before they are written."
+                    textFormat: Text.PlainText
+                    color: Theme.text
+                    font.pixelSize: Theme.fontSize
+                    wrapMode: Text.Wrap
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
+                }
+
+                Text {
+                    id: runningLine
+                    width: parent.width
+                    visible: root.running
+                    text: root.runningText
+                    textFormat: Text.PlainText
+                    color: Theme.text
+                    font.pixelSize: Theme.fontSize
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
+                }
+
+                Flow {
+                    width: parent.width
+                    spacing: Theme.spacing
+
+                    LButton {
+                        id: backUpButton
+                        primary: true
+                        text: "Back up now"
+                        enabled: root.destinations.length > 0 && !root.running && root._runCall === null
+                        onClicked: root.backUp()
+                    }
+
+                    LButton {
+                        id: addButton
+                        text: "Add a backup drive"
+                        onClicked: root.showView("add")
+                    }
+
+                    LButton {
+                        id: restoreButton
+                        text: "Restore…"
+                        enabled: root.destinations.length > 0
+                        onClicked: root.showView("restore")
+                    }
+                }
+
+                Repeater {
+                    id: cardRepeater
+                    model: root.destinations
+                    delegate: DestinationCard {
+                        required property var modelData
+                        width: mainView.width
+                        core: root.core
+                        destination: modelData
+                        nowMs: root.nowMs
+                        removing: root.removingId !== ""
+                        onRemoveAsked: id => root.remove(id)
+                    }
+                }
+            }
+
+            AddDrive {
+                id: addDrive
+                width: parent.width
+                visible: root.view === "add"
+                core: root.core
+                onConfirmationAsked: id => root.askConfirmation(id)
+                onAdded: (destination, sheetText) => root.added(sheetText)
+                onBack: root.showView("main")
+            }
+
+            RestoreView {
+                id: restoreView
+                width: parent.width
+                visible: root.view === "restore"
+                core: root.core
+                destinations: root.destinations
+                openExternally: root.openExternally
+                onBack: root.showView("main")
+            }
+
+            Loader {
+                id: sheetLoader
+                width: parent.width
+                active: false
+                visible: root.view === "sheet"
+                sourceComponent: RecoverySheet {
+                    width: sheetLoader.width
+                    sheetOut: root.sheetOut
+                    onClosed: root.sheetClosed()
+                }
+            }
+        }
+    }
+
+    // Where the view is scrolled to, and that there is more.
+    Rectangle {
+        visible: scroller.visibleArea.heightRatio < 1
+        x: scroller.x + scroller.width - width
+        y: scroller.y + scroller.visibleArea.yPosition * scroller.height
+        width: 3
+        height: Math.max(16, scroller.visibleArea.heightRatio * scroller.height)
+        radius: 1
+        color: Theme.textMuted
+    }
+
+    // The keyboard focus on the view.
+    Rectangle {
+        visible: scroller.activeFocus
+        x: scroller.x - 2
+        y: scroller.y - 2
+        width: scroller.width + 4
+        height: scroller.height + 4
+        color: "transparent"
+        border.color: Theme.focus
+        border.width: Theme.focusWidth
     }
 }

@@ -1225,8 +1225,12 @@ TestCase {
         open.click()
         compare(shell.opened, [{id: "backups", method: "", arg: "", focus: true}])
 
+        // The Backups panel reads the core's own status line (Appendix L; tst_backups has the rest).
         const host = createTemporaryObject(backupsComponent, tc, {core: core})
-        verify(shows(host.panel, line), texts(host.panel).join(" | "))
+        answer(core, isTool("backup.status"),
+               ok({state: "none", line: "No backups yet: your work exists only on this disk", destinations: [], running: null}))
+        tryVerify(() => shows(host.panel, "No backups yet: your work exists only on this disk"), 5000,
+                  texts(host.panel).join(" | "))
         compare(host.panel.Accessible.name, "Backups")
         compare(walk.report(host.panel), [])
     }
@@ -1241,11 +1245,10 @@ TestCase {
         verify(dock.content.Accessible.name === "Diagnostics")
         compare(dock.content.shell, shell, "the shell reaches the panel")
         verify(!shell.docks.backups.isOpen, "Backups stays closed in the Default layout")
-        const line = "No backups yet: backups arrive in a later version of LILITH"
         verify(shell.docks.backups.content.Accessible.name === "Backups")
         dock.content.status.openBackups()
         tryVerify(() => shell.docks.backups.isOpen, 5000)
-        tryVerify(() => shows(shell.docks.backups.content, line), 5000, "its empty state")
+        tryVerify(() => shows(shell.docks.backups.content, "Add a backup drive"), 5000, "its buttons")
     }
 
     // --- Reads ----------------------------------------------------------------------------------

@@ -1,0 +1,842 @@
+// The Backups panel (OPS-084, OPS-085, OPS-050, OPS-087, APP-133, APP-156; Appendix L "Words") on
+// FakeCore's scripted answers, in the core's own shapes (CoreShapes.js): each state's sentence and a
+// destination's lines, the drives that could hold backups and each one's reason, adding a drive
+// through its confirmation to the recovery sheet (which can't be closed unconfirmed, and whose words
+// reach no log, no call and no property that outlives it), a running backup's phases, a restore's
+// refusals and result in words, the keyboard and accessible names of every control, and labels
+// from outside shown as plain text.
+import QtQuick
+import QtTest
+import Lilith.Core
+import Lilith.Shim
+import Lilith.UiKit
+import "CoreShapes.js" as Shapes
+
+TestCase {
+    id: tc
+    name: "Backups"
+    when: windowShown
+    width: 200
+    height: 100
+
+    Component {
+        id: fakeComponent
+        FakeCore { project: "sketchbook" }
+    }
+
+    // What the panel reaches the shell through, recorded.
+    Component {
+        id: fakeShellComponent
+        QtObject {
+            property var opened: []
+            function openPanelOn(id, method, arg, focus) {
+                opened = opened.concat([{id: id, method: method, arg: arg, focus: focus}])
+            }
+        }
+    }
+
+    // What "Open folder" opens, recorded.
+    Component {
+        id: openerComponent
+        QtObject {
+            property var urls: []
+            function open(url) {
+                urls = urls.concat([String(url)])
+                return true
+            }
+        }
+    }
+
+    Component {
+        id: panelComponent
+        Window {
+            id: host
+            required property var core
+            property var shell: null
+            property var opener: null
+            readonly property alias panel: backups
+            width: 1280
+            height: 800
+            visible: true
+            color: Theme.bg
+
+            BackupsPanel {
+                id: backups
+                anchors.fill: parent
+                core: host.core
+                title: "Backups"
+                shell: host.shell
+                openExternally: url => host.opener ? host.opener.open(url) : false
+            }
+        }
+    }
+
+    A11yWalk { id: walk }
+
+    property var answered: ({})
+
+    function init() {
+        answered = {}
+    }
+
+    // --- Helpers --------------------------------------------------------------------------------
+
+    readonly property string blue: "dst_0000000a"
+    readonly property string guidA: "{aaaaaaaa-0000-0000-0000-000000000001}"
+    readonly property real hour: 3600 * 1000
+    readonly property real day: 24 * hour
+
+    function makeCore() {
+        return fakeComponent.createObject(tc)
+    }
+
+    function makeHost(core, props) {
+        const host = createTemporaryObject(panelComponent, tc, Object.assign({core: core}, props || {}))
+        verify(host && host.panel, "BackupsPanel created")
+        return host
+    }
+
+    function isTool(name) {
+        return c => c.name === name
+    }
+
+    function nextCall(core, pred) {
+        let call = null
+        tryVerify(() => (call = core.calls.find(c => pred(c) && !answered[c.id]) || null) !== null, 5000)
+        return call
+    }
+
+    function answer(core, pred, outcome) {
+        const call = nextCall(core, pred)
+        answered[call.id] = true
+        verify(core.respond(call.id, outcome), "answered " + call.name)
+        return call
+    }
+
+    function answerStatus(core, state, line, destinations, running) {
+        return answer(core, isTool("backup.status"), Shapes.backupStatus(state, line, destinations, running))
+    }
+
+    // RFC 3339 in UTC, `ms` before now, in whole seconds.
+    function isoAgo(ms) {
+        return new Date(Date.now() - ms).toISOString().replace(/\.\d+Z$/, "Z")
+    }
+
+    // A backup's name as Appendix L words it, in local time.
+    function backupName(isoText) {
+        const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September",
+                        "October", "November", "December"]
+        const d = new Date(isoText)
+        const pad = n => (n < 10 ? "0" : "") + n
+        const year = d.getFullYear() === new Date().getFullYear() ? "" : " " + d.getFullYear()
+        return "Backup of " + d.getDate() + " " + months[d.getMonth()] + year + ", " + pad(d.getHours()) + ":"
+               + pad(d.getMinutes())
+    }
+
+    function backedUp(id, label, over) {
+        const at = isoAgo(2 * hour)
+        return Shapes.backupDestination(id, label, Object.assign({last_ok: at, last_seen: at, size_bytes: 1610612736,
+                                                                  last_run: Shapes.backupLastRun(at, "ok")}, over || {}))
+    }
+
+    function texts(item) {
+        const out = []
+        const walkItem = i => {
+            if (!i.visible)
+                return
+            if (typeof i.text === "string" && typeof i.lineCount === "number")
+                out.push(i.text)
+            for (let n = 0; n < i.children.length; ++n)
+                walkItem(i.children[n])
+        }
+        walkItem(item)
+        return out
+    }
+
+    function shows(item, s) {
+        return texts(item).some(t => t.indexOf(s) >= 0)
+    }
+
+    function cardLines(card) {
+        const out = []
+        for (let i = 0; i < card.lineRepeater.count; ++i)
+            out.push(card.lineRepeater.itemAt(i).text)
+        return out
+    }
+
+    // A panel shown with `destinations` read.
+    function loaded(core, destinations, props) {
+        const host = makeHost(core, props)
+        answerStatus(core, destinations.length ? "ok" : "none",
+                     destinations.length ? "Backed up 2 hours ago" : "No backups yet: your work exists only on this disk",
+                     destinations)
+        tryVerify(() => host.panel.statusText.text !== "", 5000)
+        return host
+    }
+
+    // The add view, its drives read.
+    function openAdd(core, panel, candidates) {
+        panel.addButton.click()
+        compare(panel.view, "add")
+        answer(core, isTool("backup.destinations"), Shapes.backupDestinations([], candidates))
+        tryCompare(panel.addDrive.candidateRepeater, "count", candidates.length)
+    }
+
+    // The restore view, its backups read.
+    function openRestore(core, panel, rows) {
+        panel.restoreButton.click()
+        compare(panel.view, "restore")
+        const list = answer(core, isTool("backup.list"), Shapes.backupList(blue, rows))
+        compare(list.args, {destination: blue})
+        tryCompare(panel.restoreView.backupBox, "count", rows.length)
+    }
+
+    // The add flow up to the recovery sheet: `sheetText` is the sheet the add answers with.
+    function addWithSheet(core, panel, shell, sheetText) {
+        openAdd(core, panel, [Shapes.backupCandidate(guidA, "X:\\", "Blue drive", 500 * 1073741824, null)])
+        const drive = panel.addDrive
+        drive.candidateRepeater.itemAt(0).pickButton.click()
+        drive.nameField.text = "Blue drive"
+        verify(drive.addButton.enabled)
+        drive.addButton.click()
+        const call = nextCall(core, isTool("backup.destination_add"))
+        compare(call.args, {kind: "drive", volume_guid: guidA, label: "Blue drive"})
+        verify(core.respond(call.id, Shapes.pendingConfirmation("cf_00000000000000c1", "rt_c1")))
+        compare(shell.opened[shell.opened.length - 1],
+                {id: "confirmations", method: "showConfirmation", arg: "cf_00000000000000c1", focus: true})
+        verify(!drive.addButton.enabled, "one add at a time")
+        verify(core.respond(call.id, Shapes.backupAdded(Shapes.backupRecord(blue, "Blue drive", "5f1e", guidA),
+                                                        {password: "unused here", text: sheetText})))
+        tryCompare(panel, "view", "sheet")
+        verify(panel.sheetLoader.item, "the sheet")
+        return panel.sheetLoader.item
+    }
+
+    // Every string the objects under `root` hold that contains `needle`: their properties, and what
+    // a property holding a plain value (not an object of Qt's) holds, as JSON.
+    function holders(root, needle) {
+        const found = []
+        const seen = []
+        const visit = (o, path) => {
+            if (!o || seen.indexOf(o) >= 0)
+                return
+            seen.push(o)
+            for (const key in o) {
+                let v
+                try {
+                    v = o[key]
+                } catch (e) {
+                    continue
+                }
+                if (typeof v === "string") {
+                    if (v.indexOf(needle) >= 0)
+                        found.push(path + "." + key)
+                } else if (v && typeof v === "object"
+                           && (Array.isArray(v) || Object.getPrototypeOf(v) === Object.prototype)) {
+                    let json = ""
+                    try {
+                        json = JSON.stringify(v) || ""
+                    } catch (e) {
+                    }
+                    if (json.indexOf(needle) >= 0)
+                        found.push(path + "." + key)
+                }
+            }
+            const kids = o.data !== undefined ? o.data : o.children
+            for (let n = 0; kids && n < kids.length; ++n)
+                visit(kids[n], path + "/" + String(kids[n]))
+            if (o.item)
+                visit(o.item, path + "/item")
+            if (o.contentItem)
+                visit(o.contentItem, path + "/contentItem")
+        }
+        visit(root, String(root))
+        return found
+    }
+
+    // --- The status and the destinations --------------------------------------------------------
+
+    function test_each_state_shows_its_sentence() { // spec: OPS-084, OPS-085, APP-133, APP-134
+        const unseen = Shapes.backupDestination(blue, "Blue drive", {seen: false, last_ok: isoAgo(8 * day),
+                                                                     last_seen: isoAgo(8 * day)})
+        const failed = Shapes.backupDestination(blue, "Blue drive", {
+            last_run: Shapes.backupLastRun(isoAgo(hour), "failed", {code: "backup.tool",
+                                                                    message: "The backup tool failed: <path> is locked"})})
+        const cases = [
+            {state: "ok", line: "Backed up 2 hours ago", destinations: [backedUp(blue, "Blue drive")]},
+            {state: "running", line: "Backing up… 42%", destinations: [backedUp(blue, "Blue drive")],
+             running: {destination: blue, phase: "backup", percent: 42}},
+            {state: "warning", line: "Backup drive not seen for 7 days", destinations: [unseen]},
+            {state: "failed", line: "Last backup failed: open the Backups panel to see why", destinations: [failed]},
+        ]
+        // No destination: the core's line, and what a backup drive is for.
+        const core = makeCore()
+        const host = makeHost(core)
+        const panel = host.panel
+        compare(panel.Accessible.name, "Backups")
+        answerStatus(core, "none", "No backups yet: your work exists only on this disk", [])
+        tryCompare(panel.statusText, "text", "No backups yet: your work exists only on this disk")
+        compare(panel.statusText.textFormat, Text.PlainText)
+        verify(panel.introText.visible)
+        compare(panel.introText.text, "Keep a copy of your work on a second drive: an external drive, or another disk in "
+                                      + "this PC. Backups are encrypted before they are written.")
+        verify(!panel.backUpButton.enabled, "nothing to back up to")
+        verify(!panel.restoreButton.enabled, "nothing to restore from")
+        verify(panel.addButton.enabled)
+        compare(core.subscribed.indexOf("backups") >= 0, true, "it follows the backups topic while shown")
+        // Each change reads the status again.
+        for (const c of cases) {
+            core.emit("backups", "event", Shapes.backupChanged(c.state, c.line, blue, c.running ? c.running.phase : null,
+                                                               c.running ? "job_000000000001" : null))
+            answerStatus(core, c.state, c.line, c.destinations, c.running)
+            tryCompare(panel.statusText, "text", c.line)
+            verify(!panel.introText.visible, c.state + ": a destination")
+            compare(panel.cardRepeater.count, 1)
+            compare(panel.runningLine.visible, c.state === "running")
+            compare(panel.backUpButton.enabled, c.state !== "running", c.state)
+            verify(panel.restoreButton.enabled, c.state)
+        }
+    }
+
+    function test_a_destinations_lines() { // spec: OPS-084, OPS-085, APP-133
+        const old = "2025-03-02T08:00:00Z"
+        const second = "The second pass was cancelled; the backup from the first pass is kept."
+        const destinations = [
+            backedUp("dst_00000001", "Blue drive"),
+            Shapes.backupDestination("dst_00000002", "Green drive", {seen: false, last_ok: old, last_seen: isoAgo(8 * day),
+                                                                     size_bytes: 1024}),
+            Shapes.backupDestination("dst_00000003", "Red drive", {
+                last_run: Shapes.backupLastRun(isoAgo(hour), "failed", {code: "backup.destination_missing",
+                                                                        message: "The backup drive isn't connected."})}),
+            backedUp("dst_00000004", "Grey drive", {last_run: Shapes.backupLastRun(isoAgo(hour), "ok", {
+                code: "backup.tool", message: "The backup tool failed: pack 3 is damaged", failed_step: "check"})}),
+            backedUp("dst_00000005", "White drive", {last_run: Shapes.backupLastRun(isoAgo(hour), "ok", {
+                code: "backup.tool", message: "The backup tool failed: the lock is held", failed_step: "prune"})}),
+            backedUp("dst_00000006", "Black drive", {last_run: Shapes.backupLastRun(isoAgo(hour), "ok", {
+                failed_step: "second pass", message: second})}),
+            backedUp("dst_00000007", "Pink drive", {last_run: Shapes.backupLastRun(isoAgo(hour), "partial", {
+                code: "backup.partial", message: "Partial backup: 3 files could not be read", partial_count: 3,
+                files_unread: ["<workspace>/projects/sketchbook/a.png", "<local>/usage-loose.jsonl"],
+                files_unread_cut: true})}),
+        ]
+        const core = makeCore()
+        const panel = loaded(core, destinations).panel
+        tryCompare(panel.cardRepeater, "count", 7)
+        const card = i => panel.cardRepeater.itemAt(i)
+        const last = "Last backup: " + backupName(isoAgo(2 * hour)) + " (2 hours ago)"
+        compare(card(0).title, "Blue drive")
+        compare(cardLines(card(0)), [last, "Size: 1.5 GiB", "Protection: a drive at this PC"])
+        const days = Math.floor((Date.now() - Date.parse(old)) / day)
+        compare(cardLines(card(1)), ["Last backup: " + backupName(old) + " (" + days + " days ago)", "Size: 1 KiB",
+                                     "Protection: a drive at this PC", "Not connected", "Backup drive not seen for 7 days"])
+        verify(backupName(old).indexOf(" 2025, ") > 0, "another year's backup names its year")
+        compare(cardLines(card(2)), ["No backups yet", "Size: unknown", "Protection: a drive at this PC",
+                                     "Last backup failed: The backup drive isn't connected."])
+        compare(cardLines(card(3)), [last, "Size: 1.5 GiB", "Protection: a drive at this PC",
+                                     "The last check of Grey drive found a problem: The backup tool failed: pack 3 is damaged",
+                                     "The backups on this drive may be damaged. Back up again; if the check fails again, "
+                                     + "add another backup drive."])
+        compare(cardLines(card(4)).slice(3), ["Old backups on White drive couldn't be removed: The backup tool failed: the "
+                                              + "lock is held"])
+        compare(cardLines(card(5)).slice(3), ["Backed up 2 hours ago, but the second pass didn't finish: " + second])
+        // A partial backup: its count, then the files on request, and what to do.
+        const partial = card(6)
+        compare(cardLines(partial).slice(3), ["Partial backup: 3 files could not be read"])
+        verify(shows(partial, "Close the programs that are using them, then back up again."))
+        verify(partial.filesButton.visible)
+        compare(partial.filesButton.text, "Show the files")
+        verify(!shows(partial, "<local>/usage-loose.jsonl"), "the files wait for the button")
+        partial.filesButton.click()
+        tryVerify(() => shows(partial, "<local>/usage-loose.jsonl"), 2000)
+        verify(shows(partial, "<workspace>/projects/sketchbook/a.png"))
+        verify(shows(partial, "and 1 more"), "the core counted 3 and listed 2")
+        for (let i = 0; i < 6; ++i)
+            verify(!card(i).filesButton.visible, "only a partial backup lists files")
+        for (let i = 0; i < 7; ++i)
+            compare(card(i).removeButton.text, "Remove…")
+    }
+
+    function test_remove_asks_its_confirmation() { // spec: OPS-084, CORE-109
+        const core = makeCore()
+        const shell = fakeShellComponent.createObject(tc)
+        const panel = loaded(core, [backedUp(blue, "Blue drive")], {shell: shell}).panel
+        tryCompare(panel.cardRepeater, "count", 1)
+        panel.cardRepeater.itemAt(0).removeButton.click()
+        const call = nextCall(core, isTool("backup.destination_remove"))
+        compare(call.args, {id: blue})
+        verify(core.respond(call.id, Shapes.pendingConfirmation("cf_00000000000000d1", "rt_d1")))
+        compare(shell.opened, [{id: "confirmations", method: "showConfirmation", arg: "cf_00000000000000d1", focus: true}])
+        verify(!panel.cardRepeater.itemAt(0).removeButton.enabled, "one remove at a time")
+        // Denied: the core's words, and the button again.
+        verify(core.respond(call.id, Shapes.refusal("confirm.denied", "The confirmation was denied.")))
+        tryVerify(() => panel.banner.visible, 2000)
+        compare(panel.banner.text, "The confirmation was denied.")
+        verify(panel.cardRepeater.itemAt(0).removeButton.enabled)
+    }
+
+    // --- Adding a drive -------------------------------------------------------------------------
+
+    function test_the_candidates_and_their_reasons() { // spec: OPS-051, OPS-061, OPS-062, OPS-084
+        const core = makeCore()
+        const panel = loaded(core, []).panel
+        openAdd(core, panel, [
+            Shapes.backupCandidate(guidA, "X:\\", "Blue drive", 500 * 1073741824, null),
+            Shapes.backupCandidate("{aaaaaaaa-0000-0000-0000-000000000002}", "Y:\\", "", 1000000000000, "same_disk"),
+            Shapes.backupCandidate("{aaaaaaaa-0000-0000-0000-000000000003}", "Z:\\", "Cloud", 1099511627776, "synced", "OneDrive"),
+            Shapes.backupCandidate("{aaaaaaaa-0000-0000-0000-000000000004}", "W:\\", "Small", 1024, "no_room"),
+            Shapes.backupCandidate("{aaaaaaaa-0000-0000-0000-000000000005}", "V:\\", "Net", 0, "not_fixed_or_removable"),
+        ])
+        const drive = panel.addDrive
+        verify(shows(drive, "Pick a drive for your backups. LILITH keeps them in a folder named LILITH-Backups on it."))
+        const row = i => drive.candidateRepeater.itemAt(i)
+        // The one that can hold backups is a choice; the others say why not.
+        verify(row(0).pickButton.visible)
+        compare(row(0).pickButton.text, "Blue drive (X:\\), 500 GiB free")
+        verify(!row(0).reasonLine.visible)
+        const refused = [
+            ["Unnamed drive (Y:\\), 931.3 GiB free", "A backup can't live on the disk it protects"],
+            ["Cloud (Z:\\), 1,024 GiB free", "This folder is synced by OneDrive: a backup can't live there"],
+            ["Small (W:\\), 1 KiB free", "Not enough free space for a first backup"],
+            ["Net (V:\\), 0 B free", "Backups need a drive in or plugged into this PC, not a network or disc drive"],
+        ]
+        for (let i = 0; i < refused.length; ++i) {
+            verify(!row(i + 1).pickButton.visible, "no choice for a refused drive")
+            compare(row(i + 1).driveLine.text, refused[i][0])
+            compare(row(i + 1).reasonLine.text, refused[i][1])
+            compare(row(i + 1).reasonLine.textFormat, Text.PlainText)
+        }
+        compare(drive.nameField.Accessible.name, "Name")
+        verify(!drive.addButton.enabled, "nothing picked yet")
+        row(0).pickButton.click()
+        verify(row(0).pickButton.checked)
+        verify(drive.addButton.enabled)
+        row(0).pickButton.click()
+        verify(!row(0).pickButton.checked, "picked again: unpicked")
+        verify(!drive.addButton.enabled)
+        verify(!drive.lookAgainButton.visible, "drives are listed")
+        drive.backButton.click()
+        compare(panel.view, "main")
+    }
+
+    function test_no_drive_look_again() { // spec: OPS-084
+        const core = makeCore()
+        const panel = loaded(core, []).panel
+        openAdd(core, panel, [])
+        const drive = panel.addDrive
+        verify(shows(drive, "No other drive is connected. Connect an external drive, then press Look again."))
+        verify(drive.lookAgainButton.visible)
+        compare(drive.lookAgainButton.text, "Look again")
+        drive.lookAgainButton.click()
+        answer(core, isTool("backup.destinations"), Shapes.backupDestinations([], [
+            Shapes.backupCandidate(guidA, "X:\\", "Blue drive", 500 * 1073741824, null)]))
+        tryCompare(drive.candidateRepeater, "count", 1)
+        verify(!drive.lookAgainButton.visible)
+    }
+
+    function test_an_add_that_is_refused_says_why() { // spec: OPS-084, OPS-062
+        const core = makeCore()
+        const panel = loaded(core, []).panel
+        openAdd(core, panel, [Shapes.backupCandidate(guidA, "X:\\", "Blue drive", 500 * 1073741824, null)])
+        panel.addDrive.candidateRepeater.itemAt(0).pickButton.click()
+        panel.addDrive.addButton.click()
+        const call = nextCall(core, isTool("backup.destination_add"))
+        compare(call.args, {kind: "drive", volume_guid: guidA}, "no name: the core names it")
+        verify(core.respond(call.id, Shapes.refusal("backup.same_disk", "A backup can't live on the disk it protects")))
+        tryCompare(panel.addDrive.problemText, "text", "A backup can't live on the disk it protects")
+        compare(panel.view, "add")
+        verify(panel.addDrive.addButton.enabled, "it can be tried again")
+    }
+
+    // --- The recovery sheet ---------------------------------------------------------------------
+
+    readonly property string password: "ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567 ABCD EFGH IJKL MNOP QRST"
+    readonly property string sheet: "LILITH backup recovery sheet\nMade 19 December 2026\nPassword: " + password
+        + "\nThis password opens every backup LILITH made on this PC. Without it no backup can be restored, and "
+        + "nobody can recover it for you, LILITH included.\nKeep this sheet away from this PC: print it, or save it "
+        + "somewhere that is neither this PC nor the backup drive.\nTo use your backups on another PC, or after "
+        + "reinstalling: install LILITH, connect the backup drive, run lil backup reconnect and type this password."
+
+    function test_the_sheet_cant_be_closed_unconfirmed() { // spec: OPS-050, OPS-084
+        const core = makeCore()
+        const shell = fakeShellComponent.createObject(tc)
+        const host = loaded(core, [], {shell: shell})
+        const panel = host.panel
+        const s = addWithSheet(core, panel, shell, sheet)
+        verify(shell.opened.some(o => o.id === "backups" && o.focus), "the panel comes to the front for its sheet")
+        verify(shows(s, "Your recovery sheet"))
+        verify(shows(s, "This is the only time LILITH shows this password. Print it or save it somewhere off this PC "
+                        + "before you close this."))
+        compare(s.sheetText.text, sheet)
+        compare(s.sheetText.textFormat, Text.PlainText)
+        compare(s.printButton.text, "Print")
+        compare(s.saveButton.text, "Save as a file")
+        compare(s.suggestedName, "LILITH recovery sheet.txt")
+        verify(!s.printButton.enabled && !s.saveButton.enabled, "the kit has neither yet")
+        compare(s.storedBox.text, "I have stored this")
+        verify(!s.storedBox.checked)
+        compare(s.closeButton.text, "Close")
+        verify(!s.closeButton.enabled, "Close waits for the box")
+        // Neither a click, nor close(), nor Escape closes it.
+        mouseClick(s.closeButton)
+        s.close()
+        host.requestActivate()
+        tryVerify(() => host.active, 5000)
+        s.storedBox.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Escape)
+        compare(panel.view, "sheet")
+        verify(panel.sheetLoader.item === s, "still open")
+        verify(!panel.addButton.visible, "nothing else in the panel meanwhile")
+        // Checked, it closes, and the sheet is gone.
+        keyClick(Qt.Key_Space)
+        verify(s.storedBox.checked)
+        verify(s.closeButton.enabled)
+        s.closeButton.click()
+        tryVerify(() => panel.sheetLoader.item === null, 2000)
+        compare(panel.view, "main")
+        verify(panel.addButton.visible)
+    }
+
+    function test_the_sheets_words_reach_no_log_call_or_lasting_property() { // spec: OPS-050
+        TestFiles.captureMessages()
+        const core = makeCore()
+        const shell = fakeShellComponent.createObject(tc)
+        const host = loaded(core, [], {shell: shell})
+        const panel = host.panel
+        const s = addWithSheet(core, panel, shell, sheet)
+        // While open: only the sheet holds it (and the scan finds it there).
+        const open = holders(host, password)
+        verify(open.length > 0, "the scan finds the sheet's own")
+        compare(open.filter(p => p.indexOf("RecoverySheet") < 0), [], "nothing but the sheet holds the password")
+        verify(!panel.banner.visible)
+        s.storedBox.click()
+        s.closeButton.click()
+        tryVerify(() => panel.sheetLoader.item === null, 2000)
+        // The add's answer settles a status read and the panel's own calls.
+        const statusAgain = core.calls.filter(c => c.name === "backup.status" && !answered[c.id])
+        for (const c of statusAgain) {
+            answered[c.id] = true
+            core.respond(c.id, Shapes.backupStatus("none", "No backups yet: your work exists only on this disk",
+                                                   [Shapes.backupDestination(blue, "Blue drive")]))
+        }
+        wait(100)
+        compare(holders(host, password), [], "no property holds it once the sheet is closed")
+        compare(holders(host, "LILITH backup recovery sheet"), [], "nor the sheet's words")
+        compare(JSON.stringify(core.calls).indexOf(password), -1, "no call carries it")
+        compare(core.calls.map(c => c.name).filter(n => n !== "backup.status" && n !== "backup.destinations"),
+                ["backup.destination_add"], "and no other call was made")
+        const logged = TestFiles.capturedMessages()
+        TestFiles.stopCapture()
+        compare(logged.filter(m => m.indexOf(password) >= 0 || m.indexOf("recovery sheet") >= 0), [],
+                "no log line holds it")
+    }
+
+    function test_an_add_with_the_password_already_made_shows_no_sheet() { // spec: OPS-050
+        const core = makeCore()
+        const panel = loaded(core, [backedUp(blue, "Blue drive")]).panel
+        openAdd(core, panel, [Shapes.backupCandidate("{aaaaaaaa-0000-0000-0000-000000000002}", "Y:\\", "Spare", 1073741824, null)])
+        panel.addDrive.candidateRepeater.itemAt(0).pickButton.click()
+        panel.addDrive.addButton.click()
+        const call = nextCall(core, isTool("backup.destination_add"))
+        verify(core.respond(call.id, Shapes.pendingConfirmation("cf_00000000000000c2", "rt_c2")))
+        verify(core.respond(call.id, Shapes.backupAdded(Shapes.backupRecord("dst_0000000b", "Spare", "6a2f",
+                                                                             "{aaaaaaaa-0000-0000-0000-000000000002}"))))
+        tryCompare(panel, "view", "main")
+        verify(panel.sheetLoader.item === null)
+        nextCall(core, isTool("backup.status"))
+    }
+
+    // --- A running backup -----------------------------------------------------------------------
+
+    function test_a_running_backups_phases() { // spec: OPS-084, OPS-074, APP-133
+        const core = makeCore()
+        const panel = loaded(core, [backedUp(blue, "Blue drive")]).panel
+        const dest = [backedUp(blue, "Blue drive")]
+        verify(panel.backUpButton.enabled)
+        panel.backUpButton.click()
+        const run = nextCall(core, isTool("backup.run"))
+        compare(run.args, {}, "every destination")
+        verify(!panel.backUpButton.enabled, "one run at a time")
+        const job = "job_000000000001"
+        answered[run.id] = true
+        core.respond(run.id, Shapes.backupJobSubmitted(Shapes.job(job, "queued", {kind: "backup.run", lane: "cpu"})))
+        tryCompare(core, "subscribed", ["backups", "job:" + job])
+        const step = (phase, percentRead, words) => {
+            core.emit("backups", "event", Shapes.backupChanged("running", "Backing up…", blue, phase, job))
+            answerStatus(core, "running", "Backing up…", dest, {destination: blue, phase: phase, percent: percentRead})
+            tryCompare(panel.runningLine, "text", words)
+            verify(panel.runningLine.visible)
+        }
+        step("staging", null, "Backing up: Getting ready")
+        core.emit("job:" + job, "event", Shapes.jobProgress(30, 100))
+        tryCompare(panel.runningLine, "text", "Backing up: Getting ready 30%")
+        step("backup", null, "Backing up: Backing up files")
+        core.emit("job:" + job, "event", Shapes.jobProgress(42, 100))
+        tryCompare(panel.runningLine, "text", "Backing up: Backing up files 42%")
+        step("second pass", 7, "Backing up: Catching files that changed 7%")
+        step("retention", null, "Backing up: Removing old backups")
+        step("check", null, "Backing up: Checking the backups")
+        verify(!panel.backUpButton.enabled)
+        // The end.
+        core.emit("backups", "event", Shapes.backupChanged("ok", "Backed up just now", blue, null, job))
+        answerStatus(core, "ok", "Backed up just now", dest)
+        tryCompare(panel.statusText, "text", "Backed up just now")
+        verify(!panel.runningLine.visible)
+        compare(core.subscriberCount("job:" + job), 0, "the job is no longer followed")
+        verify(panel.backUpButton.enabled)
+    }
+
+    function test_a_run_started_elsewhere_shows_its_phase() { // spec: OPS-084, OPS-078
+        const core = makeCore()
+        const host = makeHost(core)
+        answerStatus(core, "running", "Backing up… 12%", [backedUp(blue, "Blue drive")],
+                     {destination: blue, phase: "second pass", percent: 12})
+        tryCompare(host.panel.runningLine, "text", "Backing up: Catching files that changed 12%")
+    }
+
+    function test_a_refused_run_says_why() { // spec: OPS-084
+        const core = makeCore()
+        const panel = loaded(core, [backedUp(blue, "Blue drive")]).panel
+        panel.backUpButton.click()
+        answer(core, isTool("backup.run"), Shapes.backupBusy())
+        tryVerify(() => panel.banner.visible, 2000)
+        compare(panel.banner.text, "A backup is already running. Wait for it to finish.")
+        verify(panel.backUpButton.enabled)
+    }
+
+    // --- Restore --------------------------------------------------------------------------------
+
+    function test_a_restores_refusals_and_result_in_words() { // spec: OPS-087, OPS-075
+        const core = makeCore()
+        const opener = openerComponent.createObject(tc)
+        const panel = loaded(core, [backedUp(blue, "Blue drive")], {opener: opener}).panel
+        const rows = [Shapes.backupRow("aaaaaaaa11111111", isoAgo(hour), "ws_0123456789abcdef"),
+                      Shapes.backupRow("bbbbbbbb22222222", "2025-06-01T01:00:00Z", "ws_0123456789abcdef")]
+        openRestore(core, panel, rows)
+        const r = panel.restoreView
+        verify(shows(r, "Restore from a backup"))
+        compare(r.fromBox.currentText, "Blue drive")
+        compare(r.backupBox.currentText, backupName(rows[0].time))
+        compare(r.whatBox.count, 4)
+        compare(r.whatBox.currentText, "The whole workspace")
+        verify(shows(r, "Pick an empty folder outside the workspace. Nothing in your workspace changes."))
+        verify(!r.refField.visible, "the whole workspace names nothing")
+        verify(!r.restoreButton.enabled, "no folder yet")
+        r.intoField.text = "X:\\restored"
+        verify(r.restoreButton.enabled)
+        // Each refusal in the core's words.
+        for (const which of ["notEmpty", "inside", "notAFolder", "synced", "noRoom", "gone", "notHeld", "busy"]) {
+            r.restoreButton.click()
+            const call = nextCall(core, isTool("backup.restore"))
+            compare(call.args, {destination: blue, backup_id: "aaaaaaaa11111111", what: {kind: "workspace"},
+                                to: "X:\\restored"})
+            answered[call.id] = true
+            core.respond(call.id, Shapes.restoreRefusal(which))
+            tryCompare(r.problemText, "text", Shapes.restoreRefusals[which][1])
+            compare(r.problemText.textFormat, Text.PlainText)
+            verify(r.restoreButton.enabled, which + ": it can be tried again")
+        }
+        // A file, from the older backup.
+        r.backupBox.currentIndex = 1
+        r.whatBox.currentIndex = 3
+        verify(r.refField.visible)
+        compare(r.refField.Accessible.name, "File")
+        verify(!r.restoreButton.enabled, "the file isn't named yet")
+        r.refField.text = "projects/sketchbook/a.png"
+        r.restoreButton.click()
+        const call = nextCall(core, isTool("backup.restore"))
+        compare(call.args, {destination: blue, backup_id: "bbbbbbbb22222222",
+                            what: {kind: "file", path: "projects/sketchbook/a.png"}, to: "X:\\restored"})
+        compare(r.problemText.text, "", "the last refusal is gone")
+        const job = "job_000000000002"
+        const summary = Shapes.job(job, "queued", {kind: "backup.restore", lane: "cpu"})
+        answered[call.id] = true
+        core.respond(call.id, Shapes.backupJobSubmitted(summary))
+        tryCompare(r.progressText, "text", "Restoring: Restoring files")
+        verify(!r.restoreButton.enabled, "one restore at a time")
+        const wait1 = nextCall(core, isTool("job.wait"))
+        compare(wait1.args, {job_id: job, timeout_s: 90})
+        core.emit("job:" + job, "event", Shapes.jobStatusEvent(Object.assign({}, summary, {status: "running", phase: "verify"})))
+        tryCompare(r.progressText, "text", "Restoring: Checking restored files")
+        core.emit("job:" + job, "event", Shapes.jobProgress(1, 2))
+        tryCompare(r.progressText, "text", "Restoring: Checking restored files 50%")
+        // Not done yet: it waits again.
+        answered[wait1.id] = true
+        core.respond(wait1.id, Shapes.jobWaited(Object.assign({}, summary, {status: "running"}), false))
+        const wait2 = nextCall(core, isTool("job.wait"))
+        answered[wait2.id] = true
+        core.respond(wait2.id, Shapes.jobWaited(Object.assign({}, summary, {status: "succeeded", result: {
+            structured: Shapes.restored("X:\\restored", {outcome: "partial", files: 3, bytes: 2048, verified: 2,
+                                                         mismatched: ["workspace/projects/sketchbook/a.png"]}),
+            artifacts: []}}), true))
+        tryVerify(() => shows(r, "Restored 3 files (2 KiB) into X:\\restored."), 2000, texts(r).join(" | "))
+        verify(!r.progressText.visible)
+        verify(shows(r, "2 sealed files match their records."))
+        verify(shows(r, "1 file doesn't match its record:"))
+        compare(r.mismatchRepeater.count, 1)
+        compare(r.mismatchRepeater.itemAt(0).text, "workspace/projects/sketchbook/a.png")
+        verify(shows(r, "To bring something back, add it through the Inbox or Save to project."))
+        compare(core.subscriberCount("job:" + job), 0, "the job is no longer followed")
+        verify(r.openFolderButton.visible)
+        r.openFolderButton.click()
+        compare(opener.urls, ["file:///X:/restored"])
+    }
+
+    function test_a_whole_workspace_restore_in_the_singular_and_a_failed_one() { // spec: OPS-087
+        const core = makeCore()
+        const panel = loaded(core, [backedUp(blue, "Blue drive")]).panel
+        openRestore(core, panel, [Shapes.backupRow("aaaaaaaa11111111", isoAgo(hour), "ws_0123456789abcdef")])
+        const r = panel.restoreView
+        r.intoField.text = "X:\\whole"
+        const run = (job, waited) => {
+            r.restoreButton.click()
+            const call = nextCall(core, isTool("backup.restore"))
+            const summary = Shapes.job(job, "queued", {kind: "backup.restore", lane: "cpu"})
+            answered[call.id] = true
+            core.respond(call.id, Shapes.backupJobSubmitted(summary))
+            const w = nextCall(core, isTool("job.wait"))
+            answered[w.id] = true
+            core.respond(w.id, Shapes.jobWaited(Object.assign({}, summary, waited), true))
+        }
+        run("job_000000000003", {status: "succeeded", result: {
+            structured: Shapes.restored("X:\\whole", {files: 1, bytes: 512, verified: 1, overlay: true}), artifacts: []}})
+        tryVerify(() => shows(r, "Restored 1 file (512 B) into X:\\whole."), 2000, texts(r).join(" | "))
+        verify(shows(r, "1 sealed file matches its record."))
+        verify(!shows(r, "match its record:") && !shows(r, "match their records:"), "nothing mismatched")
+        verify(shows(r, "To use it, open the folder workspace in it as a workspace."))
+        // A restore whose overlay failed ends in its words.
+        const why = "The restored local data couldn't be put in place: a copy failed: access denied"
+        run("job_000000000004", {status: "failed", error: Shapes.errorBody("store.io", why)})
+        tryCompare(r.problemText, "text", why)
+        verify(!r.openFolderButton.visible)
+    }
+
+    function test_a_list_that_fails_says_why() { // spec: OPS-087
+        const core = makeCore()
+        const panel = loaded(core, [backedUp(blue, "Blue drive")]).panel
+        panel.restoreButton.click()
+        answer(core, isTool("backup.list"), Shapes.refusal("backup.destination_missing", "The backup drive isn't connected."))
+        tryVerify(() => shows(panel.restoreView, "The backup drive isn't connected."), 2000)
+        verify(!panel.restoreView.restoreButton.enabled)
+        panel.restoreView.backButton.click()
+        compare(panel.view, "main")
+    }
+
+    // --- The keyboard and accessible names (APP-156) --------------------------------------------
+
+    // Tab from `start` until the focus comes round again: the items it reached.
+    function tabRound(host, start) {
+        host.requestActivate()
+        tryVerify(() => host.active, 5000)
+        start.forceActiveFocus(Qt.TabFocusReason)
+        const reached = [start]
+        for (let n = 0; n < 80; ++n) {
+            keyClick(Qt.Key_Tab)
+            const f = host.activeFocusItem
+            if (reached.indexOf(f) >= 0)
+                break
+            reached.push(f)
+        }
+        return reached
+    }
+
+    function reaches(host, start, controls) {
+        const reached = tabRound(host, start)
+        for (const c of controls)
+            verify(reached.indexOf(c) >= 0, "Tab reaches " + (c.Accessible.name || String(c)))
+        for (const c of controls)
+            verify(String(c.Accessible.name).trim() !== "", "a name: " + String(c))
+    }
+
+    function test_every_control_is_reached_and_named() { // spec: APP-156
+        const core = makeCore()
+        const shell = fakeShellComponent.createObject(tc)
+        const partial = backedUp(blue, "Blue drive", {last_run: Shapes.backupLastRun(isoAgo(hour), "partial", {
+            partial_count: 1, files_unread: ["<workspace>/a.png"], message: "Partial backup: 1 file could not be read",
+            code: "backup.partial"})})
+        const host = loaded(core, [partial], {shell: shell})
+        const panel = host.panel
+        tryCompare(panel.cardRepeater, "count", 1)
+        const card = panel.cardRepeater.itemAt(0)
+        card.filesButton.click()
+        compare(walk.report(panel), [], "the main view")
+        verify(walk.interactiveCount(panel) >= 6)
+        reaches(host, panel.scroller, [panel.backUpButton, panel.addButton, panel.restoreButton, card.filesButton,
+                                       card.removeButton])
+        compare(panel.backUpButton.Accessible.name, "Back up now")
+        compare(panel.restoreButton.Accessible.name, "Restore…")
+        // Enter presses a button.
+        panel.addButton.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        compare(panel.view, "add")
+        answer(core, isTool("backup.destinations"), Shapes.backupDestinations([], [
+            Shapes.backupCandidate(guidA, "X:\\", "Spare", 1073741824, null),
+            Shapes.backupCandidate("{aaaaaaaa-0000-0000-0000-000000000002}", "Y:\\", "", 1, "no_room")]))
+        const drive = panel.addDrive
+        tryCompare(drive.candidateRepeater, "count", 2)
+        tryVerify(() => drive.backButton.activeFocus, 2000, "the view takes the keyboard")
+        drive.candidateRepeater.itemAt(0).pickButton.click()
+        compare(walk.report(panel), [], "the add view")
+        reaches(host, panel.scroller, [drive.candidateRepeater.itemAt(0).pickButton, drive.nameField, drive.addButton,
+                                       drive.backButton])
+        drive.backButton.click()
+        panel.restoreButton.click()
+        answer(core, isTool("backup.list"), Shapes.backupList(blue, [Shapes.backupRow("aaaaaaaa11111111", isoAgo(hour),
+                                                                                      "ws_0123456789abcdef")]))
+        const r = panel.restoreView
+        tryCompare(r.backupBox, "count", 1)
+        r.whatBox.currentIndex = 1
+        r.refField.text = "sketchbook"
+        r.intoField.text = "X:\\restored"
+        compare(walk.report(panel), [], "the restore view")
+        reaches(host, panel.scroller, [r.fromBox, r.backupBox, r.whatBox, r.refField, r.intoField, r.chooseButton,
+                                       r.restoreButton, r.backButton])
+        compare([r.fromBox.Accessible.name, r.backupBox.Accessible.name, r.whatBox.Accessible.name,
+                 r.refField.Accessible.name, r.intoField.Accessible.name],
+                ["From", "Backup", "What", "Project", "Into"])
+        r.backButton.click()
+        // The sheet.
+        panel.addButton.click()
+        const s = addWithSheet(core, panel, shell, sheet)
+        tryVerify(() => s.storedBox.activeFocus, 2000, "the sheet takes the keyboard")
+        compare(walk.report(panel), [], "the sheet")
+        reaches(host, panel.scroller, [s.storedBox])
+        s.storedBox.click()
+        compare(walk.report(panel), [], "the sheet, checked")
+        reaches(host, panel.scroller, [s.storedBox, s.closeButton])
+    }
+
+    // --- Labels from outside --------------------------------------------------------------------
+
+    function test_hostile_labels_are_plain_text() { // spec: OPS-084, P4a-R8
+        const before = TestFiles.networkRequests()
+        const markup = '<b>x</b><img src="http://127.0.0.1:9/f.png">'
+        const override = "Blue\u202Edrive"
+        const core = makeCore()
+        const panel = loaded(core, [backedUp(blue, markup + override, {last_run: Shapes.backupLastRun(isoAgo(hour), "partial", {
+            partial_count: 1, files_unread: ["<workspace>/" + markup], code: "backup.partial",
+            message: "Partial backup: 1 file could not be read"})})]).panel
+        tryCompare(panel.cardRepeater, "count", 1)
+        const card = panel.cardRepeater.itemAt(0)
+        verify(card.title.indexOf(markup) === 0, card.title)
+        verify(card.title.indexOf("\u202E") < 0, "no raw override: " + card.title)
+        card.filesButton.click()
+        compare(card.fileRepeater.itemAt(0).text, "<workspace>/" + markup)
+        compare(card.fileRepeater.itemAt(0).textFormat, Text.PlainText)
+        // A candidate's label, root and provider.
+        openAdd(core, panel, [Shapes.backupCandidate(guidA, "X:\\" + markup, markup, 1024, "synced", markup + override)])
+        const row = panel.addDrive.candidateRepeater.itemAt(0)
+        compare(row.driveLine.text, markup + " (X:\\" + markup + "), 1 KiB free")
+        verify(row.reasonLine.text.indexOf(markup) > 0)
+        verify(row.reasonLine.text.indexOf("\u202E") < 0)
+        compare(row.driveLine.textFormat, Text.PlainText)
+        compare(row.reasonLine.textFormat, Text.PlainText)
+        panel.addDrive.backButton.click()
+        // A core message with markup.
+        panel.backUpButton.click()
+        answer(core, isTool("backup.run"), Shapes.refusal("backup.tool", "The backup tool failed: " + markup))
+        tryVerify(() => panel.banner.visible, 2000)
+        compare(panel.banner.text, "The backup tool failed: " + markup)
+        wait(200)
+        compare(TestFiles.networkRequests(), before, "markup loads nothing")
+    }
+}

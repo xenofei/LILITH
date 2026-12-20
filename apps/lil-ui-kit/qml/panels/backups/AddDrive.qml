@@ -1,0 +1,258 @@
+// "Add a backup drive" (OPS-051, OPS-084; Appendix L "Adding a drive"): the drives that could hold
+// backups (`backup.destinations`' `candidates`), each "<volume label, or Unnamed drive> (<root>),
+// <size> free", the ones that can't with their reason in words; the field "Name"; "Add"; and, with
+// no drive listed, "Look again". A drive that can hold backups is a toggle button: picking one
+// unpicks the others.
+//
+// "Add" calls `backup.destination_add`, which asks a confirmation of every caller: the shared dialog
+// shows it (`confirmationAsked`, which the panel hands to the shell's Confirmations panel), and the
+// call stays open until it is answered. Its answer goes to `added(destination, sheetText)`: the
+// recovery sheet's text when this call made the password, else "". The answer is read once in the
+// handler and kept nowhere here. A refusal, a denial and an expiry are said in the core's words.
+pragma ComponentBehavior: Bound
+import QtQuick
+import Lilith.UiKit
+import "BackupWords.js" as Words
+
+Column {
+    id: root
+
+    required property var core
+
+    signal confirmationAsked(string confirmationId)
+    signal added(var destination, string sheetText)
+    signal back()
+
+    // `backup.destinations`' answer, null until it is read.
+    property var answer: null
+    property var readError: null
+    property bool reading: false
+    // The candidate picked (its volume GUID), "" for none.
+    property string picked: ""
+    // The add that is out.
+    property var _call: null
+    readonly property bool adding: _call !== null
+    // The last add's refusal, in the core's words.
+    property string problem: ""
+
+    readonly property var candidates: answer && answer.candidates ? answer.candidates : []
+    readonly property alias candidateRepeater: candidateRepeater
+    readonly property alias nameField: nameField
+    readonly property alias addButton: addButton
+    readonly property alias lookAgainButton: lookAgainButton
+    readonly property alias backButton: backButton
+    readonly property alias problemText: problemText
+
+    spacing: Theme.spacing
+
+    // Reads the drives again, and forgets the pick and the last refusal.
+    function open() {
+        picked = ""
+        problem = ""
+        nameField.text = ""
+        read()
+    }
+
+    function read() {
+        reading = true
+        readError = null
+        CoreCall.call(core, "backup.destinations", {}, {
+            owner: root,
+            ok: r => {
+                root.reading = false
+                root.answer = r.structured || null
+                if (!root.candidates.some(c => c.volume_guid === root.picked && !c.why_not))
+                    root.picked = ""
+            },
+            error: e => {
+                root.reading = false
+                root.readError = e
+            }
+        })
+    }
+
+    function add() {
+        if (picked === "" || adding)
+            return
+        problem = ""
+        const args = {kind: "drive", volume_guid: picked}
+        if (nameField.text.trim() !== "")
+            args.label = nameField.text
+        _call = CoreCall.call(core, "backup.destination_add", args, {
+            owner: root,
+            pending: p => {
+                if (p && typeof p.confirmation_id === "string")
+                    root.confirmationAsked(p.confirmation_id)
+            },
+            ok: r => {
+                root._call = null
+                const s = r.structured || {}
+                root.added(s.destination || null, s.recovery_sheet ? String(s.recovery_sheet.text) : "")
+            },
+            error: e => {
+                root._call = null
+                root.problem = Words.shown(root.core, e && e.message ? e.message : "The core didn't answer.", 400)
+            }
+        })
+    }
+
+    Text {
+        width: parent.width
+        text: "Add a backup drive"
+        textFormat: Text.PlainText
+        color: Theme.text
+        font.pixelSize: Theme.fontSize + 2
+        font.bold: true
+        Accessible.role: Accessible.Heading
+        Accessible.name: text
+    }
+
+    Text {
+        width: parent.width
+        text: "Pick a drive for your backups. LILITH keeps them in a folder named LILITH-Backups on it."
+        textFormat: Text.PlainText
+        color: Theme.text
+        font.pixelSize: Theme.fontSize
+        wrapMode: Text.Wrap
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
+    }
+
+    Text {
+        width: parent.width
+        visible: !!root.readError
+        text: root.readError ? Words.shown(root.core, root.readError.message || "", 400) : ""
+        textFormat: Text.PlainText
+        color: Theme.warning
+        font.pixelSize: Theme.fontSize
+        wrapMode: Text.Wrap
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
+    }
+
+    Repeater {
+        id: candidateRepeater
+        model: root.candidates
+        delegate: Column {
+            id: candidate
+            required property var modelData
+            readonly property bool usable: !modelData.why_not
+            readonly property string driveText: Words.candidateText(root.core, modelData)
+            readonly property string reasonText: Words.candidateReason(root.core, modelData)
+            readonly property alias pickButton: pickButton
+            readonly property alias driveLine: driveLine
+            readonly property alias reasonLine: reasonLine
+            width: root.width
+            spacing: 2
+
+            LButton {
+                id: pickButton
+                visible: candidate.usable
+                width: Math.min(implicitWidth, parent.width)
+                text: candidate.driveText
+                checkable: true
+                checked: root.picked === candidate.modelData.volume_guid
+                // Picked shows as the accent fill.
+                primary: checked
+                onClicked: {
+                    const guid = candidate.modelData.volume_guid
+                    root.picked = root.picked === guid ? "" : guid
+                    // The click toggled `checked` itself: the pick decides it again.
+                    checked = Qt.binding(() => root.picked === candidate.modelData.volume_guid)
+                }
+            }
+
+            Text {
+                id: driveLine
+                visible: !candidate.usable
+                width: parent.width
+                text: candidate.driveText
+                textFormat: Text.PlainText
+                color: Theme.textMuted
+                font.pixelSize: Theme.fontSize
+                wrapMode: Text.Wrap
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
+            }
+
+            Text {
+                id: reasonLine
+                visible: !candidate.usable
+                x: Theme.spacing
+                width: parent.width - x
+                text: candidate.reasonText
+                textFormat: Text.PlainText
+                color: Theme.warning
+                font.pixelSize: Theme.fontSize
+                wrapMode: Text.Wrap
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
+            }
+        }
+    }
+
+    Text {
+        width: parent.width
+        visible: !!root.answer && root.candidates.length === 0
+        text: "No other drive is connected. Connect an external drive, then press Look again."
+        textFormat: Text.PlainText
+        color: Theme.text
+        font.pixelSize: Theme.fontSize
+        wrapMode: Text.Wrap
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
+    }
+
+    Text {
+        text: "Name"
+        textFormat: Text.PlainText
+        color: Theme.textMuted
+        font.pixelSize: Theme.fontSize
+    }
+    LTextField {
+        id: nameField
+        width: Math.min(parent.width, 360)
+        label: "Name"
+        maximumLength: 64
+    }
+
+    Text {
+        id: problemText
+        width: parent.width
+        visible: text !== ""
+        text: root.problem
+        textFormat: Text.PlainText
+        color: Theme.warning
+        font.pixelSize: Theme.fontSize
+        wrapMode: Text.Wrap
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
+    }
+
+    Flow {
+        width: parent.width
+        spacing: Theme.spacing
+
+        LButton {
+            id: addButton
+            primary: true
+            text: "Add"
+            enabled: root.picked !== "" && !root.adding
+            onClicked: root.add()
+        }
+
+        LButton {
+            id: lookAgainButton
+            visible: (!!root.answer && root.candidates.length === 0) || !!root.readError
+            text: "Look again"
+            enabled: !root.reading
+            onClicked: root.read()
+        }
+
+        LButton {
+            id: backButton
+            text: "Back"
+            onClicked: root.back()
+        }
+    }
+}

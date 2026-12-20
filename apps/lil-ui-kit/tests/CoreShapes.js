@@ -942,3 +942,62 @@ function backupNoDestination() {
 function backupBusy() {
     return refusal("backup.busy", "A backup is already running. Wait for it to finish.")
 }
+
+// `backup.list`'s answer (backup_tools.rs ListResult): rows newest first, `next_cursor` left out on
+// the last page.
+function backupList(destination, rows, cursor) {
+    const s = {destination: destination, backups: rows}
+    if (cursor)
+        s.next_cursor = cursor
+    return tool(s)
+}
+
+// One backup of `backup.list` (backup_tools.rs BackupRow): no path.
+function backupRow(id, time, workspace, over) {
+    return Object.assign({id: id, time: time, workspace: workspace || null,
+                          tags: workspace ? ["manual", "ws-" + workspace] : ["manual"], files: 12, bytes: 4096},
+                         over || {})
+}
+
+// `backup.run`'s and `backup.restore`'s answer (backup_tools.rs RunSubmitted): the job's summary.
+function backupJobSubmitted(job) {
+    return tool({job: job})
+}
+
+// `job.wait`'s answer (job_tools.rs WaitResult).
+function jobWaited(job, done) {
+    return tool({job: job, done: done})
+}
+
+// A restore job's result (backup_tools.rs Restored), as a `ui:*` caller reads it.
+function restored(folder, over) {
+    return Object.assign({folder: folder, outcome: "ok", files: 3, bytes: 2048, verified: 2, mismatched: [],
+                          overlay: false}, over || {})
+}
+
+// The `job:<id>` topic's events (jobs/runner.rs): a status change with the job's summary, and
+// progress.
+function jobStatusEvent(job) {
+    return {kind: "status", job: job}
+}
+
+function jobProgress(value, max) {
+    return {kind: "progress", value: value, max: max}
+}
+
+// A restore's refusals in the core's words (backup/restore.rs, backup/run.rs).
+const restoreRefusals = {
+    notEmpty: ["params.invalid", "That folder isn't empty. Pick an empty or new folder."],
+    inside: ["params.invalid", "That folder is inside a workspace or LILITH's own folders. Pick a folder outside them."],
+    notAFolder: ["params.invalid", "That is a file, not a folder. Pick an empty or new folder."],
+    synced: ["backup.synced_folder", "That folder is synced by OneDrive. Pick a folder that isn't synced."],
+    noRoom: ["store.disk_full", "That drive has 1.5 GiB free and the restore needs about 2 GiB. Pick another folder."],
+    gone: ["params.invalid", "That backup isn't on Blue drive any more."],
+    notHeld: ["params.invalid", "That backup doesn't hold what you picked."],
+    busy: ["backup.busy", "A backup is running. Wait for it to finish, then restore."],
+}
+
+function restoreRefusal(which) {
+    const r = restoreRefusals[which]
+    return refusal(r[0], r[1])
+}

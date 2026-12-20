@@ -9,7 +9,10 @@
 // assets:", "Sealed versions:", "This asset holds N locked files:" in the warning colour, the core's
 // words), at most `factsShown` values, one per line and set apart as the arguments are, then "and N
 // more" (from the core's total where it gives one, else from the list's length). The paths come first,
-// under "It touches N paths:", each "<access>: <path>", in the same form.
+// under "It touches N paths:", each "<access>: <path>", in the same form. A backup drive's add or
+// remove (`backup.destination_add`, `backup.destination_remove`; Appendix L "The confirmations")
+// says first, from its facts, what it does: "Add <label> as a backup drive?" and its lines, or "Stop
+// backing up to <label>?" and its line, the label and the root set apart.
 // A row of the list may come cut (ARCH-025): arguments the core cut show as the text it sent with
 // "Cut: showing the first 4 KB of the request.", and a list it cut (`files`, the facts' `versions`)
 // ends with "and more" and says so. A row too large to list comes as a stub of its id and state
@@ -96,6 +99,33 @@ LCard {
         return rows
     }
 
+    // A backup drive's confirmation (Appendix L "The confirmations"; CORE-109), from its facts: what
+    // adding or removing it does, in words, the label and the root set apart. None for any other.
+    readonly property var backupLines: {
+        const f = view && !rowCut && view.facts ? view.facts : null
+        if (!f)
+            return []
+        const name = text => Words.isolate(_shown(text, 100))
+        if (view.tool === "backup.destination_add" && f.root !== undefined) {
+            const lines = ["Add " + name(f.label) + " as a backup drive?",
+                           "LILITH will make the folder LILITH-Backups on " + name(f.root) + " and keep encrypted backups "
+                           + "of this workspace, your settings and your local data there."]
+            if (f.new_password === true && f.sheet_to === "terminal")
+                lines.push("It will also make the backup password and show it once, as a recovery sheet, in the "
+                           + "terminal that asked: copy it and keep it safe.")
+            else if (f.new_password === true)
+                lines.push("It will also make the backup password and show it once, as a recovery sheet to print or "
+                           + "save, in the Backups panel.")
+            return lines.map(Words.ltr)
+        }
+        if (view.tool === "backup.destination_remove" && f.label !== undefined)
+            return ["Stop backing up to " + name(f.label) + "?",
+                    "LILITH forgets this drive. The backups already on it stay there and are not deleted. To use them "
+                    + "again, reconnect the drive with your recovery sheet: lil backup reconnect."].map(Words.ltr)
+        return []
+    }
+    readonly property alias backupItems: backupItems
+
     function _shown(text, max) {
         return ConfirmInput.shownLine(String(text), max)
     }
@@ -133,6 +163,24 @@ LCard {
             wrapMode: Text.Wrap
             Accessible.role: Accessible.StaticText
             Accessible.name: Words.spoken(text)
+        }
+
+        Repeater {
+            id: backupItems
+            model: root.backupLines
+            delegate: Text {
+                required property string modelData
+                required property int index
+                width: facts.width
+                text: modelData
+                textFormat: Text.PlainText
+                color: Theme.text
+                font.pixelSize: Theme.fontSize
+                font.bold: index === 0
+                wrapMode: Text.Wrap
+                Accessible.role: Accessible.StaticText
+                Accessible.name: Words.spoken(text)
+            }
         }
 
         Repeater {
