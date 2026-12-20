@@ -43,10 +43,11 @@ use std::time::Duration;
 use lil_platform::fs::{FileIdentity, Probe};
 use lil_platform::{Clock, Env, SystemClock};
 use lil_protocol::ErrorBody;
-use lil_protocol::codes::STORE_IO;
+use lil_protocol::codes::{self, STORE_IO};
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::events::{Op, PlacedSink};
 use crate::store::{ChangeSink, StoreEvent, WsPath, path_key};
 
 pub use query::{
@@ -439,7 +440,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Db {
-    fn start(mut conn: Connection, name: String) -> Result<Db, IndexError> {
+    fn start(
+        mut conn: Connection,
+        name: String,
+        sink: Arc<Mutex<PlacedSink>>,
+    ) -> Result<Db, IndexError> {
         let (jobs, mut inbox) = mpsc::channel::<Job>(QUEUE);
         let actor = std::thread::Builder::new()
             .name(name)
@@ -447,6 +452,12 @@ impl Db {
                 while let Some(job) = inbox.blocking_recv() {
                     if std::panic::catch_unwind(AssertUnwindSafe(|| job(&mut conn))).is_err() {
                         tracing::error!("the index actor panicked; the index is closed");
+                        let diagnostics = lock(&sink).clone();
+                        diagnostics.report(
+                            &codes::CORE_BUG, Op::of("index.actor"),
+                            "The index's database thread panicked, so the index is closed until the workspace opens again",
+                            serde_json::json!({"thread": "index"}),
+                        );
                         return;
                     }
                 }
@@ -546,6 +557,12 @@ pub struct Index {
     /// Given the manifests each reconcile or rebuild found new or changed (`set_manifest_hook`).
     manifest_hook: Mutex<Option<ManifestHook>>,
     closed: Arc<AtomicBool>,
+    /// Where the index reports its background failures (QA-106): the workspace's place once
+    /// [`Index::with_diagnostics`] sets it; the actor's thread shares it.
+    diagnostics: Arc<Mutex<PlacedSink>>,
+    /// Why a damaged `index.db` was removed and rebuilt at open, reported once the place is
+    /// set.
+    rebuilt_because: Option<String>,
 }
 
 /// Given, outside the scan lock, the manifests a reconcile or rebuild found new or changed:
@@ -573,7 +590,17 @@ impl Index {
     /// [`IndexError::Io`] or [`IndexError::Sql`] when the file can't be opened or created.
     pub fn open(path: &Path, root: &Path, probe: Arc<dyn Probe>) -> Result<Index, IndexError> {
         let (conn, fresh) = schema::open_file(path)?;
-        Index::start(conn, Some(path.to_path_buf()), fresh, root, probe)
+        let mut index = Index::start(
+            conn,
+            Some(path.to_path_buf()),
+            fresh != schema::Fresh::Kept,
+            root,
+            probe,
+        )?;
+        if let schema::Fresh::Damaged(why) = fresh {
+            index.rebuilt_because = Some(why);
+        }
+        Ok(index)
     }
 
     /// The same schema over SQLite `:memory:`, with no file at all: a read-only workspace's
@@ -603,7 +630,12 @@ impl Index {
         // A cold rebuild that never committed (the core stopped while it ran) is done again in
         // full: only a finished one writes `rebuilt`.
         let cold = cold || meta("rebuilt")?.is_none();
-        let db = Db::start(conn, format!("lil-index-{}", Env::workspace_hash(root)))?;
+        let diagnostics = Arc::new(Mutex::new(PlacedSink::default()));
+        let db = Db::start(
+            conn,
+            format!("lil-index-{}", Env::workspace_hash(root)),
+            diagnostics.clone(),
+        )?;
         Ok(Index {
             root: root.to_path_buf(),
             probe,
@@ -620,7 +652,42 @@ impl Index {
             invalid_logged: Mutex::new(HashSet::new()),
             manifest_hook: Mutex::new(None),
             closed: Arc::new(AtomicBool::new(false)),
+            diagnostics,
+            rebuilt_because: None,
         })
+    }
+
+    /// This index reporting its background failures at `diagnostics` (the workspace's place,
+    /// QA-106). A damaged `index.db` it rebuilt at open is reported now, as
+    /// `index.unavailable`.
+    #[must_use]
+    pub fn with_diagnostics(mut self, diagnostics: PlacedSink) -> Index {
+        if let Some(why) = self.rebuilt_because.take() {
+            diagnostics.report(
+                &codes::INDEX_UNAVAILABLE, Op::of("index.open"),
+                &format!("index.db was damaged, so it is removed and rebuilt from the workspace's files: {why}"),
+                serde_json::Value::Null,
+            );
+        } else if self.path.is_some() {
+            diagnostics.passed(&codes::INDEX_UNAVAILABLE, Op::of("index.open"));
+        }
+        *lock(&self.diagnostics) = diagnostics;
+        self
+    }
+
+    /// A good run of the index's operation `op` (QA-114): `index.unavailable` at its place is
+    /// passed, but only by an index over `index.db`. An in-memory index (a read-only
+    /// workspace's, or one standing in for an `index.db` that can't be opened) passes nothing:
+    /// its runs say nothing of `index.db`.
+    pub(crate) fn passed(&self, op: Op<'_>) {
+        if self.path.is_some() {
+            self.diagnostics().passed(&codes::INDEX_UNAVAILABLE, op);
+        }
+    }
+
+    /// Where the index reports its background failures ([`Index::with_diagnostics`]).
+    pub(crate) fn diagnostics(&self) -> PlacedSink {
+        lock(&self.diagnostics).clone()
     }
 
     /// This index with `clock` as the clock of its scan start times (the 2-second rule), which
@@ -680,15 +747,24 @@ impl Index {
         let index = self.clone();
         tokio::spawn(async move {
             match index.retry_first().await {
-                Ok(report) => tracing::info!(
-                    root = %index.root.display(),
-                    cold = index.cold,
-                    hashed = report.hashed,
-                    unchanged = report.unchanged,
-                    "the first reconcile finished"
-                ),
+                Ok(report) => {
+                    tracing::info!(
+                        root = %index.root.display(),
+                        cold = index.cold,
+                        hashed = report.hashed,
+                        unchanged = report.unchanged,
+                        "the first reconcile finished"
+                    );
+                    index.passed(Op::of("index.reconcile"));
+                }
                 Err(e) => {
-                    tracing::warn!(root = %index.root.display(), error = %e, "the first reconcile failed; the read tools answer store.io until one succeeds")
+                    tracing::warn!(root = %index.root.display(), error = %e, "the first reconcile failed; the read tools answer store.io until one succeeds");
+                    let diagnostics = index.diagnostics();
+                    diagnostics.report(
+                        &codes::INDEX_UNAVAILABLE, Op::of("index.reconcile"),
+                        &format!("The index's first scan of the workspace failed; it is tried again, and until then lists and searches answer with an error: {e}"),
+                        serde_json::Value::Null,
+                    );
                 }
             }
         });
@@ -1517,6 +1593,14 @@ impl ChangeSink for Index {
         Box::pin(async move {
             if let Err(e) = reconcile::apply_events(self, events).await {
                 tracing::warn!(error = %e, "the index missed store changes; the next reconcile catches up");
+                let diagnostics = self.diagnostics();
+                diagnostics.report(
+                    &codes::INDEX_UNAVAILABLE, Op::of("index.apply_store_events"),
+                    &format!("The index missed changes the suite made; lists may lag until its next scan catches up: {e}"),
+                    serde_json::Value::Null,
+                );
+            } else {
+                self.passed(Op::of("index.apply_store_events"));
             }
         })
     }

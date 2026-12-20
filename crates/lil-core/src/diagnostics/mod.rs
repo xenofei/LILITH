@@ -88,13 +88,15 @@ pub mod recent;
 pub mod store;
 pub mod tools;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use lil_platform::{Clock, Env};
-use lil_protocol::{CallerKind, CodeSpec, ErrorBody, EventParams, Outcome, ToolOutput, codes};
+use lil_protocol::{
+    CallerKind, CodeSpec, ErrorBody, EventParams, Outcome, ToolOutput, codes, codes_meta,
+};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -108,7 +110,7 @@ pub use findings::{
     Detail, Finding, GOOD_RUNS, Listed, MAX_LISTED, MAX_SHOWN_OCCURRENCES, OCCURRENCE_WINDOW,
     Occurrence, Refused, State, finding_id, finding_key,
 };
-use findings::{Effects, Findings, Kept};
+use findings::{Effects, Findings, Kept, claimed_entry};
 pub use fixes::{
     CoreRestart, Fix, FixAnswer, FixResult, FixRun, FixWork, Fixes, NotBuilt, Ran, Undo,
 };
@@ -123,7 +125,7 @@ pub use tools::register_diagnostics_tools;
 
 use crate::engines::tools::EnginesSlot;
 use crate::events::EventBus;
-use crate::events::{PlaceComponent, Reporter};
+use crate::events::{Op, PlaceComponent, Reporter};
 use crate::jobs::{
     JobCompletion, JobCtx, JobDone, JobFuture, is_cancelled, never_started, resolved_unknown,
 };
@@ -206,6 +208,12 @@ pub struct Diagnostics {
     /// Every finding (module docs). Its rows are written, and its events published, under
     /// this lock, so the store and the topic see its changes in order.
     findings: Mutex<Findings>,
+    /// The open findings that carry a claim, as their code, a line feed and their place (the
+    /// text their key hashes), each with the operation keys its claim holds, kept by every
+    /// change's rows ([`Diagnostics::apply`]). A background failure's pass looks here first,
+    /// without the findings' lock: unless its place has a claimed finding whose claim holds its
+    /// operation's key, it does nothing at all.
+    claimed: Mutex<HashMap<String, HashSet<String>>>,
     /// The snooze timer's wake-ups ([`snooze_timer`]).
     timer: Arc<Timer>,
     /// The checks, their last runs and their one-at-a-time lock ([`checks`]).
@@ -304,7 +312,9 @@ impl Diagnostics {
         sources: DiagnosticsSources,
         store: Store,
     ) -> Arc<Diagnostics> {
-        let findings = Mutex::new(Findings::load(store.findings()));
+        let findings = Findings::load(store.findings(), store.finding_keys());
+        let claimed = Mutex::new(findings.claimed());
+        let findings = Mutex::new(findings);
         let checks = checks::CheckBook::new(store.heartbeats());
         let fixes = fixes::FixBook::new(store.fix_runs());
         let diagnostics = Arc::new(Diagnostics {
@@ -316,6 +326,7 @@ impl Diagnostics {
             apps: Mutex::new(BTreeMap::new()),
             handed: Arc::new(Mutex::new(HashSet::new())),
             findings,
+            claimed,
             timer: Arc::new(Timer::default()),
             checks,
             fixes,
@@ -477,23 +488,36 @@ impl Diagnostics {
     /// for none), both redacted as a bundle's entries are before they are kept. It never
     /// waits on the store.
     pub fn report(&self, code: &CodeSpec, place: Place, message: &str, data: Value) {
+        self.occur(code, &place, None, message, &data);
+    }
+
+    /// [`Diagnostics::report`], met by the operation of key `op_key` (the route's reports).
+    fn occur(
+        &self,
+        code: &CodeSpec,
+        place: &Place,
+        op_key: Option<&str>,
+        message: &str,
+        data: &Value,
+    ) {
         let now_ms = store::ms(self.clock.utc_now());
         let now = self.clock.monotonic();
         // The redaction reads suite.toml and asks Windows for a short name: done before the
         // findings' lock is taken, and only when this report opens a row. Should another
         // report change the finding in between so that this one opens a row after all, it is
         // done under the lock instead.
-        let opens = lock(&self.findings).opens_row(code.code, &place, now);
-        let kept = opens.then(|| self.kept(message, &data));
+        let opens = lock(&self.findings).opens_row(code.code, place, now);
+        let kept = opens.then(|| self.kept(message, data));
         let limited = data.get("limited").and_then(Value::as_u64).unwrap_or(0);
         let mut findings = lock(&self.findings);
         let mut fx = Effects::default();
         findings.occur(
             code.code,
-            &place,
+            place,
+            op_key,
             now_ms,
             now,
-            || kept.unwrap_or_else(|| self.kept(message, &data)),
+            || kept.unwrap_or_else(|| self.kept(message, data)),
             limited,
             &mut fx,
         );
@@ -517,6 +541,19 @@ impl Diagnostics {
 
     /// Writes `fx`'s rows and publishes its events, in order; called under the findings' lock.
     fn apply(&self, fx: Effects) {
+        if !fx.claims.is_empty() {
+            let mut claimed = lock(&self.claimed);
+            for (entry, keys) in fx.claims {
+                match keys {
+                    Some(keys) => {
+                        claimed.insert(entry, keys);
+                    }
+                    None => {
+                        claimed.remove(&entry);
+                    }
+                }
+            }
+        }
         self.store.write(fx.rows);
         for event in fx.events {
             self.events.publish(DIAGNOSTICS_TOPIC, event);
@@ -634,10 +671,79 @@ impl Reporter for Diagnostics {
         code: &CodeSpec,
         component: PlaceComponent,
         subject: &str,
+        op: Op<'_>,
         message: &str,
         data: Value,
     ) {
-        Diagnostics::report(self, code, Place::new(component, subject), message, data);
+        let place = Place::new(component, subject);
+        self.occur(code, &place, Some(&op.key(subject)), message, &data);
+    }
+
+    /// A module's `passed` (QA-114). Which it is comes from the code's diagnostics metadata
+    /// (`codes_meta`), as no registry names yet the codes a detector or an alert's clear tests:
+    /// - a background failure (`background`, QA-106) is a module's own operation that failed,
+    ///   so its pass is a good run of that operation ([`Findings::good_run`]): it counts only
+    ///   for a claimed finding whose claim holds `op`'s key, verified once each key its claim
+    ///   holds has [`GOOD_RUNS`]; an unclaimed one is left as it is;
+    /// - any other code is reported only by something that tests its condition again, an
+    ///   alert's clear (`cap.alert`, `hardware.alert`) or a check (`check.<id>`), so its pass
+    ///   verifies at once ([`Findings::pass`]).
+    ///
+    /// No detector exists yet (plan DF Task 15). Three of their codes are background ones
+    /// (`engine.exited`, `log.capped`, `telemetry.memory_only`): a detector's pass of one must go
+    /// to [`Findings::pass`] directly, as a check's does, or this rule must learn the detector
+    /// registry.
+    ///
+    /// Every site that reports a background code passes it with the same operation each time
+    /// that operation succeeds (Appendix M), so the pass is cheap when its operation's key isn't
+    /// claimed there: it checks the claimed keys and returns, with no event, no store write, no
+    /// log line and no findings' lock.
+    fn pass(&self, code: &CodeSpec, component: PlaceComponent, subject: &str, op: Op<'_>) {
+        self.route_pass(code, component, subject, op, false);
+    }
+
+    /// [`Reporter::pass`] of an operation that runs once for good on its subject: for a
+    /// background failure, its key has all [`GOOD_RUNS`] at once ([`Findings::good_run`]).
+    fn settle(&self, code: &CodeSpec, component: PlaceComponent, subject: &str, op: Op<'_>) {
+        self.route_pass(code, component, subject, op, true);
+    }
+}
+
+impl Diagnostics {
+    /// The route's pass ([`Reporter::pass`]), `settled` or not.
+    fn route_pass(
+        &self,
+        code: &CodeSpec,
+        component: PlaceComponent,
+        subject: &str,
+        op: Op<'_>,
+        settled: bool,
+    ) {
+        if codes_meta::meta(code.code).is_some_and(|m| m.background) {
+            // Nothing claimed anywhere, the usual case: nothing to build.
+            if lock(&self.claimed).is_empty() {
+                return;
+            }
+            // The place and its entry are made before the claimed findings' lock is taken
+            // again, so a pass holds that lock only to look.
+            let place = Place::new(component, subject);
+            let entry = claimed_entry(code.code, &place.to_string());
+            let key = {
+                let claimed = lock(&self.claimed);
+                let Some(keys) = claimed.get(&entry) else {
+                    return;
+                };
+                let key = op.key(subject);
+                if !keys.contains(&key) {
+                    return;
+                }
+                key
+            };
+            self.change(|f, now_ms, fx| f.good_run(code.code, &place, &key, settled, now_ms, fx));
+        } else {
+            let place = Place::new(component, subject);
+            self.change(|f, now_ms, fx| f.pass(code.code, &place, now_ms, fx));
+        }
     }
 }
 

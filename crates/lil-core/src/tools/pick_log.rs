@@ -74,7 +74,7 @@ use serde_json::{Value, json};
 
 use super::registry::CallCtx;
 use super::services::Thumbnails;
-use crate::events::{CORE_PROCESS, PlaceComponent, PlacedSink};
+use crate::events::{CORE_PROCESS, Op, PlaceComponent, PlacedSink};
 use crate::graph::redirects::{MAX_HOPS, Name, Redirect, instant};
 use crate::pipeline::Chosen;
 
@@ -351,6 +351,7 @@ pub async fn log_pick(
         );
         return;
     }
+    diagnostics.passed(&codes::PICK_LOG_APPEND_FAILED, Op::of("pick_log.append"));
     let (Some(thumbs), Some((path, sha))) = (thumbs, thumb) else {
         return;
     };
@@ -368,6 +369,7 @@ fn report(ctx: &CallCtx, diagnostics: &PlacedSink, message: &str) {
     tracing::warn!(tool = %ctx.tool, trace_id = %ctx.trace_id, why = %message, "the pick log couldn't take a line");
     diagnostics.report(
         &codes::PICK_LOG_APPEND_FAILED,
+        Op::of("pick_log.append"),
         message,
         json!({"tool": ctx.tool}),
     );
@@ -390,10 +392,14 @@ async fn keep_recipe(local: &Path, hex: &str, body: &Value, diagnostics: &Placed
     })
     .await
     .unwrap_or_else(|e| Err(std::io::Error::other(format!("the write stopped: {e}"))));
+    if kept.is_ok() {
+        diagnostics.passed(&codes::CORE_UPKEEP_FAILED, Op::of("pick_log.keep_recipe"));
+    }
     if let Err(e) = kept {
         tracing::warn!(recipe = %hex, error = %e, "the pick log's recipe couldn't be kept");
         diagnostics.report(
             &codes::CORE_UPKEEP_FAILED,
+            Op::of("pick_log.keep_recipe"),
             &format!("The pick log's copy of a recipe couldn't be kept: {e}"),
             json!({"recipe": hex}),
         );
@@ -425,7 +431,7 @@ pub fn register_purge_hook(hub: &WorkspaceHub) {
                 .unwrap_or_else(|e| {
                     tracing::warn!(workspace = %store.root().display(), error = %e, "the redirects couldn't be read; only the pick log lines of a deleted asset's last name are cleaned up");
                     diagnostics.report(
-                        &codes::MANIFEST_NEEDS_REPAIR,
+                        &codes::MANIFEST_NEEDS_REPAIR, Op::of("pick_log.read_redirects"),
                         &format!("The list of renamed assets couldn't be read, so only the pick log copies under a deleted asset's last name are removed: {e}"),
                         json!({"file": crate::graph::redirects::REDIRECTS_YAML}),
                     );
@@ -455,14 +461,16 @@ async fn forget_pick_copies(
                 &asset.moved_utc,
                 &redirects,
             ) {
-                Ok(0) => {}
                 Ok(removed) => {
-                    tracing::info!(project = %asset.project, asset = %asset.asset_id, removed, "a deleted asset's pick log copies removed");
+                    if removed > 0 {
+                        tracing::info!(project = %asset.project, asset = %asset.asset_id, removed, "a deleted asset's pick log copies removed");
+                    }
+                    sink.passed(&codes::CORE_UPKEEP_FAILED, Op::of("pick_log.drop_asset"));
                 }
                 Err(e) => {
                     tracing::warn!(project = %asset.project, asset = %asset.asset_id, error = %e, "a deleted asset's pick log copies couldn't be removed");
                     sink.report(
-                        &codes::CORE_UPKEEP_FAILED,
+                        &codes::CORE_UPKEEP_FAILED, Op::of("pick_log.drop_asset"),
                         &format!("A deleted asset's pick log copies couldn't be removed: {e}"),
                         json!({"project": asset.project, "asset_id": asset.asset_id}),
                     );
@@ -478,6 +486,7 @@ async fn forget_pick_copies(
             &codes::CORE_BUG,
             PlaceComponent::Process,
             CORE_PROCESS,
+            Op::of("pick_log.cleanup"),
             &format!("The pick log clean-up stopped: {e}"),
             Value::Null,
         );
@@ -618,10 +627,14 @@ async fn copy_thumb(
     })
     .await
     .unwrap_or_else(|e| Err(std::io::Error::other(format!("the copy stopped: {e}"))));
+    if copied.is_ok() {
+        diagnostics.passed(&codes::CORE_UPKEEP_FAILED, Op::of("pick_log.keep_thumb"));
+    }
     if let Err(e) = copied {
         tracing::warn!(path = %path, error = %e, "the pick log's thumbnail couldn't be kept");
         diagnostics.report(
             &codes::CORE_UPKEEP_FAILED,
+            Op::of("pick_log.keep_thumb"),
             &format!("The pick log's copy of a thumbnail couldn't be kept: {e}"),
             json!({"path": path.as_str()}),
         );

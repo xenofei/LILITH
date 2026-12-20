@@ -58,19 +58,17 @@ reason = "not an event: the kind of the alert object inside a telemetry alert ev
 #   (`crates/lil-core/tests/failure_modes.toml`) forces.
 # Every code has an explanation page, so `explanations.toml` has no row. Every code is defined in
 # `codes.rs`, and a file has one row per check, so its row names plan DF, whose Tasks 10 to 30
-# make 34 of its codes; the other 6 come with later plans. Its reason names every code it lets
+# make 27 of its codes; the other 6 come with later plans. Its reason names every code it lets
 # through with its task or plan, and the test holds the reason to exactly those codes: a task that
 # adds a test making a code lowers the count and takes the code out of the reason.
 
 [[allow]]
 check = "error-catalogue"
 file = "crates/lil-protocol/src/codes.rs"
-count = 40
+count = 33
 plan = "plan DF"
 reason = '''
 codes no test makes yet, each named by the task or plan that first returns it:
-plan DF Task 10: index.unavailable, watch.lost, watch.rescan_failed, inbox.watch_failed,
-thumbs.failed, cap.alert, hardware.alert;
 plan DF Task 13: check.git.repository, check.git.core_longpaths,
 check.git.lfs_setlockablereadonly, check.git.core_autocrlf, check.gitattributes.entries,
 check.lfs.baseline, check.git.pre_commit, check.git.plain_binaries, check.sealed.readonly,
@@ -95,12 +93,10 @@ engine.claude_code.not_signed_in, quota.plan_limit
 [[allow]]
 check = "failure-mode"
 file = "crates/lil-core/tests/failure_modes.toml"
-count = 9
+count = 3
 plan = "plan DF"
 reason = '''
 background codes without a failure mode yet, each named by the task that adds its row:
-plan DF Task 10: index.unavailable, watch.lost, watch.rescan_failed, inbox.watch_failed,
-usage.pending, thumbs.failed;
 plan DF Task 15: engine.exited, telemetry.memory_only, log.capped
 '''
 
@@ -161,9 +157,9 @@ reason = "plan 6a: 3 (ComfyUI engine work)"
 [[allow]]
 check = "background-warning"
 file = "crates/lil-core/src/engines/comfyui/supervisor.rs"
-count = 12
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 1 (1 usage.pending); plan DF Task 15: 1 (1 engine.exited); plan 6a: 10 (ComfyUI engine work)"
+count = 11
+plan = "plan DF Task 15"
+reason = "plan DF Task 15: 1 (1 engine.exited); plan 6a: 10 (ComfyUI engine work)"
 
 [[allow]]
 check = "background-warning"
@@ -188,13 +184,6 @@ reason = "plan DF Task 18: 1"
 
 [[allow]]
 check = "background-warning"
-file = "crates/lil-core/src/inbox/entry.rs"
-count = 5
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 5 (5 without a code yet)"
-
-[[allow]]
-check = "background-warning"
 file = "crates/lil-core/src/inbox/tools.rs"
 count = 1
 plan = "none"
@@ -202,73 +191,10 @@ reason = "not an event: answered 1 (in an ok result's warnings 1)"
 
 [[allow]]
 check = "background-warning"
-file = "crates/lil-core/src/inbox/watch.rs"
-count = 4
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 4 (1 inbox.watch_failed, 3 without a code yet)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-core/src/index/mod.rs"
-count = 3
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 3 (2 index.unavailable, 1 without a code yet)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-core/src/index/reconcile.rs"
-count = 8
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 8 (8 without a code yet)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-core/src/index/schema.rs"
-count = 1
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 1 (1 index.unavailable)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-core/src/interchange/handlers.rs"
-count = 3
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 3 (3 without a code yet)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-core/src/interchange/notify.rs"
-count = 7
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 7 (7 without a code yet)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-core/src/interchange/thumbs/service.rs"
-count = 11
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 11 (8 thumbs.failed, 3 without a code yet)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-core/src/jobs/estimate.rs"
-count = 1
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 1 (1 without a code yet)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-core/src/jobs/record.rs"
-count = 1
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 1 (1 without a code yet)"
-
-[[allow]]
-check = "background-warning"
 file = "crates/lil-core/src/jobs/runner.rs"
-count = 13
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 11 (11 without a code yet); plan DF Task 15: 1; not an event: answered 1 (in the job's own error 1)"
+count = 2
+plan = "plan DF Task 15"
+reason = "plan DF Task 15: 1 (1 job.held); not an event: answered 1 (in the job's own error 1)"
 
 [[allow]]
 check = "background-warning"
@@ -279,52 +205,17 @@ reason = "not an event: answered 1 (by the process's exit code 1)"
 
 [[allow]]
 check = "background-warning"
-file = "crates/lil-core/src/meter/caps.rs"
-count = 8
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 8 (8 without a code yet)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-core/src/meter/caps_settings.rs"
-count = 5
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 5 (5 without a code yet)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-core/src/meter/mod.rs"
-count = 17
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 17 (7 usage.pending, 10 without a code yet)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-core/src/meter/stage.rs"
-count = 2
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 2 (1 usage.pending, 1 without a code yet)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-core/src/meter/summary.rs"
-count = 3
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 3 (3 without a code yet)"
-
-[[allow]]
-check = "background-warning"
 file = "crates/lil-core/src/pipeline/collections.rs"
-count = 6
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 2 (2 without a code yet); not an event: answered 4 (in an ok result's warnings 4)"
+count = 4
+plan = "none"
+reason = "not an event: answered 4 (in an ok result's warnings 4)"
 
 [[allow]]
 check = "background-warning"
 file = "crates/lil-core/src/pipeline/record.rs"
-count = 7
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 1 (1 without a code yet); not an event: answered 6 (in an ok result's warnings 6)"
+count = 6
+plan = "none"
+reason = "not an event: answered 6 (in an ok result's warnings 6)"
 
 [[allow]]
 check = "background-warning"
@@ -350,30 +241,9 @@ reason = "not an event: answered 6 (through a helper or a non-Err value 6)"
 [[allow]]
 check = "background-warning"
 file = "crates/lil-core/src/telemetry/db.rs"
-count = 2
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 1 (1 without a code yet); plan DF Task 15: 1 (1 telemetry.memory_only)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-core/src/telemetry/mod.rs"
-count = 8
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 8 (8 without a code yet)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-core/src/telemetry/profile.rs"
-count = 2
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 2 (2 without a code yet)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-core/src/telemetry/sampler.rs"
-count = 3
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 3 (3 without a code yet)"
+count = 1
+plan = "plan DF Task 15"
+reason = "plan DF Task 15: 1 (1 telemetry.memory_only)"
 
 [[allow]]
 check = "background-warning"
@@ -423,13 +293,6 @@ file = "crates/lil-core/src/transport/mod.rs"
 count = 2
 plan = "none"
 reason = "not an event: answered 2 (through a helper or a non-Err value 1, by the process's exit code 1)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-core/src/watch/mod.rs"
-count = 14
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 14 (3 watch.lost, 1 watch.rescan_failed, 10 without a code yet)"
 
 [[allow]]
 check = "background-warning"

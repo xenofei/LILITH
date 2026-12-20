@@ -66,15 +66,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use lil_protocol::ErrorBody;
 use lil_protocol::codes::{
-    ASSET_TRASHED, ASSET_UNKNOWN, COLLECTION_NAME_TAKEN, COLLECTION_UNKNOWN, PARAMS_INVALID,
+    self, ASSET_TRASHED, ASSET_UNKNOWN, COLLECTION_NAME_TAKEN, COLLECTION_UNKNOWN, PARAMS_INVALID,
     REF_REDIRECT_BROKEN, TRASH_RESTORE_CONFLICT,
 };
 use lil_schema::workspace_yaml::read_yaml_mapping;
 use lil_schema::{YamlEdit, YamlValue, yaml_edit};
 use schemars::JsonSchema;
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
+use crate::events::Op;
 use crate::projects::Resolver;
 use crate::projects::redirects::parse_name;
 use crate::store::trash::parse_rfc3339;
@@ -500,6 +501,17 @@ async fn drop_copy(store: &Store, copy: &TrashCopy) {
             .await
     {
         tracing::warn!(entry = %copy.record.entry_id, error = %e, "a refused replace's trash entry stays");
+        let diagnostics = store.diagnostics();
+        diagnostics.report(
+            &codes::CORE_UPKEEP_FAILED, Op::of("collections.drop_trash_copy"),
+            &format!("The trash copy a refused collection change made could not be dropped; it stays in the trash until the trash is emptied: {e}"),
+            json!({"entry": copy.record.entry_id}),
+        );
+    } else if copy.made_now {
+        store.diagnostics().passed(
+            &codes::CORE_UPKEEP_FAILED,
+            Op::of("collections.drop_trash_copy"),
+        );
     }
 }
 
@@ -810,11 +822,25 @@ pub async fn delete(
     // (or the edit itself refused it).
     match read_collections(store).await {
         Ok(now) if now.iter().any(|c| c.id == id) => {
-            if made_now
-                && (refused.load(Ordering::SeqCst) || now.contains(&entry))
-                && let Err(dropped) = store.trash_drop_merged(&record.entry_id, &sha256).await
-            {
+            let dropped = if made_now && (refused.load(Ordering::SeqCst) || now.contains(&entry)) {
+                Some(store.trash_drop_merged(&record.entry_id, &sha256).await)
+            } else {
+                None
+            };
+            if let Some(Ok(_)) = dropped {
+                store.diagnostics().passed(
+                    &codes::CORE_UPKEEP_FAILED,
+                    Op::of("collections.drop_trash_copy"),
+                );
+            }
+            if let Some(Err(dropped)) = dropped {
                 tracing::warn!(entry = %record.entry_id, error = %dropped, "a refused delete's trash entry stays");
+                let diagnostics = store.diagnostics();
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED, Op::of("collections.drop_trash_copy"),
+                    &format!("The trash copy a refused collection delete made could not be dropped; it stays in the trash until the trash is emptied: {dropped}"),
+                    json!({"entry": record.entry_id}),
+                );
             }
             Err(error(e))
         }

@@ -39,7 +39,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::events::PlacedSink;
+use crate::events::{Op, PlacedSink};
 use crate::store::{Expect, Personal, Store, StoreError, Writer, WsPath, list_files};
 use crate::tools::{CallCtx, ResourceIds};
 
@@ -554,12 +554,21 @@ impl Resources {
                 .filter(|k| kind.is_none_or(|want| want == **k))
             {
                 let ids = match place.ids(kind).await {
-                    Ok(ids) => ids,
+                    Ok(ids) => {
+                        // Each folder and file is its own place's subject, so a pass is a good
+                        // run of reading that one (QA-114).
+                        place
+                            .diagnostics()
+                            .file(kind)
+                            .passed(&codes::STORE_FILE_UNUSABLE, Op::of("resources.list_folder"));
+                        ids
+                    }
                     Err(e @ StoreError::PathInvalid { .. }) => {
                         tracing::warn!(error = %e, "a linked resource folder is left out of the list");
-                        let diagnostics = place.diagnostics();
+                        let diagnostics = place.diagnostics().file(kind);
                         diagnostics.report(
                             &codes::STORE_FILE_UNUSABLE,
+                            Op::of("resources.list_folder"),
                             &format!("A resource folder that is a link is left out of the resource list: {e}"),
                             json!({"resource_kind": kind}),
                         );
@@ -574,18 +583,25 @@ impl Resources {
                         continue;
                     };
                     match parse(&rel, &bytes) {
-                        Ok(r) => found.push(ResourceSummary {
-                            kind: (*kind).to_string(),
-                            id,
-                            name: r.name,
-                            scope,
-                            updated: r.updated,
-                        }),
+                        Ok(r) => {
+                            place
+                                .diagnostics()
+                                .file(rel.as_str())
+                                .passed(&codes::STORE_FILE_UNUSABLE, Op::of("resources.read"));
+                            found.push(ResourceSummary {
+                                kind: (*kind).to_string(),
+                                id,
+                                name: r.name,
+                                scope,
+                                updated: r.updated,
+                            });
+                        }
                         Err(e) => {
                             tracing::warn!(error = %e, "a file in the resource folder is left out of the list");
-                            let diagnostics = place.diagnostics();
+                            let diagnostics = place.diagnostics().file(rel.as_str());
                             diagnostics.report(
                                 &codes::STORE_FILE_UNUSABLE,
+                                Op::of("resources.read"),
                                 &format!("A resource file doesn't parse, so it is left out of the resource list: {e}"),
                                 json!({"resource_kind": kind, "id": id}),
                             );
@@ -726,7 +742,15 @@ pub fn spawn_personal_maintenance(personal: Arc<Personal>) {
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticks.tick().await;
-            match personal.maintain().await {
+            // An entry the pass couldn't handle is reported and skipped by its own step, which
+            // passes its own operation when it succeeds; this passes the pass as a whole.
+            let maintained = personal.maintain().await;
+            if maintained.is_ok() {
+                personal
+                    .diagnostics()
+                    .passed(&codes::CORE_UPKEEP_FAILED, Op::of("personal.maintain"));
+            }
+            match maintained {
                 Ok(purged) if !purged.is_empty() => {
                     tracing::info!(?purged, "personal trash maintenance");
                 }
@@ -736,6 +760,7 @@ pub fn spawn_personal_maintenance(personal: Arc<Personal>) {
                     let diagnostics = personal.diagnostics();
                     diagnostics.report(
                         &codes::CORE_UPKEEP_FAILED,
+                        Op::of("personal.maintain"),
                         &format!("The daily upkeep of the personal resources' trash stopped; it runs again later: {e}"),
                         serde_json::Value::Null,
                     );

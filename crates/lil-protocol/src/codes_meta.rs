@@ -94,8 +94,9 @@ const BACKGROUND: CodeMeta = CodeMeta {
 /// A background failure (QA-106) the suite doesn't recover from by itself, so it needs you: an
 /// engine that exited (QA-115's example of a finding that causes others), a folder watch lost or
 /// a rescan failed (both last until the workspace is opened again), hardware readings kept in
-/// memory or reserved spending left unsettled (both until the core restarts), a file the suite
-/// can't use or a sealed file left unprotected (until it is mended), keep-awake refused.
+/// memory or reserved spending left unsettled (both until the core restarts), a change the core
+/// couldn't write down (settled at the next start, or lost), a file the suite can't use or a
+/// sealed file left unprotected (until it is mended), keep-awake refused.
 const BACKGROUND_NEEDS_YOU: CodeMeta = CodeMeta {
     needs_you: true,
     ..BACKGROUND
@@ -225,6 +226,9 @@ pub const META: &[(&CodeSpec, CodeMeta)] = &[
         BACKGROUND_NEEDS_YOU.with_fixes(&[FixId::RestartCore]),
     ),
     (&c::DESKTOP_KEEP_AWAKE_FAILED, BACKGROUND_NEEDS_YOU),
+    // No fix: the next start settles what stays held anyway, and a lost record isn't written
+    // later, so a restart only costs what is running.
+    (&c::CORE_RECORD_FAILED, BACKGROUND_NEEDS_YOU),
     (&c::LOG_CAPPED, BACKGROUND),
     (&c::ENGINE_EXITED, BACKGROUND_NEEDS_YOU),
     (&c::DISK_FILLING, IMMINENT_LOSS),

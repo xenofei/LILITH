@@ -409,6 +409,11 @@ pub const DESKTOP_KEEP_AWAKE_FAILED: CodeSpec = spec(
     R::Never,
     false,
 );
+/// Background failure (QA-106): the core couldn't write down something it keeps track of in
+/// the background (a job's new state, a usage line, hardware readings, spending set aside for a
+/// call or job), so Jobs, Usage, the Hardware panel or the caps may show an old or incomplete
+/// state. What stays held is settled at the next start; a lost record isn't written later.
+pub const CORE_RECORD_FAILED: CodeSpec = spec("core.record_failed", C::Transient, R::Never, false);
 /// Background failure (QA-106): a process wrote its `log_capped` line today (ARCH-117).
 pub const LOG_CAPPED: CodeSpec = spec("log.capped", C::Transient, R::Never, false);
 /// Background failure (QA-106): an engine exited when the suite didn't stop it (QA-109).
@@ -593,6 +598,7 @@ pub const ALL: &[&CodeSpec] = &[
     &STORE_SEAL_FAILED,
     &CAP_RESERVATIONS_HELD,
     &DESKTOP_KEEP_AWAKE_FAILED,
+    &CORE_RECORD_FAILED,
     &LOG_CAPPED,
     &ENGINE_EXITED,
     &DISK_FILLING,
@@ -887,6 +893,7 @@ mod tests {
             R::Never,
             false,
         ),
+        ("core.record_failed", C::Transient, R::Never, false),
         ("log.capped", C::Transient, R::Never, false),
         ("engine.exited", C::ExternalDown, R::Never, false),
         ("disk.filling", C::UserFixable, R::Never, false),
@@ -955,7 +962,7 @@ mod tests {
 
     #[test] // spec: QA-003, QA-004, QA-005
     fn code_specs_follow_the_table() {
-        assert_eq!(TABLE.len(), 129);
+        assert_eq!(TABLE.len(), 130);
         assert_eq!(ALL.len(), TABLE.len());
         for (spec, (code, category, retry, provisional)) in ALL.iter().zip(TABLE) {
             assert_eq!(spec.code, *code);

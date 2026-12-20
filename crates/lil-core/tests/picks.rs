@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lil_core::events::{EventBus, PlaceComponent, Reporter};
+use lil_core::events::{EventBus, Op, PlaceComponent, Reporter};
 use lil_core::interchange::thumbs::{ThumbOptions, ThumbService};
 use lil_core::projects::Redirect;
 use lil_core::session::Session;
@@ -180,6 +180,7 @@ impl Reporter for Reports {
         code: &CodeSpec,
         component: PlaceComponent,
         subject: &str,
+        _op: Op<'_>,
         _message: &str,
         data: Value,
     ) {
@@ -189,6 +190,8 @@ impl Reporter for Reports {
             data,
         ));
     }
+
+    fn pass(&self, _code: &CodeSpec, _component: PlaceComponent, _subject: &str, _op: Op<'_>) {}
 }
 
 /// An in-process core's dispatcher over a copy of the fixture workspace.

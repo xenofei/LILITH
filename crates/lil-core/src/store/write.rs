@@ -53,7 +53,7 @@ use super::failpoints::FailPoints;
 use super::fsops;
 use super::git_gate::{GIT_WAIT, GitGate};
 use super::paths::{Writer, WsPath, instruction_on_disk, long_rel, reserved_on_disk, writable};
-use crate::events::PlacedSink;
+use crate::events::{Op, PlacedSink};
 
 /// The first pause of a retry.
 pub const RETRY_FIRST: Duration = Duration::from_millis(10);
@@ -797,6 +797,14 @@ where
 /// so `n + 1` (the second backup) never collides with another write's `n`.
 static NEXT_N: AtomicU64 = AtomicU64::new(1);
 
+/// A write's removal of its own temp file, keyed on the temp file's path (QA-114): each write's
+/// temp is its own, so one that stays is removed, and its key settled, only by recovery
+/// (`recover.remove_temp`).
+const REMOVE_TEMP: &str = "write.remove_temp";
+/// A write's clearing of its target's pending row, keyed on the target's path (QA-114);
+/// recovery's resolution of the row (`recover.resolve_row`) settles it.
+const CLEAR_PENDING: &str = "write.clear_pending";
+
 /// The names beside one target for one write.
 #[derive(Debug, Clone)]
 struct Names {
@@ -1190,11 +1198,17 @@ impl Store {
         self.diagnostics = diagnostics;
         if let Some(problem) = self.git_gate.problem() {
             tracing::warn!(workspace = %self.root.display(), problem, "git is watched at .git");
-            self.diagnostics.report(
+            let diagnostics = self.diagnostics.file(".git");
+            diagnostics.report(
                 &codes::STORE_FILE_UNUSABLE,
+                Op::of("store.watch_git"),
                 &format!("{problem}; git is watched at .git instead"),
                 json!({"file": ".git"}),
             );
+        } else {
+            self.diagnostics
+                .file(".git")
+                .passed(&codes::STORE_FILE_UNUSABLE, Op::of("store.watch_git"));
         }
         self
     }
@@ -1457,20 +1471,31 @@ impl Store {
     /// Ends a failed write before the target changed: the temp file is removed and the pending
     /// row cleared.
     async fn abandon(&self, rel: &WsPath, names: &Names) {
-        if let Err(e) = self.remove(&names.temp).await {
+        let done = self.remove(&names.temp).await;
+        let temp = self.rel_of(&names.temp);
+        let op = Op::new(REMOVE_TEMP, temp.as_str());
+        if done.is_ok() {
+            self.diagnostics.passed(&codes::CORE_UPKEEP_FAILED, op);
+        }
+        if let Err(e) = done {
             tracing::warn!(path = %rel, error = %e, "a temp file could not be removed");
             let diagnostics = &self.diagnostics;
             diagnostics.report(
-                &codes::CORE_UPKEEP_FAILED,
+                &codes::CORE_UPKEEP_FAILED, op,
                 &format!("A temporary file of a failed write could not be removed; recovery removes it later: {e}"),
                 json!({"path": rel.as_str()}),
             );
         }
-        if let Err(e) = self.state.finish_pending(rel.as_str(), None).await {
+        let done = self.state.finish_pending(rel.as_str(), None).await;
+        let op = Op::new(CLEAR_PENDING, rel.as_str());
+        if done.is_ok() {
+            self.diagnostics.passed(&codes::CORE_UPKEEP_FAILED, op);
+        }
+        if let Err(e) = done {
             tracing::warn!(path = %rel, error = %e, "a pending row could not be cleared");
             let diagnostics = &self.diagnostics;
             diagnostics.report(
-                &codes::CORE_UPKEEP_FAILED,
+                &codes::CORE_UPKEEP_FAILED, op,
                 &format!("The record of a write in progress could not be cleared; the next recovery clears it: {e}"),
                 json!({"path": rel.as_str()}),
             );
@@ -1482,11 +1507,17 @@ impl Store {
     /// path, or `recover()`). Returns the call's error, which names the backup when one holds
     /// the earlier content.
     async fn stop(&self, rel: &WsPath, names: &Names, error: StoreError) -> StoreError {
-        if let Err(e) = self.remove(&names.temp).await {
+        let done = self.remove(&names.temp).await;
+        let temp = self.rel_of(&names.temp);
+        let op = Op::new(REMOVE_TEMP, temp.as_str());
+        if done.is_ok() {
+            self.diagnostics.passed(&codes::CORE_UPKEEP_FAILED, op);
+        }
+        if let Err(e) = done {
             tracing::warn!(path = %rel, error = %e, "a temp file could not be removed");
             let diagnostics = &self.diagnostics;
             diagnostics.report(
-                &codes::CORE_UPKEEP_FAILED,
+                &codes::CORE_UPKEEP_FAILED, op,
                 &format!("A temporary file of a failed write could not be removed; recovery removes it later: {e}"),
                 json!({"path": rel.as_str()}),
             );
@@ -2179,6 +2210,7 @@ impl Store {
             let diagnostics = &self.diagnostics;
             diagnostics.report(
                 &codes::MANIFEST_NEEDS_REPAIR,
+                Op::of("write.read_locks"),
                 "A manifest doesn't parse, so the files it locks aren't known.",
                 json!({"manifest": manifest.as_str()}),
             );
@@ -2581,11 +2613,16 @@ impl Store {
                     match self.move_aside(&names.b1, &names.dir, &names.name).await {
                         Ok(kept) => {
                             tracing::info!(path = %rel, kept = %kept, "an outside file took the target name; the old content was set aside");
-                            if let Err(e) = self.state.finish_pending(rel.as_str(), None).await {
+                            let done = self.state.finish_pending(rel.as_str(), None).await;
+                            let op = Op::new(CLEAR_PENDING, rel.as_str());
+                            if done.is_ok() {
+                                self.diagnostics.passed(&codes::CORE_UPKEEP_FAILED, op);
+                            }
+                            if let Err(e) = done {
                                 tracing::warn!(path = %rel, error = %e, "a pending row could not be cleared");
                                 let diagnostics = &self.diagnostics;
                                 diagnostics.report(
-                                    &codes::CORE_UPKEEP_FAILED,
+                                    &codes::CORE_UPKEEP_FAILED, op,
                                     &format!("The record of a write in progress could not be cleared; the next recovery clears it: {e}"),
                                     json!({"path": rel.as_str()}),
                                 );
@@ -2791,11 +2828,16 @@ impl Store {
                 return StoreError::held_backup(rel, self.rel_of(&names.b2));
             }
         };
-        if let Err(e) = self.state.finish_pending(rel.as_str(), None).await {
+        let done = self.state.finish_pending(rel.as_str(), None).await;
+        let op = Op::new(CLEAR_PENDING, rel.as_str());
+        if done.is_ok() {
+            self.diagnostics.passed(&codes::CORE_UPKEEP_FAILED, op);
+        }
+        if let Err(e) = done {
             tracing::warn!(path = %rel, error = %e, "a pending row could not be cleared");
             let diagnostics = &self.diagnostics;
             diagnostics.report(
-                &codes::CORE_UPKEEP_FAILED,
+                &codes::CORE_UPKEEP_FAILED, op,
                 &format!("The record of a write in progress could not be cleared; the next recovery clears it: {e}"),
                 json!({"path": rel.as_str()}),
             );
@@ -2842,12 +2884,16 @@ impl Store {
         } = blocking(move || scan_leftovers(&root, probe.as_ref()))
             .await
             .map_err(|e| StoreError::io(&root_rel, &e))?;
-        if !unlisted.is_empty() {
+        if unlisted.is_empty() {
+            self.diagnostics
+                .passed(&codes::CORE_UPKEEP_FAILED, Op::of("recover.list"));
+        } else {
             report.unlisted = unlisted.iter().map(|(dir, _)| self.rel_of(dir)).collect();
             tracing::warn!(?unlisted, "recovery can't list some folders");
             let diagnostics = &self.diagnostics;
             diagnostics.report(
                 &codes::CORE_UPKEEP_FAILED,
+                Op::of("recover.list"),
                 &format!(
                     "Recovery couldn't list {} folder(s), so what they hold is recovered at a later open: {}",
                     unlisted.len(),
@@ -2866,14 +2912,25 @@ impl Store {
             if blocking(move || Ok(pid_alive(pid))).await.unwrap_or(true) {
                 continue;
             }
+            let rel = self.rel_of(&temp.path);
+            // Once removed, a temp file is gone for good: its one removal settles it, and the
+            // failed write's removal of it too.
+            let op = Op::new("recover.remove_temp", rel.as_str());
             match self.remove(&temp.path).await {
-                Ok(()) => report.temps_removed.push(self.rel_of(&temp.path)),
+                Ok(()) => {
+                    self.diagnostics.settled(&codes::CORE_UPKEEP_FAILED, op);
+                    self.diagnostics.settled(
+                        &codes::CORE_UPKEEP_FAILED,
+                        Op::new(REMOVE_TEMP, rel.as_str()),
+                    );
+                    report.temps_removed.push(rel);
+                }
                 Err(e) => {
-                    let rel = self.rel_of(&temp.path);
                     tracing::warn!(path = %rel, error = %e, "a stale temp file stays");
                     let diagnostics = &self.diagnostics;
                     diagnostics.report(
                         &codes::CORE_UPKEEP_FAILED,
+                        op,
                         &format!("A stale temporary file couldn't be removed; the next open tries again: {e}"),
                         json!({"path": rel.as_str()}),
                     );
@@ -2904,13 +2961,23 @@ impl Store {
             else {
                 continue;
             };
+            // Once resolved, the row is gone for good: its one resolution settles it.
+            let op = Op::new("recover.resolve_row", rel.as_str());
             if let Err(e) = self.resolve_row(&row, &mut report).await {
                 tracing::warn!(path = %rel, error = %e, "a pending replace stays for the next open");
                 let diagnostics = &self.diagnostics;
                 diagnostics.report(
                     &codes::CORE_UPKEEP_FAILED,
+                    op,
                     &format!("A write that was stopped couldn't be resolved; it stays for the next open: {e}"),
                     json!({"path": rel.as_str()}),
+                );
+            } else {
+                // Resolved, the row is cleared: the write's clearing of it is settled too.
+                self.diagnostics.settled(&codes::CORE_UPKEEP_FAILED, op);
+                self.diagnostics.settled(
+                    &codes::CORE_UPKEEP_FAILED,
+                    Op::new(CLEAR_PENDING, rel.as_str()),
                 );
             }
         }
@@ -2935,6 +3002,8 @@ impl Store {
                 continue;
             }
             let _held = self.lock_path(&rel).await;
+            // Once resolved, the backup is gone for good: its one resolution settles it.
+            let op = Op::new("recover.resolve_backup", rel.as_str());
             if let Err(e) = self
                 .resolve_loose_backup(&backup.path, &target, &dir, &backup.target, &mut report)
                 .await
@@ -2943,9 +3012,12 @@ impl Store {
                 let diagnostics = &self.diagnostics;
                 diagnostics.report(
                     &codes::CORE_UPKEEP_FAILED,
+                    op,
                     &format!("A backup left by a stopped write couldn't be resolved; it stays for the next open: {e}"),
                     json!({"path": rel.as_str()}),
                 );
+            } else {
+                self.diagnostics.settled(&codes::CORE_UPKEEP_FAILED, op);
             }
         }
 
@@ -2976,12 +3048,17 @@ impl Store {
             Err(e) => Err(e.to_string()),
         };
         match put_back {
-            Ok(put_back) => report.put_back = put_back,
+            Ok(put_back) => {
+                self.diagnostics
+                    .passed(&codes::CORE_UPKEEP_FAILED, Op::of("recover.put_back"));
+                report.put_back = put_back;
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "the orphans can't be listed; none is put back at this open");
                 let diagnostics = &self.diagnostics;
                 diagnostics.report(
                     &codes::CORE_UPKEEP_FAILED,
+                    Op::of("recover.put_back"),
                     &format!(
                         "The orphans couldn't be listed, so none was put back at this open: {e}"
                     ),

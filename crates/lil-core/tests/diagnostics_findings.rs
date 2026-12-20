@@ -16,7 +16,9 @@ use lil_core::diagnostics::{
     Component, DIAGNOSTICS_TOPIC, Diagnostics, DiagnosticsSources, OCCURRENCE_WINDOW, Place,
     Refused, STORE_FILE, State, Store, finding_key,
 };
-use lil_core::events::{CORE_PROCESS, EventBus, EventSink, FailureLatch, PlaceComponent, Reporter};
+use lil_core::events::{
+    CORE_PROCESS, EventBus, EventSink, FailureLatch, Op, PlaceComponent, Reporter,
+};
 use lil_core::store::personal::Personal;
 use lil_platform::fs::{Probe, SystemProbe};
 use lil_platform::{Clock, IdSource, SystemClock};
@@ -762,7 +764,7 @@ async fn a_store_report_through_the_route_opens_a_finding() {
     let f = &listed.findings[0];
     assert_eq!(
         (f.code.as_str(), f.place.as_str(), f.occurrences),
-        ("store.file_unusable", "process:lil-core", 1)
+        ("store.file_unusable", "file:restore.json", 1)
     );
     let detail = d.finding(&f.id).unwrap();
     assert_eq!(
@@ -803,7 +805,12 @@ fn a_loop_failing_every_second_is_one_occurrence() {
     for _ in 0..10 {
         clock.advance(Duration::from_secs(1));
         if latch.failed() {
-            diagnostics.report(&codes::CORE_UPKEEP_FAILED, "the pass failed", Value::Null);
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::of("test.op"),
+                "the pass failed",
+                Value::Null,
+            );
         }
     }
     let listed = d.findings(None, None);

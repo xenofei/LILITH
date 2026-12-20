@@ -72,9 +72,10 @@ use lil_platform::names::{
     BAK_MARKER, CONFLICT_MARKER, LEGACY_BAK_MARKER, LEGACY_CONFLICT_MARKER, LEGACY_TMP_MARKER,
     TMP_MARKER, is_workspace_dir,
 };
+use lil_protocol::codes;
 use lil_schema::{LinkRef, Manifest, Version, check_rel_path, display_file, fold_tag, takes_of};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::{
@@ -82,6 +83,7 @@ use super::{
     ParkedPath, ReconcileOrder, ReconcileReport, Scope, asset_folder_on_disk, asset_of, kind_of,
     lock, parked_gap, repair, sql,
 };
+use crate::events::{Op, PlacedSink};
 use crate::graph::is_stale;
 use crate::graph::redirects::{
     MAX_HOPS, Name, REDIRECTS_YAML, Walk, newest_by_from, parse_redirects, walk as walk_redirects,
@@ -381,10 +383,12 @@ fn skipped_path(rel: &str) -> bool {
         || parts.last().is_some_and(|name| skip_file(name))
 }
 
-/// What a walk lists folders through, and the index's closed flag, which stops it.
+/// What a walk lists folders through, the index's closed flag, which stops it, and where a
+/// folder it can't list is reported.
 struct Walker<'a> {
     probe: &'a dyn Probe,
     closed: &'a AtomicBool,
+    diagnostics: &'a PlacedSink,
 }
 
 /// Every file under `dir` (`rel` is its workspace-relative path, empty at the root), and every
@@ -403,7 +407,15 @@ fn walk_dir(
             return Err(io::Error::other("the index closed"));
         }
         let entries = match walker.probe.read_dir(&dir) {
-            Ok(entries) => entries,
+            Ok(entries) => {
+                // Each folder and file is its own place's subject (`file:<name>`), within the
+                // workspace, so a pass is a good run of that one folder's listing (QA-114).
+                walker
+                    .diagnostics
+                    .file(&rel)
+                    .passed(&codes::STORE_FILE_UNUSABLE, Op::of("index.list_folder"));
+                entries
+            }
             Err(e) if rel.is_empty() || e.kind() == io::ErrorKind::NotFound => {
                 if rel.is_empty() && e.kind() != io::ErrorKind::NotFound {
                     return Err(e);
@@ -412,6 +424,13 @@ fn walk_dir(
             }
             Err(e) => {
                 tracing::warn!(dir = %dir.display(), error = %e, "the index can't list a folder");
+                let diagnostics = walker.diagnostics.file(&rel);
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE,
+                    Op::of("index.list_folder"),
+                    &format!("The index can't list the folder {rel}, so its files are left out of search and lists: {e}"),
+                    json!({"path": rel}),
+                );
                 continue;
             }
         };
@@ -451,16 +470,21 @@ type WalkFound = (Vec<Walked>, Vec<String>, Option<Vec<String>>);
 
 /// The files of `scope`, its conflict copies (workspace-relative), and the key prefixes inside
 /// which a row the walk didn't see is gone (`None`: every row). Folders are listed through
-/// `probe`.
+/// `probe`; a folder or path that can't be looked at is reported at `diagnostics`.
 fn walk(
     root: &Path,
     scope: &Scope,
     probe: &dyn Probe,
     closed: &AtomicBool,
+    diagnostics: &PlacedSink,
 ) -> io::Result<WalkFound> {
     let mut out = Vec::new();
     let mut conflicts = Vec::new();
-    let walker = Walker { probe, closed };
+    let walker = Walker {
+        probe,
+        closed,
+        diagnostics,
+    };
     match scope {
         Scope::All => {
             walk_dir(root, root, "", &walker, &mut out, &mut conflicts)?;
@@ -484,7 +508,13 @@ fn walk(
                 }
                 prefixes.push(path_key(path.as_str()));
                 let abs = path.abs(root);
-                match std::fs::symlink_metadata(lil_platform::fs::long_path(&abs)) {
+                let looked = std::fs::symlink_metadata(lil_platform::fs::long_path(&abs));
+                if looked.is_ok() {
+                    diagnostics
+                        .file(path.as_str())
+                        .passed(&codes::STORE_FILE_UNUSABLE, Op::of("index.look_at"));
+                }
+                match looked {
                     Ok(meta) if meta.file_type().is_symlink() => {}
                     Ok(meta) if meta.is_dir() => {
                         walk_dir(root, &abs, path.as_str(), &walker, &mut out, &mut conflicts)?;
@@ -493,6 +523,13 @@ fn walk(
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => {
                         tracing::warn!(path = %path, error = %e, "the index can't look at a path");
+                        let diagnostics = diagnostics.file(path.as_str());
+                        diagnostics.report(
+                            &codes::STORE_FILE_UNUSABLE,
+                            Op::of("index.look_at"),
+                            &format!("The index can't look at {path}, so it is left out of search and lists: {e}"),
+                            json!({"path": path.as_str()}),
+                        );
                     }
                 }
             }
@@ -636,6 +673,9 @@ struct Judge {
     /// re-parsed. A hashed file whose content differs stays unverified, so `verify_pending`
     /// reports it (ruling Q20).
     recorded: Arc<HashMap<String, String>>,
+    /// Where a file that can't be looked at or read, and a redirects file that can't be
+    /// followed, are reported.
+    diagnostics: PlacedSink,
 }
 
 impl Judge {
@@ -656,14 +696,35 @@ impl Judge {
         }
     }
 
+    /// A good run of operation `op` on the file `w` (QA-114): its own place's subject, within
+    /// the workspace.
+    fn passed(&self, w: &Walked, op: Op<'_>) {
+        self.diagnostics
+            .file(w.rel.as_str())
+            .passed(&codes::STORE_FILE_UNUSABLE, op);
+    }
+
     fn decide(&self, w: &Walked) -> Outcome {
         let old = self.rows.get(&w.key);
         let id = match self.probe.identity(&w.abs) {
-            Ok(id) => id,
+            Ok(id) => {
+                self.passed(w, Op::of("index.look_at"));
+                id
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Outcome::Gone,
             Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => return Outcome::Parked,
             Err(e) => {
                 tracing::warn!(path = %w.rel, error = %e, "the index can't look at a file");
+                let diagnostics = self.diagnostics.file(w.rel.as_str());
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE,
+                    Op::of("index.look_at"),
+                    &format!(
+                        "The index can't look at {}, so it is left out of search and lists: {e}",
+                        w.rel
+                    ),
+                    json!({"path": w.rel.as_str()}),
+                );
                 return Outcome::Skip;
             }
         };
@@ -697,6 +758,9 @@ impl Judge {
             }
         };
         if !look {
+            // Read before, as it is now: the read has nothing to do, and a healthy file is a
+            // good run of it (QA-114).
+            self.passed(w, Op::of("index.read_file"));
             return Outcome::Unchanged;
         }
         if !manifest && let Some(sha) = self.trusted.get(&w.key) {
@@ -710,6 +774,7 @@ impl Judge {
         }
         match read_stable(self.probe.as_ref(), &w.abs, &id, keep, !self.fat) {
             Ok(read) => {
+                self.passed(w, Op::of("index.read_file"));
                 let (sha, state) = match read.lfs {
                     Some(oid) => (oid, FileState::NotFetched),
                     None => {
@@ -740,6 +805,16 @@ impl Judge {
             Err(ReadFail::Gone) => Outcome::Gone,
             Err(ReadFail::Other(e)) => {
                 tracing::warn!(path = %w.rel, error = %e, "the index can't read a file");
+                let diagnostics = self.diagnostics.file(w.rel.as_str());
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE,
+                    Op::of("index.read_file"),
+                    &format!(
+                        "The index can't read {}, so it is left out of search and lists: {e}",
+                        w.rel
+                    ),
+                    json!({"path": w.rel.as_str()}),
+                );
                 Outcome::Skip
             }
         }
@@ -1573,8 +1648,10 @@ fn redirects_key() -> String {
 /// The redirects the index keeps, from the redirects file's `bytes` (`None`: cloud-only, never
 /// read): for each `from`, the `to` a resolution follows ([`newest_by_from`]). A file that is
 /// cloud-only, isn't UTF-8 or doesn't parse gives none, with one log line, so every name
-/// resolves to its own row only, as the `Resolver` sets such a file aside.
-fn followed_redirects(bytes: Option<&[u8]>) -> Vec<(Name, Name)> {
+/// resolves to its own row only, as the `Resolver` sets such a file aside. One that isn't
+/// UTF-8 or doesn't parse is reported at `diagnostics` (`manifest.needs_repair`); a cloud-only
+/// one is the cloud drive's state, not damage, and is only logged.
+fn followed_redirects(bytes: Option<&[u8]>, diagnostics: &PlacedSink) -> Vec<(Name, Name)> {
     let read = match bytes {
         None => Err("it is cloud-only".to_string()),
         Some(bytes) => std::str::from_utf8(bytes)
@@ -1591,8 +1668,18 @@ fn followed_redirects(bytes: Option<&[u8]>) -> Vec<(Name, Name)> {
             followed.sort();
             followed
         }
+        Err(why) if bytes.is_none() => {
+            tracing::info!(path = REDIRECTS_YAML, why = %why, "the index follows no redirect: the redirects file can't be read");
+            Vec::new()
+        }
         Err(why) => {
             tracing::warn!(path = REDIRECTS_YAML, why = %why, "the index follows no redirect: the redirects file can't be read");
+            diagnostics.report(
+                &codes::MANIFEST_NEEDS_REPAIR,
+                Op::of("index.read_redirects"),
+                &format!("The list of renamed assets ({REDIRECTS_YAML}) can't be read ({why}), so links through it aren't followed until it is repaired."),
+                json!({"path": REDIRECTS_YAML}),
+            );
             Vec::new()
         }
     }
@@ -2121,8 +2208,10 @@ async fn look(
             };
             let redirects = match &outcome {
                 _ if w.key != redirects_key() => None,
-                Outcome::Row { bytes, .. } => Some(followed_redirects(bytes.as_deref())),
-                Outcome::Cloud(Some(_)) => Some(followed_redirects(None)),
+                Outcome::Row { bytes, .. } => {
+                    Some(followed_redirects(bytes.as_deref(), &judge.diagnostics))
+                }
+                Outcome::Cloud(Some(_)) => Some(followed_redirects(None, &judge.diagnostics)),
                 _ => None,
             };
             let old = judge.rows.get(&w.key).cloned();
@@ -2365,7 +2454,8 @@ pub(super) async fn run(
     let (files, conflicts, prefixes) = {
         let (root, scope, closed) = (index.root.clone(), scope.clone(), index.closed.clone());
         let probe = index.probe.clone();
-        blocking(move || walk(&root, &scope, probe.as_ref(), &closed))
+        let diagnostics = index.diagnostics();
+        blocking(move || walk(&root, &scope, probe.as_ref(), &closed, &diagnostics))
             .await?
             .map_err(|e| IndexError::Io(format!("the workspace can't be listed: {e}")))?
     };
@@ -2380,6 +2470,7 @@ pub(super) async fn run(
         known: Arc::new(known),
         trusted: Arc::new(HashMap::new()),
         recorded: Arc::new(HashMap::new()),
+        diagnostics: index.diagnostics(),
     };
 
     let (first, rest): (Vec<Walked>, Vec<Walked>) = match order {
@@ -2519,7 +2610,7 @@ fn invalid_names(index: &Index, files: &[Walked], report: &mut ReconcileReport) 
         }
         report.invalid_names.push(w.rel.clone());
         if lock(&index.invalid_logged).insert(w.key.clone()) {
-            tracing::warn!(path = %w.rel, "a file has a name LILITH can't sign off or rename; rename it outside LILITH, or trash its asset");
+            tracing::info!(path = %w.rel, "a file has a name LILITH can't sign off or rename; rename it outside LILITH, or trash its asset");
         }
     }
 }
@@ -2716,6 +2807,7 @@ fn clone_judge(j: &Judge) -> Judge {
         known: j.known.clone(),
         trusted: j.trusted.clone(),
         recorded: j.recorded.clone(),
+        diagnostics: j.diagnostics.clone(),
     }
 }
 
@@ -2787,7 +2879,7 @@ pub(super) async fn apply_events(index: &Index, events: &[StoreEvent]) -> Result
         .await?
     };
     for (rel, error) in unread {
-        tracing::warn!(path = %rel, error = %error, "a manifest the store wrote can't be read again; the rescan retries it");
+        tracing::info!(path = %rel, error = %error, "a manifest the store wrote can't be read again; the rescan retries it");
         let key = path_key(rel.as_str());
         rows.retain(|r| r.key != key);
         rescan.push(rel);
@@ -2808,9 +2900,9 @@ pub(super) async fn apply_events(index: &Index, events: &[StoreEvent]) -> Result
             })
             .await?;
             match read {
-                Ok(bytes) => Some(followed_redirects(Some(&bytes))),
+                Ok(bytes) => Some(followed_redirects(Some(&bytes), &index.diagnostics())),
                 Err(error) => {
-                    tracing::warn!(path = %rel, error = %error, "the redirects file the store wrote can't be read again; the rescan retries it");
+                    tracing::info!(path = %rel, error = %error, "the redirects file the store wrote can't be read again; the rescan retries it");
                     rows.retain(|r| r.key != redirects_key());
                     rescan.push(rel);
                     None
@@ -2987,7 +3079,10 @@ pub(super) async fn verify(index: &Index, max_files: usize) -> Result<Vec<Mismat
                     true,
                 );
                 if row.key == redirects_key() {
-                    redirects = Some(followed_redirects(read.bytes.as_deref()));
+                    redirects = Some(followed_redirects(
+                        read.bytes.as_deref(),
+                        &index.diagnostics(),
+                    ));
                 }
                 updates.push((new, Some(row)));
             }

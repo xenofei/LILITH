@@ -38,8 +38,8 @@ use lil_platform::paths::{folder_key, strip_verbatim};
 use lil_platform::{Clock, Env, IdSource, check_workspace};
 use lil_protocol::codes::{
     CORE_BUG, CORE_DRAINING, CORE_UPKEEP_FAILED, INDEX_UNAVAILABLE, STATE_UNAVAILABLE,
-    STORE_FILE_UNUSABLE, STORE_IO, STORE_ORPHAN, WATCH_LOST, WORKSPACE_READ_ONLY,
-    WORKSPACE_UNKNOWN, WORKSPACE_UNSUPPORTED,
+    STORE_FILE_UNUSABLE, STORE_IO, STORE_ORPHAN, WORKSPACE_READ_ONLY, WORKSPACE_UNKNOWN,
+    WORKSPACE_UNSUPPORTED,
 };
 use lil_protocol::{AgentHint, ErrorBody, Fix, NO_WORKSPACE, UiAction};
 use lil_schema::SuiteToml;
@@ -48,7 +48,7 @@ use lil_schema::yaml_edit::YamlEdit;
 use serde_json::{Value, json};
 use tokio::sync::{OnceCell, watch};
 
-use crate::events::{CORE_PROCESS, EventBus, FailureLatch, PlaceComponent, PlacedSink};
+use crate::events::{CORE_PROCESS, EventBus, FailureLatch, Op, PlaceComponent, PlacedSink};
 use crate::index::{Index, IndexError};
 pub use crate::state::WorkspaceRef;
 use crate::state::{StateDb, StateError, StateRegistry};
@@ -373,7 +373,7 @@ pub fn take_core_locks(
             Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
                 tracing::warn!(workspace = %root.display(), file = %file.display(), error = %e, "the workspace is served read-only: another program has its lock file open with delete access; close it to serve the workspace read-write");
                 diagnostics.report(
-                    &WORKSPACE_READ_ONLY,
+                    &WORKSPACE_READ_ONLY, Op::of("workspace.lock"),
                     &format!("The workspace is served read-only: another program has its lock file {} open; close that program to serve the workspace read-write.", file.display()),
                     json!({"file": file.display().to_string(), "error": e.to_string()}),
                 );
@@ -407,7 +407,7 @@ pub fn take_core_locks(
             let file = Path::new(LEGACY_WORKSPACE_DIR).join(CORE_LOCK);
             tracing::warn!(workspace = %root.display(), file = %file.display(), error = %e, "the workspace is served read-only: whether the legacy workspace data folder exists can't be read, so its lock file can't be taken");
             diagnostics.report(
-                &WORKSPACE_READ_ONLY,
+                &WORKSPACE_READ_ONLY, Op::of("workspace.lock"),
                 &format!("The workspace is served read-only: whether its old data folder exists can't be read, so its lock file {} can't be taken.", file.display()),
                 json!({"file": file.display().to_string(), "error": e.to_string()}),
             );
@@ -745,6 +745,9 @@ impl WorkspaceHub {
             match store.recover().await {
                 Ok(report) => {
                     tracing::info!(workspace = %ws.path.display(), ?report, "workspace recovered");
+                    store
+                        .diagnostics()
+                        .passed(&CORE_UPKEEP_FAILED, Op::of("workspace.recover"));
                     conflicts = Some(report.conflict_copies);
                     put_back = report.put_back;
                 }
@@ -753,6 +756,7 @@ impl WorkspaceHub {
                     let diagnostics = store.diagnostics();
                     diagnostics.report(
                         &CORE_UPKEEP_FAILED,
+                        Op::of("workspace.recover"),
                         &format!(
                             "The workspace's recovery stopped; it runs again at the next open: {e}"
                         ),
@@ -769,16 +773,25 @@ impl WorkspaceHub {
             Some(conflicts) => store.orphans_with_conflicts(conflicts).await,
             None => store.orphans().await,
         };
-        let orphans = orphans.unwrap_or_else(|e| {
-            tracing::warn!(workspace = %ws.path.display(), error = %e, "the orphans can't be listed");
-            let diagnostics = store.diagnostics();
-            diagnostics.report(
-                &CORE_UPKEEP_FAILED,
-                &format!("The workspace's orphans can't be listed at this open: {e}"),
-                Value::Null,
-            );
-            Vec::new()
-        });
+        let orphans = match orphans {
+            Ok(orphans) => {
+                store
+                    .diagnostics()
+                    .passed(&CORE_UPKEEP_FAILED, Op::of("workspace.list_orphans"));
+                orphans
+            }
+            Err(e) => {
+                tracing::warn!(workspace = %ws.path.display(), error = %e, "the orphans can't be listed");
+                let diagnostics = store.diagnostics();
+                diagnostics.report(
+                    &CORE_UPKEEP_FAILED,
+                    Op::of("workspace.list_orphans"),
+                    &format!("The workspace's orphans can't be listed at this open: {e}"),
+                    Value::Null,
+                );
+                Vec::new()
+            }
+        };
         // What recovery put back is a fix run you can undo (PDF-R19), recorded before the
         // orphans that stay are reported: the run claims the `store.orphan` finding, and the
         // report brings it back.
@@ -798,6 +811,7 @@ impl WorkspaceHub {
             if access == Access::ReadWrite {
                 store.diagnostics().report(
                     &STORE_ORPHAN,
+                    Op::of("workspace.list_orphans"),
                     &format!("{} orphan(s) are listed for review", paths.len()),
                     json!({ "orphans": paths }),
                 );
@@ -892,13 +906,19 @@ impl WorkspaceHub {
         index: &Index,
     ) {
         match state.done_once(TRUST_REF_NAMES).await {
-            Ok(true) => return,
+            // The step is done for good: settled (QA-114).
+            Ok(true) => {
+                store
+                    .diagnostics()
+                    .settled(&CORE_UPKEEP_FAILED, Op::of("workspace.name_trust_refs"));
+                return;
+            }
             Ok(false) => {}
             Err(e) => {
                 tracing::warn!(workspace = %ws.path.display(), error = %e, "the trust-record step can't read its marker; the next open tries again");
                 let diagnostics = store.diagnostics();
                 diagnostics.report(
-                    &CORE_UPKEEP_FAILED,
+                    &CORE_UPKEEP_FAILED, Op::of("workspace.name_trust_refs"),
                     &format!("The step that names the sources of old trust records can't read whether it ran; the next open tries again: {e}"),
                     Value::Null,
                 );
@@ -915,7 +935,7 @@ impl WorkspaceHub {
                 tracing::warn!(workspace = %ws.path.display(), error = %e, "the trust-record step can't list the manifests; the next open tries again");
                 let diagnostics = store.diagnostics();
                 diagnostics.report(
-                    &CORE_UPKEEP_FAILED,
+                    &CORE_UPKEEP_FAILED, Op::of("workspace.name_trust_refs"),
                     &format!("The step that names the sources of old trust records can't list the manifests; the next open tries again: {e}"),
                     Value::Null,
                 );
@@ -941,10 +961,15 @@ impl WorkspaceHub {
             tracing::warn!(workspace = %ws.path.display(), error = %e, "the trust-record step's marker can't be written; the next open runs it again");
             let diagnostics = store.diagnostics();
             diagnostics.report(
-                &CORE_UPKEEP_FAILED,
+                &CORE_UPKEEP_FAILED, Op::of("workspace.name_trust_refs"),
                 &format!("The step that names the sources of old trust records can't record that it ran; the next open runs it again: {e}"),
                 Value::Null,
             );
+        } else {
+            // The step never runs in this workspace again: its one success settles it.
+            store
+                .diagnostics()
+                .settled(&CORE_UPKEEP_FAILED, Op::of("workspace.name_trust_refs"));
         }
     }
 
@@ -966,15 +991,15 @@ impl WorkspaceHub {
             )
         });
         match started {
-            Ok(watcher) => watcher,
+            Ok(watcher) => {
+                store
+                    .diagnostics()
+                    .passed(&lil_protocol::codes::WATCH_LOST, Op::of("watch.serve"));
+                watcher
+            }
             Err(e) => {
-                tracing::warn!(workspace = %ws.path.display(), error = %e, "the workspace folder can't be watched");
-                let diagnostics = store.diagnostics();
-                diagnostics.report(
-                    &WATCH_LOST,
-                    &format!("The workspace folder can't be watched: {e}"),
-                    Value::Null,
-                );
+                // The no-watcher mode reports `watch.lost` with this reason (`Shared::lost`).
+                tracing::info!(workspace = %ws.path.display(), error = %e, "the workspace folder can't be watched");
                 Watcher::unwatched(
                     store.clone(),
                     index.clone(),
@@ -997,17 +1022,28 @@ impl WorkspaceHub {
         let file = ws.path.join(WORKSPACE_FILE);
         match std::fs::read_to_string(&file) {
             Ok(text) => match workspace_id_key(&text) {
-                Ok(WorkspaceIdKey::Valid(_)) => {}
+                Ok(WorkspaceIdKey::Valid(_)) => {
+                    let diagnostics = store.diagnostics();
+                    diagnostics
+                        .file(WORKSPACE_FILE)
+                        .passed(&STORE_FILE_UNUSABLE, Op::of("workspace.read_id"));
+                    // The id is written: the write has nothing to do, a good run of it.
+                    diagnostics.passed(&CORE_UPKEEP_FAILED, Op::of("workspace.write_id"));
+                }
                 Ok(WorkspaceIdKey::Malformed(value)) => {
                     tracing::warn!(file = %file.display(), %value, id = %ws.id, "the workspace's `id` isn't a workspace id (16 lowercase hex characters); its path's hash stands in, and the file is left as it is");
-                    let diagnostics = store.diagnostics();
+                    let diagnostics = store.diagnostics().file(WORKSPACE_FILE);
                     diagnostics.report(
-                        &STORE_FILE_UNUSABLE,
+                        &STORE_FILE_UNUSABLE, Op::of("workspace.read_id"),
                         &format!("The `id` in {WORKSPACE_FILE} isn't a workspace id (16 lowercase hex characters), so the id made from the folder's path stands in; the file is left as it is."),
                         json!({"file": WORKSPACE_FILE, "value": value}),
                     );
                 }
                 Ok(WorkspaceIdKey::Absent) if access == Access::ReadWrite => {
+                    store
+                        .diagnostics()
+                        .file(WORKSPACE_FILE)
+                        .passed(&STORE_FILE_UNUSABLE, Op::of("workspace.read_id"));
                     let edit = YamlEdit::SetScalar {
                         path: vec!["id".to_string()],
                         value: ws.id.clone(),
@@ -1016,35 +1052,48 @@ impl WorkspaceHub {
                     match store.edit_yaml(&rel, &[edit], Writer::Other).await {
                         Ok(_) => {
                             tracing::info!(file = %file.display(), id = %ws.id, "the workspace id was written");
+                            store
+                                .diagnostics()
+                                .passed(&CORE_UPKEEP_FAILED, Op::of("workspace.write_id"));
                         }
                         Err(e) => {
                             tracing::warn!(file = %file.display(), error = %e, "the workspace id can't be written; it is written at the next open");
                             let diagnostics = store.diagnostics();
                             diagnostics.report(
-                                &CORE_UPKEEP_FAILED,
+                                &CORE_UPKEEP_FAILED, Op::of("workspace.write_id"),
                                 &format!("The workspace id can't be written to {WORKSPACE_FILE}; it is written at the next open: {e}"),
                                 json!({"file": WORKSPACE_FILE}),
                             );
                         }
                     }
                 }
-                Ok(WorkspaceIdKey::Absent) => {}
+                Ok(WorkspaceIdKey::Absent) => store
+                    .diagnostics()
+                    .file(WORKSPACE_FILE)
+                    .passed(&STORE_FILE_UNUSABLE, Op::of("workspace.read_id")),
                 Err(e) => {
                     tracing::warn!(file = %file.display(), error = %e, "the workspace file can't be read for its id");
-                    let diagnostics = store.diagnostics();
+                    let diagnostics = store.diagnostics().file(WORKSPACE_FILE);
                     diagnostics.report(
                         &STORE_FILE_UNUSABLE,
+                        Op::of("workspace.read_id"),
                         &format!("{WORKSPACE_FILE} can't be read for the workspace id: {e}"),
                         json!({"file": WORKSPACE_FILE}),
                     );
                 }
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                store
+                    .diagnostics()
+                    .file(WORKSPACE_FILE)
+                    .passed(&STORE_FILE_UNUSABLE, Op::of("workspace.read_id"));
+            }
             Err(e) => {
                 tracing::warn!(file = %file.display(), error = %e, "the workspace file can't be read for its id");
-                let diagnostics = store.diagnostics();
+                let diagnostics = store.diagnostics().file(WORKSPACE_FILE);
                 diagnostics.report(
                     &STORE_FILE_UNUSABLE,
+                    Op::of("workspace.read_id"),
                     &format!("{WORKSPACE_FILE} can't be read for the workspace id: {e}"),
                     json!({"file": WORKSPACE_FILE}),
                 );
@@ -1054,10 +1103,14 @@ impl WorkspaceHub {
             tracing::warn!(workspace = %ws.path.display(), error = %e, "the workspace id can't be recorded in suite.toml");
             let diagnostics = store.diagnostics();
             diagnostics.report(
-                &CORE_UPKEEP_FAILED,
+                &CORE_UPKEEP_FAILED, Op::of("workspace.record_id"),
                 &format!("The workspace id can't be recorded in suite.toml; the next open tries again: {e}"),
                 Value::Null,
             );
+        } else {
+            store
+                .diagnostics()
+                .passed(&CORE_UPKEEP_FAILED, Op::of("workspace.record_id"));
         }
     }
 
@@ -1085,7 +1138,7 @@ impl WorkspaceHub {
                         tracing::warn!(workspace = %ws.path.display(), error = %e, "index.db can't be opened; an in-memory index stands in");
                         let diagnostics = self.placed(ws);
                         diagnostics.report(
-                            &INDEX_UNAVAILABLE,
+                            &INDEX_UNAVAILABLE, Op::of("index.open"),
                             &format!("index.db can't be opened, so an index kept in memory stands in until the workspace opens again: {e}"),
                             Value::Null,
                         );
@@ -1102,7 +1155,7 @@ impl WorkspaceHub {
                 panic!("an in-memory index can't be created: {e}")
             }),
         };
-        Arc::new(index)
+        Arc::new(index.with_diagnostics(self.placed(ws)))
     }
 
     /// Lets go of the workspace `id` if it is open. Unless a call still holds it, it is closed
@@ -1145,6 +1198,7 @@ impl WorkspaceHub {
                 &CORE_BUG,
                 PlaceComponent::Process,
                 CORE_PROCESS,
+                Op::of("workspace.close"),
                 &format!("Closing a workspace failed: {e}"),
                 Value::Null,
             );
@@ -1174,6 +1228,7 @@ impl WorkspaceHub {
                     &CORE_BUG,
                     PlaceComponent::Process,
                     CORE_PROCESS,
+                    Op::of("workspace.close"),
                     &format!("Closing a workspace failed: {e}"),
                     Value::Null,
                 );
@@ -1216,8 +1271,13 @@ fn spawn_daily_maintenance(open: &Arc<OpenWorkspace>, hook: Arc<Mutex<Option<Pur
                 break;
             };
             let stop = || shut.load(Ordering::SeqCst);
+            // An entry or asset the pass couldn't handle is reported and skipped by its own step,
+            // which passes its own operation when it succeeds; this passes the pass as a whole.
             match store.maintenance_until(store.now_utc(), &stop).await {
                 Ok(report) => {
+                    store
+                        .diagnostics()
+                        .passed(&CORE_UPKEEP_FAILED, Op::of("workspace.maintain"));
                     if !report.purged.is_empty() || !report.runs_trashed.is_empty() {
                         tracing::info!(workspace = %path.display(), ?report, "workspace maintenance");
                     }
@@ -1234,7 +1294,7 @@ fn spawn_daily_maintenance(open: &Arc<OpenWorkspace>, hook: Arc<Mutex<Option<Pur
                     tracing::warn!(workspace = %path.display(), error = %e, "the workspace maintenance stopped; it runs again later");
                     let diagnostics = store.diagnostics();
                     diagnostics.report(
-                        &CORE_UPKEEP_FAILED,
+                        &CORE_UPKEEP_FAILED, Op::of("workspace.maintain"),
                         &format!("The workspace's daily upkeep (the trash, rejected runs) stopped; it runs again later: {e}"),
                         Value::Null,
                     );
@@ -1293,8 +1353,11 @@ pub fn spawn_index_ticks(
             if index.failed() {
                 // The first whole-workspace run failed: try it again (the read tools answer
                 // store.io until one succeeds).
-                if let Err(e) = index.retry_first().await {
-                    tracing::debug!(workspace = %path.display(), error = %e, "the workspace still can't be indexed");
+                match index.retry_first().await {
+                    Ok(_) => index.passed(Op::of("index.reconcile")),
+                    Err(e) => {
+                        tracing::debug!(workspace = %path.display(), error = %e, "the workspace still can't be indexed");
+                    }
                 }
                 continue;
             }
@@ -1303,16 +1366,22 @@ pub fn spawn_index_ticks(
             // without another file event or a watcher (audit M-1); through the watcher when
             // there is one, which decides what the re-check found, as after a batch. Nothing
             // runs while no parked path is due.
+            // Both report `core.upkeep_failed` here, each with its own operation, so the
+            // verification's successes never verify a re-check's finding (QA-114).
             let now = index.now();
             if index.parked_due(now) {
                 match watch.as_ref().and_then(std::sync::Weak::upgrade) {
                     Some(watch) => watch.retry_parked_due(now).await,
                     None => match index.retry_parked_due(now).await {
-                        Ok(_) => parked_latch.succeeded(),
+                        Ok(_) => {
+                            parked_latch.succeeded();
+                            diagnostics
+                                .passed(&CORE_UPKEEP_FAILED, Op::of(crate::watch::RETRY_PARKED));
+                        }
                         Err(e) if parked_latch.failed() => {
                             tracing::warn!(workspace = %path.display(), error = %e, "parked paths couldn't be re-checked");
                             diagnostics.report(
-                                &CORE_UPKEEP_FAILED,
+                                &CORE_UPKEEP_FAILED, Op::of(crate::watch::RETRY_PARKED),
                                 &format!("Files the index set aside for a later look couldn't be looked at again; it tries again later: {e}"),
                                 Value::Null,
                             );
@@ -1326,6 +1395,7 @@ pub fn spawn_index_ticks(
             match index.verify_pending(VERIFY_BATCH).await {
                 Ok(mismatches) => {
                     verify_latch.succeeded();
+                    diagnostics.passed(&CORE_UPKEEP_FAILED, Op::of("index.tick.verify"));
                     for m in &mismatches {
                         tracing::info!(workspace = %path.display(), path = %m.path, sha256 = %m.sha256, recorded = %m.recorded, "a file differs from the hash its manifest records");
                     }
@@ -1338,7 +1408,7 @@ pub fn spawn_index_ticks(
                 Err(e) if verify_latch.failed() => {
                     tracing::warn!(workspace = %path.display(), error = %e, "the index verification stopped; it runs again later");
                     diagnostics.report(
-                        &CORE_UPKEEP_FAILED,
+                        &CORE_UPKEEP_FAILED, Op::of("index.tick.verify"),
                         &format!("The check of the files' hashes against their manifests stopped; it runs again later: {e}"),
                         Value::Null,
                     );

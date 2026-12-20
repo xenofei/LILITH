@@ -15,6 +15,7 @@ use lil_schema::Manifest;
 
 use super::paths::{Writer, WsPath};
 use super::write::{Store, StoreError};
+use crate::events::Op;
 
 /// What [`Store::name_trust_refs`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -48,7 +49,15 @@ impl Store {
     pub async fn name_trust_refs(&self, manifests: &[WsPath], wait: bool) -> NamedTrustRefs {
         let mut done = NamedTrustRefs::default();
         for rel in manifests {
-            match self.name_trust_refs_in(rel, wait).await {
+            // Each manifest is its own subject of the step (QA-114). Once named (or found with
+            // nothing to name), it has nothing left for the step, which may never run on it
+            // again: its one success settles it.
+            let op = Op::new("store.name_trust_refs", rel.as_str());
+            let named = self.name_trust_refs_in(rel, wait).await;
+            if matches!(named, Ok(Named::Written | Named::Unchanged)) {
+                self.diagnostics().settled(&codes::CORE_UPKEEP_FAILED, op);
+            }
+            match named {
                 Ok(Named::Written) => done.named.push(rel.clone()),
                 Ok(Named::Unchanged) => {}
                 Ok(Named::Busy) => done.busy.push(rel.clone()),
@@ -57,6 +66,7 @@ impl Store {
                     let diagnostics = self.diagnostics();
                     diagnostics.report(
                         &codes::CORE_UPKEEP_FAILED,
+                        op,
                         &format!("The source of an old trust record in a manifest can't be named; the next open tries again: {e}"),
                         serde_json::json!({"manifest": rel.as_str()}),
                     );

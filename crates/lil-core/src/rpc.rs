@@ -137,7 +137,7 @@ use crate::confirm::{
     has_confirmation_capability,
 };
 use crate::desktop::{DesktopSettingsStore, unknown_category};
-use crate::events::{DiagnosticsSink, EventBus, PlaceComponent};
+use crate::events::{DiagnosticsSink, EventBus, Op, PlaceComponent};
 use crate::identity::{EngineSession, EngineTokens, TrustedDirs, resolve_caller};
 use crate::jobs::{Lane, PauseReason};
 use crate::lifecycle::{DrainReason, Lifecycle};
@@ -506,6 +506,7 @@ impl AppReports {
             r.code,
             r.component,
             &r.subject,
+            Op::of("app.report"),
             &r.message,
             Value::Object(r.data),
         );
@@ -2623,6 +2624,7 @@ mod app_report_tests {
             _code: &CodeSpec,
             component: PlaceComponent,
             subject: &str,
+            _op: crate::events::Op<'_>,
             message: &str,
             data: Value,
         ) {
@@ -2632,6 +2634,8 @@ mod app_report_tests {
                 data,
             ));
         }
+
+        fn pass(&self, _: &CodeSpec, _: PlaceComponent, _: &str, _: crate::events::Op<'_>) {}
     }
 
     /// An [`AppReports`] on `clock` whose route `heard` hears, and the route, which the bus
@@ -2793,13 +2797,23 @@ mod app_report_tests {
     }
 
     impl crate::events::Reporter for Slow {
-        fn report(&self, _: &CodeSpec, c: PlaceComponent, subject: &str, _: &str, data: Value) {
+        fn report(
+            &self,
+            _: &CodeSpec,
+            c: PlaceComponent,
+            subject: &str,
+            _: crate::events::Op<'_>,
+            _: &str,
+            data: Value,
+        ) {
             lock(&self.heard).push(format!("{}:{subject} {data}", c.as_str()));
             if subject == "slow" {
                 lock(&self.began).send(()).unwrap();
                 let _ = lock(&self.go).recv();
             }
         }
+
+        fn pass(&self, _: &CodeSpec, _: PlaceComponent, _: &str, _: crate::events::Op<'_>) {}
     }
 
     /// An [`AppReports`] whose route is a [`Slow`] (its `began` and `go`), queueing at most
@@ -2998,13 +3012,23 @@ mod app_report_tests {
     struct HeardCodes(Mutex<Vec<(String, String, Value)>>);
 
     impl crate::events::Reporter for HeardCodes {
-        fn report(&self, code: &CodeSpec, c: PlaceComponent, subject: &str, _: &str, data: Value) {
+        fn report(
+            &self,
+            code: &CodeSpec,
+            c: PlaceComponent,
+            subject: &str,
+            _: crate::events::Op<'_>,
+            _: &str,
+            data: Value,
+        ) {
             lock(&self.0).push((
                 code.code.to_string(),
                 format!("{}:{subject}", c.as_str()),
                 data,
             ));
         }
+
+        fn pass(&self, _: &CodeSpec, _: PlaceComponent, _: &str, _: crate::events::Op<'_>) {}
     }
 
     /// Two codes at one place (`ui.frozen` and `core.not_answering` share `process:<app>`):
@@ -3106,12 +3130,22 @@ mod app_report_tests {
     }
 
     impl crate::events::Reporter for Panicky {
-        fn report(&self, code: &CodeSpec, c: PlaceComponent, subject: &str, m: &str, data: Value) {
+        fn report(
+            &self,
+            code: &CodeSpec,
+            c: PlaceComponent,
+            subject: &str,
+            op: crate::events::Op<'_>,
+            m: &str,
+            data: Value,
+        ) {
             if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 panic!("the route panicked");
             }
-            self.heard.report(code, c, subject, m, data);
+            crate::events::Reporter::report(&*self.heard, code, c, subject, op, m, data);
         }
+
+        fn pass(&self, _: &CodeSpec, _: PlaceComponent, _: &str, _: crate::events::Op<'_>) {}
     }
 
     /// A send that panics doesn't strand the reports queued behind it: the unwinding thread runs
@@ -3210,11 +3244,21 @@ mod app_report_tests {
     }
 
     impl crate::events::Reporter for Stalled {
-        fn report(&self, code: &CodeSpec, c: PlaceComponent, subject: &str, m: &str, data: Value) {
+        fn report(
+            &self,
+            code: &CodeSpec,
+            c: PlaceComponent,
+            subject: &str,
+            op: crate::events::Op<'_>,
+            m: &str,
+            data: Value,
+        ) {
             let _ = lock(&self.began).send(());
             let _ = lock(&self.go).recv();
-            crate::events::Reporter::report(&*self.to, code, c, subject, m, data);
+            crate::events::Reporter::report(&*self.to, code, c, subject, op, m, data);
         }
+
+        fn pass(&self, _: &CodeSpec, _: PlaceComponent, _: &str, _: crate::events::Op<'_>) {}
     }
 
     /// Appendix M "App reports", "An occurrence" (QA-118, QA-113): a route that stalls for more

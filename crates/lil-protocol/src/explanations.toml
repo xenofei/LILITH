@@ -426,7 +426,7 @@ matters = "Search, lists and counts may be incomplete until the rebuild finishes
 todo = "Nothing to do: the suite recovers by itself."
 
 ["watch.lost"]
-happened = "The suite lost its watch on the workspace folder, so it no longer hears about outside changes."
+happened = "The suite isn't watching the workspace folder: the watch didn't start, or it was lost. It doesn't hear about outside changes."
 matters = "Edits made outside the suite are found later, when the workspace next opens, and are still never overwritten."
 todo = "Reopen the workspace after editing its contents with other programs."
 
@@ -479,6 +479,11 @@ todo = "Restart the core from the Diagnostics panel when nothing is running. If 
 happened = "Windows refused the request that keeps the PC awake while a job uses the graphics card, though it says the request is available."
 matters = "The PC may sleep in the middle of a long job, and the job fails or waits until it wakes."
 todo = "Keep the PC awake yourself during long jobs, for example in its power settings, and restart the PC if this keeps happening."
+
+["core.record_failed"]
+happened = "The suite couldn't write down something it keeps track of, such as a job's state, a paid call's usage, hardware readings or spending set aside."
+matters = "Jobs, Usage, the Hardware panel or your spending caps may show an old or incomplete state. Usage and spending set aside are settled the next time the core starts. A record that was lost, such as a job's log line or a hardware reading, isn't written later."
+todo = "Wait; the next start settles what it can. If it keeps happening, save a shareable bundle from the Diagnostics panel so the cause can be looked at."
 
 ["log.capped"]
 happened = "A suite program filled today's 64 MiB log file, so its further lines are dropped until tomorrow."

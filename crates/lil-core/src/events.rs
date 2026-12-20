@@ -147,7 +147,7 @@ pub mod span;
 pub use heartbeats::{AppHeartbeat, AppHeartbeats};
 
 pub use report::{
-    CORE_PROCESS, DiagnosticsSink, FailureLatch, PlaceComponent, PlacedSink, Reporter,
+    CORE_PROCESS, DiagnosticsSink, FailureLatch, Op, PlaceComponent, PlacedSink, Reporter,
 };
 
 /// The history a `preview:` topic keeps (Appendix G "Events").

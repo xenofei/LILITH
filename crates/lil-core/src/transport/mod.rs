@@ -250,7 +250,7 @@ fn connection_ended(joined: Result<(), tokio::task::JoinError>, router: &Arc<dyn
         sink.report(
             &lil_protocol::codes::CORE_BUG,
             crate::events::PlaceComponent::Process,
-            crate::events::CORE_PROCESS,
+            crate::events::CORE_PROCESS, crate::events::Op::of("transport.connection"),
             "A request the core handles in order met a fault in the core's own code, so its connection ended.",
             serde_json::Value::Null,
         );

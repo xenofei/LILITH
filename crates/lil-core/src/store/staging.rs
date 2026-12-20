@@ -23,6 +23,7 @@ use lil_protocol::codes;
 use super::fsops;
 use super::paths::{Writer, WsPath};
 use super::write::{Seen, Store, StoreError, blocking};
+use crate::events::Op;
 
 /// The staging folder, workspace-relative.
 pub const STAGING_DIR: &str = ".lilith/staging";
@@ -166,11 +167,16 @@ impl Store {
                 continue;
             }
             let (p, s) = (path.clone(), sha256.clone());
-            if let Err(e) = blocking(move || super::write::remove_if_hash(&p, &s)).await {
+            let removed = blocking(move || super::write::remove_if_hash(&p, &s)).await;
+            if removed.is_ok() {
+                self.diagnostics()
+                    .passed(&codes::CORE_UPKEEP_FAILED, Op::of("staging.drop_copy"));
+            }
+            if let Err(e) = removed {
                 tracing::warn!(path = %path.display(), error = %e, "a staged copy can't be removed");
                 let diagnostics = self.diagnostics();
                 diagnostics.report(
-                    &codes::CORE_UPKEEP_FAILED,
+                    &codes::CORE_UPKEEP_FAILED, Op::of("staging.drop_copy"),
                     &format!("A staged copy of a refused operation couldn't be removed; it stays until the staging folder is tidied: {e}"),
                     serde_json::Value::Null,
                 );
@@ -440,6 +446,8 @@ impl Store {
                 let path = entry.path.clone();
                 match blocking(move || fsops::remove_empty_dir(&path)).await {
                     Ok(()) => {
+                        self.diagnostics()
+                            .passed(&codes::CORE_UPKEEP_FAILED, Op::of("staging.tidy"));
                         removed.insert(rel);
                         continue;
                     }
@@ -447,7 +455,7 @@ impl Store {
                         tracing::warn!(handle = %rel, error = %e, "an empty staging handle stays");
                         let diagnostics = self.diagnostics();
                         diagnostics.report(
-                            &codes::CORE_UPKEEP_FAILED,
+                            &codes::CORE_UPKEEP_FAILED, Op::of("staging.tidy"),
                             &format!("An empty staging folder couldn't be removed; the next tidy-up tries again: {e}"),
                             serde_json::json!({"handle": rel.as_str()}),
                         );

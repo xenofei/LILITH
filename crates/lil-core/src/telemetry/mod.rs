@@ -39,7 +39,7 @@ mod sampler;
 
 pub(crate) use energy::share;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -62,7 +62,9 @@ use tokio_util::sync::CancellationToken;
 use self::db::{Db, Metric, RawPoint, Resolution};
 use self::sampler::{FitTracker, Sampler, StepIn};
 pub use self::sampler::{GpuOpener, SizesProbe};
-use crate::events::{EventBus, SnapshotProvider};
+use crate::events::{
+    CORE_PROCESS, DiagnosticsSink, EventBus, FailureLatch, Op, PlaceComponent, SnapshotProvider,
+};
 
 /// The module the telemetry tools declare.
 pub const TELEMETRY_MODULE: &str = "telemetry";
@@ -212,14 +214,26 @@ fn thousandths(text: &str) -> Option<u64> {
 
 impl PowerSettings {
     /// The settings `suite.toml` gives; a value that doesn't read keeps its default (and is
-    /// logged), so a typo never stops the core.
-    pub fn from_toml(t: &PowerToml) -> PowerSettings {
+    /// reported at `diagnostics`), so a typo never stops the core.
+    pub fn from_toml(t: &PowerToml, diagnostics: &DiagnosticsSink) -> PowerSettings {
         let mut out = PowerSettings::default();
+        let any_bad = std::cell::Cell::new(false);
         let bad = |key: &str, text: &str| {
+            any_bad.set(true);
             tracing::warn!(
                 key,
                 value = text,
                 "[power] value is not usable; the default stays"
+            );
+            diagnostics.report(
+                &codes::STORE_FILE_UNUSABLE,
+                PlaceComponent::File,
+                "suite.toml",
+                Op::of("settings.read_power"),
+                &format!(
+                    "suite.toml's [power] {key} = {text} is not usable, so its default stays."
+                ),
+                json!({"file": "suite.toml", "key": key}),
             );
         };
         if let Some(text) = &t.psu_efficiency {
@@ -248,6 +262,15 @@ impl PowerSettings {
                 (Ok(rate), Ok(currency)) => out.electricity = Some((rate, currency)),
                 _ => bad("electricity", rate),
             }
+        }
+        // Every [power] value usable: a good run of the reading (QA-114).
+        if !any_bad.get() {
+            diagnostics.passed(
+                &codes::STORE_FILE_UNUSABLE,
+                PlaceComponent::File,
+                "suite.toml",
+                Op::of("settings.read_power"),
+            );
         }
         out
     }
@@ -833,6 +856,16 @@ struct Inner {
     has_gpu: AtomicBool,
     hooks: Mutex<Vec<SampleHook>>,
     samples: watch::Sender<u64>,
+    /// The once-a-second loop's report latches: the retention, a sample's
+    /// write, and the sample itself.
+    prune_latch: FailureLatch,
+    write_latch: FailureLatch,
+    sample_latch: FailureLatch,
+    /// The alerts this run has raised or has seen could raise and didn't: a `hardware.alert`
+    /// finding of an earlier run is verified at the first sample that could have raised its
+    /// alert and didn't (`StepOut::quiet`), never before, so a condition that still holds
+    /// raises the alert again on an open finding rather than coming back.
+    alerts_settled: Mutex<BTreeSet<String>>,
 }
 
 impl Inner {
@@ -874,20 +907,83 @@ impl Inner {
                 .store(stepper.sampler.has_gpu(), Ordering::Relaxed);
             if ts.saturating_sub(stepper.last_prune_ms) >= PRUNE_EVERY_MS {
                 stepper.last_prune_ms = ts;
-                if let Err(e) = self.db.prune(ts) {
-                    tracing::warn!(error = %e, "telemetry.db retention failed");
+                match self.db.prune(ts) {
+                    Ok(_) => {
+                        self.prune_latch.succeeded();
+                        self.events.diagnostics_sink().passed(
+                            &codes::CORE_UPKEEP_FAILED,
+                            PlaceComponent::Process,
+                            CORE_PROCESS,
+                            Op::of("telemetry.prune"),
+                        );
+                    }
+                    Err(e) if self.prune_latch.failed() => {
+                        tracing::warn!(error = %e, "telemetry.db retention failed");
+                        let sink = self.events.diagnostics_sink();
+                        sink.report(
+                            &codes::CORE_UPKEEP_FAILED,
+                            PlaceComponent::Process,
+                            CORE_PROCESS, Op::of("telemetry.prune"),
+                            &format!("Old hardware readings could not be removed from the readings' database; it tries again later: {e}"),
+                            Value::Null,
+                        );
+                    }
+                    Err(e) => {
+                        tracing::debug!(error = %e, "telemetry.db retention still fails");
+                    }
                 }
             }
             out
         };
-        if let Err(e) = self.db.write(&out.row) {
-            tracing::warn!(error = %e, "a telemetry sample could not be stored");
+        match self.db.write(&out.row) {
+            Ok(_) => {
+                self.write_latch.succeeded();
+                self.events.diagnostics_sink().passed(
+                    &codes::CORE_RECORD_FAILED,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    Op::of("telemetry.write"),
+                );
+            }
+            Err(e) if self.write_latch.failed() => {
+                tracing::warn!(error = %e, "a telemetry sample could not be stored");
+                let sink = self.events.diagnostics_sink();
+                sink.report(
+                    &codes::CORE_RECORD_FAILED,
+                    PlaceComponent::Process,
+                    CORE_PROCESS, Op::of("telemetry.write"),
+                    &format!("Hardware readings could not be stored, so the Hardware panel's history misses them: {e}"),
+                    Value::Null,
+                );
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "telemetry samples still can't be stored");
+            }
         }
         *lock(&self.latest) = out.snapshot.clone();
         *lock(&self.vram) = out.vram;
+        let sink = self.events.diagnostics_sink();
+        let mut settled = lock(&self.alerts_settled);
         for event in out.events {
+            hardware_finding(&sink, &event);
+            if let Some(raised) = event["alert"]["id"].as_str() {
+                settled.insert(raised.to_string());
+            }
             self.events.publish(TOPIC, event);
         }
+        // An alert this run could have raised and didn't: a finding an earlier run left open
+        // is verified, once (an alert raised later this run comes back after it).
+        for id in out.quiet {
+            if settled.insert(id.to_string()) {
+                sink.passed(
+                    &codes::HARDWARE_ALERT,
+                    PlaceComponent::Hardware,
+                    id,
+                    Op::of("telemetry.alerts"),
+                );
+            }
+        }
+        drop(settled);
         self.events.publish(
             TOPIC,
             json!({"kind": "sample", "snapshot": serde_json::to_value(&out.snapshot)
@@ -899,6 +995,37 @@ impl Inner {
         for hook in hooks {
             hook();
         }
+    }
+}
+
+/// A Hardware alert opens a `hardware.alert` finding at `hardware:<alert id>`, and its
+/// `alert_cleared` verifies it (QA-098, QA-114).
+fn hardware_finding(diagnostics: &DiagnosticsSink, event: &Value) {
+    match event["kind"].as_str() {
+        Some("alert") => {
+            let alert = &event["alert"];
+            let id = alert["id"].as_str().unwrap_or_default();
+            let kind = alert["kind"].as_str().unwrap_or_default();
+            diagnostics.report(
+                &codes::HARDWARE_ALERT,
+                PlaceComponent::Hardware,
+                id,
+                Op::of("telemetry.alerts"),
+                &format!("A Hardware alert is raised: {kind}"),
+                json!({"id": id, "alert_kind": kind, "value": alert["value"]}),
+            );
+        }
+        Some("alert_cleared") => {
+            if let Some(id) = event["id"].as_str() {
+                diagnostics.passed(
+                    &codes::HARDWARE_ALERT,
+                    PlaceComponent::Hardware,
+                    id,
+                    Op::of("telemetry.alerts"),
+                );
+            }
+        }
+        _ => {}
     }
 }
 
@@ -943,6 +1070,7 @@ impl Telemetry {
             started
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0)),
+            &events.diagnostics_sink(),
         );
         let (run, run_mono_ms) = (unix_ms(started), mono_ms(started_mono));
         let mut sampler = Sampler::new(src, power.clone(), mode == TickMode::Real);
@@ -981,6 +1109,10 @@ impl Telemetry {
             has_gpu: AtomicBool::new(has_gpu),
             hooks: Mutex::new(Vec::new()),
             samples: watch::Sender::new(0),
+            prune_latch: FailureLatch::default(),
+            write_latch: FailureLatch::default(),
+            sample_latch: FailureLatch::default(),
+            alerts_settled: Mutex::new(BTreeSet::new()),
         });
         let cancel = CancellationToken::new();
         let task =
@@ -1119,6 +1251,15 @@ impl Telemetry {
         .await;
         if let Err(e) = done {
             tracing::error!(error = %e, "a manual telemetry sample failed");
+            let sink = self.inner.events.diagnostics_sink();
+            sink.report(
+                &codes::CORE_BUG,
+                PlaceComponent::Process,
+                CORE_PROCESS,
+                Op::of("telemetry.sample"),
+                &format!("A hardware sample stopped on a fault: {e}"),
+                json!({"thread": "telemetry"}),
+            );
         }
         self.snapshot()
     }
@@ -1218,11 +1359,22 @@ impl Telemetry {
                 EnergySlice::default()
             }
             Ok(Err(e)) => {
-                tracing::warn!(error = %e, "a job's energy could not be read from telemetry.db");
+                tracing::info!(error = %e, "a job's energy could not be read from telemetry.db");
                 EnergySlice::default()
             }
             Err(e) => {
                 tracing::warn!(error = %e, "a job's energy read did not finish");
+                let sink = self.inner.events.diagnostics_sink();
+                sink.report(
+                    &codes::CORE_BUG,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    Op::of("telemetry.energy"),
+                    &format!(
+                        "Reading a job's energy stopped on a fault, so its figures are missing: {e}"
+                    ),
+                    json!({"thread": "telemetry"}),
+                );
                 EnergySlice::default()
             }
         }
@@ -1250,7 +1402,7 @@ impl Telemetry {
                             "a job's sample times are not read: telemetry.db is closed"
                         );
                     } else {
-                        tracing::warn!(error = %e, "a job's sample times could not be read");
+                        tracing::info!(error = %e, "a job's sample times could not be read");
                     }
                 })
                 .ok()
@@ -1442,8 +1594,21 @@ async fn run_real(inner: Arc<Inner>, cancel: CancellationToken) {
             _ = every.tick() => {}
         }
         let step = inner.clone();
-        if let Err(e) = tokio::task::spawn_blocking(move || step.sample_once()).await {
-            tracing::error!(error = %e, "a telemetry sample failed");
+        match tokio::task::spawn_blocking(move || step.sample_once()).await {
+            Ok(()) => inner.sample_latch.succeeded(),
+            Err(e) if inner.sample_latch.failed() => {
+                tracing::error!(error = %e, "a telemetry sample failed");
+                let sink = inner.events.diagnostics_sink();
+                sink.report(
+                    &codes::CORE_BUG,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    Op::of("telemetry.sample"),
+                    &format!("A hardware sample stopped on a fault: {e}"),
+                    json!({"thread": "telemetry"}),
+                );
+            }
+            Err(e) => tracing::debug!(error = %e, "telemetry samples still fail"),
         }
     }
 }

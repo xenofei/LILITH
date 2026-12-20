@@ -37,6 +37,7 @@ use serde_json::{Value, json};
 use super::redirects::REDIRECTS_YAML;
 use super::resolve::Resolver;
 use super::{ProjectFile, read_project};
+use crate::events::Op;
 use crate::graph::is_stale;
 use crate::index::{Index, IndexError};
 use crate::store::{Store, StoreError, Writer, WsPath};
@@ -401,9 +402,11 @@ pub async fn stale_ref(
             .and_then(|v| v.content_hash),
         Err(e) => {
             tracing::warn!(project, asset_id, error = %e, "a stale asset's versions can't be read");
-            let diagnostics = store.diagnostics();
+            let diagnostics = store
+                .diagnostics()
+                .file(&format!("{asset_id}.manifest.json"));
             diagnostics.report(
-                &codes::STORE_FILE_UNUSABLE,
+                &codes::STORE_FILE_UNUSABLE, Op::of("projects.stale_ref"),
                 &format!("A stale asset's versions can't be read, so its reference carries no content hash: {e}"),
                 json!({"project": project, "asset_id": asset_id}),
             );
@@ -412,12 +415,19 @@ pub async fn stale_ref(
     };
     if sha256.is_none() {
         tracing::warn!(project, asset_id, %version, "no folder for the approved version; its ref carries no content hash");
-        let diagnostics = store.diagnostics();
+        let diagnostics = store
+            .diagnostics()
+            .file(&format!("{asset_id}.manifest.json"));
         diagnostics.report(
-            &codes::STORE_FILE_UNUSABLE,
+            &codes::STORE_FILE_UNUSABLE, Op::of("projects.stale_ref"),
             &format!("The approved version v{version} of an asset has no folder, so its reference carries no content hash."),
             json!({"project": project, "asset_id": asset_id, "version": version.to_string()}),
         );
+    } else {
+        store
+            .diagnostics()
+            .file(&format!("{asset_id}.manifest.json"))
+            .passed(&codes::STORE_FILE_UNUSABLE, Op::of("projects.stale_ref"));
     }
     AssetRef::Sealed {
         ws: ws_id.to_string(),

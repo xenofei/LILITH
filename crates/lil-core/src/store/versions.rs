@@ -94,6 +94,7 @@ use super::staging::SEAL_PREFIX;
 use super::write::{
     PathLock, Seen, Store, StoreError, blocking, exists, link_refused, lock, remove_if_hash, see,
 };
+use crate::events::Op;
 
 /// `FILE_ATTRIBUTE_READONLY`.
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
@@ -911,15 +912,24 @@ impl Store {
         for top in tops {
             let rel = WsPath::from_disk(format!("{run}/{top}"));
             match self.exists_now(&rel.abs(self.root())).await {
-                Ok(true) => {}
-                Ok(false) => gone.push(rel),
+                Ok(true) => self.diagnostics().passed(
+                    &codes::CORE_UPKEEP_FAILED,
+                    Op::of("versions.check_run_file"),
+                ),
+                Ok(false) => {
+                    self.diagnostics().passed(
+                        &codes::CORE_UPKEEP_FAILED,
+                        Op::of("versions.check_run_file"),
+                    );
+                    gone.push(rel);
+                }
                 // Not reported as gone: the index keeps it until the watcher or the next
                 // reconcile looks again.
                 Err(e) => {
                     tracing::warn!(path = %rel, error = %e, "whether a sealed run file left the run can't be checked");
                     let diagnostics = self.diagnostics();
                     diagnostics.report(
-                        &codes::CORE_UPKEEP_FAILED,
+                        &codes::CORE_UPKEEP_FAILED, Op::of("versions.check_run_file"),
                         &format!("Whether a sealed candidate run's file left the run can't be checked; the index looks again later: {e}"),
                         json!({"path": rel.as_str()}),
                     );
@@ -1147,7 +1157,7 @@ impl Store {
                 tracing::warn!(manifest = %manifest, error = %e, "a manifest can't be read; its versions are read without it");
                 let diagnostics = self.diagnostics();
                 diagnostics.report(
-                    &codes::MANIFEST_NEEDS_REPAIR,
+                    &codes::MANIFEST_NEEDS_REPAIR, Op::of("versions.read_manifest"),
                     &format!("A manifest can't be read, so its asset's versions are listed without it: {e}"),
                     json!({"manifest": manifest.as_str()}),
                 );

@@ -29,6 +29,7 @@ use super::git_gate::GIT_WAIT;
 use super::logs::LogKind;
 use super::paths::{Writer, WsPath, path_key, writable};
 use super::write::{ChangeKind, Seen, Store, StoreError, StoreEvent, Written, blocking, event};
+use crate::events::Op;
 
 /// An output to ingest: a file in a staging handle, moved (renamed, same volume) to `to`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -471,12 +472,16 @@ impl Store {
                 .await
                 .map_err(|e| StoreError::io(&WsPath::from_disk(String::new()), &e))?
         };
-        if !unlisted.is_empty() {
+        if unlisted.is_empty() {
+            self.diagnostics()
+                .passed(&codes::CORE_UPKEEP_FAILED, Op::of("orphans.list_conflicts"));
+        } else {
             let folders: Vec<WsPath> = unlisted.iter().map(|(dir, _)| self.rel_of(dir)).collect();
             tracing::warn!(?unlisted, "the orphan scan can't list some folders");
             let diagnostics = self.diagnostics();
             diagnostics.report(
                 &codes::CORE_UPKEEP_FAILED,
+                Op::of("orphans.list_conflicts"),
                 &format!(
                     "The orphan scan couldn't list {} folder(s), so the conflict copies in them aren't listed: {}",
                     unlisted.len(),
@@ -561,16 +566,22 @@ impl Store {
             );
             blocking(move || asset_manifests(probe.as_ref(), &dir, &[&id])).await
         };
+        let list_asset = Op::new("orphans.list_asset", asset_rel);
         let name = match names {
-            Ok(names) => names
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| format!("{asset_id}.manifest.json")),
+            Ok(names) => {
+                self.diagnostics()
+                    .passed(&codes::CORE_UPKEEP_FAILED, list_asset);
+                names
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| format!("{asset_id}.manifest.json"))
+            }
             Err(e) => {
                 tracing::warn!(folder = %asset_rel, error = %e, "an asset folder can't be listed; its folders aren't checked for orphans");
                 let diagnostics = self.diagnostics();
                 diagnostics.report(
                     &codes::CORE_UPKEEP_FAILED,
+                    list_asset,
                     &format!("An asset folder can't be listed, so its folders aren't checked for orphans: {e}"),
                     json!({"folder": asset_rel}),
                 );
@@ -591,6 +602,7 @@ impl Store {
                         let diagnostics = self.diagnostics();
                         diagnostics.report(
                             &codes::MANIFEST_NEEDS_REPAIR,
+                            Op::new("orphans.read_manifest", manifest_rel.as_str()),
                             "A manifest doesn't parse, so its asset's folders aren't checked for orphans",
                             json!({"manifest": manifest_rel.as_str()}),
                         );
@@ -603,6 +615,7 @@ impl Store {
                 let diagnostics = self.diagnostics();
                 diagnostics.report(
                     &codes::MANIFEST_NEEDS_REPAIR,
+                    Op::new("orphans.read_manifest", manifest_rel.as_str()),
                     &format!("A manifest can't be read, so its asset's folders aren't checked for orphans: {e}"),
                     json!({"manifest": manifest_rel.as_str()}),
                 );

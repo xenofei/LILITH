@@ -35,7 +35,7 @@ use crate::engines::{
     COMFYUI_ROLE, Catalogue, EngineClass, EngineState, EngineStatus, InventoryStatus,
     LaunchProfileStatus, Listen, OutsideJobs, TOPIC,
 };
-use crate::events::EventBus;
+use crate::events::{CORE_PROCESS, EventBus, Op, PlaceComponent};
 use crate::jobs::{EngineKind, Jobs};
 use crate::meter::UsageSink;
 use crate::state::StateDb;
@@ -810,6 +810,12 @@ impl Comfy {
                 .await
             {
                 Ok(()) => {
+                    self.events.diagnostics_sink().passed(
+                        &codes::CORE_RECORD_FAILED,
+                        PlaceComponent::Process,
+                        CORE_PROCESS,
+                        Op::of("engines.record_outside_usage"),
+                    );
                     if let Err(e) =
                         super::outside::mark_recorded(&self.suite, &u.prompt_id, now).await
                     {
@@ -818,6 +824,14 @@ impl Comfy {
                 }
                 Err(e) => {
                     tracing::error!(code = %e.code, error = %e.message, "a paid outside prompt's usage line could not be written; the next core writes it");
+                    let sink = self.events.diagnostics_sink();
+                    sink.report(
+                        &codes::CORE_RECORD_FAILED,
+                        PlaceComponent::Process,
+                        CORE_PROCESS, Op::of("engines.record_outside_usage"),
+                        &format!("The usage of a paid prompt run outside the suite could not be written down; the next start writes it: {}", e.message),
+                        json!({"code": e.code}),
+                    );
                 }
             }
         }

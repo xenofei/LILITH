@@ -85,6 +85,9 @@ pub const NAMES: &[&str] = &[
     // At the start of the suite scope's cap repair at start, before it reads anything (plan
     // DF, Task 10: `cap.reservations_held`'s failure mode).
     "caps.before_repair",
+    // Before the watcher's whole-workspace rescan reconciles anything (plan DF, Task 10:
+    // `watch.rescan_failed`'s failure mode).
+    "watch.before_rescan",
 ];
 
 /// The exit code of the `abort` action.

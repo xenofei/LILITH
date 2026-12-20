@@ -21,9 +21,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use lil_core::confirm::{AgentConfirm, Confirm, McpConfirmation, NoNotificationPath, UiPresence};
+use lil_core::diagnostics::{
+    Diagnostics, DiagnosticsSources, Finding, STORE_FILE, State, Store as DiagnosticsStore,
+};
 use lil_core::engines::Engines;
 use lil_core::engines::comfyui::install::{self, ExactVersion, NodeId};
-use lil_core::events::EventBus;
+use lil_core::events::{EventBus, Reporter};
 use lil_core::identity::TrustedDirs;
 use lil_core::jobs::{
     EngineKind, JobCaller, JobCtx, JobDone, JobFailure, JobFuture, JobHandler, JobId, JobOrigin,
@@ -1037,6 +1040,151 @@ async fn alerts_once_per_level_per_period() {
     rig.caps.settle(&rv, None, true).await.unwrap();
     let feb_alerts = alerts(&watch.events(&rig).await);
     assert_eq!(feb_alerts, [("monthly".to_string(), 50, feb)]);
+}
+
+/// Diagnostics over the rig's bus, installed as its reporting route, so the caps' findings
+/// open there.
+fn diagnostics(rig: &Rig) -> Arc<Diagnostics> {
+    let clock: Arc<dyn Clock> = rig.clock.clone();
+    let d = Diagnostics::new(
+        rig.env.env.clone(),
+        clock.clone(),
+        rig.events.clone(),
+        DiagnosticsSources::default(),
+        DiagnosticsStore::open(&rig.env.env.local_dir().join(STORE_FILE), clock),
+    );
+    rig.events.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+    d
+}
+
+/// The one finding Diagnostics holds, if any.
+fn the_finding(d: &Diagnostics) -> Option<Finding> {
+    let listed = d.findings(None, None).findings;
+    assert!(listed.len() <= 1, "{listed:?}");
+    listed.into_iter().next()
+}
+
+/// Reserves and settles `amount` USD, billed.
+async fn spend(rig: &Rig, amount: &str, owner: &str) {
+    let rv = rig.reserved(amount, owner).await;
+    rig.caps.settle(&rv, None, true).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")] // spec: QA-098, CORE-089
+async fn cap_alert_opens_a_finding() {
+    let rig = Rig::new(MONTHLY_1);
+    let d = diagnostics(&rig);
+    spend(&rig, "0.4", "c_a").await;
+    assert!(the_finding(&d).is_none(), "below 50 %: no alert");
+    spend(&rig, "0.2", "c_b").await;
+    let f = the_finding(&d).expect("the 50 % alert opened a finding");
+    assert_eq!(
+        (f.code.as_str(), f.place.as_str(), f.occurrences),
+        ("cap.alert", "cap:monthly", 1)
+    );
+    // The next level is another occurrence of the same finding.
+    spend(&rig, "0.25", "c_c").await;
+    let f = the_finding(&d).unwrap();
+    assert_eq!((f.place.as_str(), f.occurrences), ("cap:monthly", 2));
+}
+
+#[tokio::test(flavor = "multi_thread")] // spec: QA-098, QA-114, CORE-089
+async fn cap_alert_is_verified_when_the_cap_is_back_below_its_level() {
+    let rig = Rig::new(MONTHLY_1);
+    let d = diagnostics(&rig);
+    spend(&rig, "0.6", "c_a").await;
+    assert_eq!(the_finding(&d).unwrap().state, State::New);
+    // Still above its level: nothing changes.
+    spend(&rig, "0.1", "c_b").await;
+    assert_eq!(the_finding(&d).unwrap().state, State::New);
+    // A new month: the first evaluation finds the cap below its level.
+    rig.clock.shift_utc(31 * 86_400);
+    spend(&rig, "0.1", "c_c").await;
+    assert_eq!(the_finding(&d).unwrap().state, State::VerifiedFixed);
+    // Past the level again: it came back; a raised cap verifies it once more.
+    spend(&rig, "0.5", "c_d").await;
+    assert_eq!(the_finding(&d).unwrap().state, State::CameBack);
+    lil_testkit::files::write_file(&rig.env.env.suite_toml(), MONTHLY_10.as_bytes());
+    spend(&rig, "0.1", "c_e").await;
+    assert_eq!(the_finding(&d).unwrap().state, State::VerifiedFixed);
+}
+
+#[tokio::test(flavor = "multi_thread")] // spec: QA-098, QA-114, CORE-089
+async fn a_late_settle_of_an_earlier_month_never_verifies_this_months_alert() {
+    let rig = Rig::new(MONTHLY_1);
+    let d = diagnostics(&rig);
+    // Reserved in one month, settled only after the next one began.
+    let late = rig.reserved("0.1", "c_late").await;
+    rig.clock.shift_utc(31 * 86_400);
+    spend(&rig, "0.6", "c_a").await;
+    assert_eq!(the_finding(&d).unwrap().state, State::New);
+    // The earlier month is far below its level; this month is still at 60 %.
+    rig.caps.settle(&late, None, true).await.unwrap();
+    assert_eq!(the_finding(&d).unwrap().state, State::New);
+}
+
+/// The occurrences of the one finding Diagnostics holds (0 without one).
+fn occurrences(d: &Diagnostics) -> u64 {
+    the_finding(d).map_or(0, |f| f.occurrences)
+}
+
+#[tokio::test(flavor = "multi_thread")] // spec: QA-106
+async fn a_caps_key_that_is_not_a_cap_is_reported_once_each_time_it_appears() {
+    let typo = |key: &str| format!("[caps]\nmonthly = \"1\"\n{key} = \"2\"\n");
+    let rig = Rig::new(&typo("montly"));
+    let d = diagnostics(&rig);
+    // Every reserve, settle and view reads the file: one report however many reads.
+    for _ in 0..10 {
+        rig.caps.display_currency();
+    }
+    let f = the_finding(&d).expect("the typo is reported");
+    assert_eq!(
+        (f.code.as_str(), f.place.as_str(), f.occurrences),
+        ("store.file_unusable", "file:suite.toml", 1)
+    );
+    // Another typo is reported again.
+    let write =
+        |text: &str| lil_testkit::files::write_file(&rig.env.env.suite_toml(), text.as_bytes());
+    write(&typo("mnthly"));
+    for _ in 0..3 {
+        rig.caps.display_currency();
+    }
+    assert_eq!(occurrences(&d), 2);
+    // Fixed, then the same typo again: reported again.
+    write(MONTHLY_1);
+    rig.caps.display_currency();
+    write(&typo("mnthly"));
+    rig.caps.display_currency();
+    rig.caps.display_currency();
+    assert_eq!(occurrences(&d), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")] // spec: QA-106
+async fn a_money_entry_left_out_is_reported_once_each_time_it_appears() {
+    let currency = |code: &str| format!("[money]\ndisplay_currency = \"{code}\"\n");
+    let rig = Rig::new(&currency("dollars"));
+    let d = diagnostics(&rig);
+    for _ in 0..10 {
+        rig.meter.money_settings().await;
+    }
+    let f = the_finding(&d).expect("the entry left out is reported");
+    assert_eq!(
+        (f.code.as_str(), f.place.as_str(), f.occurrences),
+        ("store.file_unusable", "file:suite.toml", 1)
+    );
+    let write =
+        |text: &str| lil_testkit::files::write_file(&rig.env.env.suite_toml(), text.as_bytes());
+    write(&currency("euros"));
+    for _ in 0..3 {
+        rig.meter.money_settings().await;
+    }
+    assert_eq!(occurrences(&d), 2);
+    write(&currency("USD"));
+    rig.meter.money_settings().await;
+    write(&currency("euros"));
+    rig.meter.money_settings().await;
+    rig.meter.money_settings().await;
+    assert_eq!(occurrences(&d), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-090, CORE-083

@@ -55,6 +55,8 @@ pub const NAMES: &[&str] = &[
     "collections.after_replace_payload",
     // Plan DF, Task 10: at the start of the suite scope's cap repair at start.
     "caps.before_repair",
+    // Plan DF, Task 10: before the watcher's whole-workspace rescan reconciles anything.
+    "watch.before_rescan",
 ];
 
 /// Every fail point action, a closed list.
@@ -101,7 +103,7 @@ mod tests {
             "store.between_renames=abort,watch.start=unsupported,store.write_temp=disk_full"
         );
         // Every name and action of the closed lists is accepted.
-        assert_eq!((NAMES.len(), ACTIONS.len()), (32, 5));
+        assert_eq!((NAMES.len(), ACTIONS.len()), (33, 5));
         for name in NAMES {
             for action in ACTIONS {
                 assert_eq!(spec(&[(name, action)]), format!("{name}={action}"));

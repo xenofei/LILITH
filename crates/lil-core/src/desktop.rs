@@ -50,7 +50,7 @@ use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::events::{CORE_PROCESS, DiagnosticsSink, EventBus, PlaceComponent};
+use crate::events::{CORE_PROCESS, DiagnosticsSink, EventBus, Op, PlaceComponent};
 use crate::jobs::{Jobs, Lane, PauseReason};
 use crate::session::Session;
 use crate::store::FailPoints;
@@ -453,6 +453,7 @@ impl DesktopSettingsStore {
                     &codes::CORE_BUG,
                     PlaceComponent::Process,
                     CORE_PROCESS,
+                    Op::of("desktop.read_state"),
                     &format!("Reading the desktop's state failed: {e}"),
                     serde_json::Value::Null,
                 );
@@ -534,13 +535,22 @@ fn read_desktop_toml(env: &Env, diagnostics: &DiagnosticsSink) -> DesktopToml {
     let path = env.suite_toml_to_read();
     let text = match env.read_suite_toml() {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DesktopToml::default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            diagnostics.passed(
+                &codes::STORE_FILE_UNUSABLE,
+                PlaceComponent::File,
+                "suite.toml",
+                Op::of("desktop.read_settings"),
+            );
+            return DesktopToml::default();
+        }
         Err(e) => {
             tracing::warn!(path = %path.display(), error = %e, "suite.toml can't be read; the desktop settings' defaults apply");
             diagnostics.report(
                 &codes::STORE_FILE_UNUSABLE,
-                PlaceComponent::Process,
-                CORE_PROCESS,
+                PlaceComponent::File,
+                "suite.toml",
+                Op::of("desktop.read_settings"),
                 &format!("suite.toml can't be read, so the desktop settings' defaults apply: {e}"),
                 json!({"file": "suite.toml", "section": "[desktop]"}),
             );
@@ -548,13 +558,22 @@ fn read_desktop_toml(env: &Env, diagnostics: &DiagnosticsSink) -> DesktopToml {
         }
     };
     match SuiteToml::parse(&text) {
-        Ok(suite) => suite.desktop(),
+        Ok(suite) => {
+            diagnostics.passed(
+                &codes::STORE_FILE_UNUSABLE,
+                PlaceComponent::File,
+                "suite.toml",
+                Op::of("desktop.read_settings"),
+            );
+            suite.desktop()
+        }
         Err(e) => {
             tracing::warn!(path = %path.display(), error = %e, "suite.toml doesn't parse; the desktop settings' defaults apply");
             diagnostics.report(
                 &codes::STORE_FILE_UNUSABLE,
-                PlaceComponent::Process,
-                CORE_PROCESS,
+                PlaceComponent::File,
+                "suite.toml",
+                Op::of("desktop.read_settings"),
                 &format!("suite.toml doesn't parse, so the desktop settings' defaults apply: {e}"),
                 json!({"file": "suite.toml", "section": "[desktop]"}),
             );
@@ -647,6 +666,14 @@ impl PowerHold {
                 s.held = want;
                 s.refused = false;
                 tracing::info!(held = want, "keep-awake: the power request changed");
+                if want {
+                    self.diagnostics.passed(
+                        &codes::DESKTOP_KEEP_AWAKE_FAILED,
+                        PlaceComponent::Process,
+                        CORE_PROCESS,
+                        Op::of("desktop.keep_awake"),
+                    );
+                }
                 true
             }
             Err(e) => {
@@ -661,7 +688,7 @@ impl PowerHold {
                         diagnostics.report(
                             &codes::DESKTOP_KEEP_AWAKE_FAILED,
                             PlaceComponent::Process,
-                            CORE_PROCESS,
+                            CORE_PROCESS, Op::of("desktop.keep_awake"),
                             &format!("Windows refused keep-awake's power request, so the PC may sleep during a GPU-heavy job: {e}"),
                             serde_json::Value::Null,
                         );

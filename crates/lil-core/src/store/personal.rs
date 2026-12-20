@@ -29,7 +29,7 @@ use super::trash::{
     refuse_link_at, refuse_linked_trash, remove_if_empty, restore_name,
 };
 use super::write::{Seen, StoreError, blocking, link_refused, read_all, see};
-use crate::events::PlacedSink;
+use crate::events::{Op, PlacedSink};
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
@@ -471,11 +471,18 @@ impl Personal {
             None => drop_empty_entry(&dir, &day),
         })
         .await;
+        if cleaned.is_ok() {
+            self.diagnostics.passed(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::of("trash.restore.drop_record"),
+            );
+        }
         if let Err(e) = cleaned {
             tracing::warn!(entry = %entry_id, error = %e, "a restored trash entry's record stays");
             let diagnostics = &self.diagnostics;
             diagnostics.report(
                 &codes::CORE_UPKEEP_FAILED,
+                Op::of("trash.restore.drop_record"),
                 &format!("A personal resource came back from the trash, but its trash entry's record couldn't be removed: {e}"),
                 json!({"entry": entry_id}),
             );
@@ -493,16 +500,21 @@ impl Personal {
     pub async fn maintenance(&self, now_utc: i64) -> Result<Vec<String>, StoreError> {
         let mut purged = Vec::new();
         for entry in self.found().await? {
+            let record = self
+                .diagnostics
+                .file(&entry.dir.join(super::trash::RECORD).to_string_lossy());
             let Some(due) = parse_rfc3339(&entry.record.purge_after) else {
                 tracing::warn!(entry = %entry.dir.display(), "a trash entry whose purge_after can't be read is kept");
-                let diagnostics = &self.diagnostics;
+                let diagnostics = record;
                 diagnostics.report(
                     &codes::STORE_FILE_UNUSABLE,
+                    Op::of("trash.read_purge_date"),
                     "A personal trash entry's record has a purge date that can't be read, so the entry is kept.",
                     json!({"entry": entry.record.entry_id}),
                 );
                 continue;
             };
+            record.passed(&codes::STORE_FILE_UNUSABLE, Op::of("trash.read_purge_date"));
             if now_utc < due {
                 continue;
             }
@@ -510,6 +522,8 @@ impl Personal {
             let (root, probe) = (self.root.clone(), self.probe.clone());
             match blocking(move || purge_entry(&root, probe.as_ref(), &dir, &day)).await {
                 Ok(()) => {
+                    self.diagnostics
+                        .passed(&codes::CORE_UPKEEP_FAILED, Op::of("trash.purge"));
                     tracing::info!(entry = %entry.record.entry_id, "personal trash entry purged");
                     purged.push(entry.record.entry_id.clone());
                 }
@@ -518,6 +532,7 @@ impl Personal {
                     let diagnostics = &self.diagnostics;
                     diagnostics.report(
                         &codes::CORE_UPKEEP_FAILED,
+                        Op::of("trash.purge"),
                         &format!("A personal trash entry past its date couldn't be removed; the next upkeep tries again: {e}"),
                         json!({"entry": entry.record.entry_id}),
                     );

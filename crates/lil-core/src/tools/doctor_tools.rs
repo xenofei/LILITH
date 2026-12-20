@@ -112,7 +112,7 @@ use super::workspace_tools::{
     GITATTRIBUTES_ENTRY, GITIGNORE_ENTRIES, HookState, LFS_BEGIN, LFS_CLASSES, LFS_END, LfsBlock,
     WORKSPACE_MODULE, hook_state, lfs_block, with_lfs_block, with_lines, write_hook,
 };
-use crate::events::PlacedSink;
+use crate::events::{Op, PlacedSink};
 use crate::index::FileState;
 use crate::projects::active::STATE_JSON;
 use crate::session::Session;
@@ -1480,6 +1480,7 @@ async fn listed_checks(open: &OpenWorkspace) -> Vec<DoctorCheck> {
                 let paths: Vec<&str> = found.iter().map(WsPath::as_str).collect();
                 open.store.diagnostics().report(
                     &codes::STORE_ORPHAN,
+                    Op::of("doctor.list_orphans"),
                     &format!("{} orphan(s) are listed for review", found.len()),
                     json!({ "orphans": paths }),
                 );
@@ -2242,16 +2243,27 @@ async fn instruction_check(open: &OpenWorkspace) -> Option<DoctorCheck> {
 /// [`DOCTOR_EXEMPT_PATH`] and anything in a `.git` folder. A folder below the root that can't
 /// be read is left out and reported to `diagnostics`; the root itself is an error.
 fn instruction_paths(root: &Path, diagnostics: &PlacedSink) -> std::io::Result<Vec<String>> {
+    const READ_FOLDER: &str = "doctor.read_instruction_folder";
     let mut found = Vec::new();
     let mut folders = vec![(String::new(), root.to_path_buf(), false)];
     while let Some((prefix, folder, inside)) = folders.pop() {
         let entries = match std::fs::read_dir(lil_platform::fs::long_path(&folder)) {
-            Ok(entries) => entries,
+            Ok(entries) => {
+                // Each folder is its own subject: a good run of reading that one (QA-114).
+                if !prefix.is_empty() {
+                    diagnostics
+                        .file(&prefix)
+                        .passed(&codes::STORE_FILE_UNUSABLE, Op::of(READ_FOLDER));
+                }
+                entries
+            }
             Err(e) if prefix.is_empty() => return Err(e),
             Err(e) => {
                 tracing::warn!(folder = %prefix, error = %e, "a folder can't be read for instruction files");
+                let diagnostics = diagnostics.file(&prefix);
                 diagnostics.report(
                     &codes::STORE_FILE_UNUSABLE,
+                    Op::of(READ_FOLDER),
                     &format!("A folder of the workspace can't be read, so it isn't checked for files Claude Code reads as instructions: {e}"),
                     json!({"folder": prefix}),
                 );

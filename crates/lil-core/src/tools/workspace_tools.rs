@@ -792,7 +792,18 @@ async fn adopt(
             Some(warning),
         ));
     }
-    if let Err(e) = set_workspace_file_id(&ws.path, &ws.id, true, fp).await {
+    let written = set_workspace_file_id(&ws.path, &ws.id, true, fp).await;
+    if written.is_ok() {
+        t.hub
+            .events()
+            .diagnostics_sink()
+            .at(crate::events::PlaceComponent::Workspace, &ws.id)
+            .passed(
+                &lil_protocol::codes::CORE_UPKEEP_FAILED,
+                crate::events::Op::of("workspace.write_id"),
+            );
+    }
+    if let Err(e) = written {
         tracing::warn!(workspace = %ws.path.display(), error = %e, "the workspace id can't be written; the first read-write open writes it");
         let diagnostics = t
             .hub
@@ -800,7 +811,7 @@ async fn adopt(
             .diagnostics_sink()
             .at(crate::events::PlaceComponent::Workspace, &ws.id);
         diagnostics.report(
-            &lil_protocol::codes::CORE_UPKEEP_FAILED,
+            &lil_protocol::codes::CORE_UPKEEP_FAILED, crate::events::Op::of("workspace.write_id"),
             &format!("The workspace id can't be written to lilith.yaml; the first read-write open writes it: {e}"),
             serde_json::Value::Null,
         );

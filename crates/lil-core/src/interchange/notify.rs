@@ -65,8 +65,8 @@ use lil_protocol::app::{
     ConfirmationView, DesktopSettings, HandlersWire, NotificationPath as PathWire, ShortcutWire,
     ToastsWire,
 };
-use lil_protocol::{CallerKind, Cover, EventKind, EventParams};
-use serde_json::Value;
+use lil_protocol::{CallerKind, Cover, EventKind, EventParams, codes};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -74,7 +74,7 @@ use tokio_util::sync::CancellationToken;
 use super::toast_xml::{SHOWN_CHARS, ToastActions, ToastText, cut_token, shown_plain, toast_xml};
 use crate::confirm::{Confirm, ListState, NotificationPath};
 use crate::desktop::{DesktopSettingsStore, DesktopWatch, UiApps};
-use crate::events::{ClientId, EventBus};
+use crate::events::{CORE_PROCESS, ClientId, EventBus, Op, PlaceComponent};
 use crate::jobs::{BatchJob, JobId, JobStatus, Jobs, Priority, Surface};
 use crate::state::{StateDb, StateError};
 
@@ -333,7 +333,7 @@ impl Notifier {
                 };
                 let Some(p) = event_of(&line) else { continue };
                 if p.kind == EventKind::ResyncRequired {
-                    tracing::warn!(
+                    tracing::info!(
                         "the notifier missed caps events; a cap alert's toast may be lost"
                     );
                     continue;
@@ -588,7 +588,7 @@ impl Notifier {
             match all_toasted(db, ids.clone()).await {
                 Ok(true) => return NotifyOutcome::Duplicate,
                 Ok(false) => {}
-                Err(e) => tracing::warn!(error = %e, "the restart-hold toasts could not be read"),
+                Err(e) => tracing::info!(error = %e, "the restart-hold toasts could not be read"),
             }
         }
         let body = if held.len() == 1 {
@@ -609,7 +609,7 @@ impl Notifier {
             && let Some(db) = &state
             && let Err(e) = count_toasted(db, ids, self.utc_ms()).await
         {
-            tracing::warn!(error = %e, "the restart-hold toast could not be recorded");
+            tracing::info!(error = %e, "the restart-hold toast could not be recorded");
         }
         outcome
     }
@@ -781,6 +781,17 @@ impl Notifier {
         .await;
         if let Err(e) = removed {
             tracing::warn!(confirmation = %id, error = %e, "a confirmation toast could not be removed");
+            let sink = self.events.diagnostics_sink();
+            sink.report(
+                &codes::CORE_BUG,
+                PlaceComponent::Process,
+                CORE_PROCESS,
+                Op::of("notify.remove_toast"),
+                &format!(
+                    "Removing a confirmation's toast stopped on a fault, so the toast may stay: {e}"
+                ),
+                json!({"thread": "toast"}),
+            );
         }
     }
 
@@ -790,9 +801,25 @@ impl Notifier {
             return;
         };
         let rows = match confirm.list(ListState::Pending, RECONCILE_LIMIT).await {
-            Ok(rows) => rows,
+            Ok(rows) => {
+                self.events.diagnostics_sink().passed(
+                    &codes::CORE_UPKEEP_FAILED,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    Op::of("notify.reconcile_confirmations"),
+                );
+                rows
+            }
             Err(e) => {
                 tracing::warn!(code = %e.code, "the confirmation toasts could not be reconciled");
+                let sink = self.events.diagnostics_sink();
+                sink.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    PlaceComponent::Process,
+                    CORE_PROCESS, Op::of("notify.reconcile_confirmations"),
+                    &format!("The confirmations' toasts could not be matched to the confirmations still waiting; the next pass tries again: {}", e.message),
+                    json!({"code": e.code}),
+                );
                 return;
             }
         };
@@ -917,7 +944,7 @@ impl Notifier {
             match desktop.post(&toast) {
                 Ok(()) => (NotifyOutcome::Posted, bare),
                 Err(e) => {
-                    tracing::warn!(tag = %toast.tag, group = %toast.group, error = %e, "a toast could not be posted");
+                    tracing::info!(tag = %toast.tag, group = %toast.group, error = %e, "a toast could not be posted");
                     // Reachable sees the failure at once (Appendix G "Ready").
                     settings.notification_path(true);
                     (NotifyOutcome::Unavailable, false)
@@ -927,6 +954,15 @@ impl Notifier {
         .await;
         posted.unwrap_or_else(|e| {
             tracing::error!(error = %e, "posting a toast failed");
+            let sink = self.events.diagnostics_sink();
+            sink.report(
+                &codes::CORE_BUG,
+                PlaceComponent::Process,
+                CORE_PROCESS,
+                Op::of("notify.post_toast"),
+                &format!("Posting a toast stopped on a fault, so it was not shown: {e}"),
+                json!({"thread": "toast"}),
+            );
             (NotifyOutcome::Unavailable, false)
         })
     }

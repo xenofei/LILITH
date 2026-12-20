@@ -115,7 +115,7 @@ use super::stages::{
     Approval, ConfirmDecision, ConfirmInput, IdemRef, PipelineHooks, ReplayDecision, ReserveInput,
     ReserveOutcome, SettingsInput, SettleInput,
 };
-use crate::events::{CORE_PROCESS, EventBus, span as event_span};
+use crate::events::{CORE_PROCESS, EventBus, Op, span as event_span};
 use crate::jobs::{JobId, JobSummary, Jobs, RetryPlan, SubmittedSlot};
 use crate::lifecycle::{CallGuard, FollowUp, Lifecycle};
 use crate::pipeline::RecordSlot;
@@ -313,11 +313,18 @@ impl Dispatcher {
         if file == ProjectFile::Missing {
             return Err(traced(unknown_project(slug)));
         }
-        if let Err(e) = remember_project(&self.inner.active, &session.id, &open, slug).await {
+        let remembered = remember_project(&self.inner.active, &session.id, &open, slug).await;
+        if remembered.is_ok() {
+            open.store.diagnostics().passed(
+                &lil_protocol::codes::CORE_UPKEEP_FAILED,
+                Op::of("tools.remember_project"),
+            );
+        }
+        if let Err(e) = remembered {
             tracing::warn!(project = %slug, error = %e, "the active-project hint in state.json could not be written");
             let diagnostics = open.store.diagnostics();
             diagnostics.report(
-                &lil_protocol::codes::CORE_UPKEEP_FAILED,
+                &lil_protocol::codes::CORE_UPKEEP_FAILED, Op::of("tools.remember_project"),
                 &format!("The workspace's note of its active project could not be written, so a new session starts without it: {e}"),
                 serde_json::json!({"project": slug}),
             );
@@ -969,10 +976,16 @@ impl Inner {
             Ok(false) => Ok(()),
             Err(e) => Err(e),
         };
+        if released.is_ok() {
+            diagnostics.passed(
+                &lil_protocol::codes::CORE_UPKEEP_FAILED,
+                Op::of("tools.release_idem_key"),
+            );
+        }
         if let Err(e) = released {
             tracing::warn!(key = idem.key, error = %e, "the key of an ended confirmation could not be released");
             diagnostics.report(
-                &lil_protocol::codes::CORE_UPKEEP_FAILED,
+                &lil_protocol::codes::CORE_UPKEEP_FAILED, Op::of("tools.release_idem_key"),
                 &format!("The idempotency key of a call whose confirmation was denied or expired could not be released: {e}"),
                 Value::Null,
             );
@@ -1177,15 +1190,22 @@ impl Inner {
         // and, on a read-write workspace, the workspace's hint (ARCH-088).
         if let (Outcome::Ok(_), Some(open), Some(slug)) = (&outcome, &open, &named)
             && lil_schema::is_slug(slug)
-            && let Err(e) = remember_project(&self.active, &session.id, open, slug).await
         {
-            tracing::warn!(project = %slug, error = %e, "the active-project hint in state.json could not be written");
-            let diagnostics = open.store.diagnostics();
-            diagnostics.report(
-                &lil_protocol::codes::CORE_UPKEEP_FAILED,
+            match remember_project(&self.active, &session.id, open, slug).await {
+                Ok(_) => open.store.diagnostics().passed(
+                    &lil_protocol::codes::CORE_UPKEEP_FAILED,
+                    Op::of("tools.remember_project"),
+                ),
+                Err(e) => {
+                    tracing::warn!(project = %slug, error = %e, "the active-project hint in state.json could not be written");
+                    let diagnostics = open.store.diagnostics();
+                    diagnostics.report(
+                &lil_protocol::codes::CORE_UPKEEP_FAILED, Op::of("tools.remember_project"),
                 &format!("The workspace's note of its active project could not be written, so a new session starts without it: {e}"),
                 serde_json::json!({"project": slug}),
             );
+                }
+            }
         }
         // A call that submitted a job leaves 8 and 9 to the job's completion (CORE-015 step 7).
         if let Some(job) = ctx.submitted.get() {
@@ -1195,7 +1215,7 @@ impl Inner {
                 sink.report(
                     &lil_protocol::codes::CORE_BUG,
                     PlaceComponent::Process,
-                    CORE_PROCESS,
+                    CORE_PROCESS, Op::of("tools.dispatch"),
                     &format!("The tool {} submitted a job and also left a record plan; the plan is dropped.", d.name),
                     serde_json::json!({"tool": d.name}),
                 );

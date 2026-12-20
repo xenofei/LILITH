@@ -74,7 +74,7 @@ use rusqlite::{
 };
 use tokio::sync::{OnceCell, mpsc, oneshot};
 
-use crate::events::{CORE_PROCESS, DiagnosticsSink, PlaceComponent};
+use crate::events::{CORE_PROCESS, DiagnosticsSink, Op, PlaceComponent};
 use crate::store::fsops;
 use crate::store::paths::path_key;
 pub use crate::store::{Access, Pending};
@@ -931,7 +931,7 @@ fn run_actor(
             diagnostics.report(
                 &codes::CORE_BUG,
                 PlaceComponent::Process,
-                CORE_PROCESS,
+                CORE_PROCESS, Op::of("state.actor"),
                 "The core's database worker met a fault in its own code and stopped, so the core stops too.",
                 serde_json::json!({"thread": thread}),
             );
@@ -1057,6 +1057,9 @@ fn free_copy_name(folder: &Path, file: &str) -> PathBuf {
 /// `lil_schema::time::compact` stamp is left alone; those stamps sort as their times do. A
 /// failure is reported to `diagnostics`, and the next migration's prune tries again.
 fn prune_pre_migration(root: &Path, now: i64, diagnostics: &DiagnosticsSink) {
+    // Each database's copies are their own subject (QA-114). One clean prune removes every
+    // old copy, so it settles that subject.
+    let root_key = root.to_string_lossy();
     let cutoff = lil_schema::time::compact(now - PRE_MIGRATION_KEPT_SECS);
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
@@ -1065,13 +1068,14 @@ fn prune_pre_migration(root: &Path, now: i64, diagnostics: &DiagnosticsSink) {
             diagnostics.report(
                 &codes::CORE_UPKEEP_FAILED,
                 PlaceComponent::Process,
-                CORE_PROCESS,
+                CORE_PROCESS, Op::new("state.prune_pre_migration", &root_key),
                 &format!("The copies of the core's database kept before its updates can't be listed, so the old ones aren't removed: {e}"),
                 serde_json::Value::Null,
             );
             return;
         }
     };
+    let mut failed = false;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
@@ -1085,15 +1089,24 @@ fn prune_pre_migration(root: &Path, now: i64, diagnostics: &DiagnosticsSink) {
             }
             Err(e) => {
                 tracing::warn!(copy = %old.display(), error = %e, "an old pre-migration copy can't be removed");
+                failed = true;
                 diagnostics.report(
                     &codes::CORE_UPKEEP_FAILED,
                     PlaceComponent::Process,
-                    CORE_PROCESS,
+                    CORE_PROCESS, Op::new("state.prune_pre_migration", &root_key),
                     &format!("A copy of the core's database kept before an update, older than 90 days, can't be removed: {e}"),
                     serde_json::json!({"copy": name}),
                 );
             }
         }
+    }
+    if !failed {
+        diagnostics.settled(
+            &codes::CORE_UPKEEP_FAILED,
+            PlaceComponent::Process,
+            CORE_PROCESS,
+            Op::new("state.prune_pre_migration", &root_key),
+        );
     }
 }
 

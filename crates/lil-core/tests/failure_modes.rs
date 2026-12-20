@@ -11,12 +11,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use lil_core::store::failpoints::{self, FailPoints};
 use lil_core::store::fsops;
 use lil_protocol::{codes, codes_meta};
 use lil_testkit::diagnostics_allow;
 use lil_testkit::files::write_file;
+use lil_testkit::gitops::GitOps;
 use lil_testkit::test_app::TestApp;
 use lil_testkit::{CoreFixture, RawPipe, TestEnv};
 use serde_json::{Value, json};
@@ -38,6 +40,9 @@ const COMPONENTS: &[&str] = &[
     "qml",
     "qt",
     "check",
+    "cap",
+    "hardware",
+    "file",
 ];
 
 /// The place token for the run's workspace id (`env.workspace_id(&ws)`), as
@@ -81,6 +86,9 @@ struct Fixture {
     /// Runs after the watcher fence, on the core's pipe, before the findings are read: the
     /// calls that make the core meet the fault (a `thumbs.request`, a pick).
     after_fence: Option<fn(&TestEnv, &Path, &mut RawPipe)>,
+    /// One fail point, `<name>=<action>`, armed for the core's start, for a fault that needs a
+    /// fail point and calls after the fence both (a table row has one or the other).
+    fail_point: Option<&'static str>,
 }
 
 /// The fixtures a row may name.
@@ -89,23 +97,193 @@ const FIXTURES: &[Fixture] = &[
         name: "malformed_workspace_id",
         before_start: malformed_workspace_id,
         after_fence: None,
+        fail_point: None,
     },
     Fixture {
         name: "pick_log_blocked",
         before_start: pick_log_blocked,
         after_fence: Some(mark_a_take),
+        fail_point: None,
     },
     Fixture {
         name: "sealed_file_changed",
         before_start: sealed_file_changed,
         after_fence: Some(trash_and_restore_the_asset),
+        fail_point: None,
     },
     Fixture {
         name: "keep_awake_refused",
         before_start: nothing_before_start,
         after_fence: Some(run_a_job_with_keep_awake_refused),
+        fail_point: None,
+    },
+    Fixture {
+        name: "index_damaged",
+        before_start: index_damaged,
+        after_fence: None,
+        fail_point: None,
+    },
+    Fixture {
+        name: "rescan_after_git_fails",
+        before_start: nothing_before_start,
+        after_fence: Some(git_takes_and_drops_its_lock),
+        fail_point: Some("watch.before_rescan=io"),
+    },
+    Fixture {
+        name: "inbox_output_is_a_file",
+        before_start: comfyui_output_is_a_file,
+        after_fence: Some(start_comfyui),
+        fail_point: None,
+    },
+    Fixture {
+        name: "call_pending_at_a_crash",
+        before_start: call_pending_at_a_crash,
+        after_fence: None,
+        fail_point: None,
+    },
+    Fixture {
+        name: "thumbs_cache_blocked",
+        before_start: thumbs_cache_blocked,
+        after_fence: Some(request_a_preview),
+        fail_point: None,
+    },
+    Fixture {
+        name: "usage_log_blocked",
+        before_start: usage_log_blocked,
+        after_fence: Some(meter_a_paid_call),
+        fail_point: None,
     },
 ];
+
+/// How long a fixture waits for the core to meet its fault.
+const FAULT_WAIT: Duration = Duration::from_secs(60);
+
+/// Waits until the core on `pipe` holds a finding; `what` names the fault in the panic.
+fn until_a_finding(pipe: &mut RawPipe, what: &str) {
+    let deadline = Instant::now() + FAULT_WAIT;
+    while findings(pipe).is_empty() {
+        assert!(Instant::now() < deadline, "never reported: {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `index.db` holds bytes that aren't a database: the open removes it and rebuilds the index.
+fn index_damaged(env: &TestEnv, ws: &Path) {
+    write_file(
+        &env.workspace_local_dir(ws).join("index.db"),
+        b"not a database, only bytes\n",
+    );
+}
+
+/// Git takes `index.lock` and drops it: the watcher's rescan after git runs (and meets the
+/// armed `watch.before_rescan`).
+fn git_takes_and_drops_its_lock(_env: &TestEnv, ws: &Path, pipe: &mut RawPipe) {
+    let ops = GitOps::begin(ws);
+    pipe.fence(ws);
+    ops.finish();
+    until_a_finding(pipe, "the rescan after git");
+}
+
+/// The owned ComfyUI's folder.
+fn comfy_root(env: &TestEnv) -> std::path::PathBuf {
+    env.root().join("comfy-owned")
+}
+
+/// An owned ComfyUI (the kit's fake) whose output folder (`--output-directory`) is a file, so
+/// the inbox can't watch it once the engine is ready.
+fn comfyui_output_is_a_file(env: &TestEnv, _ws: &Path) {
+    let root = comfy_root(env);
+    write_file(&root.join("main.py"), b"");
+    write_file(&root.join("not-a-folder"), b"a file\n");
+    let text = |p: &Path| p.to_str().expect("a UTF-8 test path").to_string();
+    env.suite_toml_set(&format!(
+        "[engines.comfyui]\nroot = '{}'\npython = '{}'\nport = {}\nautostart = false\n\
+         extra_args = ['--output-directory', 'not-a-folder']\n",
+        text(&root),
+        text(&lil_testkit::ensure_built().fake_comfyui),
+        lil_testkit::free_loopback_port()
+    ));
+}
+
+/// Starts the owned ComfyUI and waits for the inbox's report.
+fn start_comfyui(_env: &TestEnv, _ws: &Path, pipe: &mut RawPipe) {
+    pipe.tool_ok(
+        "engines.start",
+        json!({"engine": "comfyui"}),
+        Some("failure-mode-engine"),
+    );
+    until_a_finding(pipe, "the inbox's watch of an output folder that is a file");
+}
+
+/// A core that ends right after a paid call's write-ahead row committed (the fail point
+/// `meter.after_pending=abort`), leaving the row pending for the next start's recovery.
+fn call_pending_at_a_crash(env: &TestEnv, _ws: &Path) {
+    // The crashing core has no default workspace, so it opens none: its start-up work in the
+    // run's workspace could still be writing that workspace's state.db at the abort, and the
+    // hot rollback journal it left would make the next core refuse the workspace (by design).
+    let suite_toml = env.env.suite_toml();
+    let registered = std::fs::read_to_string(&suite_toml).expect("the run's suite.toml");
+    let mut table: toml::Table = registered.parse().expect("suite.toml is TOML");
+    table.remove("default_workspace");
+    write_file(&suite_toml, toml::to_string(&table).unwrap().as_bytes());
+    let spec = lil_testkit::failpoints::spec(&[("meter.after_pending", "abort")]);
+    let core = CoreFixture::spawn_raw_with_env(env, &[(failpoints::ENV_FAILPOINTS, &spec)]);
+    let mut pipe = RawPipe::connect(env);
+    let hello = pipe.hello(json!({}));
+    assert_eq!(hello["result"]["status"], "ok", "{hello}");
+    let call = json!({"jsonrpc": "2.0", "id": 9_200_001, "method": "tools/call",
+        "params": {"name": "test.meter_external",
+                   "arguments": {"provider": "fakeprov", "amount": "0.5"},
+                   "idempotency_key": "failure-mode-pending"}});
+    pipe.send_line(&call.to_string());
+    assert_eq!(
+        core.wait_exit(FAULT_WAIT),
+        Some(failpoints::ABORT_EXIT_CODE),
+        "the core did not end after the pending row"
+    );
+    write_file(&suite_toml, registered.as_bytes());
+}
+
+/// A file where the thumbnail cache's folder goes, so no preview can be saved.
+fn thumbs_cache_blocked(env: &TestEnv, ws: &Path) {
+    write_file(&env.workspace_local_dir(ws).join("thumbs"), b"");
+}
+
+/// An app asks for a preview of one of the fixture's images and waits for the report.
+fn request_a_preview(env: &TestEnv, ws: &Path, pipe: &mut RawPipe) {
+    let mut app = TestApp::start_with_capabilities(env, Some(ws), &[], lil_protocol::CAPABILITIES);
+    let asked = app.call(
+        "app/thumbs.request",
+        json!({"items": [{"path": "projects/sketchbook/assets/prop_signal_lamp/v1.0.0/prop_signal_lamp.png"}],
+               "tier": 96}),
+    );
+    assert!(asked.get("error").is_none(), "{asked}");
+    until_a_finding(pipe, "a preview that can't be saved");
+}
+
+/// A folder where the suite's usage log without a workspace goes, so no line can be added.
+fn usage_log_blocked(env: &TestEnv, _ws: &Path) {
+    write_file(
+        &env.env
+            .local_dir()
+            .join("usage-loose.jsonl")
+            .join("not-the-log"),
+        b"",
+    );
+}
+
+/// A paid call outside any workspace, whose usage line can't be written.
+fn meter_a_paid_call(env: &TestEnv, _ws: &Path, _pipe: &mut RawPipe) {
+    let mut pipe = RawPipe::connect(env);
+    let hello = pipe.hello(json!({}));
+    assert_eq!(hello["result"]["status"], "ok", "{hello}");
+    let _ = pipe.tool(
+        "test.meter_external",
+        json!({"provider": "fakeprov", "amount": "0.5"}),
+        Some("failure-mode-meter"),
+    );
+    until_a_finding(&mut pipe, "a usage line that can't be written");
+}
 
 /// The fixture's asset whose sealed version folder `sealed_file_changed` changes.
 const SEALED_ASSET: &str = "projects/sketchbook/assets/prop_signal_lamp";
@@ -432,8 +610,8 @@ fn findings(pipe: &mut RawPipe) -> Vec<Finding> {
         .collect()
 }
 
-/// [`findings`], each with its first occurrence's message. `diagnostics.finding` lists
-/// occurrences newest first, so the first is the last of a list that left none out.
+/// [`findings`], each with its first occurrence's message. `diagnostics.finding` lists its
+/// newest occurrences oldest first, so the first is the first of a list that left none out.
 fn findings_with_messages(pipe: &mut RawPipe) -> Vec<Finding> {
     let mut found = findings(pipe);
     for f in &mut found {
@@ -444,7 +622,7 @@ fn findings_with_messages(pipe: &mut RawPipe) -> Vec<Finding> {
         );
         f.message = detail["occurrences"]
             .as_array()
-            .and_then(|o| o.last())
+            .and_then(|o| o.first())
             .and_then(|o| o["message"].as_str())
             .unwrap_or_else(|| panic!("a finding without an occurrence message: {detail}"))
             .to_string();
@@ -499,7 +677,10 @@ fn force(mode: &Mode) -> Run {
                 .iter()
                 .find(|f| f.name == name)
                 .unwrap_or_else(|| panic!("{name:?} is not a fixture"));
-            run(&env, &[], Some(fixture))
+            match fixture.fail_point {
+                Some(spec) => run(&env, &[(failpoints::ENV_FAILPOINTS, spec)], Some(fixture)),
+                None => run(&env, &[], Some(fixture)),
+            }
         }
     }
 }

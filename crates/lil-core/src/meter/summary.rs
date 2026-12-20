@@ -93,6 +93,9 @@ pub struct MoneySettings {
     /// Rates by currency, oldest first.
     pub rates: BTreeMap<String, Vec<Rate>>,
     pub fixed_costs: Vec<FixedCost>,
+    /// The entries the file has that aren't usable and are left out, as the file writes them
+    /// (`Meter::money_settings` reports them).
+    pub left_out: Vec<String>,
 }
 
 impl Default for MoneySettings {
@@ -101,6 +104,7 @@ impl Default for MoneySettings {
             display: Currency::parse("USD").expect("USD is a currency code"),
             rates: BTreeMap::new(),
             fixed_costs: Vec::new(),
+            left_out: Vec::new(),
         }
     }
 }
@@ -127,8 +131,8 @@ fn is_date(s: &str) -> bool {
 }
 
 impl MoneySettings {
-    /// The settings `suite.toml` gives; an entry that doesn't read is left out (logged), so a
-    /// typo never hides the rest.
+    /// The settings `suite.toml` gives; an entry that doesn't read is left out (named in
+    /// `left_out`), so a typo never hides the rest.
     pub fn from_suite_toml(suite: &SuiteToml) -> MoneySettings {
         let mut out = MoneySettings::default();
         let money = suite.other.get("money");
@@ -136,7 +140,9 @@ impl MoneySettings {
             match code.as_str().map(Currency::parse) {
                 Some(Ok(c)) => out.display = c,
                 _ => {
-                    tracing::warn!(value = %code, "[money] display_currency is not a currency code; USD stays")
+                    tracing::debug!(value = %code, "[money] display_currency is not a currency code; USD stays");
+                    out.left_out
+                        .push(format!("[money] display_currency = {code}"));
                 }
             }
         }
@@ -163,7 +169,8 @@ impl MoneySettings {
                         date: d.to_string(),
                     }),
                 _ => {
-                    tracing::warn!(entry = %entry, "a [[money.rates]] entry is not usable; it is left out")
+                    tracing::debug!(entry = %entry, "a [[money.rates]] entry is not usable; it is left out");
+                    out.left_out.push(format!("[[money.rates]] {entry}"));
                 }
             }
         }
@@ -198,7 +205,8 @@ impl MoneySettings {
                     });
                 }
                 _ => {
-                    tracing::warn!(entry = %entry, "a [[fixed_costs]] entry is not usable; it is left out")
+                    tracing::debug!(entry = %entry, "a [[fixed_costs]] entry is not usable; it is left out");
+                    out.left_out.push(format!("[[fixed_costs]] {entry}"));
                 }
             }
         }

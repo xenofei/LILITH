@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use lil_core::confirm::{Confirm, ListState, McpConfirmation, NoNotificationPath, UiPresence};
+use lil_core::desktop::DesktopSettingsStore;
 use lil_core::diagnostics::checks::{CheckFuture, CheckRun, Runs};
 use lil_core::diagnostics::fixes::{build_claims, claims_of};
 use lil_core::diagnostics::store::ms;
@@ -23,9 +24,15 @@ use lil_core::diagnostics::{
     DiagnosticsSources, Finding, FixAnswer, FixResult, FixWork, Fixes, GOOD_RUNS, Place, Ran,
     Refused, STORE_FILE, State, Store,
 };
-use lil_core::events::EventBus;
+use lil_core::events::{CORE_PROCESS, EventBus, Op, Reporter};
+use lil_core::index::{Index, Scope};
+use lil_core::interchange::load_registrations;
 use lil_core::session::Session;
-use lil_core::state::StateRegistry;
+use lil_core::state::{StateDb, StateRegistry, StateScope};
+use lil_core::store::FailPoints;
+use lil_core::telemetry::PowerSettings;
+use lil_platform::desktop_fake::FakeDesktop;
+use lil_platform::fs::SystemProbe;
 use lil_platform::{Clock, IdSource};
 use lil_protocol::app::{Answer, ConfirmationAnswerParams};
 use lil_protocol::codes_meta::FixId;
@@ -38,6 +45,8 @@ use serde_json::{Value, json};
 
 /// A workspace id, as a place's subject.
 const WS: &str = "0123456789abcdef";
+/// The operation the tests' background failures and good runs are met by.
+const OP: Op<'static> = Op::of("test.op");
 /// How long a confirmation lives (Appendix F).
 const LIFETIME: Duration = Duration::from_secs(30 * 60);
 
@@ -654,17 +663,26 @@ fn finding_without_a_detector_verifies_after_5_good_runs() {
     let clock = FakeClock::new();
     let place = Place::new(Component::Process, "lil-core");
     let code = &codes::CAP_RESERVATIONS_HELD;
+    let good_run = |d: &Diagnostics| d.good_run(code, Component::Process, "lil-core", OP);
     let id = {
         let (d, _bus) = diagnostics(&env, &clock);
-        d.report(code, place.clone(), "reservations held", Value::Null);
+        Reporter::report(
+            &*d,
+            code,
+            Component::Process,
+            "lil-core",
+            OP,
+            "reservations held",
+            Value::Null,
+        );
         let id = lil_core::diagnostics::finding_id(code.code, &place);
         // A run before the claim doesn't count.
-        assert!(d.good_run(code, &place).is_none());
+        assert!(good_run(&d).is_none());
         let marked = d.mark_fixed(&id).unwrap();
         assert_eq!(marked[0].state, State::Verifying);
         assert_eq!(marked[0].claim.as_ref().unwrap()["by"], "you");
         for n in 1..GOOD_RUNS {
-            let f = d.good_run(code, &place).unwrap();
+            let f = good_run(&d).unwrap();
             assert_eq!(
                 (f.state, &f.claim.unwrap()["good_runs"]),
                 (State::Verifying, &json!(n))
@@ -675,7 +693,7 @@ fn finding_without_a_detector_verifies_after_5_good_runs() {
     };
     // The count lasts across a restart: the fifth run verifies it.
     let (d, _bus) = diagnostics(&env, &clock);
-    let f = d.good_run(code, &place).unwrap();
+    let f = good_run(&d).unwrap();
     assert_eq!(f.state, State::VerifiedFixed);
     assert_eq!(f.claim.unwrap()["good_runs"], GOOD_RUNS);
     assert_eq!(d.finding(&id).unwrap().finding.state, State::VerifiedFixed);
@@ -777,28 +795,684 @@ fn an_occurrence_between_good_runs_resets_the_count() {
     let (d, _bus) = diagnostics(&env, &clock);
     let place = Place::new(Component::Process, "lil-core");
     let code = &codes::CAP_RESERVATIONS_HELD;
-    d.report(code, place.clone(), "reservations held", Value::Null);
+    let report = || {
+        let message = "reservations held";
+        Reporter::report(
+            &*d,
+            code,
+            Component::Process,
+            "lil-core",
+            OP,
+            message,
+            Value::Null,
+        );
+    };
+    let good_run = || d.good_run(code, Component::Process, "lil-core", OP);
+    report();
     let id = lil_core::diagnostics::finding_id(code.code, &place);
     d.mark_fixed(&id).unwrap();
     for _ in 0..3 {
-        d.good_run(code, &place).unwrap();
+        good_run().unwrap();
     }
     clock.advance(Duration::from_secs(1));
-    d.report(code, place.clone(), "reservations held", Value::Null);
+    report();
     let back = d.finding(&id).unwrap().finding;
     assert_eq!((back.state, back.claim), (State::CameBack, None));
-    assert!(d.good_run(code, &place).is_none(), "no claim, no count");
+    assert!(good_run().is_none(), "no claim, no count");
     d.mark_fixed(&id).unwrap();
     for n in 1..GOOD_RUNS {
-        let f = d.good_run(code, &place).unwrap();
+        let f = good_run().unwrap();
         assert_eq!(
             (f.state, &f.claim.unwrap()["good_runs"]),
             (State::Verifying, &json!(n))
         );
     }
+    assert_eq!(good_run().unwrap().state, State::VerifiedFixed);
+}
+
+/// QA-114 through the core's reporting route: a background failure's `passed` (no detector,
+/// check or alert's clear tests it) is a good run of the operation that failed, so it verifies
+/// a claimed finding at the 5th and leaves an unclaimed one as it is; an alert's clear
+/// (`cap.alert`) verifies its finding at its first `passed`.
+#[test] // spec: QA-114
+fn the_routes_pass_is_a_good_run_for_a_background_failure() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics(&env, &clock);
+    bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+    let sink = bus.diagnostics_sink().at(Component::Process, CORE_PROCESS);
+    let code = &codes::CORE_RECORD_FAILED;
+    sink.report(code, OP, "a record was lost", Value::Null);
+    let id =
+        lil_core::diagnostics::finding_id(code.code, &Place::new(Component::Process, CORE_PROCESS));
+    let state = |id: &str| d.finding(id).unwrap().finding;
+    sink.passed(code, OP);
     assert_eq!(
-        d.good_run(code, &place).unwrap().state,
+        state(&id).state,
+        State::New,
+        "a run before a claim doesn't count"
+    );
+    d.mark_fixed(&id).unwrap();
+    for n in 1..GOOD_RUNS {
+        sink.passed(code, OP);
+        let f = state(&id);
+        assert_eq!(
+            (f.state, &f.claim.unwrap()["good_runs"]),
+            (State::Verifying, &json!(n))
+        );
+    }
+    sink.passed(code, OP);
+    assert_eq!(state(&id).state, State::VerifiedFixed);
+
+    let cap = bus.diagnostics_sink().at(Component::Cap, "suite");
+    cap.report(&codes::CAP_ALERT, OP, "a cap alert", Value::Null);
+    let cap_id =
+        lil_core::diagnostics::finding_id("cap.alert", &Place::new(Component::Cap, "suite"));
+    assert_eq!(state(&cap_id).state, State::New);
+    cap.passed(&codes::CAP_ALERT, OP);
+    assert_eq!(state(&cap_id).state, State::VerifiedFixed);
+}
+
+/// How many `diagnostics` events `d`'s store in `env` kept.
+fn kept_count(d: &Diagnostics, env: &TestEnv) -> usize {
+    d.store().flush();
+    let conn =
+        Connection::open_with_flags(store_path(env), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    conn.query_row(
+        &format!("SELECT COUNT(*) FROM events WHERE topic = '{DIAGNOSTICS_TOPIC}'"),
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| usize::try_from(n).unwrap())
+    .unwrap()
+}
+
+/// The route's reporter in front of Diagnostics, counting the passes it handed on.
+struct Counted {
+    d: Arc<Diagnostics>,
+    passes: AtomicU64,
+}
+
+impl Reporter for Counted {
+    fn report(
+        &self,
+        code: &CodeSpec,
+        component: Component,
+        subject: &str,
+        op: Op<'_>,
+        message: &str,
+        data: Value,
+    ) {
+        Reporter::report(&*self.d, code, component, subject, op, message, data);
+    }
+
+    fn pass(&self, code: &CodeSpec, component: Component, subject: &str, op: Op<'_>) {
+        Reporter::pass(&*self.d, code, component, subject, op);
+        self.passes.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// QA-114 at a real latched loop: the workspace's index tick. Its verification fails (the
+/// index's `expected` table is renamed away), so `core.upkeep_failed` is reported once; its
+/// successes then publish nothing while the finding has no claim; claimed with "Mark as
+/// fixed", it is `verifying` through 4 good ticks and `verified_fixed` at the 5th: each tick
+/// passes the verification's own operation, the one that failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-114
+async fn a_failed_index_tick_claimed_is_verified_by_its_5th_good_tick() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics(&env, &clock);
+    let counted = Arc::new(Counted {
+        d: d.clone(),
+        passes: AtomicU64::new(0),
+    });
+    bus.set_reporter(&(counted.clone() as Arc<dyn Reporter>));
+    let passes = || counted.passes.load(Ordering::SeqCst);
+    let root = env.root().join("ws-ticks");
+    write_file(&root.join("note.txt"), b"a file to verify");
+    let db = env.root().join("local-ticks").join("index.db");
+    let index = Arc::new(Index::open(&db, &root, Arc::new(SystemProbe)).unwrap());
+    index.reconcile(Scope::All).await.unwrap();
+    let shut = Arc::new(AtomicBool::new(false));
+    lil_core::workspace::spawn_index_ticks(
+        &index,
+        None,
+        shut.clone(),
+        root.clone(),
+        bus.diagnostics_sink().at(Component::Workspace, WS),
+    );
+    let rename = |from: &str, to: &str| {
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    };
+    let code = &codes::CORE_UPKEEP_FAILED;
+    let id = lil_core::diagnostics::finding_id(code.code, &Place::new(Component::Workspace, WS));
+    let state = |id: &str| d.finding(id).map(|detail| detail.finding);
+
+    // Healthy ticks pass with nothing open: nothing is published.
+    wait_for("a good tick", || passes() >= 1).await;
+    assert_eq!(kept_count(&d, &env), 0);
+    rename("expected", "expected_away");
+    wait_for("the failed tick's finding", || state(&id).is_some()).await;
+    rename("expected_away", "expected");
+    let reported = kept_count(&d, &env);
+    let found = state(&id).unwrap();
+    assert_eq!(found.state, State::New);
+
+    // Good ticks with nothing claimed: no event, no change.
+    let before = passes();
+    wait_for("two good ticks", || passes() >= before + 2).await;
+    assert_eq!(kept_count(&d, &env), reported);
+    assert_eq!(state(&id).unwrap(), found);
+
+    d.mark_fixed(&id).unwrap();
+    let seen = std::sync::Mutex::new(Vec::new());
+    wait_for("the 5th good tick", || {
+        let mut seen = seen.lock().unwrap();
+        let f = state(&id).unwrap();
+        let runs = f.claim.as_ref().map(|c| c["good_runs"].clone());
+        if seen.last() != Some(&(f.state, runs.clone())) {
+            seen.push((f.state, runs));
+        }
+        f.state == State::VerifiedFixed
+    })
+    .await;
+    shut.store(true, Ordering::SeqCst);
+    let want: Vec<(State, Option<Value>)> = (0..GOOD_RUNS)
+        // A fresh claim has no count yet.
+        .map(|n| {
+            (
+                State::Verifying,
+                Some(if n == 0 { Value::Null } else { json!(n) }),
+            )
+        })
+        .chain([(State::VerifiedFixed, Some(json!(GOOD_RUNS)))])
+        .collect();
+    assert_eq!(seen.into_inner().unwrap(), want);
+}
+
+/// The ruling that a good run counts only toward the operations that failed (QA-114,
+/// Appendix M): `suite.toml` is read by the desktop settings, the caps, the money settings
+/// and `[power]`, each reporting its own problems at `file:suite.toml`. A claimed finding a
+/// bad `[power]` value raised stays `verifying` through clean reads of the desktop settings,
+/// which pass the same place with another operation; 5 clean `[power]` reads verify it.
+#[test] // spec: QA-114, QA-113
+fn clean_desktop_settings_reads_never_verify_a_claimed_suite_toml_finding() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics(&env, &clock);
+    bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+    let power = |efficiency: &str| {
+        let toml = lil_schema::PowerToml {
+            psu_efficiency: Some(efficiency.to_string()),
+            ..Default::default()
+        };
+        PowerSettings::from_toml(&toml, &bus.diagnostics_sink());
+    };
+    let dyn_clock: Arc<dyn Clock> = clock.clone();
+    let load = || {
+        DesktopSettingsStore::load(
+            env.env.clone(),
+            Arc::new(FakeDesktop::new()),
+            env.root().join("lil-image.exe"),
+            dyn_clock.clone(),
+            Arc::new(SeqIds::new()),
+            bus.clone(),
+            lil_core::store::FailPoints::none(),
+        )
+    };
+    write_file(&env.env.suite_toml(), b"[desktop]\n");
+    power("not a number");
+    let id = lil_core::diagnostics::finding_id(
+        codes::STORE_FILE_UNUSABLE.code,
+        &Place::new(Component::File, "suite.toml"),
+    );
+    assert_eq!(d.finding(&id).unwrap().finding.state, State::New);
+    d.mark_fixed(&id).unwrap();
+    let kept = kept_count(&d, &env);
+    for _ in 0..GOOD_RUNS {
+        load();
+    }
+    let f = d.finding(&id).unwrap().finding;
+    assert_eq!(f.state, State::Verifying);
+    assert_eq!(
+        f.claim.unwrap().get("good_runs"),
+        None,
+        "no good run counted"
+    );
+    assert_eq!(kept_count(&d, &env), kept, "nothing published");
+    // The operation that failed, now clean: its 5th run verifies the finding.
+    for _ in 0..GOOD_RUNS {
+        power("0.9");
+    }
+    assert_eq!(d.finding(&id).unwrap().finding.state, State::VerifiedFixed);
+}
+
+/// QA-114, Appendix M: one place, two operations. `core.upkeep_failed` at a workspace is
+/// reported by many operations; a claim on operation A's failure stays `verifying` through
+/// any number of operation B's successes there, and A's 5th good run verifies it.
+#[test] // spec: QA-114
+fn another_operations_good_runs_at_the_same_place_never_verify() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics(&env, &clock);
+    bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+    let ws = bus.diagnostics_sink().at(Component::Workspace, WS);
+    let code = &codes::CORE_UPKEEP_FAILED;
+    let (a, b) = (Op::of("test.op_a"), Op::of("test.op_b"));
+    ws.report(code, a, "operation A failed", Value::Null);
+    ws.passed(code, b);
+    let id = lil_core::diagnostics::finding_id(code.code, &Place::new(Component::Workspace, WS));
+    d.mark_fixed(&id).unwrap();
+    for _ in 0..2 * GOOD_RUNS {
+        ws.passed(code, b);
+    }
+    let f = d.finding(&id).unwrap().finding;
+    assert_eq!(f.state, State::Verifying);
+    assert_eq!(f.claim.unwrap().get("good_runs"), None);
+    for _ in 0..GOOD_RUNS {
+        ws.passed(code, a);
+    }
+    assert_eq!(d.finding(&id).unwrap().finding.state, State::VerifiedFixed);
+}
+
+/// QA-114, Appendix M: one place, two subjects. Registrations of one file name in the core's
+/// `apps` folder and in the data folder's share the place `file:<name>`; a claim on the
+/// external one's failure stays `verifying` through the installed one's clean reads once the
+/// broken file is gone, and its own 5 clean reads verify it.
+#[test] // spec: QA-114, APP-061
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a test removes a registration file, as you would"
+)]
+fn another_subjects_good_runs_under_the_same_place_never_verify() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics(&env, &clock);
+    bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+    let core_dir = env.root().join("core");
+    let data_dir = env.env.data_dir();
+    let (installed, external) = (
+        core_dir.join("apps").join("page.toml"),
+        data_dir.join("apps").join("page.toml"),
+    );
+    write_file(&installed, b"app = \"page\"\nexe = 'page.exe'\n");
+    write_file(&external, b"app = [not toml");
+    let sink = bus.diagnostics_sink().at(Component::Process, CORE_PROCESS);
+    let load = || load_registrations(&core_dir, &data_dir, false, &sink).len();
+    assert_eq!(load(), 1);
+    let id = lil_core::diagnostics::finding_id(
+        codes::STORE_FILE_UNUSABLE.code,
+        &Place::new(Component::File, "page.toml"),
+    );
+    assert_eq!(d.finding(&id).unwrap().finding.state, State::New);
+    d.mark_fixed(&id).unwrap();
+    std::fs::remove_file(&external).unwrap();
+    for _ in 0..GOOD_RUNS {
+        assert_eq!(load(), 1);
+    }
+    let f = d.finding(&id).unwrap().finding;
+    assert_eq!(f.state, State::Verifying, "the installed file's reads");
+    assert_eq!(f.claim.unwrap().get("good_runs"), None);
+    write_file(
+        &external,
+        b"app = \"viewer\"\nexe = 'C:\\Tools\\viewer.exe'\n",
+    );
+    for _ in 0..GOOD_RUNS {
+        assert_eq!(load(), 2);
+    }
+    assert_eq!(d.finding(&id).unwrap().finding.state, State::VerifiedFixed);
+}
+
+/// QA-114, Appendix M: a claim on a finding two operations failed at needs 5 good runs of
+/// each; its `good_runs` shows the fewest.
+#[test] // spec: QA-114
+fn every_operation_a_claim_holds_needs_its_own_5_good_runs() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics(&env, &clock);
+    bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+    let ws = bus.diagnostics_sink().at(Component::Workspace, WS);
+    let code = &codes::CORE_UPKEEP_FAILED;
+    let (a, b) = (Op::of("test.op_a"), Op::of("test.op_b"));
+    ws.report(code, a, "operation A failed", Value::Null);
+    clock.advance(Duration::from_secs(1));
+    ws.report(code, b, "operation B failed", Value::Null);
+    let id = lil_core::diagnostics::finding_id(code.code, &Place::new(Component::Workspace, WS));
+    d.mark_fixed(&id).unwrap();
+    let runs = |d: &Diagnostics| {
+        let f = d.finding(&id).unwrap().finding;
+        (f.state, f.claim.unwrap()["good_runs"].clone())
+    };
+    for _ in 0..GOOD_RUNS {
+        ws.passed(code, a);
+    }
+    assert_eq!(runs(&d), (State::Verifying, json!(0)), "B has none yet");
+    for n in 1..GOOD_RUNS {
+        ws.passed(code, b);
+        assert_eq!(runs(&d), (State::Verifying, json!(n)));
+    }
+    ws.passed(code, b);
+    assert_eq!(d.finding(&id).unwrap().finding.state, State::VerifiedFixed);
+}
+
+/// The rows of the finding of `code` at `place` in the store's file: its occurrences, and the
+/// operations it holds.
+fn rows_of(d: &Diagnostics, env: &TestEnv, code: &CodeSpec, place: &Place) -> (i64, i64) {
+    let finding = lil_core::diagnostics::finding_key(code.code, place);
+    d.store().flush();
+    let conn =
+        Connection::open_with_flags(store_path(env), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let count = |table: &str| {
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE finding = ?1"),
+            [&finding],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    (count("occurrences"), count("finding_keys"))
+}
+
+/// QA-114, Appendix M: two workspaces fail the same read of their `lilith.yaml`, one place
+/// `file:lilith.yaml`; the claim on workspace A's failure stays `verifying` through B's clean
+/// opens, and A's own 5 verify it.
+#[test] // spec: QA-114
+fn another_workspaces_good_runs_of_the_same_file_never_verify() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics(&env, &clock);
+    bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+    let file = |ws: &str| {
+        bus.diagnostics_sink()
+            .at(Component::Workspace, ws)
+            .file("lilith.yaml")
+    };
+    let (a, b) = (file(WS), file("fedcba9876543210"));
+    let code = &codes::STORE_FILE_UNUSABLE;
+    let read = Op::of("workspace.read_id");
+    a.report(code, read, "lilith.yaml can't be read", Value::Null);
+    let id =
+        lil_core::diagnostics::finding_id(code.code, &Place::new(Component::File, "lilith.yaml"));
+    d.mark_fixed(&id).unwrap();
+    for _ in 0..GOOD_RUNS {
+        b.passed(code, read);
+    }
+    let f = d.finding(&id).unwrap().finding;
+    assert_eq!(f.state, State::Verifying, "the other workspace's opens");
+    assert_eq!(f.claim.unwrap().get("good_runs"), None);
+    for _ in 0..GOOD_RUNS {
+        a.passed(code, read);
+    }
+    assert_eq!(d.finding(&id).unwrap().finding.state, State::VerifiedFixed);
+}
+
+/// QA-114, Appendix M: a claim holds the operations of its finding's episode only. The
+/// operation that failed first is verified with its finding; a new failure of another
+/// operation, claimed after a restart, needs that operation's 5 good runs and no more.
+#[test] // spec: QA-114
+fn a_verified_episodes_operations_are_not_held_by_the_next_claim() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let code = &codes::CORE_UPKEEP_FAILED;
+    let place = Place::new(Component::Workspace, WS);
+    let id = lil_core::diagnostics::finding_id(code.code, &place);
+    let (a, b) = (Op::of("test.op_a"), Op::of("test.op_b"));
+    {
+        let (d, bus) = diagnostics(&env, &clock);
+        bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+        let ws = bus.diagnostics_sink().at(Component::Workspace, WS);
+        ws.report(code, a, "operation A failed", Value::Null);
+        d.mark_fixed(&id).unwrap();
+        for _ in 0..GOOD_RUNS {
+            ws.passed(code, a);
+        }
+        assert_eq!(d.finding(&id).unwrap().finding.state, State::VerifiedFixed);
+        assert_eq!(
+            rows_of(&d, &env, code, &place),
+            (1, 0),
+            "its keys go with it"
+        );
+        clock.advance(Duration::from_secs(60));
+        ws.report(code, b, "operation B failed", Value::Null);
+        d.store().close();
+    }
+    let (d, bus) = diagnostics(&env, &clock);
+    bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+    let ws = bus.diagnostics_sink().at(Component::Workspace, WS);
+    assert_eq!(rows_of(&d, &env, code, &place), (2, 1), "B's key only");
+    d.mark_fixed(&id).unwrap();
+    for _ in 0..GOOD_RUNS {
+        ws.passed(code, b);
+    }
+    assert_eq!(d.finding(&id).unwrap().finding.state, State::VerifiedFixed);
+}
+
+/// QA-114, Appendix M: a burst of reports of one finding within the occurrence window, each of
+/// another subject, is one occurrence row, and the finding holds at most `MAX_KEYS`
+/// operations; a claim on it verifies on the ones it kept.
+#[test] // spec: QA-114
+fn a_burst_of_subjects_is_one_occurrence_and_keeps_256_operations() {
+    use lil_core::diagnostics::findings::MAX_KEYS;
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics(&env, &clock);
+    bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+    let ws = bus.diagnostics_sink().at(Component::Workspace, WS);
+    let code = &codes::THUMBS_FAILED;
+    let subjects: Vec<String> = (0..1000).map(|n| format!("images/{n}.png")).collect();
+    for subject in &subjects {
+        ws.report(
+            code,
+            Op::new("thumbs.make", subject),
+            "no preview",
+            Value::Null,
+        );
+    }
+    let place = Place::new(Component::Workspace, WS);
+    let id = lil_core::diagnostics::finding_id(code.code, &place);
+    let kept = i64::try_from(MAX_KEYS).unwrap();
+    assert_eq!(rows_of(&d, &env, code, &place), (1, kept));
+    d.mark_fixed(&id).unwrap();
+    for subject in &subjects[..MAX_KEYS] {
+        for _ in 0..GOOD_RUNS {
+            ws.passed(code, Op::new("thumbs.make", subject));
+        }
+    }
+    assert_eq!(d.finding(&id).unwrap().finding.state, State::VerifiedFixed);
+}
+
+/// QA-114, Appendix M, the three kinds of operation a claim can wait on:
+/// - one that runs again and finds nothing to do on a healthy subject passes: the index's
+///   read of a file it has read before, unchanged since, is a good run of that read;
+/// - a one-shot whose one success is conclusive settles its operation at once: a restore's
+///   re-seal of the path it restored;
+/// - one that never runs on its subject again leaves its claim `verifying` until it is
+///   dismissed: a file the inbox gave up on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-114
+async fn reruns_pass_one_shots_settle_and_given_up_subjects_wait() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics(&env, &clock);
+    bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+    let ws = bus.diagnostics_sink().at(Component::Workspace, WS);
+
+    // A rerun: the index reads `note.txt`, then its later runs find it unchanged.
+    let root = env.root().join("ws-reruns");
+    write_file(&root.join("note.txt"), b"a file to read");
+    let db = env.root().join("local-reruns").join("index.db");
+    let index = Index::open(&db, &root, Arc::new(SystemProbe))
+        .unwrap()
+        .with_diagnostics(ws.clone());
+    index.reconcile(Scope::All).await.unwrap();
+    let unusable = &codes::STORE_FILE_UNUSABLE;
+    ws.file("note.txt").report(
+        unusable,
+        Op::of("index.read_file"),
+        "the index couldn't read note.txt",
+        Value::Null,
+    );
+    let read_id =
+        lil_core::diagnostics::finding_id(unusable.code, &Place::new(Component::File, "note.txt"));
+    d.mark_fixed(&read_id).unwrap();
+    for _ in 0..GOOD_RUNS {
+        index.reconcile(Scope::All).await.unwrap();
+    }
+    assert_eq!(
+        d.finding(&read_id).unwrap().finding.state,
         State::VerifiedFixed
+    );
+
+    // A one-shot: the re-seal of one restored path, settled by its one success.
+    let seal = &codes::STORE_SEAL_FAILED;
+    let restored = "projects/p/assets/a";
+    ws.report(
+        seal,
+        Op::new("trash.restore.reseal", restored),
+        "a restored file wasn't sealed again",
+        Value::Null,
+    );
+    let seal_id =
+        lil_core::diagnostics::finding_id(seal.code, &Place::new(Component::Workspace, WS));
+    d.mark_fixed(&seal_id).unwrap();
+    ws.settled(seal, Op::new("trash.restore.reseal", "projects/p/assets/b"));
+    assert_eq!(
+        d.finding(&seal_id).unwrap().finding.state,
+        State::Verifying,
+        "another path's re-seal"
+    );
+    ws.settled(seal, Op::new("trash.restore.reseal", restored));
+    assert_eq!(
+        d.finding(&seal_id).unwrap().finding.state,
+        State::VerifiedFixed
+    );
+
+    // Never again: the inbox takes other files, never the one it gave up on.
+    let inbox = |name: &str| ws.file(name);
+    let take = Op::of("inbox.take_output");
+    inbox("given-up.png").report(unusable, take, "an output wasn't taken", Value::Null);
+    let take_id = lil_core::diagnostics::finding_id(
+        unusable.code,
+        &Place::new(Component::File, "given-up.png"),
+    );
+    d.mark_fixed(&take_id).unwrap();
+    for n in 0..GOOD_RUNS {
+        inbox(&format!("taken-{n}.png")).settled(unusable, take);
+    }
+    assert_eq!(d.finding(&take_id).unwrap().finding.state, State::Verifying);
+    d.dismiss(&take_id).unwrap();
+}
+
+/// QA-114, Appendix M: a failed write's removal of its temp file is keyed on that temp's path.
+/// A claim on one temp's failure stays `verifying` through clean removals of other temps;
+/// recovery's removal of that temp settles it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-114
+async fn a_temps_claim_waits_for_its_own_path() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics(&env, &clock);
+    bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+    let ws = bus.diagnostics_sink().at(Component::Workspace, WS);
+    let root = env.make_workspace("temps");
+    let state = Arc::new(
+        StateDb::open(
+            &env.root().join("local-temps").join("state.db"),
+            StateScope::Workspace,
+            Arc::new(|what: &str| panic!("unexpected fatal report: {what}")),
+        )
+        .unwrap(),
+    );
+    let store = lil_core::store::Store::new(
+        root.clone(),
+        state,
+        FailPoints::none(),
+        clock.clone(),
+        Arc::new(SeqIds::new()),
+        Arc::new(SystemProbe),
+    )
+    .with_diagnostics(ws.clone());
+    // A temp a stopped write of an exited process couldn't remove.
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "no_such_test_runs_here", "--quiet"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    child.wait().unwrap();
+    let stale = format!("notes/.a.txt.lil-tmp-{}-1", child.id());
+    write_file(&root.join("notes").join(&stale[6..]), b"half");
+    let code = &codes::CORE_UPKEEP_FAILED;
+    ws.report(
+        code,
+        Op::new("write.remove_temp", &stale),
+        "a temp file could not be removed",
+        Value::Null,
+    );
+    let id = lil_core::diagnostics::finding_id(code.code, &Place::new(Component::Workspace, WS));
+    d.mark_fixed(&id).unwrap();
+    for n in 0..GOOD_RUNS {
+        let other = format!("notes/.b.txt.lil-tmp-1-{n}");
+        ws.passed(code, Op::new("write.remove_temp", &other));
+    }
+    assert_eq!(d.finding(&id).unwrap().finding.state, State::Verifying);
+    let report = store.recover().await.unwrap();
+    assert_eq!(report.temps_removed.len(), 1, "{report:?}");
+    assert_eq!(d.finding(&id).unwrap().finding.state, State::VerifiedFixed);
+}
+
+/// QA-114: `passed` costs nothing visible when nothing is claimed at its place: with no claim
+/// anywhere, and with an open finding there unclaimed while another place's is claimed, a
+/// second-by-second loop's worth of passes publishes no event and changes no finding. The run
+/// prints the passes' time, for the record; it is never asserted (QA-031).
+#[test] // spec: QA-114
+fn a_pass_with_nothing_claimed_does_nothing_visible() {
+    const PASSES: u32 = 100_000;
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics(&env, &clock);
+    bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+    let here = bus.diagnostics_sink().at(Component::Process, CORE_PROCESS);
+    let code = &codes::CORE_RECORD_FAILED;
+    let timed = || {
+        let start = Instant::now();
+        for _ in 0..PASSES {
+            here.passed(code, OP);
+        }
+        start.elapsed()
+    };
+
+    let nothing_claimed = timed();
+    assert_eq!(kept_count(&d, &env), 0);
+
+    here.report(code, OP, "a record was lost", Value::Null);
+    let elsewhere = bus.diagnostics_sink().at(Component::Workspace, WS);
+    elsewhere.report(
+        &codes::CORE_UPKEEP_FAILED,
+        OP,
+        "an upkeep failed",
+        Value::Null,
+    );
+    let id =
+        lil_core::diagnostics::finding_id(code.code, &Place::new(Component::Process, CORE_PROCESS));
+    let claimed_id = lil_core::diagnostics::finding_id(
+        codes::CORE_UPKEEP_FAILED.code,
+        &Place::new(Component::Workspace, WS),
+    );
+    d.mark_fixed(&claimed_id).unwrap();
+    let (open, claimed) = (
+        d.finding(&id).unwrap().finding,
+        d.finding(&claimed_id).unwrap().finding,
+    );
+    let kept = kept_count(&d, &env);
+    let claimed_elsewhere = timed();
+    assert_eq!(kept_count(&d, &env), kept);
+    assert_eq!(d.finding(&id).unwrap().finding, open);
+    assert_eq!(d.finding(&claimed_id).unwrap().finding, claimed);
+    eprintln!(
+        "{PASSES} passes: {nothing_claimed:?} with nothing claimed, \
+         {claimed_elsewhere:?} with a claim at another place"
     );
 }
 
@@ -841,7 +1515,17 @@ async fn an_undo_in_flight_is_not_run_twice() {
 async fn an_undo_takes_back_only_its_own_runs_claim() {
     let fx = fixture(true);
     let place = orphan_place();
-    let id = fx.open(&codes::STORE_ORPHAN, &place);
+    // Through the route, so its occurrence has the key its good runs below count toward.
+    Reporter::report(
+        &*fx.d,
+        &codes::STORE_ORPHAN,
+        Component::Workspace,
+        WS,
+        OP,
+        "it went wrong",
+        Value::Null,
+    );
+    let id = lil_core::diagnostics::finding_id(codes::STORE_ORPHAN.code, &place);
     let put_back = |fx: &Fx| {
         let id = id.clone();
         let d = fx.d.clone();
@@ -862,7 +1546,7 @@ async fn an_undo_takes_back_only_its_own_runs_claim() {
 
     // Verified since (5 good runs): undoing B still takes its claim back.
     for _ in 0..GOOD_RUNS {
-        fx.d.good_run(&codes::STORE_ORPHAN, &place);
+        fx.d.good_run(&codes::STORE_ORPHAN, Component::Workspace, WS, OP);
     }
     assert_eq!(fx.detail(&id).0.state, State::VerifiedFixed);
     fx.d.undo(&b.id, "t_b").await.unwrap();

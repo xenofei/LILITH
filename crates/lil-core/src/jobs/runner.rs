@@ -51,7 +51,9 @@ use super::{
     STATUS_NAMES, StartedBy, StatusSel, Substatus, Subtask, Surface, Withdraw, WithdrawOutcome,
     backoff,
 };
-use crate::events::{EventBus, SnapshotProvider, span as event_span};
+use crate::events::{
+    CORE_PROCESS, EventBus, Op, PlaceComponent, PlacedSink, SnapshotProvider, span as event_span,
+};
 use crate::lifecycle::{IdleBlocker, ShutdownPhase, ShutdownStep};
 use crate::pipeline::apply_record;
 use crate::state::{StateDb, StateError, StateRegistry};
@@ -772,12 +774,35 @@ impl Shared {
             .publish(&format!("job:{id}"), json!({"kind": "status", "job": job}));
     }
 
+    /// Where a failure of a scope's jobs is reported: its workspace, else the core's process.
+    fn diagnostics(&self, workspace: Option<&Arc<OpenWorkspace>>) -> PlacedSink {
+        match workspace {
+            Some(open) => open.store.diagnostics().clone(),
+            None => self
+                .events
+                .diagnostics_sink()
+                .at(PlaceComponent::Process, CORE_PROCESS),
+        }
+    }
+
     /// The jobs log line, the events and the `job.wait` wake-up for `row`'s new state.
     async fn announce(&self, open: Option<&Arc<OpenWorkspace>>, row: &JobRow) {
-        if let Some(open) = open
-            && let Err(e) = open.store.append_log(LogKind::Jobs, row.log_record()).await
-        {
-            tracing::warn!(job_id = %row.job_id, error = %e, "a jobs log line could not be written");
+        if let Some(open) = open {
+            match open.store.append_log(LogKind::Jobs, row.log_record()).await {
+                Ok(_) => open
+                    .store
+                    .diagnostics()
+                    .passed(&codes::CORE_RECORD_FAILED, Op::of("jobs.log_line")),
+                Err(e) => {
+                    tracing::warn!(job_id = %row.job_id, error = %e, "a jobs log line could not be written");
+                    let diagnostics = open.store.diagnostics();
+                    diagnostics.report(
+                &codes::CORE_RECORD_FAILED, Op::of("jobs.log_line"),
+                &format!("A job's change of state could not be added to the workspace's jobs log, and it is not added later: {e}"),
+                json!({"job_id": row.job_id, "status": row.status}),
+            );
+                }
+            }
         }
         let job = serde_json::to_value(self.summary(row)).expect("a job summary serialises");
         self.events
@@ -849,9 +874,19 @@ impl Shared {
         guard: Option<Guard>,
     ) -> Option<JobRow> {
         match self.apply_checked(id, scope, c, guard).await {
-            Ok(row) => row,
+            Ok(row) => {
+                self.diagnostics(scope.workspace())
+                    .passed(&codes::CORE_RECORD_FAILED, Op::of("jobs.write_state"));
+                row
+            }
             Err(e) => {
                 tracing::error!(job_id = id, error = %e, "a job's state change could not be written");
+                let diagnostics = self.diagnostics(scope.workspace());
+                diagnostics.report(
+                    &codes::CORE_RECORD_FAILED, Op::of("jobs.write_state"),
+                    &format!("A job's new state could not be written down, so Jobs may show an old one until the core starts again: {e}"),
+                    json!({"job_id": id}),
+                );
                 None
             }
         }
@@ -863,8 +898,18 @@ impl Shared {
     async fn ctx_from_row(self: &Arc<Self>, row: &JobRow, scope: &Scope) -> Option<JobCtx> {
         let Some(kind) = self.static_kind(&row.kind) else {
             tracing::error!(job_id = %row.job_id, kind = %row.kind, "no handler runs this kind any more; the job's completions can't run");
+            let diagnostics = self.diagnostics(scope.workspace());
+            diagnostics.report(
+                &codes::CORE_RECORD_FAILED, Op::new("jobs.handler_for_kind", &row.kind),
+                &format!("No part of the suite runs jobs of kind {} any more, so a job's usage and set-aside spending can't be settled.", row.kind),
+                json!({"job_id": row.job_id, "job_kind": row.kind}),
+            );
             return None;
         };
+        self.diagnostics(scope.workspace()).passed(
+            &codes::CORE_RECORD_FAILED,
+            Op::new("jobs.handler_for_kind", &row.kind),
+        );
         Some(JobCtx {
             id: JobId(row.job_id.clone()),
             spec: row.spec(kind),
@@ -910,7 +955,7 @@ impl Shared {
                 }
                 Ok(_) => return Writer::Other,
                 Err(e) => {
-                    tracing::warn!(job_id = %of, error = %e, "the job a retry retries can't be read; its writes are an agent's");
+                    tracing::info!(job_id = %of, error = %e, "the job a retry retries can't be read; its writes are an agent's");
                     return Writer::Other;
                 }
             }
@@ -1357,7 +1402,7 @@ impl Shared {
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        tracing::error!(error = %e, "the order counter's mark can't be read");
+                        tracing::info!(error = %e, "the order counter's mark can't be read");
                     }
                 }
             })
@@ -1372,7 +1417,7 @@ impl Shared {
     /// Writes `key` as the order counter's high-water mark (logged when it can't be).
     async fn keep_order_mark(&self, key: i64) {
         if let Err(e) = record::raise_order_mark(self.states.suite(), key).await {
-            tracing::error!(error = %e, "the order counter's mark can't be written");
+            tracing::info!(error = %e, "the order counter's mark can't be written");
         }
     }
 
@@ -1732,7 +1777,7 @@ impl Shared {
             }
             Ok(_) => None,
             Err(e) => {
-                tracing::warn!(job_id = %info.id, error = %e, "the free space for a job can't be read; it runs");
+                tracing::info!(job_id = %info.id, error = %e, "the free space for a job can't be read; it runs");
                 None
             }
         }
@@ -2216,7 +2261,7 @@ impl Shared {
                 batch: Some(info.batch.clone()),
             };
             if let Err(e) = self.submit_new(&info.scope, new).await {
-                tracing::warn!(job_id = id, code = %e.code, "the re-run of an interrupted agent job could not be queued");
+                tracing::info!(job_id = id, code = %e.code, "the re-run of an interrupted agent job could not be queued");
                 if let Some(rv) = &info.reservation {
                     self.reservations().release(rv, id).await;
                 }
@@ -2944,7 +2989,7 @@ impl Shared {
             Ok(Some(row)) if !row.status.is_final() => row,
             Ok(_) => return,
             Err(e) => {
-                tracing::error!(job_id = %info.id, error = %e, "a running job could not be marked interrupted");
+                tracing::info!(job_id = %info.id, error = %e, "a running job could not be marked interrupted; the next start's recovery marks it");
                 return;
             }
         };
@@ -4062,7 +4107,7 @@ impl Jobs {
                 Ok(rows) if rows.is_empty() => {}
                 Ok(rows) => return rows,
                 Err(e) => {
-                    tracing::warn!(batch_id, error = %e, "a batch's jobs could not be read");
+                    tracing::info!(batch_id, error = %e, "a batch's jobs could not be read");
                 }
             }
         }
@@ -4107,7 +4152,7 @@ impl Jobs {
         for (_, db) in self.shared.states.writable_dbs() {
             match record::batches_finished_since(&db, since_utc).await {
                 Ok(found) => out.extend(found),
-                Err(e) => tracing::warn!(error = %e, "the finished batches could not be read"),
+                Err(e) => tracing::info!(error = %e, "the finished batches could not be read"),
             }
         }
         out.sort();

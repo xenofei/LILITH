@@ -14,6 +14,7 @@ use lil_platform::output_watch::{
     resolve_output, same_file, scan_output,
 };
 use lil_platform::watcher::DirChange;
+use lil_protocol::codes;
 use lil_schema::time::rfc3339;
 use lil_schema::{is_os_metadata, media_kind_of};
 use serde_json::json;
@@ -25,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use super::entry::{self, EntryState, InboxEntry, InboxMetadata, Known, MetadataState, Refusal};
 use super::seen::{self, SeenRow, seeded_key, taking_key};
 use super::{INBOX_TOPIC, Inbox, MAX_FILE, RESCAN, WatchState};
+use crate::events::Op;
 use crate::store::{
     CommitOp, OutputMove, Store, StoreError, Writer, WsPath, is_instruction_name, path_key,
 };
@@ -71,8 +73,11 @@ pub(super) async fn run(inbox: Arc<Inbox>, stop: CancellationToken) {
                     let key = format!("{}|{}", open.ws.id, folder.display());
                     if retry.may_try(&key, Instant::now()) {
                         inbox.set_watch(WatchState::Seeding, Some(&folder));
-                        match Watching::start(open, folder.clone()).await {
+                        match Watching::start(open.clone(), folder.clone()).await {
                             Ok(w) => {
+                                open.store
+                                    .diagnostics()
+                                    .passed(&codes::INBOX_WATCH_FAILED, Op::of("inbox.watch"));
                                 retry = StartRetry::default();
                                 let kept = w.root.folder.clone();
                                 watching = Some(w);
@@ -81,6 +86,12 @@ pub(super) async fn run(inbox: Arc<Inbox>, stop: CancellationToken) {
                             Err(why) => {
                                 if retry.failed(&key, &why, Instant::now()) {
                                     tracing::warn!(folder = %folder.display(), why, "the ComfyUI inbox can't watch the output folder; it tries again later");
+                                    let diagnostics = open.store.diagnostics();
+                                    diagnostics.report(
+                                        &codes::INBOX_WATCH_FAILED, Op::of("inbox.watch"),
+                                        &format!("The Inbox can't watch ComfyUI's output folder; it tries again later: {why}"),
+                                        json!({}),
+                                    );
                                 } else {
                                     tracing::debug!(folder = %folder.display(), why, "the ComfyUI inbox still can't watch the output folder");
                                 }
@@ -119,6 +130,12 @@ pub(super) async fn run(inbox: Arc<Inbox>, stop: CancellationToken) {
         }
     }
     inbox.set_watch(WatchState::Off, None);
+}
+
+/// The file name of `path`, as a finding's message names a ComfyUI output (never its folder).
+fn display_name(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
 }
 
 /// Waits for the watch's next change and takes every change queued behind it: `true`, or
@@ -397,6 +414,17 @@ impl Watching {
         }
         if let Err(e) = seen::upsert(&self.open.state, rows.clone()).await {
             tracing::warn!(error = %e, "the inbox_seen rows can't be written");
+            let diagnostics = self.open.store.diagnostics();
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED, Op::of("inbox.remember_seen"),
+                &format!("The Inbox couldn't note which ComfyUI outputs it has seen, so it may take a file again: {e}"),
+                json!({}),
+            );
+        } else {
+            self.open
+                .store
+                .diagnostics()
+                .passed(&codes::CORE_UPKEEP_FAILED, Op::of("inbox.remember_seen"));
         }
         let map = Arc::make_mut(&mut self.seen);
         for row in rows {
@@ -565,7 +593,14 @@ impl Watching {
                 }
             }
             match self.take(inbox, &p.file).await {
-                Ok(()) => {}
+                // A file is taken once, never again: its one take settles it (QA-114). One
+                // given up on is never taken again either, so its finding stays until dismissed.
+                Ok(()) => self
+                    .open
+                    .store
+                    .diagnostics()
+                    .file(&p.file.path.to_string_lossy())
+                    .settled(&codes::STORE_FILE_UNUSABLE, Op::of("inbox.take_output")),
                 Err(Retry::Gone) => self.dirty = true,
                 // Never read, and gone as far as this folder goes: the folder itself may have
                 // been swapped.
@@ -583,6 +618,16 @@ impl Watching {
                     p.changed += 1;
                     if p.changed >= MAX_CHANGED {
                         tracing::warn!(file = %p.file.path.display(), "the ComfyUI inbox gives up on a file that keeps changing while it is read");
+                        let diagnostics = self
+                            .open
+                            .store
+                            .diagnostics()
+                            .file(&p.file.path.to_string_lossy());
+                        diagnostics.report(
+                            &codes::STORE_FILE_UNUSABLE, Op::of("inbox.take_output"),
+                            &format!("The Inbox gave up on the ComfyUI output {}: it kept changing while it was read.", display_name(&p.file.path)),
+                            json!({}),
+                        );
                         self.mark_seen(&p.file).await;
                     } else {
                         p.since = Instant::now();
@@ -594,6 +639,20 @@ impl Watching {
                     p.tries += 1;
                     if p.tries >= MAX_TRIES {
                         tracing::warn!(file = %p.file.path.display(), why, "the ComfyUI inbox gives up on a file");
+                        let diagnostics = self
+                            .open
+                            .store
+                            .diagnostics()
+                            .file(&p.file.path.to_string_lossy());
+                        diagnostics.report(
+                            &codes::STORE_FILE_UNUSABLE,
+                            Op::of("inbox.take_output"),
+                            &format!(
+                                "The Inbox gave up on the ComfyUI output {}: {why}",
+                                display_name(&p.file.path)
+                            ),
+                            json!({}),
+                        );
                         self.mark_seen(&p.file).await;
                     } else {
                         tracing::debug!(file = %p.file.path.display(), why, "the ComfyUI inbox tries a file again");

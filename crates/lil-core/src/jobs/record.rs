@@ -325,7 +325,7 @@ fn json_col<T: serde::de::DeserializeOwned>(r: &Row<'_>, i: usize) -> rusqlite::
     let text: Option<String> = r.get(i)?;
     Ok(text.and_then(|t| {
         serde_json::from_str(&t)
-            .map_err(|e| tracing::error!(column = i, error = %e, "a jobs column doesn't parse"))
+            .map_err(|e| tracing::info!(column = i, error = %e, "a jobs column doesn't parse"))
             .ok()
     }))
 }

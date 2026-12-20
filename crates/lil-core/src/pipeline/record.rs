@@ -50,6 +50,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use lil_protocol::codes;
 use lil_schema::{
     Actor, Bump, CandidateFile, LinkRef, Manifest, ManifestView, Reason, SCHEME, Status, StatusBy,
     StatusEvent, Version, carry_derived_trust, change_status,
@@ -58,7 +59,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::events::EventBus;
+use crate::events::{EventBus, Op};
 use crate::graph::is_stale;
 use crate::index::Index;
 use crate::projects::{
@@ -465,8 +466,21 @@ async fn release_handles(store: &Store, dirs: BTreeSet<PathBuf>) {
         let Some(id) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             continue;
         };
-        if let Err(e) = store.release_handle(StagingHandle { id, dir }).await {
+        let released = store.release_handle(StagingHandle { id, dir }).await;
+        if released.is_ok() {
+            store.diagnostics().passed(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::of("pipeline.release_staging"),
+            );
+        }
+        if let Err(e) = released {
             tracing::warn!(error = %e, "a staging handle of a recorded call stays");
+            let diagnostics = store.diagnostics();
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED, Op::of("pipeline.release_staging"),
+                &format!("A staging folder of a recorded call could not be given back; it stays as an orphan for the orphans check: {e}"),
+                json!({}),
+            );
         }
     }
 }

@@ -1,7 +1,10 @@
 //! A finding's place (QA-113; PDF-R7; Appendix M "Places and finding ids"):
 //! `<component>:<subject>`, such as `engine:comfyui`, `volume:<volume GUID>`,
-//! `workspace:<workspace id>`, `process:lil-image`, `qml:<file>:<line>`, `qt:<category>` or
-//! `check:<check id>`.
+//! `workspace:<workspace id>`, `process:lil-image`, `qml:<file>:<line>`, `qt:<category>`,
+//! `check:<check id>`, `cap:<cap>` (`cap:monthly`, `cap:provider:<id>`),
+//! `hardware:<alert id>` (`hardware:gpu_spill`) or `file:<file name>` (`file:suite.toml`);
+//! QA-098's alerts are per cap and per alert id, and a finding about one file the core reads
+//! (`store.file_unusable`) is per file name.
 //!
 //! A place is built only by [`Place::new`] from typed parts, so the same problem has the same
 //! place, and so the same finding, every time (one problem never splits into many findings):
@@ -15,10 +18,13 @@
 //!   then digits, or hex digits alone: `tmpa8x9k2`, `tmp_4f2a`, `tmpA1B2`; not `tmpl_loader`)
 //!   is dropped. A word's runs of letters and digits between its `_`s are read next: a run of
 //!   [`ID_CHARS`] + 2 or more hex digits (a job id, a hash, a long number) is dropped.
-//! - **The numbers in file names.** In a file subject (a QML warning's file, or any path) a run
+//! - **A file's subject** (`file:`) is its file name alone, whatever path it is given with.
+//! - **The numbers in file names.** In a file subject (a QML warning's file, a `file:` subject,
+//!   or any path) a run
 //!   with a digit is dropped too when it is all digits or at least [`ID_CHARS`] long (a
 //!   timestamp, a counter), and otherwise loses its digits (`Page2.qml` is `Page.qml`). Any
-//!   other subject (an engine id, a process name, a check id, a Qt category) keeps its numbers:
+//!   other subject (an engine id, a process name, a check id, a Qt category, a cap, which names
+//!   a provider by its id and nothing personal, a Hardware alert id) keeps its numbers:
 //!   `llama3`, `python3.11` and `h264` stay as they are.
 //! - A run of other characters keeps its first; none is left at either end.
 //! - **The subject that is an id.** A volume's subject is its GUID (lower case), and a
@@ -49,6 +55,7 @@ impl Place {
             Component::Workspace if is_workspace_id(subject) => subject.to_string(),
             Component::Volume => volume_guid(subject).unwrap_or_else(|| clean(subject, false)),
             Component::Qml => qml(subject),
+            Component::File => clean(file_name(subject), true),
             _ => clean(subject, false),
         };
         let subject = if subject.is_empty() {
@@ -69,6 +76,11 @@ impl fmt::Display for Place {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+/// The last segment of the path `s` (`/` or `\\`), or `s` itself.
+fn file_name(s: &str) -> &str {
+    s.rsplit(['/', '\\']).find(|p| !p.is_empty()).unwrap_or(s)
 }
 
 /// A workspace id: 16 lower-case hex digits.
@@ -244,6 +256,29 @@ mod tests {
         Place::new(component, subject).as_str().to_string()
     }
 
+    /// A file the core reads is placed by its file name alone, losing its numbers: the same
+    /// file read from any folder is one place, and two files are two.
+    #[test] // spec: QA-113
+    fn a_file_place_is_its_file_name_alone() {
+        assert_eq!(place(Component::File, "suite.toml"), "file:suite.toml");
+        assert_eq!(
+            place(
+                Component::File,
+                r"%USERPROFILE%\AppData\Local\lilith\suite.toml"
+            ),
+            "file:suite.toml"
+        );
+        assert_eq!(
+            place(Component::File, "projects/p/assets/a/manifest.yaml"),
+            "file:manifest.yaml"
+        );
+        assert_eq!(place(Component::File, "page2.toml"), "file:page.toml");
+        assert_ne!(
+            place(Component::File, "suite.toml"),
+            place(Component::File, "telemetry.db")
+        );
+    }
+
     #[test] // spec: QA-113
     fn a_place_keeps_its_component_and_plain_subject() {
         assert_eq!(place(Component::Engine, "comfyui"), "engine:comfyui");
@@ -253,6 +288,15 @@ mod tests {
             "check:git.core_autocrlf"
         );
         assert_eq!(place(Component::Qt, "qt.qpa.fonts"), "qt:qt.qpa.fonts");
+        assert_eq!(place(Component::Cap, "monthly"), "cap:monthly");
+        assert_eq!(
+            place(Component::Cap, "provider:openai2"),
+            "cap:provider:openai2"
+        );
+        assert_eq!(
+            place(Component::Hardware, "gpu_spill"),
+            "hardware:gpu_spill"
+        );
         assert_eq!(
             place(Component::Workspace, "0123456789abcdef"),
             "workspace:0123456789abcdef"
@@ -373,6 +417,9 @@ mod tests {
             Just(Component::Qml),
             Just(Component::Qt),
             Just(Component::Check),
+            Just(Component::Cap),
+            Just(Component::Hardware),
+            Just(Component::File),
         ]
     }
 
@@ -432,6 +479,8 @@ mod tests {
                 Just(Component::Process),
                 Just(Component::Qt),
                 Just(Component::Check),
+                Just(Component::Cap),
+                Just(Component::Hardware),
             ],
             word in "[u-z][a-z]{1,6}",
             name in prop_oneof![Just("llama3"), Just("python3.11"), Just("h264")],

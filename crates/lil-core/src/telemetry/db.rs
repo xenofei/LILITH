@@ -44,8 +44,11 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use lil_protocol::codes;
 use rusqlite::{Connection, OpenFlags, params};
+use serde_json::json;
 
+use crate::events::{DiagnosticsSink, Op, PlaceComponent};
 use crate::store::fsops;
 
 use super::{EnergySlice, Fit, JobEnergy, JobEnergyQuery, JobStatsRow, Measured};
@@ -529,7 +532,12 @@ fn check_existing(path: &Path, layout: Layout<'_>) -> Result<Connection, String>
     Ok(conn)
 }
 
-fn open_file(path: &Path, now_utc_secs: i64, layout: Layout<'_>) -> Result<Connection, String> {
+fn open_file(
+    path: &Path,
+    now_utc_secs: i64,
+    layout: Layout<'_>,
+    diagnostics: &DiagnosticsSink,
+) -> Result<Connection, String> {
     if let Some(parent) = path.parent() {
         fsops::ensure_dir(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
@@ -550,7 +558,17 @@ fn open_file(path: &Path, now_utc_secs: i64, layout: Layout<'_>) -> Result<Conne
             Err("side files without a database".to_string())
         };
         match verdict {
-            Ok(conn) => return Ok(conn.expect("a checked database")),
+            Ok(conn) => {
+                // An existing database that checks out: a good run of the only reading
+                // reported at `file:telemetry.db` (QA-114).
+                diagnostics.passed(
+                    &codes::STORE_FILE_UNUSABLE,
+                    PlaceComponent::File,
+                    &path.to_string_lossy(),
+                    Op::of("telemetry.open_db"),
+                );
+                return Ok(conn.expect("a checked database"));
+            }
             Err(why) => {
                 let stamp = lil_schema::time::compact(now_utc_secs);
                 let moved = fsops::set_aside_db(path, &stamp)
@@ -560,6 +578,13 @@ fn open_file(path: &Path, now_utc_secs: i64, layout: Layout<'_>) -> Result<Conne
                     why,
                     moved = moved.len(),
                     "telemetry.db is set aside and recreated"
+                );
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE,
+                    PlaceComponent::File,
+                    &path.to_string_lossy(), Op::of("telemetry.open_db"),
+                    &format!("The database of hardware readings can't be used ({why}), so it is set aside beside a new one, and the Hardware panel's earlier readings are left out."),
+                    json!({"file": "telemetry.db", "set_aside": moved.len()}),
                 );
             }
         }
@@ -579,8 +604,9 @@ fn open_file(path: &Path, now_utc_secs: i64, layout: Layout<'_>) -> Result<Conne
 impl Db {
     /// Opens (or sets aside and recreates) the database at `path` (module docs). Never fails:
     /// a database that can't be had on disk is an in-memory one.
-    pub(crate) fn open(path: &Path, now_utc_secs: i64) -> Db {
-        let conn = open_file(path, now_utc_secs, LAYOUT).unwrap_or_else(|why| {
+    /// A database set aside is reported at `diagnostics`.
+    pub(crate) fn open(path: &Path, now_utc_secs: i64, diagnostics: &DiagnosticsSink) -> Db {
+        let conn = open_file(path, now_utc_secs, LAYOUT, diagnostics).unwrap_or_else(|why| {
             tracing::error!(path = %path.display(), why, "telemetry.db can't be opened; the telemetry is kept in memory only");
             let conn = Connection::open_in_memory().expect("SQLite opens in memory");
             create(&conn, LAYOUT).expect("the schema creates in memory");
@@ -1343,7 +1369,11 @@ mod tests {
     #[test] // spec: CORE-062
     fn rolled_up_rows_keep_min_avg_max_and_summed_energy() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(&dir.path().join("telemetry.db"), 1_800_000_000);
+        let db = Db::open(
+            &dir.path().join("telemetry.db"),
+            1_800_000_000,
+            &DiagnosticsSink::unrouted(),
+        );
         let minute = 1_800_000_000_000 - 1_800_000_000_000 % MINUTE_MS;
         for (i, (power, energy)) in [(100, 10), (300, 20), (200, 30)].into_iter().enumerate() {
             let r = row(
@@ -1428,7 +1458,11 @@ mod tests {
     #[test] // spec: CORE-062
     fn prune_drops_old_samples_and_minute_rows_but_keeps_hours() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(&dir.path().join("telemetry.db"), 1_800_000_000);
+        let db = Db::open(
+            &dir.path().join("telemetry.db"),
+            1_800_000_000,
+            &DiagnosticsSink::unrouted(),
+        );
         let now = 1_800_000_000_000_i64;
         let ages = [
             now - KEEP_M1_MS - 2 * HOUR_MS,
@@ -1455,7 +1489,11 @@ mod tests {
     #[test] // spec: APP-131, CORE-062
     fn rolled_up_energy_is_measured_only_when_no_sample_was_estimated() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(&dir.path().join("telemetry.db"), 1_800_000_000);
+        let db = Db::open(
+            &dir.path().join("telemetry.db"),
+            1_800_000_000,
+            &DiagnosticsSink::unrouted(),
+        );
         let hour = 1_800_000_000_000 - 1_800_000_000_000 % HOUR_MS;
         let sample = |minute: i64, i: i64, est: i64, gpu: Option<i64>| {
             let mut r = row(
@@ -1516,12 +1554,12 @@ mod tests {
             names.sort();
             names
         };
-        let db = Db::open(&path, 1_800_000_000);
+        let db = Db::open(&path, 1_800_000_000, &DiagnosticsSink::unrouted());
         db.write(&row(1, &[(Metric::RamUsed, 7)])).unwrap();
         drop(db);
 
         // Version 3 under a core that knows version 4: migrated, every row kept.
-        let conn = open_file(&path, 1_800_000_060, v4).unwrap();
+        let conn = open_file(&path, 1_800_000_060, v4, &DiagnosticsSink::unrouted()).unwrap();
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
@@ -1535,7 +1573,7 @@ mod tests {
         assert!(names().is_empty(), "{:?}", names());
 
         // The same file (now version 4) under this core's version 3: newer, so set aside.
-        let db = Db::open(&path, 1_800_000_120);
+        let db = Db::open(&path, 1_800_000_120, &DiagnosticsSink::unrouted());
         drop(db);
         assert_eq!(names(), ["telemetry.db.damaged-20270115T080200Z"]);
 
@@ -1545,13 +1583,13 @@ mod tests {
             let conn = Connection::open(&path).unwrap();
             conn.pragma_update(None, "user_version", 0).unwrap();
         }
-        drop(open_file(&path, 1_800_000_180, LAYOUT).unwrap());
+        drop(open_file(&path, 1_800_000_180, LAYOUT, &DiagnosticsSink::unrouted()).unwrap());
         let broken = Layout {
             schema: &v4_schema,
             version: 4,
             migrations: &[JOB_STATS, V3, "CREATE TABLE s1 (x INTEGER);"],
         };
-        drop(open_file(&path, 1_800_000_240, broken).unwrap());
+        drop(open_file(&path, 1_800_000_240, broken, &DiagnosticsSink::unrouted()).unwrap());
         assert_eq!(
             names(),
             [
@@ -1666,7 +1704,7 @@ CREATE INDEX job_stats_key ON job_stats (kind, estimate_key, finished_ms);
                 .unwrap();
             }
         }
-        let db = Db::open(&path, 1_800_000_000);
+        let db = Db::open(&path, 1_800_000_000, &DiagnosticsSink::unrouted());
         let version: i64 = db
             .lock()
             .unwrap()
@@ -1757,7 +1795,7 @@ CREATE INDEX job_stats_key ON job_stats (kind, estimate_key, finished_ms);
                 .unwrap();
             }
         }
-        Db::open(&path, 1_800_000_000)
+        Db::open(&path, 1_800_000_000, &DiagnosticsSink::unrouted())
     }
 
     /// An upgraded database: an hour 60 days old that only `h1` holds, and a minute 10 days old
@@ -1829,7 +1867,11 @@ CREATE INDEX job_stats_key ON job_stats (kind, estimate_key, finished_ms);
     #[test] // spec: CORE-062, APP-131
     fn e15_sums_equal_s1_sums_and_survive_retention() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(&dir.path().join("telemetry.db"), 1_800_000_000);
+        let db = Db::open(
+            &dir.path().join("telemetry.db"),
+            1_800_000_000,
+            &DiagnosticsSink::unrouted(),
+        );
         let hour = 1_800_000_000_000 - 1_800_000_000_000 % HOUR_MS;
         // One sample per quarter of an hour, at :05, :20, :35 and :50, the last estimated.
         for q in 0..4 {
@@ -1908,7 +1950,7 @@ CREATE INDEX job_stats_key ON job_stats (kind, estimate_key, finished_ms);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("telemetry.db");
         lil_testkit::files::write_file(&path, &[0xAB_u8; 4096]);
-        let db = Db::open(&path, 1_800_000_000);
+        let db = Db::open(&path, 1_800_000_000, &DiagnosticsSink::unrouted());
         db.write(&row(1, &[(Metric::RamUsed, 1)])).unwrap();
         drop(db);
         let aside = dir.path().join("telemetry.db.damaged-20270115T080000Z");
@@ -1919,7 +1961,7 @@ CREATE INDEX job_stats_key ON job_stats (kind, estimate_key, finished_ms);
             let conn = Connection::open(&path).unwrap();
             conn.pragma_update(None, "user_version", 7).unwrap();
         }
-        let db = Db::open(&path, 1_800_000_060);
+        let db = Db::open(&path, 1_800_000_060, &DiagnosticsSink::unrouted());
         drop(db);
         let names: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
@@ -1938,7 +1980,7 @@ CREATE INDEX job_stats_key ON job_stats (kind, estimate_key, finished_ms);
     fn calls_after_close_get_the_closed_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("telemetry.db");
-        let db = Db::open(&path, 1_800_000_000);
+        let db = Db::open(&path, 1_800_000_000, &DiagnosticsSink::unrouted());
         db.close().unwrap();
         assert!(db.is_closed());
         // The file is released, and its write-ahead log folded in.

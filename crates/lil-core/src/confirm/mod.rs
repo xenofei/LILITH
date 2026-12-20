@@ -88,7 +88,7 @@ use lil_protocol::{
 };
 use serde_json::{Value, json};
 
-use crate::events::{CORE_PROCESS, EventBus, PlaceComponent, PlacedSink};
+use crate::events::{CORE_PROCESS, EventBus, Op, PlaceComponent, PlacedSink};
 use crate::lifecycle::IdleBlocker;
 use crate::meter::Caps;
 use crate::session::Session;
@@ -526,6 +526,7 @@ impl Confirm {
                     &codes::CORE_BUG,
                     PlaceComponent::Process,
                     CORE_PROCESS,
+                    Op::of("confirm.notify_reachable"),
                     &format!("Reading whether a notification can reach you failed: {e}"),
                     serde_json::Value::Null,
                 );
@@ -1191,14 +1192,21 @@ impl Confirm {
                 Ok(Some(row)) => {
                     tracing::info!(confirmation = %id, "an app's confirmation is cancelled: its app closed");
                     self.publish(Announce::Cancelled, &row);
+                    self.placed(&workspace).passed(
+                        &codes::CORE_UPKEEP_FAILED,
+                        Op::of("confirm.cancel_for_session"),
+                    );
                 }
-                Ok(None) => {}
+                Ok(None) => self.placed(&workspace).passed(
+                    &codes::CORE_UPKEEP_FAILED,
+                    Op::of("confirm.cancel_for_session"),
+                ),
                 Err(e) => {
                     self.end_failed(&id);
                     tracing::warn!(confirmation = %id, error = %e, "an app's confirmation could not be cancelled");
                     let diagnostics = self.placed(&workspace);
                     diagnostics.report(
-                        &codes::CORE_UPKEEP_FAILED,
+                        &codes::CORE_UPKEEP_FAILED, Op::of("confirm.cancel_for_session"),
                         &format!("A confirmation of an app that closed could not be marked as cancelled; it is marked when a retry or a list finds it: {e}"),
                         serde_json::json!({"confirmation": id}),
                     );
@@ -1236,6 +1244,10 @@ impl Confirm {
                 None => self.untrack(&id),
             }
         }
+        for workspace in marked.iter().filter(|w| !failed.contains_key(*w)) {
+            self.placed(workspace)
+                .passed(&codes::CORE_UPKEEP_FAILED, Op::of("confirm.sweep_expired"));
+        }
         let report = {
             let mut failing = lock(&self.sweep_failing);
             let failed_in: HashSet<String> = failed.keys().cloned().collect();
@@ -1251,7 +1263,7 @@ impl Confirm {
             tracing::warn!(confirmation = %id, error = %e, "an expired confirmation could not be marked");
             let diagnostics = self.placed(&workspace);
             diagnostics.report(
-                &codes::CORE_UPKEEP_FAILED,
+                &codes::CORE_UPKEEP_FAILED, Op::of("confirm.sweep_expired"),
                 &format!("A confirmation whose time passed could not be marked as expired; it is marked when a retry or a list finds it: {e}"),
                 serde_json::json!({"confirmation": id}),
             );

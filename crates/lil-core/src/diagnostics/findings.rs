@@ -29,12 +29,22 @@
 //!   Its detector or check passing again makes an open finding `verified_fixed`, with or without
 //!   a claim ([`Findings::pass`]), and sets `verified_fixed_at`; a claim it carries stays, so a
 //!   later occurrence says what it came back after. A finding no detector or check can test is
-//!   verified by [`GOOD_RUNS`] good runs of the operation that failed, counted only while it
-//!   carries a claim, so only in builds that hold the fix ([`Findings::good_run`];
-//!   `good_runs` in the claim, so they count across core starts). Nothing is verified by time
-//!   alone. An occurrence while it carries a claim makes it `came_back` after that fix or
-//!   build. Undoing the fix run that claimed it takes the claim back, whatever its state
-//!   ([`Findings::withdraw`]).
+//!   verified by good runs of the operation that failed, counted only while it carries a
+//!   claim, so only in builds that hold the fix ([`Findings::good_run`]). A finding keeps the
+//!   keys of the operations that met it in its current episode (`events::Op::key`: an
+//!   operation id and a hash of its whole subject, within its workspace), the first
+//!   [`MAX_KEYS`] of them, and a claim holds every key it keeps; a good run counts only for a
+//!   key the claim holds, and the finding is verified once each has [`GOOD_RUNS`] (an
+//!   operation that runs once for good passes settled: its one run counts as all of them). So
+//!   a run of another operation, or of the same operation on another subject, that reports the
+//!   same code at the same place never counts; a claim on a finding met by more than
+//!   [`MAX_KEYS`] keys verifies on the keys kept. The keys clear when the finding is verified
+//!   fixed or dismissed, so a later episode counts only its own. The keys and their counts are
+//!   internal (the store's `finding_keys`, so they count across core starts; never shown);
+//!   the claim shows `good_runs`, the fewest any key has. An occurrence while it carries a
+//!   claim makes it `came_back` after that fix or build, its key joining the finding's, so the
+//!   next claim holds it too. Nothing is verified by time alone. Undoing the fix run that
+//!   claimed it takes the claim back, whatever its state ([`Findings::withdraw`]).
 //! - **The list** (`diagnostics.findings`) holds the findings not yet aged out (every open one,
 //!   and a closed one whose last occurrence is within the store's 90 days), those that need you
 //!   first, then by code and place. It is cut at [`MAX_LISTED`], which keeps its answer far
@@ -45,7 +55,7 @@
 //! written whole to the store, so the store's rows follow the memory's.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use lil_protocol::codes_meta;
@@ -56,7 +66,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::place::Place;
 use super::recent::{MAX_MESSAGE_CHARS, cut_message};
-use super::store::{FindingRow, KEEP_FOR, OccurrenceRow, RepeatsRow, Row};
+use super::store::{FindingRow, KEEP_FOR, KeyRow, KeyRunsRow, OccurrenceRow, RepeatsRow, Row};
 use crate::telemetry::format_ts;
 
 /// The repeats of one finding within this time are one occurrence row (Appendix M "Values").
@@ -68,6 +78,9 @@ pub const MAX_SHOWN_OCCURRENCES: usize = 100;
 /// The good runs that verify a claimed finding no detector or check can test (Appendix M
 /// "Values").
 pub const GOOD_RUNS: u64 = 5;
+/// The most operation keys a finding keeps in an episode (Appendix M "Values"): a claim on
+/// one met by more verifies on these.
+pub const MAX_KEYS: usize = 256;
 
 /// The whole SHA-256, in lower-case hex, of `code`, a line feed and `place`: the store's key.
 pub fn finding_key(code: &str, place: &Place) -> String {
@@ -234,11 +247,20 @@ pub(crate) struct Kept {
     pub span: Option<String>,
 }
 
-/// The rows to write and the events to publish for a change, in order.
+/// The rows to write and the events to publish for a change, in order, and the claims it
+/// changed.
 #[derive(Debug, Default)]
 pub(crate) struct Effects {
     pub rows: Vec<Row>,
     pub events: Vec<Value>,
+    /// Each finding written, as its code, a line feed and its place, with the operation keys
+    /// its claim counts good runs for: `None` unless it is open and carries a claim.
+    pub claims: Vec<(String, Option<HashSet<String>>)>,
+}
+
+/// A claimed finding's entry: its `code`, a line feed and its `place`.
+pub(crate) fn claimed_entry(code: &str, place: &str) -> String {
+    format!("{code}\n{place}")
 }
 
 /// Why a change was refused.
@@ -280,14 +302,39 @@ struct Entry {
     claim: Option<Value>,
     came_back_after: Option<Value>,
     window: Option<Window>,
+    /// The operation keys that met it in its current episode, at most [`MAX_KEYS`] (module
+    /// docs).
+    keys: BTreeSet<String>,
+    /// While it carries a claim and is open, the good runs since the claim of each key the
+    /// claim holds.
+    runs: BTreeMap<String, u64>,
 }
 
 impl Entry {
-    fn load(row: FindingRow) -> Entry {
+    /// The finding of `row`, with `keys`, its rows of the store's `finding_keys`: of a closed
+    /// finding none counts, and of an open one only those met after it was last verified fixed
+    /// (module docs).
+    fn load(row: FindingRow, keys: Vec<KeyRow>) -> Entry {
         let json = |s: Option<String>| s.and_then(|s| serde_json::from_str(&s).ok());
+        // Only this module writes the state: a row it can't read is still an open finding.
+        let state = State::parse(&row.state).unwrap_or(State::Ongoing);
+        let claim: Option<Value> = json(row.claim);
+        let keys: Vec<KeyRow> = keys
+            .into_iter()
+            .filter(|k| {
+                state.is_open() && row.verified_fixed_at_ms.is_none_or(|at| k.last_at_ms > at)
+            })
+            .take(MAX_KEYS)
+            .collect();
+        let runs = if claim.is_some() && state.is_open() {
+            keys.iter()
+                .map(|k| (k.op_key.clone(), k.runs.unwrap_or(0)))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         Entry {
-            // Only this module writes the state: a row it can't read is still an open finding.
-            state: State::parse(&row.state).unwrap_or(State::Ongoing),
+            state,
             key: row.key,
             id: row.id,
             code: row.code,
@@ -297,9 +344,47 @@ impl Entry {
             occurrences: row.occurrences,
             verified_fixed_at_ms: row.verified_fixed_at_ms,
             snoozed_until_ms: row.snoozed_until_ms,
-            claim: json(row.claim),
+            claim,
             came_back_after: json(row.came_back_after),
             window: None,
+            keys: keys.into_iter().map(|k| k.op_key).collect(),
+            runs,
+        }
+    }
+
+    /// Writes it whole, and tells Diagnostics' claimed findings what its claim holds now.
+    fn write(&self, fx: &mut Effects) {
+        fx.rows.push(self.row());
+        fx.claims
+            .push((claimed_entry(&self.code, &self.place), self.claimed_keys()));
+    }
+
+    /// The operation keys its claim counts good runs for, when it is open and carries a claim.
+    fn claimed_keys(&self) -> Option<HashSet<String>> {
+        (self.claim.is_some() && self.state.is_open()).then(|| self.runs.keys().cloned().collect())
+    }
+
+    /// Its keys go: it was verified fixed or dismissed, so its next episode counts only its
+    /// own (module docs).
+    fn clear_keys(&mut self, fx: &mut Effects) {
+        if !self.keys.is_empty() || !self.runs.is_empty() {
+            self.keys.clear();
+            self.runs.clear();
+            fx.rows.push(Row::KeysCleared(self.key.clone()));
+        }
+    }
+
+    /// `op_key` met it at `now_ms`: a key it doesn't keep yet joins its keys, while it keeps
+    /// fewer than [`MAX_KEYS`].
+    fn met_by(&mut self, op_key: &str, now_ms: i64, fx: &mut Effects) {
+        if self.keys.len() < MAX_KEYS && !self.keys.contains(op_key) {
+            self.keys.insert(op_key.to_string());
+            fx.rows.push(Row::Key(KeyRow {
+                finding: self.key.clone(),
+                op_key: op_key.to_string(),
+                last_at_ms: now_ms,
+                runs: None,
+            }));
         }
     }
 
@@ -367,7 +452,7 @@ impl Entry {
     }
 
     /// Whether an occurrence at `now` (monotonic) opens an occurrence row, rather than
-    /// counting in the open one.
+    /// counting in the open one, whatever operation met it.
     fn opens_row(&self, now: Duration) -> bool {
         self.comes_back()
             || self
@@ -388,27 +473,34 @@ impl Entry {
         due && self.set(to, fx)
     }
 
-    /// It carries `claim` now and is `verifying` (module docs).
+    /// It carries `claim` now and is `verifying` (module docs): the claim holds every
+    /// operation key it keeps, none with a good run yet.
     fn claimed(&mut self, claim: Value, fx: &mut Effects) {
         self.claim = Some(claim);
+        self.runs = self.keys.iter().map(|k| (k.clone(), 0)).collect();
+        if !self.runs.is_empty() {
+            fx.rows.push(Row::KeyRuns(KeyRunsRow {
+                finding: self.key.clone(),
+                op_key: None,
+                runs: 0,
+            }));
+        }
         self.set(State::Verifying, fx);
-        fx.rows.push(self.row());
+        self.write(fx);
     }
 
-    /// The good runs counted against its claim.
-    fn good_runs(&self) -> u64 {
-        self.claim
-            .as_ref()
-            .and_then(|c| c.get("good_runs"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
+    /// Its claim is taken back or gone.
+    fn unclaimed(&mut self) -> Option<Value> {
+        self.runs.clear();
+        self.claim.take()
     }
 
-    /// It is `verified_fixed` as of `now_ms`.
+    /// It is `verified_fixed` as of `now_ms`, its keys cleared.
     fn verified(&mut self, now_ms: i64, fx: &mut Effects) {
         self.set(State::VerifiedFixed, fx);
         self.verified_fixed_at_ms = Some(now_ms);
         self.window = None;
+        self.clear_keys(fx);
     }
 }
 
@@ -446,25 +538,44 @@ pub(crate) struct Findings {
 }
 
 impl Findings {
-    /// The findings the store holds.
-    pub fn load(rows: Vec<FindingRow>) -> Findings {
+    /// The findings the store holds, with `op_keys`, the rows of its `finding_keys`.
+    pub fn load(rows: Vec<FindingRow>, op_keys: Vec<KeyRow>) -> Findings {
+        let mut keys: HashMap<String, Vec<KeyRow>> = HashMap::new();
+        for key in op_keys {
+            keys.entry(key.finding.clone()).or_default().push(key);
+        }
         Findings {
             by_key: rows
                 .into_iter()
-                .map(|row| (row.key.clone(), Entry::load(row)))
+                .map(|row| {
+                    let its = keys.remove(&row.key).unwrap_or_default();
+                    (row.key.clone(), Entry::load(row, its))
+                })
                 .collect(),
         }
     }
 
-    /// One occurrence of `code` at `place`, at `now_ms` (Unix ms) and `now` (the clock's
-    /// monotonic time). `keep` gives the message and data, and is called only when the
-    /// occurrence opens a row; `limited` is its `data.limited` (0 for none), which a repeat adds
-    /// to its row's (module docs).
+    /// Each open finding that carries a claim, as its code, a line feed and its place, with
+    /// the operation keys its claim counts good runs for (Diagnostics' claimed findings).
+    pub fn claimed(&self) -> HashMap<String, HashSet<String>> {
+        self.by_key
+            .values()
+            .filter_map(|e| Some((claimed_entry(&e.code, &e.place), e.claimed_keys()?)))
+            .collect()
+    }
+
+    /// One occurrence of `code` at `place`, met by the operation of key `op_key` (none for a
+    /// report made without one), at `now_ms` (Unix ms) and `now` (the clock's monotonic
+    /// time). `keep` gives the message and data, and is called only when the occurrence opens
+    /// a row; `limited` is its `data.limited` (0 for none), which a repeat adds to its row's
+    /// (module docs). A repeat counts in its row whatever its key; the key joins the
+    /// finding's.
     #[expect(clippy::too_many_arguments, reason = "one occurrence's parts")]
     pub fn occur(
         &mut self,
         code: &str,
         place: &Place,
+        op_key: Option<&str>,
         now_ms: i64,
         now: Duration,
         keep: impl FnOnce() -> Kept,
@@ -488,11 +599,13 @@ impl Findings {
                 claim: None,
                 came_back_after: None,
                 window: None,
+                keys: BTreeSet::new(),
+                runs: BTreeMap::new(),
             }
         });
         entry.wake(now_ms, fx);
         if entry.comes_back() {
-            entry.came_back_after = entry.claim.take().map(|claim| {
+            entry.came_back_after = entry.unclaimed().map(|claim| {
                 let after: Map<String, Value> = ["fix", "build"]
                     .into_iter()
                     .filter_map(|k| Some((k.to_string(), claim.get(k)?.clone())))
@@ -505,6 +618,9 @@ impl Findings {
         }
         entry.occurrences += 1;
         entry.last_at_ms = entry.last_at_ms.max(now_ms);
+        if let Some(key) = op_key {
+            entry.met_by(key, now_ms, fx);
+        }
         let opens = entry.opens_row(now);
         match &mut entry.window {
             Some(w) if !opens => {
@@ -549,11 +665,11 @@ impl Findings {
                 });
             }
         }
-        fx.rows.push(entry.row());
+        entry.write(fx);
     }
 
-    /// Whether an occurrence of `code` at `place` at `now` (monotonic) would open an occurrence
-    /// row, so its message and data are to be kept (module docs).
+    /// Whether an occurrence of `code` at `place` at `now` (monotonic) would open an
+    /// occurrence row, so its message and data are to be kept (module docs).
     pub fn opens_row(&self, code: &str, place: &Place, now: Duration) -> bool {
         self.by_key
             .get(&finding_key(code, place))
@@ -563,6 +679,11 @@ impl Findings {
     /// The detector or check of `code` at `place` passed at `now_ms` (Unix ms): its open
     /// finding becomes `verified_fixed` (QA-114, module docs). `None`, with nothing changed,
     /// when it has no finding there or its finding is closed.
+    ///
+    /// It verifies at once, with or without a claim. The checks call it, and so does the
+    /// route's `passed` for every code that isn't a background failure (an alert's clear); the
+    /// route sends a background failure's pass to [`Findings::good_run`] instead
+    /// (`Diagnostics`' `Reporter::pass`).
     pub fn pass(
         &mut self,
         code: &str,
@@ -581,34 +702,59 @@ impl Findings {
             return None;
         }
         entry.verified(now_ms, fx);
-        fx.rows.push(entry.row());
+        entry.write(fx);
         Some(entry.view())
     }
 
-    /// The operation that failed as `code` at `place` ran at `now_ms` without failing (module
-    /// docs): a good run of a finding that carries a claim, which is `verified_fixed` at its
-    /// [`GOOD_RUNS`]th. `None`, with nothing changed, when it has no open finding there with a
-    /// claim: a run before a claim doesn't count.
+    /// The operation of key `op_key`, which reports `code` at `place`, ran at `now_ms`
+    /// without failing (module docs): a good run of the finding there when it carries a claim
+    /// that holds `op_key`, or all [`GOOD_RUNS`] of the key at once when `settled` (an
+    /// operation that runs once for good on its subject). It is `verified_fixed` once every key
+    /// its claim holds has [`GOOD_RUNS`]; the claim's `good_runs` is the fewest any of them has,
+    /// and the finding's row is written again only when that changes. `None`, with nothing
+    /// changed, when it has no open finding there with a claim, or its claim doesn't hold
+    /// `op_key`: a run before a claim, or of another operation or subject, doesn't count.
     pub fn good_run(
         &mut self,
         code: &str,
         place: &Place,
+        op_key: &str,
+        settled: bool,
         now_ms: i64,
         fx: &mut Effects,
     ) -> Option<Finding> {
         let entry = self.by_key.get_mut(&finding_key(code, place))?;
-        // No claim, no count: it is left as it is, nothing written or published.
+        // No claim of this key, no count: it is left as it is, nothing written or published.
         entry.claim.as_ref()?;
-        entry.wake(now_ms, fx);
+        let had = *entry.runs.get(op_key)?;
+        let woke = entry.wake(now_ms, fx);
         if !entry.state.is_open() {
             return None;
         }
-        let runs = entry.good_runs() + 1;
-        entry.claim.as_mut()?["good_runs"] = Value::from(runs);
-        if runs >= GOOD_RUNS {
+        let runs = if settled { had.max(GOOD_RUNS) } else { had + 1 };
+        if runs != had {
+            entry.runs.insert(op_key.to_string(), runs);
+            fx.rows.push(Row::KeyRuns(KeyRunsRow {
+                finding: entry.key.clone(),
+                op_key: Some(op_key.to_string()),
+                runs,
+            }));
+        }
+        let fewest = entry.runs.values().copied().min().unwrap_or(0);
+        let shown = entry
+            .claim
+            .as_ref()?
+            .get("good_runs")
+            .and_then(Value::as_u64);
+        if shown != Some(fewest) {
+            entry.claim.as_mut()?["good_runs"] = Value::from(fewest);
+        }
+        if fewest >= GOOD_RUNS {
             entry.verified(now_ms, fx);
         }
-        fx.rows.push(entry.row());
+        if woke || shown != Some(fewest) || !entry.state.is_open() {
+            entry.write(fx);
+        }
         Some(entry.view())
     }
 
@@ -698,11 +844,11 @@ impl Findings {
         if !its {
             return None;
         }
-        entry.claim = None;
+        entry.unclaimed();
         if entry.state == State::Verifying {
             entry.set(State::Ongoing, fx);
         }
-        fx.rows.push(entry.row());
+        entry.write(fx);
         Some(entry.view())
     }
 
@@ -715,7 +861,7 @@ impl Findings {
     pub fn wake(&mut self, now_ms: i64, fx: &mut Effects) {
         for entry in self.by_key.values_mut() {
             if entry.wake(now_ms, fx) {
-                fx.rows.push(entry.row());
+                entry.write(fx);
             }
         }
     }
@@ -790,7 +936,7 @@ impl Findings {
             .into_iter()
             .map(|e| {
                 if matches!(e.state, State::New | State::CameBack) && e.set(State::Ongoing, fx) {
-                    fx.rows.push(e.row());
+                    e.write(fx);
                 }
                 e.view()
             })
@@ -818,20 +964,21 @@ impl Findings {
             .map(|e| {
                 e.set(State::Snoozed, fx);
                 e.snoozed_until_ms = Some(until_ms);
-                fx.rows.push(e.row());
+                e.write(fx);
                 e.view()
             })
             .collect())
     }
 
-    /// `diagnostics.dismiss`: `dismissed`.
+    /// `diagnostics.dismiss`: `dismissed`, its keys cleared.
     pub fn dismiss(&mut self, id: &str, fx: &mut Effects) -> Result<Vec<Finding>, Refused> {
         let entries = self.with_ids(&[id.to_string()])?;
         Ok(entries
             .into_iter()
             .map(|e| {
                 if e.set(State::Dismissed, fx) {
-                    fx.rows.push(e.row());
+                    e.clear_keys(fx);
+                    e.write(fx);
                 }
                 e.view()
             })
@@ -862,18 +1009,31 @@ mod tests {
     fn a_good_run_without_a_claim_changes_nothing() {
         let place = Place::new(Component::Process, "lil-core");
         let code = "cap.reservations_held";
-        let mut findings = Findings::load(Vec::new());
+        let mut findings = Findings::load(Vec::new(), Vec::new());
         let mut fx = Effects::default();
         let keep = || Kept {
             message: "held".into(),
             data: None,
             span: None,
         };
-        findings.occur(code, &place, 1_000, Duration::ZERO, keep, 0, &mut fx);
+        findings.occur(
+            code,
+            &place,
+            Some("op:a"),
+            1_000,
+            Duration::ZERO,
+            keep,
+            0,
+            &mut fx,
+        );
         let id = finding_id(code, &place);
         findings.snooze(&id, 2_000, 1_000, &mut fx).unwrap();
         let mut fx = Effects::default();
-        assert!(findings.good_run(code, &place, 3_000, &mut fx).is_none());
+        assert!(
+            findings
+                .good_run(code, &place, "op:a", false, 3_000, &mut fx)
+                .is_none()
+        );
         assert!(
             fx.rows.is_empty() && fx.events.is_empty(),
             "{:?}",
@@ -888,7 +1048,7 @@ mod tests {
     fn a_pass_verifies_an_open_finding_and_nothing_else() {
         let place = Place::new(Component::Workspace, "0123456789abcdef");
         let code = "store.disk_full";
-        let mut findings = Findings::load(Vec::new());
+        let mut findings = Findings::load(Vec::new(), Vec::new());
         let mut fx = Effects::default();
         assert!(findings.pass(code, &place, 1_000, &mut fx).is_none());
         assert!(fx.rows.is_empty() && fx.events.is_empty(), "no finding yet");
@@ -897,7 +1057,7 @@ mod tests {
             data: None,
             span: None,
         };
-        findings.occur(code, &place, 1_000, Duration::ZERO, keep, 0, &mut fx);
+        findings.occur(code, &place, None, 1_000, Duration::ZERO, keep, 0, &mut fx);
 
         let mut fx = Effects::default();
         let passed = findings.pass(code, &place, 2_000, &mut fx).unwrap();
@@ -922,6 +1082,7 @@ mod tests {
         findings.occur(
             code,
             &place,
+            None,
             4_000,
             Duration::from_secs(4),
             keep,

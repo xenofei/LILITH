@@ -104,13 +104,14 @@ use std::time::Duration;
 
 use lil_platform::names::WORKSPACE_DIR;
 use lil_platform::watcher::{DirChange, DirWatcher};
+use lil_protocol::codes;
 use lil_schema::{Actor, ActorKind, Manifest, SCHEME, bare_sha256};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc::UnboundedReceiver, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::events::EventBus;
+use crate::events::{EventBus, FailureLatch, Op};
 use crate::index::{FileKind, FileState, Index, Mismatch, ReconcileOrder, ReconcileReport, Scope};
 use crate::index::{asset_of, kind_of};
 use crate::store::{Store, StoreError, Writer, WsPath, is_instruction_name, path_key};
@@ -263,7 +264,18 @@ struct Shared {
     /// The first event of each instruction-named path since its last announcement, by path
     /// key: `created`, `modified` or `renamed` (module docs, "Instruction files").
     instruction_changes: Mutex<HashMap<String, &'static str>>,
+    /// The parked paths' re-check runs after each batch and on the index's ticks: only its
+    /// first failure after a success is reported.
+    parked_latch: FailureLatch,
 }
+
+/// The fail point before a whole-workspace rescan reconciles anything (plan DF Task 10:
+/// `watch.rescan_failed`'s failure mode).
+pub const BEFORE_RESCAN: &str = "watch.before_rescan";
+
+/// The operation that re-checks the index's parked paths, after a batch or on the background
+/// tick, with or without a watcher: its `core.upkeep_failed` reports and passes (QA-114).
+pub(crate) const RETRY_PARKED: &str = "index.retry_parked";
 
 /// Whether `path` is one Claude Code loads ([`is_instruction_name`] in any component) and not
 /// in a `.git` folder.
@@ -392,7 +404,7 @@ impl Watcher {
                 tokio::spawn(watch_git(self.shared.clone(), rx, self.stop.clone()));
             }
             Err(e) => {
-                tracing::warn!(git_dir = %git_dir.display(), error = %e, "the repository's git folder can't be watched; writes still wait while its index.lock exists");
+                tracing::info!(git_dir = %git_dir.display(), error = %e, "the repository's git folder can't be watched; writes still wait while its index.lock exists");
             }
         }
     }
@@ -421,7 +433,11 @@ impl Watcher {
         reason: &str,
     ) -> Arc<Watcher> {
         let watcher = Watcher::spawn(store, index, events, topic_ws, cfg, None, None);
-        watcher.shared.lost(reason, None);
+        watcher.shared.unwatch(
+            reason,
+            None,
+            "The workspace folder couldn't be watched when it opened, so changes made outside the suite are found only when it next opens.",
+        );
         watcher
     }
 
@@ -454,6 +470,7 @@ impl Watcher {
             instruction_changes: Mutex::new(HashMap::new()),
             unavailable: AtomicBool::new(false),
             wake: Notify::new(),
+            parked_latch: FailureLatch::default(),
         });
         let stop = CancellationToken::new();
         tokio::spawn(run(shared.clone(), changes, dir.clone(), stop.clone()));
@@ -625,7 +642,7 @@ async fn watch_git(
                 continue;
             }
             Some(DirChange::Failed(code)) => {
-                tracing::warn!(code, "the repository's git folder can no longer be watched");
+                tracing::info!(code, "the repository's git folder can no longer be watched");
                 return;
             }
             Some(
@@ -700,13 +717,29 @@ async fn run(
 }
 
 impl Shared {
-    /// Publishes `{kind:"watcher_unavailable", reason, code?}` once and drops to the no-watcher
-    /// mode: fences stop waiting for events.
+    /// A watch that was running ended for `reason`: [`Shared::unwatch`].
     fn lost(&self, reason: &str, code: Option<i32>) {
+        self.unwatch(
+            reason,
+            code,
+            &format!("The suite lost its watch on the workspace folder ({reason}), so changes made outside the suite are found only when it next opens."),
+        );
+    }
+
+    /// Reports `watch.lost` with `message`, publishes `{kind:"watcher_unavailable", reason,
+    /// code?}` once and drops to the no-watcher mode: fences stop waiting for events.
+    fn unwatch(&self, reason: &str, code: Option<i32>, message: &str) {
         if self.unavailable.swap(true, Ordering::SeqCst) {
             return;
         }
         tracing::warn!(workspace = %self.store.root().display(), reason, ?code, "the workspace is served without a watcher");
+        let diagnostics = self.store.diagnostics();
+        diagnostics.report(
+            &codes::WATCH_LOST,
+            Op::of("watch.serve"),
+            message,
+            json!({"reason": reason, "code": code}),
+        );
         let mut data = json!({"kind": "watcher_unavailable", "reason": reason});
         if let Some(code) = code {
             data["code"] = Value::from(code);
@@ -832,7 +865,7 @@ impl Shared {
             // The watched folder was renamed (which completes no read: its changes would keep
             // coming under the new name) or removed. Checked before anything is reconciled,
             // so its files are never taken for missing.
-            self.lost("the workspace folder was renamed or removed", None);
+            self.lost("the folder was renamed or removed", None);
             return true;
         }
         // The lock itself counts, not only its events: git may have taken it before the
@@ -859,10 +892,7 @@ impl Shared {
         self.fences.send_modify(|s| s.seen.extend(fences));
 
         if let Some(code) = failed {
-            self.lost(
-                &format!("the workspace folder can no longer be watched (error {code})"),
-                Some(code),
-            );
+            self.lost(&format!("the watch failed with error {code}"), Some(code));
             return true;
         }
         false
@@ -935,6 +965,7 @@ impl Shared {
                             }
                         }
                     }
+                    self.index.passed(Op::of("index.reconcile_changes"));
                     let mut decided = self.decide_report(&report, &[]).await;
                     for d in &mut decided {
                         if named.contains(&path_key(d.obs.path().as_str())) {
@@ -945,6 +976,12 @@ impl Shared {
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "changed paths couldn't be reconciled; the next rescan catches up");
+                    let diagnostics = self.store.diagnostics();
+                    diagnostics.report(
+                        &codes::INDEX_UNAVAILABLE, Op::of("index.reconcile_changes"),
+                        &format!("The index couldn't take changed files in; the next rescan catches up: {e}"),
+                        json!({}),
+                    );
                 }
             }
         }
@@ -967,6 +1004,10 @@ impl Shared {
         };
         match rechecked {
             Ok(report) => {
+                self.parked_latch.succeeded();
+                self.store
+                    .diagnostics()
+                    .passed(&codes::CORE_UPKEEP_FAILED, Op::of(RETRY_PARKED));
                 let decided = self.decide_report(&report, &[]).await;
                 self.apply_all(decided).await;
                 // A read the index no longer parks was decided (and took its reporter), or
@@ -975,7 +1016,17 @@ impl Shared {
                 let still = self.index.parked_keys();
                 lock(&self.parked_actors).retain(|key, _| still.contains(key));
             }
-            Err(e) => tracing::warn!(error = %e, "parked paths couldn't be re-checked"),
+            Err(e) if self.parked_latch.failed() => {
+                tracing::warn!(error = %e, "parked paths couldn't be re-checked");
+                let diagnostics = self.store.diagnostics();
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    Op::of(RETRY_PARKED),
+                    &format!("Files the index set aside for a later look couldn't be looked at again; it tries again later: {e}"),
+                    json!({}),
+                );
+            }
+            Err(e) => tracing::debug!(error = %e, "parked paths still can't be re-checked"),
         }
     }
 
@@ -1080,7 +1131,7 @@ impl Shared {
             }
             Ok(_) => {}
             Err(e) => {
-                tracing::warn!(path = %path, error = %e, "the actor of a recorded human edit couldn't be written");
+                tracing::info!(path = %path, error = %e, "the actor of a recorded human edit couldn't be written");
             }
         }
     }
@@ -1088,14 +1139,29 @@ impl Shared {
     /// A whole-workspace reconcile, every manifest re-parsed first, then a decision for every
     /// changed path and for `extra`. The fences written so far are handled by it.
     async fn full_rescan(self: &Arc<Self>, extra: &[WsPath]) -> (ReconcileReport, Vec<Decided>) {
-        let report = match self
-            .index
-            .reconcile_ordered(Scope::All, ReconcileOrder::ManifestsFirst)
-            .await
-        {
-            Ok(report) => report,
+        let reconciled = match self.store.failpoints().hit(BEFORE_RESCAN) {
+            Ok(()) => self
+                .index
+                .reconcile_ordered(Scope::All, ReconcileOrder::ManifestsFirst)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(format!("{BEFORE_RESCAN}: {e}")),
+        };
+        let report = match reconciled {
+            Ok(report) => {
+                self.store
+                    .diagnostics()
+                    .passed(&codes::WATCH_RESCAN_FAILED, Op::of("watch.rescan"));
+                report
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "the workspace rescan failed");
+                let diagnostics = self.store.diagnostics();
+                diagnostics.report(
+                    &codes::WATCH_RESCAN_FAILED, Op::of("watch.rescan"),
+                    &format!("A full scan of the workspace didn't finish, so some outside changes may not be recorded yet: {e}"),
+                    json!({}),
+                );
                 ReconcileReport::default()
             }
         };
@@ -1389,8 +1455,18 @@ impl Shared {
                     .await;
             }
             Action::NeedsRepair(path) => {
-                if let Err(e) = self.index.set_state(&path, FileState::NeedsRepair).await {
+                let noted = self.index.set_state(&path, FileState::NeedsRepair).await;
+                if noted.is_ok() {
+                    self.index.passed(Op::of("index.note_needs_repair"));
+                }
+                if let Err(e) = noted {
                     tracing::warn!(path = %path, error = %e, "a manifest's needs-repair state couldn't be recorded");
+                    let diagnostics = self.store.diagnostics();
+                    diagnostics.report(
+                        &codes::INDEX_UNAVAILABLE, Op::of("index.note_needs_repair"),
+                        &format!("The index couldn't note that {path} needs repair, so lists may not show it yet: {e}"),
+                        json!({"path": path.as_str()}),
+                    );
                 }
                 tracing::info!(path = %path, "a manifest needs repair; it is never rewritten");
                 self.publish_asset(
@@ -1407,8 +1483,18 @@ impl Shared {
                     self.defer_asset(project, asset, path.clone(), reporter);
                     return;
                 }
-                if let Err(e) = self.index.set_state(&path, FileState::Missing).await {
+                let noted = self.index.set_state(&path, FileState::Missing).await;
+                if noted.is_ok() {
+                    self.index.passed(Op::of("index.note_missing"));
+                }
+                if let Err(e) = noted {
                     tracing::warn!(path = %path, error = %e, "a missing file couldn't be recorded");
+                    let diagnostics = self.store.diagnostics();
+                    diagnostics.report(
+                        &codes::INDEX_UNAVAILABLE, Op::of("index.note_missing"),
+                        &format!("The index couldn't note that {path} is missing, so lists may not show it yet: {e}"),
+                        json!({"path": path.as_str()}),
+                    );
                 }
                 tracing::info!(path = %path, "a file the suite expects disappeared outside it");
                 self.publish_asset(
@@ -1428,8 +1514,21 @@ impl Shared {
     }
 
     async fn accept(&self, path: &WsPath, sha256: &str, state: FileState) {
-        if let Err(e) = self.index.accept(path, sha256, state).await {
+        let accepted = self.index.accept(path, sha256, state).await;
+        if accepted.is_ok() {
+            self.index.passed(Op::of("index.accept_change"));
+        }
+        if let Err(e) = accepted {
             tracing::warn!(path = %path, error = %e, "the index couldn't take the watcher's decision");
+            let diagnostics = self.store.diagnostics();
+            diagnostics.report(
+                &codes::INDEX_UNAVAILABLE,
+                Op::of("index.accept_change"),
+                &format!(
+                    "The index couldn't take in an outside change to {path}, so lists may lag: {e}"
+                ),
+                json!({"path": path.as_str()}),
+            );
         }
     }
 
@@ -1455,12 +1554,15 @@ impl Shared {
     ) {
         match self.store.read(manifest).await {
             Ok(Some(_)) => {}
+            // Both are met while an asset is moved (to the trash and back, for one); the file
+            // stays different from its manifest, so the next rescan or verification finds the
+            // edit again.
             Ok(None) => {
-                tracing::warn!(path = %path, manifest = %manifest, "a human edit can't be recorded: the asset has no manifest");
+                tracing::info!(path = %path, manifest = %manifest, "a human edit can't be recorded: the asset has no manifest");
                 return;
             }
             Err(e) => {
-                tracing::warn!(path = %path, error = %e, "a human edit can't be recorded: its manifest can't be read");
+                tracing::info!(path = %path, error = %e, "a human edit can't be recorded: its manifest can't be read");
                 return;
             }
         }
@@ -1539,7 +1641,7 @@ impl Shared {
                 );
             }
             Err(e) => {
-                tracing::warn!(path = %path, error = %e, "a human edit couldn't be recorded in its manifest");
+                tracing::info!(path = %path, error = %e, "a human edit couldn't be recorded in its manifest");
             }
         }
     }
@@ -1589,6 +1691,7 @@ impl Shared {
                         Ok(report) => {
                             let extra: Vec<WsPath> = paths.iter().map(|(p, _)| p.clone()).collect();
                             let mut decided = shared.decide_report(&report, &extra).await;
+                            shared.index.passed(Op::of("index.reconcile_signed_off"));
                             shared.keep_parked_reporters(&report, &paths, &mut decided);
                             stamp(&mut decided, &paths);
                             shared.apply_all(decided).await;
@@ -1600,6 +1703,12 @@ impl Shared {
                         }
                         Err(e) => {
                             tracing::warn!(error = %e, "an asset folder couldn't be reconciled after its sign-off");
+                            let diagnostics = shared.store.diagnostics();
+                            diagnostics.report(
+                                &codes::INDEX_UNAVAILABLE, Op::of("index.reconcile_signed_off"),
+                                &format!("The index couldn't look at an asset folder again after its sign-off, so lists may lag: {e}"),
+                                json!({}),
+                            );
                         }
                     }
                 }

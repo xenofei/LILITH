@@ -168,6 +168,10 @@ pub(crate) struct StepOut {
     /// `alert` and `alert_cleared` event data, in order.
     pub events: Vec<Value>,
     pub vram: Option<VramView>,
+    /// The alerts this step could have raised and didn't: evaluated (the temperature and
+    /// throttle alerts with a live GPU reading, `gpu_spill` with a job's figure measured), not
+    /// raised, and their raise condition doesn't hold.
+    pub quiet: Vec<&'static str>,
 }
 
 struct Active {
@@ -489,7 +493,7 @@ impl GpuState {
             }
             Some(Err(e)) => {
                 if self.errors == 0 {
-                    tracing::warn!(error = %e, "the GPU can't be read; its figures are estimated from the last reading until it can");
+                    tracing::info!(error = %e, "the GPU can't be read; its figures are estimated from the last reading until it can");
                 }
                 self.errors += 1;
                 self.gap_steps += 1;
@@ -561,7 +565,7 @@ impl CpuState {
             }
             Some(Err(e)) => {
                 if !self.failing {
-                    tracing::warn!(error = %e, "the CPU Energy Meter can't be read");
+                    tracing::info!(error = %e, "the CPU Energy Meter can't be read");
                 }
                 self.failing = true;
                 self.tracker.forget();
@@ -615,6 +619,8 @@ pub(crate) struct Sampler {
     spill_owner: Option<(String, u64)>,
     /// Since when a raised `gpu_spill`'s figure has been unknown.
     spill_unknown_since: Option<Duration>,
+    /// This step's [`StepOut::quiet`] so far.
+    quiet: Vec<&'static str>,
     /// The whole-system energy of each sample, accumulated so it never drifts (`e15`).
     system_energy: Accum,
     last_ts: i64,
@@ -649,6 +655,7 @@ impl Sampler {
             hysteresis: BTreeMap::new(),
             spill_owner: None,
             spill_unknown_since: None,
+            quiet: Vec::new(),
             system_energy: Accum::new(1, u128::from(power.psu_efficiency_permille.clamp(1, 1000))),
             power,
             last_ts: i64::MIN,
@@ -726,7 +733,7 @@ impl Sampler {
                 }
                 Err(e) => {
                     if !self.mem_failing {
-                        tracing::warn!(error = %e, "per-process GPU memory can't be read");
+                        tracing::info!(error = %e, "per-process GPU memory can't be read");
                     }
                     self.mem_failing = true;
                     self.mem_cache.clear();
@@ -1063,6 +1070,7 @@ impl Sampler {
             row,
             events,
             vram,
+            quiet: std::mem::take(&mut self.quiet),
         }
     }
 
@@ -1229,6 +1237,7 @@ impl Sampler {
         }
         if !c.raise {
             h.on_since = None;
+            self.quiet.push(c.id);
             return;
         }
         let on_since = *h.on_since.get_or_insert(now);

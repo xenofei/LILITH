@@ -1207,11 +1207,22 @@ impl Diagnostics {
         self.change(|f, now_ms, fx| f.claim_build(claims, build, now_ms, fx))
     }
 
-    /// The operation that failed as `code` at `place` ran without failing: a good run of a
-    /// claimed finding no detector or check can test, which [`super::GOOD_RUNS`] of verify
-    /// (QA-114). `None` when it has no open claimed finding there.
-    pub fn good_run(&self, code: &CodeSpec, place: &Place) -> Option<Finding> {
-        self.change(|f, now_ms, fx| f.good_run(code.code, place, now_ms, fx))
+    /// Operation `op`, which reports `code` at `component`:`subject`, ran without failing: a
+    /// good run of a claimed finding there no detector or check can test whose claim holds
+    /// `op`'s key; it is verified once each key its claim holds has [`super::GOOD_RUNS`]
+    /// (QA-114). `None` when it has no open claimed finding there, or its claim doesn't hold
+    /// that key.
+    pub fn good_run(
+        &self,
+        code: &CodeSpec,
+        component: crate::events::PlaceComponent,
+        subject: &str,
+        op: crate::events::Op<'_>,
+    ) -> Option<Finding> {
+        let place = Place::new(component, subject);
+        self.change(|f, now_ms, fx| {
+            f.good_run(code.code, &place, &op.key(subject), false, now_ms, fx)
+        })
     }
 
     /// Records what recovery put back at the open of workspace `ws_id` (PDF-R19) as a `done`

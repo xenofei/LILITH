@@ -5,10 +5,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use lil_protocol::codes;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use super::{FAILED_REASON, KEEP_DAYS, RETENTION_REASON};
+use crate::events::Op;
 use crate::store::{Expect, Store, StoreError, Writer, WsPath, parse_rfc3339, path_key};
 use crate::workspace::OpenWorkspace;
 
@@ -172,8 +175,19 @@ pub(super) async fn read_entry(
             path = rel.as_str(),
             "an inbox.json that doesn't parse is left alone"
         );
+        let diagnostics = store.diagnostics().file(rel.as_str());
+        diagnostics.report(
+            &codes::STORE_FILE_UNUSABLE,
+            Op::of("inbox.read_entry"),
+            &format!("The Inbox entry {rel} doesn't parse, so the Inbox leaves it out."),
+            json!({"path": rel.as_str()}),
+        );
         return Ok(None);
     };
+    store
+        .diagnostics()
+        .file(rel.as_str())
+        .passed(&codes::STORE_FILE_UNUSABLE, Op::of("inbox.read_entry"));
     if entry.import_id != import_id {
         return Ok(None);
     }
@@ -232,7 +246,18 @@ pub(super) async fn all_entries(store: &Store) -> Vec<InboxEntry> {
         match read_entry(store, &id).await {
             Ok(Some((entry, _))) => found.push(entry),
             Ok(None) => {}
-            Err(e) => tracing::warn!(import_id = %id, error = %e, "an inbox entry can't be read"),
+            Err(e) => {
+                tracing::warn!(import_id = %id, error = %e, "an inbox entry can't be read");
+                let diagnostics = store
+                    .diagnostics()
+                    .file(&format!("{INBOX_DIR}/{id}/{ENTRY_FILE}"));
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE,
+                    Op::of("inbox.read_entry"),
+                    &format!("The Inbox entry {id} can't be read, so the Inbox leaves it out: {e}"),
+                    json!({"import_id": id}),
+                );
+            }
         }
     }
     found
@@ -292,7 +317,17 @@ pub(super) async fn existing(store: &Store) -> (HashMap<String, Vec<Known>>, Vec
                     unfinished.push(id);
                 }
             }
-            Err(e) => tracing::warn!(import_id = %id, error = %e, "an inbox entry can't be read"),
+            Err(e) => {
+                tracing::warn!(import_id = %id, error = %e, "an inbox entry can't be read");
+                let diagnostics = store
+                    .diagnostics()
+                    .file(&format!("{INBOX_DIR}/{id}/{ENTRY_FILE}"));
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE, Op::of("inbox.read_entry"),
+                    &format!("The Inbox entry {id} can't be read, so the Inbox doesn't know its file and may copy it again: {e}"),
+                    json!({"import_id": id}),
+                );
+            }
         }
     }
     (known, unfinished)
@@ -306,8 +341,18 @@ pub(super) async fn discard_folder(store: &Store, import_id: &str) {
         Ok(dir) => store.trash(&dir, FAILED_REASON).await.map(drop),
         Err(e) => Err(e),
     };
-    if let Err(e) = moved {
+    if moved.is_ok() {
+        store
+            .diagnostics()
+            .passed(&codes::CORE_UPKEEP_FAILED, Op::of("inbox.discard_folder"));
+    } else if let Err(e) = moved {
         tracing::warn!(import_id, error = %e, "an unfinished inbox folder can't be moved to the trash yet");
+        let diagnostics = store.diagnostics();
+        diagnostics.report(
+            &codes::CORE_UPKEEP_FAILED, Op::of("inbox.discard_folder"),
+            &format!("An unfinished Inbox folder can't be moved to the trash yet; the next watch start tries again: {e}"),
+            json!({"import_id": import_id}),
+        );
     }
 }
 
@@ -354,9 +399,20 @@ pub async fn retention_pass(
             Err(e) => Err(e),
         };
         match moved {
-            Ok(()) => trashed.push(entry.import_id),
+            Ok(()) => {
+                store
+                    .diagnostics()
+                    .passed(&codes::CORE_UPKEEP_FAILED, Op::of("inbox.retention"));
+                trashed.push(entry.import_id);
+            }
             Err(e) => {
                 tracing::warn!(import_id = %entry.import_id, error = %e, "an inbox entry can't be moved to the trash yet");
+                let diagnostics = store.diagnostics();
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED, Op::of("inbox.retention"),
+                    &format!("An expired Inbox entry can't be moved to the trash yet; the next pass tries again: {e}"),
+                    json!({"import_id": entry.import_id}),
+                );
             }
         }
     }

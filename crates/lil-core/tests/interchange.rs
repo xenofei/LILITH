@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use lil_core::events::EventBus;
+use lil_core::events::{DiagnosticsSink, EventBus, PlaceComponent, PlacedSink};
 use lil_core::interchange::{
     AppRegistration, Intent, Interchange, OpensEntry, Target, launch_args, load_registrations,
     register_interchange_tools,
@@ -29,6 +29,12 @@ use serde_json::{Value, json};
 
 /// A failure deadline only, never a measurement (QA-031).
 const DEADLINE: Duration = Duration::from_secs(30);
+
+/// A route no core installs, at the core's process: what the registrations report goes to
+/// the log only.
+fn unrouted() -> PlacedSink {
+    DiagnosticsSink::unrouted().at(PlaceComponent::Process, "lil-core")
+}
 
 /// Writes `<dir>\apps\<name>.toml`: the app `name`, run from `exe`, opening `formats` of
 /// `types` for `intents`.
@@ -138,7 +144,7 @@ fn registrations_load_from_both_folders() {
     // An external program can't replace an installed app.
     register(&data_dir, "test", r"C:\Tools\fake.exe", "", "", r#""open""#);
 
-    let regs = load_registrations(&r.core_dir, &data_dir, false);
+    let regs = load_registrations(&r.core_dir, &data_dir, false, &unrouted());
     let names: Vec<(&str, bool)> = regs.iter().map(|g| (g.app.as_str(), g.external)).collect();
     assert_eq!(names, [("test", false), ("viewer", true)]);
     // An installed app's relative exe is beside the core.
@@ -146,7 +152,13 @@ fn registrations_load_from_both_folders() {
     assert_eq!(regs[1].exe, PathBuf::from(r"C:\Tools\viewer.exe"));
     assert_eq!(regs[1].args, ["--flag"]);
     assert!(
-        load_registrations(&r.core_dir.join("nowhere"), &r.core_dir.join("nor"), false).is_empty()
+        load_registrations(
+            &r.core_dir.join("nowhere"),
+            &r.core_dir.join("nor"),
+            false,
+            &unrouted()
+        )
+        .is_empty()
     );
 }
 
@@ -200,7 +212,7 @@ fn an_external_registration_of_a_suite_exe_is_skipped() {
         r#""open""#,
     );
     let names = |test_app: bool| -> Vec<String> {
-        load_registrations(&r.core_dir, &data_dir, test_app)
+        load_registrations(&r.core_dir, &data_dir, test_app, &unrouted())
             .into_iter()
             .map(|g| g.app)
             .collect()

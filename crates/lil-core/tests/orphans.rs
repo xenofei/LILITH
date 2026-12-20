@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lil_core::events::{EventBus, PlaceComponent, Reporter};
+use lil_core::events::{EventBus, Op, PlaceComponent, Reporter};
 use lil_core::identity::TrustedDirs;
 use lil_core::state::{StateDb, StateRegistry, StateScope};
 use lil_core::store::{FailPoints, Pending, Store, StoreError, Writer, WsPath, fsops};
@@ -96,6 +96,7 @@ impl Reporter for Reports {
         code: &CodeSpec,
         _component: PlaceComponent,
         _subject: &str,
+        _op: Op<'_>,
         message: &str,
         data: Value,
     ) {
@@ -104,6 +105,8 @@ impl Reporter for Reports {
             .unwrap()
             .push((code.code.to_string(), message.to_string(), data));
     }
+
+    fn pass(&self, _code: &CodeSpec, _component: PlaceComponent, _subject: &str, _op: Op<'_>) {}
 }
 
 impl Reports {

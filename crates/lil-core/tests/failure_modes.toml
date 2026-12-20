@@ -13,9 +13,10 @@
 #                                     # naming the site the row means when several report it
 #
 # - A row has a fail point or a fixture, never both, and no two rows have the same code, place
-#   and fault.
+#   and fault. A fault that needs a fail point and calls after the fence both is a fixture that
+#   arms its own fail point (`Fixture::fail_point`).
 # - The place's component is one of Appendix M's: engine, volume, workspace, process, qml, qt,
-#   check. `{workspace}` in a place stands for the run's workspace id (`workspace:{workspace}`);
+#   check, cap, hardware, file. `{workspace}` in a place stands for the run's workspace id (`workspace:{workspace}`);
 #   no other `{...}` is accepted. `{volume}` (the workspace's volume GUID) comes with plan DF
 #   Task 15, which first reads one.
 # - The fail point's action is never `abort`: the harness has no step that starts the core again.
@@ -44,7 +45,7 @@ message = "The workspace id can't be written to lilith.yaml"
 
 [[mode]]
 code = "store.file_unusable"
-place = "workspace:{workspace}"
+place = "file:lilith.yaml"
 fixture = "malformed_workspace_id"
 
 [[mode]]
@@ -61,3 +62,39 @@ fail_point = "caps.before_repair=io"
 code = "desktop.keep_awake_failed"
 place = "process:lil-core"
 fixture = "keep_awake_refused"
+
+[[mode]]
+code = "index.unavailable"
+place = "workspace:{workspace}"
+fixture = "index_damaged"
+message = "index.db was damaged"
+
+[[mode]]
+code = "watch.lost"
+place = "workspace:{workspace}"
+fail_point = "watch.start=io"
+
+[[mode]]
+code = "watch.rescan_failed"
+place = "workspace:{workspace}"
+fixture = "rescan_after_git_fails"
+
+[[mode]]
+code = "inbox.watch_failed"
+place = "workspace:{workspace}"
+fixture = "inbox_output_is_a_file"
+
+[[mode]]
+code = "usage.pending"
+place = "process:lil-core"
+fixture = "call_pending_at_a_crash"
+
+[[mode]]
+code = "thumbs.failed"
+place = "workspace:{workspace}"
+fixture = "thumbs_cache_blocked"
+
+[[mode]]
+code = "core.record_failed"
+place = "process:lil-core"
+fixture = "usage_log_blocked"

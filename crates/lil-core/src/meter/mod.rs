@@ -71,10 +71,11 @@ pub use tools::{register_caps_tools, register_meter_tools};
 
 use self::record::PendingRow;
 use self::summary::{Period, Range};
-use crate::events::EventBus;
+use crate::events::{CORE_PROCESS, EventBus, Op, PlaceComponent, PlacedSink};
 use crate::jobs::{
     JobCompletion, JobCtx, JobDone, JobFuture, JobStatus, never_started, resolved_unknown,
 };
+use crate::session::Session;
 use crate::state::{StateDb, StateError, StateRegistry};
 use crate::store::{FailPoints, LogKind, WsPath, logs};
 use crate::telemetry::{
@@ -93,6 +94,17 @@ pub const LOCAL_PROVIDER: &str = "local";
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // Each holder leaves its data usable before anything can panic.
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The entries of `now` that the last read didn't find (`last`), which then becomes `now`: a
+/// settings problem is reported once, when it first appears, and again only after a read
+/// without it. Settings are read on every call, so a report per read would repeat.
+pub(crate) fn newly_found(last: &Mutex<Vec<String>>, now: &[String]) -> Vec<String> {
+    let mut last = lock(last);
+    let new = now.iter().filter(|e| !last.contains(e)).cloned().collect();
+    last.clear();
+    last.extend_from_slice(now);
+    new
 }
 
 fn state_error(e: &StateError) -> ErrorBody {
@@ -141,6 +153,8 @@ pub(crate) struct Logged {
     call_id: String,
     settles_later: bool,
     db: Arc<StateDb>,
+    /// Where a row that can't be removed is reported: the scope's place.
+    diagnostics: PlacedSink,
     seq: u64,
     /// The finished record, as the line has it.
     pub(crate) record: Map<String, Value>,
@@ -176,6 +190,8 @@ pub struct Meter {
     awaiting: Mutex<HashMap<String, Vec<Logged>>>,
     /// Jobs whose handler recorded a draft of its own (they own their usage line).
     own: Mutex<HashSet<String>>,
+    /// The `suite.toml` money problems the last read found ([`newly_found`]).
+    money_problems: Mutex<Vec<String>>,
 }
 
 impl std::fmt::Debug for Meter {
@@ -223,6 +239,7 @@ impl Meter {
             open: Mutex::new(HashMap::new()),
             awaiting: Mutex::new(HashMap::new()),
             own: Mutex::new(HashSet::new()),
+            money_problems: Mutex::new(Vec::new()),
         })
     }
 
@@ -265,7 +282,7 @@ impl Meter {
             // The step after the row failed: the request is not sent, so the row goes (an
             // `abort` there never returns, and leaves the row as a crash would).
             if let Err(gone) = record::delete(&db, &id).await {
-                tracing::warn!(usage_id = %id, error = %gone, "an unsent call's usage row could not be removed; the next start writes it as pending");
+                tracing::info!(usage_id = %id, error = %gone, "an unsent call's usage row could not be removed; the next start writes it as pending");
             }
             return Err(ErrorBody::new(
                 &codes::STORE_IO,
@@ -361,7 +378,7 @@ impl Meter {
         let cut = match self.failpoints.hit("meter.after_usage_line") {
             Ok(()) => false,
             Err(e) => {
-                tracing::warn!(usage_id = id, error = %e, "meter.after_usage_line: the row stays for the next start");
+                tracing::info!(usage_id = id, error = %e, "meter.after_usage_line: the row stays for the next start");
                 true
             }
         };
@@ -370,6 +387,7 @@ impl Meter {
             call_id,
             settles_later,
             db,
+            diagnostics: self.diagnostics(open.scope.as_ref()),
             seq,
             record: r,
             cut,
@@ -378,8 +396,20 @@ impl Meter {
 
     /// Removes a logged row: its line is in.
     async fn drop_row(&self, logged: &Logged) {
-        if let Err(e) = record::delete(&logged.db, &logged.id).await {
+        let deleted = record::delete(&logged.db, &logged.id).await;
+        if deleted.is_ok() {
+            logged
+                .diagnostics
+                .passed(&codes::CORE_UPKEEP_FAILED, Op::of("meter.delete_row"));
+        }
+        if let Err(e) = deleted {
             tracing::warn!(usage_id = %logged.id, error = %e, "a settled usage row could not be removed; the next start finds its line");
+            let diagnostics = &logged.diagnostics;
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED, Op::of("meter.delete_row"),
+                &format!("A usage row whose line is written could not be removed; the next start finds its line and removes it: {e}"),
+                json!({"usage_id": logged.id}),
+            );
         }
     }
 
@@ -435,10 +465,22 @@ impl Meter {
     /// Drops row `id` (begun by this core) whose request was never sent: no line.
     pub async fn abandon(&self, id: &str) {
         let open = lock(&self.open).remove(id);
-        if let Some(open) = open
-            && let Err(e) = record::delete(&self.db(open.scope.as_ref()), id).await
-        {
+        let Some(open) = open else {
+            return;
+        };
+        let deleted = record::delete(&self.db(open.scope.as_ref()), id).await;
+        if deleted.is_ok() {
+            self.diagnostics(open.scope.as_ref())
+                .passed(&codes::CORE_UPKEEP_FAILED, Op::of("meter.delete_row"));
+        }
+        if let Err(e) = deleted {
             tracing::warn!(usage_id = id, error = %e, "an abandoned usage row could not be removed; the next start writes it as pending");
+            let diagnostics = self.diagnostics(open.scope.as_ref());
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED, Op::of("meter.delete_row"),
+                &format!("The usage row of a call that was never sent could not be removed; the next start writes it as a pending line: {e}"),
+                json!({"usage_id": id}),
+            );
         }
     }
 
@@ -469,6 +511,8 @@ impl Meter {
             .await
             .map_err(|e| state_error(&e))?;
         let mut written = 0;
+        // A row left pending, or left for the caps' repair: no good run this time.
+        let mut left = false;
         for row in rows {
             // A call's row stays until the caps' repair has decided its reservation, so a
             // reservation is never released after its line was written (ruling P3-R33).
@@ -477,18 +521,51 @@ impl Meter {
                 && caps::undecided(&self.states.suite_db(), rv).await
             {
                 tracing::info!(usage_id = %row.id, reservation = %rv, "a usage row of an earlier core run waits for its cap reservation's repair");
+                left = true;
                 continue;
             }
             if row.logging && self.logged(scope, &row).await {
                 tracing::info!(usage_id = %row.id, "a usage line of an earlier core run was already in the log");
-            } else {
-                tracing::warn!(usage_id = %row.id, pending = !row.logging, "a usage record of an earlier core run is written");
+            } else if row.logging {
+                // Its record was final: only the line was late.
+                tracing::info!(usage_id = %row.id, "a finished usage line of an earlier core run is written");
                 self.append(scope, row.record.clone()).await?;
                 written += 1;
+            } else {
+                self.append(scope, row.record.clone()).await?;
+                written += 1;
+                left = true;
+                tracing::warn!(usage_id = %row.id, "a pending usage record of an earlier core run is written");
+                let diagnostics = self.diagnostics(scope);
+                diagnostics.report(
+                    &codes::USAGE_PENDING, Op::of("meter.recover"),
+                    &format!(
+                        "A call to {} was under way when the core stopped; its usage is written as a pending line at its estimate.",
+                        row.record.get("provider").and_then(Value::as_str).unwrap_or("a provider")
+                    ),
+                    json!({"usage_id": row.id, "provider": row.record.get("provider")}),
+                );
             }
-            if let Err(e) = record::delete(&db, &row.id).await {
+            let deleted = record::delete(&db, &row.id).await;
+            if deleted.is_ok() {
+                self.diagnostics(scope)
+                    .passed(&codes::CORE_UPKEEP_FAILED, Op::of("meter.delete_row"));
+            }
+            if let Err(e) = deleted {
                 tracing::warn!(usage_id = %row.id, error = %e, "a recovered usage row could not be removed");
+                let diagnostics = self.diagnostics(scope);
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED, Op::of("meter.delete_row"),
+                    &format!("A usage row of an earlier core run could not be removed after its line was written; the next start may write it again: {e}"),
+                    json!({"usage_id": row.id}),
+                );
             }
+        }
+        // The scope's recovery, the one operation that reports `usage.pending` there, found
+        // no call left under way: a good run (QA-114).
+        if !left {
+            self.diagnostics(scope)
+                .passed(&codes::USAGE_PENDING, Op::of("meter.recover"));
         }
         Ok(written)
     }
@@ -659,21 +736,77 @@ impl Meter {
     }
 
     /// `suite.toml`'s `[money]` and `[[fixed_costs]]`, read now (a file that can't be read or
-    /// parsed gives the defaults, logged).
+    /// parsed gives the defaults, logged). A file that doesn't parse, and each entry left out,
+    /// is reported when a read first finds it ([`newly_found`]).
     pub async fn money_settings(&self) -> MoneySettings {
         let env = self.env.clone();
         let text = tokio::task::spawn_blocking(move || env.read_suite_toml())
             .await
             .ok();
-        match text {
+        let (money, unparsed) = match text {
             Some(Ok(text)) => match SuiteToml::parse(&text) {
-                Ok(suite) => MoneySettings::from_suite_toml(&suite),
-                Err(e) => {
-                    tracing::warn!(error = %e, "suite.toml doesn't parse; [money] has its defaults");
-                    MoneySettings::default()
-                }
+                Ok(suite) => (MoneySettings::from_suite_toml(&suite), None),
+                Err(e) => (MoneySettings::default(), Some(e.to_string())),
             },
-            _ => MoneySettings::default(),
+            _ => (MoneySettings::default(), None),
+        };
+        // A file that doesn't parse counts as one problem, whatever its error says.
+        const UNPARSED: &str = "\u{0}unparsed";
+        let mut problems = money.left_out.clone();
+        if unparsed.is_some() {
+            problems.push(UNPARSED.to_string());
+        }
+        // Read, parsed and every money entry usable: a good run of the reading (QA-114).
+        if problems.is_empty() {
+            self.diagnostics(None).file("suite.toml").passed(
+                &codes::STORE_FILE_UNUSABLE,
+                Op::of("meter.read_money_settings"),
+            );
+        }
+        for problem in newly_found(&self.money_problems, &problems) {
+            if problem == UNPARSED {
+                let e = unparsed.as_deref().unwrap_or_default();
+                tracing::warn!(error = %e, "suite.toml doesn't parse; [money] has its defaults");
+                let diagnostics = self.diagnostics(None).file("suite.toml");
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE,
+                    Op::of("meter.read_money_settings"),
+                    &format!(
+                        "suite.toml doesn't parse, so the money settings keep their defaults: {e}"
+                    ),
+                    json!({"file": "suite.toml"}),
+                );
+            } else {
+                tracing::warn!(entry = %problem, "a [money] or [[fixed_costs]] entry of suite.toml is not usable; it is left out");
+                let diagnostics = self.diagnostics(None).file("suite.toml");
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE, Op::of("meter.read_money_settings"),
+                    &format!("An entry of suite.toml's money settings is not usable, so it is left out: {problem}"),
+                    json!({"file": "suite.toml"}),
+                );
+            }
+        }
+        money
+    }
+
+    /// Where a failure of `scope`'s rows and lines is reported: its workspace, else the core's
+    /// process.
+    fn diagnostics(&self, scope: Option<&Arc<OpenWorkspace>>) -> PlacedSink {
+        match scope {
+            Some(open) => open.store.diagnostics().clone(),
+            None => self
+                .events
+                .diagnostics_sink()
+                .at(PlaceComponent::Process, CORE_PROCESS),
+        }
+    }
+
+    /// Where a failure of `session`'s call is reported: its workspace, else the core's process.
+    pub(crate) fn session_diagnostics(&self, session: &Session) -> PlacedSink {
+        let sink = self.events.diagnostics_sink();
+        match &session.workspace {
+            Some(ws) => sink.at(PlaceComponent::Workspace, &ws.id),
+            None => sink.at(PlaceComponent::Process, CORE_PROCESS),
         }
     }
 
@@ -784,18 +917,50 @@ impl Meter {
         let kept = match record::insert(&db, &row).await {
             Ok(()) => true,
             Err(e) => {
-                tracing::warn!(job_id = %job.id, error = %e, "a job's local-work row could not be written; its line is written without one");
+                tracing::info!(job_id = %job.id, error = %e, "a job's local-work row could not be written; its line is written without one");
                 false
             }
         };
         match self.append(job.workspace.as_ref(), r).await {
             Ok(_) => {
-                if kept && let Err(e) = record::delete(&db, &row.id).await {
+                self.diagnostics(job.workspace.as_ref())
+                    .passed(&codes::CORE_RECORD_FAILED, Op::of("meter.local_line"));
+                let deleted = if kept {
+                    record::delete(&db, &row.id).await
+                } else {
+                    Ok(())
+                };
+                if kept && deleted.is_ok() {
+                    self.diagnostics(job.workspace.as_ref())
+                        .passed(&codes::CORE_UPKEEP_FAILED, Op::of("meter.delete_row"));
+                }
+                if let Err(e) = deleted {
                     tracing::warn!(usage_id = %row.id, error = %e, "a written local-work row could not be removed; the next start finds its line");
+                    let diagnostics = self.diagnostics(job.workspace.as_ref());
+                    diagnostics.report(
+                        &codes::CORE_UPKEEP_FAILED, Op::of("meter.delete_row"),
+                        &format!("A job's local-work usage row could not be removed after its line was written; the next start finds its line and removes it: {e}"),
+                        json!({"job_id": job.id.to_string()}),
+                    );
                 }
             }
             Err(err) => {
                 tracing::error!(job_id = %job.id, code = %err.code, error = %err.message, "a job's local-work usage line could not be written; the next start writes it");
+                let diagnostics = self.diagnostics(job.workspace.as_ref());
+                let when = if kept {
+                    "the next start writes it"
+                } else {
+                    "it is not written later"
+                };
+                diagnostics.report(
+                    &codes::CORE_RECORD_FAILED,
+                    Op::of("meter.local_line"),
+                    &format!(
+                        "A job's local-work usage line could not be written; {when}: {}",
+                        err.message
+                    ),
+                    json!({"job_id": job.id.to_string(), "code": err.code}),
+                );
             }
         }
     }
@@ -808,7 +973,7 @@ impl Meter {
         let row = match crate::jobs::record::get(&job.state, job.id.as_str()).await {
             Ok(row) => row,
             Err(err) => {
-                tracing::warn!(job_id = %job.id, error = %err, "a job's row can't be read; it adds no history");
+                tracing::info!(job_id = %job.id, error = %err, "a job's row can't be read; it adds no history");
                 None
             }
         };
@@ -826,7 +991,7 @@ impl Meter {
                 ..JobEnergyQuery::default()
             })
             .await
-            .map_err(|err| tracing::warn!(job_id = %job.id, error = %err.message, "a job's energy can't be read for its history"))
+            .map_err(|err| tracing::info!(job_id = %job.id, error = %err.message, "a job's energy can't be read for its history"))
             .ok()
             .and_then(|mut rows| rows.pop());
         let e = energy.as_ref();
@@ -848,7 +1013,7 @@ impl Meter {
             if err.code == codes::STORE_IO.code && self.telemetry.is_closed() {
                 tracing::debug!(job_id = %job.id, "a job's history row is not stored: telemetry.db is closed");
             } else {
-                tracing::warn!(job_id = %job.id, error = %err.message, "a job's history row could not be stored");
+                tracing::info!(job_id = %job.id, error = %err.message, "a job's history row could not be stored");
             }
         }
     }
@@ -892,7 +1057,7 @@ impl Meter {
                 if err.code == codes::STORE_IO.code && self.telemetry.is_closed() {
                     tracing::debug!(job_id = %job.id, "a job's energy is not stored: telemetry.db is closed");
                 } else {
-                    tracing::warn!(job_id = %job.id, error = %err.message, "a job's energy could not be stored");
+                    tracing::info!(job_id = %job.id, error = %err.message, "a job's energy could not be stored");
                 }
             }
             energy = Some(e);
@@ -974,10 +1139,25 @@ async fn workspace_lines(
             continue;
         };
         match open.store.read(&rel).await {
-            Ok(Some(bytes)) => out.extend(records(&String::from_utf8_lossy(&bytes))),
+            Ok(Some(bytes)) => {
+                open.store
+                    .diagnostics()
+                    .file(rel.as_str())
+                    .passed(&codes::STORE_FILE_UNUSABLE, Op::of("meter.read_usage_log"));
+                out.extend(records(&String::from_utf8_lossy(&bytes)));
+            }
             Ok(None) => {}
             Err(e) => {
-                tracing::warn!(log = %rel, error = %e, "a usage log can't be read; the summary leaves it out")
+                tracing::warn!(log = %rel, error = %e, "a usage log can't be read; the summary leaves it out");
+                let diagnostics = open.store.diagnostics().file(rel.as_str());
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE,
+                    Op::of("meter.read_usage_log"),
+                    &format!(
+                        "The usage log {rel} can't be read, so usage summaries leave it out: {e}"
+                    ),
+                    json!({"path": rel.as_str()}),
+                );
             }
         }
     }
@@ -997,8 +1177,22 @@ impl UsageSink for Meter {
                 }
                 Err(e) => Err(e),
             };
+            if done.is_ok() {
+                self.diagnostics(ctx.workspace.as_ref())
+                    .passed(&codes::CORE_RECORD_FAILED, Op::of("meter.record"));
+            }
             if let Err(e) = done {
                 tracing::error!(call_id = %ctx.call_id, code = %e.code, error = %e.message, "a usage record could not be written");
+                let diagnostics = self.diagnostics(ctx.workspace.as_ref());
+                diagnostics.report(
+                    &codes::CORE_RECORD_FAILED,
+                    Op::of("meter.record"),
+                    &format!(
+                        "The usage of a finished call could not be written down: {}",
+                        e.message
+                    ),
+                    json!({"code": e.code}),
+                );
             }
         })
     }
@@ -1033,11 +1227,21 @@ impl UsageSink for Meter {
         Box::pin(async move {
             match &p.id {
                 Some(id) => {
-                    if let Err(e) = self
+                    let done = self
                         .finish_with(id, None, "", status.wire(), latency_ms)
-                        .await
-                    {
+                        .await;
+                    if done.is_ok() {
+                        self.diagnostics(p.ctx.workspace.as_ref())
+                            .passed(&codes::CORE_RECORD_FAILED, Op::of("meter.settle"));
+                    }
+                    if let Err(e) = done {
                         tracing::error!(usage_id = %id, code = %e.code, error = %e.message, "a usage record could not be settled");
+                        let diagnostics = self.diagnostics(p.ctx.workspace.as_ref());
+                        diagnostics.report(
+                            &codes::CORE_RECORD_FAILED, Op::of("meter.settle"),
+                            &format!("A call's usage could not be settled; its row stays, and the next start writes its line: {}", e.message),
+                            json!({"usage_id": id, "code": e.code}),
+                        );
                     }
                 }
                 None => {

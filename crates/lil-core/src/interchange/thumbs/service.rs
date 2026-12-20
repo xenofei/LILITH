@@ -102,6 +102,7 @@ use std::time::{Duration, SystemTime};
 use futures_util::future::BoxFuture;
 use lil_platform::fs::Probe;
 use lil_protocol::app::ThumbItem;
+use lil_protocol::codes;
 use lil_schema::display::{media_kind_of, renderable};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -131,7 +132,7 @@ enum Pass {
     /// The default workspace exists but can't be opened.
     Unopened,
 }
-use crate::events::EventBus;
+use crate::events::{CORE_PROCESS, DiagnosticsSink, EventBus, Op, PlaceComponent, PlacedSink};
 use crate::index::{FileState, Scope};
 use crate::store::{WsPath, fsops, path_key};
 use crate::tools::{THUMB_ORIGINAL_ABOVE, ThumbState, Thumbnails};
@@ -465,14 +466,28 @@ impl ThumbService {
                 return None;
             }
         };
-        let local = self
+        let local = match self
             .hub
             .env()
             .workspace_local_dir_for(&open.ws.path, &open.ws.id)
-            .inspect_err(
-                |e| tracing::warn!(error = %e, "no thumbnails: the workspace has no local folder"),
-            )
-            .ok()?;
+        {
+            Ok(local) => {
+                open.store
+                    .diagnostics()
+                    .passed(&codes::THUMBS_FAILED, Op::of("thumbs.local_folder"));
+                local
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "no thumbnails: the workspace has no local folder");
+                let diagnostics = open.store.diagnostics();
+                diagnostics.report(
+                    &codes::THUMBS_FAILED, Op::of("thumbs.local_folder"),
+                    &format!("No previews can be made: the workspace's local data folder can't be told: {e}"),
+                    json!({}),
+                );
+                return None;
+            }
+        };
         Some(Ctx { open, local })
     }
 
@@ -730,7 +745,7 @@ impl ThumbService {
         let mut known = job.expected.clone();
         if known.is_none() {
             let Some(hasher) = self.hashers.acquire(self.deadline).await else {
-                tracing::warn!(path = %job.path, deadline = ?self.deadline, "no hash slot came back within the deadline, or every one is stuck; the item gets the icon");
+                tracing::info!(path = %job.path, deadline = ?self.deadline, "no hash slot came back within the deadline, or every one is stuck; the item gets the icon");
                 return self.icon_outcome(&job, None);
             };
             let until = Instant::now() + self.deadline;
@@ -753,6 +768,17 @@ impl ThumbService {
                     stop.job.store(true, Ordering::Relaxed);
                     abandon.abandon();
                     tracing::warn!(path = %job.path, deadline = ?self.deadline, "a thumbnail's hash passed its deadline; the item gets the icon");
+                    let diagnostics = self.diagnostics(&job);
+                    diagnostics.report(
+                        &codes::THUMBS_FAILED,
+                        job.make_op(),
+                        &format!(
+                            "No preview of {} was made: reading it took longer than {} s.",
+                            job.path,
+                            self.deadline.as_secs()
+                        ),
+                        json!({"path": job.path}),
+                    );
                     None
                 }
             };
@@ -768,6 +794,9 @@ impl ThumbService {
                 .hit(&job.local, &sha, job.renderer.as_ref(), job.px)
                 .await
             {
+                // Made before: nothing to do for a healthy item, a good run (QA-114).
+                self.diagnostics(&job)
+                    .passed(&codes::THUMBS_FAILED, job.make_op());
                 return self.ready_outcome(&job, sha, entry, None, original);
             }
             known = Some(sha);
@@ -779,12 +808,13 @@ impl ThumbService {
             Some((capacity, permit))
         };
         let Some((capacity, permit)) = slots.await else {
-            tracing::warn!(path = %job.path, deadline = ?self.deadline, "no decode slot came back within the deadline, or every one is stuck; the item gets the icon");
+            tracing::info!(path = %job.path, deadline = ?self.deadline, "no decode slot came back within the deadline, or every one is stuck; the item gets the icon");
             return self.icon_outcome(&job, known);
         };
         let abandon = capacity.marker();
         let stop = self.stop();
         let (slow, renderer, check) = (self.slow, job.renderer.clone(), stop.clone());
+        let sink = self.events.diagnostics_sink();
         let (abs, root, probe, local, px, expect) = (
             job.abs.clone(),
             job.root.clone(),
@@ -806,6 +836,7 @@ impl ThumbService {
                     px,
                     slow,
                     known: expect.as_deref(),
+                    diagnostics: &sink,
                 },
                 &check,
             )
@@ -817,12 +848,35 @@ impl ThumbService {
             Ok(Ok(work)) => work,
             Ok(Err(e)) => {
                 tracing::warn!(path = %job.path, error = %e, "a thumbnail render stopped; the item gets the icon");
+                let sink = self.events.diagnostics_sink();
+                sink.report(
+                    &codes::CORE_BUG,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    Op::of("thumbs.render"),
+                    &format!(
+                        "A preview's thread stopped on a fault, so {} shows a placeholder: {e}",
+                        job.path
+                    ),
+                    json!({"thread": "thumbnail"}),
+                );
                 return self.icon_outcome(&job, known);
             }
             Err(_) => {
                 stop.job.store(true, Ordering::Relaxed);
                 abandon.abandon();
                 tracing::warn!(path = %job.path, deadline = ?self.deadline, "a thumbnail render passed its deadline; the item gets the icon and its late result is discarded");
+                let diagnostics = self.diagnostics(&job);
+                diagnostics.report(
+                    &codes::THUMBS_FAILED,
+                    job.make_op(),
+                    &format!(
+                        "No preview of {} was made: drawing it took longer than {} s.",
+                        job.path,
+                        self.deadline.as_secs()
+                    ),
+                    json!({"path": job.path}),
+                );
                 return self.icon_outcome(&job, known);
             }
         };
@@ -831,7 +885,11 @@ impl ThumbService {
             Work::Unreadable => return self.icon_outcome(&job, known),
             Work::Oversized => return self.icon_outcome(&job, known),
             Work::Icon(sha) => (sha, None, None),
-            Work::Cached(sha, entry, original) => (sha, Some(entry), original),
+            Work::Cached(sha, entry, original) => {
+                self.diagnostics(&job)
+                    .passed(&codes::THUMBS_FAILED, job.make_op());
+                (sha, Some(entry), original)
+            }
             Work::Rendered(sha, png) => {
                 // From the PNG about to be written, never the source.
                 let original = if names_original(job.px) {
@@ -856,10 +914,19 @@ impl ThumbService {
                 match written {
                     Ok(()) => {
                         self.grew(&job.local, len);
+                        self.diagnostics(&job)
+                            .passed(&codes::THUMBS_FAILED, job.make_op());
                         (sha, Some(entry), original)
                     }
                     Err(e) => {
                         tracing::warn!(path = %job.path, error = %e, "a thumbnail could not be written to the cache; the item gets the icon");
+                        let diagnostics = self.diagnostics(&job);
+                        diagnostics.report(
+                            &codes::THUMBS_FAILED,
+                            job.make_op(),
+                            &format!("The preview of {} could not be saved: {e}", job.path),
+                            json!({"path": job.path}),
+                        );
                         (sha, None, None)
                     }
                 }
@@ -972,7 +1039,7 @@ impl ThumbService {
         };
         let entries = entries_of(&local).await;
         let doomed = self.doomed(entries, live);
-        let removed = remove_entries(&local, doomed).await;
+        let removed = remove_entries(&local, doomed, self.events.diagnostics_sink()).await;
         removed + self.trim(&local).await
     }
 
@@ -1032,50 +1099,78 @@ fn less_freed(count: &mut Option<(PathBuf, u64)>, local: &Path, freed: u64) {
     }
 }
 
-/// Removes `doomed` from the cache of `local`; how many went, and their bytes.
-async fn remove_counted(local: &Path, doomed: Vec<Entry>) -> (u64, u64) {
+/// Removes `doomed` from the cache of `local`; how many went, and their bytes. What is left is
+/// reported once at `sink` ([`unremoved`]).
+async fn remove_counted(local: &Path, doomed: Vec<Entry>, sink: DiagnosticsSink) -> (u64, u64) {
     if doomed.is_empty() {
         return (0, 0);
     }
     let dir = local.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let mut gone = (0u64, 0u64);
+        let mut left = Vec::new();
         for e in &doomed {
             match fsops::remove_workspace_local_file(&dir, &e.path) {
                 Ok(()) => gone = (gone.0 + 1, gone.1.saturating_add(e.bytes)),
-                Err(e2) => {
-                    tracing::warn!(file = %e.path.display(), error = %e2, "a thumbnail cache entry could not be removed");
-                }
+                Err(e2) => left.push((e.path.clone(), e2)),
             }
         }
+        unremoved(&left, &sink);
         gone
     })
     .await
     .unwrap_or((0, 0))
 }
 
-/// Removes `doomed` from the cache of `local`; returns how many went.
-async fn remove_entries(local: &Path, doomed: Vec<PathBuf>) -> u64 {
+/// Removes `doomed` from the cache of `local`; returns how many went. What is left is reported
+/// once at `sink` ([`unremoved`]).
+async fn remove_entries(local: &Path, doomed: Vec<PathBuf>, sink: DiagnosticsSink) -> u64 {
     if doomed.is_empty() {
         return 0;
     }
     let dir = local.to_path_buf();
     let removed = tokio::task::spawn_blocking(move || {
-        doomed
-            .iter()
-            .filter(|path| match fsops::remove_workspace_local_file(&dir, path) {
-                Ok(()) => true,
-                Err(e) => {
-                    tracing::warn!(file = %path.display(), error = %e, "a thumbnail cache entry could not be removed; the next pass tries again");
-                    false
-                }
-            })
-            .count()
+        let mut left = Vec::new();
+        let mut gone = 0usize;
+        for path in doomed {
+            match fsops::remove_workspace_local_file(&dir, &path) {
+                Ok(()) => gone += 1,
+                Err(e) => left.push((path, e)),
+            }
+        }
+        unremoved(&left, &sink);
+        gone
     })
     .await
     .unwrap_or(0);
     tracing::info!(removed, "thumbnail cache entries cleaned up");
     u64::try_from(removed).unwrap_or(u64::MAX)
+}
+
+/// The cache entries a removal `left`, with why: logged and reported once, at the core's
+/// process (`core.upkeep_failed`; the next pass tries them again).
+fn unremoved(left: &[(PathBuf, std::io::Error)], sink: &DiagnosticsSink) {
+    let Some((file, error)) = left.first() else {
+        sink.passed(
+            &codes::CORE_UPKEEP_FAILED,
+            PlaceComponent::Process,
+            CORE_PROCESS,
+            Op::of("thumbs.cleanup.remove"),
+        );
+        return;
+    };
+    tracing::warn!(file = %file.display(), error = %error, count = left.len(), "thumbnail cache entries could not be removed; the next pass tries again");
+    sink.report(
+        &codes::CORE_UPKEEP_FAILED,
+        PlaceComponent::Process,
+        CORE_PROCESS,
+        Op::of("thumbs.cleanup.remove"),
+        &format!(
+            "{} thumbnail cache entries could not be removed; the next pass tries again: {error}",
+            left.len()
+        ),
+        json!({"count": left.len()}),
+    );
 }
 
 impl ThumbService {
@@ -1115,7 +1210,7 @@ impl ThumbService {
             entries = doomed.len(),
             "the thumbnail cache is over its cap; its least recently used entries go"
         );
-        let (removed, freed) = remove_counted(local, doomed).await;
+        let (removed, freed) = remove_counted(local, doomed, self.events.diagnostics_sink()).await;
         less_freed(&mut lock(&self.cache_bytes), local, freed);
         removed
     }
@@ -1168,7 +1263,7 @@ impl ThumbService {
         }
         let _held = Release(&self.trimming);
         let entries = entries_of(&local).await;
-        let (removed, _) = remove_counted(&local, entries).await;
+        let (removed, _) = remove_counted(&local, entries, self.events.diagnostics_sink()).await;
         tracing::info!(removed, "the thumbnail cache was cleared");
         Some((removed, self.cache_size().await?))
     }
@@ -1201,9 +1296,20 @@ impl ThumbService {
             return Pass::Skipped;
         }
         let mut live = match index.file_hashes().await {
-            Ok(live) => live,
+            Ok(live) => {
+                index
+                    .diagnostics()
+                    .passed(&codes::CORE_UPKEEP_FAILED, Op::of("thumbs.cleanup"));
+                live
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "the thumbnail clean-up skips this pass: the index's hashes can't be read");
+                let diagnostics = index.diagnostics();
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED, Op::of("thumbs.cleanup"),
+                    &format!("The preview cache's clean-up skipped a pass: the index's hashes can't be read; the next pass tries again: {e}"),
+                    json!({}),
+                );
                 return Pass::Skipped;
             }
         };
@@ -1223,7 +1329,7 @@ impl ThumbService {
         drop(ctx);
         let entries = entries_of(&local).await;
         let doomed = self.doomed(entries, &|sha| live.contains(sha));
-        let removed = remove_entries(&local, doomed).await;
+        let removed = remove_entries(&local, doomed, self.events.diagnostics_sink()).await;
         Pass::Ran(removed + self.trim(&local).await)
     }
 
@@ -1460,6 +1566,28 @@ struct Job {
     open: Weak<OpenWorkspace>,
 }
 
+impl Job {
+    /// The making of its preview, keyed on its item (QA-114): a request for another item's
+    /// preview is another subject.
+    fn make_op(&self) -> Op<'_> {
+        Op::new("thumbs.make", self.ws_path.as_str())
+    }
+}
+
+impl ThumbService {
+    /// Where `job`'s failures are reported: its workspace while it is open, else the core's
+    /// process.
+    fn diagnostics(&self, job: &Job) -> PlacedSink {
+        match job.open.upgrade() {
+            Some(open) => open.store.diagnostics().clone(),
+            None => self
+                .events
+                .diagnostics_sink()
+                .at(PlaceComponent::Process, CORE_PROCESS),
+        }
+    }
+}
+
 /// Opens `abs` for reading when it is a file inside `root` (a link leading out of the
 /// workspace isn't followed out) and not a cloud placeholder (reading one would download it).
 fn open_inside(abs: &Path, root: &Path, probe: &dyn Probe) -> Option<std::fs::File> {
@@ -1529,6 +1657,8 @@ struct Inputs<'a> {
     slow: Option<Duration>,
     /// The hash the item was given (the expected one, or step 1's).
     known: Option<&'a str>,
+    /// Where a renderer's panic is reported.
+    diagnostics: &'a DiagnosticsSink,
 }
 
 /// Step 2, the blocking half of a render (module docs "One item"): the size from the metadata
@@ -1613,6 +1743,14 @@ fn work(i: &Inputs<'_>, stop: &Stop) -> Work {
         }
         Err(_) => {
             tracing::warn!(file = %i.abs.display(), "a thumbnail renderer panicked; the item gets the icon");
+            let diagnostics = i.diagnostics;
+            diagnostics.report(
+                &codes::CORE_BUG,
+                PlaceComponent::Process,
+                CORE_PROCESS, Op::of("thumbs.render"),
+                &format!("A preview renderer ({}) stopped on a fault, so the picture shows a placeholder.", i.renderer.id()),
+                json!({"thread": "thumbnail", "renderer": i.renderer.id()}),
+            );
             Work::Icon(sha)
         }
     }

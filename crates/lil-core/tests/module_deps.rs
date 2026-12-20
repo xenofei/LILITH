@@ -557,6 +557,9 @@ fn module_dependencies_are_acyclic_and_store_depends_on_no_consumer() {
         "tools",
         "confirm",
         "desktop",
+        // The index keeps its workspace's `PlacedSink` (`Index::with_diagnostics`) for the
+        // reconcile, the watcher and the thumbnails, so it names the route's types.
+        "index",
     ] {
         assert!(
             graph[module].contains("events"),

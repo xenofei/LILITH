@@ -58,7 +58,7 @@ pub use notify::{Notifier, NotifierParts, NotifyOutcome};
 pub use toast_xml::{ToastActions, ToastText, toast_xml};
 pub use tools::register_interchange_tools;
 
-use crate::events::EventBus;
+use crate::events::{CORE_PROCESS, DiagnosticsSink, EventBus, PlaceComponent};
 use crate::projects::Resolver;
 use crate::session::Session;
 use crate::tools::CallCtx;
@@ -115,6 +115,9 @@ pub struct Interchange {
     connected: Mutex<BTreeMap<u64, AppConn>>,
     /// The notifier, once the server set it: `notify.claude_code` and the agent-activity toasts.
     notifier: OnceLock<Arc<Notifier>>,
+    /// The core's reporting route, once the server set it: a registration skipped is reported
+    /// there (unrouted until then).
+    diagnostics: OnceLock<DiagnosticsSink>,
 }
 
 impl std::fmt::Debug for Interchange {
@@ -133,7 +136,22 @@ impl Interchange {
             env,
             connected: Mutex::new(BTreeMap::new()),
             notifier: OnceLock::new(),
+            diagnostics: OnceLock::new(),
         })
+    }
+
+    /// Sets the reporting route (once; a second call is ignored).
+    pub fn set_diagnostics(&self, diagnostics: DiagnosticsSink) {
+        let _ = self.diagnostics.set(diagnostics);
+    }
+
+    /// Where a skipped registration is reported: the core's process.
+    fn diagnostics(&self) -> crate::events::PlacedSink {
+        self.diagnostics
+            .get()
+            .cloned()
+            .unwrap_or_default()
+            .at(PlaceComponent::Process, CORE_PROCESS)
     }
 
     /// Sets the notifier (once; a second call is ignored).
@@ -170,7 +188,12 @@ impl Interchange {
     /// The registrations on disk now: an app installed or registered after the core started
     /// is found by the next call.
     pub fn registrations(&self) -> Vec<AppRegistration> {
-        load_registrations(&self.core_dir, &self.env.data_dir(), self.test_app())
+        load_registrations(
+            &self.core_dir,
+            &self.env.data_dir(),
+            self.test_app(),
+            &self.diagnostics(),
+        )
     }
 
     /// Whether the test app may be registered from outside: on test channels only.
@@ -302,11 +325,17 @@ impl Interchange {
 
     /// [`Interchange::registrations`] on a blocking thread.
     async fn load_registrations(&self) -> Vec<AppRegistration> {
-        let (core_dir, data_dir, test_app) =
-            (self.core_dir.clone(), self.env.data_dir(), self.test_app());
-        tokio::task::spawn_blocking(move || load_registrations(&core_dir, &data_dir, test_app))
-            .await
-            .unwrap_or_default()
+        let (core_dir, data_dir, test_app, diagnostics) = (
+            self.core_dir.clone(),
+            self.env.data_dir(),
+            self.test_app(),
+            self.diagnostics(),
+        );
+        tokio::task::spawn_blocking(move || {
+            load_registrations(&core_dir, &data_dir, test_app, &diagnostics)
+        })
+        .await
+        .unwrap_or_default()
     }
 }
 

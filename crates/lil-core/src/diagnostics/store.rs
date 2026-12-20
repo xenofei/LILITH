@@ -1,11 +1,17 @@
 //! `diagnostics.db` (QA-105; PDF-R6; Appendix M "The store"): Diagnostics' own store in the
 //! local folder (`Env::local_dir()`, §1.6), SQLite in WAL mode, `user_version` [`USER_VERSION`].
 //!
-//! - **Tables:** `findings`, `occurrences`, `errors` (the error outcomes `diagnostics.recent`
-//!   reports), `events` (the event log's events), `env_records`, `runs`, `fix_runs`,
-//!   `heartbeats` and `meta`. A finding's `state` and `verified_fixed_at` are what pinning
-//!   reads; its state machine is in [`super::findings`]. An occurrence row counts the repeats of
-//!   its time ([`Row::Repeats`] raises its count).
+//! - **Tables:** `findings`, `finding_keys`, `occurrences`, `errors` (the error outcomes
+//!   `diagnostics.recent` reports), `events` (the event log's events), `env_records`, `runs`,
+//!   `fix_runs`, `heartbeats` and `meta`. A finding's `state` and `verified_fixed_at` are what
+//!   pinning reads; its state machine is in [`super::findings`]. An occurrence row counts the
+//!   repeats of its time ([`Row::Repeats`] raises its count).
+//! - **`finding_keys`** holds, for each finding, the keys of the operations that met it in its
+//!   current episode (at most [`super::findings::MAX_KEYS`]; a key is a 64-bit hash of the
+//!   operation's whole subject, a path or an id, with its operation's id), and while it carries
+//!   a claim each key's good runs (`runs`, QA-114). It is internal: never shown, never put in a
+//!   bundle. A key row is written once (`INSERT OR IGNORE`); a finding's rows go when it is
+//!   verified fixed or dismissed.
 //! - **One writer.** A thread of its own owns every write. [`Store::write`] only queues rows on
 //!   an unbounded channel, and the bus's [`EventSink`] only pushes each event's line onto a
 //!   buffer (waking the writer at a batch's first event and at its [`BATCH_ROWS`]th), so
@@ -114,6 +120,13 @@ CREATE TABLE findings (
     came_back_after TEXT
 );
 CREATE INDEX findings_id ON findings (id);
+CREATE TABLE finding_keys (
+    finding TEXT NOT NULL,
+    op_key TEXT NOT NULL,
+    last_at INTEGER NOT NULL,
+    runs INTEGER,
+    PRIMARY KEY (finding, op_key)
+);
 CREATE TABLE occurrences (
     id INTEGER PRIMARY KEY,
     finding TEXT NOT NULL,
@@ -180,12 +193,18 @@ CREATE TABLE meta (
 );
 ";
 
+/// The columns [`open_file`] checks beyond each table being there: those version 1 gained
+/// before it was released (`diagnostics.db` reached no release before them), so a file an
+/// earlier build made is put aside for the run rather than used.
+const CHECKED_COLUMNS: [(&str, &str); 1] = [("finding_keys", "finding, op_key, last_at, runs")];
+
 /// Entry `v` takes the file from version `v` to `v + 1`.
 const MIGRATIONS: [&str; 1] = [SCHEMA_V1];
 
 /// Every table of the current version.
-pub const TABLES: [&str; 9] = [
+pub const TABLES: [&str; 10] = [
     "findings",
+    "finding_keys",
     "occurrences",
     "errors",
     "events",
@@ -284,6 +303,29 @@ pub struct OccurrenceRow {
     pub repeats: u64,
 }
 
+/// An operation key of a finding (the `finding_keys` table, module docs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRow {
+    /// Its finding's `key`.
+    pub finding: String,
+    /// The operation's key (`events::Op::key`).
+    pub op_key: String,
+    /// When the key was met first in the finding's current episode, in ms since the Unix epoch.
+    pub last_at_ms: i64,
+    /// While the finding carries a claim, the key's good runs since the claim; written by
+    /// [`Row::KeyRuns`], so `None` on a key row written by [`Row::Key`].
+    pub runs: Option<u64>,
+}
+
+/// A claim's good runs: `op_key`'s of the finding `finding` (every key of it, for `None`)
+/// are now `runs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRunsRow {
+    pub finding: String,
+    pub op_key: Option<String>,
+    pub runs: u64,
+}
+
 /// A repeat within an occurrence row's time: the row of `finding` at `at_ms` and `seq` now
 /// counts `repeats`, and holds `data` when the repeat changed it (its `limited`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,6 +371,11 @@ pub enum Row {
     Error(ErrorRow),
     Event(EventRow),
     Finding(FindingRow),
+    /// A key of a finding, written once (`INSERT OR IGNORE`).
+    Key(KeyRow),
+    KeyRuns(KeyRunsRow),
+    /// The keys of the finding of this `key` go.
+    KeysCleared(String),
     Occurrence(OccurrenceRow),
     Repeats(RepeatsRow),
     Heartbeat(HeartbeatRow),
@@ -780,6 +827,29 @@ impl Store {
         .unwrap_or_default()
     }
 
+    /// Every finding's operation keys committed (module docs).
+    pub(crate) fn finding_keys(&self) -> Vec<KeyRow> {
+        let guard = self.shared.reads();
+        let Some(conn) = guard.as_ref() else {
+            return Vec::new();
+        };
+        conn.prepare_cached("SELECT finding, op_key, last_at, runs FROM finding_keys")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| {
+                    Ok(KeyRow {
+                        finding: r.get(0)?,
+                        op_key: r.get(1)?,
+                        last_at_ms: r.get(2)?,
+                        runs: r
+                            .get::<_, Option<i64>>(3)?
+                            .map(|n| u64::try_from(n).unwrap_or(0)),
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap_or_default()
+    }
+
     /// Every heartbeat committed.
     pub(crate) fn heartbeats(&self) -> Vec<HeartbeatRow> {
         let guard = self.shared.conn();
@@ -1085,6 +1155,11 @@ fn open_file(path: &Path) -> Result<Connection, String> {
         conn.prepare(&format!("SELECT * FROM {table} LIMIT 0"))
             .map_err(|e| format!("table {table}: {e}"))?;
     }
+    // A file an earlier build of version 1 made may lack a later column: it isn't used.
+    for (table, columns) in CHECKED_COLUMNS {
+        conn.prepare(&format!("SELECT {columns} FROM {table} LIMIT 0"))
+            .map_err(|e| format!("table {table}: {e}"))?;
+    }
     Ok(conn)
 }
 
@@ -1304,6 +1379,35 @@ fn insert(conn: &mut Connection, rows: &[Row]) -> rusqlite::Result<()> {
                     r.claim,
                     r.came_back_after
                 ])?;
+            }
+            Row::Key(r) => {
+                tx.prepare_cached(
+                    "INSERT OR IGNORE INTO finding_keys (finding, op_key, last_at, runs) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?
+                .execute(params![
+                    r.finding,
+                    r.op_key,
+                    r.last_at_ms,
+                    r.runs.map(|n| i64::try_from(n).unwrap_or(i64::MAX))
+                ])?;
+            }
+            Row::KeyRuns(r) => {
+                let runs = i64::try_from(r.runs).unwrap_or(i64::MAX);
+                match &r.op_key {
+                    Some(key) => tx
+                        .prepare_cached(
+                            "UPDATE finding_keys SET runs = ?3 WHERE finding = ?1 AND op_key = ?2",
+                        )?
+                        .execute(params![r.finding, key, runs])?,
+                    None => tx
+                        .prepare_cached("UPDATE finding_keys SET runs = ?2 WHERE finding = ?1")?
+                        .execute(params![r.finding, runs])?,
+                };
+            }
+            Row::KeysCleared(finding) => {
+                tx.prepare_cached("DELETE FROM finding_keys WHERE finding = ?1")?
+                    .execute([finding])?;
             }
             Row::Occurrence(r) => {
                 tx.prepare_cached(

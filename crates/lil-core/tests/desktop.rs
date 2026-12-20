@@ -16,7 +16,7 @@ use lil_core::desktop::{
     DesktopSettingsStore, DesktopWatch, POLL_EVERY, RELEASE_RETRY_EVERY, start_autopause,
     start_keep_awake,
 };
-use lil_core::events::{DiagnosticsSink, EventBus, PlaceComponent, Reporter};
+use lil_core::events::{DiagnosticsSink, EventBus, Op, PlaceComponent, Reporter};
 use lil_core::jobs::{
     JobCaller, JobCtx, JobDone, JobFailure, JobFuture, JobHandler, JobId, JobOrigin, JobSpec,
     JobStatus, Jobs, Lane, PauseReason, Priority, SubmittedSlot,
@@ -538,6 +538,7 @@ impl Reporter for Reports {
         code: &CodeSpec,
         component: PlaceComponent,
         subject: &str,
+        _op: Op<'_>,
         _message: &str,
         _data: Value,
     ) {
@@ -546,6 +547,8 @@ impl Reporter for Reports {
             format!("{}:{subject}", component.as_str()),
         ));
     }
+
+    fn pass(&self, _code: &CodeSpec, _component: PlaceComponent, _subject: &str, _op: Op<'_>) {}
 }
 
 /// A hold refused while the PC says the request is available is reported once per refusal

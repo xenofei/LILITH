@@ -33,7 +33,7 @@ use serde_json::{Map, Value, json};
 
 use super::record_stage::WorkspaceRecord;
 use super::registry::{CallCtx, ConfirmPolicy, ToolMeta};
-use crate::events::PlacedSink;
+use crate::events::{Op, PlacedSink};
 use crate::pipeline::RecordPlan;
 use crate::session::Session;
 use crate::settings::cascade;
@@ -564,6 +564,9 @@ impl PipelineHooks {
 #[derive(Debug, Clone, Copy)]
 struct Plan2;
 
+/// The operation that takes a file layer's settings into the cascade; its subject is the file.
+const CASCADE: &str = "settings.cascade";
+
 /// The settings cascade (CORE-057): the workspace file's (`lilith.yaml`) `defaults:`, then the
 /// call's project's `project.yaml`, then the request layer ([`crate::settings::cascade`]).
 /// Without a workspace only the request layer is there. A file that is missing, can't be read
@@ -578,12 +581,16 @@ async fn read_text(store: &Store, rel: &str) -> Option<String> {
     let rel = WsPath::parse(rel).ok()?;
     match store.read(&rel).await {
         Ok(Some(bytes)) => not_utf8_ignored(store, &rel, bytes),
-        Ok(None) => None,
+        Ok(None) => {
+            read_well(store, &rel);
+            None
+        }
         Err(e) => {
             tracing::warn!(path = %rel, error = %e, "a settings file can't be read; it is ignored");
-            let diagnostics = store.diagnostics();
+            let diagnostics = store.diagnostics().file(rel.as_str());
             diagnostics.report(
                 &codes::STORE_FILE_UNUSABLE,
+                Op::of(READ_SETTINGS_FILE),
                 &format!("A settings file can't be read, so its settings are ignored: {e}"),
                 json!({"path": rel.as_str()}),
             );
@@ -592,15 +599,30 @@ async fn read_text(store: &Store, rel: &str) -> Option<String> {
     }
 }
 
+/// The operation that reads a settings file as text; its subject is the file's path.
+const READ_SETTINGS_FILE: &str = "settings.read_file";
+
+/// A good run of reading the settings file `rel` (missing or text; QA-114).
+fn read_well(store: &Store, rel: &WsPath) {
+    store
+        .diagnostics()
+        .file(rel.as_str())
+        .passed(&codes::STORE_FILE_UNUSABLE, Op::of(READ_SETTINGS_FILE));
+}
+
 /// `bytes` as text, or `None` when they aren't UTF-8 (logged and reported to `store`'s sink).
 fn not_utf8_ignored(store: &Store, rel: &WsPath, bytes: Vec<u8>) -> Option<String> {
     match String::from_utf8(bytes) {
-        Ok(text) => Some(text),
+        Ok(text) => {
+            read_well(store, rel);
+            Some(text)
+        }
         Err(_) => {
             tracing::warn!(path = %rel, "a settings file is not UTF-8; it is ignored");
-            let diagnostics = store.diagnostics();
+            let diagnostics = store.diagnostics().file(rel.as_str());
             diagnostics.report(
                 &codes::STORE_FILE_UNUSABLE,
+                Op::of(READ_SETTINGS_FILE),
                 "A settings file isn't UTF-8 text, so its settings are ignored.",
                 json!({"path": rel.as_str()}),
             );
@@ -615,15 +637,16 @@ async fn workspace_text(store: &Store) -> Option<(&'static str, String)> {
     for name in [WORKSPACE_FILE, LEGACY_WORKSPACE_FILE] {
         let rel = WsPath::parse(name).ok()?;
         match store.read(&rel).await {
-            Ok(None) => {}
+            Ok(None) => read_well(store, &rel),
             Ok(Some(bytes)) => {
                 return not_utf8_ignored(store, &rel, bytes).map(|text| (name, text));
             }
             Err(e) => {
                 tracing::warn!(path = %rel, error = %e, "a settings file can't be read; it is ignored");
-                let diagnostics = store.diagnostics();
+                let diagnostics = store.diagnostics().file(rel.as_str());
                 diagnostics.report(
                     &codes::STORE_FILE_UNUSABLE,
+                    Op::of(READ_SETTINGS_FILE),
                     &format!("The workspace file can't be read, so its defaults are ignored: {e}"),
                     json!({"path": rel.as_str()}),
                 );
@@ -632,6 +655,11 @@ async fn workspace_text(store: &Store) -> Option<(&'static str, String)> {
         }
     }
     None
+}
+
+/// A project's `project.yaml`, relative to the workspace.
+fn project_yaml(slug: &str) -> String {
+    format!("projects/{slug}/project.yaml")
 }
 
 /// The file layers of `open`: the workspace file (with the name it was read from) and
@@ -646,39 +674,59 @@ async fn file_layers(
     };
     let ws = match text {
         None => WorkspaceYaml::default(),
-        Some(text) => read_workspace_yaml(&text).unwrap_or_else(|why| {
-            tracing::warn!(
-                why,
-                "the workspace file doesn't parse; its defaults are ignored"
-            );
-            let diagnostics = open.store.diagnostics();
-            diagnostics.report(
-                &codes::STORE_FILE_UNUSABLE,
-                &format!("The workspace file doesn't parse, so its defaults are ignored: {why}"),
-                json!({"path": ws_file}),
-            );
-            WorkspaceYaml::default()
-        }),
+        Some(text) => match read_workspace_yaml(&text) {
+            Ok(ws) => {
+                open.store.diagnostics().file(ws_file).passed(
+                    &codes::STORE_FILE_UNUSABLE,
+                    Op::of("settings.parse_workspace_file"),
+                );
+                ws
+            }
+            Err(why) => {
+                tracing::warn!(
+                    why,
+                    "the workspace file doesn't parse; its defaults are ignored"
+                );
+                let diagnostics = open.store.diagnostics().file(ws_file);
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE,
+                    Op::of("settings.parse_workspace_file"),
+                    &format!(
+                        "The workspace file doesn't parse, so its defaults are ignored: {why}"
+                    ),
+                    json!({"path": ws_file}),
+                );
+                WorkspaceYaml::default()
+            }
+        },
     };
     let Some(slug) = project.filter(|p| lil_schema::is_slug(p)) else {
         return (ws_file, ws, None);
     };
-    let text = read_text(&open.store, &format!("projects/{slug}/project.yaml")).await;
+    let path = project_yaml(slug);
+    let text = read_text(&open.store, &path).await;
     let project = text.and_then(|text| {
+        let diagnostics = open.store.diagnostics().file(&path);
         read_project_yaml(&text)
+            .inspect(|_| {
+                diagnostics.passed(
+                    &codes::STORE_FILE_UNUSABLE,
+                    Op::of("settings.parse_project_yaml"),
+                );
+            })
             .map_err(|why| {
                 tracing::warn!(
                     project = slug,
                     why,
                     "project.yaml doesn't parse; its settings are ignored"
                 );
-                let diagnostics = open.store.diagnostics();
                 diagnostics.report(
                     &codes::STORE_FILE_UNUSABLE,
+                    Op::of("settings.parse_project_yaml"),
                     &format!(
                         "A project's project.yaml doesn't parse, so its settings are ignored: {why}"
                     ),
-                    json!({"path": format!("projects/{slug}/project.yaml")}),
+                    json!({"path": path}),
                 );
             })
             .ok()
@@ -704,20 +752,44 @@ impl SettingsStage for CascadeSettings {
                         "",
                     )
                 })?;
+            // Each file layer is its own subject: the workspace file, and the call's project's
+            // `project.yaml` (a warning names that layer only as `project.yaml`).
+            let project_path = project.as_ref().and(input.project).map(project_yaml);
+            let layer_file = |label: &str| match (&project_path, label) {
+                (Some(path), "project.yaml") => path.clone(),
+                _ => label.to_string(),
+            };
+            let mut warned = std::collections::HashSet::new();
             // Only the file layers warn (`cascade`), so there is a workspace here.
             for w in warnings {
                 tracing::warn!(tool = %input.descriptor.name, at = %w.pointer, "{}", w.message);
                 let diagnostics = input
                     .workspace
                     .map_or_else(PlacedSink::default, |open| open.store.diagnostics().clone());
+                let label = w.pointer.split([' ', ':']).next().unwrap_or_default();
+                let file = layer_file(label);
+                let diagnostics = diagnostics.file(&file);
                 diagnostics.report(
                     &codes::STORE_FILE_UNUSABLE,
+                    Op::of(CASCADE),
                     &format!(
                         "A setting in a settings file is ignored ({}): {}",
                         w.pointer, w.message
                     ),
                     json!({"at": w.pointer}),
                 );
+                warned.insert(file);
+            }
+            // A file layer with no setting ignored: a good run of its settings (QA-114).
+            if let Some(open) = input.workspace {
+                for file in std::iter::once(ws_file.to_string()).chain(project_path) {
+                    if !warned.contains(&file) {
+                        open.store
+                            .diagnostics()
+                            .file(&file)
+                            .passed(&codes::STORE_FILE_UNUSABLE, Op::of(CASCADE));
+                    }
+                }
             }
             Ok(settings)
         })

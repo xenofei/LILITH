@@ -549,6 +549,30 @@ fn a_file_of_a_newer_version_is_left_alone() {
     assert!(!migration_copy(&path, 2).exists());
 }
 
+/// A file an earlier build of version 1 made, before `finding_keys` had its `runs`, is set aside
+/// for the run like a newer one: it is left as it is and the store runs in memory.
+#[test] // spec: QA-105, QA-116
+fn a_file_an_earlier_build_made_is_left_alone() {
+    let env = TestEnv::new();
+    let path = store_path(&env);
+    let store = open(&env);
+    assert!(!store.is_memory_only());
+    store.close();
+    drop(store);
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "DROP TABLE finding_keys; \
+             CREATE TABLE finding_keys (finding TEXT, op_key TEXT, last_at INTEGER);",
+        )
+        .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let store = open(&env);
+    assert!(store.is_memory_only());
+    drop(store);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
 #[test] // spec: QA-105, QA-116
 fn a_write_that_fails_mid_run_keeps_what_the_file_held() {
     let env = TestEnv::new();

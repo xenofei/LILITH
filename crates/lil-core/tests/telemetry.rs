@@ -15,7 +15,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use lil_core::events::EventBus;
+use lil_core::diagnostics::{
+    Diagnostics, DiagnosticsSources, STORE_FILE, State, Store as DiagnosticsStore,
+};
+use lil_core::events::{EventBus, PlaceComponent, Reporter};
 use lil_core::state::StateRegistry;
 use lil_core::store::FailPoints;
 use lil_core::telemetry::{
@@ -809,8 +812,12 @@ async fn whole_system_divides_by_psu_efficiency() {
 /// keeps its default.
 #[test] // spec: CORE-064
 fn power_settings_read_the_suite_toml_table() {
-    let read =
-        |text: &str| PowerSettings::from_toml(&lil_schema::SuiteToml::parse(text).unwrap().power());
+    let read = |text: &str| {
+        PowerSettings::from_toml(
+            &lil_schema::SuiteToml::parse(text).unwrap().power(),
+            &lil_core::events::DiagnosticsSink::unrouted(),
+        )
+    };
     let set = read(
         "[power]\npsu_efficiency = \"0.85\"\nrest_of_system_w = 40\ncpu_tdp_w = \"65.5\"\n\
          electricity = {rate = \"0.25\", currency = \"EUR\"}\n",
@@ -886,6 +893,139 @@ async fn alerts_raise_once_and_clear_once() {
     assert_eq!(events[1]["alert"]["value"], 85);
     assert_eq!(events[events.len() - 2]["id"], "gpu_temperature");
     assert_eq!(events[2]["snapshot"]["alerts"][0]["id"], "gpu_temperature");
+}
+
+/// A Hardware alert opens a `hardware.alert` finding at `hardware:<alert id>`, and its
+/// `alert_cleared` verifies it (QA-098, QA-114).
+#[tokio::test] // spec: QA-098, QA-114
+async fn hardware_alert_cleared_verifies_its_finding() {
+    let hot = |temp: u64| {
+        let mut g = gpu(100_000, 1000);
+        g["temp_c"] = json!(temp);
+        g
+    };
+    let rig = Rig::new(&script([84, 85, 82].map(hot).to_vec(), vec![sys(100)]));
+    let env = TestEnv::new();
+    let diagnostics = Diagnostics::new(
+        env.env.clone(),
+        rig.clock.clone(),
+        rig.events.clone(),
+        DiagnosticsSources::default(),
+        DiagnosticsStore::open(&env.env.local_dir().join(STORE_FILE), rig.clock.clone()),
+    );
+    rig.events
+        .set_reporter(&(diagnostics.clone() as Arc<dyn Reporter>));
+    let finding = || {
+        let listed = diagnostics.findings(None, None).findings;
+        assert!(listed.len() <= 1, "{listed:?}");
+        listed.into_iter().next()
+    };
+
+    rig.run(2).await;
+    let raised = finding().expect("the alert opened a finding");
+    assert_eq!(
+        (raised.code.as_str(), raised.place.as_str(), raised.state),
+        ("hardware.alert", "hardware:gpu_temperature", State::New)
+    );
+    rig.run(30).await;
+    assert_eq!(finding().unwrap().state, State::New, "not yet 30 s at 82");
+    rig.run(1).await;
+    let cleared = finding().unwrap();
+    assert_eq!(cleared.id, raised.id);
+    assert_eq!(cleared.state, State::VerifiedFixed);
+}
+
+/// A rig whose Diagnostics holds the `hardware.alert` findings an earlier run left open (their
+/// alerts never cleared there) at each of `ids`.
+fn rig_after_a_run_with_alerts(hw: &Value, ids: &[&str]) -> (Rig, TestEnv, Arc<Diagnostics>) {
+    let rig = Rig::new(hw);
+    let env = TestEnv::new();
+    let diagnostics = Diagnostics::new(
+        env.env.clone(),
+        rig.clock.clone(),
+        rig.events.clone(),
+        DiagnosticsSources::default(),
+        DiagnosticsStore::open(&env.env.local_dir().join(STORE_FILE), rig.clock.clone()),
+    );
+    rig.events
+        .set_reporter(&(diagnostics.clone() as Arc<dyn Reporter>));
+    for id in ids {
+        rig.events.diagnostics_sink().report(
+            &lil_protocol::codes::HARDWARE_ALERT,
+            PlaceComponent::Hardware,
+            id,
+            lil_core::events::Op::of("test.op"),
+            "A Hardware alert is raised",
+            json!({}),
+        );
+    }
+    (rig, env, diagnostics)
+}
+
+/// The state of the `hardware.alert` finding at `hardware:<id>`.
+fn hardware_state(diagnostics: &Diagnostics, id: &str) -> State {
+    let place = format!("hardware:{id}");
+    let listed = diagnostics.findings(None, None).findings;
+    listed
+        .iter()
+        .find(|f| f.place == place)
+        .unwrap_or_else(|| panic!("no finding at {place}: {listed:?}"))
+        .state
+}
+
+/// A `hardware.alert` finding left open by an earlier run is verified at the first sample of
+/// this run that could have raised its alert and didn't: for the temperature, the first live
+/// GPU reading. Samples without one can't raise it, so they leave it open; `gpu_spill`, which
+/// only a running job can raise, stays open while none runs.
+#[tokio::test] // spec: QA-098, QA-114
+async fn a_hardware_finding_of_an_earlier_run_is_verified_once_its_alert_could_raise() {
+    let lost = json!({"error": "NVML: no reading yet"});
+    let hw = script(vec![lost.clone(), lost, gpu(100_000, 1000)], vec![sys(100)]);
+    let (rig, _env, diagnostics) =
+        rig_after_a_run_with_alerts(&hw, &["gpu_temperature", "gpu_spill"]);
+    rig.run(2).await;
+    assert_eq!(
+        hardware_state(&diagnostics, "gpu_temperature"),
+        State::New,
+        "no live reading yet: the alert couldn't raise"
+    );
+    let live = rig.run(1).await;
+    assert!(live.alerts.is_empty(), "{:?}", live.alerts);
+    assert_eq!(
+        hardware_state(&diagnostics, "gpu_temperature"),
+        State::VerifiedFixed
+    );
+    rig.run(30).await;
+    assert_eq!(
+        hardware_state(&diagnostics, "gpu_spill"),
+        State::New,
+        "no job ran: the spill alert couldn't raise"
+    );
+}
+
+/// A `hardware.alert` finding left open by an earlier run whose condition still holds is never
+/// verified: the alert raises again on the open finding, which doesn't come back.
+#[tokio::test] // spec: QA-098, QA-114
+async fn a_hardware_finding_of_an_earlier_run_whose_alert_still_holds_stays_open() {
+    let mut hot = gpu(100_000, 1000);
+    hot["temp_c"] = json!(90);
+    let hw = script(
+        vec![json!({"error": "NVML: no reading yet"}), hot],
+        vec![sys(100)],
+    );
+    let (rig, _env, diagnostics) = rig_after_a_run_with_alerts(&hw, &["gpu_temperature"]);
+    rig.run(1).await;
+    assert_eq!(hardware_state(&diagnostics, "gpu_temperature"), State::New);
+    let raised = rig.run(1).await;
+    assert_eq!(raised.alerts.len(), 1, "{:?}", raised.alerts);
+    rig.run(60).await;
+    let listed = diagnostics.findings(None, None).findings;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(
+        (listed[0].state, listed[0].occurrences),
+        (State::New, 2),
+        "raised again on the open finding: {listed:?}"
+    );
 }
 
 /// Thermal and power-brake throttling raise their own alerts, each once.
