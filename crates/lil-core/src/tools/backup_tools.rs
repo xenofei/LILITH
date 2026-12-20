@@ -970,7 +970,9 @@ impl Backups {
 
     /// `backup.busy` for a restore: another restore's words, or a run's (Appendix L).
     fn restore_busy(&self, trace_id: &str) -> ErrorBody {
-        let message = if self.shared.lock.restoring() {
+        let message = if self.shared.lock.reconnecting() {
+            run::RECONNECT_BUSY_MESSAGE
+        } else if self.shared.lock.restoring() {
             run::RESTORE_BUSY_MESSAGE
         } else {
             run::RUN_BUSY_FOR_RESTORE_MESSAGE
@@ -2257,6 +2259,11 @@ impl Backups {
         &self,
         trace_id: &str,
     ) -> Result<BackupReconnectableResult, ErrorBody> {
+        // A run, restore or another reconnect out is refused at once, never waited for behind
+        // the destinations' lock a reconnect holds.
+        if self.busy_now() {
+            return Err(self.busy(trace_id));
+        }
         let _changing = self.changing.lock().await;
         if let Some(refused) = self.reconnect_refusal(trace_id) {
             return Err(refused);
@@ -2299,6 +2306,11 @@ impl Backups {
         typed: &str,
         trace_id: &str,
     ) -> Result<BackupReconnectResult, ErrorBody> {
+        // A run, restore or another reconnect out is refused at once, never waited for behind
+        // the destinations' lock a reconnect holds.
+        if self.busy_now() {
+            return Err(self.busy(trace_id));
+        }
         let _changing = self.changing.lock().await;
         if let Some(refused) = self.reconnect_refusal(trace_id) {
             return Err(refused);
@@ -2306,7 +2318,7 @@ impl Backups {
         let _lock = self
             .shared
             .lock
-            .try_take()
+            .try_take_for_reconnect()
             .ok_or_else(|| self.busy(trace_id))?;
         let password = secret::from_sheet(typed);
         if !secret::sheet_shaped(&password) {
@@ -2604,10 +2616,12 @@ impl Backups {
             return ("problem", DOCTOR_WRONG_PASSWORD.to_string());
         }
         if self.busy_now() {
-            return (
-                "ok",
-                "connected; its backups aren't opened while a backup or a restore runs".to_string(),
-            );
+            let detail = if self.shared.lock.reconnecting() {
+                "connected; its backups aren't opened while LILITH reconnects a backup drive"
+            } else {
+                "connected; its backups aren't opened while a backup or a restore runs"
+            };
+            return ("ok", detail.to_string());
         }
         let operation = self.shared.operations.open(&record.id, None);
         let restic = self.probe(RepoAddr::Folder(repo), &record.id, &operation);
