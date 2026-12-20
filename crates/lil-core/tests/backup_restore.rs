@@ -166,7 +166,7 @@ impl Fx {
         let mut fx = Fx::with(env, |env, knobs| Setup {
             facts: knobs.facts(),
             restic_exe: ensure_built().test_restic.clone(),
-            restic_pin: lil_core::backup::pin::Pin::of_file(&ensure_built().test_restic),
+            restic_pin: lil_core::backup::pin::Pin::for_tests_of_file(&ensure_built().test_restic),
             lil_exe: env.root().join("bin").join("lil.exe"),
             restic_env: SecretEnv::none()
                 .with(

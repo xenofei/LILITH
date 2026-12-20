@@ -89,6 +89,9 @@ pub const NAMES: &[&str] = &[
     // Plan 6c: at the core's start, before its pass over the new backup drives a stopped core
     // left marked: the pass waits while it errs, a minute at most.
     "backup.before_unseen_pass",
+    // Plan 6c: an error makes what a backup drive's runs learned unreadable (as a database
+    // that can't be read would) for `lil doctor`'s backup checks.
+    "backup.learned_read",
     // Plan 6c: after a restored workspace's local data was copied into its temporary folder,
     // before that folder is renamed into place (a test fails the fill here; Appendix L
     // "Bringing work back").

@@ -139,7 +139,7 @@ fn core_with_probe(env: &TestEnv, fp: FailPoints, probe: Arc<dyn Probe>) -> Core
         // The stand-in restic, pinned to itself: no test reaches a real restic (OPS-090).
         backup_setup: lil_core::backup::run::Setup {
             restic_exe: lil_testkit::ensure_built().test_restic.clone(),
-            restic_pin: Pin::of_file(&lil_testkit::ensure_built().test_restic),
+            restic_pin: Pin::for_tests_of_file(&lil_testkit::ensure_built().test_restic),
             ..base.backup_setup.clone()
         },
         ..base
@@ -364,7 +364,7 @@ fn doctor_checks_restic_against_its_pin() {
     for (exe, pin, state, detail) in [
         (
             stand_in.clone(),
-            Pin::of_file(&stand_in),
+            Pin::for_tests_of_file(&stand_in),
             "ok",
             "backup tool: restic 0.20.0, matching its pin",
         ),
@@ -400,6 +400,26 @@ fn doctor_checks_restic_against_its_pin() {
         drop(pipe);
         drop(core);
     }
+    // A restic.exe another program holds with no sharing can't be read: its own line, not a
+    // mismatch.
+    let held = env.root().join("held tools").join("restic.exe");
+    lil_testkit::files::write_file(&held, b"a held restic");
+    let pin = Pin::for_tests_of_file(&held);
+    let holder = lil_testkit::handles::HandleHolder::hold(&held, lil_platform::fs::Share::None);
+    let core = core_with_restic(&env, held.clone(), pin);
+    let mut pipe = session(&env, &ws);
+    let checks = doctor(&mut pipe, false);
+    assert_eq!(
+        check(&checks, "backup.restic"),
+        (
+            "problem",
+            "backup tool: restic.exe can't be read, so it isn't run; another program may be \
+             holding it, so try again later"
+        )
+    );
+    drop(pipe);
+    drop(core);
+    holder.release();
 }
 
 #[test] // spec: CORE-040

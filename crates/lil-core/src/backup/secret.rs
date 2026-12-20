@@ -111,6 +111,15 @@ pub fn from_sheet(typed: &str) -> Secret {
     Secret(out)
 }
 
+/// Whether `password` has a recovery sheet's shape: [`PASSWORD_CHARS`] characters of the base32
+/// alphabet, as [`from_sheet`] gives them back. Anything else is never a LILITH password.
+pub fn sheet_shaped(password: &Secret) -> bool {
+    let p = password.expose();
+    p.len() == PASSWORD_CHARS
+        && p.bytes()
+            .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b))
+}
+
 /// RFC 4648 base32, upper case, without padding.
 fn base32(bytes: &[u8]) -> Zeroizing<String> {
     const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -589,6 +598,12 @@ mod tests {
         let typed = made.grouped().to_lowercase();
         assert_eq!(from_sheet(&typed), made);
         assert_eq!(from_sheet(&format!(" {}\r\n", made.expose())), made);
+        assert!(sheet_shaped(&from_sheet(&typed)));
+        for wrong in ["", "   ", "abcd efgh", &made.expose()[1..]] {
+            assert!(!sheet_shaped(&from_sheet(wrong)), "{wrong:?}");
+        }
+        let with_one = format!("{}1", &made.expose()[1..]);
+        assert!(!sheet_shaped(&from_sheet(&with_one)));
     }
 
     #[test] // spec: OPS-050

@@ -230,7 +230,7 @@ impl Fixture {
             states: self.states.clone(),
             workspace: self.ws.clone(),
             restic_exe: lil_testkit::ensure_built().test_restic.clone(),
-            restic_pin: lil_core::backup::pin::Pin::of_file(
+            restic_pin: lil_core::backup::pin::Pin::for_tests_of_file(
                 &lil_testkit::ensure_built().test_restic,
             ),
             lil_exe: self.env.root().join("bin").join("lil.exe"),

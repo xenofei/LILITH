@@ -31,6 +31,14 @@ use super::secret::{Recorder, SecretEnv, Started};
 /// The longest one restic call may run before it is killed with its process tree.
 pub const RUN_LIMIT: Duration = Duration::from_secs(7 * 24 * 3600);
 
+/// The longest a `snapshots` probe may run: `lil doctor`'s drive check and
+/// `backup/reconnectable`'s and `backup/reconnect`'s password checks (Appendix L).
+pub const PROBE_LIMIT: Duration = Duration::from_secs(120);
+
+/// How a call that ran past its limit ([`RUN_LIMIT`], [`PROBE_LIMIT`]) and was killed ended
+/// (Appendix L).
+pub const TIMED_OUT: &str = "restic ran past its time limit, so it was stopped.";
+
 /// The variables restic would read instead of the flags: never passed on from the core's own
 /// environment.
 const REMOVED_VARS: &[&str] = &[
@@ -542,22 +550,26 @@ impl Restic {
         let failed = |message: String| Outcome::Failed {
             message: without_paths(&message, &known),
         };
-        // A restic.exe that is missing or isn't the pinned one is never run (OPS-049).
-        match super::pin::check(&self.exe, &self.pin) {
-            super::pin::ExeState::Matches => {}
-            super::pin::ExeState::Missing => {
-                tracing::warn!(subcommand, "restic.exe is missing; it isn't run");
+        // A restic.exe that is missing, isn't the pinned one or can't be read is never run
+        // (OPS-049); the checked file is held against writes until restic has started.
+        let mut held = match super::pin::hold(&self.exe, &self.pin) {
+            Ok(held) => Some(held),
+            Err(state) => {
+                let (words, why) = match state {
+                    super::pin::ExeState::Missing => (super::pin::MISSING, "missing"),
+                    super::pin::ExeState::Unreadable => (super::pin::UNREADABLE, "unreadable"),
+                    _ => (super::pin::MISMATCH, "mismatch"),
+                };
+                tracing::warn!(
+                    subcommand,
+                    why,
+                    "restic.exe failed its pin check; it isn't run"
+                );
                 return Outcome::Failed {
-                    message: format!("{}.", super::pin::MISSING),
+                    message: format!("{words}."),
                 };
             }
-            super::pin::ExeState::Mismatch => {
-                tracing::warn!(subcommand, "restic.exe doesn't match its pin; it isn't run");
-                return Outcome::Failed {
-                    message: format!("{}.", super::pin::MISMATCH),
-                };
-            }
-        }
+        };
         let Some(command_line) = self.command_line(&args) else {
             return failed("The backup tool's password command can't be given to it.".into());
         };
@@ -597,6 +609,7 @@ impl Restic {
             b"",
             self.within,
             &mut |p, created| {
+                drop(held.take());
                 pid = Some(p);
                 self.recorder.started(Started { pid: p, created });
             },
@@ -639,7 +652,8 @@ impl Restic {
             Some(11) => Outcome::Locked,
             Some(12) => Outcome::WrongPassword,
             Some(code) => failed(last.unwrap_or_else(|| format!("restic ended with code {code}."))),
-            None => failed(last.unwrap_or_else(|| "restic was stopped.".to_string())),
+            // Killed for running past its limit: the callback's stop was handled above.
+            None => failed(TIMED_OUT.to_string()),
         }
     }
 }
@@ -693,7 +707,7 @@ mod tests {
             let exe = lil_testkit::ensure_built().test_restic.clone();
             Restic::new(
                 exe.clone(),
-                crate::backup::pin::Pin::of_file(&exe),
+                crate::backup::pin::Pin::for_tests_of_file(&exe),
                 RepoAddr::Folder(self.dir.path().join("repo")),
                 self.dir.path().join("cache").join("restic"),
                 password_command(Path::new(r"C:\Program Files\LILITH\lil.exe"), DST),
@@ -826,6 +840,27 @@ mod tests {
         );
         assert!(
             matches!(missing.run(&["snapshots"], |_| {}), Outcome::Failed { message } if message.starts_with("restic.exe is missing;")),
+        );
+    }
+
+    /// A call that runs past its limit is killed and fails in [`TIMED_OUT`]'s words.
+    #[test] // spec: OPS-049
+    fn a_call_past_its_limit_is_stopped() {
+        let stand_in = StandIn::new(json!([{
+            "args_contain": ["snapshots"],
+            "stdout": ["[]", "[]"],
+            "line_ms": 30_000,
+            "exit": 0
+        }]));
+        let outcome = stand_in
+            .restic(SecretEnv::none())
+            .within(Duration::from_millis(500))
+            .run(&["snapshots"], |_| {});
+        assert_eq!(
+            outcome,
+            Outcome::Failed {
+                message: TIMED_OUT.to_string()
+            }
         );
     }
 

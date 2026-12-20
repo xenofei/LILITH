@@ -672,7 +672,10 @@ fn reconnect_adds_a_drive_from_the_recovery_sheet() {
             ("LIL_TEST_RESTIC_LOG", &log.display().to_string()),
         ],
     );
-    let out = env.lil_with_stdin(&["backup", "reconnect"], "qwer tyui zxcv\n");
+    let out = env.lil_with_stdin(
+        &["backup", "reconnect"],
+        "abcd efgh ijkl mnop qrst uvwx yz23 4567 abcd efgh ijkl mnop qrst\n",
+    );
     assert_eq!(out.code, 0, "{out:?}");
     let lines: Vec<&str> = out.stdout.lines().collect();
     assert_eq!(lines.len(), 3, "{out:?}");
@@ -686,14 +689,17 @@ fn reconnect_adds_a_drive_from_the_recovery_sheet() {
         out.stderr, "Type the password from your recovery sheet (it isn't shown): ",
         "{out:?}"
     );
-    assert!(!out.stdout.contains("qwer") && !out.stdout.contains("QWER"));
+    assert!(!out.stdout.contains("abcd efgh") && !out.stdout.contains("ABCDEFGH"));
 
     let status = env.lil(&["backup", "status"]);
     assert_eq!(status.code, 0, "{status:?}");
     assert!(status.stdout.contains("GREEN: "), "{status:?}");
 
     // Now a destination here whose password opens it: nothing more to reconnect.
-    let again = env.lil_with_stdin(&["backup", "reconnect"], "qwer tyui zxcv\n");
+    let again = env.lil_with_stdin(
+        &["backup", "reconnect"],
+        "abcd efgh ijkl mnop qrst uvwx yz23 4567 abcd efgh ijkl mnop qrst\n",
+    );
     assert_eq!(again.code, 1, "{again:?}");
     assert_eq!(
         again.stderr.trim_end(),
