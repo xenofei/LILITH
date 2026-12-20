@@ -12,17 +12,29 @@
 //! `--separate-git-dir` it is a file holding `gitdir: <path>` (absolute, or relative to the
 //! workspace folder). The gate then checks `<that folder>\index.lock`, and the watcher watches
 //! that folder's `index.lock` and `HEAD` ([`GitGate::git_dir`]).
+//!
+//! **A stale lock** (ARCH-083; Appendix M "Detectors", "Fixes"): the gate also tells the
+//! diagnostics when `index.lock` was last written ([`GitGate::lock_written`]) and whether a
+//! process holds it open ([`GitGate::lock_held`]), each read when it is asked, and removes it,
+//! and only it, for the fix "Remove the stale lock" ([`GitGate::remove_lock_if`]). The core
+//! never removes the lock by itself.
 
+use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use super::fsops;
 use super::write::StoreError;
 
 /// How long a store write waits for git ("queues its writes for up to 60 s", ARCH-083).
 pub const GIT_WAIT: Duration = Duration::from_secs(60);
 /// How often a waiting write looks again (tokio time).
 pub const GIT_POLL: Duration = Duration::from_millis(250);
+/// The age past which an `index.lock` that no process holds, while no git runs, is stale
+/// (ARCH-083; Appendix M "Values").
+pub const STALE_LOCK_AGE: Duration = Duration::from_secs(60);
 
 /// Whether git is working on the workspace.
 #[derive(Debug)]
@@ -32,9 +44,17 @@ pub struct GitGate {
     dir: PathBuf,
     /// `<git folder>\index.lock`.
     lock: PathBuf,
+    /// The lock as a finding names it ([`GitGate::lock_name`]).
+    lock_name: String,
     /// Why a `.git` file couldn't be followed, if it couldn't ([`GitGate::problem`]).
     problem: Option<String>,
 }
+
+/// How a finding names a lock outside the workspace folder (a linked worktree's, a submodule's,
+/// `--separate-git-dir`'s): with no part of its path, so the finding's message, data and key
+/// hold no folder name (a project's title, a user's name). The fix's confirmation shows the
+/// whole path, and the confirmation's record holds it; no diagnostics bundle includes either.
+pub const OUTSIDE_LOCK_NAME: &str = "index.lock in a git folder outside the workspace";
 
 /// The longest `.git` file read: a `gitdir:` line is one path.
 const GITDIR_FILE_MAX: u64 = 64 * 1024;
@@ -92,9 +112,15 @@ impl GitGate {
     /// resolves.
     pub fn new(root: &Path) -> GitGate {
         let (dir, problem) = git_dir_and_problem(root);
+        let lock = dir.join("index.lock");
+        let lock_name = match lock.strip_prefix(root) {
+            Ok(inside) => inside.display().to_string(),
+            Err(_) => OUTSIDE_LOCK_NAME.to_string(),
+        };
         GitGate {
             busy: AtomicBool::new(false),
-            lock: dir.join("index.lock"),
+            lock,
+            lock_name,
             dir,
             problem,
         }
@@ -128,6 +154,57 @@ impl GitGate {
             Ok(_) => true,
             Err(e) => !matches!(e.raw_os_error(), Some(2 | 3)),
         }
+    }
+
+    /// `<git folder>\index.lock`.
+    pub fn lock_path(&self) -> &Path {
+        &self.lock
+    }
+
+    /// The lock as a finding names it: `.git\index.lock` when the git folder is in the
+    /// workspace folder, else [`OUTSIDE_LOCK_NAME`]; never a path outside the workspace.
+    pub fn lock_name(&self) -> &str {
+        &self.lock_name
+    }
+
+    /// When `index.lock` was last written; `None` when there is none. A link is read itself,
+    /// never followed, as [`GitGate::remove_lock_if`] opens it. Read only.
+    ///
+    /// # Errors
+    /// Its metadata can't be read.
+    pub fn lock_written(&self) -> io::Result<Option<SystemTime>> {
+        match std::fs::symlink_metadata(lil_platform::fs::long_path(&self.lock)) {
+            Ok(meta) => Ok(Some(meta.modified()?)),
+            Err(e) if matches!(e.raw_os_error(), Some(2 | 3)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether a process holds `index.lock` open; `None` when there is none. It is opened
+    /// with no sharing and closed at once, never changed: an open handle anywhere makes that
+    /// open fail with error 32 (`fsops::remove_if`, which here decides to remove nothing).
+    ///
+    /// # Errors
+    /// It can't be opened for another reason (access denied).
+    pub fn lock_held(&self) -> io::Result<Option<bool>> {
+        match fsops::remove_if(&self.lock, &|_| Ok(false)) {
+            Ok(_) => Ok(Some(false)),
+            Err(e) if e.raw_os_error() == Some(32) => Ok(Some(true)),
+            Err(e) if matches!(e.raw_os_error(), Some(2 | 3)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Removes `index.lock`, and nothing else, when `still` says so: it is opened with no
+    /// sharing, `still` decides through that handle, and the file is deleted through the same
+    /// handle, so no process can open it between the decision and the delete (a process that
+    /// holds it already makes the open fail with error 32). Returns whether it was removed.
+    /// The fix "Remove the stale lock" alone calls it (ARCH-083).
+    ///
+    /// # Errors
+    /// It can't be opened (gone: error 2; held: error 32) or deleted, or `still` failed.
+    pub fn remove_lock_if(&self, still: &dyn Fn(&File) -> io::Result<bool>) -> io::Result<bool> {
+        fsops::remove_if(&self.lock, still)
     }
 
     /// Returns once git isn't busy, looking every [`GIT_POLL`] (tokio time); with or without a
@@ -194,6 +271,23 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(6));
     }
 
+    /// A lock outside the workspace folder is named with no part of its path: a git folder on
+    /// a home share, or under a project's folder. Its path is still the whole one.
+    #[test] // spec: ARCH-083
+    fn a_lock_outside_the_workspace_is_named_without_its_path() {
+        let env = TestEnv::new();
+        let root = env.make_workspace("outside");
+        for git_dir in [r"\\srv\home$\someone\repo.git", r"D:\Projects\Secret.git"] {
+            write_file(
+                &root.join(".git"),
+                format!("gitdir: {git_dir}\n").as_bytes(),
+            );
+            let gate = GitGate::new(&root);
+            assert_eq!(gate.lock_name(), OUTSIDE_LOCK_NAME);
+            assert_eq!(gate.lock_path(), Path::new(git_dir).join("index.lock"));
+        }
+    }
+
     #[test] // spec: ARCH-083
     fn a_gitdir_file_points_the_gate_at_the_real_git_folder() {
         // Minor 1 of the plan-2b review: a linked worktree, a submodule or
@@ -217,6 +311,8 @@ mod tests {
         assert!(!gate.is_busy());
         write_file(&real.join("index.lock"), b"");
         assert!(gate.is_busy(), "the real index.lock holds writes back");
+        // A finding names a lock outside the workspace folder with no part of its path.
+        assert_eq!(gate.lock_name(), OUTSIDE_LOCK_NAME);
         // `<root>\.git\index.lock` can't exist (`.git` is a file), and the gate never looks
         // there.
         assert!(!root.join(".git").is_dir());

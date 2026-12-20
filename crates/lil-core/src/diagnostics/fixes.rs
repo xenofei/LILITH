@@ -5,18 +5,33 @@
 //!   [`FixId`], in Appendix M's order. A code's diagnostics metadata (`codes_meta`) lists its
 //!   fixes, the first being the default button, and a finding's own are those its place allows
 //!   ([`fixes_at`]: a late heartbeat at an app's place has none); `diagnostics.fix {finding,
-//!   fix}` runs one of the finding's own. What a fix does is its [`FixWork`]. A fix whose work
-//!   is another plan task's (`remove_stale_lock`, plan DF Task 28) is registered with
-//!   [`NotBuilt`]: it refuses with `diagnostics.fix_failed`, saying so, before anything is
-//!   asked or changed. That task replaces its work in [`registry`].
+//!   fix}` runs one of the finding's own. What a fix does is its [`FixWork`]. A fix whose work a
+//!   later task builds is registered with [`NotBuilt`]: it refuses with `diagnostics.fix_failed`,
+//!   saying so, before anything is asked or changed; every fix of Appendix M is built now.
+//! - **The stale git lock** (ARCH-083): `remove_stale_lock` acts on the `index.lock` of the
+//!   finding's workspace (its place is `workspace:<id>`), through the git locks the detectors
+//!   read. It deletes the file rather than moving it to the trash: the lock is git's, not the
+//!   workspace's content, and the trash waits at the git gate the lock holds shut. So it can't
+//!   be undone, and it asks first (QA-112), only while the lock is stale. Its `will` names the
+//!   workspace by its name and folder, the lock (its whole path when it is outside the workspace
+//!   folder, which the confirmation's record holds but no finding's message, data or key does,
+//!   and no diagnostics bundle includes) and its age, says what was checked (no Git program on
+//!   this PC, no program holding the lock open) and that Git working elsewhere (another PC
+//!   through a shared folder, a Linux environment on this PC) can't be seen. On your approval
+//!   it looks again (still stale: past the 60 s, no git running, no process holding it) and then
+//!   removes that one file through a handle opened with no sharing, after checking once more
+//!   through that handle that no git started and that the lock's last write is still the one
+//!   you were shown (`GitGate::remove_lock_if`). Anything else fails the run, removing nothing;
+//!   a removed lock claims the finding, and `git_lock`'s next run verifies it. The open
+//!   workspaces are listed, and the lock read, on a blocking thread.
 //! - **The orphans** (CORE-038, PDF-R19; Appendix M "Orphans"): `orphan_put_back` and
 //!   `orphan_trash` act on the orphans the finding's workspace lists now, through
 //!   `tools::OrphanWork`, the same functions `orphan.put_back` and `orphan.trash` run. Put-back
 //!   moves only the orphans whose every file matches an open run, and its run names the ones it
-//!   left; the trash asks once, its `will` naming the orphans it will move (the first 50, then
-//!   how many more), and moves only those. A tool call is a fix run of the workspace's
-//!   `store.orphan` finding on its one orphan (opened when there is none:
-//!   `tools::OrphanFixRuns`), and so is what recovery put back at a workspace's open
+//!   left; the trash asks once, its `will` naming the workspace by its name and folder and the
+//!   orphans it will move (the first 50, then how many more), and moves only those. A tool call
+//!   is a fix run of the workspace's `store.orphan` finding on its one orphan (opened when there
+//!   is none: `tools::OrphanFixRuns`), and so is what recovery put back at a workspace's open
 //!   ([`Diagnostics::put_back_at_recovery`]). A `done` run claims the finding; when orphans
 //!   are still listed after it, `store.orphan` is reported again with them, so the finding
 //!   comes back (`came_back_after` the run's fix) instead of waiting in `verifying`.
@@ -24,7 +39,9 @@
 //!   the agents' rules has `asks`. `diagnostics.fix` then creates a confirmation through the
 //!   existing flow (`confirm`; `ConfirmWindow.qml`), as `core/drain` does: a suite-scope
 //!   confirmation of the tool `diagnostics.fix` whose arguments name the finding, the fix and
-//!   what it will do (`will`, with its cost: `restart_core` names what it interrupts), and
+//!   what it will do (`will`: the fix's label, its cost (`restart_core` names what it
+//!   interrupts) and what it acts on, in plain words: no code name, no place and no id; a
+//!   workspace by its name and folder, the default one for `workspace.doctor`'s offers), and
 //!   answers `{pending_confirmation}`. The fix runs on your approval itself, not on a retry;
 //!   a deny, an expiry or a cancel runs nothing. One confirmation per finding and fix is
 //!   pending at a time, with the text of its first ask (`will` is left out of its hash). A
@@ -59,7 +76,9 @@
 //!   record with neither, when it happened at or after the commit.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::SystemTime;
 
 use futures_util::future::BoxFuture;
 use lil_platform::IdSource;
@@ -68,17 +87,21 @@ use lil_protocol::commit_trailers::is_finding_id;
 use lil_protocol::{
     CallerKind, CodeSpec, Cover, ErrorBody, NO_WORKSPACE, PendingConfirmation, args_hash, codes,
 };
+use lil_schema::workspace_yaml::read_workspace_yaml;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use super::detectors::git_lock::{Look, look, no_process_list};
+use super::detectors::{GitRunning, WorkspaceGit};
 use super::findings::finding_key;
 use super::place::Component;
 use super::store::{FixRunRow, Row, ms};
 use super::{DIAGNOSTICS_TOPIC, Diagnostics, Finding, Place, Refused, lock};
 use crate::confirm::{ConfState, Confirm, ConfirmRequest};
 use crate::session::Session;
-use crate::store::PutBack;
+use crate::store::git_gate::STALE_LOCK_AGE;
+use crate::store::{GitGate, PutBack};
 use crate::telemetry::{format_ts, parse_ts};
 use crate::tools::{
     DoctorOffer, OrphanFix, OrphanFixRuns, OrphanRun, OrphanWork, offers_allowed, recovery_undo,
@@ -315,10 +338,27 @@ impl FixWork for ShowJob {
 }
 
 /// One of `workspace.doctor`'s offers, in the default workspace: done when the check it fixes
-/// is then `ok` or `fixed`.
+/// is then `ok` or `fixed`. Its confirmation names the default workspace.
 struct Offer(DoctorOffer);
 
 impl FixWork for Offer {
+    fn scope<'a>(
+        &'a self,
+        d: &'a Diagnostics,
+        _finding: &'a Finding,
+    ) -> BoxFuture<'a, Result<Option<Scope>, String>> {
+        Box::pin(async move {
+            let named = named_workspace(d, None).await;
+            Ok(Some((
+                Vec::new(),
+                format!(
+                    "It does this in {}.",
+                    workspace_words("the default workspace", named.as_ref())
+                ),
+            )))
+        })
+    }
+
     fn run<'a>(
         &'a self,
         d: &'a Diagnostics,
@@ -437,10 +477,12 @@ impl FixWork for OrphanTrash {
                     )
                 });
             }
+            let ws_named = named_workspace(d, Some(ws.to_string())).await;
             let mut text = format!(
-                "It moves {} orphan(s) to the workspace trash, from where each can be restored: \
-                 {}.",
+                "It moves {} orphan(s) of {} to the workspace trash, from where each can be \
+                 restored: {}.",
                 will.len(),
+                workspace_words("the workspace", ws_named.as_ref()),
                 named(will.iter().map(String::as_str))
             );
             if !left.is_empty() {
@@ -521,6 +563,233 @@ async fn orphan_undo(d: &Diagnostics, undo: Option<&Value>) -> Result<(), String
     doctor.orphans().undo(undo).await
 }
 
+/// The git lock of a `git.lock_stale` finding's workspace (its place is `workspace:<id>`), and
+/// how the fix tells whether git runs. It lists the open workspaces: call it on a blocking
+/// thread, as the detector does.
+fn stale_lock_of(
+    sources: &super::detectors::DetectorSources,
+    finding: &Finding,
+) -> Result<(WorkspaceGit, GitRunning), String> {
+    let ws = finding
+        .place
+        .strip_prefix("workspace:")
+        .ok_or_else(|| format!("finding {} is at no workspace", finding.id))?;
+    let git = (sources.git_locks)()
+        .into_iter()
+        .find(|w| w.id == ws)
+        .ok_or_else(|| format!("workspace {ws} is not open, so its git lock isn't read"))?;
+    Ok((git, sources.git_running.clone()))
+}
+
+/// Runs `work` on the git lock of `finding`'s workspace on a blocking thread (module docs).
+async fn on_stale_lock<T: Send + 'static>(
+    d: &Diagnostics,
+    finding: &Finding,
+    work: impl FnOnce(WorkspaceGit, GitRunning) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let sources = d
+        .detector_sources()
+        .ok_or("this core reads no git locks")?
+        .clone();
+    let finding = finding.clone();
+    tokio::task::spawn_blocking(move || {
+        let (git, running) = stale_lock_of(&sources, &finding)?;
+        work(git, running)
+    })
+    .await
+    .map_err(|e| format!("the git lock's work stopped: {e}"))?
+}
+
+/// The workspace's name, as its `lilith.yaml` gives it, else its folder's name.
+fn workspace_name(root: &Path) -> String {
+    std::fs::read_to_string(lil_platform::fs::long_path(&root.join("lilith.yaml")))
+        .ok()
+        .and_then(|text| read_workspace_yaml(&text).ok())
+        .and_then(|yaml| yaml.name)
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| {
+            root.file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+        })
+}
+
+/// A workspace's name ([`workspace_name`]) and folder, as a confirmation names it.
+type Named = (String, PathBuf);
+
+/// The name and folder of workspace `id`, open now or the default one (the default one for
+/// `None`), read on a blocking thread: listing the workspaces and reading `lilith.yaml` block.
+async fn named_workspace(d: &Diagnostics, id: Option<String>) -> Option<Named> {
+    let doctor = d.doctor()?.clone();
+    tokio::task::spawn_blocking(move || {
+        let id = id.or_else(|| doctor.default_id())?;
+        let folder = doctor.folder_of(&id)?;
+        Some((workspace_name(&folder), folder))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// A workspace as a confirmation names it, after `what` (`the workspace`, `the default
+/// workspace`): `<what> "<name>" in the folder <folder>`, or `<what>` alone when it isn't known.
+fn workspace_words(what: &str, named: Option<&Named>) -> String {
+    named.map_or_else(
+        || what.to_string(),
+        |(name, folder)| format!("{what} \"{name}\" in the folder {}", folder.display()),
+    )
+}
+
+/// The lock as the fix's confirmation, read on this PC, names it: relative to the workspace
+/// folder when it is inside it, else its whole path, which QA-112 needs and no finding holds
+/// ([`GitGate::lock_name`]).
+fn shown_lock(gate: &GitGate, root: &Path) -> String {
+    let lock = gate.lock_path();
+    lock.strip_prefix(root)
+        .unwrap_or(lock)
+        .display()
+        .to_string()
+}
+
+/// A last write as the scope carries it: nanoseconds since 1970.
+fn written_text(at: SystemTime) -> String {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .to_string()
+}
+
+/// `remove_stale_lock` (module docs): it asks once, naming the workspace, the lock, its age and
+/// what was checked, and removes that file alone, after looking again.
+struct RemoveStaleLock;
+
+impl FixWork for RemoveStaleLock {
+    fn run<'a>(
+        &'a self,
+        d: &'a Diagnostics,
+        finding: &'a Finding,
+        caller: &'a CallerKind,
+    ) -> BoxFuture<'a, Result<Ran, String>> {
+        self.run_on(d, finding, caller, None, None)
+    }
+
+    fn scope<'a>(
+        &'a self,
+        d: &'a Diagnostics,
+        finding: &'a Finding,
+    ) -> BoxFuture<'a, Result<Option<Scope>, String>> {
+        Box::pin(on_stale_lock(d, finding, |git, running| {
+            let gate = &git.gate;
+            let name = gate.lock_name();
+            // The age shown and the last write carried come from one read.
+            let (age, written) = match look(gate, &*running, SystemTime::now()) {
+                Look::Stale { age, written } => (age, written),
+                not => return Err(not.not_stale(name).unwrap_or_default()),
+            };
+            Ok(Some((
+                vec![
+                    gate.lock_path().to_string_lossy().into_owned(),
+                    written_text(written),
+                ],
+                format!(
+                    "It deletes the Git lock file {} of {}, and nothing else. The lock was last \
+                     written {} s ago. On this PC, no Git program is running and no program has \
+                     the lock open. Git working elsewhere can't be seen from here: on another PC \
+                     through a shared folder, or in a Linux environment on this PC. Remove the \
+                     lock only if you know no Git is working on this repository. A deleted lock \
+                     can't be put back. The suite checks this PC again just before it deletes.",
+                    shown_lock(gate, &git.root),
+                    workspace_words(
+                        "the workspace",
+                        Some(&(workspace_name(&git.root), git.root.clone()))
+                    ),
+                    age.as_secs()
+                ),
+            )))
+        }))
+    }
+
+    fn run_on<'a>(
+        &'a self,
+        d: &'a Diagnostics,
+        finding: &'a Finding,
+        _caller: &'a CallerKind,
+        scope: Option<&'a [String]>,
+        _listed: Option<&'a [String]>,
+    ) -> BoxFuture<'a, Result<Ran, String>> {
+        let asked = scope.map(<[String]>::to_vec);
+        Box::pin(on_stale_lock(d, finding, move |git, running| {
+            let gate = &git.gate;
+            // The lock you were asked about, and no other: the same path, and the same last
+            // write.
+            let mut written = None;
+            if let Some(asked) = asked {
+                if asked.first() != Some(&gate.lock_path().to_string_lossy().into_owned()) {
+                    return Err(format!(
+                        "the workspace's git folder changed since you were asked, so {} was \
+                         left as it was",
+                        gate.lock_name()
+                    ));
+                }
+                written = asked.get(1).cloned();
+            }
+            remove_stale(gate, &*running, written.as_deref())
+        }))
+    }
+}
+
+/// Removes `gate`'s `index.lock` when it is stale now, and through its handle still: no git
+/// runs, it wasn't written meanwhile, and, when you were asked about it, its last write is the
+/// one you were shown (`asked`, [`written_text`]) (module docs).
+fn remove_stale(
+    gate: &GitGate,
+    running: &dyn Fn() -> Result<bool, String>,
+    asked: Option<&str>,
+) -> Result<Ran, String> {
+    let name = gate.lock_name();
+    if let Some(why) = look(gate, running, SystemTime::now()).not_stale(name) {
+        return Err(format!("{why}, so it was left as it was"));
+    }
+    let why_not = std::cell::RefCell::new(None);
+    let still = |file: &std::fs::File| -> std::io::Result<bool> {
+        let written = file.metadata()?.modified()?;
+        let age = SystemTime::now()
+            .duration_since(written)
+            .unwrap_or_default();
+        let not = if age <= STALE_LOCK_AGE {
+            Some(format!("{name} was written meanwhile"))
+        } else if asked.is_some_and(|asked| asked != written_text(written)) {
+            Some(format!("{name} was written again since you were asked"))
+        } else {
+            match running() {
+                Ok(false) => None,
+                Ok(true) => Some("a git process started meanwhile".to_string()),
+                Err(why) => Some(no_process_list(&why)),
+            }
+        };
+        let remove = not.is_none();
+        *why_not.borrow_mut() = not;
+        Ok(remove)
+    };
+    match gate.remove_lock_if(&still) {
+        Ok(true) => {
+            tracing::info!(
+                lock = name,
+                "the stale git lock was removed (fix remove_stale_lock)"
+            );
+            Ok(Ran::default())
+        }
+        Ok(false) => Err(format!(
+            "{}, so {name} was left as it was",
+            why_not.into_inner().unwrap_or_default()
+        )),
+        Err(e) => Err(match e.raw_os_error() {
+            Some(2 | 3) => format!("{name} is gone already"),
+            Some(32) => format!("a process opened {name} meanwhile, so it was left as it was"),
+            _ => format!("{name} can't be removed: {e}"),
+        }),
+    }
+}
+
 /// Whether `id` is one of `workspace.doctor`'s offers.
 const fn is_offer(id: FixId) -> bool {
     matches!(
@@ -540,7 +809,7 @@ pub fn registry(restart: Arc<dyn CoreRestart>) -> Vec<Fix> {
                     "Remove the stale lock",
                     true,
                     Undo::None,
-                    Arc::new(NotBuilt("plan DF Task 28")),
+                    Arc::new(RemoveStaleLock),
                 ),
                 FixId::OrphanPutBack => (
                     "Put the orphan back",
@@ -905,10 +1174,9 @@ impl Diagnostics {
         if session.non_interactive || !confirm.answerable().await {
             return Err(unavailable());
         }
-        let mut will = format!(
-            "{} for finding {} ({} at {}).",
-            fix.label, finding.id, finding.code, finding.place
-        );
+        // Plain words only: no code name, no place and no id (Appendix M "Asking"); the fix's
+        // own text names what it acts on.
+        let mut will = format!("{}.", fix.label);
         if let Some(cost) = fix.run.cost() {
             will = format!("{will} {cost}");
         }

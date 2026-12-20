@@ -11,7 +11,9 @@ use std::time::Duration;
 use lil_platform::fs::{Probe, SystemProbe};
 use lil_platform::process::{ProcessInspector, SystemInspector, current_exe_dir};
 use lil_platform::sockets::{OsSockets, SocketTable};
-use lil_platform::{Channel, Clock, ENV_TEST_GIT_VERSIONS, Env, IdSource, RandomIds, SystemClock};
+use lil_platform::{
+    BUILD_CHANNEL, Channel, Clock, ENV_TEST_GIT_VERSIONS, Env, IdSource, RandomIds, SystemClock,
+};
 
 use crate::identity::{EngineTokens, NoEngineTokens, TrustedDirs};
 use crate::store::FailPoints;
@@ -53,6 +55,11 @@ pub const ENV_TEST_VOLUME_FREE: &str = "LIL_TEST_VOLUME_FREE";
 /// Test channels only: the `job_held` detector's time in seconds instead of 10 minutes (QA-109;
 /// plan DF's test override).
 pub const ENV_TEST_JOB_HELD_SECS: &str = "LIL_TEST_JOB_HELD_SECS";
+/// Test channels of a build that isn't `stable` only, as the fail points: whether a git process
+/// runs, as the `git_lock` detector and the fix "Remove the stale lock" read it, `1` or `0`,
+/// instead of the process list (ARCH-083; plan DF's test override), so a test isn't swayed by a
+/// git another program runs.
+pub const ENV_TEST_GIT_RUNNING: &str = "LIL_TEST_GIT_RUNNING";
 
 /// The plan-3 test knobs, all `None` off a test channel.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -79,6 +86,8 @@ struct TestKnobs {
     volume_free: Option<u64>,
     /// `LIL_TEST_JOB_HELD_SECS`; a value that does not parse is `None`.
     job_held_after: Option<Duration>,
+    /// `LIL_TEST_GIT_RUNNING`; a value other than `0` or `1` is `None`.
+    git_running: Option<bool>,
 }
 
 fn test_knobs(channel: &Channel, var: &dyn Fn(&str) -> Option<String>) -> TestKnobs {
@@ -116,6 +125,11 @@ fn test_knobs(channel: &Channel, var: &dyn Fn(&str) -> Option<String>) -> TestKn
         job_held_after: var(ENV_TEST_JOB_HELD_SECS)
             .and_then(|v| v.trim().parse().ok())
             .map(Duration::from_secs),
+        git_running: var(ENV_TEST_GIT_RUNNING).and_then(|v| match v.trim() {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        }),
     }
 }
 
@@ -241,6 +255,10 @@ pub struct CoreConfig {
     /// Test channels only (`LIL_TEST_JOB_HELD_SECS`): the `job_held` detector's time instead of
     /// its 10 minutes, else `None`.
     pub job_held_after: Option<Duration>,
+    /// Test channels of a build that isn't `stable` only (`LIL_TEST_GIT_RUNNING`): whether a
+    /// git process runs, as the `git_lock` detector and its fix read it instead of the process
+    /// list, else `None`.
+    pub git_running: Option<bool>,
     /// Test channels only: the core exits 0 once this process is gone.
     pub test_parent_pid: Option<u32>,
     /// The fail points `LIL_TEST_FAILPOINTS` arms (test channels of non-stable builds only;
@@ -299,6 +317,11 @@ impl CoreConfig {
         let test_tools = matches!(env.channel(), Channel::Test(_));
         let trusted = TrustedDirs::for_env(&env, &current_exe_dir()?);
         let failpoints = FailPoints::from_env(&env, &|name| std::env::var(name).ok())?;
+        // It stands in for a safety check, so like the fail points it counts only on a test
+        // channel of a build that isn't `stable`.
+        let git_running = knobs
+            .git_running
+            .filter(|_| crate::store::failpoints::armed(env.channel(), BUILD_CHANNEL));
         Ok(CoreConfig {
             env,
             clock: Arc::new(SystemClock::new()),
@@ -325,6 +348,7 @@ impl CoreConfig {
             detectors_every: knobs.detectors_every,
             volume_free: knobs.volume_free,
             job_held_after: knobs.job_held_after,
+            git_running,
             test_parent_pid: overrides.parent_pid,
             failpoints,
             probe: Arc::new(SystemProbe),
@@ -417,8 +441,8 @@ mod tests {
     /// `LIL_TEST_FAKE_HW`, `LIL_TEST_CONFIRM_LIFETIME_SECS`, `LIL_TEST_FAKE_SOCKETS`,
     /// `LIL_TEST_STALL_SECS`, `LIL_TEST_DESKTOP_POLL_MS`, `LIL_TEST_THUMB_SLOW_MS`,
     /// `LIL_TEST_INBOX_STABLE_MS`, `LIL_TEST_GIT_VERSIONS`, `LIL_TEST_DETECTORS_EVERY_MS`,
-    /// `LIL_TEST_VOLUME_FREE` and `LIL_TEST_JOB_HELD_SECS` count on test channels only; a
-    /// lifetime that does not parse is ignored.
+    /// `LIL_TEST_VOLUME_FREE`, `LIL_TEST_JOB_HELD_SECS` and `LIL_TEST_GIT_RUNNING` count on
+    /// test channels only; a lifetime that does not parse is ignored.
     #[test] // spec: QA-066, CORE-115
     fn test_knobs_are_read_on_test_channels_only() {
         let set = |name: &str| match name {
@@ -433,6 +457,7 @@ mod tests {
             ENV_TEST_DETECTORS_EVERY_MS => Some("200".to_string()),
             ENV_TEST_VOLUME_FREE => Some("1000".to_string()),
             ENV_TEST_JOB_HELD_SECS => Some("1".to_string()),
+            ENV_TEST_GIT_RUNNING => Some("0".to_string()),
             _ => None,
         };
         let test = Channel::Test("ab12cd34".into());
@@ -450,6 +475,7 @@ mod tests {
                 detectors_every: Some(Duration::from_millis(200)),
                 volume_free: Some(1000),
                 job_held_after: Some(Duration::from_secs(1)),
+                git_running: Some(false),
             }
         );
         let unparsable =

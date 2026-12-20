@@ -20,8 +20,8 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME,
+    HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -181,6 +181,75 @@ fn parent_pid(pid: u32) -> io::Result<Option<u32>> {
         more = unsafe { Process32NextW(raw, &mut entry) }.is_ok();
     }
     Ok(None)
+}
+
+/// Whether a process whose image file name is `name` (such as `git.exe`, compared without
+/// case) runs now, from a Toolhelp snapshot. It fails closed: a walk that fails, ends with any
+/// error but `ERROR_NO_MORE_FILES`, or never meets this process itself (so the snapshot can't
+/// have been read whole) is an `Err`, never "not running".
+pub fn image_running(name: &str) -> io::Result<bool> {
+    // SAFETY: plain call; the snapshot handle is owned by the `OwnedHandle` built from it.
+    let snapshot =
+        unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.map_err(|e| io_error(&e))?;
+    // SAFETY: the snapshot handle is fresh and owned by nothing else.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot.0) };
+    let raw = HANDLE(snapshot.as_raw_handle());
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    scan_processes(name, std::process::id(), |first| {
+        let read = if first {
+            // SAFETY: `entry` is a valid PROCESSENTRY32W with `dwSize` set, as the call
+            // requires.
+            unsafe { Process32FirstW(raw, &mut entry) }
+        } else {
+            // SAFETY: as above.
+            unsafe { Process32NextW(raw, &mut entry) }
+        };
+        match read {
+            Ok(()) => {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                Ok(Some((
+                    entry.th32ProcessID,
+                    OsString::from_wide(&entry.szExeFile[..len]),
+                )))
+            }
+            Err(e) if !first && e.code() == ERROR_NO_MORE_FILES.to_hresult() => Ok(None),
+            Err(e) => Err(io_error(&e)),
+        }
+    })
+}
+
+/// [`image_running`]'s walk over `next`, which gives each process's pid and image name (its
+/// argument: whether this is the first read), `None` at the walk's end, or the error that
+/// stopped it. Found is `Ok(true)` at once; a walk that ends without meeting `own_pid` is an
+/// `Err`.
+fn scan_processes(
+    name: &str,
+    own_pid: u32,
+    mut next: impl FnMut(bool) -> io::Result<Option<(u32, OsString)>>,
+) -> io::Result<bool> {
+    let mut first = true;
+    let mut met_own = false;
+    while let Some((pid, image)) = next(first)? {
+        first = false;
+        if image.to_string_lossy().eq_ignore_ascii_case(name) {
+            return Ok(true);
+        }
+        met_own |= pid == own_pid;
+    }
+    if met_own {
+        Ok(false)
+    } else {
+        Err(io::Error::other(
+            "the process list ended without this process in it, so it wasn't read whole",
+        ))
+    }
 }
 
 pub use crate::sid::TokenTrust;
@@ -1295,6 +1364,50 @@ mod tests {
         let plain = startup_info(None);
         assert_eq!(plain.dwFlags, STARTUPINFOW_FLAGS(0));
         assert_eq!(plain.wShowWindow, 0);
+    }
+
+    /// The `git_lock` detector's "no git runs" (ARCH-083): this test's own image is found by
+    /// name, in any case, and a name no process has is not.
+    #[test] // spec: ARCH-083
+    fn image_running_finds_a_process_by_its_image_name() {
+        let exe = std::env::current_exe().unwrap();
+        let own = exe.file_name().unwrap().to_string_lossy().to_uppercase();
+        assert!(image_running(&own).unwrap(), "{own}");
+        assert!(!image_running("no-such-image-7f3a.exe").unwrap());
+    }
+
+    /// The walk fails closed (ARCH-083): a first read that fails, a later read that fails with
+    /// anything but the list's end, and a list without this process are errors, never "not
+    /// running"; a whole list without the name is `false`, and the name found is `true`.
+    #[test] // spec: ARCH-083
+    fn image_running_fails_closed_on_a_walk_it_cant_trust() {
+        const OWN: u32 = 7;
+        let list = |rows: Vec<io::Result<Option<(u32, &'static str)>>>| {
+            let mut rows = rows.into_iter();
+            move |_first: bool| {
+                rows.next()
+                    .expect("no read past the end")
+                    .map(|row| row.map(|(pid, image)| (pid, OsString::from(image))))
+            }
+        };
+        let denied = || Err(io::Error::from_raw_os_error(5));
+        // The first read fails.
+        assert!(scan_processes("git.exe", OWN, list(vec![denied()])).is_err());
+        // A later read fails with an error other than the list's end.
+        let cut = list(vec![Ok(Some((OWN, "lil-core.exe"))), denied()]);
+        assert!(scan_processes("git.exe", OWN, cut).is_err());
+        // The list ends without this process.
+        let short = list(vec![Ok(Some((1, "system"))), Ok(None)]);
+        assert!(scan_processes("git.exe", OWN, short).is_err());
+        // A whole list.
+        let whole = list(vec![
+            Ok(Some((1, "system"))),
+            Ok(Some((OWN, "lil-core.exe"))),
+            Ok(None),
+        ]);
+        assert!(!scan_processes("git.exe", OWN, whole).unwrap());
+        let git = list(vec![Ok(Some((1, "system"))), Ok(Some((9, "GIT.EXE")))]);
+        assert!(scan_processes("git.exe", OWN, git).unwrap());
     }
 
     /// Set by `terminate_self_ends_the_process_with_its_code` for the child run only.

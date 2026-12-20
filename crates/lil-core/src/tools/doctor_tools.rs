@@ -393,6 +393,18 @@ impl DoctorChecks {
         self.hub.default_id()
     }
 
+    /// The folder of workspace `id`, open now or the default one, as a fix's confirmation
+    /// names it; `None` when it is neither.
+    pub fn folder_of(&self, id: &str) -> Option<std::path::PathBuf> {
+        self.hub
+            .opened()
+            .into_iter()
+            .map(|w| w.ws.clone())
+            .chain(self.hub.default_ref())
+            .find(|w| w.id == id)
+            .map(|w| w.path)
+    }
+
     /// The default workspace, open; else check `id`'s `skipped` result saying why.
     async fn default_open(&self, id: &str) -> Result<Arc<OpenWorkspace>, DoctorCheck> {
         let Some(ws) = self.hub.default_ref() else {

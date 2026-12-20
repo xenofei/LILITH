@@ -131,6 +131,12 @@ place = "process:lil-image"
 fixture = "log_capped_today"
 detector = "log_capped"
 
+[[mode]]
+code = "git.lock_stale"
+place = "workspace:{workspace}"
+fixture = "stale_git_lock"
+detector = "git_lock"
+
 # An app's background failures (Appendix M "App reports"): the core's half, an app's report of
 # each; `lil_qt`'s test of each code forces the failure in the app and checks the report. The
 # test app sends the image app's reports, so their process is its own, `lil-test`.

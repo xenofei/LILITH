@@ -2,14 +2,14 @@
 //! with an id, the code it raises, its interval and its run ([`Detector`]).
 //!
 //! - **The detectors** ([`registry`]): `disk_filling` ([`disk`]), `job_held` ([`queue`]),
-//!   `engine_exited` ([`engine`]), `telemetry_memory_only` ([`telemetry`]) and `log_capped`
-//!   ([`logs`]), at the thresholds of Appendix M's Values. `frozen_interface` runs in the app
-//!   (App reports), and the core records its heartbeat; `git_lock` (ARCH-083's stale lock)
-//!   comes with its own task of plan DF.
+//!   `engine_exited` ([`engine`]), `telemetry_memory_only` ([`telemetry`]), `log_capped`
+//!   ([`logs`]) and `git_lock` ([`git_lock`], ARCH-083's stale lock), at the thresholds of
+//!   Appendix M's Values. `frozen_interface` runs in the app (App reports), and the core
+//!   records its heartbeat.
 //! - **They only report** (QA-109): a run is handed reads alone ([`DetectorSources`], the
 //!   diagnostics' own sources), holds no tool and no registry, and so can call no tool; what it
 //!   reads (a volume's free space, the queue, the engine's exit, the telemetry's store, the
-//!   log files) it only reads.
+//!   log files, a git lock's age and whether it is held, whether git runs) it only reads.
 //! - **A run** ([`Diagnostics::run_detector`]): one detector at a time, each inside an `internal`
 //!   span (its 10 s budget), as a check's run is. What it saw is a list of subjects ([`Seen`]),
 //!   each a fault, healthy or unread, at a place and with a key of its own (a volume, a job id,
@@ -39,6 +39,7 @@
 
 mod disk;
 mod engine;
+pub(super) mod git_lock;
 mod logs;
 mod queue;
 mod telemetry;
@@ -62,6 +63,7 @@ use super::findings::claimed_entry;
 use super::store::{HeartbeatRow, Row, ms};
 use super::{Component, Diagnostics, Place, lock};
 use crate::events::{Op, Reporter};
+use crate::store::GitGate;
 
 /// How often each of the core's detectors runs (Appendix M "Values").
 pub const DETECTOR_INTERVAL: Duration = Duration::from_secs(60);
@@ -119,7 +121,7 @@ impl std::fmt::Debug for Detector {
 }
 
 /// The core's detectors (module docs).
-const REGISTRY: [Detector; 5] = [
+const REGISTRY: [Detector; 6] = [
     detector("disk_filling", &codes::DISK_FILLING, disk::run),
     detector("job_held", &codes::JOB_HELD, queue::run),
     detector("engine_exited", &codes::ENGINE_EXITED, engine::run),
@@ -129,6 +131,7 @@ const REGISTRY: [Detector; 5] = [
         telemetry::run,
     ),
     detector("log_capped", &codes::LOG_CAPPED, logs::run),
+    detector("git_lock", &codes::GIT_LOCK_STALE, git_lock::run),
 ];
 
 const fn detector(id: &'static str, code: &'static CodeSpec, run: DetectorFn) -> Detector {
@@ -159,6 +162,27 @@ pub type ReadVolume = Arc<dyn Fn(&Path) -> Result<VolumeRead, String> + Send + S
 /// The queued jobs held now by a lane's pause or a restart, each with when its hold began (Unix
 /// seconds; `Jobs::held_jobs`).
 pub type HeldJobs = Arc<dyn Fn() -> Vec<(String, i64)> + Send + Sync>;
+
+/// One open workspace's git lock, as `git_lock` and the fix "Remove the stale lock" read it.
+#[derive(Debug, Clone)]
+pub struct WorkspaceGit {
+    /// The workspace's id: the finding's place.
+    pub id: String,
+    /// The workspace folder, which the fix's confirmation names with the workspace's name.
+    pub root: PathBuf,
+    pub gate: Arc<GitGate>,
+}
+
+/// The open workspaces' git locks.
+pub type GitLocks = Arc<dyn Fn() -> Vec<WorkspaceGit> + Send + Sync>;
+/// Whether a git process runs now (`Err`: why that can't be told).
+pub type GitRunning = Arc<dyn Fn() -> Result<bool, String> + Send + Sync>;
+
+/// Whether a git process (`git.exe`) runs now on this PC, from the process list; a list that
+/// can't be read whole is an `Err`, never "no". Read only.
+pub fn git_running() -> Result<bool, String> {
+    lil_platform::process::image_running("git.exe").map_err(|e| e.to_string())
+}
 
 /// The place subject of every network share: `volume:network` (Appendix M "Detectors").
 pub const NETWORK_VOLUME: &str = "network";
@@ -206,6 +230,10 @@ pub struct DetectorSources {
     /// How long a held job waits before it is a finding: [`JOB_HELD_AFTER`], or a test
     /// channel's `LIL_TEST_JOB_HELD_SECS`.
     pub job_held_after: Duration,
+    /// The open workspaces' git gates (`git_lock`).
+    pub git_locks: GitLocks,
+    /// Whether git runs now: [`git_running`], or a test channel's `LIL_TEST_GIT_RUNNING`.
+    pub git_running: GitRunning,
 }
 
 impl Default for DetectorSources {
@@ -215,6 +243,8 @@ impl Default for DetectorSources {
             volume: Arc::new(read_volume),
             held_jobs: Arc::new(Vec::new),
             job_held_after: JOB_HELD_AFTER,
+            git_locks: Arc::new(Vec::new),
+            git_running: Arc::new(git_running),
         }
     }
 }
@@ -282,8 +312,9 @@ impl Diagnostics {
         debug_assert!(set, "Diagnostics::set_detectors called twice");
     }
 
-    /// The detectors' sources, once set.
-    fn detector_sources(&self) -> Option<&DetectorSources> {
+    /// The detectors' sources, once set (the fix "Remove the stale lock" reads the git locks
+    /// through them too).
+    pub(super) fn detector_sources(&self) -> Option<&DetectorSources> {
         self.detectors.set.get().map(|d| &d.sources)
     }
 

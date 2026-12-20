@@ -16,7 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use lil_core::config::{ENV_TEST_DETECTORS_EVERY_MS, ENV_TEST_JOB_HELD_SECS, ENV_TEST_VOLUME_FREE};
+use lil_core::config::{
+    ENV_TEST_DETECTORS_EVERY_MS, ENV_TEST_GIT_RUNNING, ENV_TEST_JOB_HELD_SECS, ENV_TEST_VOLUME_FREE,
+};
 use lil_core::diagnostics::STORE_FILE;
 use lil_core::diagnostics::detectors::registry;
 use lil_core::store::failpoints::{self, FailPoints};
@@ -243,6 +245,13 @@ const FIXTURES: &[Fixture] = &[
         fail_point: None,
         knobs: &[],
     },
+    Fixture {
+        name: "stale_git_lock",
+        before_start: nothing_before_start,
+        after_fence: Some(git_left_its_lock),
+        fail_point: None,
+        knobs: &[(ENV_TEST_GIT_RUNNING, "0")],
+    },
 ];
 
 /// How long a fixture waits for the core to meet its fault.
@@ -272,6 +281,22 @@ fn git_takes_and_drops_its_lock(_env: &TestEnv, ws: &Path, pipe: &mut RawPipe) {
     pipe.fence(ws);
     ops.finish();
     until_a_finding(pipe, "the rescan after git");
+}
+
+/// A git that crashed left `index.lock` behind 2 minutes ago, after the fence (a lock there at
+/// the open would hold the open's writes back); no process holds it, and with no git running
+/// (the knob, so a git another program runs doesn't sway the run), the next `git_lock` run
+/// reports it. A fake lock in the run's copy of the workspace, never a real repository's.
+#[allow(clippy::disallowed_methods)] // it only sets the fake lock's time
+fn git_left_its_lock(_env: &TestEnv, ws: &Path, pipe: &mut RawPipe) {
+    let lock = ws.join(".git").join("index.lock");
+    write_file(&lock, b"");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&lock)
+        .and_then(|f| f.set_modified(std::time::SystemTime::now() - Duration::from_secs(120)))
+        .unwrap_or_else(|e| panic!("{}'s time can't be set: {e}", lock.display()));
+    until_a_finding(pipe, "the stale git lock");
 }
 
 /// The owned ComfyUI's folder.

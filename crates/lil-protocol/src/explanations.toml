@@ -546,9 +546,9 @@ matters = "What you asked for didn't appear."
 todo = "Try again from where you started it. If it fails again, restart the app."
 
 ["git.lock_stale"]
-happened = "Git's lock on the workspace's repository is still there, but no Git program has worked on it for over a minute."
+happened = "Git's lock on the workspace's repository is over a minute old, no program is using it, and no Git program is working on this PC."
 matters = "The suite waits for Git while the lock is there, so your changes can't be saved."
-todo = "Choose Remove the stale lock; it first makes sure no Git program is running, and asks you before it removes the lock."
+todo = "Make sure no Git is working on this repository from another PC or a Linux environment. Then choose Remove the stale lock; it looks at this PC again and asks first."
 
 ["store.orphan"]
 happened = "The suite found an orphan: output files on disk that no asset lists, probably left by a crash while they were being saved."

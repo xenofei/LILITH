@@ -1,13 +1,15 @@
 //! The core's detectors (QA-109; Appendix M "Detectors"): each one's fault, forced, is a finding
 //! of its code at its place, and its next healthy run verifies that finding, with or without a
 //! claim, as a check's pass does (QA-114), while a healthy run of another subject (another
-//! volume, another process's log) leaves it open. Each run keeps its heartbeat. The registry, with the app's detector and the one still to come, is
-//! `lil_protocol::DETECTORS`. Detectors only read: no tool is called during any run, and what
-//! they read is left as it was.
+//! volume, another process's log) leaves it open. Each run keeps its heartbeat. The registry,
+//! with the app's detector, is `lil_protocol::DETECTORS`. Detectors only read: no tool is called
+//! during any run, and what they read is left as it was.
 //!
-//! The disk and telemetry detectors run on a `Diagnostics` of their own, with the volume read
-//! the test gives; the others in an in-process core with the fake clock, whose detectors don't
-//! run by themselves (no `LIL_TEST_DETECTORS_EVERY_MS`), so each test runs them.
+//! The disk, telemetry and git lock detectors run on a `Diagnostics` of their own, with the
+//! volume read, the git lock and whether git runs that the test gives (a fake `index.lock` in a
+//! temporary folder, never a real repository's); the others in an in-process core with the fake
+//! clock, whose detectors don't run by themselves (no `LIL_TEST_DETECTORS_EVERY_MS`), so each
+//! test runs them.
 //!
 //! Durations are failure deadlines (QA-031).
 
@@ -16,17 +18,18 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use lil_core::diagnostics::detectors::{
     APP_DETECTORS, DETECTOR_INTERVAL, DISK_LOW_BYTES, RATE_WINDOW, VOLUME_READ_TIMEOUT, VolumeRead,
-    registry,
+    WorkspaceGit, registry,
 };
 use lil_core::diagnostics::{
     DetectorSources, Diagnostics, DiagnosticsSources, Finding, STORE_FILE, State, Store,
 };
 use lil_core::events::EventBus;
 use lil_core::jobs::{Lane, PauseReason};
+use lil_core::store::GitGate;
 use lil_core::telemetry::{HwSources, PowerSettings, Telemetry, TickMode};
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
 use lil_platform::Clock;
@@ -211,14 +214,12 @@ fn log_lines(capped: bool) -> Vec<u8> {
 // The registry.
 // ---------------------------------------------------------------------------------------------
 
-/// The registry's ids, the app's detector's and the git lock's are `lil_protocol::DETECTORS`;
-/// each registered detector runs every [`DETECTOR_INTERVAL`] and raises a code of its own.
-#[test] // spec: QA-109
+/// The registry's ids, with the app's detector's, are `lil_protocol::DETECTORS`; each
+/// registered detector runs every [`DETECTOR_INTERVAL`] and raises a code of its own.
+#[test] // spec: QA-109, ARCH-083
 fn the_registry_with_the_apps_and_the_git_lock_is_the_protocols_list() {
     let registered: Vec<&str> = registry().iter().map(|d| d.id).collect();
-    // `git_lock` (ARCH-083's stale lock) is not registered yet: its own task of plan DF adds
-    // it, and takes it out of this list.
-    let not_yet = ["git_lock"];
+    assert!(registered.contains(&"git_lock"), "{registered:?}");
     let mut all: BTreeSet<&str> = registered.iter().copied().collect();
     assert_eq!(
         all.len(),
@@ -226,13 +227,12 @@ fn the_registry_with_the_apps_and_the_git_lock_is_the_protocols_list() {
         "ids are unique: {registered:?}"
     );
     all.extend(APP_DETECTORS);
-    all.extend(not_yet);
     let protocol: BTreeSet<&str> = lil_protocol::diagnostics_ids::DETECTORS
         .iter()
         .copied()
         .collect();
     assert_eq!(all, protocol);
-    for id in APP_DETECTORS.iter().chain(&not_yet) {
+    for id in &APP_DETECTORS {
         assert!(!registered.contains(id), "{id} isn't the core's to run");
     }
     let codes: BTreeSet<&str> = registry().iter().map(|d| d.code.code).collect();
@@ -819,6 +819,196 @@ fn log_at_cap_is_a_finding() {
     assert!(block(d.run_detector("log_capped")));
     let (healthy, _, _) = the_finding(&d, codes::LOG_CAPPED.code, place);
     assert_eq!(healthy.state, State::VerifiedFixed, "{healthy:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// git_lock.
+// ---------------------------------------------------------------------------------------------
+
+/// The workspace id of the git lock tests' workspace.
+const WS_ID: &str = "0123456789abcdef";
+
+/// A workspace folder whose git folder holds a fake `index.lock`, last written `ago` ago, and
+/// a `HEAD`; never a real repository. Its lock and its gate.
+fn fake_lock(env: &TestEnv, ago: Duration) -> (PathBuf, Arc<GitGate>) {
+    let root = env.root().join("ws-git");
+    write_file(&root.join(".git").join("HEAD"), b"ref: refs/heads/main\n");
+    let lock = root.join(".git").join("index.lock");
+    write_file(&lock, b"DIRC");
+    written_ago(&lock, ago);
+    (lock, Arc::new(GitGate::new(&root)))
+}
+
+/// Sets `path`'s last write to `ago` before now.
+#[allow(clippy::disallowed_methods)] // it only sets a test file's time
+fn written_ago(path: &Path, ago: Duration) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - ago)
+        .unwrap();
+}
+
+/// Holds `path` open, as git does while it works.
+fn hold(path: &Path) -> std::fs::File {
+    std::fs::File::open(path).unwrap()
+}
+
+/// Git doesn't run.
+const NO_GIT: u8 = 0;
+/// Git runs.
+const GIT_RUNS: u8 = 1;
+/// The running processes can't be read.
+const GIT_UNKNOWN: u8 = 2;
+
+/// Detector sources whose one open workspace is `gate`'s (at `root`), git running as `git` says
+/// ([`NO_GIT`], [`GIT_RUNS`], [`GIT_UNKNOWN`]).
+fn git_sources(root: &Path, gate: &Arc<GitGate>, git: &Arc<AtomicU8>) -> DetectorSources {
+    let (root, gate, git) = (root.to_path_buf(), gate.clone(), git.clone());
+    DetectorSources {
+        git_locks: Arc::new(move || {
+            vec![WorkspaceGit {
+                id: WS_ID.to_string(),
+                root: root.clone(),
+                gate: gate.clone(),
+            }]
+        }),
+        git_running: Arc::new(move || match git.load(Ordering::SeqCst) {
+            NO_GIT => Ok(false),
+            GIT_RUNS => Ok(true),
+            _ => Err("the process list was cut short".to_string()),
+        }),
+        ..DetectorSources::default()
+    }
+}
+
+/// A `Diagnostics` running `git_lock` over a fake lock written `ago` ago; its lock and whether
+/// git runs.
+fn git_lock_diagnostics(
+    env: &TestEnv,
+    clock: &Arc<FakeClock>,
+    ago: Duration,
+) -> (Arc<Diagnostics>, PathBuf, Arc<AtomicU8>) {
+    let (lock, gate) = fake_lock(env, ago);
+    let git = Arc::new(AtomicU8::new(NO_GIT));
+    let d = diagnostics(
+        env,
+        clock,
+        DiagnosticsSources::default(),
+        git_sources(&env.root().join("ws-git"), &gate, &git),
+    );
+    (d, lock, git)
+}
+
+/// The place of the git lock tests' findings.
+fn ws_place() -> String {
+    format!("workspace:{WS_ID}")
+}
+
+/// ARCH-083: an `index.lock` last written more than 60 s ago that no process holds, while no git
+/// runs, is a finding at its workspace naming the lock and its age; one written within the 60 s
+/// is none. The detector never removes or changes the lock, and once the lock is gone (you
+/// removed it) its next run verifies the finding.
+#[test] // spec: ARCH-083, QA-109, QA-114
+#[allow(clippy::disallowed_methods)] // it removes the test's fake lock, as you would
+fn lock_older_than_60s_unheld_with_no_git_is_a_finding() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, lock, _git) = git_lock_diagnostics(&env, &clock, Duration::from_secs(30));
+    assert!(block(d.run_detector("git_lock")));
+    assert!(
+        findings_of(&d, codes::GIT_LOCK_STALE.code).is_empty(),
+        "30 s"
+    );
+
+    written_ago(&lock, Duration::from_secs(120));
+    let written = std::fs::metadata(&lock).unwrap().modified().unwrap();
+    for _ in 0..5 {
+        assert!(block(d.run_detector("git_lock")));
+        clock.advance(DETECTOR_INTERVAL);
+    }
+    let (finding, message, data) = the_finding(&d, codes::GIT_LOCK_STALE.code, &ws_place());
+    assert_eq!((finding.state, finding.occurrences), (State::New, 1));
+    assert!(message.contains(r".git\index.lock"), "{message}");
+    assert!(
+        message.contains("no process holds it and no git runs"),
+        "{message}"
+    );
+    assert_eq!(data["lock"], r".git\index.lock", "{data}");
+    let age = data["age_s"].as_u64().unwrap();
+    assert!((120..180).contains(&age), "{data}");
+    assert!(
+        message.contains(&format!("last written {age} s ago")),
+        "{message}"
+    );
+    // Only read: the lock is as it was.
+    assert_eq!(std::fs::read(&lock).unwrap(), b"DIRC");
+    assert_eq!(
+        std::fs::metadata(&lock).unwrap().modified().unwrap(),
+        written
+    );
+    let beat = d
+        .detector_heartbeats()
+        .into_iter()
+        .find(|b| b.id == "git_lock")
+        .unwrap();
+    assert!(beat.last_run_ms.is_some(), "{beat:?}");
+
+    std::fs::remove_file(&lock).unwrap();
+    assert!(block(d.run_detector("git_lock")));
+    let (gone, _, _) = the_finding(&d, codes::GIT_LOCK_STALE.code, &ws_place());
+    assert_eq!(gone.state, State::VerifiedFixed, "{gone:?}");
+}
+
+/// ARCH-083: a stale-aged lock a process holds open is no finding (git may be working), and
+/// neither verifies an open finding nor adds to it; let go, it is the same finding.
+#[test] // spec: ARCH-083, QA-109
+fn held_lock_is_not() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, lock, _git) = git_lock_diagnostics(&env, &clock, Duration::from_secs(120));
+    let held = hold(&lock);
+    assert!(block(d.run_detector("git_lock")));
+    assert!(findings_of(&d, codes::GIT_LOCK_STALE.code).is_empty());
+    drop(held);
+    assert!(block(d.run_detector("git_lock")));
+    the_finding(&d, codes::GIT_LOCK_STALE.code, &ws_place());
+
+    let held = hold(&lock);
+    assert!(block(d.run_detector("git_lock")));
+    let (open, _, _) = the_finding(&d, codes::GIT_LOCK_STALE.code, &ws_place());
+    assert_eq!((open.state, open.occurrences), (State::New, 1), "{open:?}");
+    drop(held);
+    assert!(block(d.run_detector("git_lock")));
+    let (again, _, _) = the_finding(&d, codes::GIT_LOCK_STALE.code, &ws_place());
+    assert_eq!(again.occurrences, 1, "the same fault, no new occurrence");
+    assert!(lock.exists());
+}
+
+/// ARCH-083: a stale-aged, unheld lock while a git process runs, or while the running
+/// processes can't be read, is no finding, and neither verifies an open finding nor adds to it.
+#[test] // spec: ARCH-083, QA-109
+fn lock_with_git_running_is_not() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, lock, git) = git_lock_diagnostics(&env, &clock, Duration::from_secs(120));
+    for not_known in [GIT_RUNS, GIT_UNKNOWN] {
+        git.store(not_known, Ordering::SeqCst);
+        assert!(block(d.run_detector("git_lock")));
+        assert!(findings_of(&d, codes::GIT_LOCK_STALE.code).is_empty());
+    }
+    git.store(NO_GIT, Ordering::SeqCst);
+    assert!(block(d.run_detector("git_lock")));
+    the_finding(&d, codes::GIT_LOCK_STALE.code, &ws_place());
+
+    for not_known in [GIT_RUNS, GIT_UNKNOWN] {
+        git.store(not_known, Ordering::SeqCst);
+        assert!(block(d.run_detector("git_lock")));
+        let (open, _, _) = the_finding(&d, codes::GIT_LOCK_STALE.code, &ws_place());
+        assert_eq!((open.state, open.occurrences), (State::New, 1), "{open:?}");
+    }
+    assert!(lock.exists());
 }
 
 // ---------------------------------------------------------------------------------------------

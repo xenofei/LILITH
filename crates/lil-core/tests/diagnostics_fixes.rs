@@ -3,33 +3,36 @@
 //! the confirmations built directly (an app "connects" by `UiPresence::opened` and answers
 //! through `Confirm::answer`), and the fix tools through a real test-channel core.
 //!
-//! The fix whose work is plan DF Task 28's is pinned as "not built yet"; the tests that need a
-//! fix that can be undone, or one that deletes, give `orphan_put_back` and `orphan_trash` a test
-//! work of their own (`Fixes::with_work`), with Appendix M's label, asking and undo (their own
-//! work is `tests/orphans.rs`'s). Wall-clock durations are failure deadlines only (QA-031).
+//! The tests that need a fix that can be undone, or one that deletes, give `orphan_put_back` and
+//! `orphan_trash` a test work of their own (`Fixes::with_work`), with Appendix M's label, asking
+//! and undo (their own work is `tests/orphans.rs`'s); a fix not built yet is pinned with
+//! `NotBuilt` the same way. `remove_stale_lock` runs its own work on a fake `index.lock` in a
+//! temporary folder, never a real repository's. Wall-clock durations are failure deadlines only
+//! (QA-031).
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::future::BoxFuture;
 use lil_core::confirm::{Confirm, ListState, McpConfirmation, NoNotificationPath, UiPresence};
 use lil_core::desktop::DesktopSettingsStore;
 use lil_core::diagnostics::checks::{CheckFuture, CheckRun, Runs};
+use lil_core::diagnostics::detectors::{WorkspaceGit, registry as detectors};
 use lil_core::diagnostics::fixes::{build_claims, claims_of};
 use lil_core::diagnostics::store::ms;
 use lil_core::diagnostics::{
-    Check, CheckSources, CheckState, Component, CoreRestart, DIAGNOSTICS_TOPIC, Diagnostics,
-    DiagnosticsSources, Finding, FixAnswer, FixResult, FixWork, Fixes, GOOD_RUNS, Place, Ran,
-    Refused, STORE_FILE, State, Store,
+    Check, CheckSources, CheckState, Component, CoreRestart, DIAGNOSTICS_TOPIC, DetectorSources,
+    Diagnostics, DiagnosticsSources, Finding, FixAnswer, FixResult, FixWork, Fixes, GOOD_RUNS,
+    NotBuilt, Place, Ran, Refused, STORE_FILE, State, Store,
 };
 use lil_core::events::{CORE_PROCESS, EventBus, Op, Reporter};
 use lil_core::index::{Index, Scope};
 use lil_core::interchange::load_registrations;
 use lil_core::session::Session;
 use lil_core::state::{StateDb, StateRegistry, StateScope};
-use lil_core::store::FailPoints;
+use lil_core::store::{FailPoints, GitGate};
 use lil_core::telemetry::PowerSettings;
 use lil_platform::desktop_fake::FakeDesktop;
 use lil_platform::fs::SystemProbe;
@@ -182,6 +185,11 @@ fn diagnostics(env: &TestEnv, clock: &Arc<FakeClock>) -> (Arc<Diagnostics>, Arc<
 /// Diagnostics with the registry's fixes, `orphan_put_back`, `orphan_trash` and `pre_commit`
 /// doing test work when `test_works`, asking through confirmations an app can answer.
 fn fixture(test_works: bool) -> Fx {
+    fixture_with(test_works, |fixes| fixes)
+}
+
+/// [`fixture`], its fixes changed by `edit` before they are set.
+fn fixture_with(test_works: bool, edit: impl FnOnce(Fixes) -> Fixes) -> Fx {
     let env = TestEnv::new();
     let clock = FakeClock::new();
     let (d, bus) = diagnostics(&env, &clock);
@@ -214,7 +222,7 @@ fn fixture(test_works: bool) -> Fx {
             .with_work(FixId::OrphanTrash, Arc::new(Trash(did.clone())))
             .with_work(FixId::PreCommit, Arc::new(Install(did.clone())));
     }
-    d.set_fixes(fixes);
+    d.set_fixes(edit(fixes));
     Fx {
         d,
         confirm,
@@ -434,7 +442,7 @@ async fn a_fix_that_deletes_asks_first() {
         pending[0].arguments["will"]
             .as_str()
             .unwrap()
-            .starts_with("Move the orphan to the trash for finding"),
+            .starts_with("Move the orphan to the trash."),
         "{:?}",
         pending[0].arguments
     );
@@ -484,7 +492,7 @@ async fn a_fix_that_cant_be_undone_asks_first() {
     let asked = fx.asked(&app(), &id, "restart_core").await;
     let pending = fx.confirm.list(ListState::Pending, 50).await.unwrap();
     let will = pending[0].arguments["will"].as_str().unwrap().to_string();
-    assert!(will.starts_with("Restart the core for finding"), "{will}");
+    assert!(will.starts_with("Restart the core."), "{will}");
     assert!(
         will.ends_with(
             "What the core is running is interrupted and not run again: running job number 1."
@@ -1598,17 +1606,19 @@ async fn an_undo_takes_back_only_its_own_runs_claim() {
     assert_eq!((finding.state, finding.claim), (State::Snoozed, None));
 }
 
-/// QA-112: a fix that can't run changes nothing: one another task builds says so, one that isn't
+/// QA-112: a fix that can't run changes nothing: one a later task builds says so, one that isn't
 /// the finding's is refused, and a closed finding is fixed by none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-112
 async fn fixes_that_cant_run_change_nothing() {
-    let fx = fixture(false);
+    let fx = fixture_with(false, |fixes| {
+        fixes.with_work(FixId::RemoveStaleLock, Arc::new(NotBuilt("a later task")))
+    });
     let lock = fx.open(
         &codes::GIT_LOCK_STALE,
         &Place::new(Component::Workspace, WS),
     );
     let orphan = fx.open(&codes::STORE_ORPHAN, &orphan_place());
-    for (id, fix, task) in [(&lock, "remove_stale_lock", "plan DF Task 28")] {
+    for (id, fix, task) in [(&lock, "remove_stale_lock", "a later task")] {
         let refused = fx.fix(&app(), id, fix).await.unwrap_err();
         assert_eq!(refused.code, "diagnostics.fix_failed", "{fix}: {refused:?}");
         assert!(
@@ -1641,6 +1651,426 @@ async fn fixes_that_cant_run_change_nothing() {
     assert_eq!(
         closed.code, "diagnostics.fix_failed",
         "not built comes first"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// remove_stale_lock (ARCH-083).
+// ---------------------------------------------------------------------------------------------
+
+/// Git doesn't run.
+const NO_GIT: u8 = 0;
+/// Git runs.
+const GIT_RUNS: u8 = 1;
+/// Git doesn't run at the next read, and runs from then on: it starts meanwhile.
+const GIT_STARTS: u8 = 2;
+/// The running processes can't be read.
+const GIT_UNKNOWN: u8 = 3;
+
+/// The name of the git lock tests' workspace, as its `lilith.yaml` gives it.
+const GIT_WS_NAME: &str = "Lock test workspace";
+
+/// The git lock tests' workspace folder.
+fn git_ws_root(env: &TestEnv) -> PathBuf {
+    env.root().join("ws-git")
+}
+
+/// A workspace folder named [`GIT_WS_NAME`] whose git folder holds a fake `index.lock` last
+/// written 2 minutes ago, beside git's `HEAD` and `index`; never a real repository. Its git
+/// folder and its gate.
+fn fake_lock(env: &TestEnv) -> (PathBuf, Arc<GitGate>) {
+    let root = git_ws_root(env);
+    write_file(
+        &root.join("lilith.yaml"),
+        format!("name: {GIT_WS_NAME}\n").as_bytes(),
+    );
+    let git = root.join(".git");
+    write_file(&git.join("HEAD"), b"ref: refs/heads/main\n");
+    write_file(&git.join("index"), b"DIRC index");
+    write_file(&git.join("index.lock"), b"DIRC lock");
+    written_ago(&git.join("index.lock"), Duration::from_secs(120));
+    (git, Arc::new(GitGate::new(&root)))
+}
+
+/// Sets `path`'s last write to `ago` before now.
+#[allow(clippy::disallowed_methods)] // it only sets a test file's time
+fn written_ago(path: &Path, ago: Duration) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - ago)
+        .unwrap();
+}
+
+/// Gives `fx` the detectors over `gate`'s lock at workspace [`WS`], git running as `git` says
+/// ([`NO_GIT`], [`GIT_RUNS`], [`GIT_STARTS`], [`GIT_UNKNOWN`]); runs `git_lock` once and gives
+/// the stale lock's finding.
+async fn stale_lock_finding(fx: &Fx, gate: &Arc<GitGate>, git: &Arc<AtomicU8>) -> String {
+    let (root, gate, reads) = (git_ws_root(&fx.env), gate.clone(), git.clone());
+    fx.d.set_detectors(
+        detectors(),
+        DetectorSources {
+            git_locks: Arc::new(move || {
+                vec![WorkspaceGit {
+                    id: WS.to_string(),
+                    root: root.clone(),
+                    gate: gate.clone(),
+                }]
+            }),
+            git_running: Arc::new(move || match reads.load(Ordering::SeqCst) {
+                NO_GIT => Ok(false),
+                GIT_STARTS => {
+                    reads.store(GIT_RUNS, Ordering::SeqCst);
+                    Ok(false)
+                }
+                GIT_UNKNOWN => Err("the process list was cut short".to_string()),
+                _ => Ok(true),
+            }),
+            ..DetectorSources::default()
+        },
+    );
+    assert!(fx.d.run_detector("git_lock").await);
+    fx.finding(&lil_core::diagnostics::finding_id(
+        codes::GIT_LOCK_STALE.code,
+        &Place::new(Component::Workspace, WS),
+    ))
+}
+
+/// Waits until finding `id` has `n` fix runs, and gives the newest.
+async fn nth_run(fx: &Fx, id: &str, n: usize) -> lil_core::diagnostics::FixRun {
+    wait_for("the fix ran", || fx.detail(id).1.len() == n).await;
+    fx.detail(id).1.pop().unwrap()
+}
+
+/// ARCH-083, QA-112: "Remove the stale lock" asks first, naming the workspace by its name and
+/// folder, the lock, its age, what was checked and what can't be seen from this PC, and that it
+/// can't be undone, and removes nothing while it waits. On your approval it checks again: a
+/// process that opened the lock meanwhile fails the run, and the lock stays. Asked and approved
+/// again, it removes `index.lock` and nothing else of the git folder; the run is done, claims
+/// the finding, can't be undone, and `git_lock`'s next run verifies the finding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-083, QA-112, QA-114
+async fn fix_asks_rechecks_and_removes_only_the_lock() {
+    let fx = fixture(false);
+    let (git_dir, gate) = fake_lock(&fx.env);
+    let lock = git_dir.join("index.lock");
+    let git = Arc::new(AtomicU8::new(NO_GIT));
+    let id = stale_lock_finding(&fx, &gate, &git).await;
+
+    let first = fx.asked(&app(), &id, "remove_stale_lock").await;
+    let pending = fx.confirm.list(ListState::Pending, 50).await.unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    let will = pending[0].arguments["will"].as_str().unwrap();
+    assert!(
+        will.starts_with("Remove the stale lock. It deletes the Git lock file"),
+        "{will}"
+    );
+    let root = git_ws_root(&fx.env);
+    let names = format!(
+        "It deletes the Git lock file {} of the workspace \"{GIT_WS_NAME}\" in the folder {}, \
+         and nothing else.",
+        r".git\index.lock",
+        root.display()
+    );
+    assert!(will.contains(&names), "{will}");
+    assert!(
+        will.contains(
+            "On this PC, no Git program is running and no program has the lock open. Git \
+             working elsewhere can't be seen from here: on another PC through a shared folder, \
+             or in a Linux environment on this PC. Remove the lock only if you know no Git is \
+             working on this repository."
+        ),
+        "{will}"
+    );
+    let age: u64 = will
+        .split("last written ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no age: {will}"));
+    assert!((120..180).contains(&age), "{will}");
+    assert!(will.contains("can't be put back"), "{will}");
+    assert!(lock.exists(), "nothing is removed while it waits");
+
+    // A process opens the lock before you approve: the run checks again and removes nothing.
+    let held = std::fs::File::open(&lock).unwrap();
+    fx.answer(&first, Answer::Approve).await;
+    let failed = nth_run(&fx, &id, 1).await;
+    assert_eq!((failed.result, failed.undo), (FixResult::Failed, None));
+    assert!(lock.exists());
+    let (finding, _) = fx.detail(&id);
+    assert!(finding.claim.is_none(), "{finding:?}");
+    drop(held);
+
+    let second = fx.asked(&app(), &id, "remove_stale_lock").await;
+    fx.answer(&second, Answer::Approve).await;
+    let done = nth_run(&fx, &id, 2).await;
+    assert_eq!((done.result, done.undo), (FixResult::Done, None));
+    assert!(!lock.exists(), "the lock is removed");
+    assert_eq!(std::fs::read(git_dir.join("index")).unwrap(), b"DIRC index");
+    assert_eq!(
+        std::fs::read(git_dir.join("HEAD")).unwrap(),
+        b"ref: refs/heads/main\n"
+    );
+    let mut left: Vec<String> = std::fs::read_dir(&git_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["HEAD", "index"], "only the lock went");
+    let (finding, _) = fx.detail(&id);
+    assert_eq!(finding.state, State::Verifying);
+    assert_eq!(finding.claim.as_ref().unwrap()["fix"], "remove_stale_lock");
+    let undo = fx.d.undo(&done.id, "t_undo").await.unwrap_err();
+    assert_eq!(undo.code, "params.invalid", "{undo:?}");
+    let results: Vec<Value> = fx
+        .events("fix_ran")
+        .iter()
+        .map(|e| e["result"].clone())
+        .collect();
+    assert_eq!(results, [json!("failed"), json!("done")]);
+
+    assert!(fx.d.run_detector("git_lock").await);
+    assert_eq!(fx.detail(&id).0.state, State::VerifiedFixed);
+}
+
+/// ARCH-083: a git that started after you were asked fails the approved run, and so does one
+/// that starts between the fix's look and its delete; the lock stays, and the finding stays
+/// open and unclaimed. A git running when you press the button, or running processes that
+/// can't be read then, asks nothing; running processes that can't be read at the run fail it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-083, QA-112
+async fn fix_refuses_when_git_started_meanwhile() {
+    let fx = fixture(false);
+    let (git_dir, gate) = fake_lock(&fx.env);
+    let lock = git_dir.join("index.lock");
+    let git = Arc::new(AtomicU8::new(NO_GIT));
+    let id = stale_lock_finding(&fx, &gate, &git).await;
+
+    // Git starts while the confirmation waits.
+    let asked = fx.asked(&app(), &id, "remove_stale_lock").await;
+    git.store(GIT_RUNS, Ordering::SeqCst);
+    fx.answer(&asked, Answer::Approve).await;
+    let run = nth_run(&fx, &id, 1).await;
+    assert_eq!(run.result, FixResult::Failed);
+    assert!(lock.exists());
+
+    // Git runs when the button is pressed: nothing is asked.
+    let refused = fx.fix(&app(), &id, "remove_stale_lock").await.unwrap_err();
+    assert_eq!(refused.code, "diagnostics.fix_failed", "{refused:?}");
+    assert!(
+        refused.message.contains("a git process runs now"),
+        "{refused:?}"
+    );
+    git.store(GIT_UNKNOWN, Ordering::SeqCst);
+    let refused = fx.fix(&app(), &id, "remove_stale_lock").await.unwrap_err();
+    assert_eq!(refused.code, "diagnostics.fix_failed", "{refused:?}");
+    assert!(
+        refused
+            .message
+            .contains("the programs running on this PC couldn't be read"),
+        "{refused:?}"
+    );
+    assert!(
+        fx.confirm
+            .list(ListState::Pending, 50)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Git starts between the run's look and its delete: the check through the lock's handle
+    // finds it.
+    git.store(NO_GIT, Ordering::SeqCst);
+    let asked = fx.asked(&app(), &id, "remove_stale_lock").await;
+    git.store(GIT_STARTS, Ordering::SeqCst);
+    fx.answer(&asked, Answer::Approve).await;
+    let run = nth_run(&fx, &id, 2).await;
+    assert_eq!(run.result, FixResult::Failed);
+    assert_eq!(
+        git.load(Ordering::SeqCst),
+        GIT_RUNS,
+        "git started meanwhile"
+    );
+    assert!(lock.exists());
+
+    // The running processes can't be read when the approved run looks again.
+    git.store(NO_GIT, Ordering::SeqCst);
+    let asked = fx.asked(&app(), &id, "remove_stale_lock").await;
+    git.store(GIT_UNKNOWN, Ordering::SeqCst);
+    fx.answer(&asked, Answer::Approve).await;
+    let run = nth_run(&fx, &id, 3).await;
+    assert_eq!(run.result, FixResult::Failed);
+    assert!(lock.exists());
+    assert_eq!(std::fs::read(&lock).unwrap(), b"DIRC lock");
+    let (finding, _) = fx.detail(&id);
+    assert!(
+        finding.state.is_open() && finding.claim.is_none(),
+        "{finding:?}"
+    );
+}
+
+/// Appendix M "Asking": the text every fix that asks puts before you is in plain words: its
+/// label first, and no code name, no place and no finding id, whatever its finding. The
+/// orphans' trash runs a test work here; its own text is `tests/orphans.rs`'s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-112
+async fn no_ask_names_a_code_a_place_or_an_id() {
+    let fx = fixture_with(false, |fixes| {
+        fixes.with_work(FixId::OrphanTrash, Arc::new(Trash(Arc::default())))
+    });
+    let (_git_dir, gate) = fake_lock(&fx.env);
+    let stale = stale_lock_finding(&fx, &gate, &Arc::new(AtomicU8::new(NO_GIT))).await;
+    let asking = [
+        FixId::RemoveStaleLock,
+        FixId::OrphanTrash,
+        FixId::RestartCore,
+        FixId::LfsBaseline,
+        FixId::PreCommit,
+        FixId::LegacyNames,
+        FixId::ClaudeRules,
+    ];
+    let labels: Vec<(String, &str)> =
+        lil_core::diagnostics::fixes::registry(Arc::new(Restarts(Arc::default())))
+            .iter()
+            .filter(|f| f.asks)
+            .map(|f| (f.id.id().to_string(), f.label))
+            .collect();
+    assert_eq!(labels.len(), asking.len(), "the fixes that ask: {labels:?}");
+    for fix in asking {
+        let id = if fix == FixId::RemoveStaleLock {
+            stale.clone()
+        } else {
+            let Some(code) = code_offering(fix) else {
+                // No code offers `claude_rules` (its check's finding offers "Run the check
+                // again"), so nothing asks it; its text is the other offers' own.
+                assert_eq!(fix, FixId::ClaudeRules, "no code offers {}", fix.id());
+                continue;
+            };
+            let place = match fix {
+                FixId::OrphanTrash => orphan_place(),
+                FixId::RestartCore => Place::new(Component::Process, "lil-core"),
+                _ => Place::new(Component::Check, code.code.trim_start_matches("check.")),
+            };
+            fx.open(code, &place)
+        };
+        let asked = fx.asked(&app(), &id, fix.id()).await;
+        let pending = fx.confirm.list(ListState::Pending, 50).await.unwrap();
+        let row = pending
+            .iter()
+            .find(|p| p.id == asked.confirmation_id)
+            .unwrap();
+        let will = row.arguments["will"].as_str().unwrap();
+        let label = labels.iter().find(|(f, _)| f == fix.id()).unwrap().1;
+        assert_plain(will, label, &fx.detail(&id).0);
+    }
+}
+
+/// `will` is in plain words (Appendix M "Asking"): its fix's `label` first, then no code name,
+/// no place and not `finding`'s id.
+fn assert_plain(will: &str, label: &str, finding: &Finding) {
+    assert!(will.starts_with(&format!("{label}.")), "{will}");
+    assert!(!will.contains(&finding.id), "{will}");
+    assert!(!will.contains(&finding.place), "{will}");
+    for raw in ["workspace:", "process:", "check:", "engine:", "volume:"] {
+        assert!(!will.contains(raw), "{raw} in {will}");
+    }
+    for code in codes::ALL {
+        assert!(!will.contains(code.code), "{} in {will}", code.code);
+    }
+}
+
+/// The first code whose findings offer `fix`, if any.
+fn code_offering(fix: FixId) -> Option<&'static CodeSpec> {
+    codes::ALL
+        .iter()
+        .copied()
+        .find(|c| lil_protocol::codes_meta::meta(c.code).is_some_and(|m| m.fixes.contains(&fix)))
+}
+
+/// Appendix M "Asking": with a default workspace, `workspace.doctor`'s offers name it by its
+/// name and folder, in plain words, as the other fixes that ask name theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-112
+async fn the_offers_name_the_default_workspace() {
+    let fx = fixture(false);
+    let ws = fx.env.make_workspace("doctor");
+    fx.env.register_workspace(&ws, true);
+    let clock: Arc<dyn Clock> = fx.clock.clone();
+    let hub = lil_core::workspace::WorkspaceHub::new(
+        fx.env.env.clone(),
+        fx._states.clone(),
+        Arc::new(EventBus::new(clock.clone())),
+        clock,
+        Arc::new(SeqIds::new()),
+        FailPoints::none(),
+        Arc::new(SystemProbe),
+        lil_core::watch::WatchConfig::default(),
+    );
+    let doctor = lil_core::tools::DoctorChecks::new(
+        hub,
+        Arc::new(SystemProbe),
+        &[],
+        Arc::new(OnceLock::new()),
+    );
+    fx.d.set_checks(
+        Vec::new(),
+        CheckSources {
+            doctor: Some(doctor),
+            ..CheckSources::default()
+        },
+    );
+    let labels = lil_core::diagnostics::fixes::registry(Arc::new(Restarts(Arc::default())));
+    for fix in [FixId::LfsBaseline, FixId::PreCommit, FixId::LegacyNames] {
+        let code = code_offering(fix).unwrap();
+        let place = Place::new(Component::Check, code.code.trim_start_matches("check."));
+        let id = fx.open(code, &place);
+        let asked = fx.asked(&app(), &id, fix.id()).await;
+        let pending = fx.confirm.list(ListState::Pending, 50).await.unwrap();
+        let row = pending
+            .iter()
+            .find(|p| p.id == asked.confirmation_id)
+            .unwrap();
+        let will = row.arguments["will"].as_str().unwrap();
+        let label = labels.iter().find(|f| f.id == fix).unwrap().label;
+        assert_plain(will, label, &fx.detail(&id).0);
+        let named = will
+            .strip_prefix(&format!(
+                "{label}. It does this in the default workspace \"doctor\" in the folder "
+            ))
+            .unwrap_or_else(|| panic!("{will}"));
+        assert!(named.ends_with(r"ws-doctor."), "{will}");
+    }
+}
+
+/// ARCH-083: the fix removes only the lock you were shown. A lock written within the 60 s since
+/// you were asked fails the approved run; so does one written again, still stale, with another
+/// last write than the one you were shown. Either way the lock stays and the finding stays open
+/// and unclaimed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-083, QA-112
+async fn fix_refuses_a_lock_written_since_you_were_asked() {
+    let fx = fixture(false);
+    let (git_dir, gate) = fake_lock(&fx.env);
+    let lock = git_dir.join("index.lock");
+    let git = Arc::new(AtomicU8::new(NO_GIT));
+    let id = stale_lock_finding(&fx, &gate, &git).await;
+
+    // Written meanwhile: young again.
+    let asked = fx.asked(&app(), &id, "remove_stale_lock").await;
+    written_ago(&lock, Duration::from_secs(10));
+    fx.answer(&asked, Answer::Approve).await;
+    assert_eq!(nth_run(&fx, &id, 1).await.result, FixResult::Failed);
+    assert!(lock.exists());
+
+    // Written again, and stale again, but not the last write you were shown.
+    written_ago(&lock, Duration::from_secs(120));
+    let asked = fx.asked(&app(), &id, "remove_stale_lock").await;
+    written_ago(&lock, Duration::from_secs(300));
+    fx.answer(&asked, Answer::Approve).await;
+    assert_eq!(nth_run(&fx, &id, 2).await.result, FixResult::Failed);
+    assert!(lock.exists());
+    assert_eq!(std::fs::read(&lock).unwrap(), b"DIRC lock");
+    let (finding, _) = fx.detail(&id);
+    assert!(
+        finding.state.is_open() && finding.claim.is_none(),
+        "{finding:?}"
     );
 }
 

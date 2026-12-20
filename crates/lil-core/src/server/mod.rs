@@ -1116,10 +1116,16 @@ async fn start_serving(
     // A job's final failure is a recent error (Checkpoint A ruling).
     jobs.add_completion(diagnostics.clone());
     // The detectors (QA-109): the volumes of the default workspace, the local data and the
-    // model folder; the jobs a pause or a restart holds; on a test channel the knobs' free space
-    // and held time. They only read.
+    // model folder; the jobs a pause or a restart holds; the open workspaces' git locks and
+    // whether git runs (ARCH-083); on a test channel the knobs' free space, held time and git.
+    // They only read.
     {
         let (hub, local, models) = (hub.clone(), cfg.env.local_dir(), models.clone());
+        let opened = hub.clone();
+        let git_running: crate::diagnostics::detectors::GitRunning = match cfg.git_running {
+            Some(runs) => Arc::new(move || Ok(runs)),
+            None => Arc::new(crate::diagnostics::detectors::git_running),
+        };
         let held = Arc::downgrade(&jobs);
         let volume: crate::diagnostics::detectors::ReadVolume = match cfg.volume_free {
             Some(free_bytes) => Arc::new(move |path: &Path| {
@@ -1149,6 +1155,18 @@ async fn start_serving(
                 job_held_after: cfg
                     .job_held_after
                     .unwrap_or(crate::diagnostics::detectors::JOB_HELD_AFTER),
+                git_locks: Arc::new(move || {
+                    opened
+                        .opened()
+                        .into_iter()
+                        .map(|w| crate::diagnostics::detectors::WorkspaceGit {
+                            id: w.ws.id.clone(),
+                            root: w.ws.path.clone(),
+                            gate: w.store.git_gate().clone(),
+                        })
+                        .collect()
+                }),
+                git_running,
             },
         );
     }

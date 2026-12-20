@@ -399,6 +399,27 @@ fn trash_asks_first_and_restores() {
         .as_str()
         .unwrap_or_else(|| panic!("{row}"));
     assert!(will.contains(STRAY), "{will}");
+    // Plain words (Appendix M "Asking"): its label, then its own text naming the workspace by
+    // its name and folder; no code name, no place and no finding id.
+    let ws_name = ws.file_name().unwrap().to_string_lossy().into_owned();
+    let text = will
+        .strip_prefix("Move the orphan to the trash. It moves 1 orphan(s) of the workspace \"")
+        .unwrap_or_else(|| panic!("{will}"));
+    assert!(
+        text.contains("\" in the folder ") && text.contains(&ws_name),
+        "{will}"
+    );
+    assert!(
+        text.contains("to the workspace trash, from where each can be restored:"),
+        "{will}"
+    );
+    assert!(!will.contains(finding["id"].as_str().unwrap()), "{will}");
+    for raw in ["workspace:", "process:", "check:", "engine:", "volume:"] {
+        assert!(!will.contains(raw), "{raw} in {will}");
+    }
+    for code in lil_protocol::codes::ALL {
+        assert!(!will.contains(code.code), "{} in {will}", code.code);
+    }
 
     let answered = app.call(
         "app/confirmation.answer",
