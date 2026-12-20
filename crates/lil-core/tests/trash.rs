@@ -1627,26 +1627,15 @@ async fn maintenance_runs_at_open_and_every_24_hours() {
         path: ws.clone(),
     };
     let open = hub.open(&reference).await.expect("the open");
-    // The first pass runs in the background right after the open (on the paused clock, so
-    // these waits take no real time).
-    for _ in 0..1000 {
-        if !due.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // The first pass runs in the background right after the open.
+    until_purged("the due entry's purge", || !due.exists()).await;
     assert!(!due.exists(), "the first pass didn't purge the due entry");
     assert!(later.exists());
 
     // A day and a bit later (both clocks), the daily run purges the other one.
     clock.advance(Duration::from_secs(DAY + 60));
     tokio::time::sleep(Duration::from_secs(DAY + 60)).await;
-    for _ in 0..1000 {
-        if !later.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    until_purged("the daily purge", || !later.exists()).await;
     assert!(!later.exists(), "the daily maintenance didn't run");
     drop(open);
     hub.close_all().await;
@@ -1654,6 +1643,36 @@ async fn maintenance_runs_at_open_and_every_24_hours() {
 
 /// What a purged-assets hook was given: the store's root, the local data folder, the assets.
 type HookCall = (PathBuf, PathBuf, Vec<PurgedAsset>);
+
+/// Polls `done` until it holds, failing after [`DEADLINE`] of real time. Each poll sleeps a
+/// minute of the paused clock, so when a pass couldn't purge an entry (a file held for a
+/// moment, as a virus scanner may) the next daily pass comes, as it would in use; the bound is
+/// real time, which a paused clock can't run out.
+async fn until_purged(what: &str, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + DEADLINE;
+    while !done() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what} didn't happen within {DEADLINE:?} of real time"
+        );
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+}
+
+/// Waits until `notify` is notified, failing after [`DEADLINE`] of real time: the bound is a
+/// thread's real sleep, so a paused clock can't time it out, and while the test waits the
+/// paused clock moves on to the next daily pass.
+async fn notified_within(notify: &tokio::sync::Notify, what: &str) {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        std::thread::sleep(DEADLINE);
+        let _ = tx.send(());
+    });
+    tokio::select! {
+        () = notify.notified() => {}
+        _ = rx => panic!("{what} within {DEADLINE:?} of real time"),
+    }
+}
 
 #[tokio::test(start_paused = true)] // spec: CORE-176
 async fn maintenance_hands_purged_assets_to_the_hub_hook() {
@@ -1690,26 +1709,35 @@ async fn maintenance_hands_purged_assets_to_the_hub_hook() {
         lil_core::watch::WatchConfig::default(),
     );
     let calls: Arc<Mutex<Vec<HookCall>>> = Arc::default();
-    let seen = calls.clone();
+    let fired = Arc::new(tokio::sync::Notify::new());
+    let (seen, signal) = (calls.clone(), fired.clone());
     hub.set_purged_assets_hook(Arc::new(move |store, local, purged| {
-        let seen = seen.clone();
+        let (seen, signal) = (seen.clone(), signal.clone());
         Box::pin(async move {
             seen.lock()
                 .unwrap()
                 .push((store.root().to_path_buf(), local, purged));
+            signal.notify_one();
         })
     }));
     let reference = WorkspaceRef {
         id: Env::workspace_hash(&ws),
         path: ws.clone(),
     };
+    // A scanner holds the asset entry's file for a moment, so the first pass can't purge it and
+    // a later daily pass does: the test waits for the hook (and for the plain entry, which no
+    // hook announces), not for a span of the paused clock, which runs out before that pass.
+    let held = HandleHolder::hold(
+        &asset.join("payload").join("kite.manifest.json"),
+        Share::None,
+    );
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        held.release();
+    });
     let open = hub.open(&reference).await.expect("the open");
-    for _ in 0..1000 {
-        if !calls.lock().unwrap().is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    notified_within(&fired, "the purged-assets hook wasn't called").await;
+    until_purged("the plain entry's purge", || !plain.exists()).await;
     assert!(
         !asset.exists() && !plain.exists(),
         "the first pass didn't purge both entries"
