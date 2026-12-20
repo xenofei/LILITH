@@ -43,11 +43,13 @@
 //! destination and takes its password, so one password still covers every repository, and
 //! only the first gives a recovery sheet. A `backup.list` while a run is out is `backup.busy`.
 //!
-//! **Events** on `backups`: `backup_changed {kind, state, line, destination, phase}` after a
+//! **Events** on `backups`: `backup_changed {kind, state, line, destination, phase, job}` after a
 //! destination is added or removed, and when a run starts, changes phase or destination, and
 //! ends. `destination` is the id of the one destination it is about (null at the end of a run
 //! of several), `phase` the phase the run is in for it (staging as a run starts; null after an
-//! add or remove and as a run ends). Its snapshot is the status as an agent gets it (no paths). No event
+//! add or remove and as a run ends), `job` the id of the run's job (null after an add or
+//! remove, and for a run whose job couldn't be submitted). A run's first change, its
+//! announcement, comes once its job is submitted, before its other changes. Its snapshot is the status as an agent gets it (no paths). No event
 //! holds a path, a label, the password or the sheet.
 
 use std::fmt;
@@ -137,6 +139,10 @@ struct RunSlot {
     /// The lock, until the job's handler takes it.
     guard: Option<BackupGuard>,
     running: Running,
+    /// The run's first destination.
+    first: String,
+    /// The job the run was announced as ([`Backups::announce`]); none before.
+    job: Option<String>,
 }
 
 /// The backup tools' services: the core's backup operations, how they reach restic and this
@@ -154,6 +160,8 @@ pub struct Backups {
     /// `backup.destination_remove`: one change of the destinations at a time, so two adds
     /// never both make a password (Appendix L "The password").
     changing: Arc<tokio::sync::Mutex<()>>,
+    /// Held while a `backup_changed` is made and sent, so they go out in the order made.
+    sending: tokio::sync::Mutex<()>,
     /// The add that made the password, until its answer is stored: it keeps holding
     /// `changing`, so no other add takes that password before its sheet is sure to be seen
     /// ([`Backups::finish_add`]).
@@ -438,6 +446,7 @@ impl Backups {
             fp: parts.fp,
             slot: Mutex::new(None),
             changing: Arc::new(tokio::sync::Mutex::new(())),
+            sending: tokio::sync::Mutex::new(()),
             unsaved: Mutex::new(None),
             needed: Mutex::new(Vec::new()),
         })
@@ -496,8 +505,45 @@ impl Backups {
     }
 
     /// `backup_changed` on `backups`, with the status as an agent gets it: about `destination`
-    /// (an id, never a label or path), in `phase` when a run reports one for it.
-    async fn changed(&self, destination: Option<&str>, phase: Option<Phase>) {
+    /// (an id, never a label or path), in `phase` when a run reports one for it, of the run of
+    /// `job`.
+    async fn changed(&self, destination: Option<&str>, phase: Option<Phase>, job: Option<&str>) {
+        let _sending = self.sending.lock().await;
+        self.send_changed(destination, phase, job).await;
+    }
+
+    /// The run of `token` is the job `job`: `backup_changed` about its first destination
+    /// getting ready, once, from whichever comes first, the call that submitted the job or the
+    /// job's first change. So a run's first change names its job, and comes before its others.
+    async fn announce(&self, token: u64, job: &str) {
+        let _sending = self.sending.lock().await;
+        self.announce_held(token, job).await;
+    }
+
+    /// [`Backups::announce`], `sending` held.
+    async fn announce_held(&self, token: u64, job: &str) {
+        let first = {
+            let mut slot = self.slot();
+            let Some(s) = slot
+                .as_mut()
+                .filter(|s| s.token == token && s.job.is_none())
+            else {
+                return;
+            };
+            s.job = Some(job.to_string());
+            s.first.clone()
+        };
+        self.send_changed(Some(&first), Some(Phase::Staging), Some(job))
+            .await;
+    }
+
+    /// [`Backups::changed`], `sending` held.
+    async fn send_changed(
+        &self,
+        destination: Option<&str>,
+        phase: Option<Phase>,
+        job: Option<&str>,
+    ) {
         match self.status(false, "").await {
             Ok(s) => {
                 self.events.publish(
@@ -508,6 +554,7 @@ impl Backups {
                         "line": s.line,
                         "destination": destination,
                         "phase": phase.map(Phase::as_str),
+                        "job": job,
                     }),
                 );
             }
@@ -731,6 +778,8 @@ impl Backups {
                 phase: Phase::Staging,
                 percent: None,
             },
+            first: first.to_string(),
+            job: None,
         });
         Ok(token)
     }
@@ -764,6 +813,8 @@ impl Backups {
                         phase: Phase::Staging,
                         percent: None,
                     },
+                    first: first.to_string(),
+                    job: None,
                 });
                 Some(guard)
             }
@@ -817,9 +868,6 @@ impl Backups {
         };
         ctx.workspace()?;
         let token = self.reserve(&destinations[0], trace)?;
-        // The run starts as the status says: getting the first destination ready.
-        self.changed(Some(&destinations[0]), Some(Phase::Staging))
-            .await;
         let about = only(&destinations).map(str::to_string);
         let spec = JobSpec {
             kind: RUN_KIND,
@@ -844,12 +892,14 @@ impl Backups {
         };
         match ctx.jobs.submit(&ctx.job_caller(), spec).await {
             Ok(job) => {
+                self.announce(token, &job.job_id).await;
                 let summary = format!("backup job {} is {}", job.job_id, job.status.wire());
                 Ok((RunSubmitted { job }, summary))
             }
             Err(e) => {
                 if self.release(token) {
-                    self.changed(about.as_deref(), None).await;
+                    // No job: the run is of none.
+                    self.changed(about.as_deref(), None, None).await;
                 }
                 Err(e)
             }
@@ -881,7 +931,8 @@ impl Backups {
         let ended = self.each_destination(job, &args, &workspace, &guard).await;
         drop(guard);
         self.release(args.token);
-        self.changed(only(&args.destinations), None).await;
+        self.changed(only(&args.destinations), None, Some(job.id.as_str()))
+            .await;
         let results = match ended {
             Ok(results) => results,
             Err(Cancelled) => return Err(JobFailure::Final(cancelled_error(trace))),
@@ -974,7 +1025,10 @@ impl Backups {
     ) {
         if self.moved(token, destination, phase, percent) {
             job.set_phase(phase.as_str());
-            self.changed(Some(destination), Some(phase)).await;
+            let _sending = self.sending.lock().await;
+            self.announce_held(token, job.id.as_str()).await;
+            self.send_changed(Some(destination), Some(phase), Some(job.id.as_str()))
+                .await;
         }
         if let Some(p) = percent {
             job.progress(u64::from(p), 100, None);
@@ -1181,7 +1235,7 @@ impl Backups {
         } else {
             drop(changing);
         }
-        self.changed(Some(&id), None).await;
+        self.changed(Some(&id), None, None).await;
         let summary = format!("Added {} as a backup drive.", record.label);
         Ok((
             AddResult {
@@ -1233,7 +1287,7 @@ impl Backups {
         let label = unsaved.label.clone();
         let id = id.to_string();
         drop(unsaved);
-        self.changed(Some(&id), None).await;
+        self.changed(Some(&id), None, None).await;
         Some(Outcome::Error {
             error: ErrorBody::new(
                 &codes::STATE_UNAVAILABLE,
@@ -1446,7 +1500,7 @@ impl Backups {
         }
         drop(guard);
         tracing::info!(destination = %record.id, "a backup drive was removed; its backups stay on it");
-        self.changed(Some(&record.id), None).await;
+        self.changed(Some(&record.id), None, None).await;
         let summary = format!(
             "{} is no longer a backup drive; its backups stay on it.",
             record.label
@@ -1590,7 +1644,9 @@ impl JobCompletion for RunJob {
                 return;
             };
             if self.0.release(args.token) {
-                self.0.changed(only(&args.destinations), None).await;
+                self.0
+                    .changed(only(&args.destinations), None, Some(job.id.as_str()))
+                    .await;
             }
         })
     }

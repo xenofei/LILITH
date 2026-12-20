@@ -525,7 +525,10 @@ fn follow(
     };
     {
         let mut shown: Option<&str> = None;
-        let mut said = Said::default();
+        let mut said = Said {
+            job: job_id.to_string(),
+            ..Said::default()
+        };
         let mut watch = core.watch(job_id)?;
         loop {
             cancel_on_ctrl_c(core)?;
@@ -611,16 +614,18 @@ fn words_of(phase: &str) -> Option<&'static str> {
     }
 }
 
-/// What [`say_changes`] said: the labels it read, and the destination and words of its last
-/// line.
+/// What [`say_changes`] said: of which job, the labels it read, and the destination and words
+/// of its last line.
 #[derive(Default)]
 struct Said {
+    job: String,
     labels: BTreeMap<String, String>,
     last: Option<(String, &'static str)>,
 }
 
-/// Prints the phases `changes` has heard so far, those of the `backup_changed` events that
-/// name a destination and a phase: each under that destination's label, read from
+/// Prints the phases `changes` has heard so far, those of the `backup_changed` events of the
+/// job `said.job` that name a destination and a phase (those of any other run, heard before
+/// the job started, are passed over): each under that destination's label, read from
 /// `backup.status` once for each destination (its id when unlisted), a line each time the
 /// destination or the phase changes.
 fn say_changes(
@@ -637,6 +642,7 @@ fn say_changes(
             continue;
         };
         if data["kind"] != "backup_changed"
+            || data["job"] != said.job.as_str()
             || said
                 .last
                 .as_ref()
@@ -1276,19 +1282,20 @@ mod tests {
         }
     }
 
-    /// A `backup_changed` about `destination` in `phase`.
-    fn change(destination: Option<&str>, phase: Option<&str>) -> Value {
+    /// A `backup_changed` of the run of `job` about `destination` in `phase`.
+    fn change(job: &str, destination: Option<&str>, phase: Option<&str>) -> Value {
         json!({ "kind": "backup_changed", "state": "running", "line": "Backing up",
-                "destination": destination, "phase": phase })
+                "destination": destination, "phase": phase, "job": job })
     }
 
-    /// `changes` of each destination in turn through `phases`, then the run's end.
-    fn changes(fake: &Fake, runs: &[(&str, &[&str])]) {
+    /// The `changes` of the run of `job`: each destination in turn through `phases`, then the
+    /// run's end.
+    fn changes(fake: &Fake, job: &str, runs: &[(&str, &[&str])]) {
         let mut all: VecDeque<Value> = runs
             .iter()
-            .flat_map(|(d, phases)| phases.iter().map(|p| change(Some(d), Some(p))))
+            .flat_map(|(d, phases)| phases.iter().map(|p| change(job, Some(d), Some(p))))
             .collect();
-        all.push_back(change(None, None));
+        all.push_back(change(job, None, None));
         *fake.changes.borrow_mut() = all;
     }
 
@@ -1372,7 +1379,11 @@ mod tests {
             let mut after = fake.status.borrow().clone();
             after["destinations"] = json!([{ "id": "dst_00000003", "label": "GREEN" }]);
             *fake.status_after_run.borrow_mut() = Some(after);
-            changes(&fake, &[("dst_00000003", &["staging", "backup"])]);
+            changes(
+                &fake,
+                "j_dst_00000003",
+                &[("dst_00000003", &["staging", "backup"])],
+            );
             if ctrl_c {
                 fake.interrupt_after.set(Some(3));
             }
@@ -1456,14 +1467,18 @@ mod tests {
         ]);
         *fake.status_after_run.borrow_mut() = Some(after);
         let phases: &[&str] = &["staging", "backup", "second pass", "retention"];
-        changes(&fake, &[("dst_00000003", phases), ("dst_00000004", phases)]);
+        changes(
+            &fake,
+            id,
+            &[("dst_00000003", phases), ("dst_00000004", phases)],
+        );
         // A change with no phase, and one that repeats the last, print nothing.
         fake.changes
             .borrow_mut()
-            .insert(1, change(Some("dst_00000003"), None));
+            .insert(1, change(id, Some("dst_00000003"), None));
         fake.changes
             .borrow_mut()
-            .insert(2, change(Some("dst_00000003"), Some("staging")));
+            .insert(2, change(id, Some("dst_00000003"), Some("staging")));
         let (code, out, _) = run_with(&fake, None);
         assert_eq!(code, 0, "{out}");
         assert_eq!(
@@ -1485,6 +1500,7 @@ mod tests {
         *fake.status_after_run.borrow_mut() = Some(after);
         changes(
             &fake,
+            "j_dst_00000003",
             &[
                 ("dst_00000003", &["staging"]),
                 ("dst_00000009", &["staging"]),
@@ -1494,6 +1510,34 @@ mod tests {
         assert!(
             out.starts_with("GREEN: Getting ready\ndst_00000009: Getting ready\n"),
             "{out}"
+        );
+    }
+
+    /// Unnamed, the changes of an earlier run, heard before this job started, name another job:
+    /// none of them is printed.
+    #[test] // spec: OPS-078
+    fn an_earlier_runs_changes_print_nothing() {
+        let fake = Fake::with(&[], vec![backed_up("dst_00000003", "ok", 1, 0)]);
+        let mut after = fake.status.borrow().clone();
+        after["destinations"] = json!([
+            { "id": "dst_00000003", "label": "GREEN" },
+            { "id": "dst_00000004", "label": "RED" }
+        ]);
+        *fake.status_after_run.borrow_mut() = Some(after);
+        changes(&fake, "j_dst_00000003", &[("dst_00000003", &["staging"])]);
+        let earlier =
+            ["retention", "check"].map(|p| change("j_earlier", Some("dst_00000004"), Some(p)));
+        for (i, c) in earlier.into_iter().enumerate() {
+            fake.changes.borrow_mut().insert(i, c);
+        }
+        fake.changes
+            .borrow_mut()
+            .insert(2, change("j_earlier", None, None));
+        let (code, out, _) = run_with(&fake, None);
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(
+            out,
+            "GREEN: Getting ready\nBacked up to GREEN: 1 B added.\n"
         );
     }
 
@@ -1523,6 +1567,7 @@ mod tests {
         *fake.status_after_run.borrow_mut() = Some(after);
         changes(
             &fake,
+            id,
             &[
                 ("dst_00000003", &["staging"]),
                 ("dst_00000004", &["staging", "backup", "retention"]),
@@ -1561,6 +1606,7 @@ mod tests {
         *fake.status_after_run.borrow_mut() = Some(after);
         changes(
             &fake,
+            "j_dst_00000003",
             &[
                 ("dst_00000003", &["staging"]),
                 ("dst_00000004", &["staging"]),

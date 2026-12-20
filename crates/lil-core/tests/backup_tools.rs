@@ -946,9 +946,10 @@ fn a_run_is_a_job_and_the_status_follows_it() {
     fx.stop();
 }
 
-/// `backup_changed` names the destination each change is about, by id, and the phase a run is
-/// in for it: a run of two destinations starts on the first's staging, moves to the second's,
-/// and ends about neither. No payload holds a label or a path.
+/// `backup_changed` names the destination each change is about, by id, the phase a run is in
+/// for it and the run's job: a run of two destinations starts on the first's staging, moves to
+/// the second's, and ends about neither. An add names no job. No payload holds a label or a
+/// path.
 #[test] // spec: OPS-078, ARCH-032
 fn each_change_names_its_destination_and_phase() {
     let mut fx = Fx::new();
@@ -961,6 +962,7 @@ fn each_change_names_its_destination_and_phase() {
     let added = next_change(&mut app, &mut seen);
     assert_eq!(added["destination"], first.as_str(), "{added}");
     assert_eq!(added["phase"], Value::Null, "{added}");
+    assert_eq!(added["job"], Value::Null, "{added}");
     let (second, _) = approved(
         &mut app,
         "backup.destination_add",
@@ -978,6 +980,7 @@ fn each_change_names_its_destination_and_phase() {
 
     let job = run_backup(&mut app);
     assert_eq!(job["status"], "succeeded", "{job}");
+    let job_id = job["job_id"].as_str().unwrap();
     let mut changes = vec![next_change(&mut app, &mut seen)];
     while changes.last().unwrap()["state"] == "running" {
         changes.push(next_change(&mut app, &mut seen));
@@ -1018,9 +1021,10 @@ fn each_change_names_its_destination_and_phase() {
             .collect();
         assert_eq!(
             keys.len(),
-            5,
-            "kind, state, line, destination, phase: {change}"
+            6,
+            "kind, state, line, destination, phase, job: {change}"
         );
+        assert_eq!(change["job"], job_id, "{change}");
         for value in change.as_object().unwrap().values() {
             let text = value.as_str().unwrap_or_default();
             for word in ["BLUE", "RED", roots[0].as_str(), roots[1].as_str()] {
