@@ -1,28 +1,34 @@
 //! The pinned backup tool (OPS-049; Appendix L "The pinned tool"): the pin compiled into the
 //! core from `tools/pins/restic.toml`, and the check every restic start makes against it.
 //!
-//! Before each restic start, [`hold`] opens restic.exe for reading with `FILE_SHARE_READ` only,
-//! so while its handle is held Windows refuses any write to the file, rename or delete, and
-//! compares the file's SHA-256, read through that handle, with the pin's `exe_sha256`. The
-//! runner keeps the handle until restic has started ([`crate::backup::restic::Restic`]), so the
-//! file that runs is the file that was checked. The hash is read again only when the size or
-//! modification time, read through the handle, changes (the hashes are kept per path, for the
-//! life of the process). A missing file, one that doesn't match, and one that can't be opened
-//! or read (another program may hold it) are never run: the runner ends the call as a failure
-//! in [`MISSING`]'s, [`MISMATCH`]'s or [`UNREADABLE`]'s words, and `lil doctor`'s
-//! `backup.restic` line uses the same check ([`check`]). Both read the file, so they run on a
-//! blocking thread, as every restic call does.
+//! Before each restic start, [`hold`]:
+//! - refuses a reparse point (a link, a junction) at restic.exe itself and at every folder from
+//!   the tools root down to it: the nearest folder above it named `tools` (`<install>\tools\`,
+//!   `build\tools\`), or with none its own folder. Folders above the tools root may be links
+//!   (a checkout under a junction);
+//! - opens restic.exe for reading with `FILE_SHARE_READ` only, so while its handle is held
+//!   Windows refuses any write to the file, rename or delete, and a rename of a folder it is in;
+//! - requires the handle's final path (`GetFinalPathNameByHandleW`) to be the file's canonical
+//!   path, the path restic is then started by, so no link on the way is followed at the start;
+//! - compares the file's SHA-256, read through that handle on every start, with the pin's
+//!   `exe_sha256`.
+//!
+//! The runner keeps the handle until restic has started ([`crate::backup::restic::Restic`]), so
+//! the file that runs is the file that was checked. A missing file, one reached through a link,
+//! one that doesn't match, and one that can't be opened or read (another program may hold it)
+//! are never run: the runner ends the call as a failure in [`MISSING`]'s, [`LINKED`]'s,
+//! [`MISMATCH`]'s or [`UNREADABLE`]'s words, and `lil doctor`'s `backup.restic` line uses the
+//! same check ([`check`]). Both read the file, so they run on a blocking thread, as every
+//! restic call does.
 //!
 //! On a test channel only, `LIL_TEST_RESTIC_PIN` replaces the expected hash, as
 //! `LIL_TEST_RESTIC_EXE` replaces the exe (`CoreConfig::for_env`), so a test core can pin the
 //! stand-in restic.
 
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::SystemTime;
+use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 
@@ -89,6 +95,9 @@ pub enum ExeState {
     Missing,
     /// A file is there whose SHA-256 isn't the pin's.
     Mismatch,
+    /// It, or a folder from the tools root down to it, is a reparse point (a link, a
+    /// junction), or its handle's final path isn't its canonical path.
+    Linked,
     /// Something is there that can't be opened or read: another program may hold the file, or
     /// it is a folder.
     Unreadable,
@@ -102,16 +111,14 @@ pub const MISSING: &str =
 /// (Appendix L).
 pub const MISMATCH: &str = "restic.exe doesn't match its pin, so it won't be run; reinstall LILITH";
 
+/// Why a restic start is refused for an exe reached through a link, and `lil doctor`'s detail
+/// (Appendix L).
+pub const LINKED: &str = "restic.exe is reached through a link, so it isn't run; reinstall LILITH, \
+     or run lil dev fetch-tools in a development checkout";
+
 /// Why a restic start is refused for an exe that can't be opened or read, and `lil doctor`'s
 /// detail (Appendix L).
 pub const UNREADABLE: &str = "restic.exe can't be read, so it isn't run; another program may be holding it, so try again later";
-
-/// A file's hash, kept with the size and modification time it was read at.
-struct Hashed {
-    len: u64,
-    modified: Option<SystemTime>,
-    sha256: String,
-}
 
 /// Whether the file at `exe` is the one `pin` names (module docs). Blocking.
 pub fn check(exe: &Path, pin: &Pin) -> ExeState {
@@ -121,56 +128,88 @@ pub fn check(exe: &Path, pin: &Pin) -> ExeState {
     }
 }
 
-/// The file at `exe`, opened so that nobody can write, rename or delete it while the handle is
-/// held, when it is the one `pin` names; else what it is instead, never
-/// [`ExeState::Matches`] (module docs). Blocking.
-pub fn hold(exe: &Path, pin: &Pin) -> Result<File, ExeState> {
-    static HASHED: OnceLock<Mutex<HashMap<PathBuf, Hashed>>> = OnceLock::new();
+/// restic.exe as [`hold`] checked it: the handle that keeps it from being written, renamed or
+/// deleted, and the canonical path to start it by.
+#[derive(Debug)]
+pub struct Held {
+    _file: File,
+    path: PathBuf,
+}
+
+impl Held {
+    /// The path to start restic by: the file's canonical path, without its `\\?\` prefix.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// The file at `exe`, held so that nobody can write, rename or delete it, when it is the one
+/// `pin` names and is reached through no link from the tools root down; else what it is
+/// instead, never [`ExeState::Matches`] (module docs). Blocking.
+pub fn hold(exe: &Path, pin: &Pin) -> Result<Held, ExeState> {
     if exe.as_os_str().is_empty() {
         return Err(ExeState::Missing);
     }
-    let mut file = match crate::store::fsops::open_read_denying_writes(exe) {
+    let exe = std::path::absolute(exe).map_err(|_| ExeState::Unreadable)?;
+    let canonical = match std::fs::canonicalize(lil_platform::fs::long_path(&exe)) {
+        Ok(canonical) => canonical,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ExeState::Missing),
+        Err(_) => return Err(ExeState::Unreadable),
+    };
+    for path in std::iter::once(exe.as_path()).chain(tools_folders(&exe)) {
+        match lil_platform::fs::reparse_tag(path) {
+            Ok(None) => {}
+            Ok(Some(_)) => return Err(ExeState::Linked),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ExeState::Missing);
+            }
+            Err(_) => return Err(ExeState::Unreadable),
+        }
+    }
+    let mut file = match crate::store::fsops::open_read_denying_writes(&exe) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ExeState::Missing),
         Err(_) => return Err(ExeState::Unreadable),
     };
-    let meta = match file.metadata() {
-        Ok(meta) if meta.is_file() => meta,
+    match file.metadata() {
+        Ok(meta) if meta.is_file() => {}
         _ => return Err(ExeState::Unreadable),
-    };
-    let (len, modified) = (meta.len(), meta.modified().ok());
-    let hashed = HASHED.get_or_init(Mutex::default);
-    let known = hashed
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(exe)
-        .filter(|h| h.len == len && h.modified == modified)
-        .map(|h| h.sha256.clone());
-    let sha256 = match known {
-        Some(sha256) => sha256,
-        None => {
-            let Some(sha256) = sha256_of(&mut file) else {
-                return Err(ExeState::Unreadable);
-            };
-            hashed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(
-                    exe.to_path_buf(),
-                    Hashed {
-                        len,
-                        modified,
-                        sha256: sha256.clone(),
-                    },
-                );
-            sha256
-        }
-    };
-    if sha256 == pin.exe_sha256 {
-        Ok(file)
-    } else {
-        Err(ExeState::Mismatch)
     }
+    match lil_platform::fs::final_path(&file) {
+        Ok(real) if real == canonical => {}
+        Ok(_) => return Err(ExeState::Linked),
+        Err(_) => return Err(ExeState::Unreadable),
+    }
+    let Some(sha256) = sha256_of(&mut file) else {
+        return Err(ExeState::Unreadable);
+    };
+    if sha256 != pin.exe_sha256 {
+        return Err(ExeState::Mismatch);
+    }
+    Ok(Held {
+        _file: file,
+        path: lil_platform::paths::strip_verbatim(&canonical),
+    })
+}
+
+/// The folders from the tools root down to the absolute path `exe`, its own folder last: up to
+/// the nearest one named `tools`, or with none its own folder only (module docs).
+fn tools_folders(exe: &Path) -> Vec<&Path> {
+    let mut folders = Vec::new();
+    for folder in exe.ancestors().skip(1) {
+        if folder.file_name().is_none() {
+            break;
+        }
+        folders.push(folder);
+        if folder
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("tools"))
+        {
+            return folders;
+        }
+    }
+    folders.truncate(1);
+    folders
 }
 
 /// The SHA-256 of what `file` holds from where it is read now, lowercase hex.
@@ -196,7 +235,9 @@ fn sha256_of(file: &mut File) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::fsops::{append_line_locked, remove_file, write_file_atomic};
+    use crate::store::fsops::{
+        append_line_locked, remove_file, touch_workspace_local_file, write_file_atomic,
+    };
 
     #[test] // spec: OPS-049
     fn the_compiled_pin_is_the_checked_in_one() {
@@ -209,7 +250,7 @@ mod tests {
     }
 
     #[test] // spec: OPS-049
-    fn a_file_matches_only_its_own_hash_and_is_read_again_when_it_changes() {
+    fn a_file_matches_only_its_own_hash() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("restic.exe");
         assert_eq!(check(&exe, &Pin::compiled()), ExeState::Missing);
@@ -217,7 +258,7 @@ mod tests {
         let pin = Pin::for_tests_of_file(&exe);
         assert_eq!(check(&exe, &pin), ExeState::Matches);
         assert_eq!(check(&exe, &Pin::compiled()), ExeState::Mismatch);
-        // Another size: hashed again, and no longer the pinned file.
+        // Another file: no longer the pinned one.
         write_file_atomic(&exe, b"other").unwrap();
         assert_eq!(check(&exe, &pin), ExeState::Mismatch);
         assert_eq!(
@@ -244,5 +285,45 @@ mod tests {
         drop(held);
         write_file_atomic(&exe, b"swapped").unwrap();
         assert_eq!(check(&exe, &pin), ExeState::Mismatch);
+    }
+
+    /// The hash is read on every start: a file swapped for another of the same size, its
+    /// modification time set back, is caught.
+    #[test] // spec: OPS-049
+    fn a_same_size_swap_with_its_time_set_back_is_caught() {
+        let dir = tempfile::tempdir().unwrap();
+        // The thumbnail cache's touch is the store's one way to set a file's time.
+        let exe = dir.path().join("thumbs").join("restic.exe");
+        crate::store::fsops::ensure_dir(exe.parent().unwrap()).unwrap();
+        write_file_atomic(&exe, b"pinned").unwrap();
+        let pin = Pin::for_tests_of_file(&exe);
+        assert_eq!(check(&exe, &pin), ExeState::Matches);
+        let modified = std::fs::metadata(&exe).unwrap().modified().unwrap();
+        write_file_atomic(&exe, b"swappd").unwrap();
+        touch_workspace_local_file(dir.path(), &exe, modified).unwrap();
+        let meta = std::fs::metadata(&exe).unwrap();
+        assert_eq!((meta.len(), meta.modified().unwrap()), (6, modified));
+        assert_eq!(check(&exe, &pin), ExeState::Mismatch);
+    }
+
+    /// The tools root is the nearest folder named `tools` above restic.exe, else its own
+    /// folder.
+    #[test] // spec: OPS-049
+    fn the_folders_checked_run_from_the_tools_root_down() {
+        let dev = Path::new(r"C:\src\LILITH\build\tools\restic\restic.exe");
+        assert_eq!(
+            tools_folders(dev),
+            [
+                Path::new(r"C:\src\LILITH\build\tools\restic"),
+                Path::new(r"C:\src\LILITH\build\tools"),
+            ]
+        );
+        let installed = Path::new(r"C:\Local\LILITHSuite\current\Tools\restic.exe");
+        assert_eq!(
+            tools_folders(installed),
+            [Path::new(r"C:\Local\LILITHSuite\current\Tools")]
+        );
+        let elsewhere = Path::new(r"C:\target\debug\lil-test-restic.exe");
+        assert_eq!(tools_folders(elsewhere), [Path::new(r"C:\target\debug")]);
     }
 }

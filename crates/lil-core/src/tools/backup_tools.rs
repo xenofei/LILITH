@@ -2498,6 +2498,11 @@ impl Backups {
                 "problem",
                 format!("backup tool: {}", pin::UNREADABLE),
             ),
+            pin::ExeState::Linked => (
+                "backup.restic".to_string(),
+                "problem",
+                format!("backup tool: {}", pin::LINKED),
+            ),
         });
         let shown = match self.shown("") {
             Ok(shown) => shown,

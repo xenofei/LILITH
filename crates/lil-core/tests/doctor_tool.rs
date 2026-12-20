@@ -420,6 +420,28 @@ fn doctor_checks_restic_against_its_pin() {
     drop(pipe);
     drop(core);
     holder.release();
+
+    // A restic.exe reached through a junctioned tools folder is never run: its own line.
+    let tools = env.root().join("linked").join("tools");
+    lil_core::store::fsops::ensure_dir(tools.parent().unwrap()).unwrap();
+    junction(&tools, held.parent().unwrap());
+    let core = core_with_restic(
+        &env,
+        tools.join("restic.exe"),
+        Pin::for_tests_of_file(&held),
+    );
+    let mut pipe = session(&env, &ws);
+    let checks = doctor(&mut pipe, false);
+    assert_eq!(
+        check(&checks, "backup.restic"),
+        (
+            "problem",
+            "backup tool: restic.exe is reached through a link, so it isn't run; reinstall \
+             LILITH, or run lil dev fetch-tools in a development checkout"
+        )
+    );
+    drop(pipe);
+    drop(core);
 }
 
 #[test] // spec: CORE-040
