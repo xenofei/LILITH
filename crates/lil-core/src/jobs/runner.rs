@@ -4589,6 +4589,15 @@ mod tests {
         jobs.list(&caller(None), newest).await.unwrap();
         let read = reads();
         assert_eq!(read, [(false, 3)]);
+        // The jobs' tasks still hold the state registry, so the folder can go only once the
+        // databases are closed: the close joins each database's thread, whatever still holds
+        // the registry. The shutdown step before it only mirrors the core's stop.
+        jobs.persist_interrupted_step().run().await;
+        drop(jobs);
+        tokio::task::spawn_blocking(move || states.close())
+            .await
+            .unwrap();
+        assert_eq!(env.close(), Ok(()), "the test's folder was left behind");
     }
 
     /// N2: a cancel of a queued job that races the shutdown step (its end has begun when the
