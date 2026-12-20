@@ -338,23 +338,16 @@ reason = "not an event: answered 7 (by the process's exit code 7)"
 [[allow]]
 check = "background-warning"
 file = "crates/lil-core/src/store/order.rs"
-count = 5
-plan = "plan DF Task 29"
-reason = "plan DF Task 29: 4; not an event: answered 1 (in an ok result's warnings 1)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-core/src/store/versions.rs"
-count = 4
-plan = "plan DF Task 29"
-reason = "plan DF Task 29: 4"
+count = 1
+plan = "none"
+reason = "not an event: answered 1 (in an ok result's warnings 1)"
 
 [[allow]]
 check = "background-warning"
 file = "crates/lil-core/src/store/write.rs"
-count = 10
-plan = "plan DF Task 29"
-reason = "plan DF Task 29: 4; not an event: answered 6 (through a helper or a non-Err value 6)"
+count = 6
+plan = "none"
+reason = "not an event: answered 6 (through a helper or a non-Err value 6)"
 
 [[allow]]
 check = "background-warning"
@@ -439,13 +432,6 @@ file = "crates/lil-core/src/watch/mod.rs"
 count = 14
 plan = "plan DF Task 10"
 reason = "plan DF Task 10: 14 (3 watch.lost, 1 watch.rescan_failed, 10 without a code yet)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-core/src/workspace.rs"
-count = 2
-plan = "plan DF Task 29"
-reason = "plan DF Task 29: 2"
 
 [[allow]]
 check = "background-warning"

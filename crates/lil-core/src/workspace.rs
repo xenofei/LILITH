@@ -38,8 +38,8 @@ use lil_platform::paths::{folder_key, strip_verbatim};
 use lil_platform::{Clock, Env, IdSource, check_workspace};
 use lil_protocol::codes::{
     CORE_BUG, CORE_DRAINING, CORE_UPKEEP_FAILED, INDEX_UNAVAILABLE, STATE_UNAVAILABLE,
-    STORE_FILE_UNUSABLE, STORE_IO, WATCH_LOST, WORKSPACE_READ_ONLY, WORKSPACE_UNKNOWN,
-    WORKSPACE_UNSUPPORTED,
+    STORE_FILE_UNUSABLE, STORE_IO, STORE_ORPHAN, WATCH_LOST, WORKSPACE_READ_ONLY,
+    WORKSPACE_UNKNOWN, WORKSPACE_UNSUPPORTED,
 };
 use lil_protocol::{AgentHint, ErrorBody, Fix, NO_WORKSPACE, UiAction};
 use lil_schema::SuiteToml;
@@ -53,7 +53,9 @@ use crate::index::{Index, IndexError};
 pub use crate::state::WorkspaceRef;
 use crate::state::{StateDb, StateError, StateRegistry};
 pub use crate::store::Access;
-use crate::store::{FailPoints, PurgedAsset, Store, Writer, WsPath, fsops, record_workspace_id};
+use crate::store::{
+    FailPoints, PurgedAsset, PutBack, Store, Writer, WsPath, fsops, record_workspace_id,
+};
 use crate::watch::{WatchConfig, Watcher};
 
 /// The UI action and the tool that make another workspace the default (`lil workspace use`).
@@ -459,7 +461,15 @@ pub struct WorkspaceHub {
     /// Given the deleted assets each maintenance pass purged (`set_purged_assets_hook`); read
     /// at purge time, so it applies to workspaces opened before it was set too.
     purged_assets_hook: Arc<Mutex<Option<PurgedAssetsHook>>>,
+    /// Given the orphans each read-write open's recovery put back (`set_put_back_hook`).
+    put_back_hook: Mutex<Option<PutBackHook>>,
 }
+
+/// Given, after a read-write open's recovery put orphans back (CORE-038, PDF-R19:
+/// [`RecoveryReport::put_back`](crate::store::RecoveryReport)), the workspace and those
+/// put-backs. The server sets it (`WorkspaceHub::set_put_back_hook`): Diagnostics records them
+/// as a fix run you can undo.
+pub type PutBackHook = Arc<dyn Fn(&WorkspaceRef, Vec<PutBack>) + Send + Sync>;
 
 /// Given, after a maintenance pass of a read-write workspace purged deleted assets
 /// ([`MaintenanceReport::purged_assets`](crate::store::MaintenanceReport)), the workspace's
@@ -508,6 +518,7 @@ impl WorkspaceHub {
             default: Mutex::new(None),
             opens: Mutex::new(Opens::default()),
             purged_assets_hook: Arc::new(Mutex::new(None)),
+            put_back_hook: Mutex::new(None),
         });
         hub.refresh_default();
         hub
@@ -546,6 +557,11 @@ impl WorkspaceHub {
     /// The core's id source.
     pub fn ids(&self) -> &Arc<dyn IdSource> {
         &self.ids
+    }
+
+    /// Sets the hook each read-write open hands the orphans its recovery put back to.
+    pub fn set_put_back_hook(&self, hook: PutBackHook) {
+        *lock(&self.put_back_hook) = Some(hook);
     }
 
     /// The id of the default workspace, as last read from `suite.toml`.
@@ -724,14 +740,24 @@ impl WorkspaceHub {
             .with_diagnostics(self.placed(ws)),
         );
         let mut conflicts = None;
+        let mut put_back = Vec::new();
         if access == Access::ReadWrite {
             match store.recover().await {
                 Ok(report) => {
                     tracing::info!(workspace = %ws.path.display(), ?report, "workspace recovered");
                     conflicts = Some(report.conflict_copies);
+                    put_back = report.put_back;
                 }
                 Err(e) => {
-                    tracing::warn!(workspace = %ws.path.display(), error = %e, "the workspace recovery stopped; it runs again at the next open")
+                    tracing::warn!(workspace = %ws.path.display(), error = %e, "the workspace recovery stopped; it runs again at the next open");
+                    let diagnostics = store.diagnostics();
+                    diagnostics.report(
+                        &CORE_UPKEEP_FAILED,
+                        &format!(
+                            "The workspace's recovery stopped; it runs again at the next open: {e}"
+                        ),
+                        Value::Null,
+                    );
                 }
             }
         }
@@ -745,10 +771,37 @@ impl WorkspaceHub {
         };
         let orphans = orphans.unwrap_or_else(|e| {
             tracing::warn!(workspace = %ws.path.display(), error = %e, "the orphans can't be listed");
+            let diagnostics = store.diagnostics();
+            diagnostics.report(
+                &CORE_UPKEEP_FAILED,
+                &format!("The workspace's orphans can't be listed at this open: {e}"),
+                Value::Null,
+            );
             Vec::new()
         });
+        // What recovery put back is a fix run you can undo (PDF-R19), recorded before the
+        // orphans that stay are reported: the run claims the `store.orphan` finding, and the
+        // report brings it back.
+        if !put_back.is_empty() {
+            let hook = lock(&self.put_back_hook).clone();
+            match hook {
+                Some(hook) => hook(ws, put_back),
+                None => {
+                    tracing::info!(workspace = %ws.path.display(), ?put_back, "orphans were put back at open; no fix run records them");
+                }
+            }
+        }
         if !orphans.is_empty() {
             let paths: Vec<Value> = orphans.iter().map(|p| Value::from(p.as_str())).collect();
+            // Recovery's orphans that weren't put back are listed in the workspace's
+            // `store.orphan` finding (CORE-038; Appendix M "Orphans").
+            if access == Access::ReadWrite {
+                store.diagnostics().report(
+                    &STORE_ORPHAN,
+                    &format!("{} orphan(s) are listed for review", paths.len()),
+                    json!({ "orphans": paths }),
+                );
+            }
             self.events
                 .publish("workspace", json!({"kind": "orphans", "paths": paths}));
         }

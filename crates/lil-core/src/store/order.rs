@@ -20,8 +20,9 @@ use std::sync::Arc;
 
 use lil_platform::fs::{Probe, RetryClass, SystemProbe, classify};
 use lil_platform::names::{CONFLICT_MARKER, LEGACY_CONFLICT_MARKER, is_workspace_dir};
+use lil_protocol::codes;
 use lil_schema::{Manifest, ManifestView, Version};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::fsops;
 use super::git_gate::GIT_WAIT;
@@ -188,16 +189,18 @@ pub(super) fn version_folder(name: &str) -> Option<Version> {
 /// Every conflict copy (`*.lil-conflict-*`, or one with the legacy [`LEGACY_CONFLICT_MARKER`])
 /// under `start` (the workspace `root`, or a folder in it), skipping `.git`, and the root's
 /// `.trash` and both workspace data folders ([`is_workspace_dir`]), and never following a
-/// link. A `start` that doesn't exist holds none. Folders are listed through `probe`.
-fn conflict_files(root: &Path, start: &Path, probe: &dyn Probe) -> io::Result<Vec<PathBuf>> {
+/// link. A `start` that doesn't exist holds none. Folders are listed through `probe`; one
+/// below `start` that can't be listed is skipped, and returned with why.
+fn conflict_files(root: &Path, start: &Path, probe: &dyn Probe) -> io::Result<Conflicts> {
     let mut found = Vec::new();
+    let mut unlisted = Vec::new();
     let mut folders = vec![start.to_path_buf()];
     while let Some(dir) = folders.pop() {
         let entries = match list_with(probe, &dir) {
             Ok(entries) => entries,
             Err(e) if dir == start => return Err(e),
             Err(e) => {
-                tracing::warn!(dir = %dir.display(), error = %e, "the orphan scan can't list a folder");
+                unlisted.push((dir, e.to_string()));
                 continue;
             }
         };
@@ -216,8 +219,11 @@ fn conflict_files(root: &Path, start: &Path, probe: &dyn Probe) -> io::Result<Ve
             }
         }
     }
-    Ok(found)
+    Ok((found, unlisted))
 }
+
+/// The conflict copies found, and the folders that couldn't be listed, each with why.
+type Conflicts = (Vec<PathBuf>, Vec<(PathBuf, String)>);
 
 /// The index's events for the files `op`'s caller already moved: a `Removed` per entry of
 /// `op.removed`, then a `Written` per entry of `op.moved`, with its hash and identity as given.
@@ -453,15 +459,36 @@ impl Store {
     ///   core's, at a read-write open);
     /// - conflict copies, `*.lil-conflict-*` and legacy ones.
     ///
+    /// A folder that can't be listed, or an asset whose manifest can't be read, is skipped and
+    /// reported (`core.upkeep_failed`, `manifest.needs_repair`): its orphans aren't listed.
+    ///
     /// # Errors
     /// `store.io` when the workspace can't be listed.
     pub async fn orphans(&self) -> Result<Vec<WsPath>, StoreError> {
-        let conflicts = {
+        let (conflicts, unlisted) = {
             let (root, probe) = (self.root().to_path_buf(), self.probe().clone());
             blocking(move || conflict_files(&root, &root, probe.as_ref()))
                 .await
                 .map_err(|e| StoreError::io(&WsPath::from_disk(String::new()), &e))?
         };
+        if !unlisted.is_empty() {
+            let folders: Vec<WsPath> = unlisted.iter().map(|(dir, _)| self.rel_of(dir)).collect();
+            tracing::warn!(?unlisted, "the orphan scan can't list some folders");
+            let diagnostics = self.diagnostics();
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                &format!(
+                    "The orphan scan couldn't list {} folder(s), so the conflict copies in them aren't listed: {}",
+                    unlisted.len(),
+                    unlisted
+                        .iter()
+                        .map(|(dir, why)| format!("{} ({why})", self.rel_of(dir)))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+                json!({"folders": folders.iter().map(WsPath::as_str).collect::<Vec<_>>()}),
+            );
+        }
         let conflicts = conflicts.iter().map(|path| self.rel_of(path)).collect();
         self.orphans_with_conflicts(conflicts).await
     }
@@ -541,6 +568,12 @@ impl Store {
                 .unwrap_or_else(|| format!("{asset_id}.manifest.json")),
             Err(e) => {
                 tracing::warn!(folder = %asset_rel, error = %e, "an asset folder can't be listed; its folders aren't checked for orphans");
+                let diagnostics = self.diagnostics();
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    &format!("An asset folder can't be listed, so its folders aren't checked for orphans: {e}"),
+                    json!({"folder": asset_rel}),
+                );
                 return Ok(());
             }
         };
@@ -555,12 +588,24 @@ impl Store {
                     Some((manifest, _)) => manifest.view(),
                     None => {
                         tracing::warn!(manifest = %manifest_rel, "a manifest that doesn't parse; its folders aren't checked for orphans");
+                        let diagnostics = self.diagnostics();
+                        diagnostics.report(
+                            &codes::MANIFEST_NEEDS_REPAIR,
+                            "A manifest doesn't parse, so its asset's folders aren't checked for orphans",
+                            json!({"manifest": manifest_rel.as_str()}),
+                        );
                         return Ok(());
                     }
                 }
             }
             Err(e) => {
                 tracing::warn!(manifest = %manifest_rel, error = %e, "a manifest can't be read; its folders aren't checked for orphans");
+                let diagnostics = self.diagnostics();
+                diagnostics.report(
+                    &codes::MANIFEST_NEEDS_REPAIR,
+                    &format!("A manifest can't be read, so its asset's folders aren't checked for orphans: {e}"),
+                    json!({"manifest": manifest_rel.as_str()}),
+                );
                 return Ok(());
             }
         };

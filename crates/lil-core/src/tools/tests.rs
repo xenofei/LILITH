@@ -1130,10 +1130,15 @@ fn the_trash_tools_are_pinned() {
         }]
     );
     assert!(meta.facts.is_some());
-    // Only `asset.trash` (and the test tool) asks every caller.
+    // Only `asset.trash` and `orphan.trash` (and the test tool) ask every caller.
     for d in reg.descriptors() {
         let every = reg.meta(&d.name).confirm_policy == ConfirmPolicy::EveryCaller;
-        assert_eq!(every, d.name == "asset.trash", "{}", d.name);
+        assert_eq!(
+            every,
+            d.name == "asset.trash" || d.name == "orphan.trash",
+            "{}",
+            d.name
+        );
     }
 
     let restore = find("trash.restore");
@@ -1419,9 +1424,9 @@ fn fill_touches_fills_templates_from_the_arguments() {
 
 /// The asset services' slots (P4b-R32) left empty change nothing for the tools there are:
 /// every tool `core_registry` registers is listed and has its meta (only the tools that ask
-/// every caller have one: the test tool and `asset.trash`; `collection.delete` declares its
-/// touch only), and a read tool and a write tool of the asset tools run in a workspace as
-/// before.
+/// every caller have one: the test tool, `asset.trash` and `orphan.trash`, which has no facts;
+/// `collection.delete` declares its touch only), and a read tool and a write tool of the asset
+/// tools run in a workspace as before.
 #[tokio::test] // spec: CORE-014, CORE-152, CORE-157
 async fn unwired_services_leave_every_existing_tool_working() {
     let fx = fixture(&[]);
@@ -1439,14 +1444,15 @@ async fn unwired_services_leave_every_existing_tool_working() {
     for name in &all {
         let meta = reg.meta(name);
         let special = name == "test.ask_everyone" || name == "asset.trash";
+        let asks = special || name == "orphan.trash";
         assert_eq!(
             meta.confirm_policy == ConfirmPolicy::EveryCaller,
-            special,
+            asks,
             "{name}"
         );
         assert_eq!(
             !meta.touches.is_empty(),
-            special || name == "collection.delete",
+            asks || name == "collection.delete",
             "{name}"
         );
         assert_eq!(meta.facts.is_some(), special, "{name}");

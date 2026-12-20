@@ -67,7 +67,7 @@ use serde_json::{Value, json};
 use super::fsops;
 use super::git_gate::GIT_WAIT;
 use super::order::{list, version_folder};
-use super::paths::{Writer, WsPath, alias_shaped, instruction_ok, path_key, writable};
+use super::paths::{Writer, WsPath, alias_shaped, instruction_ok, long_rel, path_key, writable};
 use super::versions::{SNAPSHOT, files_under, instruction_entry, set_readonly_all};
 use super::write::{
     ChangeKind, Seen, Store, StoreError, StoreEvent, blocking, hash_file, link_refused, read_all,
@@ -84,6 +84,10 @@ pub const REJECTED_KEEP_DAYS: i64 = 90;
 pub const TRASH_DIR: &str = ".trash";
 /// The `reason` of a whole asset moved to the trash by `asset.trash` (CORE-157).
 pub const ASSET_TRASH_REASON: &str = "asset.trash";
+/// The `reason` of an orphan moved to the trash (`orphan.trash`, CORE-038). With it, an entry
+/// whose `original_path` is an orphaned staging entry ([`Store::trash_staging_orphan`]) is
+/// restored to exactly that path, the one exception to the data folder refusal.
+pub const ORPHAN_TRASH_REASON: &str = "orphan.trash";
 /// A transform of a restored file's bytes ([`Store::trash_restore_to`]): a resource's new id
 /// written inside the file (CORE-037). Its `Err` refuses the restore with `params.invalid`.
 pub type RestoreRewrite = std::sync::Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync>;
@@ -307,12 +311,22 @@ pub(super) fn entries(
 
 /// Whether `rel` is in a sealed version folder, `projects/<p>/assets/<a>/v<semver>/…`, or is
 /// that folder.
-fn in_version_folder(rel: &WsPath) -> bool {
+pub fn in_version_folder(rel: &WsPath) -> bool {
     let parts: Vec<&str> = rel.as_str().split('/').collect();
     parts.len() >= 5
         && parts[0].eq_ignore_ascii_case("projects")
         && parts[2].eq_ignore_ascii_case("assets")
         && version_folder(parts[4]).is_some()
+}
+
+/// The name of the staging entry `rel` is: `.lilith/staging/<name>` (the data folder's name in
+/// either case), else `None`.
+pub fn staging_entry(rel: &WsPath) -> Option<&str> {
+    let parts: Vec<&str> = rel.as_str().split('/').collect();
+    (parts.len() == 3
+        && parts[0].eq_ignore_ascii_case(lil_platform::names::WORKSPACE_DIR)
+        && parts[1].eq_ignore_ascii_case("staging"))
+    .then(|| rel.as_str().rsplit('/').next().unwrap_or_default())
 }
 
 /// The path `name` in `original`'s folder ("restore as…", CORE-037): one path component.
@@ -524,6 +538,69 @@ impl Store {
         self.refuse_links(rel).await?;
         self.git_gate().wait_clear(GIT_WAIT).await?;
         self.trash_now(rel, reason).await
+    }
+
+    /// Moves the orphaned staging entry `rel` to the trash with [`ORPHAN_TRASH_REASON`]
+    /// (CORE-038): `.lilith/staging/<name>`, a stray staging handle or a `seal-*` folder, that
+    /// no live handle of this store holds ([`Store::orphans`] lists it). [`Store::trash`]
+    /// refuses the workspace data folder; this is the one narrow way into it, and its entry is
+    /// restored to exactly `rel`, never over anything ([`Store::trash_restore_to`]).
+    ///
+    /// # Errors
+    /// `workspace.read_only`; `store.path_invalid` for any other path, a live handle, or a
+    /// link; `store.git_busy`; `store.io` when there is nothing at `rel` or the move fails.
+    pub async fn trash_staging_orphan(&self, rel: &WsPath) -> Result<TrashRecord, StoreError> {
+        self.writable_store()?;
+        let refused = |why: &str| StoreError::PathInvalid {
+            path: rel.as_str().to_string(),
+            why: why.to_string(),
+        };
+        // By its long name: an 8.3 alias of a live handle names the same folder.
+        let long = self.long_staging_entry(rel).await?;
+        // A handle is never issued over an existing entry (it is made with a new folder), so
+        // an entry that isn't live now can't become live.
+        if self.staging_live(rel, &long) {
+            return Err(refused("a live staging handle holds it"));
+        }
+        self.refuse_links(&long).await?;
+        self.git_gate().wait_clear(GIT_WAIT).await?;
+        self.trash_now(&long, ORPHAN_TRASH_REASON).await
+    }
+
+    /// The long form of the staging entry `rel` (every 8.3 short component expanded), itself a
+    /// staging entry ([`staging_entry`]).
+    ///
+    /// # Errors
+    /// `store.path_invalid` when `rel` is no staging entry, or its long form can't be read or
+    /// isn't one (fail closed).
+    async fn long_staging_entry(&self, rel: &WsPath) -> Result<WsPath, StoreError> {
+        let refused = |why: String| StoreError::PathInvalid {
+            path: rel.as_str().to_string(),
+            why,
+        };
+        if staging_entry(rel).is_none() {
+            return Err(refused(
+                "it is no entry of the workspace's staging folder".to_string(),
+            ));
+        }
+        let (root, owned, probe) = (self.root().to_path_buf(), rel.clone(), self.probe().clone());
+        let long = blocking(move || Ok(long_rel(&root, &owned, &|p| probe.long_form(p))))
+            .await
+            .map_err(|e| refused(format!("its long form can't be read: {e}")))??;
+        if staging_entry(&long).is_none() {
+            return Err(refused(format!(
+                "its long form {long} is no entry of the workspace's staging folder"
+            )));
+        }
+        Ok(long)
+    }
+
+    /// Whether a live staging handle holds the staging entry `rel`, by its name or by `long`'s.
+    fn staging_live(&self, rel: &WsPath, long: &WsPath) -> bool {
+        [rel, long]
+            .iter()
+            .filter_map(|r| staging_entry(r))
+            .any(|name| self.is_live(name))
     }
 
     /// Ruling P3-R7: `store.locked` when a manifest `locks` entry (CORE-035) and `long`, the
@@ -1166,11 +1243,32 @@ impl Store {
                 "{original} is in a sealed version folder, restored only under its own name"
             )));
         }
+        // An orphaned staging entry (`trash_staging_orphan`) comes back to exactly where it was,
+        // and nowhere else: the one exception to the data folder refusal below.
+        let staging = entry.record.reason == ORPHAN_TRASH_REASON
+            && staging_entry(&original).is_some()
+            && rel == original
+            && rewrite.is_none();
+        if staging {
+            let long = self.long_staging_entry(&rel).await?;
+            if self.staging_live(&rel, &long) {
+                return Err(StoreError::PathInvalid {
+                    path: rel.as_str().to_string(),
+                    why: "a live staging handle holds this name".to_string(),
+                });
+            }
+        }
         // The trash's own refusals (by the long name too, so an 8.3 short name is refused like
         // the long one), then a write's, before anything moves; the entry stays as it is. A
         // sealed path is the one exception: it restores, read-only again (CORE-026).
-        let long = self.reserved_on_disk(&rel, "restored to").await?;
-        if in_version_folder(&rel) {
+        let long = if staging {
+            rel.clone()
+        } else {
+            self.reserved_on_disk(&rel, "restored to").await?
+        };
+        if staging {
+            // No manifest, lock or instruction file applies in the staging folder.
+        } else if in_version_folder(&rel) {
             instruction_ok(&rel, who)?;
             instruction_ok(&long, who).map_err(|e| e.naming(&rel))?;
         } else {
@@ -1180,10 +1278,12 @@ impl Store {
         // Manifest `locks` (CORE-035), by the path as recorded and by its long form; a folder
         // with a locked entry beneath it now is never restored either (ruling P3-R7); nor a
         // path an entry's unresolved 8.3 alias could name once it is back.
-        self.check_locks(&rel).await?;
-        self.check_long_locks(&rel, &long).await?;
-        self.refuse_locks_within(&rel, &long).await?;
-        self.refuse_unresolved_aliases(&rel, &long).await?;
+        if !staging {
+            self.check_locks(&rel).await?;
+            self.check_long_locks(&rel, &long).await?;
+            self.refuse_locks_within(&rel, &long).await?;
+            self.refuse_unresolved_aliases(&rel, &long).await?;
+        }
         let payload = {
             let dir = entry.dir.join(PAYLOAD);
             let probe = self.probe().clone();

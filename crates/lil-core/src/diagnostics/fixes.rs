@@ -5,9 +5,20 @@
 //!   [`FixId`], in Appendix M's order. A code's diagnostics metadata (`codes_meta`) lists its
 //!   fixes, the first being the default button; `diagnostics.fix {finding, fix}` runs one of
 //!   the finding's own. What a fix does is its [`FixWork`]. A fix whose work is another plan
-//!   task's (`remove_stale_lock`, plan DF Task 28; `orphan_put_back` and `orphan_trash`, Task
-//!   29) is registered with [`NotBuilt`]: it refuses with `diagnostics.fix_failed`, saying so,
-//!   before anything is asked or changed. That task replaces its work in [`registry`].
+//!   task's (`remove_stale_lock`, plan DF Task 28) is registered with [`NotBuilt`]: it refuses
+//!   with `diagnostics.fix_failed`, saying so, before anything is asked or changed. That task
+//!   replaces its work in [`registry`].
+//! - **The orphans** (CORE-038, PDF-R19; Appendix M "Orphans"): `orphan_put_back` and
+//!   `orphan_trash` act on the orphans the finding's workspace lists now, through
+//!   `tools::OrphanWork`, the same functions `orphan.put_back` and `orphan.trash` run. Put-back
+//!   moves only the orphans whose every file matches an open run, and its run names the ones it
+//!   left; the trash asks once, its `will` naming the orphans it will move (the first 50, then
+//!   how many more), and moves only those. A tool call is a fix run of the workspace's
+//!   `store.orphan` finding on its one orphan (opened when there is none:
+//!   `tools::OrphanFixRuns`), and so is what recovery put back at a workspace's open
+//!   ([`Diagnostics::put_back_at_recovery`]). A `done` run claims the finding; when orphans
+//!   are still listed after it, `store.orphan` is reported again with them, so the finding
+//!   comes back (`came_back_after` the run's fix) instead of waiting in `verifying`.
 //! - **Asking** (QA-112): a fix that deletes, can't be undone, installs something or touches
 //!   the agents' rules has `asks`. `diagnostics.fix` then creates a confirmation through the
 //!   existing flow (`confirm`; `ConfirmWindow.qml`), as `core/drain` does: a suite-scope
@@ -52,12 +63,17 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use super::findings::finding_key;
+use super::place::Component;
 use super::store::{FixRunRow, Row, ms};
 use super::{DIAGNOSTICS_TOPIC, Diagnostics, Finding, Place, Refused, lock};
 use crate::confirm::{ConfState, Confirm, ConfirmRequest};
 use crate::session::Session;
+use crate::store::PutBack;
 use crate::telemetry::{format_ts, parse_ts};
-use crate::tools::{DoctorOffer, offers_allowed};
+use crate::tools::{
+    DoctorOffer, OrphanFix, OrphanFixRuns, OrphanRun, OrphanWork, offers_allowed, recovery_undo,
+};
 
 /// The finding ids this build's commits claim, as `build.rs` records them (`LIL_FIX_CLAIMS`:
 /// `F-<id>@<unix seconds>`, the committer time of the newest commit naming it, comma-separated;
@@ -101,6 +117,9 @@ pub struct Ran {
     pub verified: bool,
 }
 
+/// What a fix acts on and the sentence its confirmation's `will` adds ([`FixWork::scope`]).
+pub type Scope = (Vec<String>, String);
+
 /// What a fix does (module docs).
 pub trait FixWork: Send + Sync {
     /// The plan task that builds it, while it is not built yet: `diagnostics.fix` then refuses
@@ -122,8 +141,38 @@ pub trait FixWork: Send + Sync {
         caller: &'a CallerKind,
     ) -> BoxFuture<'a, Result<Ran, String>>;
 
+    /// What it will act on, read when it is asked for (the orphans the finding's workspace
+    /// lists), with the sentence its confirmation's `will` adds; `None` for a fix that acts on
+    /// no list. `Err` says why it can't run: nothing is asked or changed.
+    fn scope<'a>(
+        &'a self,
+        _d: &'a Diagnostics,
+        _finding: &'a Finding,
+    ) -> BoxFuture<'a, Result<Option<Scope>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Does it for `finding` on `scope` only (what [`FixWork::scope`] gave when it asked, or the
+    /// one item a tool names); `None` is [`FixWork::run`]. `listed` is what this same call
+    /// already listed (the orphans a tool checked its item against), so the work doesn't list
+    /// again; `None` and the work lists once itself.
+    fn run_on<'a>(
+        &'a self,
+        d: &'a Diagnostics,
+        finding: &'a Finding,
+        caller: &'a CallerKind,
+        _scope: Option<&'a [String]>,
+        _listed: Option<&'a [String]>,
+    ) -> BoxFuture<'a, Result<Ran, String>> {
+        self.run(d, finding, caller)
+    }
+
     /// Undoes a run that gave `undo`; only an [`Undo::Undoable`] fix's is asked.
-    fn undo<'a>(&'a self, _undo: Option<&'a Value>) -> BoxFuture<'a, Result<(), String>> {
+    fn undo<'a>(
+        &'a self,
+        _d: &'a Diagnostics,
+        _undo: Option<&'a Value>,
+    ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Err("it can't be undone".to_string()) })
     }
 }
@@ -268,6 +317,185 @@ impl FixWork for Offer {
     }
 }
 
+/// The workspace of a `store.orphan` finding (its place is `workspace:<id>`), and the orphans'
+/// work there.
+fn orphans_of<'a>(d: &Diagnostics, finding: &'a Finding) -> Result<(&'a str, OrphanWork), String> {
+    let ws = finding
+        .place
+        .strip_prefix("workspace:")
+        .ok_or_else(|| format!("finding {} is at no workspace", finding.id))?;
+    let doctor = d.doctor().ok_or("this core runs no workspace checks")?;
+    Ok((ws, doctor.orphans()))
+}
+
+/// `orphan_put_back` (module docs): every listed orphan whose every file matches an open run
+/// goes back; the others stay listed, named in the run's `left`.
+struct OrphanPutBack;
+
+impl FixWork for OrphanPutBack {
+    fn run<'a>(
+        &'a self,
+        d: &'a Diagnostics,
+        finding: &'a Finding,
+        caller: &'a CallerKind,
+    ) -> BoxFuture<'a, Result<Ran, String>> {
+        self.run_on(d, finding, caller, None, None)
+    }
+
+    fn run_on<'a>(
+        &'a self,
+        d: &'a Diagnostics,
+        finding: &'a Finding,
+        _caller: &'a CallerKind,
+        scope: Option<&'a [String]>,
+        listed: Option<&'a [String]>,
+    ) -> BoxFuture<'a, Result<Ran, String>> {
+        Box::pin(async move {
+            let (ws, work) = orphans_of(d, finding)?;
+            // One listing for the call: the tool's, or this one.
+            let now = match listed {
+                Some(listed) => listed.to_vec(),
+                None => work.listed(ws).await?,
+            };
+            let chosen = scope.map_or_else(|| now.clone(), <[String]>::to_vec);
+            if chosen.is_empty() {
+                return Err("the workspace lists no orphan now; nothing was moved".to_string());
+            }
+            let undo = work.put_back(ws, &chosen, &now).await?;
+            Ok(Ran {
+                undo: Some(undo),
+                verified: false,
+            })
+        })
+    }
+
+    fn undo<'a>(
+        &'a self,
+        d: &'a Diagnostics,
+        undo: Option<&'a Value>,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(orphan_undo(d, undo))
+    }
+}
+
+/// `orphan_trash` (module docs): it asks once, naming the listed orphans it will move to the
+/// trash; a sealed version folder and a leftover in the legacy workspace data folder stay
+/// listed (`OrphanWork::refuses_trash`).
+struct OrphanTrash;
+
+impl FixWork for OrphanTrash {
+    fn run<'a>(
+        &'a self,
+        d: &'a Diagnostics,
+        finding: &'a Finding,
+        caller: &'a CallerKind,
+    ) -> BoxFuture<'a, Result<Ran, String>> {
+        self.run_on(d, finding, caller, None, None)
+    }
+
+    fn scope<'a>(
+        &'a self,
+        d: &'a Diagnostics,
+        finding: &'a Finding,
+    ) -> BoxFuture<'a, Result<Option<Scope>, String>> {
+        Box::pin(async move {
+            let (ws, work) = orphans_of(d, finding)?;
+            let (will, left) = trash_scope(work.listed(ws).await?);
+            if will.is_empty() {
+                let whys: Vec<String> = left.iter().map(|(_, why)| why.clone()).collect();
+                return Err(if whys.is_empty() {
+                    "the workspace lists no orphan now".to_string()
+                } else {
+                    format!(
+                        "no listed orphan can be moved to the trash: {}",
+                        whys.join("; ")
+                    )
+                });
+            }
+            let mut text = format!(
+                "It moves {} orphan(s) to the workspace trash, from where each can be restored: \
+                 {}.",
+                will.len(),
+                named(will.iter().map(String::as_str))
+            );
+            if !left.is_empty() {
+                let names = named(left.iter().map(|(o, _)| o.as_str()));
+                text = format!("{text} These stay listed: {names}.");
+            }
+            Ok(Some((will, text)))
+        })
+    }
+
+    fn run_on<'a>(
+        &'a self,
+        d: &'a Diagnostics,
+        finding: &'a Finding,
+        _caller: &'a CallerKind,
+        scope: Option<&'a [String]>,
+        listed: Option<&'a [String]>,
+    ) -> BoxFuture<'a, Result<Ran, String>> {
+        Box::pin(async move {
+            let (ws, work) = orphans_of(d, finding)?;
+            // One listing for the call: the tool's, or this one.
+            let now = match listed {
+                Some(listed) => listed.to_vec(),
+                None => work.listed(ws).await?,
+            };
+            let list = scope.map_or_else(|| trash_scope(now.clone()).0, <[String]>::to_vec);
+            if list.is_empty() {
+                return Err("the workspace lists no orphan now; nothing was moved".to_string());
+            }
+            let undo = work.trash(ws, &list, &now).await?;
+            Ok(Ran {
+                undo: Some(undo),
+                verified: false,
+            })
+        })
+    }
+
+    fn undo<'a>(
+        &'a self,
+        d: &'a Diagnostics,
+        undo: Option<&'a Value>,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(orphan_undo(d, undo))
+    }
+}
+
+/// The most orphans a confirmation names; the rest are counted.
+const NAMED: usize = 50;
+
+/// `names` joined with commas, at most [`NAMED`] of them, then "and n more".
+fn named<'a>(names: impl ExactSizeIterator<Item = &'a str>) -> String {
+    let more = names.len().saturating_sub(NAMED);
+    let shown: Vec<&str> = names.take(NAMED).collect();
+    if more == 0 {
+        shown.join(", ")
+    } else {
+        format!("{} and {more} more", shown.join(", "))
+    }
+}
+
+/// The orphans of `listed` the trash takes, and the ones it leaves listed with why.
+fn trash_scope(listed: Vec<String>) -> (Vec<String>, Vec<(String, String)>) {
+    let mut will = Vec::new();
+    let mut left = Vec::new();
+    for orphan in listed {
+        match OrphanWork::refuses_trash(&orphan) {
+            Some(why) => left.push((orphan, why)),
+            None => will.push(orphan),
+        }
+    }
+    (will, left)
+}
+
+/// Undoes an orphan fix's run (`OrphanWork::undo`).
+async fn orphan_undo(d: &Diagnostics, undo: Option<&Value>) -> Result<(), String> {
+    let undo = undo.ok_or("the run records nothing to undo")?;
+    let doctor = d.doctor().ok_or("this core runs no workspace checks")?;
+    doctor.orphans().undo(undo).await
+}
+
 /// Whether `id` is one of `workspace.doctor`'s offers.
 const fn is_offer(id: FixId) -> bool {
     matches!(
@@ -293,13 +521,13 @@ pub fn registry(restart: Arc<dyn CoreRestart>) -> Vec<Fix> {
                     "Put the orphan back",
                     false,
                     Undo::Undoable,
-                    Arc::new(NotBuilt("plan DF Task 29")),
+                    Arc::new(OrphanPutBack),
                 ),
                 FixId::OrphanTrash => (
                     "Move the orphan to the trash",
                     true,
                     Undo::Undoable,
-                    Arc::new(NotBuilt("plan DF Task 29")),
+                    Arc::new(OrphanTrash),
                 ),
                 FixId::RestartCore => (
                     "Restart the core",
@@ -621,7 +849,10 @@ impl Diagnostics {
                     ),
                 ));
             };
-            return match self.run_fix(chosen, &key, &found, &session.caller).await {
+            return match self
+                .run_fix(chosen, &key, &found, &session.caller, None, None)
+                .await
+            {
                 Ok(run) => Ok(FixAnswer::Ran(run)),
                 Err((run, why)) => Err(failed(chosen, &run, &why, trace_id)),
             };
@@ -656,6 +887,24 @@ impl Diagnostics {
         if let Some(cost) = fix.run.cost() {
             will = format!("{will} {cost}");
         }
+        // A fix that acts on a list names it, and runs on that list alone when approved.
+        let scope = match fix.run.scope(self, finding).await {
+            Ok(Some((scope, text))) => {
+                will = format!("{will} {text}");
+                Some(scope)
+            }
+            Ok(None) => None,
+            Err(why) => {
+                return Err(ErrorBody::new(
+                    &codes::DIAGNOSTICS_FIX_FAILED,
+                    format!(
+                        "\"{}\" can't run: {why}. Nothing was asked or changed.",
+                        fix.label
+                    ),
+                    trace_id,
+                ));
+            }
+        };
         // The hash leaves `will` out: its cost is read live (what a restart interrupts), and
         // the same finding and fix give the same confirmation while it waits, its first text.
         let hashed = json!({"finding": finding.id, "fix": fix.id.id()});
@@ -704,7 +953,9 @@ impl Diagnostics {
                     (Some(fix), Some(finding)) if finding.state.is_open() => {
                         match d.fixes.begin(running(&key, &fix)) {
                             Some(_running) => {
-                                let _ = d.run_fix(&fix, &key, &finding, &caller).await;
+                                let _ = d
+                                    .run_fix(&fix, &key, &finding, &caller, scope.as_deref(), None)
+                                    .await;
                             }
                             None => tracing::info!(
                                 confirmation = %id,
@@ -724,15 +975,57 @@ impl Diagnostics {
 
     /// Runs `fix` for `finding` (store key `key`) and records the run; a `done` run of a fix
     /// that changes something claims the finding, and verifies it when its own check passed.
-    /// `Err` holds the failed run and why. The caller holds its [`running`] mark.
+    /// `Err` holds the failed run and why. The caller holds its [`running`] mark. `scope` is
+    /// [`FixWork::run_on`]'s, and so is `listed`. A `done` orphan fix that leaves orphans
+    /// listed reports `store.orphan` again with them, after the claim, so the finding comes
+    /// back: one listing after the work.
     async fn run_fix(
         &self,
         fix: &Fix,
         key: &str,
         finding: &Finding,
         caller: &CallerKind,
+        scope: Option<&[String]>,
+        listed: Option<&[String]>,
     ) -> Result<FixRun, (FixRun, String)> {
-        let outcome = fix.run.run(self, finding, caller).await;
+        let outcome = fix.run.run_on(self, finding, caller, scope, listed).await;
+        let ran = self.record_ran(fix, key, finding, outcome);
+        if ran.is_ok() && matches!(fix.id, FixId::OrphanPutBack | FixId::OrphanTrash) {
+            self.orphans_remain(finding).await;
+        }
+        ran
+    }
+
+    /// Reports `store.orphan` at `finding`'s workspace with the orphans it lists now, when it
+    /// lists any (module docs).
+    async fn orphans_remain(&self, finding: &Finding) {
+        let listed = match orphans_of(self, finding) {
+            Ok((ws, work)) => work.listed(ws).await.map(|l| (ws, l)),
+            Err(why) => Err(why),
+        };
+        match listed {
+            Ok((_, listed)) if listed.is_empty() => {}
+            Ok((ws, listed)) => self.report(
+                &codes::STORE_ORPHAN,
+                Place::new(Component::Workspace, ws),
+                &format!("{} orphan(s) are still listed for review", listed.len()),
+                json!({ "orphans": listed }),
+            ),
+            Err(why) => {
+                tracing::info!(finding = %finding.id, %why, "the orphans left after a fix can't be listed");
+            }
+        }
+    }
+
+    /// Records the run of `fix` for `finding` (store key `key`) that gave `outcome`, as
+    /// [`Diagnostics::run_fix`] says.
+    fn record_ran(
+        &self,
+        fix: &Fix,
+        key: &str,
+        finding: &Finding,
+        outcome: Result<Ran, String>,
+    ) -> Result<FixRun, (FixRun, String)> {
         let at_ms = ms(self.clock.utc_now());
         let id = match self.fixes.set.get() {
             Some(fixes) => fixes.ids.id("fr"),
@@ -881,7 +1174,7 @@ impl Diagnostics {
             return Err(unknown(&recorded.run.finding, trace_id));
         }
         fix.run
-            .undo(recorded.run.undo.as_ref())
+            .undo(self, recorded.run.undo.as_ref())
             .await
             .map_err(|why| {
                 error(
@@ -921,6 +1214,60 @@ impl Diagnostics {
         self.change(|f, now_ms, fx| f.good_run(code.code, place, now_ms, fx))
     }
 
+    /// Records what recovery put back at the open of workspace `ws_id` (PDF-R19) as a `done`
+    /// `orphan_put_back` run of its `store.orphan` finding, opened when it has none, which you
+    /// can undo; the finding is then `verifying`, and `workspace.orphans` passing verifies it.
+    pub fn put_back_at_recovery(&self, ws_id: &str, put_back: &[PutBack]) {
+        if put_back.is_empty() {
+            return;
+        }
+        let Some(fix) = self
+            .fixes
+            .set
+            .get()
+            .and_then(|f| f.get(FixId::OrphanPutBack.id()))
+            .cloned()
+        else {
+            tracing::info!(
+                workspace = ws_id,
+                "orphans were put back before the fixes were set; no fix run records them"
+            );
+            return;
+        };
+        let names: Vec<&str> = put_back.iter().map(|p| p.orphan.as_str()).collect();
+        let (finding, key) = self.orphan_finding(
+            ws_id,
+            &format!(
+                "{} orphan(s) were put back at the workspace's open",
+                names.len()
+            ),
+            json!({ "put_back": names }),
+        );
+        let ran = Ran {
+            undo: Some(recovery_undo(ws_id, put_back)),
+            verified: false,
+        };
+        let _ = self.record_ran(&fix, &key, &finding, Ok(ran));
+    }
+
+    /// The `store.orphan` finding of workspace `ws_id` and its store key, reported with
+    /// `message` and `data` first when there is no open one.
+    fn orphan_finding(&self, ws_id: &str, message: &str, data: Value) -> (Finding, String) {
+        let place = Place::new(Component::Workspace, ws_id);
+        let open = self
+            .change(|f, _, _| f.of(codes::STORE_ORPHAN.code, &place))
+            .filter(|f| f.state.is_open());
+        let finding = match open {
+            Some(finding) => finding,
+            None => {
+                self.report(&codes::STORE_ORPHAN, place.clone(), message, data);
+                self.change(|f, _, _| f.of(codes::STORE_ORPHAN.code, &place))
+                    .expect("the finding was just reported")
+            }
+        };
+        (finding, finding_key(codes::STORE_ORPHAN.code, &place))
+    }
+
     /// The fix runs of the finding of store key `key`, oldest first.
     pub(super) fn fix_runs_of(&self, key: &str) -> Vec<FixRun> {
         lock(&self.fixes.runs)
@@ -929,6 +1276,68 @@ impl Diagnostics {
             .filter(|r| r.key == key)
             .map(|r| r.run.clone())
             .collect()
+    }
+}
+
+impl OrphanFixRuns for Diagnostics {
+    fn run<'a>(
+        &'a self,
+        ws_id: &'a str,
+        fix: OrphanFix,
+        orphan: &'a str,
+        listed: &'a [String],
+        caller: &'a CallerKind,
+        trace_id: &'a str,
+    ) -> BoxFuture<'a, Result<OrphanRun, ErrorBody>> {
+        Box::pin(async move {
+            let id = match fix {
+                OrphanFix::PutBack => FixId::OrphanPutBack,
+                OrphanFix::Trash => FixId::OrphanTrash,
+            };
+            let chosen = self
+                .fixes
+                .set
+                .get()
+                .and_then(|f| f.get(id.id()))
+                .cloned()
+                .ok_or_else(|| {
+                    ErrorBody::new(
+                        &codes::DIAGNOSTICS_FIX_FAILED,
+                        "This core runs no fixes; nothing was changed.",
+                        trace_id,
+                    )
+                })?;
+            let (finding, key) = self.orphan_finding(
+                ws_id,
+                &format!("{orphan} is listed for review"),
+                json!({ "orphans": [orphan] }),
+            );
+            let Some(_running) = self.fixes.begin(running(&key, &chosen)) else {
+                return Err(ErrorBody::new(
+                    &codes::PARAMS_INVALID,
+                    format!(
+                        "\"{}\" is already running for finding {}; wait for it to end",
+                        chosen.label, finding.id
+                    ),
+                    trace_id,
+                ));
+            };
+            let scope = [orphan.to_string()];
+            match self
+                .run_fix(&chosen, &key, &finding, caller, Some(&scope), Some(listed))
+                .await
+            {
+                Ok(run) => Ok(OrphanRun {
+                    id: run.id,
+                    finding: run.finding,
+                    fix: run.fix,
+                    at: run.at,
+                    result: run.result.as_str().to_string(),
+                    undo: run.undo,
+                }),
+                Err((run, why)) => Err(failed(&chosen, &run, &why, trace_id)),
+            }
+        })
     }
 }
 

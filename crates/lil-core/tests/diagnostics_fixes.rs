@@ -3,10 +3,10 @@
 //! the confirmations built directly (an app "connects" by `UiPresence::opened` and answers
 //! through `Confirm::answer`), and the fix tools through a real test-channel core.
 //!
-//! The fixes whose work is plan DF Task 28's and Task 29's are pinned as "not built yet"; the
-//! tests that need a fix that can be undone, or one that deletes, give `orphan_put_back` and
-//! `orphan_trash` a test work of their own (`Fixes::with_work`), with Appendix M's label, asking
-//! and undo. Wall-clock durations are failure deadlines only (QA-031).
+//! The fix whose work is plan DF Task 28's is pinned as "not built yet"; the tests that need a
+//! fix that can be undone, or one that deletes, give `orphan_put_back` and `orphan_trash` a test
+//! work of their own (`Fixes::with_work`), with Appendix M's label, asking and undo (their own
+//! work is `tests/orphans.rs`'s). Wall-clock durations are failure deadlines only (QA-031).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -76,7 +76,11 @@ impl FixWork for PutBack {
         })
     }
 
-    fn undo<'a>(&'a self, undo: Option<&'a Value>) -> BoxFuture<'a, Result<(), String>> {
+    fn undo<'a>(
+        &'a self,
+        _d: &'a Diagnostics,
+        undo: Option<&'a Value>,
+    ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             assert_eq!(undo, Some(&json!({"moved": ["render.png"]})));
             self.0.undo_calls.fetch_add(1, Ordering::SeqCst);
@@ -887,11 +891,7 @@ async fn fixes_that_cant_run_change_nothing() {
         &Place::new(Component::Workspace, WS),
     );
     let orphan = fx.open(&codes::STORE_ORPHAN, &orphan_place());
-    for (id, fix, task) in [
-        (&lock, "remove_stale_lock", "plan DF Task 28"),
-        (&orphan, "orphan_put_back", "plan DF Task 29"),
-        (&orphan, "orphan_trash", "plan DF Task 29"),
-    ] {
+    for (id, fix, task) in [(&lock, "remove_stale_lock", "plan DF Task 28")] {
         let refused = fx.fix(&app(), id, fix).await.unwrap_err();
         assert_eq!(refused.code, "diagnostics.fix_failed", "{fix}: {refused:?}");
         assert!(

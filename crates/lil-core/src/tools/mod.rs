@@ -11,6 +11,7 @@ pub mod dispatcher;
 pub mod doctor_tools;
 pub mod job_tools;
 pub mod note_tools;
+pub mod orphan_tools;
 pub mod paging;
 pub mod pick_log;
 pub mod project_tools;
@@ -43,6 +44,10 @@ pub use doctor_tools::{
 };
 pub use job_tools::{JOB_RETRY, register_job_tools};
 pub use note_tools::register_note_tools;
+pub use orphan_tools::{
+    ORPHAN_TRASH_REASON, OrphanFix, OrphanFixRuns, OrphanRun, OrphanWork, recovery_undo,
+    register_orphan_tools,
+};
 pub use paging::{offset_of, offset_page};
 pub use project_tools::{DIAGNOSTICS_MODULE, register_project_tools};
 pub use record_stage::WorkspaceRecord;
@@ -127,6 +132,7 @@ pub fn core_registry(
         ),
     );
     register_trash_tools(&mut reg, &personal, services);
+    register_orphan_tools(&mut reg, services);
     register_asset_read_tools(&mut reg);
     register_asset_tools(&mut reg, services);
     register_note_tools(&mut reg, services);

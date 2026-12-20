@@ -767,6 +767,63 @@ async fn failed_seal_leaves_no_half_version() {
     }
 }
 
+/// A failed seal whose undo can't take everything back says so in its error, naming the
+/// `seal-*` folder that stays as an orphan; the error keeps the failure's own code.
+#[tokio::test(start_paused = true)] // spec: CORE-026, CORE-038
+async fn a_failed_seal_that_leaves_its_folder_names_it() {
+    let ws = workspace();
+    let m = ws.run(
+        "r_1",
+        &[("a.png", "candidate", None), ("b.png", "candidate", None)],
+    );
+    let fp = FailPoints::none();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (seen, staging) = (calls.clone(), ws.file(".lilith/staging"));
+    // The third call moves the sealing folder into place: before failing it, someone drops a
+    // file into that folder, so the undo can't remove it.
+    fp.on(
+        "store.replace",
+        Box::new(move || {
+            if seen.fetch_add(1, Ordering::SeqCst) + 1 < 3 {
+                return Ok(());
+            }
+            let folder = std::fs::read_dir(&staging)?
+                .map(|e| e.unwrap().path())
+                .find(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("seal-")
+                })
+                .expect("the sealing folder");
+            write_file(&folder.join("dropped.txt"), b"someone else's file");
+            Err(io::Error::other("fail point store.replace: io"))
+        }),
+    );
+    let result = seal(
+        &ws.store(fp),
+        request("r_1", "1.0.0", &["a.png", "b.png"], m),
+    )
+    .await;
+    let Err(e @ StoreError::LeftOrphan { folder, .. }) = &result else {
+        panic!("expected the folder left as an orphan, got {result:?}");
+    };
+    assert_eq!(ws.seal_folders(), [folder.as_str()]);
+    let body = e.to_error("t");
+    assert_eq!(body.code, "store.io", "{body:?}");
+    assert!(
+        body.message.contains(folder.as_str()) && body.message.contains("orphan"),
+        "{body:?}"
+    );
+    assert_eq!(body.data.as_ref().unwrap()["orphan"], folder.as_str());
+    for name in ["a.png", "b.png"] {
+        assert!(
+            ws.exists(&format!("{ASSET}/candidates/r_1/{name}")),
+            "{name}"
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)] // spec: CORE-041
 async fn seal_reports_post_move_identities() {
     let ws = workspace();

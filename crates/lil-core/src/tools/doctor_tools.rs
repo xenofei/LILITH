@@ -382,6 +382,17 @@ impl DoctorChecks {
         }
     }
 
+    /// The orphans' work over the same workspaces (CORE-038; `orphan_put_back` and
+    /// `orphan_trash`, Diagnostics' fixes of `store.orphan`).
+    pub fn orphans(&self) -> super::OrphanWork {
+        super::OrphanWork::new(self.hub.clone())
+    }
+
+    /// The default workspace's id, the subject of its `workspace:` place.
+    pub fn default_id(&self) -> Option<String> {
+        self.hub.default_id()
+    }
+
     /// The default workspace, open; else check `id`'s `skipped` result saying why.
     async fn default_open(&self, id: &str) -> Result<Arc<OpenWorkspace>, DoctorCheck> {
         let Some(ws) = self.hub.default_ref() else {
@@ -1462,13 +1473,25 @@ fn watcher_check(open: &OpenWorkspace) -> DoctorCheck {
 /// never fixed.
 async fn listed_checks(open: &OpenWorkspace) -> Vec<DoctorCheck> {
     let orphans = match open.store.orphans().await {
-        Ok(found) => listed(
-            "workspace.orphans",
-            "no orphans",
-            "orphan(s), never deleted",
-            found.iter().map(|o| o.as_str().to_string()).collect(),
-            "look at them, keep what you need and delete the rest yourself",
-        ),
+        Ok(found) => {
+            // Each orphan is listed in the workspace's `store.orphan` finding, whose fixes put
+            // it back or move it to the trash (CORE-038; Appendix M "Orphans").
+            if !found.is_empty() {
+                let paths: Vec<&str> = found.iter().map(WsPath::as_str).collect();
+                open.store.diagnostics().report(
+                    &codes::STORE_ORPHAN,
+                    &format!("{} orphan(s) are listed for review", found.len()),
+                    json!({ "orphans": paths }),
+                );
+            }
+            listed(
+                "workspace.orphans",
+                "no orphans",
+                "orphan(s), never deleted",
+                found.iter().map(|o| o.as_str().to_string()).collect(),
+                "put them back or move them to the trash from Diagnostics",
+            )
+        }
         Err(e) => DoctorCheck::new(
             "workspace.orphans",
             PROBLEM,

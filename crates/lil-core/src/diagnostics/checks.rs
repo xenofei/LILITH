@@ -475,6 +475,7 @@ impl Diagnostics {
             self.report(check.code, place.clone(), &detail, Value::Null);
             self.change(|f, _, _| f.of(code, &place))
         } else if passes(check, state) {
+            self.orphans_passed(check.id);
             self.change(|f, now_ms, fx| f.pass(code, &place, now_ms, fx))
         } else {
             None
@@ -539,6 +540,18 @@ impl Diagnostics {
             .collect()
     }
 
+    /// Check `id` passed: when it is `workspace.orphans`, the default workspace lists no orphan,
+    /// so its `store.orphan` finding (CORE-038) is verified too, as a run of its check would.
+    fn orphans_passed(&self, id: &str) {
+        if id != "workspace.orphans" {
+            return;
+        }
+        if let Some(ws) = self.doctor().and_then(DoctorChecks::default_id) {
+            let place = Place::new(Component::Workspace, &ws);
+            self.change(|f, now_ms, fx| f.pass(codes::STORE_ORPHAN.code, &place, now_ms, fx));
+        }
+    }
+
     /// `workspace.doctor` reported `checks` (module docs): each that passes verifies its
     /// check's open finding, as a run of the check would. It opens none and publishes no
     /// `check_ran`.
@@ -548,6 +561,7 @@ impl Diagnostics {
                 continue;
             };
             if passes(check, CheckState::of(&c.state)) {
+                self.orphans_passed(check.id);
                 let place = Place::new(Component::Check, check.id);
                 self.change(|f, now_ms, fx| f.pass(check.code.code, &place, now_ms, fx));
             }

@@ -113,7 +113,8 @@ impl CodeMeta {
 }
 
 /// Every code's metadata, in [`codes::ALL`](crate::codes::ALL)'s order. `causes` is empty for
-/// every code until a task of plan DF names a cause (inhibition, QA-115).
+/// every code until a task of plan DF names a cause (inhibition, QA-115): `store.orphan` causes
+/// `check.workspace.orphans` (the check lists the orphans the finding holds).
 pub const META: &[(&CodeSpec, CodeMeta)] = &[
     (&c::CONFIRM_DENIED, QUIET),
     (&c::CONFIRM_EXPIRED, QUIET),
@@ -240,7 +241,10 @@ pub const META: &[(&CodeSpec, CodeMeta)] = &[
     ),
     (
         &c::STORE_ORPHAN,
-        NEEDS_YOU.with_fixes(&[FixId::OrphanPutBack, FixId::OrphanTrash]),
+        CodeMeta {
+            causes: &["check.workspace.orphans"],
+            ..NEEDS_YOU.with_fixes(&[FixId::OrphanPutBack, FixId::OrphanTrash])
+        },
     ),
     (&c::CAP_ALERT, QUIET),
     (&c::HARDWARE_ALERT, QUIET),

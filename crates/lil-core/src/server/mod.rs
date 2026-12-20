@@ -907,6 +907,15 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         }),
     ));
     diagnostics.claim_from_build(&build_claims(), lil_protocol::BUILD_ID);
+    // The orphans (CORE-038, PDF-R19): `orphan.put_back` and `orphan.trash` run as fix runs, and
+    // what recovery puts back at a workspace's open is recorded as one you can undo.
+    let _ = asset_services.orphan_fixes.set(diagnostics.clone());
+    let weak = Arc::downgrade(&diagnostics);
+    hub.set_put_back_hook(Arc::new(move |ws, put_back| {
+        if let Some(d) = weak.upgrade() {
+            d.put_back_at_recovery(&ws.id, &put_back);
+        }
+    }));
     // `asset.trash`'s in-use check (P4b-R32), right after the jobs exist: until now its slot was
     // empty, and an empty slot refuses (fail closed).
     let _ = asset_services.asset_use.set(Arc::new(ServerAssetUse {

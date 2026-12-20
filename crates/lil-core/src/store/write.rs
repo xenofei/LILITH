@@ -144,6 +144,13 @@ pub enum StoreError {
         expected: String,
         found: String,
     },
+    /// A seal failed with `error`, and its undo couldn't take everything back: `folder` (its
+    /// `seal-*` sealing folder) stays as an orphan, listed for review, with nothing lost. The
+    /// code and data are `error`'s, with `orphan` naming the folder.
+    LeftOrphan {
+        error: Box<StoreError>,
+        folder: WsPath,
+    },
 }
 
 impl StoreError {
@@ -275,6 +282,15 @@ impl StoreError {
                 Some(json!({ "path": path.as_str() })),
             ),
             StoreError::Invalid(_) => (&PARAMS_INVALID, None),
+            StoreError::LeftOrphan { error, folder } => {
+                let mut body = error.to_error(trace_id);
+                body.message = self.to_string();
+                let data = body.data.get_or_insert_with(|| json!({}));
+                if let Some(data) = data.as_object_mut() {
+                    data.insert("orphan".to_string(), Value::from(folder.as_str()));
+                }
+                return body;
+            }
         };
         let mut body = ErrorBody::new(spec, self.to_string(), trace_id);
         body.data = data;
@@ -373,6 +389,11 @@ impl std::fmt::Display for StoreError {
                  there first, then restore it again"
             ),
             StoreError::Invalid(why) => f.write_str(why),
+            StoreError::LeftOrphan { error, folder } => write!(
+                f,
+                "{error}; the failed seal couldn't take everything back, so its folder \
+                 `{folder}` stays as an orphan, listed for review, with nothing in it lost"
+            ),
         }
     }
 }
@@ -490,6 +511,13 @@ pub struct RecoveryReport {
     /// made), for [`Store::orphans_with_conflicts`]: the open lists its orphans without walking
     /// the tree again.
     pub conflict_copies: Vec<WsPath>,
+    /// The orphans put back because every file of each matched an open run (CORE-038,
+    /// PDF-R19; [`Store::put_back_orphan`]): each is a fix run its caller records, which can be
+    /// undone.
+    pub put_back: Vec<super::PutBack>,
+    /// Folders the walk couldn't list, skipped (reported as `core.upkeep_failed`): what is in
+    /// them is recovered at a later open.
+    pub unlisted: Vec<WsPath>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -886,16 +914,19 @@ struct Scanned {
     /// orphan list's conflict files ([`Store::orphans`]), so the open walks the tree once
     /// (plan-2b Minor 9).
     conflicts: Vec<PathBuf>,
+    /// The folders that couldn't be listed, each with why.
+    unlisted: Vec<(PathBuf, String)>,
 }
 
 /// Every temp and backup file under `root`, skipping `.git`, the root's `.trash` and legacy
 /// workspace data folder (R4: nothing in it is moved or deleted), and links; and in the same
 /// walk every conflict copy outside the root's workspace data folders (a link with such a name
 /// counts, as in the orphan scan). Folders are listed through `probe`. A folder that can't be
-/// listed is logged and skipped.
+/// listed is skipped and named in `unlisted`.
 fn scan_leftovers(root: &Path, probe: &dyn Probe) -> io::Result<Scanned> {
     let mut found = Vec::new();
     let mut conflicts = Vec::new();
+    let mut unlisted = Vec::new();
     // Each folder, and whether it is in the root's workspace data folder (no orphans there).
     let mut folders = vec![(root.to_path_buf(), false)];
     while let Some((dir, in_data_dir)) = folders.pop() {
@@ -903,7 +934,7 @@ fn scan_leftovers(root: &Path, probe: &dyn Probe) -> io::Result<Scanned> {
             Ok(entries) => entries,
             Err(e) if dir == root => return Err(e),
             Err(e) => {
-                tracing::warn!(dir = %dir.display(), error = %e, "recovery can't list a folder");
+                unlisted.push((dir, e.to_string()));
                 continue;
             }
         };
@@ -944,6 +975,7 @@ fn scan_leftovers(root: &Path, probe: &dyn Probe) -> io::Result<Scanned> {
     Ok(Scanned {
         leftovers: found,
         conflicts,
+        unlisted,
     })
 }
 
@@ -2789,6 +2821,12 @@ impl Store {
     ///
     /// Then the staging handles are swept ([`Store::sweep_staging`]): under `core.lock` every
     /// handle is a dead core's, so empty ones are removed and the rest are kept as orphans.
+    /// Last, every orphan whose every file matches one open run is put back
+    /// ([`Store::put_back_orphan`]; PDF-R19), and the report lists it; the others stay listed.
+    ///
+    /// A step that fails (a folder the walk can't list, a temp file, row or backup that can't
+    /// be resolved, the orphans that can't be listed) is reported as `core.upkeep_failed` and
+    /// left for the next open.
     ///
     /// No content is deleted that isn't the core's own or a duplicate. A read-only store
     /// recovers nothing (`workspace.read_only`).
@@ -2800,9 +2838,28 @@ impl Store {
         let Scanned {
             leftovers,
             conflicts,
+            unlisted,
         } = blocking(move || scan_leftovers(&root, probe.as_ref()))
             .await
             .map_err(|e| StoreError::io(&root_rel, &e))?;
+        if !unlisted.is_empty() {
+            report.unlisted = unlisted.iter().map(|(dir, _)| self.rel_of(dir)).collect();
+            tracing::warn!(?unlisted, "recovery can't list some folders");
+            let diagnostics = &self.diagnostics;
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                &format!(
+                    "Recovery couldn't list {} folder(s), so what they hold is recovered at a later open: {}",
+                    unlisted.len(),
+                    unlisted
+                        .iter()
+                        .map(|(dir, why)| format!("{} ({why})", self.rel_of(dir)))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+                json!({"folders": report.unlisted.iter().map(WsPath::as_str).collect::<Vec<_>>()}),
+            );
+        }
 
         for temp in leftovers.iter().filter(|l| l.kind == LeftoverKind::Temp) {
             let pid = temp.pid;
@@ -2812,7 +2869,14 @@ impl Store {
             match self.remove(&temp.path).await {
                 Ok(()) => report.temps_removed.push(self.rel_of(&temp.path)),
                 Err(e) => {
-                    tracing::warn!(path = %temp.path.display(), error = %e, "a stale temp file stays")
+                    let rel = self.rel_of(&temp.path);
+                    tracing::warn!(path = %rel, error = %e, "a stale temp file stays");
+                    let diagnostics = &self.diagnostics;
+                    diagnostics.report(
+                        &codes::CORE_UPKEEP_FAILED,
+                        &format!("A stale temporary file couldn't be removed; the next open tries again: {e}"),
+                        json!({"path": rel.as_str()}),
+                    );
                 }
             }
         }
@@ -2842,6 +2906,12 @@ impl Store {
             };
             if let Err(e) = self.resolve_row(&row, &mut report).await {
                 tracing::warn!(path = %rel, error = %e, "a pending replace stays for the next open");
+                let diagnostics = &self.diagnostics;
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    &format!("A write that was stopped couldn't be resolved; it stays for the next open: {e}"),
+                    json!({"path": rel.as_str()}),
+                );
             }
         }
 
@@ -2870,6 +2940,12 @@ impl Store {
                 .await
             {
                 tracing::warn!(path = %rel, error = %e, "a backup stays for the next open");
+                let diagnostics = &self.diagnostics;
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    &format!("A backup left by a stopped write couldn't be resolved; it stays for the next open: {e}"),
+                    json!({"path": rel.as_str()}),
+                );
             }
         }
 
@@ -2894,6 +2970,31 @@ impl Store {
         copies.extend(report.conflicts_kept.iter().cloned());
         copies.sort();
         copies.dedup();
+        // The orphans whose every file matches an open run go back where they belong (PDF-R19).
+        let put_back = match self.orphans_with_conflicts(copies.clone()).await {
+            Ok(listed) => self.put_back_listed(&listed).await,
+            Err(e) => Err(e.to_string()),
+        };
+        match put_back {
+            Ok(put_back) => report.put_back = put_back,
+            Err(e) => {
+                tracing::warn!(error = %e, "the orphans can't be listed; none is put back at this open");
+                let diagnostics = &self.diagnostics;
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    &format!(
+                        "The orphans couldn't be listed, so none was put back at this open: {e}"
+                    ),
+                    json!(null),
+                );
+            }
+        }
+        let gone: Vec<String> = report
+            .put_back
+            .iter()
+            .map(|p| super::paths::path_key(&p.orphan))
+            .collect();
+        copies.retain(|c| !gone.contains(&c.key()));
         report.conflict_copies = copies;
         Ok(report)
     }

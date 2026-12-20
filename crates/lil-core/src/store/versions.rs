@@ -603,9 +603,17 @@ impl Store {
             Err(e) => Err(e),
         };
         if let Err(e) = placed {
-            self.undo_seal(&done, &sealing).await;
+            let stays = self.undo_seal(&done, &sealing).await;
             self.forget_handle(&handle);
-            return Err(e);
+            if stays.is_empty() {
+                return Err(e);
+            }
+            let folder = self.rel_of(&sealing);
+            tracing::warn!(answered = true, folder = %folder, ?stays, "a failed seal's folder stays as an orphan");
+            return Err(StoreError::LeftOrphan {
+                error: Box::new(e),
+                folder,
+            });
         }
         self.forget_handle(&handle);
 
@@ -789,14 +797,16 @@ impl Store {
     /// Undoes what a failed seal did in `sealing`, newest first: moved files go back to the
     /// run, writable again; copies and the snapshot are removed only while they still hold the
     /// bytes the seal put there. The folder is removed once it is empty; whatever stays in it
-    /// is an orphan, and nothing is lost.
+    /// is an orphan, and nothing is lost. Returns what stays, each with why (none when the
+    /// folder went).
     ///
     /// CORE-110: removing a copy or the snapshot is a hard delete, of the core's own bytes
     /// that this call wrote moments before (a copy whose original is still in the run, or the
     /// snapshot of a manifest that is still on disk). It goes through the store's
     /// `remove_if_hash`, which hashes and deletes through one unshared handle, so a file that
     /// changed since is never deleted.
-    async fn undo_seal(&self, done: &[Done], sealing: &Path) {
+    async fn undo_seal(&self, done: &[Done], sealing: &Path) -> Vec<String> {
+        let mut stays = Vec::new();
         for step in done.iter().rev() {
             match step {
                 Done::Moved { sealing: at, run } => {
@@ -808,7 +818,7 @@ impl Store {
                         })
                         .await;
                     if let Err(e) = back {
-                        tracing::warn!(path = %step_path(step).display(), error = %e, "a file of a failed seal stays in its sealing folder");
+                        stays.push(format!("{} ({e})", self.rel_of(step_path(step))));
                     }
                 }
                 Done::Made { path, sha256 } => {
@@ -819,10 +829,10 @@ impl Store {
                     {
                         Ok(true) => {}
                         Ok(false) => {
-                            tracing::warn!(path = %step_path(step).display(), "a copy of a failed seal changed; it stays in its sealing folder");
+                            stays.push(format!("{} (changed since)", self.rel_of(step_path(step))));
                         }
                         Err(e) => {
-                            tracing::warn!(path = %step_path(step).display(), error = %e, "a copy of a failed seal stays in its sealing folder");
+                            stays.push(format!("{} ({e})", self.rel_of(step_path(step))));
                         }
                     }
                 }
@@ -830,8 +840,9 @@ impl Store {
         }
         let dir = sealing.to_path_buf();
         if let Err(e) = blocking(move || fsops::remove_empty_dir(&dir)).await {
-            tracing::warn!(dir = %sealing.display(), error = %e, "a failed seal's folder stays as an orphan");
+            stays.push(format!("{} ({e})", self.rel_of(sealing)));
         }
+        stays
     }
 
     /// Step 7: every file of the sealed `version` folder hashed (its hash recorded as the

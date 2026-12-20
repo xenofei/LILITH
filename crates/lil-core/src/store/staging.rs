@@ -99,7 +99,7 @@ impl Store {
 
     /// Whether the staging entry `name` is one of this store's live handles (or its sealing
     /// folder).
-    fn is_live(&self, name: &str) -> bool {
+    pub(super) fn is_live(&self, name: &str) -> bool {
         let live = self
             .live_handles
             .lock()
