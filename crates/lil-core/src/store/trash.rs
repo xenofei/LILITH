@@ -40,8 +40,12 @@
 //! - purges the entries whose `purge_after` has passed. This purge is one of the only hard
 //!   deletes in `lil-core` (CORE-110), with stale temps and settled backups, empty staging
 //!   handles, a failed seal's own copies and the index rebuild. `fsops::remove_dir_all` clears
-//!   the read-only attribute first, so a sealed payload is purged too. An entry whose record
-//!   can't be read, or is a cloud-only placeholder (never downloaded), is kept;
+//!   the read-only attribute first, so a sealed payload is purged too. An entry's `payload`
+//!   goes first, retried while a file in it is held (`Store::fs_retry`), and its
+//!   `restore.json` only once the payload is gone: the record is the entry's commit marker, so a
+//!   purge stopped part-way leaves an entry that is still listed, and the next pass purges the
+//!   rest. An entry whose record can't be read, or is a cloud-only placeholder (never
+//!   downloaded), is kept;
 //! - moves the folders of `rejected` runs to the trash 90 days after their version's sign-off
 //!   date, unless `pinned` (CORE-032), and records `trashed_utc` on the run with
 //!   `edit_manifest` (the one change I5 allows on a signed-off run). A run's sign-off date is
@@ -498,11 +502,47 @@ pub(super) fn drop_rewritten_entry(payload: &Path, dir: &Path, day: &Path) -> io
     drop_empty_entry(dir, day)
 }
 
-/// The purge of one entry: its whole folder, then the day's when that is empty (CORE-110).
-///
-/// The trash path is checked for links again right before the delete (`.trash`, the day and the
-/// entry folder), so a link made since the entries were listed is never followed.
+/// The purge of one entry (CORE-110): [`purge_payload`], then [`finish_purge`], in one try.
 pub(super) fn purge_entry(
+    root: &Path,
+    probe: &dyn Probe,
+    dir: &Path,
+    day: &Path,
+) -> io::Result<()> {
+    purge_payload(root, probe, dir, day)?;
+    finish_purge(root, probe, dir, day)
+}
+
+/// A purge's first step: the entry's `payload` folder (one already gone is fine). A file held
+/// in it fails the step part-way; the record stays, so the entry is still listed and the next
+/// pass purges what is left.
+///
+/// The trash path is checked for links again right before the delete (`.trash`, the day, the
+/// entry folder and its `payload`), so a link made since the entries were listed is never
+/// followed.
+pub(super) fn purge_payload(
+    root: &Path,
+    probe: &dyn Probe,
+    dir: &Path,
+    day: &Path,
+) -> io::Result<()> {
+    let payload = dir.join(PAYLOAD);
+    refuse_linked_trash(root, probe)?;
+    refuse_link_at(day, probe)?;
+    refuse_link_at(dir, probe)?;
+    refuse_link_at(&payload, probe)?;
+    match fsops::remove_dir_all(&payload) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        done => done,
+    }
+}
+
+/// A purge's last step, once [`purge_payload`] is done: the record, the entry's commit marker,
+/// then the entry folder (with any stray temp in it) and the day's folder when that is empty.
+/// It is refused while the payload is still there, so the record never goes before the
+/// payload, whatever order the folder lists them in. The links are checked again
+/// as in [`purge_payload`].
+pub(super) fn finish_purge(
     root: &Path,
     probe: &dyn Probe,
     dir: &Path,
@@ -511,6 +551,17 @@ pub(super) fn purge_entry(
     refuse_linked_trash(root, probe)?;
     refuse_link_at(day, probe)?;
     refuse_link_at(dir, probe)?;
+    match lil_platform::fs::attributes(&dir.join(PAYLOAD)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        Ok(_) => {
+            return Err(io::Error::other(format!(
+                "the payload of {} is still there, so its {RECORD} stays",
+                dir.display()
+            )));
+        }
+    }
+    fsops::remove_file(&dir.join(RECORD))?;
     fsops::remove_dir_all(dir)?;
     remove_if_empty(day);
     Ok(())
@@ -1560,7 +1611,21 @@ impl Store {
             }
             let (dir, day) = (entry.dir.clone(), entry.day.clone());
             let (root, probe) = (root.clone(), self.probe().clone());
-            match blocking(move || purge_entry(&root, probe.as_ref(), &dir, &day)).await {
+            // The payload first, retried while a file in it is held (a scanner, the indexer);
+            // the record last, only once the payload is gone (module docs).
+            let payload = {
+                let (root, probe, dir, day) =
+                    (root.clone(), probe.clone(), dir.clone(), day.clone());
+                self.fs_retry(None, move || {
+                    purge_payload(&root, probe.as_ref(), &dir, &day)
+                })
+                .await
+            };
+            let purged = match payload {
+                Ok(()) => blocking(move || finish_purge(&root, probe.as_ref(), &dir, &day)).await,
+                Err(e) => Err(e),
+            };
+            match purged {
                 Ok(()) => {
                     self.diagnostics()
                         .passed(&codes::CORE_UPKEEP_FAILED, Op::of("trash.purge"));
@@ -1889,5 +1954,54 @@ mod tests {
         ] {
             assert!(!in_version_folder(&WsPath::parse(no).unwrap()), "{no}");
         }
+    }
+
+    /// CORE-110: an entry's record goes only after its payload. The order comes from the purge's
+    /// steps, never from the order the folder lists its names in: the test checks the record at
+    /// the moment the payload is gone, and a stray temp that lists before `payload` goes with
+    /// the entry folder, after the record.
+    #[test] // spec: CORE-110, ARCH-058
+    fn a_purge_removes_the_record_last() {
+        use lil_platform::fs::{Share, SystemProbe};
+        use lil_testkit::HandleHolder;
+        use lil_testkit::files::write_file;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let day = root.join(TRASH_DIR).join("2027-01-01");
+        let dir = day.join("te_0123456789abcdef");
+        let (payload, record) = (dir.join(PAYLOAD), dir.join(RECORD));
+        write_file(&record, b"{}");
+        write_file(&dir.join(".a-stray-temp"), b"t");
+        write_file(&payload.join("pile").join("a.txt"), b"a");
+        write_file(&payload.join("pile").join("z.txt"), b"z");
+        let probe = SystemProbe;
+
+        // The last step is refused while the payload is there: the record stays.
+        assert!(finish_purge(root, &probe, &dir, &day).is_err());
+        assert!(record.exists() && payload.exists());
+
+        // A held payload file stops the first step part-way; the record stays.
+        let held = HandleHolder::hold(&payload.join("pile").join("z.txt"), Share::None);
+        assert!(purge_payload(root, &probe, &dir, &day).is_err());
+        assert!(
+            record.exists(),
+            "the record went with a part of the payload"
+        );
+        held.release();
+
+        // The payload is gone and the record is still there; then the rest goes.
+        purge_payload(root, &probe, &dir, &day).unwrap();
+        assert!(!payload.exists());
+        assert!(
+            record.exists(),
+            "the record went before the payload was gone"
+        );
+        finish_purge(root, &probe, &dir, &day).unwrap();
+        assert!(!dir.exists());
+        assert!(!day.exists(), "the empty day folder stays");
+
+        // A payload already gone (a purge that stopped after its first step) is fine.
+        purge_payload(root, &probe, &dir, &day).unwrap();
     }
 }
