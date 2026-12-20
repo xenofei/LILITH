@@ -1249,9 +1249,8 @@ fn a_deny_that_fails_exits_non_zero() {
     let lines = deny_lines(&env, CF);
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains("\"failed\""), "{}", lines[0]);
-    // Bounded by the path it took, as in `a_second_launch_forwards_and_exits`, not by a clock
-    // the machine's load moves: it failed on the squatter's answer, not by waiting out
-    // `DENY_BOUND` (whose failure says "no answer within").
+    // Bounded by the path it took, not by a clock the machine's load moves: it failed on the
+    // squatter's answer, not by waiting out `DENY_BOUND` (whose failure says "no answer within").
     assert!(!lines[0].contains("no answer within"), "{}", lines[0]);
 }
 

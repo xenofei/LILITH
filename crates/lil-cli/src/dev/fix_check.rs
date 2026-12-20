@@ -19,14 +19,22 @@
 //!
 //! - at least one line `Regression-test: <test name>`, and each one names a test this range
 //!   adds or changes ([`names_a_changed_test`]): the name (its last `::` segment, for a Rust test
-//!   path) appears, not as part of a longer word, on an added line of `git diff -M
-//!   <base>...<head>` (renames detected, so a moved file's unchanged lines aren't added) in a
-//!   test file. A test file is one with a `tests` directory in its path, a file named
+//!   path) appears, not as part of a longer word, on an added line that holds code
+//!   ([`code_lines`]: with its comments taken out, not blank and not only attributes) of
+//!   `git diff -M <base>...<head>` (renames detected, so a moved file's unchanged lines aren't
+//!   added) in a test file. A test file is one with a `tests` directory in its path, a file named
 //!   `tests.rs` (a `#[cfg(test)] mod tests;` module file), a `tst_*.qml`, or a file other than
 //!   `.rs` whose name before its last dot ends in `_test` or starts with `test_`
 //!   ([`is_test_path`]; `src/test_app.rs` and the like are production code); in any other `.rs`
 //!   file, an added line after the `#[cfg(test)]` that opens a `mod ... {` counts
 //!   ([`cfg_test_start`]: clippy keeps the test module last);
+//!   or, in any `.rs` file, an added or removed line of that diff that holds code falls inside a
+//!   test function of that name at the head ([`test_spans`]: from its `#[test]` or
+//!   `#[tokio::test]` attribute to its closing brace), so an edit inside a test's body counts
+//!   though its name line is unchanged; a blank line, a comment or an attribute alone changes
+//!   no test, so an added `#[ignore]` never counts. A `.rs` file's lines are judged in its
+//!   text, so a block comment's inner lines are comment: an added line at the head, a removed
+//!   line in its old blob; a file with no text at the head contributes no test;
 //! - at least one line `Detector: <id>` or `No-detector: <reason>`; each detector id is one of
 //!   [`DETECTORS`], and each reason is non-empty.
 //!
@@ -36,8 +44,10 @@
 use super::guard::escape_controls;
 use anyhow::{Context, Result, bail};
 use lil_protocol::diagnostics_ids::DETECTORS;
+use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// One commit of the range, as git reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,22 +155,32 @@ pub fn cfg_test_start(text: &str) -> Option<usize> {
     })
 }
 
-/// One file's added lines in a diff: `(line number in the new file, text)`.
+/// One file's changes in a diff: its added lines, `(line number in the new file, text)`, its
+/// removed lines, `(the new-file line it was removed after (0: before line 1), its line number
+/// in the old file, text)`, and the old file's blob (from `--full-index`), when it had one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddedFile {
     pub path: String,
     pub lines: Vec<(usize, String)>,
+    pub removed: Vec<(usize, usize, String)>,
+    pub old_blob: Option<String>,
 }
 
-/// The added lines of a `git diff --unified=0 --src-prefix=a/ --dst-prefix=b/`, by file.
+/// The changes of a `git diff --full-index --unified=0 --src-prefix=a/ --dst-prefix=b/`, by
+/// file (a deleted file has none: nothing of it is at the head).
 pub fn added_lines(diff: &str) -> Vec<AddedFile> {
     let mut files: Vec<AddedFile> = Vec::new();
-    // The current file (`None` for a deletion) and the next new-file line number.
+    // The current file (`None` for a deletion) and the next new-file and old-file line numbers.
     let mut current: Option<AddedFile> = None;
-    let mut next = 0;
+    let mut next: usize = 0;
+    let mut old_next: usize = 0;
     let mut in_hunk = false;
+    // The old blob of the file whose header is being read (`index <old>..<new>`).
+    let mut old_blob: Option<String> = None;
+    // The new-file line the current hunk's removed lines stood after.
+    let mut gap = 0;
     let flush = |f: Option<AddedFile>, files: &mut Vec<AddedFile>| {
-        if let Some(f) = f.filter(|f| !f.lines.is_empty()) {
+        if let Some(f) = f.filter(|f| !f.lines.is_empty() || !f.removed.is_empty()) {
             files.push(f);
         }
     };
@@ -169,21 +189,46 @@ pub fn added_lines(diff: &str) -> Vec<AddedFile> {
         if line.starts_with("diff --git ") {
             flush(current.take(), &mut files);
             in_hunk = false;
+            old_blob = None;
+        } else if !in_hunk && let Some(ids) = line.strip_prefix("index ") {
+            old_blob = ids
+                .split("..")
+                .next()
+                .filter(|id| !id.is_empty() && !id.bytes().all(|b| b == b'0'))
+                .map(str::to_string);
         } else if !in_hunk && let Some(target) = line.strip_prefix("+++ ") {
             let target = target.trim_end_matches('\t').trim_matches('"');
             current = target.strip_prefix("b/").map(|path| AddedFile {
                 path: path.to_string(),
                 lines: Vec::new(),
+                removed: Vec::new(),
+                old_blob: old_blob.take(),
             });
         } else if let Some(header) = line.strip_prefix("@@ ") {
-            // `@@ -a[,b] +c[,d] @@`: added lines are numbered from c.
-            next = header
+            // Removed lines are numbered from a.
+            old_next = header
                 .split_whitespace()
-                .find_map(|w| w.strip_prefix('+'))
+                .find_map(|w| w.strip_prefix('-'))
                 .and_then(|w| w.split(',').next())
                 .and_then(|n| n.parse().ok())
                 .unwrap_or(0);
+            // `@@ -a[,b] +c[,d] @@`: added lines are numbered from c; with d = 0 nothing is
+            // added and c is the line the removed ones stood after, else they stood before c.
+            let new = header.split_whitespace().find_map(|w| w.strip_prefix('+'));
+            let mut parts = new.unwrap_or("").split(',');
+            next = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            let count: usize = parts.next().and_then(|n| n.parse().ok()).unwrap_or(1);
+            gap = if count == 0 {
+                next
+            } else {
+                next.saturating_sub(1)
+            };
             in_hunk = true;
+        } else if in_hunk && let Some(text) = line.strip_prefix('-') {
+            if let Some(f) = current.as_mut() {
+                f.removed.push((gap, old_next, text.to_string()));
+            }
+            old_next += 1;
         } else if in_hunk && let Some(text) = line.strip_prefix('+') {
             if let Some(f) = current.as_mut() {
                 f.lines.push((next, text.to_string()));
@@ -205,36 +250,321 @@ fn has_name(line: &str, name: &str) -> bool {
     })
 }
 
-/// Whether `name` (its last `::` segment) appears on an added test line of `files`. `text_at_head`
-/// gives a file's text at the range's head, asked only for a `.rs` file outside the test paths
-/// where the name appears.
+/// What a character of Rust source is part of ([`lex`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lexed {
+    Code,
+    /// A string or character literal, its quotes included.
+    Literal,
+    /// A `//` or `/* … */` comment.
+    Comment,
+}
+
+/// Each character of a Rust file's text and what it is part of: a string (`"…"` with escapes,
+/// raw `r"…"` / `r#"…"#` with any number of `#`, and the byte forms of both) or a character
+/// literal (`'{'`, `'\''`, `'\u{7b}'`, not a lifetime such as `'a`) is a literal; a `//` comment
+/// or a `/* … */` comment (nested) is a comment; the rest is code.
+fn lex(text: &str) -> Vec<(char, Lexed)> {
+    let c: Vec<char> = text.chars().collect();
+    let mut kinds = vec![Lexed::Code; c.len()];
+    let at = |i: usize| c.get(i).copied();
+    let ident = |ch: Option<char>| ch.is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
+    let mut i = 0;
+    while i < c.len() {
+        let from = i;
+        let prefixed = !ident(i.checked_sub(1).and_then(at));
+        let kind = match (c[i], at(i + 1)) {
+            ('/', Some('/')) => {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+                Lexed::Comment
+            }
+            ('/', Some('*')) => {
+                let mut depth = 0;
+                loop {
+                    match (at(i), at(i + 1)) {
+                        (None, _) => break,
+                        (Some('/'), Some('*')) => {
+                            depth += 1;
+                            i += 2;
+                        }
+                        (Some('*'), Some('/')) => {
+                            depth -= 1;
+                            i += 2;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => i += 1,
+                    }
+                }
+                Lexed::Comment
+            }
+            // A raw string, `r"`, `r#"`, `br##"` and so on (not a raw identifier like `r#fn`).
+            ('r' | 'b', _)
+                if prefixed && {
+                    let r = if c[i] == 'b' { i + 1 } else { i };
+                    at(r) == Some('r') && {
+                        let hashes = (r + 1..c.len()).take_while(|&k| c[k] == '#').count();
+                        at(r + 1 + hashes) == Some('"')
+                    }
+                } =>
+            {
+                let r = if c[i] == 'b' { i + 1 } else { i };
+                let hashes = (r + 1..c.len()).take_while(|&k| c[k] == '#').count();
+                i = r + 2 + hashes;
+                while i < c.len() {
+                    if c[i] == '"' && (1..=hashes).all(|k| at(i + k) == Some('#')) {
+                        i += 1 + hashes;
+                        break;
+                    }
+                    i += 1;
+                }
+                Lexed::Literal
+            }
+            // A byte string or byte character: the same as their plain forms after the `b`.
+            ('b', Some('"' | '\'')) if prefixed => {
+                i += 1;
+                continue;
+            }
+            ('"', _) => {
+                i += 1;
+                while i < c.len() && c[i] != '"' {
+                    i += if c[i] == '\\' { 2 } else { 1 };
+                }
+                i += 1;
+                Lexed::Literal
+            }
+            // `'\…'`, or one character and its closing quote; anything else is a lifetime or a
+            // label.
+            ('\'', Some('\\')) => {
+                // The quote, the backslash and the escaped character, then up to the close.
+                i += 3;
+                while i < c.len() && c[i] != '\'' && c[i] != '\n' {
+                    i += if c[i] == '\\' { 2 } else { 1 };
+                }
+                i += 1;
+                Lexed::Literal
+            }
+            ('\'', Some(_)) if at(i + 2) == Some('\'') => {
+                i += 3;
+                Lexed::Literal
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let to = i.min(c.len());
+        kinds[from..to].fill(kind);
+        i = to;
+    }
+    c.into_iter().zip(kinds).collect()
+}
+
+/// The braces of a Rust file's text that are code ([`lex`]), `(0-based line, opens)`.
+fn code_braces(text: &str) -> Vec<(usize, bool)> {
+    let mut braces = Vec::new();
+    let mut line = 0;
+    for (ch, kind) in lex(text) {
+        match ch {
+            '\n' => line += 1,
+            '{' | '}' if kind == Lexed::Code => braces.push((line, ch == '{')),
+            _ => {}
+        }
+    }
+    braces
+}
+
+/// For each line of a Rust file's text, whether it holds code: with its comments and its
+/// attributes taken out, something is left. Comments and literals come from [`lex`] (a
+/// comment's inner lines are comment, a `//` inside a string is not); an attribute runs from a
+/// `#[` or `#![` in code to its matching `]`, its brackets counted only in code, over as many
+/// lines as it takes. A line with code after an attribute's `]` holds code.
+pub fn code_lines(text: &str) -> Vec<bool> {
+    let lexed = lex(text);
+    let code = |k: usize, ch: char| lexed.get(k) == Some(&(ch, Lexed::Code));
+    let mut lines = Vec::new();
+    let mut kept = false;
+    // The bracket depth inside an attribute; 0 outside one.
+    let mut depth = 0usize;
+    let mut k = 0;
+    while k < lexed.len() {
+        let (ch, kind) = lexed[k];
+        k += 1;
+        if ch == '\n' {
+            lines.push(kept);
+            kept = false;
+        } else if kind == Lexed::Comment {
+        } else if depth > 0 {
+            if kind == Lexed::Code {
+                match ch {
+                    '[' => depth += 1,
+                    ']' => depth -= 1,
+                    _ => {}
+                }
+            }
+        } else if ch == '#' && kind == Lexed::Code {
+            let open = if code(k, '!') { k + 1 } else { k };
+            if code(open, '[') {
+                depth = 1;
+                k = open + 1;
+            } else {
+                kept = true;
+            }
+        } else if !ch.is_whitespace() {
+            kept = true;
+        }
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        lines.push(kept);
+    }
+    lines
+}
+
+/// The test functions of a Rust file's text: `(name, first line, last line)`, 1-based, from the
+/// `#[test]` or `#[tokio::test]` attribute (in code, not in a comment or a string) to the brace
+/// that closes the function, counting only the braces that are code ([`code_braces`]).
+pub fn test_spans(text: &str) -> Vec<(String, usize, usize)> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let code = code_lines(text);
+    let braces = code_braces(text);
+    // Whether each line's first non-blank character is code ([`lex`]): a `#[test]` in a comment
+    // or a string opens no span.
+    let mut starts_in_code = Vec::new();
+    let mut first: Option<bool> = None;
+    for (ch, kind) in lex(text) {
+        if ch == '\n' {
+            starts_in_code.push(first.take().unwrap_or(false));
+        } else if first.is_none() && !ch.is_whitespace() {
+            first = Some(kind == Lexed::Code);
+        }
+    }
+    starts_in_code.push(first.unwrap_or(false));
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if !((lines[i].starts_with("#[test]") || lines[i].starts_with("#[tokio::test"))
+            && starts_in_code[i])
+        {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        // The declaration: the first line from the attribute's own that holds code
+        // (`#[test] fn a() {}` on one line), past other attributes, however many lines each
+        // takes, and comments.
+        let Some(f) = (i..lines.len()).find(|&j| code.get(j).copied().unwrap_or(false)) else {
+            break;
+        };
+        let name: String = lines[f]
+            .split_once("fn ")
+            .map(|(_, rest)| rest.chars().take_while(|&c| is_ident(c)).collect())
+            .unwrap_or_default();
+        let mut depth = 0usize;
+        let end = braces
+            .iter()
+            .filter(|(l, _)| *l >= f)
+            .find_map(|&(l, opens)| {
+                if opens {
+                    depth += 1;
+                    None
+                } else {
+                    depth = depth.saturating_sub(1);
+                    (depth == 0).then_some(l + 1)
+                }
+            });
+        let Some(end) = end else { break };
+        if !name.is_empty() {
+            spans.push((name, start, end));
+        }
+        i = end;
+    }
+    spans
+}
+
+/// Whether one line, read alone, holds code ([`code_lines`]): not blank, not only a comment,
+/// not only attributes. A line read in its file's text is judged there instead, where a
+/// comment's inner lines are known.
+pub fn is_code_line(text: &str) -> bool {
+    code_lines(text).first().copied().unwrap_or(false)
+}
+
+/// Whether `name` (its last `::` segment) appears on an added test line of `files` that holds
+/// code, or an added or removed line of a `.rs` file that holds code falls inside a test
+/// function of that name at the head ([`test_spans`]). A `.rs` file's lines are judged in its
+/// text ([`code_lines`]): an added line in the head's, a removed line in its old blob's; other
+/// lines, or a file with no text there, line by line ([`is_code_line`]). `text_of` gives a git
+/// object's text (`<head>:<path>` or a blob id), `None` when git has no such object.
 pub fn names_a_changed_test(
     name: &str,
     files: &[AddedFile],
-    text_at_head: &mut dyn FnMut(&str) -> Result<String>,
+    head: &str,
+    text_of: &mut dyn FnMut(&str) -> Result<Option<String>>,
 ) -> Result<bool> {
     let name = name.rsplit("::").next().unwrap_or("").trim();
     if name.is_empty() {
         return Ok(false);
     }
+    let judged = |code: &[bool], n: usize, text: &str| {
+        n.checked_sub(1)
+            .and_then(|i| code.get(i).copied())
+            .unwrap_or_else(|| is_code_line(text))
+    };
     for f in files {
-        let mut hits = f
+        let rust = f.path.ends_with(".rs");
+        let head_text = if rust {
+            text_of(&format!("{head}:{}", f.path))?
+        } else {
+            None
+        };
+        let head_code = head_text.as_deref().map(code_lines).unwrap_or_default();
+        let added_code = |n: usize, text: &str| judged(&head_code, n, text);
+        let hits: Vec<usize> = f
             .lines
             .iter()
-            .filter(|(_, text)| has_name(text, name))
+            .filter(|(n, text)| has_name(text, name) && added_code(*n, text))
             .map(|(n, _)| *n)
-            .peekable();
-        if hits.peek().is_none() {
+            .collect();
+        if !hits.is_empty() {
+            if is_test_path(&f.path) {
+                return Ok(true);
+            }
+            if let Some(start) = head_text.as_deref().and_then(cfg_test_start)
+                && hits.iter().any(|&n| n > start)
+            {
+                return Ok(true);
+            }
+        }
+        let Some(text) = head_text.as_deref() else {
+            continue;
+        };
+        let spans = test_spans(text);
+        let spans: Vec<_> = spans.iter().filter(|(n, _, _)| n == name).collect();
+        if spans.is_empty() {
             continue;
         }
-        if is_test_path(&f.path) {
-            return Ok(true);
-        }
-        if f.path.ends_with(".rs")
-            && let Some(start) = cfg_test_start(&text_at_head(&f.path)?)
-            && hits.any(|n| n > start)
-        {
-            return Ok(true);
+        let old_code = match &f.old_blob {
+            Some(blob) if !f.removed.is_empty() => text_of(blob)?
+                .as_deref()
+                .map(code_lines)
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        for &&(_, first, last) in &spans {
+            let added = f
+                .lines
+                .iter()
+                .any(|(n, text)| (first..=last).contains(n) && added_code(*n, text));
+            // Lines removed between `after` and `after + 1`, both inside the function.
+            let removed = f.removed.iter().any(|(after, old, text)| {
+                *after >= first && *after < last && judged(&old_code, *old, text)
+            });
+            if added || removed {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -391,9 +721,11 @@ pub fn check(repo: &Path, base: &str, head: &str) -> Result<Vec<Failure>> {
     let base = resolve(repo, base)?;
     let head = resolve(repo, head)?;
     let commits = commits(repo, &base, &head)?;
-    let mut diff: Option<Vec<AddedFile>> = None;
+    // The diff, and the texts of each `.rs` file it changes (at the head, and its old blob when
+    // lines were removed), read once.
+    let mut read: Option<(Vec<AddedFile>, Texts)> = None;
     judge(&commits, &mut |name| {
-        if diff.is_none() {
+        if read.is_none() {
             let out = git(
                 repo,
                 &[
@@ -402,6 +734,7 @@ pub fn check(repo: &Path, base: &str, head: &str) -> Result<Vec<Failure>> {
                     "--no-ext-diff",
                     "--no-textconv",
                     "-M",
+                    "--full-index",
                     "--unified=0",
                     "--src-prefix=a/",
                     "--dst-prefix=b/",
@@ -409,14 +742,89 @@ pub fn check(repo: &Path, base: &str, head: &str) -> Result<Vec<Failure>> {
                     "--",
                 ],
             )?;
-            diff = Some(added_lines(&String::from_utf8_lossy(&out)));
+            let files = added_lines(&String::from_utf8_lossy(&out));
+            let mut objects = Vec::new();
+            for f in files.iter().filter(|f| f.path.ends_with(".rs")) {
+                objects.push(format!("{head}:{}", f.path));
+                if let Some(blob) = f.old_blob.as_ref().filter(|_| !f.removed.is_empty()) {
+                    objects.push(blob.clone());
+                }
+            }
+            let texts = texts_at(repo, &objects)?;
+            read = Some((files, texts));
         }
-        let files = diff.as_deref().unwrap_or_default();
-        names_a_changed_test(name, files, &mut |path| {
-            let out = git(repo, &["cat-file", "blob", &format!("{head}:{path}")])?;
-            Ok(String::from_utf8_lossy(&out).into_owned())
+        let Some((files, texts)) = read.as_ref() else {
+            bail!("the range's diff wasn't read");
+        };
+        names_a_changed_test(name, files, &head, &mut |object| {
+            texts
+                .get(object)
+                .cloned()
+                .with_context(|| format!("`{}` wasn't read", escape_controls(object)))
         })
     })
+}
+
+/// Git objects' texts by name ([`texts_at`]).
+type Texts = HashMap<String, Option<String>>;
+
+/// The text of each of `objects` (`<rev>:<path>` or a blob id), read by one
+/// `git cat-file --batch`: `None` for one git answers `missing` (no such file there).
+fn texts_at(repo: &Path, objects: &[String]) -> Result<Texts> {
+    let mut texts = HashMap::new();
+    if objects.is_empty() {
+        return Ok(texts);
+    }
+    let mut child = git_command(repo, &["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("could not run git")?;
+    let input: String = objects.iter().map(|o| format!("{o}\n")).collect();
+    let mut stdin = child.stdin.take().context("git cat-file has no input")?;
+    // Written beside the read, so neither side waits on a full pipe.
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let out = child.wait_with_output().context("could not run git")?;
+    writer
+        .join()
+        .map_err(|_| anyhow::anyhow!("the input to git cat-file failed"))?
+        .context("could not write to git cat-file")?;
+    if !out.status.success() {
+        bail!(
+            "git cat-file failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    // Each answer: `<oid> blob <size>\n<size bytes>\n`, or `<object> missing\n`.
+    let mut rest = &out.stdout[..];
+    for object in objects {
+        let end = rest
+            .iter()
+            .position(|&b| b == b'\n')
+            .context("git cat-file answered short")?;
+        let header = String::from_utf8_lossy(&rest[..end]).into_owned();
+        rest = &rest[end + 1..];
+        if header.ends_with(" missing") {
+            texts.insert(object.clone(), None);
+            continue;
+        }
+        let size: usize = match header.split(' ').collect::<Vec<_>>()[..] {
+            [_, "blob", size] => size.parse().context("git cat-file: a size")?,
+            _ => bail!(
+                "git cat-file: no text for `{}`: {}",
+                escape_controls(object),
+                escape_controls(&header)
+            ),
+        };
+        let body = rest.get(..size).context("git cat-file answered short")?;
+        texts.insert(
+            object.clone(),
+            Some(String::from_utf8_lossy(body).into_owned()),
+        );
+        rest = rest.get(size + 1..).unwrap_or_default();
+    }
+    Ok(texts)
 }
 
 /// What a bug fix needs, said after the failing commits.
@@ -615,6 +1023,8 @@ deleted file mode 100644\n\
             vec![AddedFile {
                 path: "tests/a b.rs".into(),
                 lines: vec![(1, "fn spaced() {}".into())],
+                removed: vec![(0, 1, "x".into())],
+                old_blob: None,
             }]
         );
     }
@@ -631,10 +1041,14 @@ deleted file mode 100644\n\
                         (5, "// stall_is_caught".into()),
                         (12, "    fn stall_is_caught() {}".into()),
                     ],
+                    removed: vec![(11, 10, "    fn old() {}".into())],
+                    old_blob: Some("1".into()),
                 },
                 AddedFile {
                     path: "tests/x.rs".into(),
                     lines: vec![(1, "fn queue_resumes() {}".into())],
+                    removed: vec![],
+                    old_blob: None,
                 },
             ]
         );
@@ -646,11 +1060,11 @@ deleted file mode 100644\n\
         // src/q.rs at head: its test module opens on line 10.
         let src = format!("{}#[cfg(test)]\nmod tests {{\n", "x\n".repeat(9));
         let mut asked = Vec::new();
-        let mut at_head = |p: &str| -> Result<String> {
-            asked.push(p.to_string());
-            Ok(src.clone())
+        let mut text_of = |object: &str| -> Result<Option<String>> {
+            asked.push(object.to_string());
+            Ok(Some(src.clone()))
         };
-        let mut names = |n: &str| names_a_changed_test(n, &files, &mut at_head).unwrap();
+        let mut names = |n: &str| names_a_changed_test(n, &files, "h", &mut text_of).unwrap();
         // In tests/: a test file by its path.
         assert!(names("queue_resumes"));
         // A Rust test path: its last segment.
@@ -664,8 +1078,145 @@ deleted file mode 100644\n\
         assert!(!names("queue"));
         assert!(!names(""));
         assert!(!names("nowhere"));
-        // The text at head is read only for the .rs file outside the test paths.
-        assert!(asked.iter().all(|p| p == "src/q.rs"), "{asked:?}");
+        // Texts are read only for the .rs files the diff changes (at the head, and the old blob
+        // of the one with removed lines), never the deleted one.
+        assert!(
+            asked
+                .iter()
+                .all(|o| o == "h:src/q.rs" || o == "h:tests/x.rs" || o == "1"),
+            "{asked:?}"
+        );
+    }
+
+    #[test]
+    fn removed_lines_are_placed_between_new_lines() {
+        // Removed only (d = 0: after line 7), and removed and added (before line 20), each with
+        // its old line number and the old blob; a new file has no old blob.
+        let diff = "diff --git a/t.rs b/t.rs\nindex 0a1b..2c3d 100644\n--- a/t.rs\n+++ b/t.rs\n\
+@@ -8 +7,0 @@\n-x\n@@ -21,2 +20 @@\n-y\n-z\n+w\n\
+diff --git a/n.rs b/n.rs\nnew file mode 100644\nindex 0000000..4e5f\n--- /dev/null\n+++ b/n.rs\n\
+@@ -0,0 +1 @@\n+n\n";
+        assert_eq!(
+            added_lines(diff),
+            vec![
+                AddedFile {
+                    path: "t.rs".into(),
+                    lines: vec![(20, "w".into())],
+                    removed: vec![
+                        (7, 8, "x".into()),
+                        (19, 21, "y".into()),
+                        (19, 22, "z".into())
+                    ],
+                    old_blob: Some("0a1b".into()),
+                },
+                AddedFile {
+                    path: "n.rs".into(),
+                    lines: vec![(1, "n".into())],
+                    removed: vec![],
+                    old_blob: None,
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn test_functions_span_their_attribute_to_their_closing_brace() {
+        let src = "fn helper() {\n}\n\n#[test] // spec: QA-122\nfn first() {\n    let x = {\n        1\n    };\n    // }\n}\n\n#[tokio::test]\n#[ignore = \"slow\"]\nasync fn second() {}\n#[cfg(test)]\nfn not_a_test() {}\n";
+        assert_eq!(
+            test_spans(src),
+            vec![("first".to_string(), 4, 10), ("second".to_string(), 12, 14)]
+        );
+        assert_eq!(test_spans("#[test]\n"), vec![]);
+    }
+
+    /// A `#[test]` in a block comment or a string opens no span.
+    #[test]
+    fn a_test_attribute_that_is_not_code_opens_no_span() {
+        let src = "/*\n#[test]\n*/ fn helper() {\n    1;\n}\nconst S: &str = \"\n#[test]\n\";\nfn other() {}\n#[test]\nfn real() {}\n";
+        assert_eq!(test_spans(src), vec![("real".to_string(), 10, 11)]);
+    }
+
+    /// A one-line test, `#[tokio::test(...)]`, a `where` clause with the brace on its own line,
+    /// and `'\\'`, `br#"{"#` and `&'a str` in a body.
+    #[test]
+    fn test_spans_edge_cases() {
+        let src = r####"#[test] fn one() {}
+#[tokio::test(flavor = "multi_thread")]
+async fn flavored() {
+    let _ = 1;
+}
+#[test]
+fn bounded<T>()
+where
+    T: Copy,
+{
+    let a = '\\';
+    let b = br#"{"#;
+    let c: &'a str = "";
+}
+#[test]
+#[ignore = "slow"] // and a comment
+#[cfg_attr(
+    windows,
+    ignore
+)]
+fn last() {}
+"####;
+        assert_eq!(
+            test_spans(src),
+            vec![
+                ("one".to_string(), 1, 1),
+                ("flavored".to_string(), 2, 5),
+                ("bounded".to_string(), 6, 14),
+                ("last".to_string(), 15, 21),
+            ]
+        );
+    }
+
+    /// Braces in strings, characters and comments aren't counted: each test ends at its own
+    /// closing brace.
+    #[test]
+    fn braces_that_are_not_code_move_no_span() {
+        let src = r####"#[test]
+fn strings() {
+    let a = "{";
+    let b = "\"{";
+    let c = r#"{"#;
+    let d = r##"}"# {"##;
+    let e = b"{";
+    let f = br"{";
+    let g = "two
+lines {";
+}
+#[test]
+fn chars<'a>(x: &'a str) {
+    let a = '}';
+    let b = '\'';
+    let c = '\u{7b}';
+    let d = b'{';
+    let e = '"';
+    'outer: loop {
+        break 'outer;
+    }
+}
+#[test]
+fn comments() {
+    // {
+    /* { /* nested { */ still a comment { */
+    let r#fn = 1;
+}
+#[test]
+fn after() {}
+"####;
+        assert_eq!(
+            test_spans(src),
+            vec![
+                ("strings".to_string(), 1, 11),
+                ("chars".to_string(), 12, 22),
+                ("comments".to_string(), 23, 28),
+                ("after".to_string(), 29, 30),
+            ]
+        );
     }
 
     /// The merge check's cases (Task 7): a fix with no regression test, one with neither a
@@ -925,6 +1476,249 @@ deleted file mode 100644\n\
         assert!(check(&r.dir, "nowhere", "main").is_err());
         assert!(check(&r.dir, "-x", "main").is_err());
         assert_eq!(check(&r.dir, &head, &head).unwrap(), vec![]);
+    }
+
+    const SUITE: &str = "fn helper() -> u32 {\n    1\n}\n\n#[test]\nfn stall_is_caught() {\n    let n = helper();\n    assert_eq!(n, 1);\n}\n\n#[test]\nfn other() {\n    assert!(true);\n}\n";
+
+    /// A test whose body alone changed counts (a line added, or one removed); a change outside
+    /// every test doesn't count for a test beside it; a renamed test counts under its new name.
+    #[test] // spec: QA-122
+    fn a_test_counts_when_a_line_of_its_body_changed() {
+        let r = Repo::new();
+        r.write("tests/stall.rs", SUITE);
+        let base = r.commit("Add the tests");
+        let fix = |name: &str| format!("Fix the stall\n\nRegression-test: {name}\nNo-detector: x");
+
+        // A line added inside the body.
+        r.write(
+            "tests/stall.rs",
+            &SUITE.replace(
+                "    let n = helper();\n",
+                "    let n = helper();\n    let _m = n;\n",
+            ),
+        );
+        let added = r.commit(&fix("stall_is_caught"));
+        assert_eq!(check(&r.dir, &base, &added).unwrap(), vec![]);
+        // A line removed inside the body (its name line untouched).
+        r.write(
+            "tests/stall.rs",
+            &SUITE.replace("    assert_eq!(n, 1);\n", ""),
+        );
+        let removed = r.commit(&fix("stall_is_caught"));
+        assert_eq!(check(&r.dir, &added, &removed).unwrap(), vec![]);
+        // A change outside every test: not a change of the test beside it.
+        r.write("tests/stall.rs", &SUITE.replace("    1\n}", "    2\n}"));
+        let outside = r.commit(&fix("other"));
+        let found = check(&r.dir, &removed, &outside).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(
+            found[0].lacks,
+            ["`Regression-test: other` names no test this range adds or changes"]
+        );
+        // The same in a source file's test module: a body-only change counts there too.
+        let lib = "pub fn stall() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn old() {\n        let _ = 1;\n    }\n}\n";
+        r.write("src/lib.rs", lib);
+        let lib_base = r.commit("Add the lib");
+        r.write("src/lib.rs", &lib.replace("let _ = 1;", "let _ = 2;"));
+        let body = r.commit(&fix("lib::tests::old"));
+        assert_eq!(check(&r.dir, &lib_base, &body).unwrap(), vec![]);
+        // A renamed test in a test file, its body unchanged: its new name is on an added line
+        // (the name rule).
+        r.write(
+            "tests/stall.rs",
+            &SUITE.replace("fn other()", "fn renamed()"),
+        );
+        let renamed = r.commit(&fix("renamed"));
+        assert_eq!(check(&r.dir, &body, &renamed).unwrap(), vec![]);
+        // A renamed test in a module file that is neither a test path nor holds a
+        // `#[cfg(test)] mod`, so only the body rule sees it: its `fn` line is inside its span.
+        let checks = "#[test]\nfn before() {\n    assert!(true);\n}\n";
+        r.write("src/checks.rs", checks);
+        let checks_base = r.commit("Add the checks");
+        r.write(
+            "src/checks.rs",
+            &checks.replace("fn before()", "fn after()"),
+        );
+        let moved = r.commit(&fix("after"));
+        assert_eq!(check(&r.dir, &checks_base, &moved).unwrap(), vec![]);
+        // Its old name isn't a test at the head, so it names no changed test.
+        let gone = r.commit(&fix("before"));
+        assert_eq!(check(&r.dir, &checks_base, &gone).unwrap().len(), 1);
+    }
+
+    /// A blank line, a comment or an attribute changes no test: `#[ignore]` above a test never
+    /// makes it count. A real line of its body still does.
+    #[test] // spec: QA-122
+    fn an_edit_that_changes_no_test_code_does_not_count() {
+        let r = Repo::new();
+        r.write("tests/stall.rs", SUITE);
+        let base = r.commit("Add the tests");
+        let fix = |name: &str| format!("Fix the stall\n\nRegression-test: {name}\nNo-detector: x");
+        let lacks = ["`Regression-test: stall_is_caught` names no test this range adds or changes"];
+
+        // Comments and a blank line added, and a comment removed, inside the body.
+        let commented = SUITE.replace(
+            "    let n = helper();\n",
+            "    // why\n    /// and\n    /* how */\n\n    let n = helper();\n",
+        );
+        r.write("tests/stall.rs", &commented);
+        let with_comments = r.commit(&fix("stall_is_caught"));
+        let found = check(&r.dir, &base, &with_comments).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].lacks, lacks);
+        r.write("tests/stall.rs", SUITE);
+        let uncommented = r.commit(&fix("stall_is_caught"));
+        let found = check(&r.dir, &with_comments, &uncommented).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        // An `#[ignore]` added to it.
+        r.write(
+            "tests/stall.rs",
+            &SUITE.replace(
+                "#[test]\nfn stall_is_caught",
+                "#[test]\n#[ignore] // flaky\nfn stall_is_caught",
+            ),
+        );
+        let ignored = r.commit(&fix("stall_is_caught"));
+        let found = check(&r.dir, &uncommented, &ignored).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].lacks, lacks);
+        // A three-line block comment inside its body, then its middle line alone removed (a
+        // comment in the old text, though it reads as code alone).
+        let blocked = SUITE.replace(
+            "    let n = helper();\n",
+            "    /*\n    let n = 2;\n    */\n    let n = helper();\n",
+        );
+        r.write("tests/stall.rs", &blocked);
+        let with_block = r.commit(&fix("stall_is_caught"));
+        let found = check(&r.dir, &ignored, &with_block).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].lacks, lacks);
+        r.write("tests/stall.rs", &blocked.replace("    let n = 2;\n", ""));
+        let thinned = r.commit(&fix("stall_is_caught"));
+        let found = check(&r.dir, &with_block, &thinned).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].lacks, lacks);
+        r.write("tests/stall.rs", SUITE);
+        let ignored = r.commit("Put the tests back");
+        // An `ignore` in an attribute over several lines.
+        let multi = SUITE.replace(
+            "#[test]\nfn stall_is_caught",
+            "#[test]\n#[cfg_attr(\n    windows,\n    ignore\n)]\nfn stall_is_caught",
+        );
+        r.write("tests/stall.rs", &multi);
+        let multi_ignored = r.commit(&fix("stall_is_caught"));
+        let found = check(&r.dir, &ignored, &multi_ignored).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].lacks, lacks);
+        // Behind that attribute, a real line of its body still counts.
+        r.write(
+            "tests/stall.rs",
+            &multi.replace("assert_eq!(n, 1);", "assert_eq!(n, 1, \"one\");"),
+        );
+        let multi_edited = r.commit(&fix("stall_is_caught"));
+        assert_eq!(
+            check(&r.dir, &multi_ignored, &multi_edited).unwrap(),
+            vec![]
+        );
+        r.write("tests/stall.rs", SUITE);
+        let ignored = r.commit("Put the tests back again");
+        // A comment naming it, outside every test, and nothing else.
+        r.write(
+            "tests/stall.rs",
+            &format!("// stall_is_caught once stalled\n{SUITE}"),
+        );
+        let named = r.commit(&fix("stall_is_caught"));
+        let found = check(&r.dir, &ignored, &named).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].lacks, lacks);
+        // A real line of its body.
+        r.write(
+            "tests/stall.rs",
+            &SUITE.replace("assert_eq!(n, 1);", "assert_eq!(n, 1, \"one\");"),
+        );
+        let real = r.commit(&fix("stall_is_caught"));
+        assert_eq!(check(&r.dir, &named, &real).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn a_line_alone_holds_code_or_not() {
+        for code in [
+            "    let n = 1;",
+            "x // note",
+            "#[test] fn a() {}",
+            "*x = 1;",
+            "}",
+            "let s = \"// not a comment\";",
+            "/* a */ let a = 1;",
+        ] {
+            assert!(is_code_line(code), "{code}");
+        }
+        for not in [
+            "",
+            "   ",
+            "    // why",
+            "    /// doc",
+            "/* how */",
+            "#[ignore = \"flaky\"]",
+            "    #[cfg(test)]",
+            "#![allow(x)]",
+            "#[ignore] // flaky",
+            "#[ignore = \"x\"] /* why */",
+        ] {
+            assert!(!is_code_line(not), "{not:?}");
+        }
+    }
+
+    /// In a file's text, a block comment's inner lines are comment and a string's are code.
+    #[test]
+    fn code_lines_carry_comments_and_strings_across_lines() {
+        let src = "fn a() {\n    /*\n    inner { words\n    */\n    let x = 1; /* a\n    b */\n    let s = \"one\n// two\";\n}";
+        assert_eq!(
+            code_lines(src),
+            [true, false, false, false, true, false, true, true, true]
+        );
+        // An attribute over several lines is attribute only, its brackets counted in code
+        // alone; code after its `]` counts.
+        let src = "#[cfg_attr(\n    windows,\n    ignore\n)]\n#[doc = \"]\"] #[cfg_attr(\n    x, ignore)] fn b() {}\n#![allow(\n    y\n)]\nlet r#fn = [1];";
+        assert_eq!(
+            code_lines(src),
+            [
+                false, false, false, false, false, true, false, false, false, true
+            ]
+        );
+    }
+
+    /// A range that deletes a `.rs` file, and renames another, beside a valid fix still passes.
+    #[test] // spec: QA-122
+    fn a_deleted_or_renamed_rust_file_beside_a_fix_passes() {
+        let r = Repo::new();
+        r.write("tests/stall.rs", SUITE);
+        r.write("src/old.rs", "pub fn old() {\n    1;\n}\n");
+        r.write("src/moved.rs", "pub fn moved() {\n    1;\n}\n");
+        let base = r.commit("Add");
+        std::fs::remove_file(r.dir.join("src/old.rs")).unwrap();
+        r.git(&["mv", "src/moved.rs", "src/elsewhere.rs"]);
+        r.write(
+            "tests/stall.rs",
+            &SUITE.replace("assert_eq!(n, 1);", "assert_eq!(n, 1, \"x\");"),
+        );
+        let head = r.commit("Fix the stall\n\nRegression-test: stall_is_caught\nNo-detector: x");
+        assert_eq!(check(&r.dir, &base, &head).unwrap(), vec![]);
+    }
+
+    /// An object git answers `missing` for has no text; the others are read in order.
+    #[test]
+    fn a_missing_object_has_no_text() {
+        let r = Repo::new();
+        r.write("tests/stall.rs", SUITE);
+        r.commit("Add");
+        let objects = [
+            "HEAD:nope.rs".to_string(),
+            "HEAD:tests/stall.rs".to_string(),
+        ];
+        let texts = texts_at(&r.dir, &objects).unwrap();
+        assert_eq!(texts["HEAD:nope.rs"], None);
+        assert_eq!(texts["HEAD:tests/stall.rs"].as_deref(), Some(SUITE));
     }
 
     /// Renames are detected: a test file moved unchanged adds no test lines.
