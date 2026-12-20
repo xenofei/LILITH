@@ -76,7 +76,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
-use serde_json::Value;
+use lil_protocol::codes;
+use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
 
 use lil_platform::fs::{FileIdentity, Probe, RetryClass, classify};
@@ -905,6 +906,12 @@ impl Store {
                 // reconcile looks again.
                 Err(e) => {
                     tracing::warn!(path = %rel, error = %e, "whether a sealed run file left the run can't be checked");
+                    let diagnostics = self.diagnostics();
+                    diagnostics.report(
+                        &codes::CORE_UPKEEP_FAILED,
+                        &format!("Whether a sealed candidate run's file left the run can't be checked; the index looks again later: {e}"),
+                        json!({"path": rel.as_str()}),
+                    );
                 }
             }
         }
@@ -1127,6 +1134,12 @@ impl Store {
             Ok(None) => (ManifestView::default(), false),
             Err(e) => {
                 tracing::warn!(manifest = %manifest, error = %e, "a manifest can't be read; its versions are read without it");
+                let diagnostics = self.diagnostics();
+                diagnostics.report(
+                    &codes::MANIFEST_NEEDS_REPAIR,
+                    &format!("A manifest can't be read, so its asset's versions are listed without it: {e}"),
+                    json!({"manifest": manifest.as_str()}),
+                );
                 (ManifestView::default(), false)
             }
         };

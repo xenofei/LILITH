@@ -115,7 +115,7 @@ use super::stages::{
     Approval, ConfirmDecision, ConfirmInput, IdemRef, PipelineHooks, ReplayDecision, ReserveInput,
     ReserveOutcome, SettingsInput, SettleInput,
 };
-use crate::events::{EventBus, span as event_span};
+use crate::events::{CORE_PROCESS, EventBus, span as event_span};
 use crate::jobs::{JobId, JobSummary, Jobs, RetryPlan, SubmittedSlot};
 use crate::lifecycle::{CallGuard, FollowUp, Lifecycle};
 use crate::pipeline::RecordSlot;
@@ -126,52 +126,16 @@ use crate::store::StoreError;
 use crate::workspace::{Access, OpenWorkspace, WorkspaceHub};
 
 /// Hears of every error outcome of a `tools/call`: the diagnostics' recent errors (ARCH-121;
-/// Appendix G "Diagnostics"), and of each background failure a tool meets: a finding
-/// (QA-106, QA-113). `tools` defines it so that it names no `diagnostics` type.
+/// Appendix G "Diagnostics"). `tools` defines it so that it names no `diagnostics` type. A
+/// background failure a tool meets is reported through the bus's reporting route
+/// ([`crate::events::DiagnosticsSink`]), not here.
 pub trait ErrorSink: Send + Sync + 'static {
     /// The call of `tool` ended with error `code` and `message` at `at_ms` (Unix ms).
     fn record_error(&self, code: &str, tool: Option<&str>, message: &str, at_ms: i64);
-
-    /// `code` happened at the place `component`:`subject`, as `Diagnostics::report`: one
-    /// occurrence of its finding, with `message` and `data` (`null` for none).
-    fn report(
-        &self,
-        code: &CodeSpec,
-        component: PlaceComponent,
-        subject: &str,
-        message: &str,
-        data: Value,
-    );
 }
 
-/// A finding's place's component (QA-113; Appendix M "Places and finding ids"): `diagnostics`
-/// builds the place from it and a subject. `tools` defines it so that [`ErrorSink::report`]
-/// names no `diagnostics` type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PlaceComponent {
-    Engine,
-    Volume,
-    Workspace,
-    Process,
-    Qml,
-    Qt,
-    Check,
-}
-
-impl PlaceComponent {
-    /// The component as a place writes it.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            PlaceComponent::Engine => "engine",
-            PlaceComponent::Volume => "volume",
-            PlaceComponent::Workspace => "workspace",
-            PlaceComponent::Process => "process",
-            PlaceComponent::Qml => "qml",
-            PlaceComponent::Qt => "qt",
-            PlaceComponent::Check => "check",
-        }
-    }
-}
+/// A finding's place's component, defined with the reporting route in `events`.
+pub use crate::events::PlaceComponent;
 
 /// Runs `tools/call` (module docs).
 #[derive(Clone)]
@@ -351,6 +315,12 @@ impl Dispatcher {
         }
         if let Err(e) = remember_project(&self.inner.active, &session.id, &open, slug).await {
             tracing::warn!(project = %slug, error = %e, "the active-project hint in state.json could not be written");
+            let diagnostics = open.store.diagnostics();
+            diagnostics.report(
+                &lil_protocol::codes::CORE_UPKEEP_FAILED,
+                &format!("The workspace's note of its active project could not be written, so a new session starts without it: {e}"),
+                serde_json::json!({"project": slug}),
+            );
         }
         Ok(SetContextResult {
             workspace,
@@ -986,6 +956,13 @@ impl Inner {
     /// Releases the key of a stored `pending_confirmation` whose confirmation was denied or
     /// expired: the row is taken back and deleted (a concurrent retry may have done it first).
     async fn release(&self, db: &DbHandle, idem: IdemRef<'_>) {
+        let diagnostics = match db {
+            DbHandle::Workspace(open) => open.store.diagnostics().clone(),
+            DbHandle::Suite(_) => self
+                .events
+                .diagnostics_sink()
+                .at(PlaceComponent::Process, CORE_PROCESS),
+        };
         let db = db.get();
         let released = match db.idem_reclaim(idem.scope, idem.key, idem.args_hash).await {
             Ok(true) => db.idem_finish(idem.scope, idem.key, None).await,
@@ -994,6 +971,11 @@ impl Inner {
         };
         if let Err(e) = released {
             tracing::warn!(key = idem.key, error = %e, "the key of an ended confirmation could not be released");
+            diagnostics.report(
+                &lil_protocol::codes::CORE_UPKEEP_FAILED,
+                &format!("The idempotency key of a call whose confirmation was denied or expired could not be released: {e}"),
+                Value::Null,
+            );
         }
     }
 
@@ -1198,11 +1180,25 @@ impl Inner {
             && let Err(e) = remember_project(&self.active, &session.id, open, slug).await
         {
             tracing::warn!(project = %slug, error = %e, "the active-project hint in state.json could not be written");
+            let diagnostics = open.store.diagnostics();
+            diagnostics.report(
+                &lil_protocol::codes::CORE_UPKEEP_FAILED,
+                &format!("The workspace's note of its active project could not be written, so a new session starts without it: {e}"),
+                serde_json::json!({"project": slug}),
+            );
         }
         // A call that submitted a job leaves 8 and 9 to the job's completion (CORE-015 step 7).
         if let Some(job) = ctx.submitted.get() {
             if ctx.record.take().is_some() {
                 tracing::error!(tool = %d.name, job_id = %job, "a tool that submitted a job also left a record plan; it is dropped");
+                let sink = self.events.diagnostics_sink();
+                sink.report(
+                    &lil_protocol::codes::CORE_BUG,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    &format!("The tool {} submitted a job and also left a record plan; the plan is dropped.", d.name),
+                    serde_json::json!({"tool": d.name}),
+                );
             }
             return (outcome, Some(job));
         }
@@ -1397,15 +1393,6 @@ impl Redispatch {
                 self.idem.as_ref(),
             )
             .await
-    }
-
-    /// Tells the error sink (the Diagnostics' recent errors, ARCH-121) of an error of a call of
-    /// `tool` that isn't its outcome: the pick log's `pick_log.append_failed` (CORE-176), a
-    /// listed code that never fails the call. Nothing once the core is gone.
-    pub(crate) fn report_error(&self, code: &str, tool: &str, message: &str) {
-        if let Some(inner) = self.inner.upgrade() {
-            inner.sink_error(code, tool, message);
-        }
     }
 
     /// The tool `name` as `caller` may see it (`job.estimate` checks a call of it): `None`

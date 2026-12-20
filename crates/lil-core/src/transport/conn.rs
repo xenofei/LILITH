@@ -85,7 +85,9 @@ struct Ending<'a> {
 impl Drop for Ending<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            tracing::error!(
+            // Only logged while unwinding: the panic is reported as `core.bug` when the
+            // connection's task is joined (`transport::serve`), outside the unwind.
+            tracing::info!(
                 conn_id = self.ctx.conn_id,
                 "a request handler on the connection's reader panicked; the connection ends"
             );

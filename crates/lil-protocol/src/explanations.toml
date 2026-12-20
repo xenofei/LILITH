@@ -147,8 +147,8 @@ todo = "Wait a moment, then try again; the same call is never done twice."
 
 ["core.bug"]
 happened = "The core met a fault in its own code while it handled this."
-matters = "This is a fault in the suite, not in your work. The call or job ended, and its details are kept."
-todo = "Try again once. If it keeps happening, save a shareable bundle from the Diagnostics panel so it can be fixed."
+matters = "This is a fault in the suite, not in your work. The call, job or background work ended, and its details are kept."
+todo = "Try the call or job again once; work the suite does on its own tries again by itself. If it keeps happening, save a shareable bundle from the Diagnostics panel so it can be fixed."
 
 ["state.unavailable"]
 happened = "The core's own database couldn't be read or written for a moment."
@@ -186,9 +186,9 @@ matters = "Locked files are secured work: they stay exactly as you left them, wh
 todo = "Remove the lock from the asset's manifest if you want it changed, then try again."
 
 ["workspace.read_only"]
-happened = "Another LILITH core already serves this workspace, so this one may only read it."
+happened = "Another LILITH core serves this workspace, another program keeps its lock file in use, or the suite can't tell whether its old data folder exists."
 matters = "One core writes a workspace at a time, so you can look but not change anything here."
-todo = "Close the LILITH programs that use the other core, then connect again."
+todo = "Close the LILITH programs that use the other core, or the program that keeps the lock file in use. If the message names the old data folder, make it readable. Then connect again."
 
 ["workspace.path_invalid"]
 happened = "That place can't be used as a workspace, for the reason the message gives."
@@ -454,6 +454,31 @@ todo = "Compare with the provider's own bill if the exact amount matters to you.
 happened = "A small preview of a picture couldn't be made."
 matters = "Lists show a placeholder instead. The picture itself is not changed."
 todo = "Open the picture to see whether it is damaged; otherwise nothing is needed."
+
+["core.upkeep_failed"]
+happened = "Some tidying the suite does on its own didn't finish, such as removing leftover temporary files or saving a note of its progress."
+matters = "Your work is not changed. Leftover files may take a little more space until the next try."
+todo = "Wait; the suite tries again later. If it keeps happening, save a shareable bundle from the Diagnostics panel so the cause can be looked at."
+
+["store.file_unusable"]
+happened = "A file the suite reads on its own is missing, can't be read, doesn't parse or doesn't match its record, so it was passed over."
+matters = "What that file says is left out until it is mended, for example a trash entry that isn't listed or a setting that isn't applied."
+todo = "Open the file the message names and correct it, or remove it if it isn't needed."
+
+["store.seal_failed"]
+happened = "A file put back from the trash into a sealed version folder couldn't be made read-only again, or doesn't match the hash its manifest records."
+matters = "Any program can now change that sealed file, and the suite would not notice."
+todo = "Compare the file the message names with the copy in Git. If it matches, make it read-only again; if not, restore it from Git."
+
+["cap.reservations_held"]
+happened = "Spending set aside for calls or jobs before the core last stopped couldn't be settled when it started again."
+matters = "That spending still counts against your spending caps, so paid calls may be refused until the core starts again."
+todo = "Restart the core from the Diagnostics panel when nothing is running. If it keeps happening, save a shareable bundle so the cause can be looked at."
+
+["desktop.keep_awake_failed"]
+happened = "Windows refused the request that keeps the PC awake while a job uses the graphics card, though it says the request is available."
+matters = "The PC may sleep in the middle of a long job, and the job fails or waits until it wakes."
+todo = "Keep the PC awake yourself during long jobs, for example in its power settings, and restart the PC if this keeps happening."
 
 ["log.capped"]
 happened = "A suite program filled today's 64 MiB log file, so its further lines are dropped until tomorrow."

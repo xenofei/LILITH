@@ -75,6 +75,7 @@ pub use workspace_tools::{WORKSPACE_MODULE, register_workspace_tools};
 use lil_platform::Env;
 use lil_platform::fs::Probe;
 
+use crate::events::{CORE_PROCESS, PlaceComponent};
 use crate::state::StateRegistry;
 use crate::store::Personal;
 use crate::workspace::WorkspaceHub;
@@ -111,12 +112,19 @@ pub fn core_registry(
         git_env,
         services.doctor_results.clone(),
     );
-    let personal = Arc::new(Personal::new(
-        env.data_dir().join("resources"),
-        hub.clock().clone(),
-        hub.ids().clone(),
-        probe.clone(),
-    ));
+    let personal = Arc::new(
+        Personal::new(
+            env.data_dir().join("resources"),
+            hub.clock().clone(),
+            hub.ids().clone(),
+            probe.clone(),
+        )
+        .with_diagnostics(
+            hub.events()
+                .diagnostics_sink()
+                .at(PlaceComponent::Process, CORE_PROCESS),
+        ),
+    );
     register_trash_tools(&mut reg, &personal, services);
     register_asset_read_tools(&mut reg);
     register_asset_tools(&mut reg, services);

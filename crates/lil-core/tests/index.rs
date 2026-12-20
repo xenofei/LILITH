@@ -1075,7 +1075,13 @@ async fn the_background_tick_retries_a_parked_manifest() {
     // The first tick re-check is due 1 s after parking (the index's clock is the fake one).
     fx.clock.advance(Duration::from_secs(1));
     let shut = Arc::new(AtomicBool::new(false));
-    lil_core::workspace::spawn_index_ticks(&index, None, shut.clone(), fx.root.clone());
+    lil_core::workspace::spawn_index_ticks(
+        &index,
+        None,
+        shut.clone(),
+        fx.root.clone(),
+        lil_core::events::PlacedSink::default(),
+    );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let row = index.asset("p", "held").await.unwrap().unwrap();

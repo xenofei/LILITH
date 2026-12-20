@@ -3,7 +3,9 @@
 //! fake clock, the store's rows and the topic's events it leaves, a finding loaded back from
 //! the store, and the `diagnostics.findings`, `.finding`, `.seen`, `.snooze` and `.dismiss`
 //! tools through a real test-channel core. Review Focus 2's burst is
-//! `ten_thousand_reports_in_a_second_are_one_finding`.
+//! `ten_thousand_reports_in_a_second_are_one_finding`. The core's reporting route (QA-106):
+//! a module other than the server reports through the bus and opens a finding, and a report
+//! with no route is logged and dropped.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -14,11 +16,13 @@ use lil_core::diagnostics::{
     Component, DIAGNOSTICS_TOPIC, Diagnostics, DiagnosticsSources, OCCURRENCE_WINDOW, Place,
     Refused, STORE_FILE, State, Store, finding_key,
 };
-use lil_core::events::{EventBus, EventSink};
-use lil_platform::{Clock, SystemClock};
+use lil_core::events::{CORE_PROCESS, EventBus, EventSink, FailureLatch, PlaceComponent, Reporter};
+use lil_core::store::personal::Personal;
+use lil_platform::fs::{Probe, SystemProbe};
+use lil_platform::{Clock, IdSource, SystemClock};
 use lil_protocol::{SpanKind, codes};
 use lil_testkit::files::write_file;
-use lil_testkit::{CoreFixture, FakeClock, RawPipe, TestEnv};
+use lil_testkit::{CoreFixture, FakeClock, RawPipe, SeqIds, TestEnv};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
@@ -35,6 +39,11 @@ fn diagnostics(env: &TestEnv, clock: &Arc<FakeClock>) -> Arc<Diagnostics> {
 }
 
 fn diagnostics_on(env: &TestEnv, clock: Arc<dyn Clock>) -> Arc<Diagnostics> {
+    diagnostics_with_bus(env, clock).0
+}
+
+/// Diagnostics as [`diagnostics_on`], and its bus.
+fn diagnostics_with_bus(env: &TestEnv, clock: Arc<dyn Clock>) -> (Arc<Diagnostics>, Arc<EventBus>) {
     let bus = Arc::new(EventBus::new(clock.clone()));
     let d = Diagnostics::new(
         env.env.clone(),
@@ -44,7 +53,7 @@ fn diagnostics_on(env: &TestEnv, clock: Arc<dyn Clock>) -> Arc<Diagnostics> {
         Store::open(&store_path(env), clock),
     );
     bus.set_sink(d.store().event_sink());
-    d
+    (d, bus)
 }
 
 /// Waits until `done`, failing past a deadline (never a measurement, QA-031).
@@ -644,4 +653,88 @@ fn the_findings_tools_read_and_change_a_finding() {
         assert_eq!(bad["error"]["code"], "params.invalid", "{bad}");
     }
     set_readonly(&path, false);
+}
+
+/// The personal folder at `env`'s data dir, reporting through `bus`'s route at the core's
+/// place, with one trash entry whose `restore.json` doesn't parse.
+fn personal_with_a_broken_trash_entry(env: &TestEnv, bus: &EventBus) -> Personal {
+    let root = env.env.data_dir().join("resources");
+    write_file(
+        &root
+            .join(".trash")
+            .join("2027-01-15")
+            .join("entry")
+            .join("restore.json"),
+        b"not json",
+    );
+    let ids: Arc<dyn IdSource> = Arc::new(SeqIds::new());
+    let probe: Arc<dyn Probe> = Arc::new(SystemProbe);
+    Personal::new(root, Arc::new(SystemClock::new()), ids, probe).with_diagnostics(
+        bus.diagnostics_sink()
+            .at(PlaceComponent::Process, CORE_PROCESS),
+    )
+}
+
+#[tokio::test] // spec: QA-106, QA-113
+async fn a_store_report_through_the_route_opens_a_finding() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics_with_bus(&env, clock.clone());
+    bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+    let personal = personal_with_a_broken_trash_entry(&env, &bus);
+
+    assert!(personal.trash_list().await.unwrap().is_empty());
+
+    let listed = d.findings(None, None);
+    assert_eq!(listed.findings.len(), 1, "{listed:?}");
+    let f = &listed.findings[0];
+    assert_eq!(
+        (f.code.as_str(), f.place.as_str(), f.occurrences),
+        ("store.file_unusable", "process:lil-core", 1)
+    );
+    let detail = d.finding(&f.id).unwrap();
+    assert_eq!(
+        detail.occurrences[0].data.as_ref(),
+        Some(&json!({"entry": "entry"}))
+    );
+}
+
+#[tokio::test] // spec: QA-106
+async fn a_report_before_the_route_is_logged_then_handed_over() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics_with_bus(&env, clock.clone());
+    let personal = personal_with_a_broken_trash_entry(&env, &bus);
+
+    // No route yet: the call goes on (the entry is left out) and the report is only logged
+    // and held; nothing reaches Diagnostics and nothing panics.
+    assert!(personal.trash_list().await.unwrap().is_empty());
+    assert!(d.findings(None, None).findings.is_empty());
+
+    // Once the server installs the route, the held report is a finding.
+    bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+    let listed = d.findings(None, None);
+    assert_eq!(listed.findings.len(), 1, "{listed:?}");
+    assert_eq!(listed.findings[0].code, "store.file_unusable");
+}
+
+/// A loop that fails on each of its 1 s passes reports through a [`FailureLatch`]: ten
+/// failing passes are one finding with one occurrence.
+#[test] // spec: QA-106, QA-113
+fn a_loop_failing_every_second_is_one_occurrence() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics_with_bus(&env, clock.clone());
+    bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+    let diagnostics = bus.diagnostics_sink().at(PlaceComponent::Workspace, WS);
+    let latch = FailureLatch::default();
+    for _ in 0..10 {
+        clock.advance(Duration::from_secs(1));
+        if latch.failed() {
+            diagnostics.report(&codes::CORE_UPKEEP_FAILED, "the pass failed", Value::Null);
+        }
+    }
+    let listed = d.findings(None, None);
+    assert_eq!(listed.findings.len(), 1, "{listed:?}");
+    assert_eq!(listed.findings[0].occurrences, 1, "{listed:?}");
 }

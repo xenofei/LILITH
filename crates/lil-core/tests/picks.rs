@@ -15,13 +15,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lil_core::events::EventBus;
+use lil_core::events::{EventBus, PlaceComponent, Reporter};
 use lil_core::interchange::thumbs::{ThumbOptions, ThumbService};
 use lil_core::projects::Redirect;
 use lil_core::session::Session;
 use lil_core::state::StateRegistry;
 use lil_core::store::{FailPoints, append_local_line, fsops};
-use lil_core::tools::dispatcher::PlaceComponent;
 use lil_core::tools::pick_log::{Decision, PICKS_FILE, PickLine, forget_asset_copies};
 use lil_core::tools::{
     AssetServices, Dispatcher, ErrorSink, PipelineHooks, TestGates, Thumbnails, core_registry,
@@ -169,15 +168,26 @@ impl ErrorSink for Errors {
             message.to_string(),
         ));
     }
+}
 
+/// Every report the core's reporting route handed over: `(code, place, data)`.
+#[derive(Default)]
+struct Reports(Mutex<Vec<(String, String, Value)>>);
+
+impl Reporter for Reports {
     fn report(
         &self,
-        _code: &CodeSpec,
-        _component: PlaceComponent,
-        _subject: &str,
+        code: &CodeSpec,
+        component: PlaceComponent,
+        subject: &str,
         _message: &str,
-        _data: Value,
+        data: Value,
     ) {
+        self.0.lock().unwrap().push((
+            code.code.to_string(),
+            format!("{}:{subject}", component.as_str()),
+            data,
+        ));
     }
 }
 
@@ -186,6 +196,7 @@ struct Fx {
     dispatcher: Dispatcher,
     hub: Arc<WorkspaceHub>,
     errors: Arc<Errors>,
+    reports: Arc<Reports>,
     ws_ref: WorkspaceRef,
     ws: PathBuf,
     _states: Arc<StateRegistry>,
@@ -218,6 +229,8 @@ impl Fx {
         );
         let clock: Arc<dyn Clock> = FakeClock::new();
         let events = Arc::new(EventBus::new(clock.clone()));
+        let reports = Arc::new(Reports::default());
+        events.set_reporter(&(reports.clone() as Arc<dyn Reporter>));
         let ids: Arc<dyn IdSource> = Arc::new(SeqIds::new());
         let hub = WorkspaceHub::new(
             env.env.clone(),
@@ -263,11 +276,24 @@ impl Fx {
             dispatcher,
             hub,
             errors,
+            reports,
             ws_ref: ws_ref(&ws),
             ws,
             _states: states,
             env,
         }
+    }
+
+    /// The reports of `code` the route handed over: `(place, data)`.
+    fn reported(&self, code: &str) -> Vec<(String, Value)> {
+        self.reports
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(c, _, _)| c == code)
+            .map(|(_, place, data)| (place.clone(), data.clone()))
+            .collect()
     }
 
     /// Closes the hub and the state actors, then removes the test's folder.
@@ -911,6 +937,7 @@ async fn marks_are_logged_in_the_manifests_order_under_contention() {
     assert_eq!(decisions, [json!("pick"), json!("reject")]);
     assert_eq!(flag(), "reject", "the log's last word is the manifest's");
     assert!(fx.errors.0.lock().unwrap().is_empty());
+    assert!(fx.reported("pick_log.append_failed").is_empty());
     drop(file);
     fx.shutdown().await;
 }
@@ -940,13 +967,10 @@ async fn a_held_log_delays_a_mark_by_its_short_budget_only() {
     assert_eq!(out["take"]["flag"], "pick", "{out}");
     let files = fx.manifest(KITE)["candidate_runs"][0]["files"].clone();
     assert_eq!(files[0]["flag"], "pick", "the mark stands: {files}");
-    let errors = fx.errors.0.lock().unwrap().clone();
+    let failed = fx.reported("pick_log.append_failed");
     assert!(
-        errors
-            .iter()
-            .any(|(code, tool, _)| code == "pick_log.append_failed"
-                && tool.as_deref() == Some("asset.mark")),
-        "{errors:?}"
+        failed.iter().any(|(_, data)| data["tool"] == "asset.mark"),
+        "{failed:?}"
     );
     drop(lock);
     assert!(jsonl(&fx.log()).is_empty());
@@ -954,9 +978,9 @@ async fn a_held_log_delays_a_mark_by_its_short_budget_only() {
     fx.shutdown().await;
 }
 
-#[tokio::test] // spec: CORE-176, ARCH-121
+#[tokio::test] // spec: CORE-176, ARCH-121, QA-106
 #[allow(clippy::disallowed_methods)] // makes the folder that stands where the log should be
-async fn a_failed_append_is_a_diagnostics_error_and_the_mark_stands() {
+async fn a_failed_append_is_a_finding_at_the_workspace_and_the_mark_stands() {
     let fx = Fx::new(&[KITE], false);
     std::fs::create_dir_all(fx.log()).unwrap();
     let out = fx
@@ -972,13 +996,15 @@ async fn a_failed_append_is_a_diagnostics_error_and_the_mark_stands() {
     assert_eq!(out["take"]["flag"], "pick", "{out}");
     let files = fx.manifest(KITE)["candidate_runs"][0]["files"].clone();
     assert_eq!(files[0]["flag"], "pick", "the mark stands: {files}");
-    let errors = fx.errors.0.lock().unwrap().clone();
-    let failed: Vec<_> = errors
-        .iter()
-        .filter(|(code, _, _)| code == "pick_log.append_failed")
-        .collect();
-    assert_eq!(failed.len(), 1, "{errors:?}");
-    assert_eq!(failed[0].1.as_deref(), Some("asset.mark"), "{errors:?}");
+    // Reported through the core's route (QA-106), at the workspace, never as the call's error.
+    let failed = fx.reported("pick_log.append_failed");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(
+        failed[0].0,
+        format!("workspace:{}", fx.ws_ref.id),
+        "{failed:?}"
+    );
+    assert_eq!(failed[0].1["tool"], "asset.mark", "{failed:?}");
     assert!(fx.log().is_dir());
     fx.shutdown().await;
 }

@@ -874,20 +874,31 @@ impl Index {
         if paths.is_empty() {
             return Ok(ReconcileReport::default());
         }
+        // Each path's count and next re-check move on before the re-check runs, so a database
+        // that fails doesn't keep every path due on every tick (a path parked again keeps
+        // them). One past its last re-check leaves the list only after the re-check, which
+        // would otherwise park it again as new.
+        {
+            let mut parked = lock(&self.parked);
+            for path in &paths {
+                if let Some(entry) = parked.get_mut(&path_key(path.as_str())) {
+                    entry.retries += 1;
+                    entry.due = now + parked_gap(entry.retries);
+                }
+            }
+        }
         let report = self
             .reconcile_ordered(Scope::Paths(paths.clone()), ReconcileOrder::AsWalked)
             .await?;
         let mut parked = lock(&self.parked);
         for path in paths {
             let key = path_key(path.as_str());
-            if let Some(entry) = parked.get_mut(&key) {
-                entry.retries += 1;
-                if entry.retries >= PARKED_RETRIES {
-                    tracing::info!(path = %path, "a file stayed unstable through every re-check; the next rescan looks at it again");
-                    parked.remove(&key);
-                } else {
-                    entry.due = now + parked_gap(entry.retries);
-                }
+            if parked
+                .get(&key)
+                .is_some_and(|entry| entry.retries >= PARKED_RETRIES)
+            {
+                tracing::info!(path = %path, "a file stayed unstable through every re-check; the next rescan looks at it again");
+                parked.remove(&key);
             }
         }
         Ok(report)

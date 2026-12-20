@@ -9,6 +9,8 @@
 #   # or, for a fault no fail point makes:
 #   fixture = "<name>"                # one of the harness's `FIXTURES`
 #   detector = "<detector id>"        # optional: the detector that raises it
+#   message = "<fragment>"            # optional: a fragment of the finding's first message,
+#                                     # naming the site the row means when several report it
 #
 # - A row has a fail point or a fixture, never both, and no two rows have the same code, place
 #   and fault.
@@ -28,3 +30,34 @@
 # `failure-mode` row of `dev/diagnostics-allow.toml` with the task that adds its row. The
 # harness reads the findings with `diagnostics.findings`; the first rows come with plan DF
 # Task 10.
+
+[[mode]]
+code = "pick_log.append_failed"
+place = "workspace:{workspace}"
+fixture = "pick_log_blocked"
+
+[[mode]]
+code = "core.upkeep_failed"
+place = "workspace:{workspace}"
+fail_point = "store.write_temp=io"
+message = "The workspace id can't be written to lilith.yaml"
+
+[[mode]]
+code = "store.file_unusable"
+place = "workspace:{workspace}"
+fixture = "malformed_workspace_id"
+
+[[mode]]
+code = "store.seal_failed"
+place = "workspace:{workspace}"
+fixture = "sealed_file_changed"
+
+[[mode]]
+code = "cap.reservations_held"
+place = "process:lil-core"
+fail_point = "caps.before_repair=io"
+
+[[mode]]
+code = "desktop.keep_awake_failed"
+place = "process:lil-core"
+fixture = "keep_awake_refused"

@@ -32,6 +32,8 @@ pub struct GitGate {
     dir: PathBuf,
     /// `<git folder>\index.lock`.
     lock: PathBuf,
+    /// Why a `.git` file couldn't be followed, if it couldn't ([`GitGate::problem`]).
+    problem: Option<String>,
 }
 
 /// The longest `.git` file read: a `gitdir:` line is one path.
@@ -41,20 +43,22 @@ const GITDIR_FILE_MAX: u64 = 64 * 1024;
 /// first `gitdir: <path>` line names another folder (a linked worktree, a submodule,
 /// `--separate-git-dir`); a relative path is relative to `root`, and `.` and `..` are
 /// resolved. A `.git` file that can't be read, or holds no such line, leaves `<root>\.git`
-/// (logged).
+/// ([`GitGate::problem`] says why; the store reports it).
 pub fn git_dir_of(root: &Path) -> PathBuf {
+    git_dir_and_problem(root).0
+}
+
+/// [`git_dir_of`], with why a `.git` file couldn't be followed, if it couldn't.
+fn git_dir_and_problem(root: &Path) -> (PathBuf, Option<String>) {
     let dot = root.join(".git");
     let is_file = std::fs::symlink_metadata(lil_platform::fs::long_path(&dot))
         .is_ok_and(|m| m.is_file() && m.len() <= GITDIR_FILE_MAX);
     if !is_file {
-        return dot;
+        return (dot, None);
     }
     let text = match std::fs::read_to_string(lil_platform::fs::long_path(&dot)) {
         Ok(text) => text,
-        Err(e) => {
-            tracing::warn!(path = %dot.display(), error = %e, "the .git file can't be read; git is watched at .git");
-            return dot;
-        }
+        Err(e) => return (dot, Some(format!("the .git file can't be read: {e}"))),
     };
     let Some(target) = text
         .lines()
@@ -62,8 +66,7 @@ pub fn git_dir_of(root: &Path) -> PathBuf {
         .map(str::trim)
         .filter(|t| !t.is_empty())
     else {
-        tracing::warn!(path = %dot.display(), "the .git file holds no gitdir line; git is watched at .git");
-        return dot;
+        return (dot, Some("the .git file holds no gitdir line".to_string()));
     };
     let named = PathBuf::from(target.replace('/', "\\"));
     let joined = if named.is_absolute() {
@@ -81,19 +84,26 @@ pub fn git_dir_of(root: &Path) -> PathBuf {
             other => resolved.push(other),
         }
     }
-    resolved
+    (resolved, None)
 }
 
 impl GitGate {
     /// The gate of the workspace folder `root`, not busy, at the git folder [`git_dir_of`]
     /// resolves.
     pub fn new(root: &Path) -> GitGate {
-        let dir = git_dir_of(root);
+        let (dir, problem) = git_dir_and_problem(root);
         GitGate {
             busy: AtomicBool::new(false),
             lock: dir.join("index.lock"),
             dir,
+            problem,
         }
+    }
+
+    /// Why the workspace's `.git` file couldn't be followed (it can't be read, or names no
+    /// git folder), so the gate checks `<root>\.git`; `None` when it could, or there is none.
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
     }
 
     /// The repository's git folder, whose `index.lock` the gate checks.

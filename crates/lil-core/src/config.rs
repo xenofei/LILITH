@@ -241,6 +241,9 @@ impl CoreConfig {
     /// `LIL_TEST_CONFIRM_LIFETIME_SECS` and `LIL_TEST_FAKE_SOCKETS` (test channels only too),
     /// the system socket table, the fail points of
     /// `LIL_TEST_FAILPOINTS` (`FailPoints::from_env`), and the real probe.
+    ///
+    /// # Errors
+    /// The running executable's folder can't be found, or `LIL_TEST_FAILPOINTS` doesn't parse.
     pub fn for_env(env: Env) -> io::Result<CoreConfig> {
         let overrides = env.test_overrides(&|name| std::env::var(name).ok());
         let knobs = test_knobs(env.channel(), &|name| std::env::var(name).ok());
@@ -253,7 +256,7 @@ impl CoreConfig {
         };
         let test_tools = matches!(env.channel(), Channel::Test(_));
         let trusted = TrustedDirs::for_env(&env, &current_exe_dir()?);
-        let failpoints = FailPoints::from_env(&env, &|name| std::env::var(name).ok());
+        let failpoints = FailPoints::from_env(&env, &|name| std::env::var(name).ok())?;
         Ok(CoreConfig {
             env,
             clock: Arc::new(SystemClock::new()),

@@ -53,6 +53,8 @@ pub const NAMES: &[&str] = &[
     // Plan 4c, Task 5: after `collection.save` put the list it replaces in the trash, before the
     // YAML edit (and the same in a restore's swap).
     "collections.after_replace_payload",
+    // Plan DF, Task 10: at the start of the suite scope's cap repair at start.
+    "caps.before_repair",
 ];
 
 /// Every fail point action, a closed list.
@@ -99,7 +101,7 @@ mod tests {
             "store.between_renames=abort,watch.start=unsupported,store.write_temp=disk_full"
         );
         // Every name and action of the closed lists is accepted.
-        assert_eq!((NAMES.len(), ACTIONS.len()), (31, 5));
+        assert_eq!((NAMES.len(), ACTIONS.len()), (32, 5));
         for name in NAMES {
             for action in ACTIONS {
                 assert_eq!(spec(&[(name, action)]), format!("{name}={action}"));

@@ -23,16 +23,17 @@ use futures_util::future::BoxFuture;
 use lil_platform::names::{LEGACY_WORKSPACE_FILE, WORKSPACE_FILE};
 use lil_protocol::app::ConfirmFacts;
 use lil_protocol::codes::PARAMS_INVALID;
-use lil_protocol::{ErrorBody, Outcome, PendingConfirmation, ToolDescriptor, ToolOutput};
+use lil_protocol::{ErrorBody, Outcome, PendingConfirmation, ToolDescriptor, ToolOutput, codes};
 use lil_schema::money::Rate;
 use lil_schema::workspace_yaml::{
     ProjectYaml, WorkspaceYaml, read_project_yaml, read_workspace_yaml,
 };
 use lil_schema::{Currency, Money};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::record_stage::WorkspaceRecord;
 use super::registry::{CallCtx, ConfirmPolicy, ToolMeta};
+use crate::events::PlacedSink;
 use crate::pipeline::RecordPlan;
 use crate::session::Session;
 use crate::settings::cascade;
@@ -571,16 +572,38 @@ struct Plan2;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CascadeSettings;
 
-/// `rel`'s text through the store, or `None` (logged) when it is missing or can't be read.
+/// `rel`'s text through the store, or `None` when it is missing or can't be read (logged and
+/// reported to the store's sink).
 async fn read_text(store: &Store, rel: &str) -> Option<String> {
     let rel = WsPath::parse(rel).ok()?;
     match store.read(&rel).await {
-        Ok(Some(bytes)) => String::from_utf8(bytes)
-            .map_err(|_| tracing::warn!(path = %rel, "a settings file is not UTF-8; it is ignored"))
-            .ok(),
+        Ok(Some(bytes)) => not_utf8_ignored(store, &rel, bytes),
         Ok(None) => None,
         Err(e) => {
             tracing::warn!(path = %rel, error = %e, "a settings file can't be read; it is ignored");
+            let diagnostics = store.diagnostics();
+            diagnostics.report(
+                &codes::STORE_FILE_UNUSABLE,
+                &format!("A settings file can't be read, so its settings are ignored: {e}"),
+                json!({"path": rel.as_str()}),
+            );
+            None
+        }
+    }
+}
+
+/// `bytes` as text, or `None` when they aren't UTF-8 (logged and reported to `store`'s sink).
+fn not_utf8_ignored(store: &Store, rel: &WsPath, bytes: Vec<u8>) -> Option<String> {
+    match String::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(_) => {
+            tracing::warn!(path = %rel, "a settings file is not UTF-8; it is ignored");
+            let diagnostics = store.diagnostics();
+            diagnostics.report(
+                &codes::STORE_FILE_UNUSABLE,
+                "A settings file isn't UTF-8 text, so its settings are ignored.",
+                json!({"path": rel.as_str()}),
+            );
             None
         }
     }
@@ -594,13 +617,16 @@ async fn workspace_text(store: &Store) -> Option<(&'static str, String)> {
         match store.read(&rel).await {
             Ok(None) => {}
             Ok(Some(bytes)) => {
-                return String::from_utf8(bytes)
-                    .map_err(|_| tracing::warn!(path = %rel, "a settings file is not UTF-8; it is ignored"))
-                    .ok()
-                    .map(|text| (name, text));
+                return not_utf8_ignored(store, &rel, bytes).map(|text| (name, text));
             }
             Err(e) => {
                 tracing::warn!(path = %rel, error = %e, "a settings file can't be read; it is ignored");
+                let diagnostics = store.diagnostics();
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE,
+                    &format!("The workspace file can't be read, so its defaults are ignored: {e}"),
+                    json!({"path": rel.as_str()}),
+                );
                 return None;
             }
         }
@@ -625,6 +651,12 @@ async fn file_layers(
                 why,
                 "the workspace file doesn't parse; its defaults are ignored"
             );
+            let diagnostics = open.store.diagnostics();
+            diagnostics.report(
+                &codes::STORE_FILE_UNUSABLE,
+                &format!("The workspace file doesn't parse, so its defaults are ignored: {why}"),
+                json!({"path": ws_file}),
+            );
             WorkspaceYaml::default()
         }),
     };
@@ -639,6 +671,14 @@ async fn file_layers(
                     project = slug,
                     why,
                     "project.yaml doesn't parse; its settings are ignored"
+                );
+                let diagnostics = open.store.diagnostics();
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE,
+                    &format!(
+                        "A project's project.yaml doesn't parse, so its settings are ignored: {why}"
+                    ),
+                    json!({"path": format!("projects/{slug}/project.yaml")}),
                 );
             })
             .ok()
@@ -664,8 +704,20 @@ impl SettingsStage for CascadeSettings {
                         "",
                     )
                 })?;
+            // Only the file layers warn (`cascade`), so there is a workspace here.
             for w in warnings {
                 tracing::warn!(tool = %input.descriptor.name, at = %w.pointer, "{}", w.message);
+                let diagnostics = input
+                    .workspace
+                    .map_or_else(PlacedSink::default, |open| open.store.diagnostics().clone());
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE,
+                    &format!(
+                        "A setting in a settings file is ignored ({}): {}",
+                        w.pointer, w.message
+                    ),
+                    json!({"at": w.pointer}),
+                );
             }
             Ok(settings)
         })

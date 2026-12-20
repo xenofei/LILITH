@@ -24,6 +24,7 @@ use serde_json::Value;
 
 use super::registry::CallCtx;
 use super::stages::RecordStage;
+use crate::events::{CORE_PROCESS, PlaceComponent};
 use crate::pipeline::{RecordPlan, apply_record, merge_warnings};
 
 /// The workspace Record stage (module docs).
@@ -89,6 +90,14 @@ impl RecordStage for WorkspaceRecord {
                         }
                         other => {
                             tracing::error!(tool = %d.name, "a recorded result that isn't an object gets no hand-off block");
+                            let sink = ctx.events.diagnostics_sink();
+                            sink.report(
+                                &codes::CORE_BUG,
+                                PlaceComponent::Process,
+                                CORE_PROCESS,
+                                &format!("The tool {} recorded a result that isn't an object, so it gets no hand-off block.", d.name),
+                                serde_json::json!({"tool": d.name}),
+                            );
                             let _ = other;
                         }
                     }

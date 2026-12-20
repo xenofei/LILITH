@@ -16,6 +16,9 @@ use std::sync::Arc;
 use lil_platform::fs::Probe;
 use lil_platform::{Clock, IdSource};
 
+use lil_protocol::codes;
+use serde_json::json;
+
 use super::failpoints::FailPoints;
 use super::fsops;
 use super::order::list_with;
@@ -26,6 +29,7 @@ use super::trash::{
     refuse_link_at, refuse_linked_trash, remove_if_empty, restore_name,
 };
 use super::write::{Seen, StoreError, blocking, link_refused, read_all, see};
+use crate::events::PlacedSink;
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
@@ -49,6 +53,8 @@ pub struct Personal {
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdSource>,
     probe: Arc<dyn Probe>,
+    /// Where a background failure is reported ([`Personal::with_diagnostics`]).
+    diagnostics: PlacedSink,
 }
 
 impl Personal {
@@ -64,11 +70,25 @@ impl Personal {
             clock,
             ids,
             probe,
+            diagnostics: PlacedSink::default(),
         }
+    }
+
+    /// This folder reporting its background failures to `diagnostics` (the core's route, at
+    /// `process:lil-core`).
+    #[must_use]
+    pub fn with_diagnostics(mut self, diagnostics: PlacedSink) -> Personal {
+        self.diagnostics = diagnostics;
+        self
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Where a background failure is reported ([`Personal::with_diagnostics`]).
+    pub fn diagnostics(&self) -> &PlacedSink {
+        &self.diagnostics
     }
 
     pub fn probe(&self) -> &Arc<dyn Probe> {
@@ -290,7 +310,8 @@ impl Personal {
 
     async fn found(&self) -> Result<Vec<super::trash::Entry>, StoreError> {
         let (root, probe) = (self.root.clone(), self.probe.clone());
-        blocking(move || entries(&root, probe.as_ref()))
+        let sink = self.diagnostics.clone();
+        blocking(move || entries(&root, probe.as_ref(), &sink))
             .await
             .map_err(|e| StoreError::io(&Personal::trash_rel(), &e))
     }
@@ -452,6 +473,12 @@ impl Personal {
         .await;
         if let Err(e) = cleaned {
             tracing::warn!(entry = %entry_id, error = %e, "a restored trash entry's record stays");
+            let diagnostics = &self.diagnostics;
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                &format!("A personal resource came back from the trash, but its trash entry's record couldn't be removed: {e}"),
+                json!({"entry": entry_id}),
+            );
         }
         tracing::info!(path = %rel, entry = %entry_id, "a personal resource restored from the trash");
         Ok(rel)
@@ -468,6 +495,12 @@ impl Personal {
         for entry in self.found().await? {
             let Some(due) = parse_rfc3339(&entry.record.purge_after) else {
                 tracing::warn!(entry = %entry.dir.display(), "a trash entry whose purge_after can't be read is kept");
+                let diagnostics = &self.diagnostics;
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE,
+                    "A personal trash entry's record has a purge date that can't be read, so the entry is kept.",
+                    json!({"entry": entry.record.entry_id}),
+                );
                 continue;
             };
             if now_utc < due {
@@ -482,6 +515,12 @@ impl Personal {
                 }
                 Err(e) => {
                     tracing::warn!(entry = %entry.dir.display(), error = %e, "a personal trash entry couldn't be purged; the next run tries again");
+                    let diagnostics = &self.diagnostics;
+                    diagnostics.report(
+                        &codes::CORE_UPKEEP_FAILED,
+                        &format!("A personal trash entry past its date couldn't be removed; the next upkeep tries again: {e}"),
+                        json!({"entry": entry.record.entry_id}),
+                    );
                 }
             }
         }

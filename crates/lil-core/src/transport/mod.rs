@@ -26,6 +26,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{CoreExit, PipeInstanceFault};
+use crate::events::DiagnosticsSink;
 use crate::session::Session;
 
 /// Per-connection writer queue (responses and events).
@@ -98,6 +99,11 @@ pub trait Router: Send + Sync + 'static {
     fn panicked(&self, conn: &ConnCtx, id: Id) -> Response;
     /// The connection ended; runs exactly once, also when a handler on the reader panicked.
     fn closed(&self, conn: &ConnCtx);
+    /// Where the transport reports a fault it meets (a handler on the reader that panicked):
+    /// the core's reporting route. The default is a route no core installs (logged only).
+    fn diagnostics_sink(&self) -> DiagnosticsSink {
+        DiagnosticsSink::unrouted()
+    }
 }
 
 /// Follows the connections that said hello, for modules that tie state to a connection: the
@@ -186,7 +192,9 @@ pub(crate) async fn serve_with(
         tokio::select! {
             biased;
             () = stop.cancelled() => break Ok(()),
-            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                connection_ended(joined, &router);
+            }
             connected = waiting.connect() => {
                 // A fresh instance first, so the name never disappears (another core could
                 // otherwise claim it).
@@ -203,8 +211,10 @@ pub(crate) async fn serve_with(
                     tracing::debug!(error = %e, "a pipe connection failed");
                     continue;
                 }
+                // Not a finding: a client with no known process is unverified, a `cli`
+                // caller, as its hello's answer says.
                 let client_pid = client_pid(&server).unwrap_or_else(|e| {
-                    tracing::warn!(error = %e, "the client's process id is unknown");
+                    tracing::info!(error = %e, "the client's process id is unknown");
                     0
                 });
                 let conn_id = next_id.fetch_add(1, Ordering::Relaxed);
@@ -223,8 +233,28 @@ pub(crate) async fn serve_with(
     // tokens are children of `stop`).
     drop(waiting);
     stop.cancel();
-    while connections.join_next().await.is_some() {}
+    while let Some(joined) = connections.join_next().await {
+        connection_ended(joined, &router);
+    }
     result
+}
+
+/// A connection's task ended: one that panicked (a request handler on its reader) met a fault
+/// in the core's own code, reported here, after the unwind, as `core.bug`.
+fn connection_ended(joined: Result<(), tokio::task::JoinError>, router: &Arc<dyn Router>) {
+    if let Err(e) = joined
+        && e.is_panic()
+    {
+        tracing::error!(error = %e, "a connection's task panicked; the connection ended");
+        let sink = router.diagnostics_sink();
+        sink.report(
+            &lil_protocol::codes::CORE_BUG,
+            crate::events::PlaceComponent::Process,
+            crate::events::CORE_PROCESS,
+            "A request the core handles in order met a fault in the core's own code, so its connection ended.",
+            serde_json::Value::Null,
+        );
+    }
 }
 
 /// A further instance of the pipe `name`; `fault` (in-process tests) runs first, and its

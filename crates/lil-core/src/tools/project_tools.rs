@@ -383,7 +383,8 @@ async fn set_status(
                     json!({"kind": "status", "status": Status::Stale.as_str()}),
                 );
             }
-            None => tracing::warn!(r = %r, "a ref the staleness check gave names no asset"),
+            // Not a finding: the project's own event below still tells every app.
+            None => tracing::info!(r = %r, "a ref the staleness check gave names no asset"),
         }
     }
     ctx.events.publish(

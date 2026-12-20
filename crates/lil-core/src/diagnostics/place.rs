@@ -28,9 +28,9 @@
 
 use std::fmt;
 
-/// A place's component (Appendix M). `tools` defines it, so that its error sink names no
-/// type of this module.
-pub use crate::tools::dispatcher::PlaceComponent as Component;
+/// A place's component (Appendix M). `events` defines it, so that the reporting route every
+/// module uses names no type of this module.
+pub use crate::events::PlaceComponent as Component;
 
 /// The longest subject kept, in characters.
 pub const MAX_SUBJECT_CHARS: usize = 200;

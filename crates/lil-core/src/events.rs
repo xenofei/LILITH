@@ -95,6 +95,10 @@
 //!   disk, and an event it doesn't take is counted as dropped. Snapshots and the
 //!   `resync_required` of a full queue are not handed to it; an event too large to send is, as
 //!   the `resync_required` line that replaced it.
+//! - **The reporting route** (QA-106, QA-113; [`report`]). Every module reports a coded
+//!   problem to Diagnostics through the bus's [`DiagnosticsSink`]
+//!   ([`EventBus::diagnostics_sink`]), which the server routes to Diagnostics once it is
+//!   built ([`EventBus::set_reporter`]), so no module but the server names `diagnostics`.
 //!
 //! **Locks.** One `std` mutex guards the topics and the clients; each client's queue has its
 //! own, taken after the bus lock when both are needed. Nothing is awaited while either is
@@ -119,7 +123,12 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
+pub mod report;
 pub mod span;
+
+pub use report::{
+    CORE_PROCESS, DiagnosticsSink, FailureLatch, PlaceComponent, PlacedSink, Reporter,
+};
 
 /// The history a `preview:` topic keeps (Appendix G "Events").
 pub const PREVIEW_HISTORY: usize = 1;
@@ -180,6 +189,8 @@ pub struct EventBus {
     inner: Mutex<Inner>,
     /// The open spans whose kind has a slow-operation budget ([`span`]).
     budgeted: span::Budgeted,
+    /// The core's reporting route ([`report`]).
+    diagnostics: DiagnosticsSink,
 }
 
 #[derive(Default)]
@@ -431,6 +442,7 @@ impl EventBus {
                 ..Inner::default()
             }),
             budgeted: span::Budgeted::default(),
+            diagnostics: DiagnosticsSink::default(),
         }
     }
 

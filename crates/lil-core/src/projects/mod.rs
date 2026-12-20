@@ -180,8 +180,9 @@ pub async fn project_status(ws: &OpenWorkspace, project: &str) -> Result<Project
     let status = match &file {
         ProjectFile::Missing => return Err(unknown_project(project)),
         ProjectFile::Parsed(p) => p.status.clone().unwrap_or_else(|| "active".to_string()),
+        // Not a finding: the call's `needs_repair` names the file (below).
         ProjectFile::Unreadable(why) => {
-            tracing::warn!(project, why, "project.yaml doesn't parse");
+            tracing::info!(project, why, "project.yaml doesn't parse");
             "unknown".to_string()
         }
     };
@@ -251,8 +252,9 @@ pub(crate) async fn needs_repair_beside_the_index(
             }
             needs_repair.extend(resolver.broken_from(project).await);
         }
+        // Not a finding: the call's `needs_repair` names the file.
         Err(e) => {
-            tracing::warn!(project, error = %e.message, "registry/redirects.yaml can't be read");
+            tracing::info!(project, error = %e.message, "registry/redirects.yaml can't be read");
             needs_repair.push(REDIRECTS_YAML.to_string());
         }
     }

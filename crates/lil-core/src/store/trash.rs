@@ -58,10 +58,11 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use lil_protocol::codes;
 use lil_schema::{CandidateRun, Manifest, ManifestView, Version};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::fsops;
 use super::git_gate::GIT_WAIT;
@@ -72,6 +73,7 @@ use super::write::{
     ChangeKind, Seen, Store, StoreError, StoreEvent, blocking, hash_file, link_refused, read_all,
     see,
 };
+use crate::events::PlacedSink;
 use lil_platform::fs::Probe;
 
 /// Days a trash entry is kept before it is purged (ARCH-058, CORE-037).
@@ -252,8 +254,13 @@ pub(super) fn refuse_link_at(trash: &Path, probe: &dyn Probe) -> io::Result<()> 
 
 /// Every entry under `<root>\.trash` whose `restore.json` parses. Links are never followed,
 /// and each `restore.json` goes through `probe.identity` first: a cloud-only placeholder (or a
-/// link) is skipped, never read, so listing the trash never downloads anything.
-pub(super) fn entries(root: &Path, probe: &dyn Probe) -> io::Result<Vec<Entry>> {
+/// link) is skipped, never read, so listing the trash never downloads anything. An entry
+/// skipped is reported to `diagnostics` (`store.file_unusable`).
+pub(super) fn entries(
+    root: &Path,
+    probe: &dyn Probe,
+    diagnostics: &PlacedSink,
+) -> io::Result<Vec<Entry>> {
     refuse_linked_trash(root, probe)?;
     let mut found = Vec::new();
     for day in list(&root.join(TRASH_DIR))?
@@ -266,6 +273,11 @@ pub(super) fn entries(root: &Path, probe: &dyn Probe) -> io::Result<Vec<Entry>> 
                 Ok(Seen::Found(bytes)) => serde_json::from_slice::<TrashRecord>(&bytes).ok(),
                 Ok(Seen::Placeholder) => {
                     tracing::warn!(entry = %entry.path.display(), "a trash entry whose restore.json is cloud-only is skipped; make it available offline to list it");
+                    diagnostics.report(
+                        &codes::STORE_FILE_UNUSABLE,
+                        &format!("A trash entry's {RECORD} is only in the cloud, so the entry isn't listed; make it available offline to list it."),
+                        json!({"entry": entry.name}),
+                    );
                     continue;
                 }
                 _ => None,
@@ -278,6 +290,11 @@ pub(super) fn entries(root: &Path, probe: &dyn Probe) -> io::Result<Vec<Entry>> 
                 }),
                 None => {
                     tracing::warn!(entry = %entry.path.display(), "a trash entry without a readable restore.json is kept as it is");
+                    diagnostics.report(
+                        &codes::STORE_FILE_UNUSABLE,
+                        &format!("A trash entry has no {RECORD} that can be read, so it isn't listed and is kept as it is."),
+                        json!({"entry": entry.name}),
+                    );
                 }
             }
         }
@@ -347,6 +364,7 @@ fn reseal_asset_folder(
     dir: &Path,
     restored: &WsPath,
     ids: &[&str],
+    diagnostics: &PlacedSink,
 ) -> io::Result<()> {
     let hashes = folder_manifest(probe, dir, ids)
         .map(|v| v.hashes)
@@ -367,6 +385,11 @@ fn reseal_asset_folder(
             };
             if found.as_deref() != Some(want.as_str()) {
                 tracing::warn!(path = %rel, "a restored sealed file doesn't match its recorded hash; it isn't made read-only");
+                diagnostics.report(
+                    &codes::STORE_SEAL_FAILED,
+                    "A sealed file restored from the trash doesn't match the hash its manifest records, so it isn't made read-only again.",
+                    json!({"path": rel.as_str()}),
+                );
                 continue;
             }
         }
@@ -1021,7 +1044,8 @@ impl Store {
     pub async fn trash_list(&self) -> Result<Vec<TrashRecord>, StoreError> {
         let root = self.root().to_path_buf();
         let probe = self.probe().clone();
-        let found = blocking(move || entries(&root, probe.as_ref()))
+        let sink = self.diagnostics().clone();
+        let found = blocking(move || entries(&root, probe.as_ref(), &sink))
             .await
             .map_err(|e| StoreError::io(&WsPath::from_disk(TRASH_DIR.to_string()), &e))?;
         Ok(found.into_iter().map(|e| e.record).collect())
@@ -1078,7 +1102,8 @@ impl Store {
         }
         let root = self.root().to_path_buf();
         let probe = self.probe().clone();
-        let found = blocking(move || entries(&root, probe.as_ref()))
+        let sink = self.diagnostics().clone();
+        let found = blocking(move || entries(&root, probe.as_ref(), &sink))
             .await
             .map_err(|e| StoreError::io(&WsPath::from_disk(TRASH_DIR.to_string()), &e))?;
         found
@@ -1283,11 +1308,18 @@ impl Store {
         .await;
         if let Err(e) = cleaned {
             tracing::warn!(entry = %entry_id, error = %e, "a restored trash entry's record stays");
+            let diagnostics = self.diagnostics();
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                &format!("A file came back from the trash, but its trash entry's record couldn't be removed: {e}"),
+                json!({"entry": entry_id}),
+            );
         }
         // Every restored file in a sealed version folder is read-only again, whether the
         // restored path is the file, its version folder, or a folder above it; a whole asset
         // folder's listed sealed files only where their hashes match (module docs).
         let (path, restored, probe) = (target.clone(), rel.clone(), self.probe().clone());
+        let sink = self.diagnostics().clone();
         let ids = [
             rel.file_name().to_string(),
             original.file_name().to_string(),
@@ -1301,7 +1333,7 @@ impl Store {
             }
             if is_asset_folder(&restored) {
                 let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-                return reseal_asset_folder(probe.as_ref(), &path, &restored, &ids);
+                return reseal_asset_folder(probe.as_ref(), &path, &restored, &ids, &sink);
             }
             for (inside, file) in files_under(&path)? {
                 let rel = WsPath::from_disk(format!("{restored}/{inside}"));
@@ -1314,6 +1346,14 @@ impl Store {
         .await;
         if let Err(e) = sealed {
             tracing::warn!(path = %rel, error = %e, "a restored sealed file couldn't be made read-only again");
+            let diagnostics = self.diagnostics();
+            diagnostics.report(
+                &codes::STORE_SEAL_FAILED,
+                &format!(
+                    "A sealed file restored from the trash couldn't be made read-only again: {e}"
+                ),
+                json!({"path": rel.as_str()}),
+            );
         }
         tracing::info!(path = %rel, entry = %entry_id, "restored from the trash");
         self.emit(vec![StoreEvent {
@@ -1357,7 +1397,8 @@ impl Store {
         let found = {
             let root = root.clone();
             let probe = self.probe().clone();
-            blocking(move || entries(&root, probe.as_ref()))
+            let sink = self.diagnostics().clone();
+            blocking(move || entries(&root, probe.as_ref(), &sink))
                 .await
                 .map_err(|e| StoreError::io(&trash_rel, &e))?
         };
@@ -1371,6 +1412,12 @@ impl Store {
             }
             let Some(due) = parse_rfc3339(&entry.record.purge_after) else {
                 tracing::warn!(entry = %entry.dir.display(), "a trash entry whose purge_after can't be read is kept");
+                let diagnostics = self.diagnostics();
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE,
+                    &format!("A trash entry's {RECORD} has a purge date that can't be read, so the entry is kept."),
+                    json!({"entry": entry.record.entry_id}),
+                );
                 continue;
             };
             if now_utc < due {
@@ -1386,6 +1433,12 @@ impl Store {
                 }
                 Err(e) => {
                     tracing::warn!(entry = %entry.dir.display(), error = %e, "a trash entry couldn't be purged; the next run tries again");
+                    let diagnostics = self.diagnostics();
+                    diagnostics.report(
+                        &codes::CORE_UPKEEP_FAILED,
+                        &format!("A trash entry past its date couldn't be removed; the next upkeep tries again: {e}"),
+                        json!({"entry": entry.record.entry_id}),
+                    );
                 }
             }
         }
@@ -1427,6 +1480,12 @@ impl Store {
                     Ok(trashed) => report.runs_trashed.extend(trashed),
                     Err(e) => {
                         tracing::warn!(project = %project.name, asset = %asset.name, error = %e, "rejected runs of an asset weren't checked");
+                        let diagnostics = self.diagnostics();
+                        diagnostics.report(
+                            &codes::CORE_UPKEEP_FAILED,
+                            &format!("An asset's rejected candidate runs weren't checked for the trash; the next upkeep tries again: {e}"),
+                            json!({"project": project.name, "asset": asset.name}),
+                        );
                     }
                 }
             }
@@ -1534,9 +1593,23 @@ impl Store {
                     Ok(()) => self.refuse_locks_within(&folder, &folder).await,
                     Err(e) => Err(e),
                 };
-                if let Err(e) = locked {
-                    tracing::warn!(run = %folder, error = %e, "a locked rejected run stays");
-                    continue;
+                match locked {
+                    Ok(()) => {}
+                    // A lock in the manifest keeps the run where it is: what the lock is for.
+                    Err(StoreError::Locked(_)) => {
+                        tracing::info!(run = %folder, "a locked rejected run stays");
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(run = %folder, error = %e, "a rejected run's locks couldn't be checked; it stays");
+                        let diagnostics = self.diagnostics();
+                        diagnostics.report(
+                            &codes::CORE_UPKEEP_FAILED,
+                            &format!("A rejected candidate run's locks couldn't be checked, so it stays out of the trash for now: {e}"),
+                            json!({"run": folder.as_str()}),
+                        );
+                        continue;
+                    }
                 }
                 self.trash_now(&folder, "rejected candidates, 90 days after sign-off")
                     .await?;

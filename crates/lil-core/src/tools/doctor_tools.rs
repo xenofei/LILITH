@@ -105,13 +105,14 @@ use lil_protocol::{CallerKind, EffectClass, ErrorBody, ToolDescriptor, codes};
 use lil_schema::{AssetRef, LEGACY_SCHEME, Manifest, SCHEME, Version, bare_sha256};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::registry::{CallCtx, Registry, typed_tool};
 use super::workspace_tools::{
     GITATTRIBUTES_ENTRY, GITIGNORE_ENTRIES, HookState, LFS_BEGIN, LFS_CLASSES, LFS_END, LfsBlock,
     WORKSPACE_MODULE, hook_state, lfs_block, with_lfs_block, with_lines, write_hook,
 };
+use crate::events::PlacedSink;
 use crate::index::FileState;
 use crate::projects::active::STATE_JSON;
 use crate::store::versions::SNAPSHOT;
@@ -2143,7 +2144,8 @@ fn instruction_folder_check(open: &OpenWorkspace) -> Option<DoctorCheck> {
 async fn instruction_check(open: &OpenWorkspace) -> Option<DoctorCheck> {
     const ID: &str = "instruction.files";
     let root = open.store.root().to_path_buf();
-    let found = tokio::task::spawn_blocking(move || instruction_paths(&root))
+    let diagnostics = open.store.diagnostics().clone();
+    let found = tokio::task::spawn_blocking(move || instruction_paths(&root, &diagnostics))
         .await
         .unwrap_or_else(|e| Err(std::io::Error::other(e)));
     match found {
@@ -2160,8 +2162,8 @@ async fn instruction_check(open: &OpenWorkspace) -> Option<DoctorCheck> {
 /// store's own name for one ([`names_instruction`]): files, links (never followed) and empty
 /// folders, sorted, except
 /// [`DOCTOR_EXEMPT_PATH`] and anything in a `.git` folder. A folder below the root that can't
-/// be read is logged and left out; the root itself is an error.
-fn instruction_paths(root: &Path) -> std::io::Result<Vec<String>> {
+/// be read is left out and reported to `diagnostics`; the root itself is an error.
+fn instruction_paths(root: &Path, diagnostics: &PlacedSink) -> std::io::Result<Vec<String>> {
     let mut found = Vec::new();
     let mut folders = vec![(String::new(), root.to_path_buf(), false)];
     while let Some((prefix, folder, inside)) = folders.pop() {
@@ -2170,6 +2172,11 @@ fn instruction_paths(root: &Path) -> std::io::Result<Vec<String>> {
             Err(e) if prefix.is_empty() => return Err(e),
             Err(e) => {
                 tracing::warn!(folder = %prefix, error = %e, "a folder can't be read for instruction files");
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE,
+                    &format!("A folder of the workspace can't be read, so it isn't checked for files Claude Code reads as instructions: {e}"),
+                    json!({"folder": prefix}),
+                );
                 continue;
             }
         };

@@ -24,7 +24,8 @@
 //!   `process:lil-core`.
 //! - **Findings** ([`findings`], [`place`]; QA-113, QA-114, PDF-R7): every coded problem is
 //!   reported through one call, [`Diagnostics::report`] (code, [`Place`], message, data), or
-//!   from `tools` through its error sink's `report`. Each report is one occurrence of the
+//!   from any other module through the core's reporting route (`crate::events::report`), which
+//!   the server points here. Each report is one occurrence of the
 //!   finding of its code and place; the findings are held in memory and written to the store,
 //!   and each occurrence row and change of state is published on the `diagnostics` topic
 //!   (`failure`, `finding_changed`). A thread of its own, the snooze timer, ends each snooze
@@ -99,13 +100,13 @@ pub use tools::register_diagnostics_tools;
 
 use crate::engines::tools::EnginesSlot;
 use crate::events::EventBus;
+use crate::events::{PlaceComponent, Reporter};
 use crate::jobs::{
     JobCompletion, JobCtx, JobDone, JobFuture, is_cancelled, never_started, resolved_unknown,
 };
 use crate::session::Session;
 use crate::telemetry::{Telemetry, format_ts};
 use crate::tools::ErrorSink;
-use crate::tools::dispatcher::PlaceComponent;
 use crate::transport::ConnObserver;
 
 /// The module of the diagnostics tools (always available, P4a-R24); `tools` defines it.
@@ -513,7 +514,11 @@ impl ErrorSink for Diagnostics {
     fn record_error(&self, code: &str, tool: Option<&str>, message: &str, at_ms: i64) {
         Diagnostics::record_error(self, code, tool, message, at_ms);
     }
+}
 
+/// The core's reporting route ends here (`EventBus::set_reporter`): a background failure of
+/// any module becomes a `failure` event and opens or updates its finding.
+impl Reporter for Diagnostics {
     fn report(
         &self,
         code: &CodeSpec,

@@ -13,8 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use lil_core::store::failpoints::{self, FailPoints};
+use lil_core::store::fsops;
 use lil_protocol::{codes, codes_meta};
 use lil_testkit::diagnostics_allow;
+use lil_testkit::files::write_file;
+use lil_testkit::test_app::TestApp;
 use lil_testkit::{CoreFixture, RawPipe, TestEnv};
 use serde_json::{Value, json};
 
@@ -55,6 +58,9 @@ struct Mode {
     fault: Fault,
     /// The detector that raises the code, when one does.
     detector: Option<String>,
+    /// A fragment of the finding's first occurrence message, when the row means one site of
+    /// several that report the code at that place.
+    message: Option<String>,
 }
 
 /// How a row forces its fault.
@@ -78,7 +84,114 @@ struct Fixture {
 }
 
 /// The fixtures a row may name.
-const FIXTURES: &[Fixture] = &[];
+const FIXTURES: &[Fixture] = &[
+    Fixture {
+        name: "malformed_workspace_id",
+        before_start: malformed_workspace_id,
+        after_fence: None,
+    },
+    Fixture {
+        name: "pick_log_blocked",
+        before_start: pick_log_blocked,
+        after_fence: Some(mark_a_take),
+    },
+    Fixture {
+        name: "sealed_file_changed",
+        before_start: sealed_file_changed,
+        after_fence: Some(trash_and_restore_the_asset),
+    },
+    Fixture {
+        name: "keep_awake_refused",
+        before_start: nothing_before_start,
+        after_fence: Some(run_a_job_with_keep_awake_refused),
+    },
+];
+
+/// The fixture's asset whose sealed version folder `sealed_file_changed` changes.
+const SEALED_ASSET: &str = "projects/sketchbook/assets/prop_signal_lamp";
+
+/// A fixture that plants nothing before the start.
+fn nothing_before_start(_env: &TestEnv, _ws: &Path) {}
+
+/// A file of a sealed version folder whose bytes no longer match the hash its manifest
+/// records (the file is made writable first, as an outside edit would).
+fn sealed_file_changed(_env: &TestEnv, ws: &Path) {
+    let file = ws.join(SEALED_ASSET).join("v1.0.0").join("notes.txt");
+    fsops::set_readonly(&file, false)
+        .unwrap_or_else(|e| panic!("{} can't be made writable: {e}", file.display()));
+    write_file(&file, b"changed after the seal\n");
+}
+
+/// The asset goes to the trash and comes back: the restore re-seals its version folder and
+/// meets the changed file.
+fn trash_and_restore_the_asset(_env: &TestEnv, _ws: &Path, pipe: &mut RawPipe) {
+    let trashed = pipe.tool_ok(
+        "test.trash",
+        json!({"path": SEALED_ASSET}),
+        Some("failure-mode-trash"),
+    );
+    let entry_id = trashed["entry_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("test.trash without an entry_id: {trashed}"))
+        .to_string();
+    pipe.tool_ok(
+        "trash.restore",
+        json!({"entry_id": entry_id}),
+        Some("failure-mode-restore"),
+    );
+}
+
+/// The fake PC refuses the power request while it says it is available, and a gated
+/// `gpu-heavy` job runs, so keep-awake asks for it; waits until a finding is open.
+fn run_a_job_with_keep_awake_refused(_env: &TestEnv, _ws: &Path, pipe: &mut RawPipe) {
+    pipe.tool_ok(
+        "test.desktop",
+        json!({"power_refused": true}),
+        Some("failure-mode-desktop"),
+    );
+    pipe.tool_ok(
+        "test.job",
+        json!({"lane": "gpu-heavy", "gated": true}),
+        Some("failure-mode-job"),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while findings(pipe).is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "keep-awake never reported the refused request"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// `lilith.yaml`'s `id` isn't a workspace id: the open reads it, lets the folder's path hash
+/// stand in and leaves the file as it is.
+fn malformed_workspace_id(_env: &TestEnv, ws: &Path) {
+    let file = ws.join("lilith.yaml");
+    let text = std::fs::read_to_string(&file)
+        .unwrap_or_else(|e| panic!("{} can't be read: {e}", file.display()));
+    write_file(&file, format!("id: not-a-workspace-id\n{text}").as_bytes());
+}
+
+/// A folder where the pick log's file goes (made by writing a file into it), so no line can
+/// be added to it.
+fn pick_log_blocked(env: &TestEnv, ws: &Path) {
+    let log = env.workspace_local_dir(ws).join("picks.jsonl");
+    write_file(&log.join("not-the-log"), b"");
+}
+
+/// An app marks take 1 of the fixture's open run a pick, which the pick log records.
+fn mark_a_take(env: &TestEnv, ws: &Path, _pipe: &mut RawPipe) {
+    let mut app = TestApp::start(env, Some(ws), &[]);
+    let marked = app.tool(
+        "asset.mark",
+        json!({"project": "sketchbook", "asset_id": "chr_paper_crane",
+               "run_id": "r_20261003_1400", "take": 1, "flag": "pick",
+               "review_view": "loupe"}),
+        Some("failure-mode-mark"),
+    );
+    assert_eq!(marked["status"], "ok", "the mark stands: {marked}");
+}
 
 /// The codes Appendix M's "What raises each plan-DF code" calls a call's outcome, never a
 /// finding of its own: a row for one could never pass. Read from the spec, not written here,
@@ -111,7 +224,7 @@ fn never_findings() -> BTreeSet<String> {
 ///
 /// # Errors
 /// Text that isn't TOML, a top-level key other than `mode`, a row with a key other than
-/// `code`, `place`, `fail_point`, `fixture` and `detector`, a code not in `codes::ALL` or one
+/// `code`, `place`, `fail_point`, `fixture`, `detector` and `message`, a code not in `codes::ALL` or one
 /// that never becomes a finding ([`never_findings`]), a place that isn't
 /// `<component>:<subject>` with a component of [`COMPONENTS`] or that holds a `{…}` other than
 /// [`WORKSPACE_TOKEN`], a row with both or neither of `fail_point` and `fixture`, a fail point
@@ -131,10 +244,17 @@ fn modes(text: &str) -> Result<Vec<Mode>, String> {
     let mut out: Vec<Mode> = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         let row = row.as_table().ok_or(format!("row {i} is not a table"))?;
-        if let Some(key) = row
-            .keys()
-            .find(|k| !["code", "place", "fail_point", "fixture", "detector"].contains(&k.as_str()))
-        {
+        if let Some(key) = row.keys().find(|k| {
+            ![
+                "code",
+                "place",
+                "fail_point",
+                "fixture",
+                "detector",
+                "message",
+            ]
+            .contains(&k.as_str())
+        }) {
             return Err(format!("row {i}: unknown key {key:?}"));
         }
         let text = |key: &str| -> Result<Option<String>, String> {
@@ -199,6 +319,7 @@ fn modes(text: &str) -> Result<Vec<Mode>, String> {
             place,
             fault,
             detector: text("detector")?,
+            message: text("message")?,
         };
         if out
             .iter()
@@ -274,6 +395,8 @@ struct Finding {
     id: String,
     code: String,
     place: String,
+    /// Its first occurrence's message (`diagnostics.finding`).
+    message: String,
 }
 
 impl Finding {
@@ -289,6 +412,7 @@ impl Finding {
             id: field("id"),
             code: field("code"),
             place: field("place"),
+            message: String::new(),
         }
     }
 }
@@ -306,6 +430,26 @@ fn findings(pipe: &mut RawPipe) -> Vec<Finding> {
         .iter()
         .map(Finding::from_json)
         .collect()
+}
+
+/// [`findings`], each with its first occurrence's message. `diagnostics.finding` lists
+/// occurrences newest first, so the first is the last of a list that left none out.
+fn findings_with_messages(pipe: &mut RawPipe) -> Vec<Finding> {
+    let mut found = findings(pipe);
+    for f in &mut found {
+        let detail = pipe.tool_ok("diagnostics.finding", json!({"id": f.id}), None);
+        assert!(
+            detail.get("left_out").is_none_or(|n| n == 0),
+            "the occurrences left the first out: {detail}"
+        );
+        f.message = detail["occurrences"]
+            .as_array()
+            .and_then(|o| o.last())
+            .and_then(|o| o["message"].as_str())
+            .unwrap_or_else(|| panic!("a finding without an occurrence message: {detail}"))
+            .to_string();
+    }
+    found
 }
 
 /// What one run of a core read.
@@ -333,7 +477,7 @@ fn run(env: &TestEnv, extra: &[(&str, &str)], fixture: Option<&Fixture>) -> Run 
     }
     Run {
         workspace_id: env.workspace_id(&ws),
-        findings: findings(&mut pipe),
+        findings: findings_with_messages(&mut pipe),
     }
 }
 
@@ -374,7 +518,13 @@ fn each_mode_opens_exactly_one_finding_with_its_code() {
             findings: found,
         } = force(&mode);
         let place = expand_place(&mode.place, &workspace_id);
-        let as_wanted = found.len() == 1 && found[0].code == mode.code && found[0].place == place;
+        let as_wanted = found.len() == 1
+            && found[0].code == mode.code
+            && found[0].place == place
+            && mode
+                .message
+                .as_ref()
+                .is_none_or(|m| found[0].message.contains(m.as_str()));
         if !as_wanted {
             wrong.push(format!(
                 "{} at {place} ({:?}): opened {found:?}",
@@ -459,6 +609,7 @@ fn the_table_is_read_strictly() {
             place: "workspace:w".into(),
             fault: Fault::FailPoint("watch.start=io".into()),
             detector: Some("d".into()),
+            message: None,
         }]
     );
     assert_eq!(modes("").unwrap(), []);
@@ -560,6 +711,7 @@ fn a_finding_reads_from_its_row() {
             id: "F-0a1b2c".into(),
             code: "store.busy".into(),
             place: "workspace:w".into(),
+            message: String::new(),
         }
     );
 }

@@ -86,7 +86,8 @@ use lil_platform::desktop::{Desktop, HandlerState, real_desktop};
 use lil_platform::desktop_fake::FakeDesktop;
 use lil_platform::session_end::{PowerEvent, SessionEnd, SessionEndSim, SessionEndWatcher};
 use lil_platform::{Env, process};
-use lil_protocol::CallerKind;
+use lil_protocol::{CallerKind, codes};
+use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -102,7 +103,7 @@ use crate::diagnostics::{
 use crate::docs::{Holds, TestHolds, register_doc_tools, register_test_hold};
 use crate::engines::tools::{EnginesSlot, register_engine_test_tools, register_engine_tools};
 use crate::engines::{ComfyConfig, EngineClass, EngineState, Engines};
-use crate::events::{Dropped, EventBus};
+use crate::events::{CORE_PROCESS, DiagnosticsSink, Dropped, EventBus, PlaceComponent, Reporter};
 use crate::inbox::{EngineOutput, Inbox, InboxOptions, STABLE_WAIT, register_inbox_tools};
 use crate::interchange::thumbs::{ThumbOptions, ThumbService, register_thumbs_tools};
 use crate::interchange::{Interchange, Notifier, NotifierParts, register_interchange_tools};
@@ -518,10 +519,18 @@ impl RunningCore {
     /// its `exit_code` is the process exit code; its `steps` end with `state.close` and
     /// `pipe.close`.
     pub async fn wait(self) -> ShutdownReport {
+        let sink = self.events.diagnostics_sink();
         match self.shutdown.await {
             Ok(report) => report,
             Err(e) => {
                 tracing::error!(error = %e, "the shutdown supervisor ended abnormally");
+                sink.report(
+                    &codes::CORE_BUG,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    &format!("The core's shutdown ended abnormally: {e}"),
+                    Value::Null,
+                );
                 ShutdownReport {
                     reason: DrainReason::Fatal(format!("the shutdown supervisor ended: {e}")),
                     steps: Vec::new(),
@@ -566,7 +575,10 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
             lifecycle.begin_drain(DrainReason::Fatal(what.to_string()));
         })
     };
-    let state = match open_suite_state(&cfg.env, on_fatal) {
+    // The bus first: its reporting route reaches Diagnostics once that is built, and holds
+    // what the state databases report before then.
+    let events = Arc::new(EventBus::new(cfg.clock.clone()));
+    let state = match open_suite_state(&cfg.env, on_fatal, events.diagnostics_sink()) {
         Ok(state) => Arc::new(state),
         Err(exit) => {
             drop(listener);
@@ -574,7 +586,6 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         }
     };
     let test_gates = Arc::new(TestGates::new());
-    let events = Arc::new(EventBus::new(cfg.clock.clone()));
     let hub = WorkspaceHub::new(
         cfg.env.clone(),
         state.clone(),
@@ -599,7 +610,10 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         events.clone(),
         ThumbOptions {
             slow: cfg.thumb_slow,
-            cap_bytes: crate::interchange::thumbs::cap_bytes(thumbnail_cache_cap_mib(&cfg.env)),
+            cap_bytes: crate::interchange::thumbs::cap_bytes(thumbnail_cache_cap_mib(
+                &cfg.env,
+                &events.diagnostics_sink(),
+            )),
             ..ThumbOptions::default()
         },
     );
@@ -627,7 +641,7 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         cfg.ids.clone(),
         events.clone(),
         telemetry.clone(),
-        power_settings(&cfg.env),
+        power_settings(&cfg.env, &events.diagnostics_sink()),
         cfg.failpoints.clone(),
     );
     register_meter_tools(&mut registry, &meter, cfg.test_tools);
@@ -691,6 +705,9 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         },
         Store::open(&cfg.env.local_dir().join(STORE_FILE), cfg.clock.clone()),
     );
+    // The reporting route (QA-106): from here every module's report reaches Diagnostics, and
+    // the ones made so far are handed over.
+    events.set_reporter(&(diagnostics.clone() as Arc<dyn Reporter>));
     register_diagnostics_tools(&mut registry, &diagnostics);
     // `workspace.doctor`'s passing checks verify their findings (QA-114).
     let _ = asset_services.doctor_results.set(diagnostics.clone());
@@ -789,7 +806,15 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         Ok(0) => {}
         Ok(n) => tracing::info!(count = n, "pending confirmations of an earlier core run"),
         Err(e) => {
-            tracing::error!(error = %e, "the pending confirmations could not be read; a retry with its token finds each")
+            tracing::error!(error = %e, "the pending confirmations could not be read; a retry with its token finds each");
+            let sink = events.diagnostics_sink();
+            sink.report(
+                &codes::CORE_UPKEEP_FAILED,
+                PlaceComponent::Process,
+                CORE_PROCESS,
+                &format!("The confirmations still waiting from an earlier core run could not be read; a retry with its token finds each: {e}"),
+                Value::Null,
+            );
         }
     }
     confirm.reconcile_toasts();
@@ -805,12 +830,19 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         ..PipelineHooks::plan2()
     };
     // The Libraries: the personal scope's folder and its trash, purged in the background.
-    let personal = Arc::new(Personal::new(
-        cfg.env.data_dir().join("resources"),
-        cfg.clock.clone(),
-        cfg.ids.clone(),
-        cfg.probe.clone(),
-    ));
+    let personal = Arc::new(
+        Personal::new(
+            cfg.env.data_dir().join("resources"),
+            cfg.clock.clone(),
+            cfg.ids.clone(),
+            cfg.probe.clone(),
+        )
+        .with_diagnostics(
+            events
+                .diagnostics_sink()
+                .at(PlaceComponent::Process, CORE_PROCESS),
+        ),
+    );
     register_resource_tools(
         &mut registry,
         &Arc::new(Resources::new(personal.clone(), cfg.clock.clone())),
@@ -865,13 +897,13 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     };
     jobs.set_estimator(Estimator::new(
         telemetry.clone(),
-        &power_settings(&cfg.env),
+        &power_settings(&cfg.env, &events.diagnostics_sink()),
         display,
     ));
     if cfg.test_tools {
         jobs.register(Arc::new(TestJobHandler::new(test_gates.clone())));
     }
-    jobs.set_preempt_agent_batches(preempt_agent_batches(&cfg.env));
+    jobs.set_preempt_agent_batches(preempt_agent_batches(&cfg.env, &events.diagnostics_sink()));
     // The stall rule (ARCH-072): checked every 5 s while the core serves.
     jobs.set_stall_after(cfg.stall_after);
     jobs.spawn_stall_check(lifecycle.drain_token());
@@ -942,17 +974,43 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
             "cap reservations of an earlier core run were repaired"
         ),
         Err(e) => {
-            tracing::error!(code = %e.code, error = %e.message, "the cap reservations could not be repaired; they stay held, and the suite's usage rows stay, until the next start")
+            tracing::error!(code = %e.code, error = %e.message, "the cap reservations could not be repaired; they stay held, and the suite's usage rows stay, until the next start");
+            let sink = events.diagnostics_sink();
+            sink.report(
+                &codes::CAP_RESERVATIONS_HELD,
+                PlaceComponent::Process,
+                CORE_PROCESS,
+                &format!("The spending held for calls of an earlier core run could not be settled; it stays held until the next start: {}", e.message),
+                json!({"code": e.code}),
+            );
         }
     }
     match start.recovered {
         None | Some(Ok(0)) => {}
-        Some(Ok(n)) => tracing::warn!(
-            count = n,
-            "usage records of an earlier core run were written"
-        ),
+        Some(Ok(n)) => {
+            tracing::warn!(
+                count = n,
+                "usage records of an earlier core run were written"
+            );
+            let sink = events.diagnostics_sink();
+            sink.report(
+                &codes::USAGE_PENDING,
+                PlaceComponent::Process,
+                CORE_PROCESS,
+                &format!("{n} usage records of an earlier core run were left pending and are now written as pending lines."),
+                json!({"count": n}),
+            );
+        }
         Some(Err(e)) => {
-            tracing::error!(code = %e.code, error = %e.message, "the suite's pending usage rows could not be recovered; the next start tries again")
+            tracing::error!(code = %e.code, error = %e.message, "the suite's pending usage rows could not be recovered; the next start tries again");
+            let sink = events.diagnostics_sink();
+            sink.report(
+                &codes::USAGE_PENDING,
+                PlaceComponent::Process,
+                CORE_PROCESS,
+                &format!("The usage records an earlier core run left pending could not be written; the next start tries again: {}", e.message),
+                json!({"code": e.code}),
+            );
         }
     }
     match jobs.recover_suite().await {
@@ -962,7 +1020,15 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         ),
         Ok(_) => {}
         Err(e) => {
-            tracing::error!(code = %e.code, error = %e.message, "the suite jobs could not be recovered; the first job call tries again")
+            tracing::error!(code = %e.code, error = %e.message, "the suite jobs could not be recovered; the first job call tries again");
+            let sink = events.diagnostics_sink();
+            sink.report(
+                &codes::CORE_UPKEEP_FAILED,
+                PlaceComponent::Process,
+                CORE_PROCESS,
+                &format!("The jobs an earlier core run left could not be marked as interrupted; the first job call tries again: {}", e.message),
+                json!({"code": e.code}),
+            );
         }
     }
     // A dead core's held job reservations, decided by their jobs once those are recovered.
@@ -973,13 +1039,26 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
             "job cap reservations of an earlier core run were repaired"
         ),
         Err(e) => {
-            tracing::error!(code = %e.code, error = %e.message, "the job cap reservations could not be repaired; they stay held until the next start")
+            tracing::error!(code = %e.code, error = %e.message, "the job cap reservations could not be repaired; they stay held until the next start");
+            let sink = events.diagnostics_sink();
+            sink.report(
+                &codes::CAP_RESERVATIONS_HELD,
+                PlaceComponent::Process,
+                CORE_PROCESS,
+                &format!("The spending held for jobs of an earlier core run could not be settled; it stays held until the next start: {}", e.message),
+                json!({"code": e.code}),
+            );
         }
     }
     lifecycle.add_blocker(jobs.clone());
     // The auto-pause and keep-awake (CORE-160, ARCH-127).
     let autopause = start_autopause(&desktop_watch, jobs.clone(), desktop_settings.current());
-    let keep_awake = start_keep_awake(desktop, jobs.clone(), desktop_settings.current());
+    let keep_awake = start_keep_awake(
+        desktop,
+        jobs.clone(),
+        desktop_settings.current(),
+        events.diagnostics_sink(),
+    );
     // Outside ComfyUI jobs keep the core up, and a running one holds a requested drain only
     // (ARCH-020, ARCH-023, ARCH-069); the poller runs while the engine is ready.
     let outside = engines.outside_watch();
@@ -1022,23 +1101,46 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         let caps = caps.clone();
         tokio::spawn(async move {
             match hub.open(&ws).await {
+                // Not a finding: the first call in the workspace opens it again, and its outcome
+                // says why it can't.
                 Err(e) => {
-                    tracing::warn!(workspace = %ws.path.display(), code = %e.code, error = %e.message, "the default workspace didn't open at start");
+                    tracing::info!(workspace = %ws.path.display(), code = %e.code, error = %e.message, "the default workspace didn't open at start");
                 }
                 Ok(open) => {
+                    let diagnostics = open.store.diagnostics();
                     if let Err(e) = jobs.recover_workspace(&open).await {
                         tracing::warn!(workspace = %ws.path.display(), code = %e.code, "the workspace's jobs could not be recovered; its first job call tries again");
+                        diagnostics.report(
+                            &codes::CORE_UPKEEP_FAILED,
+                            &format!("The workspace's jobs left by an earlier core run could not be marked as interrupted; its first job call tries again: {}", e.message),
+                            json!({"code": e.code}),
+                        );
                     }
                     // The meter's recovery only after a successful repair (ruling P3-R33).
                     let start = caps.repair_then_recover_workspace(&meter, &open).await;
                     if let Err(e) = start.repaired {
                         tracing::warn!(workspace = %ws.path.display(), code = %e.code, "the workspace's cap reservations could not be repaired; they stay held, and its usage rows stay, until the next start");
+                        diagnostics.report(
+                            &codes::CAP_RESERVATIONS_HELD,
+                            &format!("The spending held for the workspace's calls of an earlier core run could not be settled; it stays held until the next start: {}", e.message),
+                            json!({"code": e.code}),
+                        );
                     }
                     if let Some(Err(e)) = start.recovered {
                         tracing::warn!(workspace = %ws.path.display(), code = %e.code, "the workspace's pending usage rows could not be recovered; the next start tries again");
+                        diagnostics.report(
+                            &codes::USAGE_PENDING,
+                            &format!("The workspace's usage records an earlier core run left pending could not be written; the next start tries again: {}", e.message),
+                            json!({"code": e.code}),
+                        );
                     }
                     if let Err(e) = confirm.load(&open.state).await {
                         tracing::warn!(workspace = %ws.path.display(), error = %e, "the workspace's pending confirmations could not be read");
+                        diagnostics.report(
+                            &codes::CORE_UPKEEP_FAILED,
+                            &format!("The workspace's confirmations still waiting from an earlier core run could not be read; a retry with its token finds each: {e}"),
+                            Value::Null,
+                        );
                     }
                     confirm.reconcile_toasts();
                     telemetry.set_sizes_probe(telemetry::sizes_probe(
@@ -1086,8 +1188,9 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
             }
             Some(Arc::new(watcher))
         }
+        // Not a finding: the core still serves, and a logoff ends it as any process ends.
         Err(e) => {
-            tracing::warn!(error = %e, "no session-end window; a logoff will not drain the core");
+            tracing::info!(error = %e, "no session-end window; a logoff will not drain the core");
             None
         }
     };
@@ -1226,6 +1329,12 @@ async fn supervise(s: Supervised) -> ShutdownReport {
     let closing = state.clone();
     if let Err(e) = tokio::task::spawn_blocking(move || closing.close()).await {
         tracing::error!(error = %e, "closing the state databases failed");
+        diagnostics.report(
+            &codes::CORE_BUG,
+            crate::diagnostics::Place::new(PlaceComponent::Process, CORE_PROCESS),
+            &format!("Closing the core's databases failed: {e}"),
+            Value::Null,
+        );
     }
     report.steps.push("state.close");
 
@@ -1233,8 +1342,9 @@ async fn supervise(s: Supervised) -> ShutdownReport {
     if served_early.is_none() {
         match serving.await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!(error = %e, "the pipe listener failed while stopping"),
-            Err(e) => tracing::warn!(error = %e, "the pipe listener ended while stopping"),
+            // Not findings: the core is stopping anyway, and the pipe goes with it.
+            Ok(Err(e)) => tracing::info!(error = %e, "the pipe listener failed while stopping"),
+            Err(e) => tracing::info!(error = %e, "the pipe listener ended while stopping"),
         }
     }
     report.steps.push("pipe.close");
@@ -1318,13 +1428,28 @@ fn watch_output(env: &Env) -> bool {
         .is_none_or(|c| c.watch_output)
 }
 
-fn read_suite_toml(env: &Env, section: &str) -> Option<lil_schema::SuiteToml> {
+/// `suite.toml`, read for its `section`: `None` for no file, or one that can't be read or
+/// doesn't parse (reported to `diagnostics`; the section's defaults apply).
+fn read_suite_toml(
+    env: &Env,
+    section: &str,
+    diagnostics: &DiagnosticsSink,
+) -> Option<lil_schema::SuiteToml> {
     let path = env.suite_toml_to_read();
     let text = match env.read_suite_toml() {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
             tracing::warn!(path = %path.display(), error = %e, section, "suite.toml can't be read; the section's defaults apply");
+            diagnostics.report(
+                &codes::STORE_FILE_UNUSABLE,
+                PlaceComponent::Process,
+                CORE_PROCESS,
+                &format!(
+                    "suite.toml can't be read, so the defaults of its {section} section apply: {e}"
+                ),
+                json!({"file": "suite.toml", "section": section}),
+            );
             return None;
         }
     };
@@ -1332,6 +1457,15 @@ fn read_suite_toml(env: &Env, section: &str) -> Option<lil_schema::SuiteToml> {
         Ok(suite) => Some(suite),
         Err(e) => {
             tracing::warn!(path = %path.display(), error = %e, section, "suite.toml doesn't parse; the section's defaults apply");
+            diagnostics.report(
+                &codes::STORE_FILE_UNUSABLE,
+                PlaceComponent::Process,
+                CORE_PROCESS,
+                &format!(
+                    "suite.toml doesn't parse, so the defaults of its {section} section apply: {e}"
+                ),
+                json!({"file": "suite.toml", "section": section}),
+            );
             None
         }
     }
@@ -1347,19 +1481,20 @@ fn core_dir() -> std::path::PathBuf {
 
 /// `[jobs] preempt_agent_batches` of `suite.toml` (CORE-125): `false` for no file, a file that
 /// doesn't parse (logged), or no such key. Read once, at start.
-fn preempt_agent_batches(env: &Env) -> bool {
-    read_suite_toml(env, "[jobs]").is_some_and(|suite| suite.preempt_agent_batches())
+fn preempt_agent_batches(env: &Env, diagnostics: &DiagnosticsSink) -> bool {
+    read_suite_toml(env, "[jobs]", diagnostics).is_some_and(|suite| suite.preempt_agent_batches())
 }
 
 /// `[thumbnails] cache_cap_mib` of `suite.toml` (APP-038): `None` (the default cap) for no
 /// file, a file that doesn't parse (logged), or no such whole number. Read once, at start.
-fn thumbnail_cache_cap_mib(env: &Env) -> Option<u64> {
-    read_suite_toml(env, "[thumbnails]").and_then(|suite| suite.thumbnail_cache_cap_mib())
+fn thumbnail_cache_cap_mib(env: &Env, diagnostics: &DiagnosticsSink) -> Option<u64> {
+    read_suite_toml(env, "[thumbnails]", diagnostics)
+        .and_then(|suite| suite.thumbnail_cache_cap_mib())
 }
 
 /// The `[power]` settings of `suite.toml` (CORE-064); the defaults where there are none.
-fn power_settings(env: &Env) -> PowerSettings {
-    read_suite_toml(env, "[power]").map_or_else(PowerSettings::default, |suite| {
+fn power_settings(env: &Env, diagnostics: &DiagnosticsSink) -> PowerSettings {
+    read_suite_toml(env, "[power]", diagnostics).map_or_else(PowerSettings::default, |suite| {
         PowerSettings::from_toml(&suite.power())
     })
 }
@@ -1370,6 +1505,7 @@ fn power_settings(env: &Env) -> PowerSettings {
 async fn start_telemetry(cfg: &CoreConfig, events: &Arc<EventBus>) -> Arc<Telemetry> {
     let (env, clock, events) = (cfg.env.clone(), cfg.clock.clone(), events.clone());
     let (test, fake) = (cfg.test_tools, cfg.fake_hw.clone());
+    let sink = events.diagnostics_sink();
     // The sources block (NVML, DXGI, PDH), and so does opening `telemetry.db`.
     tokio::task::spawn_blocking(move || {
         let (src, mode) = if test {
@@ -1377,6 +1513,13 @@ async fn start_telemetry(cfg: &CoreConfig, events: &Arc<EventBus>) -> Arc<Teleme
                 Ok(sources) => Some(HwSources::from_fake(sources)),
                 Err(e) => {
                     tracing::error!(path = %path.display(), error = %e, "the fake hardware script can't be read; the core samples no hardware");
+                    sink.report(
+                        &codes::STORE_FILE_UNUSABLE,
+                        PlaceComponent::Process,
+                        CORE_PROCESS,
+                        &format!("The fake hardware script can't be read, so the core samples no hardware: {e}"),
+                        Value::Null,
+                    );
                     None
                 }
             });
@@ -1388,7 +1531,7 @@ async fn start_telemetry(cfg: &CoreConfig, events: &Arc<EventBus>) -> Arc<Teleme
             src,
             env.local_dir().join("telemetry.db"),
             clock,
-            power_settings(&env),
+            power_settings(&env, &sink),
             events,
             mode,
         );
@@ -1402,10 +1545,14 @@ async fn start_telemetry(cfg: &CoreConfig, events: &Arc<EventBus>) -> Arc<Teleme
 }
 
 /// Opens the suite `state.db` and maps its failures to the core's exit codes (5, 6, 7 or 2),
-/// logging each with the path.
-fn open_suite_state(env: &Env, on_fatal: OnFatal) -> Result<StateRegistry, CoreExit> {
+/// logging each with the path. Its databases report on `diagnostics`.
+fn open_suite_state(
+    env: &Env,
+    on_fatal: OnFatal,
+    diagnostics: DiagnosticsSink,
+) -> Result<StateRegistry, CoreExit> {
     let path = env.suite_state_db();
-    StateRegistry::open(env, on_fatal).map_err(|e| match e {
+    StateRegistry::open_reporting(env, on_fatal, diagnostics).map_err(|e| match e {
         StateError::TooNew { found, known } => {
             tracing::error!(
                 path = %path.display(),

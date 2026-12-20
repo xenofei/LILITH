@@ -39,6 +39,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::events::PlacedSink;
 use crate::store::{Expect, Personal, Store, StoreError, Writer, WsPath, list_files};
 use crate::tools::{CallCtx, ResourceIds};
 
@@ -145,6 +146,15 @@ impl Place {
         match self {
             Place::Workspace(_) => WsPath::from_disk(format!("library/resources/{tail}")),
             Place::Personal(_) => WsPath::from_disk(tail),
+        }
+    }
+
+    /// Where this place reports a background failure: the workspace's store's sink, or the
+    /// personal folder's.
+    fn diagnostics(&self) -> &PlacedSink {
+        match self {
+            Place::Workspace(store) => store.diagnostics(),
+            Place::Personal(personal) => personal.diagnostics(),
         }
     }
 
@@ -492,12 +502,18 @@ impl Resources {
             None => None,
         };
         if let Err(e) = place.write_new(&rel, text.into_bytes()).await {
+            let mut failed = store_error(ctx, &e);
             if let Some(entry) = &replaced
                 && let Err(back) = place.untrash(entry).await
             {
-                tracing::warn!(entry = %entry, error = %back, "a replaced resource stays in the trash; trash.restore brings it back");
+                tracing::warn!(answered = true, entry = %entry, error = %back, "a replaced resource stays in the trash; trash.restore brings it back");
+                failed.message = format!(
+                    "{} The resource it replaced stays in the trash as {entry}; trash.restore brings it back.",
+                    failed.message
+                );
+                return Err(failed);
             }
-            return Err(store_error(ctx, &e));
+            return Err(failed);
         }
         let mut event = json!({
             "kind": "saved",
@@ -541,6 +557,12 @@ impl Resources {
                     Ok(ids) => ids,
                     Err(e @ StoreError::PathInvalid { .. }) => {
                         tracing::warn!(error = %e, "a linked resource folder is left out of the list");
+                        let diagnostics = place.diagnostics();
+                        diagnostics.report(
+                            &codes::STORE_FILE_UNUSABLE,
+                            &format!("A resource folder that is a link is left out of the resource list: {e}"),
+                            json!({"resource_kind": kind}),
+                        );
                         continue;
                     }
                     Err(e) => return Err(store_error(ctx, &e)),
@@ -561,6 +583,12 @@ impl Resources {
                         }),
                         Err(e) => {
                             tracing::warn!(error = %e, "a file in the resource folder is left out of the list");
+                            let diagnostics = place.diagnostics();
+                            diagnostics.report(
+                                &codes::STORE_FILE_UNUSABLE,
+                                &format!("A resource file doesn't parse, so it is left out of the resource list: {e}"),
+                                json!({"resource_kind": kind, "id": id}),
+                            );
                         }
                     }
                 }
@@ -705,6 +733,12 @@ pub fn spawn_personal_maintenance(personal: Arc<Personal>) {
                 Ok(_) => {}
                 Err(e) => {
                     tracing::warn!(error = %e, "the personal trash maintenance stopped; it runs again later");
+                    let diagnostics = personal.diagnostics();
+                    diagnostics.report(
+                        &codes::CORE_UPKEEP_FAILED,
+                        &format!("The daily upkeep of the personal resources' trash stopped; it runs again later: {e}"),
+                        serde_json::Value::Null,
+                    );
                 }
             }
         }

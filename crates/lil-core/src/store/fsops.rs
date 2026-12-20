@@ -650,9 +650,16 @@ fn settle_replace(
         Ok(()) => {
             let _ = remove_file(backup);
         }
-        Err(_) if !path.exists() && backup.exists() => {
+        Err(first) if !path.exists() && backup.exists() => {
             if let Err(e) = restore(backup, path) {
-                tracing::warn!(backup = %backup.display(), error = %e, "the old file could not be put back; it is kept at its backup name");
+                tracing::warn!(answered = true, backup = %backup.display(), error = %e, "the old file could not be put back; it is kept at its backup name");
+                let kept = backup.file_name().unwrap_or_default().to_string_lossy();
+                return Err(std::io::Error::new(
+                    first.kind(),
+                    format!(
+                        "{first}; the old file could not be put back ({e}) and is kept as {kept}"
+                    ),
+                ));
             }
         }
         Err(_) => {}

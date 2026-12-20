@@ -554,8 +554,10 @@ impl Lifecycle {
                 return;
             }
             if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                // Not a finding: each call cut off answers with its own error, and an
+                // interrupted job is recovered (marked, never run again) at the next start.
                 if !reason.budget().is_some_and(|b| b.is_zero()) {
-                    tracing::warn!(
+                    tracing::info!(
                         reason = %reason,
                         in_flight,
                         blocked,

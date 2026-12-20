@@ -68,11 +68,13 @@ use std::time::Duration;
 
 use lil_platform::Env;
 use lil_platform::sqlite_files;
+use lil_protocol::codes;
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension as _, TransactionBehavior, params,
 };
 use tokio::sync::{OnceCell, mpsc, oneshot};
 
+use crate::events::{CORE_PROCESS, DiagnosticsSink, PlaceComponent};
 use crate::store::fsops;
 use crate::store::paths::path_key;
 pub use crate::store::{Access, Pending};
@@ -341,17 +343,26 @@ impl StateDb {
     /// [`StateError::TooNew`], [`StateError::Corrupt`], or [`StateError::Io`] for anything
     /// else (the folder cannot be created, the file cannot be opened, ...).
     pub fn open(path: &Path, scope: StateScope, on_fatal: OnFatal) -> Result<StateDb, StateError> {
-        StateDb::open_named(path, scope, scope.thread_name().to_string(), None, on_fatal)
+        StateDb::open_named(
+            path,
+            scope,
+            scope.thread_name().to_string(),
+            None,
+            on_fatal,
+            &DiagnosticsSink::unrouted(),
+        )
     }
 
     /// With `copy`, an existing file with a migration pending is first copied there (OPS-082);
-    /// a copy that fails stops the open before any migration (OPS-083).
+    /// a copy that fails stops the open before any migration (OPS-083). A background failure
+    /// (an old copy that can't be pruned, the actor's panic) is reported to `diagnostics`.
     fn open_named(
         path: &Path,
         scope: StateScope,
         thread_name: String,
         copy: Option<&PreMigration>,
         on_fatal: OnFatal,
+        diagnostics: &DiagnosticsSink,
     ) -> Result<StateDb, StateError> {
         let migrations = scope.migrations();
         let known = i64::try_from(migrations.len()).expect("a handful of migrations");
@@ -373,7 +384,7 @@ impl StateDb {
         if let (Some(copy), Some(version)) = (copy, found)
             && version < known
         {
-            copy_before_migration(&conn, path, copy, now_secs())?;
+            copy_before_migration(&conn, path, copy, now_secs(), diagnostics)?;
         }
         let schema_version = migrate(&mut conn, migrations).map_err(Migrate::into_state)?;
         release_running(&mut conn, scope).map_err(|e| sql_error(&e))?;
@@ -383,6 +394,7 @@ impl StateDb {
             schema_version,
             thread_name,
             on_fatal,
+            diagnostics,
         )
     }
 
@@ -400,7 +412,13 @@ impl StateDb {
         scope: StateScope,
         on_fatal: OnFatal,
     ) -> Result<StateDb, StateError> {
-        StateDb::open_read_only_named(path, scope, scope.thread_name().to_string(), on_fatal)
+        StateDb::open_read_only_named(
+            path,
+            scope,
+            scope.thread_name().to_string(),
+            on_fatal,
+            &DiagnosticsSink::unrouted(),
+        )
     }
 
     fn open_read_only_named(
@@ -408,6 +426,7 @@ impl StateDb {
         scope: StateScope,
         thread_name: String,
         on_fatal: OnFatal,
+        diagnostics: &DiagnosticsSink,
     ) -> Result<StateDb, StateError> {
         let migrations = scope.migrations();
         let known = i64::try_from(migrations.len()).expect("a handful of migrations");
@@ -416,7 +435,7 @@ impl StateDb {
             .map_err(|e| StateError::Io(format!("cannot look at {}: {e}", path.display())))?;
         if !exists {
             tracing::info!(path = %path.display(), "no state.db for a read-only workspace; an in-memory one stands in");
-            return StateDb::open_in_memory(scope, thread_name, on_fatal);
+            return StateDb::open_in_memory(scope, thread_name, on_fatal, diagnostics);
         }
         refuse_hot_journal(path)?;
         // Another core holds `core.lock` and may be writing right now: `immutable=1` would read
@@ -439,9 +458,16 @@ impl StateDb {
                 "a read-only core can't migrate this state.db; an in-memory one stands in"
             );
             drop(conn);
-            return StateDb::open_in_memory(scope, thread_name, on_fatal);
+            return StateDb::open_in_memory(scope, thread_name, on_fatal, diagnostics);
         }
-        StateDb::start(conn, path.to_path_buf(), version, thread_name, on_fatal)
+        StateDb::start(
+            conn,
+            path.to_path_buf(),
+            version,
+            thread_name,
+            on_fatal,
+            diagnostics,
+        )
     }
 
     /// An in-memory database with `scope`'s migrations applied; its [`StateDb::path`] is
@@ -450,6 +476,7 @@ impl StateDb {
         scope: StateScope,
         thread_name: String,
         on_fatal: OnFatal,
+        diagnostics: &DiagnosticsSink,
     ) -> Result<StateDb, StateError> {
         let mut conn = Connection::open_in_memory().map_err(|e| sql_error(&e))?;
         let schema_version = migrate(&mut conn, scope.migrations()).map_err(Migrate::into_state)?;
@@ -459,6 +486,7 @@ impl StateDb {
             schema_version,
             thread_name,
             on_fatal,
+            diagnostics,
         )
     }
 
@@ -469,11 +497,13 @@ impl StateDb {
         schema_version: i64,
         thread_name: String,
         on_fatal: OnFatal,
+        diagnostics: &DiagnosticsSink,
     ) -> Result<StateDb, StateError> {
         let (jobs, mut inbox) = mpsc::channel::<Job>(STATE_QUEUE);
+        let diagnostics = diagnostics.clone();
         let actor = std::thread::Builder::new()
             .name(thread_name)
-            .spawn(move || run_actor(conn, &mut inbox, &on_fatal))
+            .spawn(move || run_actor(conn, &mut inbox, &on_fatal, &diagnostics))
             .map_err(|e| StateError::Io(format!("cannot start the database actor: {e}")))?;
         Ok(StateDb {
             path,
@@ -886,13 +916,24 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The actor: runs jobs in order until every sender is gone. A panicking job ends it:
 /// `on_fatal("state")` once, then the inbox is dropped, so every queued and later call gets
-/// [`StateError::ActorGone`] (a caller waiting for room too).
-fn run_actor(mut conn: Connection, inbox: &mut mpsc::Receiver<Job>, on_fatal: &OnFatal) {
+/// [`StateError::ActorGone`] (a caller waiting for room too). The panic is reported to
+/// `diagnostics` as `core.bug` first.
+fn run_actor(
+    mut conn: Connection,
+    inbox: &mut mpsc::Receiver<Job>,
+    on_fatal: &OnFatal,
+    diagnostics: &DiagnosticsSink,
+) {
     while let Some(job) = inbox.blocking_recv() {
         if std::panic::catch_unwind(AssertUnwindSafe(|| job(&mut conn))).is_err() {
-            tracing::error!(
-                thread = std::thread::current().name().unwrap_or("?"),
-                "the state actor panicked; its database is closed"
+            let thread = std::thread::current().name().unwrap_or("?").to_string();
+            tracing::error!(thread, "the state actor panicked; its database is closed");
+            diagnostics.report(
+                &codes::CORE_BUG,
+                PlaceComponent::Process,
+                CORE_PROCESS,
+                "The core's database worker met a fault in its own code and stopped, so the core stops too.",
+                serde_json::json!({"thread": thread}),
             );
             on_fatal("state");
             return;
@@ -969,6 +1010,7 @@ fn copy_before_migration(
     path: &Path,
     copy: &PreMigration,
     now: i64,
+    diagnostics: &DiagnosticsSink,
 ) -> Result<(), StateError> {
     let folder = copy.root.join(lil_schema::time::compact(now));
     let target = free_copy_name(&folder, &copy.file);
@@ -988,7 +1030,7 @@ fn copy_before_migration(
     conn.execute("VACUUM INTO ?1", [into])
         .map_err(|e| failed(e.to_string()))?;
     tracing::info!(path = %path.display(), copy = %target.display(), "state.db copied before its migration");
-    prune_pre_migration(&copy.root, now);
+    prune_pre_migration(&copy.root, now, diagnostics);
     Ok(())
 }
 
@@ -1012,13 +1054,21 @@ fn free_copy_name(folder: &Path, file: &str) -> PathBuf {
 }
 
 /// Removes the `<utc>` folders of `root` older than 90 days (OPS-082). A name that isn't a
-/// `lil_schema::time::compact` stamp is left alone; those stamps sort as their times do.
-fn prune_pre_migration(root: &Path, now: i64) {
+/// `lil_schema::time::compact` stamp is left alone; those stamps sort as their times do. A
+/// failure is reported to `diagnostics`, and the next migration's prune tries again.
+fn prune_pre_migration(root: &Path, now: i64, diagnostics: &DiagnosticsSink) {
     let cutoff = lil_schema::time::compact(now - PRE_MIGRATION_KEPT_SECS);
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(e) => {
             tracing::warn!(root = %root.display(), error = %e, "the old pre-migration copies can't be listed");
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                PlaceComponent::Process,
+                CORE_PROCESS,
+                &format!("The copies of the core's database kept before its updates can't be listed, so the old ones aren't removed: {e}"),
+                serde_json::Value::Null,
+            );
             return;
         }
     };
@@ -1034,7 +1084,14 @@ fn prune_pre_migration(root: &Path, now: i64) {
                 tracing::info!(copy = %old.display(), "a pre-migration copy older than 90 days removed")
             }
             Err(e) => {
-                tracing::warn!(copy = %old.display(), error = %e, "an old pre-migration copy can't be removed")
+                tracing::warn!(copy = %old.display(), error = %e, "an old pre-migration copy can't be removed");
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    &format!("A copy of the core's database kept before an update, older than 90 days, can't be removed: {e}"),
+                    serde_json::json!({"copy": name}),
+                );
             }
         }
     }
@@ -1219,6 +1276,8 @@ fn idem_begin(
 pub struct StateRegistry {
     env: Env,
     on_fatal: OnFatal,
+    /// Where its databases report a background failure (the core's route).
+    diagnostics: DiagnosticsSink,
     suite: Arc<StateDb>,
     /// The workspace databases and the closed flag, under one lock.
     workspaces: Arc<Mutex<Workspaces>>,
@@ -1251,16 +1310,31 @@ impl StateRegistry {
     /// # Errors
     /// As [`StateDb::open`].
     pub fn open(env: &Env, on_fatal: OnFatal) -> Result<StateRegistry, StateError> {
+        StateRegistry::open_reporting(env, on_fatal, DiagnosticsSink::unrouted())
+    }
+
+    /// [`StateRegistry::open`], its databases reporting their background failures to
+    /// `diagnostics` (the core's route; the server opens it so).
+    ///
+    /// # Errors
+    /// As [`StateDb::open`].
+    pub fn open_reporting(
+        env: &Env,
+        on_fatal: OnFatal,
+        diagnostics: DiagnosticsSink,
+    ) -> Result<StateRegistry, StateError> {
         let suite = StateDb::open_named(
             &env.suite_state_db(),
             StateScope::Suite,
             StateScope::Suite.thread_name().to_string(),
             Some(&PreMigration::suite(env)),
             on_fatal.clone(),
+            &diagnostics,
         )?;
         Ok(StateRegistry {
             env: env.clone(),
             on_fatal,
+            diagnostics,
             suite: Arc::new(suite),
             workspaces: Arc::new(Mutex::new(Workspaces::default())),
             opening: Arc::new(RwLock::new(())),
@@ -1334,10 +1408,19 @@ impl StateRegistry {
         let db = cell
             .get_or_try_init(|| {
                 let (env, on_fatal, ws) = (self.env.clone(), self.on_fatal.clone(), ws.clone());
+                let diagnostics = self.diagnostics.clone();
                 let (workspaces, opening) = (self.workspaces.clone(), self.opening.clone());
                 async move {
                     tokio::task::spawn_blocking(move || {
-                        open_workspace_db(&env, on_fatal, &ws, access, &workspaces, &opening)
+                        open_workspace_db(
+                            &env,
+                            on_fatal,
+                            &diagnostics,
+                            &ws,
+                            access,
+                            &workspaces,
+                            &opening,
+                        )
                     })
                     .await
                     .map_err(|e| {
@@ -1416,6 +1499,7 @@ impl StateRegistry {
 fn open_workspace_db(
     env: &Env,
     on_fatal: OnFatal,
+    diagnostics: &DiagnosticsSink,
     ws: &WorkspaceRef,
     access: Access,
     workspaces: &Mutex<Workspaces>,
@@ -1437,10 +1521,15 @@ fn open_workspace_db(
             thread,
             Some(&PreMigration::workspace(env, &ws.id)),
             on_fatal,
+            diagnostics,
         ),
-        Access::ReadOnly => {
-            StateDb::open_read_only_named(&path, StateScope::Workspace, thread, on_fatal)
-        }
+        Access::ReadOnly => StateDb::open_read_only_named(
+            &path,
+            StateScope::Workspace,
+            thread,
+            on_fatal,
+            diagnostics,
+        ),
     }
     .map(Arc::new)
 }
@@ -1471,7 +1560,14 @@ mod tests {
         for n in 0..3 {
             conn.execute_batch(&format!("CREATE TABLE t{n} (x INTEGER);"))
                 .unwrap();
-            copy_before_migration(&conn, Path::new("state.db"), &copy, now).unwrap();
+            copy_before_migration(
+                &conn,
+                Path::new("state.db"),
+                &copy,
+                now,
+                &DiagnosticsSink::unrouted(),
+            )
+            .unwrap();
         }
         let folder = copy.root.join(lil_schema::time::compact(now));
         let mut names: Vec<String> = std::fs::read_dir(&folder)
@@ -1626,6 +1722,7 @@ mod tests {
         let late = open_workspace_db(
             &reg.env,
             reg.on_fatal.clone(),
+            &reg.diagnostics,
             &ws,
             Access::ReadWrite,
             &reg.workspaces,

@@ -21,8 +21,8 @@
 //!   `<local dir>\picks\recipes\<hex>.json` (`fsops::write_workspace_local_file`, atomic; a file
 //!   already there is kept), so the log stays usable after the run is purged (CORE-032). Its
 //!   write starts in its own task before the line is appended and is never waited for; a
-//!   failed write is a `tracing` warning, as a failed thumbnail copy is, and the line is
-//!   written all the same.
+//!   failed write is a warning and a `core.upkeep_failed` finding at the workspace, as a failed
+//!   thumbnail copy is, and the line is written all the same.
 //! - **A decision is a change.** A mark is logged only when it changes the
 //!   take's `flag` (`asset.mark`'s `previous` holds `flag`): none to pick or reject, pick to
 //!   reject and back, or pick or reject to cleared. A repeated pick, or a clear with nothing to
@@ -33,9 +33,10 @@
 //!   each pause at most a twentieth of the budget) while another writer holds the lock or a
 //!   sharing violation stops it: [`APPEND_BUDGET`] (1 s) in all for a mark,
 //!   [`SIGNOFF_APPEND_BUDGET`] (10 s) for a sign-off. It happens after the decision's Record
-//!   step (the mark's manifest edit, the sign-off's Record stage) and never undoes it: a failed append is logged, and reported to
-//!   the tools error sink as `pick_log.append_failed` (the Diagnostics' recent errors; not a
-//!   protocol error code), and the call's result is unchanged.
+//!   step (the mark's manifest edit, the sign-off's Record stage) and never undoes it: a failed
+//!   append is logged and reported to Diagnostics as `pick_log.append_failed`, a finding at the
+//!   workspace (QA-106; never a call's outcome), in every case, and the call's result is
+//!   unchanged.
 //! - **When a line is written.** A mark's line is appended before the mark answers, while
 //!   `asset.mark` still holds the asset's version lock, so marks of one asset are logged in the
 //!   order the manifest took them. Under contention a mark waits at most about 1 s
@@ -63,16 +64,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use lil_protocol::CallerKind;
+use lil_protocol::{CallerKind, codes};
 use lil_schema::content_hash::sha256_hex;
 use lil_schema::{
     CandidateRun, Manifest, bare_sha256, file_takes, hash_value, renderable, take_sha256, takes_of,
 };
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::registry::CallCtx;
 use super::services::Thumbnails;
+use crate::events::{CORE_PROCESS, PlaceComponent, PlacedSink};
 use crate::graph::redirects::{MAX_HOPS, Name, Redirect, instant};
 use crate::pipeline::Chosen;
 
@@ -83,8 +85,6 @@ use crate::workspace::WorkspaceHub;
 
 /// The log's file name in the workspace's local data folder.
 pub const PICKS_FILE: &str = "picks.jsonl";
-/// The Diagnostics entry of a failed append (Appendix H "Pick log").
-pub const APPEND_FAILED: &str = lil_protocol::codes::PICK_LOG_APPEND_FAILED.code;
 /// The thumbnail tier the copy keeps, at scale 1 (P4b-R13).
 pub const PICK_THUMB_PX: u32 = 96;
 /// How long the copy waits for its thumbnail.
@@ -305,7 +305,7 @@ pub(crate) fn signoff_lines(
 /// in tasks of their own, never waited for (module docs). Only the append is awaited, for at
 /// most `budget` ([`APPEND_BUDGET`] for a mark, [`SIGNOFF_APPEND_BUDGET`] for a sign-off). Only
 /// for a `ui:*` caller; never returns an error: a failed append is
-/// reported to the tools error sink as `pick_log.append_failed`.
+/// reported to Diagnostics as `pick_log.append_failed`.
 pub async fn log_pick(
     ctx: &CallCtx,
     thumbs: Option<Arc<dyn Thumbnails>>,
@@ -319,20 +319,26 @@ pub async fn log_pick(
     let Some(open) = ctx.workspace.as_ref() else {
         return;
     };
+    let diagnostics = open.store.diagnostics().clone();
     let Some(local) = open.local_dir.clone() else {
-        report(ctx, "the workspace has no local data folder");
+        report(ctx, &diagnostics, "the workspace has no local data folder");
         return;
     };
     if let (Some(r), Some(body)) = (line.recipe.as_deref(), line.recipe_body.as_ref())
         && let Some(hex) = bare_sha256(r)
     {
         let (local, hex, body) = (local.clone(), hex.to_string(), body.clone());
-        tokio::spawn(async move { keep_recipe(&local, &hex, &body).await });
+        let diagnostics = diagnostics.clone();
+        tokio::spawn(async move { keep_recipe(&local, &hex, &body, &diagnostics).await });
     }
     let mut text = match serde_json::to_string(&line) {
         Ok(text) => text,
         Err(e) => {
-            report(ctx, &format!("the line can't be written as JSON: {e}"));
+            report(
+                ctx,
+                &diagnostics,
+                &format!("the line can't be written as JSON: {e}"),
+            );
             return;
         }
     };
@@ -340,6 +346,7 @@ pub async fn log_pick(
     if let Err(e) = append_local_line(local.join(PICKS_FILE), text, budget).await {
         report(
             ctx,
+            &diagnostics,
             &format!("A Review decision couldn't be added to {PICKS_FILE}: {e}"),
         );
         return;
@@ -351,20 +358,24 @@ pub async fn log_pick(
         return;
     }
     let (path, sha) = (path.clone(), sha.to_string());
-    tokio::spawn(async move { copy_thumb(thumbs.as_ref(), &local, &path, &sha).await });
+    tokio::spawn(
+        async move { copy_thumb(thumbs.as_ref(), &local, &path, &sha, &diagnostics).await },
+    );
 }
 
-/// Tells the tools error sink (Diagnostics) of a failed append.
-fn report(ctx: &CallCtx, message: &str) {
+/// Reports a failed append to Diagnostics, at the workspace (`pick_log.append_failed`).
+fn report(ctx: &CallCtx, diagnostics: &PlacedSink, message: &str) {
     tracing::warn!(tool = %ctx.tool, trace_id = %ctx.trace_id, why = %message, "the pick log couldn't take a line");
-    if let Some(dispatcher) = &ctx.redispatch {
-        dispatcher.report_error(APPEND_FAILED, &ctx.tool, message);
-    }
+    diagnostics.report(
+        &codes::PICK_LOG_APPEND_FAILED,
+        message,
+        json!({"tool": ctx.tool}),
+    );
 }
 
 /// Keeps the recipe `body` (ref hash `hex`) as `<local dir>\picks\recipes\<hex>.json`, the
-/// bytes its ref hashes, unless it is there; a failure is a warning only.
-async fn keep_recipe(local: &Path, hex: &str, body: &Value) {
+/// bytes its ref hashes, unless it is there; a failure is a warning and a `core.upkeep_failed` finding.
+async fn keep_recipe(local: &Path, hex: &str, body: &Value, diagnostics: &PlacedSink) {
     let target = local
         .join("picks")
         .join("recipes")
@@ -381,6 +392,11 @@ async fn keep_recipe(local: &Path, hex: &str, body: &Value) {
     .unwrap_or_else(|e| Err(std::io::Error::other(format!("the write stopped: {e}"))));
     if let Err(e) = kept {
         tracing::warn!(recipe = %hex, error = %e, "the pick log's recipe couldn't be kept");
+        diagnostics.report(
+            &codes::CORE_UPKEEP_FAILED,
+            &format!("The pick log's copy of a recipe couldn't be kept: {e}"),
+            json!({"recipe": hex}),
+        );
     }
 }
 
@@ -396,28 +412,40 @@ fn copy_path(local: &Path, sha: &str) -> PathBuf {
 /// clean-up (CORE-176): after a maintenance pass purged deleted assets, the pick log's copies
 /// of each go ([`forget_asset_copies`]) from the workspace's local data folder, under the names
 /// `registry/redirects.yaml` says it had too (CORE-153; when they can't be read, a warning, and
-/// only its last name's lines are found), off the async threads. A failure is a warning, and
+/// only its last name's lines are found), off the async threads. A failure is a warning and a finding, and
 /// the copies stay.
 pub fn register_purge_hook(hub: &WorkspaceHub) {
     hub.set_purged_assets_hook(Arc::new(|store, local, purged| {
         Box::pin(async move {
             // The names each asset had before (CORE-153); without them only the lines of its
             // last name are found.
+            let diagnostics = store.diagnostics().clone();
             let redirects = crate::projects::read_redirects(&store)
                 .await
                 .unwrap_or_else(|e| {
                     tracing::warn!(workspace = %store.root().display(), error = %e, "the redirects couldn't be read; only the pick log lines of a deleted asset's last name are cleaned up");
+                    diagnostics.report(
+                        &codes::MANIFEST_NEEDS_REPAIR,
+                        &format!("The list of renamed assets couldn't be read, so only the pick log copies under a deleted asset's last name are removed: {e}"),
+                        json!({"file": crate::graph::redirects::REDIRECTS_YAML}),
+                    );
                     Vec::new()
                 });
-            forget_pick_copies(local, purged, redirects).await;
+            forget_pick_copies(local, purged, redirects, diagnostics).await;
         })
     }));
 }
 
 /// Removes the pick log's copies of each of `purged` from the local data folder `local`
 /// (CORE-176), under its names now and before (`redirects`), off the async threads; a failure
-/// is a warning.
-async fn forget_pick_copies(local: PathBuf, purged: Vec<PurgedAsset>, redirects: Vec<Redirect>) {
+/// is a warning and a `core.upkeep_failed` finding.
+async fn forget_pick_copies(
+    local: PathBuf,
+    purged: Vec<PurgedAsset>,
+    redirects: Vec<Redirect>,
+    diagnostics: PlacedSink,
+) {
+    let sink = diagnostics.clone();
     let done = tokio::task::spawn_blocking(move || {
         for asset in purged {
             match forget_asset_copies(
@@ -433,6 +461,11 @@ async fn forget_pick_copies(local: PathBuf, purged: Vec<PurgedAsset>, redirects:
                 }
                 Err(e) => {
                     tracing::warn!(project = %asset.project, asset = %asset.asset_id, error = %e, "a deleted asset's pick log copies couldn't be removed");
+                    sink.report(
+                        &codes::CORE_UPKEEP_FAILED,
+                        &format!("A deleted asset's pick log copies couldn't be removed: {e}"),
+                        json!({"project": asset.project, "asset_id": asset.asset_id}),
+                    );
                 }
             }
         }
@@ -440,6 +473,14 @@ async fn forget_pick_copies(local: PathBuf, purged: Vec<PurgedAsset>, redirects:
     .await;
     if let Err(e) = done {
         tracing::warn!(error = %e, "the pick log clean-up stopped");
+        let sink = diagnostics.route();
+        sink.report(
+            &codes::CORE_BUG,
+            PlaceComponent::Process,
+            CORE_PROCESS,
+            &format!("The pick log clean-up stopped: {e}"),
+            Value::Null,
+        );
     }
 }
 
@@ -547,7 +588,13 @@ fn names_held(
 
 /// Copies the 96 px thumbnail of `path` (bytes of hash `sha`) to [`copy_path`], unless one is
 /// there; anything short of a ready thumbnail of that hash leaves it out.
-async fn copy_thumb(thumbs: &dyn Thumbnails, local: &Path, path: &WsPath, sha: &str) {
+async fn copy_thumb(
+    thumbs: &dyn Thumbnails,
+    local: &Path,
+    path: &WsPath,
+    sha: &str,
+    diagnostics: &PlacedSink,
+) {
     let target = copy_path(local, sha);
     if target.exists() {
         return;
@@ -573,5 +620,10 @@ async fn copy_thumb(thumbs: &dyn Thumbnails, local: &Path, path: &WsPath, sha: &
     .unwrap_or_else(|e| Err(std::io::Error::other(format!("the copy stopped: {e}"))));
     if let Err(e) = copied {
         tracing::warn!(path = %path, error = %e, "the pick log's thumbnail couldn't be kept");
+        diagnostics.report(
+            &codes::CORE_UPKEEP_FAILED,
+            &format!("The pick log's copy of a thumbnail couldn't be kept: {e}"),
+            json!({"path": path.as_str()}),
+        );
     }
 }

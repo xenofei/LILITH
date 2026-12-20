@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use lil_platform::fs::{RetryClass, classify};
 use lil_platform::names::{LEGACY_WORKSPACE_DIR, WORKSPACE_DIR};
 
+use lil_protocol::codes;
+
 use super::fsops;
 use super::paths::{Writer, WsPath};
 use super::write::{Seen, Store, StoreError, blocking};
@@ -166,6 +168,12 @@ impl Store {
             let (p, s) = (path.clone(), sha256.clone());
             if let Err(e) = blocking(move || super::write::remove_if_hash(&p, &s)).await {
                 tracing::warn!(path = %path.display(), error = %e, "a staged copy can't be removed");
+                let diagnostics = self.diagnostics();
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    &format!("A staged copy of a refused operation couldn't be removed; it stays until the staging folder is tidied: {e}"),
+                    serde_json::Value::Null,
+                );
             }
         }
     }
@@ -437,6 +445,12 @@ impl Store {
                     }
                     Err(e) => {
                         tracing::warn!(handle = %rel, error = %e, "an empty staging handle stays");
+                        let diagnostics = self.diagnostics();
+                        diagnostics.report(
+                            &codes::CORE_UPKEEP_FAILED,
+                            &format!("An empty staging folder couldn't be removed; the next tidy-up tries again: {e}"),
+                            serde_json::json!({"handle": rel.as_str()}),
+                        );
                     }
                 }
             }

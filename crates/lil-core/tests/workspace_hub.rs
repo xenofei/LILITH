@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use lil_core::events::EventBus;
+use lil_core::events::{EventBus, PlacedSink};
 use lil_core::index::Scope;
 use lil_core::state::{IdemBegin, StateDb, StateRegistry, StateScope, WORKSPACE_MIGRATIONS};
 use lil_core::store::{Expect, FailPoints, StoreError, Writer, WsPath, fsops};
@@ -811,7 +811,7 @@ fn core_lock_cannot_be_deleted_or_renamed_while_held() {
     let env = TestEnv::new();
     let ws = workspace_ref(&env.make_legacy_workspace("plugin era"));
     fsops::ensure_dir(&ws.path.join(LEGACY_WORKSPACE_DIR)).unwrap();
-    let held = take_core_locks(&ws.path, &SystemProbe)
+    let held = take_core_locks(&ws.path, &SystemProbe, &PlacedSink::default())
         .expect("the locks open")
         .expect("both locks are free");
 
@@ -836,13 +836,17 @@ fn core_lock_cannot_be_deleted_or_renamed_while_held() {
     }
     // A second core opens both files and finds the lock held.
     assert!(
-        take_core_locks(&ws.path, &SystemProbe)
+        take_core_locks(&ws.path, &SystemProbe, &PlacedSink::default())
             .expect("the locks open")
             .is_none(),
         "a second core took the locks"
     );
     drop(held);
-    assert!(take_core_locks(&ws.path, &SystemProbe).unwrap().is_some());
+    assert!(
+        take_core_locks(&ws.path, &SystemProbe, &PlacedSink::default())
+            .unwrap()
+            .is_some()
+    );
 }
 
 /// Opens `path` the way another program can: with `DELETE` access and every share mode.
@@ -868,14 +872,18 @@ fn delete_access_held_elsewhere_makes_the_open_read_only() {
     let ws = workspace_ref(&env.make_legacy_workspace("plugin era"));
     fsops::ensure_dir(&ws.path.join(LEGACY_WORKSPACE_DIR)).unwrap();
     // Both lock files exist (an earlier open made them).
-    drop(take_core_locks(&ws.path, &SystemProbe).unwrap().unwrap());
+    drop(
+        take_core_locks(&ws.path, &SystemProbe, &PlacedSink::default())
+            .unwrap()
+            .unwrap(),
+    );
     let rt = runtime();
     let states = registry(&env.env);
     let (hub, _) = hub(&env.env, &states);
     for path in [core_lock(&ws), legacy_lock(&ws)] {
         let outside = open_with_delete_access(&path);
         assert!(
-            take_core_locks(&ws.path, &SystemProbe)
+            take_core_locks(&ws.path, &SystemProbe, &PlacedSink::default())
                 .unwrap_or_else(|e| panic!("{}: {e:?}", path.display()))
                 .is_none(),
             "{}",
@@ -889,7 +897,11 @@ fn delete_access_held_elsewhere_makes_the_open_read_only() {
         rt.block_on(hub.close(&ws.id));
         drop(outside);
     }
-    assert!(take_core_locks(&ws.path, &SystemProbe).unwrap().is_some());
+    assert!(
+        take_core_locks(&ws.path, &SystemProbe, &PlacedSink::default())
+            .unwrap()
+            .is_some()
+    );
 }
 
 /// The real probe, except that `identity` of `fail_at` is access denied (error 5).
@@ -926,13 +938,18 @@ fn unreadable_legacy_folder_makes_the_open_read_only() {
     let probe = FailingAt {
         fail_at: ws.path.join(LEGACY_WORKSPACE_DIR),
     };
-    let taken = take_core_locks(&ws.path, &probe).expect("not an open error");
+    let taken =
+        take_core_locks(&ws.path, &probe, &PlacedSink::default()).expect("not an open error");
     assert!(
         taken.is_none(),
         "an unreadable legacy folder gave read-write"
     );
     assert!(lock_is_free(&ws), "the new lock was kept");
-    assert!(take_core_locks(&ws.path, &SystemProbe).unwrap().is_some());
+    assert!(
+        take_core_locks(&ws.path, &SystemProbe, &PlacedSink::default())
+            .unwrap()
+            .is_some()
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

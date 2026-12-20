@@ -109,6 +109,9 @@ type SetCap = (String, Option<Money>, String);
 pub const TOPIC: &str = "caps";
 /// The fail point after a reservation is committed.
 pub const AFTER_RESERVE: &str = "caps.after_reserve";
+/// The fail point at the start of the suite scope's repair at start ([`Caps::repair`]), before
+/// it reads anything (plan DF Task 10: `cap.reservations_held`'s failure mode).
+pub const BEFORE_REPAIR: &str = "caps.before_repair";
 /// The alert levels, in percent of a cap (CORE-089).
 pub const ALERT_LEVELS: [u32; 3] = [50, 80, 100];
 
@@ -1122,8 +1125,15 @@ impl Caps {
     /// settled, kept or released.
     ///
     /// # Errors
-    /// `state.unavailable`.
+    /// `state.unavailable`; `store.io` from the `caps.before_repair` fail point.
     pub async fn repair(&self) -> Result<u32, ErrorBody> {
+        if let Err(e) = self.failpoints.hit(BEFORE_REPAIR) {
+            return Err(ErrorBody::new(
+                &codes::STORE_IO,
+                format!("{BEFORE_REPAIR}: {e}"),
+                "",
+            ));
+        }
         self.repair_scope(NO_WORKSPACE, &self.states.suite_db())
             .await
     }

@@ -10,6 +10,7 @@
 //! pulled, added while the core was stopped) is named when a reconcile or rebuild finds it new
 //! or changed (`Index::set_manifest_hook`). Sealed snapshots are never touched.
 
+use lil_protocol::codes;
 use lil_schema::Manifest;
 
 use super::paths::{Writer, WsPath};
@@ -53,6 +54,12 @@ impl Store {
                 Ok(Named::Busy) => done.busy.push(rel.clone()),
                 Err(e) => {
                     tracing::warn!(manifest = %rel, error = %e, "an old trust record's source can't be named; the next open tries again");
+                    let diagnostics = self.diagnostics();
+                    diagnostics.report(
+                        &codes::CORE_UPKEEP_FAILED,
+                        &format!("The source of an old trust record in a manifest can't be named; the next open tries again: {e}"),
+                        serde_json::json!({"manifest": rel.as_str()}),
+                    );
                     done.skipped.push(rel.clone());
                 }
             }

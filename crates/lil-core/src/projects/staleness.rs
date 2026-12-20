@@ -27,11 +27,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use lil_protocol::codes;
 use lil_schema::{
     AssetRef, LinkRef, Manifest, ManifestView, Reason, SCHEME, Status, StatusBy, StatusEvent,
     Version, change_status,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::redirects::REDIRECTS_YAML;
 use super::resolve::Resolver;
@@ -400,11 +401,23 @@ pub async fn stale_ref(
             .and_then(|v| v.content_hash),
         Err(e) => {
             tracing::warn!(project, asset_id, error = %e, "a stale asset's versions can't be read");
+            let diagnostics = store.diagnostics();
+            diagnostics.report(
+                &codes::STORE_FILE_UNUSABLE,
+                &format!("A stale asset's versions can't be read, so its reference carries no content hash: {e}"),
+                json!({"project": project, "asset_id": asset_id}),
+            );
             None
         }
     };
     if sha256.is_none() {
         tracing::warn!(project, asset_id, %version, "no folder for the approved version; its ref carries no content hash");
+        let diagnostics = store.diagnostics();
+        diagnostics.report(
+            &codes::STORE_FILE_UNUSABLE,
+            &format!("The approved version v{version} of an asset has no folder, so its reference carries no content hash."),
+            json!({"project": project, "asset_id": asset_id, "version": version.to_string()}),
+        );
     }
     AssetRef::Sealed {
         ws: ws_id.to_string(),

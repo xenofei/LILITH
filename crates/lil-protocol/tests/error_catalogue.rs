@@ -32,6 +32,9 @@ const CODES_FILE: &str = "crates/lil-protocol/src/codes.rs";
 const EXPLANATIONS_FILE: &str = "crates/lil-protocol/src/explanations.toml";
 /// This test, which names every code and so is no test that makes one.
 const THIS_TEST: &str = "crates/lil-protocol/tests/error_catalogue.rs";
+/// The failure-mode table (build check 3): each row's fault, forced in a real core, makes its
+/// code, so a row's `code` counts as a test that makes it.
+const FAILURE_MODES: &str = "crates/lil-core/tests/failure_modes.toml";
 /// Where the "Avoid" words of rule 4 are read from.
 const GLOSSARY: &str = "docs/GLOSSARY.md";
 
@@ -1201,12 +1204,37 @@ fn the_wording_rules_catch_what_they_forbid() {
     }
 }
 
+/// The codes of the failure-mode table's rows (`[[mode]] code = "…"`). Its own test checks
+/// the rest of each row.
+///
+/// # Errors
+/// Text that isn't TOML, or a `mode` that isn't an array of tables each with a string `code`.
+fn failure_mode_codes(text: &str) -> Result<BTreeSet<String>, String> {
+    let table: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    let Some(rows) = table.get("mode") else {
+        return Ok(BTreeSet::new());
+    };
+    let rows = rows.as_array().ok_or("`mode` is not an array of tables")?;
+    rows.iter()
+        .enumerate()
+        .map(|(i, row)| {
+            row.get("code")
+                .and_then(toml::Value::as_str)
+                .map(str::to_string)
+                .ok_or(format!("row {i}: no string `code`"))
+        })
+        .collect()
+}
+
 /// A code is made by a test when its string (`"store.busy"`, quotes included) or its constant
-/// (`STORE_BUSY`, as a whole identifier) appears in the workspace's test text ([`test_texts`]).
+/// (`STORE_BUSY`, as a whole identifier) appears in the workspace's test text ([`test_texts`]),
+/// or a row of the failure-mode table forces it ([`failure_mode_codes`]).
 #[test] // spec: QA-122
 fn every_code_is_made_by_a_test() {
     let constants = constants();
     let texts = test_texts();
+    let forced =
+        failure_mode_codes(&read(FAILURE_MODES)).unwrap_or_else(|e| panic!("{FAILURE_MODES}: {e}"));
     let unmade: Vec<&str> = codes::ALL
         .iter()
         .map(|s: &&CodeSpec| s.code)
@@ -1215,9 +1243,10 @@ fn every_code_is_made_by_a_test() {
                 .get(*code)
                 .unwrap_or_else(|| panic!("{code}: no constant in {CODES_FILE}"));
             let quoted = format!("\"{code}\"");
-            !texts
-                .iter()
-                .any(|(_, t)| t.contains(&quoted) || has_identifier(t, constant))
+            !forced.contains(*code)
+                && !texts
+                    .iter()
+                    .any(|(_, t)| t.contains(&quoted) || has_identifier(t, constant))
         })
         .collect();
     holds_to_its_row(CODES_FILE, &unmade, "that no test makes");
@@ -1279,6 +1308,19 @@ fn allow_rows_are_read_strictly() {
         codes_named("Task 8 store.busy; Task 13 check.git.repository, x."),
         BTreeSet::from(["store.busy".to_string(), "check.git.repository".to_string()])
     );
+}
+
+#[test]
+fn failure_mode_rows_name_their_codes() {
+    let text = "[[mode]]\ncode = \"a.b\"\nplace = \"process:x\"\nfail_point = \"p=io\"\n\n\
+                [[mode]]\ncode = \"c.d\"\nfixture = \"f\"\n";
+    assert_eq!(
+        failure_mode_codes(text).unwrap(),
+        BTreeSet::from(["a.b".to_string(), "c.d".to_string()])
+    );
+    assert!(failure_mode_codes("").unwrap().is_empty());
+    assert!(failure_mode_codes("[[mode]]\nplace = \"x:y\"\n").is_err());
+    assert!(failure_mode_codes("mode = 1\n").is_err());
 }
 
 #[test]

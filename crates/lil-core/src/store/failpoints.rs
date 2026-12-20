@@ -82,6 +82,9 @@ pub const NAMES: &[&str] = &[
     // before the YAML edit; and the same in `trash.restore`'s swap of such an entry (plan 4c,
     // Task 5; CORE-155).
     "collections.after_replace_payload",
+    // At the start of the suite scope's cap repair at start, before it reads anything (plan
+    // DF, Task 10: `cap.reservations_held`'s failure mode).
+    "caps.before_repair",
 ];
 
 /// The exit code of the `abort` action.
@@ -208,25 +211,34 @@ impl FailPoints {
     }
 
     /// The points `LIL_TEST_FAILPOINTS` arms, read through `var`, when [`armed`] holds for the
-    /// env's channel and this build; otherwise (and for a spec that doesn't parse, which is
-    /// logged) none.
-    pub fn from_env(env: &Env, var: &dyn Fn(&str) -> Option<String>) -> Arc<FailPoints> {
+    /// env's channel and this build; otherwise none.
+    ///
+    /// # Errors
+    /// A spec that doesn't parse, with why: the core doesn't start, so a test never runs
+    /// against fail points it didn't arm.
+    pub fn from_env(
+        env: &Env,
+        var: &dyn Fn(&str) -> Option<String>,
+    ) -> io::Result<Arc<FailPoints>> {
         if !armed(env.channel(), BUILD_CHANNEL) {
-            return FailPoints::none();
+            return Ok(FailPoints::none());
         }
         let Some(spec) = var(ENV_FAILPOINTS) else {
-            return FailPoints::none();
+            return Ok(FailPoints::none());
         };
         match FailPoints::parse(&spec) {
             Ok(points) => {
                 if !points.actions.is_empty() {
                     tracing::info!(spec = %spec, "fail points armed");
                 }
-                Arc::new(points)
+                Ok(Arc::new(points))
             }
             Err(why) => {
-                tracing::error!(spec = %spec, %why, "LIL_TEST_FAILPOINTS ignored");
-                FailPoints::none()
+                tracing::error!(answered = true, spec = %spec, %why, "LIL_TEST_FAILPOINTS doesn't parse");
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{ENV_FAILPOINTS} doesn't parse: {why}"),
+                ))
             }
         }
     }

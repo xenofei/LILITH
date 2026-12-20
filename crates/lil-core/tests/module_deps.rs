@@ -528,7 +528,9 @@ fn module_dependencies_are_acyclic_and_store_depends_on_no_consumer() {
     assert!(graph["confirm"].contains("tools"), "{graph:?}");
     // `diagnostics` is infrastructure too (P4a-R24): it reads the engines, the telemetry and
     // the jobs for the bundle and registers its own tools, so it uses `tools`; the dispatcher
-    // reaches it only through the `tools` error sink, and only the server names it.
+    // reaches it only through the `tools` error sink (recent errors), every other module only
+    // through the reporting route in `events` (findings, QA-106), and only the server names
+    // it.
     let users: Vec<&String> = graph
         .iter()
         .filter(|(m, uses)| m.as_str() != "diagnostics" && uses.contains("diagnostics"))
@@ -536,6 +538,28 @@ fn module_dependencies_are_acyclic_and_store_depends_on_no_consumer() {
         .collect();
     assert_eq!(users, ["server"], "{users:?} use diagnostics");
     assert!(graph["diagnostics"].contains("tools"), "{graph:?}");
+    // The reporting route (QA-106) lives on the event bus, which names no other module of the
+    // crate, so the store, the state databases and the transport, which sit below most
+    // modules, may report through it without a cycle and without naming `diagnostics`.
+    assert!(
+        graph["events"].is_empty(),
+        "events uses {:?}",
+        graph["events"]
+    );
+    for module in [
+        "store",
+        "state",
+        "transport",
+        "workspace",
+        "tools",
+        "confirm",
+        "desktop",
+    ] {
+        assert!(
+            graph[module].contains("events"),
+            "{module} reports through the route in events: {graph:?}"
+        );
+    }
     // The redaction sits below both of its users and names no module of the crate (PR #53).
     assert!(
         graph["redact"].is_empty(),

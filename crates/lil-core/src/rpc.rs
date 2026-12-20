@@ -132,7 +132,7 @@ use crate::confirm::{
     has_confirmation_capability,
 };
 use crate::desktop::{DesktopSettingsStore, unknown_category};
-use crate::events::EventBus;
+use crate::events::{DiagnosticsSink, EventBus};
 use crate::identity::{EngineSession, EngineTokens, TrustedDirs, resolve_caller};
 use crate::jobs::{Lane, PauseReason};
 use crate::lifecycle::{DrainReason, Lifecycle};
@@ -395,8 +395,9 @@ impl RpcRouter {
         );
         let (confirm, left) = (self.confirm.clone(), self.left.clone());
         tokio::spawn(async move {
+            // Not a finding: its prompts are cancelled at once, as when it exits.
             if let Err(e) = app.wait().await {
-                tracing::warn!(pid, error = %e, "cannot wait for an app to exit; its cap prompts are cancelled now");
+                tracing::info!(pid, error = %e, "cannot wait for an app to exit; its cap prompts are cancelled now");
             }
             let sessions = lock(&left).remove(&pid).map(|l| l.sessions);
             for (id, _) in sessions.unwrap_or_default() {
@@ -980,8 +981,8 @@ impl RpcRouter {
             // A panic there is this handler's panic (see `transport::conn`).
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
             Err(e) => {
-                tracing::warn!(conn_id = conn.conn_id, error = %e, trace_id, "core/hello stopped");
-                let error = hello_stopped(&e, trace_id);
+                tracing::warn!(answered = true, conn_id = conn.conn_id, error = %e, trace_id, "core/hello stopped");
+                let error: ErrorBody = hello_stopped(&e, trace_id);
                 return Some(self.hello_error(conn, id, error));
             }
         };
@@ -1276,8 +1277,9 @@ impl Identify {
 /// The client process. One that cannot be inspected is verified as nothing (an empty image),
 /// so every claim it makes resolves to `cli`.
 fn client_process(inspector: &dyn ProcessInspector, conn_id: u64, client_pid: u32) -> ProcessInfo {
+    // Not a finding: an unverified client is a `cli` caller, as the hello's answer says.
     inspector.inspect(client_pid).unwrap_or_else(|e| {
-        tracing::warn!(
+        tracing::info!(
             conn_id,
             client_pid,
             error = %e,
@@ -1335,6 +1337,10 @@ impl Router for RpcRouter {
         req: Request,
     ) -> Pin<Box<dyn Future<Output = Option<Response>> + Send + 'a>> {
         Box::pin(self.route(conn, req))
+    }
+
+    fn diagnostics_sink(&self) -> DiagnosticsSink {
+        self.events.diagnostics_sink()
     }
 
     fn panicked(&self, conn: &ConnCtx, id: Id) -> Response {

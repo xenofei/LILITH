@@ -43,7 +43,7 @@ use lil_protocol::codes::{
     TRASH_RESTORE_CONFLICT, TRASH_UNKNOWN, VERSION_EXISTS, WORKSPACE_READ_ONLY,
     YAML_UNSUPPORTED_EDIT,
 };
-use lil_protocol::{Detail, ErrorBody};
+use lil_protocol::{Detail, ErrorBody, codes};
 use lil_schema::paths::check_component;
 use lil_schema::{EditError, Manifest, YamlEdit, YamlEditError, sha256_hex};
 use serde_json::{Value, json};
@@ -53,6 +53,7 @@ use super::failpoints::FailPoints;
 use super::fsops;
 use super::git_gate::{GIT_WAIT, GitGate};
 use super::paths::{Writer, WsPath, instruction_on_disk, long_rel, reserved_on_disk, writable};
+use crate::events::PlacedSink;
 
 /// The first pause of a retry.
 pub const RETRY_FIRST: Duration = Duration::from_millis(10);
@@ -1105,6 +1106,9 @@ pub struct Store {
     pub(super) version_locks: Mutex<HashMap<String, Weak<PathLock>>>,
     /// Write step 2: writes wait while git works on the workspace (ARCH-083).
     git_gate: Arc<GitGate>,
+    /// Where the store reports a background failure: the core's reporting route, at the
+    /// workspace's place ([`Store::with_diagnostics`]); unrouted until then.
+    diagnostics: PlacedSink,
 }
 
 impl std::fmt::Debug for Store {
@@ -1141,8 +1145,31 @@ impl Store {
             live_handles: Mutex::new(HashSet::new()),
             version_locks: Mutex::new(HashMap::new()),
             git_gate: Arc::new(GitGate::new(&root)),
+            diagnostics: PlacedSink::default(),
             root,
         }
+    }
+
+    /// This store reporting its background failures to `diagnostics` (the core's route, at
+    /// `workspace:<workspace id>`). A `.git` file the git gate couldn't follow is reported
+    /// here, the first time a route is known.
+    #[must_use]
+    pub fn with_diagnostics(mut self, diagnostics: PlacedSink) -> Store {
+        self.diagnostics = diagnostics;
+        if let Some(problem) = self.git_gate.problem() {
+            tracing::warn!(workspace = %self.root.display(), problem, "git is watched at .git");
+            self.diagnostics.report(
+                &codes::STORE_FILE_UNUSABLE,
+                &format!("{problem}; git is watched at .git instead"),
+                json!({"file": ".git"}),
+            );
+        }
+        self
+    }
+
+    /// Where the store reports a background failure ([`Store::with_diagnostics`]).
+    pub fn diagnostics(&self) -> &PlacedSink {
+        &self.diagnostics
     }
 
     /// This store with `access`: a [`Access::ReadOnly`] store refuses every write
@@ -1400,9 +1427,21 @@ impl Store {
     async fn abandon(&self, rel: &WsPath, names: &Names) {
         if let Err(e) = self.remove(&names.temp).await {
             tracing::warn!(path = %rel, error = %e, "a temp file could not be removed");
+            let diagnostics = &self.diagnostics;
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                &format!("A temporary file of a failed write could not be removed; recovery removes it later: {e}"),
+                json!({"path": rel.as_str()}),
+            );
         }
         if let Err(e) = self.state.finish_pending(rel.as_str(), None).await {
             tracing::warn!(path = %rel, error = %e, "a pending row could not be cleared");
+            let diagnostics = &self.diagnostics;
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                &format!("The record of a write in progress could not be cleared; the next recovery clears it: {e}"),
+                json!({"path": rel.as_str()}),
+            );
         }
     }
 
@@ -1413,6 +1452,12 @@ impl Store {
     async fn stop(&self, rel: &WsPath, names: &Names, error: StoreError) -> StoreError {
         if let Err(e) = self.remove(&names.temp).await {
             tracing::warn!(path = %rel, error = %e, "a temp file could not be removed");
+            let diagnostics = &self.diagnostics;
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                &format!("A temporary file of a failed write could not be removed; recovery removes it later: {e}"),
+                json!({"path": rel.as_str()}),
+            );
         }
         tracing::info!(path = %rel, "a write stopped mid-swap; recovery resolves it");
         if !self.path_exists(&names.b1).await {
@@ -2099,6 +2144,12 @@ impl Store {
             .and_then(|t| Manifest::parse(t).ok())
         else {
             tracing::warn!(manifest = %manifest, "a manifest that doesn't parse; its locks aren't known");
+            let diagnostics = &self.diagnostics;
+            diagnostics.report(
+                &codes::MANIFEST_NEEDS_REPAIR,
+                "A manifest doesn't parse, so the files it locks aren't known.",
+                json!({"manifest": manifest.as_str()}),
+            );
             return Ok(());
         };
         let locks = m.view().locks;
@@ -2500,6 +2551,12 @@ impl Store {
                             tracing::info!(path = %rel, kept = %kept, "an outside file took the target name; the old content was set aside");
                             if let Err(e) = self.state.finish_pending(rel.as_str(), None).await {
                                 tracing::warn!(path = %rel, error = %e, "a pending row could not be cleared");
+                                let diagnostics = &self.diagnostics;
+                                diagnostics.report(
+                                    &codes::CORE_UPKEEP_FAILED,
+                                    &format!("The record of a write in progress could not be cleared; the next recovery clears it: {e}"),
+                                    json!({"path": rel.as_str()}),
+                                );
                             }
                             StoreError::HashConflict {
                                 path: rel.clone(),
@@ -2704,6 +2761,12 @@ impl Store {
         };
         if let Err(e) = self.state.finish_pending(rel.as_str(), None).await {
             tracing::warn!(path = %rel, error = %e, "a pending row could not be cleared");
+            let diagnostics = &self.diagnostics;
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                &format!("The record of a write in progress could not be cleared; the next recovery clears it: {e}"),
+                json!({"path": rel.as_str()}),
+            );
         }
         StoreError::HashConflict {
             path: rel.clone(),

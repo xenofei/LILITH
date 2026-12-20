@@ -88,7 +88,7 @@ use lil_protocol::{
 };
 use serde_json::{Value, json};
 
-use crate::events::EventBus;
+use crate::events::{CORE_PROCESS, EventBus, PlaceComponent, PlacedSink};
 use crate::lifecycle::IdleBlocker;
 use crate::meter::Caps;
 use crate::session::Session;
@@ -429,6 +429,10 @@ pub struct Confirm {
     /// When this core's confirmations started (Unix seconds, the core's clock): an app's
     /// pending confirmation made before it belongs to an earlier core run (re-check RL-1).
     started_utc: i64,
+    /// The workspaces (their ids; the suite's is [`NO_WORKSPACE`]) whose sweep failed and
+    /// hasn't since marked every due confirmation, kept only while open. The sweep runs every
+    /// second, so only each workspace's first failure after a success is reported.
+    sweep_failing: Mutex<HashSet<String>>,
 }
 
 impl std::fmt::Debug for Confirm {
@@ -475,6 +479,7 @@ impl Confirm {
             ended: Mutex::new(Ended::default()),
             caps: std::sync::OnceLock::new(),
             end_waiters: Mutex::new(HashMap::new()),
+            sweep_failing: Mutex::new(HashSet::new()),
         })
     }
 
@@ -516,6 +521,14 @@ impl Confirm {
             .await
             .unwrap_or_else(|e| {
                 tracing::error!(error = %e, "reading the notification path failed");
+                let sink = self.events.diagnostics_sink();
+                sink.report(
+                    &codes::CORE_BUG,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    &format!("Reading whether a notification can reach you failed: {e}"),
+                    serde_json::Value::Null,
+                );
                 false
             })
     }
@@ -678,6 +691,16 @@ impl Confirm {
         };
         lock(&self.end_waiters).remove(id);
         ended
+    }
+
+    /// The reporting route at the place of the workspace `id` (`"none"`: the core's own).
+    fn placed(&self, workspace: &str) -> PlacedSink {
+        let sink = self.events.diagnostics_sink();
+        if workspace == NO_WORKSPACE {
+            sink.at(PlaceComponent::Process, CORE_PROCESS)
+        } else {
+            sink.at(PlaceComponent::Workspace, workspace)
+        }
     }
 
     /// The database of the workspace `id` (`"none"`: the suite one), if it is open.
@@ -930,10 +953,11 @@ impl Confirm {
         let trace_id = self.ids.id("t");
         let fail = |spec: &CodeSpec, message: String| ErrorBody::new(spec, message, &trace_id);
         let state_error = |e: &StateError| {
-            tracing::error!(error = %e, "state.db failed while answering a confirmation");
-            fail(
+            tracing::error!(answered = true, error = %e, "state.db failed while answering a confirmation");
+            ErrorBody::new(
                 &codes::STATE_UNAVAILABLE,
-                "The core's state database is not available; answer again.".into(),
+                "The core's state database is not available; answer again.",
+                &trace_id,
             )
         };
         if !can_answer(by) {
@@ -1171,13 +1195,21 @@ impl Confirm {
                 Ok(None) => {}
                 Err(e) => {
                     self.end_failed(&id);
-                    tracing::warn!(confirmation = %id, error = %e, "an app's confirmation could not be cancelled")
+                    tracing::warn!(confirmation = %id, error = %e, "an app's confirmation could not be cancelled");
+                    let diagnostics = self.placed(&workspace);
+                    diagnostics.report(
+                        &codes::CORE_UPKEEP_FAILED,
+                        &format!("A confirmation of an app that closed could not be marked as cancelled; it is marked when a retry or a list finds it: {e}"),
+                        serde_json::json!({"confirmation": id}),
+                    );
                 }
             }
         }
     }
 
-    /// Marks the pending confirmations this core knows of whose time has passed as expired.
+    /// Marks the pending confirmations this core knows of whose time has passed as expired. A
+    /// workspace's failure is reported only when it is its first since a sweep marked every
+    /// due one of that workspace.
     pub async fn sweep(&self) {
         let now = self.now();
         let due: Vec<(String, String)> = self
@@ -1186,16 +1218,43 @@ impl Confirm {
             .filter(|(_, t)| t.expires_utc <= now)
             .map(|(id, t)| (id.clone(), t.workspace.clone()))
             .collect();
+        let mut marked = HashSet::new();
+        // Each workspace's first failure of this sweep: the confirmation and the error.
+        let mut failed: HashMap<String, (String, String)> = HashMap::new();
         for (id, workspace) in due {
             match self.db_of(&workspace) {
-                Some(db) => {
-                    if let Err(e) = self.expire(&db, &id).await {
-                        tracing::warn!(confirmation = %id, error = %e, "an expired confirmation could not be marked");
+                Some(db) => match self.expire(&db, &id).await {
+                    Ok(()) => {
+                        marked.insert(workspace);
                     }
-                }
+                    Err(e) => {
+                        tracing::debug!(confirmation = %id, error = %e, "an expired confirmation could not be marked");
+                        failed.entry(workspace).or_insert((id, e.to_string()));
+                    }
+                },
                 // Its workspace closed: the row is marked when a retry or a list finds it.
                 None => self.untrack(&id),
             }
+        }
+        let report = {
+            let mut failing = lock(&self.sweep_failing);
+            let failed_in: HashSet<String> = failed.keys().cloned().collect();
+            let (report, next) =
+                sweep_transition(&failing, &marked, &failed_in, &|w| self.db_of(w).is_some());
+            *failing = next;
+            report
+        };
+        for workspace in report {
+            let Some((id, e)) = failed.remove(&workspace) else {
+                continue;
+            };
+            tracing::warn!(confirmation = %id, error = %e, "an expired confirmation could not be marked");
+            let diagnostics = self.placed(&workspace);
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                &format!("A confirmation whose time passed could not be marked as expired; it is marked when a retry or a list finds it: {e}"),
+                serde_json::json!({"confirmation": id}),
+            );
         }
     }
 
@@ -1368,6 +1427,28 @@ fn raise_params(to: &RaiseTo) -> Option<CapsSetParams> {
             }
         }
     })
+}
+
+/// One expiry sweep's step of the per-workspace failure latch: given the workspaces whose
+/// sweep is `failing` (failed and hasn't since succeeded), those where this sweep `marked` a
+/// due confirmation, and those where it `failed` to mark one, returns the workspaces whose
+/// failure is reported now (the ones not already failing, sorted) and the new failing set. A
+/// workspace leaves the set when this sweep marked one of its confirmations and none failed,
+/// or when it is no longer `open` (it closed, so its confirmations are no longer swept).
+fn sweep_transition(
+    failing: &HashSet<String>,
+    marked: &HashSet<String>,
+    failed: &HashSet<String>,
+    open: &dyn Fn(&str) -> bool,
+) -> (Vec<String>, HashSet<String>) {
+    let mut report: Vec<String> = failed.difference(failing).cloned().collect();
+    report.sort();
+    let next = failing
+        .union(failed)
+        .filter(|w| (failed.contains(*w) || !marked.contains(*w)) && open(w))
+        .cloned()
+        .collect();
+    (report, next)
 }
 
 #[cfg(test)]
@@ -1640,5 +1721,47 @@ mod tests {
         c.end_failed("cf_3");
         assert!(c.track(&row("cf_3")), "still pending");
         assert!(same_token("ab", "ab") && !same_token("ab", "ac") && !same_token("ab", "abc"));
+    }
+
+    /// The expiry sweep's latch is kept per workspace: one workspace that keeps failing
+    /// doesn't hide another's first failure, and a clean sweep that marked something lets a
+    /// workspace report again.
+    #[test] // spec: QA-106
+    fn the_sweep_reports_each_workspaces_first_failure_after_a_success() {
+        let set =
+            |ws: &[&str]| -> HashSet<String> { ws.iter().map(|w| (*w).to_string()).collect() };
+        let none = set(&[]);
+        let all_open = |_: &str| true;
+        let failing = none.clone();
+
+        // A fails twice: reported the first time only.
+        let (report, failing) = sweep_transition(&failing, &none, &set(&["A"]), &all_open);
+        assert_eq!(report, ["A"]);
+        let (report, failing) = sweep_transition(&failing, &none, &set(&["A"]), &all_open);
+        assert!(report.is_empty(), "{report:?}");
+
+        // B then fails while A still does: B is reported, A isn't again.
+        let (report, failing) = sweep_transition(&failing, &none, &set(&["A", "B"]), &all_open);
+        assert_eq!(report, ["B"]);
+        assert_eq!(failing, set(&["A", "B"]));
+
+        // A has a clean sweep that marked something: it leaves the set; B stays.
+        let (report, failing) = sweep_transition(&failing, &set(&["A"]), &none, &all_open);
+        assert!(report.is_empty(), "{report:?}");
+        assert_eq!(failing, set(&["B"]));
+
+        // A sweep that marked one of B's but failed another keeps B in the set.
+        let (_, failing) = sweep_transition(&failing, &set(&["B"]), &set(&["B"]), &all_open);
+        assert_eq!(failing, set(&["B"]));
+
+        // A fails again: reported again.
+        let (report, failing) = sweep_transition(&failing, &none, &set(&["A"]), &all_open);
+        assert_eq!(report, ["A"]);
+        assert_eq!(failing, set(&["A", "B"]));
+
+        // B closes while failing: the next sweep drops it, and A stays.
+        let (report, failing) = sweep_transition(&failing, &none, &none, &|w| w != "B");
+        assert!(report.is_empty(), "{report:?}");
+        assert_eq!(failing, set(&["A"]));
     }
 }

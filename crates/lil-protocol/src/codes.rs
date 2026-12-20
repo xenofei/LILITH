@@ -386,6 +386,29 @@ pub const INBOX_WATCH_FAILED: CodeSpec = spec("inbox.watch_failed", C::Transient
 pub const USAGE_PENDING: CodeSpec = spec("usage.pending", C::Transient, R::Never, false);
 /// Background failure (QA-106): a thumbnail can't be made.
 pub const THUMBS_FAILED: CodeSpec = spec("thumbs.failed", C::Transient, R::Never, false);
+/// Background failure (QA-106): some of the suite's own upkeep, done on its own, didn't
+/// finish (tidying leftover files, keeping copies, saving or recovering its bookkeeping,
+/// re-checking the index); it tries again later.
+pub const CORE_UPKEEP_FAILED: CodeSpec = spec("core.upkeep_failed", C::Transient, R::Never, false);
+/// Background failure (QA-106): a file the suite reads on its own can't be read, doesn't
+/// parse, is missing or doesn't match its record, so it was skipped or its defaults used.
+pub const STORE_FILE_UNUSABLE: CodeSpec =
+    spec("store.file_unusable", C::UserFixable, R::Never, false);
+/// Background failure (QA-106): a restored file of a sealed version folder couldn't be made
+/// read-only again, or doesn't match the hash its manifest records, so it is unprotected.
+pub const STORE_SEAL_FAILED: CodeSpec = spec("store.seal_failed", C::UserFixable, R::Never, false);
+/// Background failure (QA-106): the spending reserved for calls or jobs of an earlier core run
+/// couldn't be settled at start, so it counts against the caps until the core starts again.
+pub const CAP_RESERVATIONS_HELD: CodeSpec =
+    spec("cap.reservations_held", C::Transient, R::Never, false);
+/// Background failure (QA-106): the PC refused keep-awake's power request while it says the
+/// request is available, so it may sleep during a GPU-heavy job.
+pub const DESKTOP_KEEP_AWAKE_FAILED: CodeSpec = spec(
+    "desktop.keep_awake_failed",
+    C::ExternalDown,
+    R::Never,
+    false,
+);
 /// Background failure (QA-106): a process wrote its `log_capped` line today (ARCH-117).
 pub const LOG_CAPPED: CodeSpec = spec("log.capped", C::Transient, R::Never, false);
 /// Background failure (QA-106): an engine exited when the suite didn't stop it (QA-109).
@@ -565,6 +588,11 @@ pub const ALL: &[&CodeSpec] = &[
     &INBOX_WATCH_FAILED,
     &USAGE_PENDING,
     &THUMBS_FAILED,
+    &CORE_UPKEEP_FAILED,
+    &STORE_FILE_UNUSABLE,
+    &STORE_SEAL_FAILED,
+    &CAP_RESERVATIONS_HELD,
+    &DESKTOP_KEEP_AWAKE_FAILED,
     &LOG_CAPPED,
     &ENGINE_EXITED,
     &DISK_FILLING,
@@ -849,6 +877,16 @@ mod tests {
         ("inbox.watch_failed", C::Transient, R::Never, false),
         ("usage.pending", C::Transient, R::Never, false),
         ("thumbs.failed", C::Transient, R::Never, false),
+        ("core.upkeep_failed", C::Transient, R::Never, false),
+        ("store.file_unusable", C::UserFixable, R::Never, false),
+        ("store.seal_failed", C::UserFixable, R::Never, false),
+        ("cap.reservations_held", C::Transient, R::Never, false),
+        (
+            "desktop.keep_awake_failed",
+            C::ExternalDown,
+            R::Never,
+            false,
+        ),
         ("log.capped", C::Transient, R::Never, false),
         ("engine.exited", C::ExternalDown, R::Never, false),
         ("disk.filling", C::UserFixable, R::Never, false),
@@ -917,7 +955,7 @@ mod tests {
 
     #[test] // spec: QA-003, QA-004, QA-005
     fn code_specs_follow_the_table() {
-        assert_eq!(TABLE.len(), 124);
+        assert_eq!(TABLE.len(), 129);
         assert_eq!(ALL.len(), TABLE.len());
         for (spec, (code, category, retry, provisional)) in ALL.iter().zip(TABLE) {
             assert_eq!(spec.code, *code);

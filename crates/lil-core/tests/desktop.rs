@@ -16,7 +16,7 @@ use lil_core::desktop::{
     DesktopSettingsStore, DesktopWatch, POLL_EVERY, RELEASE_RETRY_EVERY, start_autopause,
     start_keep_awake,
 };
-use lil_core::events::EventBus;
+use lil_core::events::{DiagnosticsSink, EventBus, PlaceComponent, Reporter};
 use lil_core::jobs::{
     JobCaller, JobCtx, JobDone, JobFailure, JobFuture, JobHandler, JobId, JobOrigin, JobSpec,
     JobStatus, Jobs, Lane, PauseReason, Priority, SubmittedSlot,
@@ -29,8 +29,8 @@ use lil_platform::desktop_fake::FakeDesktop;
 use lil_platform::fs::SystemProbe;
 use lil_platform::session_end::PowerEvent;
 use lil_platform::{Clock, IdSource};
-use lil_protocol::CallerKind;
 use lil_protocol::app::{DesktopSetParams, HandlersWire, ShortcutWire, ToastsWire};
+use lil_protocol::{CallerKind, CodeSpec};
 use lil_testkit::{FakeClock, SeqIds, TestEnv};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
@@ -449,7 +449,12 @@ async fn autopause_never_interrupts_the_executing_prompt() {
 #[tokio::test(start_paused = true)] // spec: ARCH-127
 async fn keep_awake_is_held_only_while_a_gpu_heavy_job_runs() {
     let fx = Fx::new(None).await;
-    let _awake = start_keep_awake(fx.fake.clone(), fx.jobs.clone(), fx.store.current());
+    let _awake = start_keep_awake(
+        fx.fake.clone(),
+        fx.jobs.clone(),
+        fx.store.current(),
+        DiagnosticsSink::unrouted(),
+    );
     settle().await;
     assert!(!fx.fake.power_held(), "nothing runs");
 
@@ -475,7 +480,12 @@ async fn keep_awake_is_held_only_while_a_gpu_heavy_job_runs() {
 #[tokio::test(start_paused = true)] // spec: ARCH-127
 async fn keep_awake_off_releases_at_once() {
     let fx = Fx::new(None).await;
-    let _awake = start_keep_awake(fx.fake.clone(), fx.jobs.clone(), fx.store.current());
+    let _awake = start_keep_awake(
+        fx.fake.clone(),
+        fx.jobs.clone(),
+        fx.store.current(),
+        DiagnosticsSink::unrouted(),
+    );
     let gpu = fx.submit(Lane::GpuHeavy).await;
     fx.until_job(&gpu, running).await;
     settle().await;
@@ -501,7 +511,12 @@ async fn keep_awake_unavailable_is_reported() {
     assert!(got.keep_awake_gpu, "the setting itself stays on");
 
     // A job still runs; nothing is held, and nothing breaks.
-    let _awake = start_keep_awake(fx.fake.clone(), fx.jobs.clone(), fx.store.current());
+    let _awake = start_keep_awake(
+        fx.fake.clone(),
+        fx.jobs.clone(),
+        fx.store.current(),
+        DiagnosticsSink::unrouted(),
+    );
     let gpu = fx.submit(Lane::GpuHeavy).await;
     fx.until_job(&gpu, running).await;
     settle().await;
@@ -513,12 +528,92 @@ async fn keep_awake_unavailable_is_reported() {
     );
 }
 
+/// Every report the route handed over: `(code, place)`.
+#[derive(Default)]
+struct Reports(Mutex<Vec<(String, String)>>);
+
+impl Reporter for Reports {
+    fn report(
+        &self,
+        code: &CodeSpec,
+        component: PlaceComponent,
+        subject: &str,
+        _message: &str,
+        _data: Value,
+    ) {
+        self.0.lock().unwrap().push((
+            code.code.to_string(),
+            format!("{}:{subject}", component.as_str()),
+        ));
+    }
+}
+
+/// A hold refused while the PC says the request is available is reported once per refusal
+/// streak; a PC where it isn't available reports nothing (`desktop.get` says so).
+#[tokio::test(start_paused = true)] // spec: ARCH-127, QA-106
+async fn a_refused_hold_while_available_is_reported_once() {
+    let fx = Fx::new(None).await;
+    let reports = Arc::new(Reports::default());
+    let bus = EventBus::new(FakeClock::new());
+    let route = bus.diagnostics_sink();
+    bus.set_reporter(&(reports.clone() as Arc<dyn Reporter>));
+    let _awake = start_keep_awake(fx.fake.clone(), fx.jobs.clone(), fx.store.current(), route);
+    fx.fake.set_power_refused(true);
+    assert!(fx.store.get(true).await.keep_awake_available);
+    let first = fx.submit(Lane::GpuHeavy).await;
+    fx.until_job(&first, running).await;
+    settle().await;
+    assert!(!fx.fake.power_held());
+    fx.handler.open(&first);
+    fx.until_job(&first, finished).await;
+    let second = fx.submit(Lane::GpuHeavy).await;
+    fx.until_job(&second, running).await;
+    settle().await;
+    assert_eq!(
+        *reports.0.lock().unwrap(),
+        [(
+            "desktop.keep_awake_failed".to_string(),
+            "process:lil-core".to_string()
+        )],
+        "one report for the streak"
+    );
+    fx.handler.open(&second);
+    fx.until_job(&second, finished).await;
+
+    // A hold that works ends the streak; then a PC where the request isn't available is
+    // logged only.
+    fx.fake.set_power_refused(false);
+    let third = fx.submit(Lane::GpuHeavy).await;
+    fx.until_job(&third, running).await;
+    settle().await;
+    assert!(fx.fake.power_held());
+    fx.handler.open(&third);
+    fx.until_job(&third, finished).await;
+    settle().await;
+    fx.fake.set_power_available(false);
+    let fourth = fx.submit(Lane::GpuHeavy).await;
+    fx.until_job(&fourth, running).await;
+    settle().await;
+    assert_eq!(
+        reports.0.lock().unwrap().len(),
+        1,
+        "not available: logged only"
+    );
+    fx.handler.open(&fourth);
+    fx.until_job(&fourth, finished).await;
+}
+
 /// Dropping keep-awake (the core's shutdown) releases a held request, and nothing holds it
 /// afterwards.
 #[tokio::test(start_paused = true)] // spec: ARCH-127
 async fn dropping_keep_awake_releases_the_request() {
     let fx = Fx::new(None).await;
-    let awake = start_keep_awake(fx.fake.clone(), fx.jobs.clone(), fx.store.current());
+    let awake = start_keep_awake(
+        fx.fake.clone(),
+        fx.jobs.clone(),
+        fx.store.current(),
+        DiagnosticsSink::unrouted(),
+    );
     let gpu = fx.submit(Lane::GpuHeavy).await;
     fx.until_job(&gpu, running).await;
     settle().await;
@@ -540,7 +635,12 @@ async fn dropping_keep_awake_releases_the_request() {
 #[tokio::test(start_paused = true)] // spec: ARCH-127
 async fn a_failed_release_is_tried_again() {
     let fx = Fx::new(None).await;
-    let _awake = start_keep_awake(fx.fake.clone(), fx.jobs.clone(), fx.store.current());
+    let _awake = start_keep_awake(
+        fx.fake.clone(),
+        fx.jobs.clone(),
+        fx.store.current(),
+        DiagnosticsSink::unrouted(),
+    );
     let gpu = fx.submit(Lane::GpuHeavy).await;
     fx.until_job(&gpu, running).await;
     settle().await;
