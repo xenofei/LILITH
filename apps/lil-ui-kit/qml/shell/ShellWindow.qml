@@ -539,7 +539,13 @@ Window {
 
     QuitAsk {
         id: quitAsk
-        onBack: root.openPanelOn("backups", "showSheet", "", true)
+        // Back to what holds the quit: the add's confirmation while it waits, else the panel.
+        onBack: {
+            if (quitAsk.form === "confirmation")
+                root.openPanelOn("confirmations", "showConfirmation", quitAsk.panel.awaitedConfirmation, true)
+            else
+                root.openPanelOn("backups", "showSheet", "", true)
+        }
         onQuit: {
             root._quitAnyway = true
             root.close()

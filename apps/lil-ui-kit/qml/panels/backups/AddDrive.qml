@@ -9,6 +9,11 @@
 // call stays open until it is answered. Its answer goes to `added(destination, sheetText)`: the
 // recovery sheet's text when this call made the password, else "". The answer is read once in the
 // handler and kept nowhere here. A refusal, a denial and an expiry are said in the core's words.
+//
+// While the add is out a line says so: "Waiting for your answer in Confirmations." while its
+// confirmation is pending (from the call's `pending` until the `confirmations` topic says that
+// confirmation was answered, expired or cancelled), else "Adding <name>…" (the name typed, else
+// the drive's volume label, else "Unnamed drive").
 pragma ComponentBehavior: Bound
 import QtQuick
 import Lilith.UiKit
@@ -32,6 +37,14 @@ Column {
     // The add that is out.
     property var _call: null
     readonly property bool adding: _call !== null
+    // The name the add that is out shows, as shown text.
+    property string addingName: ""
+    // The confirmation the add that is out waits for, "" for none (or once it was answered).
+    property string awaitedConfirmation: ""
+    property var _confirmations: null
+    readonly property string addingText: !adding ? ""
+                                         : awaitedConfirmation !== "" ? "Waiting for your answer in Confirmations."
+                                         : "Adding " + addingName + "\u2026"
     // The last add's refusal, in the core's words.
     property string problem: ""
 
@@ -42,6 +55,7 @@ Column {
     readonly property alias lookAgainButton: lookAgainButton
     readonly property alias backButton: backButton
     readonly property alias problemText: problemText
+    readonly property alias addingLine: addingLine
 
     spacing: Theme.spacing
 
@@ -78,22 +92,52 @@ Column {
         const args = {kind: "drive", volume_guid: picked}
         if (nameField.text.trim() !== "")
             args.label = nameField.text
+        const drive = candidates.find(c => c.volume_guid === picked)
+        addingName = args.label ? Words.shown(core, args.label, 64)
+                   : drive && drive.label ? Words.shown(core, drive.label, 64) : "Unnamed drive"
         _call = CoreCall.call(core, "backup.destination_add", args, {
             owner: root,
             pending: p => {
-                if (p && typeof p.confirmation_id === "string")
+                if (p && typeof p.confirmation_id === "string") {
+                    root.awaitConfirmation(p.confirmation_id)
                     root.confirmationAsked(p.confirmation_id)
+                }
             },
             ok: r => {
-                root._call = null
+                root.addEnded()
                 const s = r.structured || {}
                 root.added(s.destination || null, s.recovery_sheet ? String(s.recovery_sheet.text) : "")
             },
             error: e => {
-                root._call = null
+                root.addEnded()
                 root.problem = Words.shown(root.core, e && e.message ? e.message : "The core didn't answer.", 400)
             }
         })
+    }
+
+    // Follows the `confirmations` topic until confirmation `id` is answered, expires or is cancelled.
+    function awaitConfirmation(id) {
+        awaitedConfirmation = id
+        if (!_confirmations)
+            _confirmations = CoreCall.subscribe(core, "confirmations", root, (kind, seq, data) => {
+                const c = kind === "event" && data ? data.confirmation : null
+                if (c && c.id === root.awaitedConfirmation && data.kind !== "pending")
+                    root.endWait()
+            })
+    }
+
+    function endWait() {
+        awaitedConfirmation = ""
+        if (_confirmations) {
+            _confirmations.unsubscribe()
+            _confirmations = null
+        }
+    }
+
+    function addEnded() {
+        endWait()
+        _call = null
+        addingName = ""
     }
 
     Text {
@@ -214,6 +258,19 @@ Column {
         width: Math.min(parent.width, 360)
         label: "Name"
         maximumLength: 64
+    }
+
+    Text {
+        id: addingLine
+        width: parent.width
+        visible: root.adding
+        text: root.addingText
+        textFormat: Text.PlainText
+        color: Theme.text
+        font.pixelSize: Theme.fontSize
+        wrapMode: Text.Wrap
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
     }
 
     Text {

@@ -57,6 +57,10 @@ Rectangle {
     // A drive is still being added: if the add makes the password, its recovery sheet comes when it
     // answers (the panel can't tell whether it will, so any add counts).
     readonly property bool sheetAwaited: addDrive.adding
+    // The confirmation the add that is out still waits for, "" for none.
+    readonly property string awaitedConfirmation: addDrive.awaitedConfirmation
+    // The status lists a destination: a password was made before (the shell's quit ask words).
+    readonly property bool hasDestination: destinations.length > 0
     // A recovery sheet is open and "I have stored this" isn't checked, or may yet come: the shell
     // holds the main window's close and asks first (ShellWindow.holdsClose). It carries no secret.
     readonly property bool sheetPending: (!!sheetLoader.item && !sheetLoader.item.stored) || sheetAwaited
