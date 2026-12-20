@@ -735,14 +735,26 @@ impl Inner {
         // Finish the idempotency row: `ok` and `pending_confirmation` are stored, an error
         // releases the key (except the one above). A row that can't be finished after the
         // tool ran stays `running`: the tool must not run again for this key.
-        match claim {
-            None => outcome,
+        let finished = self.reg.meta(&p.name).finished.clone();
+        let ran_ok = match &outcome {
+            Outcome::Ok(output) if finished.is_some() => Some(output.clone()),
+            _ => None,
+        };
+        let (answer, saved) = match claim {
+            None => (outcome, true),
             Some(claim) => match claim.finish(keep.then(|| (encoded, self.now_secs()))).await {
-                Ok(()) => outcome,
-                Err(e) if keep => ran_but_not_saved(&e, &p.name, trace_id),
-                Err(e) => state_unavailable(&e, trace_id),
+                Ok(()) => (outcome, true),
+                Err(e) if keep => (ran_but_not_saved(&e, &p.name, trace_id), false),
+                Err(e) => (state_unavailable(&e, trace_id), true),
             },
+        };
+        // The tool's own last word ([`ToolMeta::finished`]).
+        if let Some(finished) = finished
+            && let Some(replaced) = finished(ran_ok, saved, trace_id.to_string()).await
+        {
+            return replaced;
         }
+        answer
     }
 
     /// Stage 1's workspace part: `None` without a session workspace; `workspace.unsupported`

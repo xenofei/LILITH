@@ -1180,6 +1180,7 @@ pub fn register_test_tools(reg: &mut Registry, gates: Arc<TestGates>, states: Ar
                 Box::pin(std::future::ready(facts))
             })),
             stored: None,
+            finished: None,
         },
     );
 

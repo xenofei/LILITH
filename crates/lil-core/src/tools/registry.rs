@@ -12,7 +12,8 @@ use std::sync::{Arc, OnceLock};
 
 use lil_protocol::app::{ConfirmFacts, Touch, TouchAccess};
 use lil_protocol::{
-    CallerKind, EffectClass, ErrorBody, MAX_DESCRIPTION_CHARS, ToolDescriptor, ToolOutput, codes,
+    CallerKind, EffectClass, ErrorBody, MAX_DESCRIPTION_CHARS, Outcome, ToolDescriptor, ToolOutput,
+    codes,
 };
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
@@ -405,6 +406,19 @@ where
 /// caller gets once ([`ToolMeta::stored`]).
 pub type StoredFn = fn(&ToolOutput) -> ToolOutput;
 
+/// What runs after a tool's call once the dispatcher has tried to store its outcome
+/// ([`ToolMeta::finished`]): its `ok` answer if it had one, whether its idempotency row was
+/// finished, and the call's trace id. `Some` replaces what the caller gets.
+pub type FinishedFn = Arc<
+    dyn Fn(
+            Option<ToolOutput>,
+            bool,
+            String,
+        ) -> Pin<Box<dyn Future<Output = Option<Outcome<ToolOutput>>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// What the core keeps beside a tool's descriptor and never puts on the wire (P4b-R33): its
 /// confirmation policy, the paths its calls touch, its facts function, and what its stored
 /// outcome keeps. The default: `AgentsOnly`, no touches, no facts, the answer stored as given.
@@ -418,6 +432,12 @@ pub struct ToolMeta {
     /// whole answer once (Appendix L: `backup.destination_add`'s recovery sheet is stored as
     /// `null`). `None`: the answer is stored as given.
     pub stored: Option<StoredFn>,
+    /// Runs after every call of the tool that got as far as running it, once its idempotency
+    /// row is finished (`true`, also for a call with no key or an error that released it) or
+    /// couldn't be (`false`: `state.unavailable` with `data.ran`). Its `Some` replaces the
+    /// answer: `backup.destination_add` undoes an add whose recovery sheet would otherwise
+    /// never be seen (Appendix L).
+    pub finished: Option<FinishedFn>,
 }
 
 impl std::fmt::Debug for ToolMeta {
@@ -427,6 +447,7 @@ impl std::fmt::Debug for ToolMeta {
             .field("touches", &self.touches)
             .field("facts", &self.facts.is_some())
             .field("stored", &self.stored.is_some())
+            .field("finished", &self.finished.is_some())
             .finish()
     }
 }
@@ -437,6 +458,7 @@ static DEFAULT_META: ToolMeta = ToolMeta {
     touches: Vec::new(),
     facts: None,
     stored: None,
+    finished: None,
 };
 
 /// Every tool the core serves, by name.
@@ -512,6 +534,7 @@ impl Registry {
             || !meta.touches.is_empty()
             || meta.facts.is_some()
             || meta.stored.is_some()
+            || meta.finished.is_some()
         {
             self.metas.insert(name.clone(), meta);
         }

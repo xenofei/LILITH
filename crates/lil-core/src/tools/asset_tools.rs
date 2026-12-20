@@ -3536,6 +3536,7 @@ fn trash_meta(services: &AssetServices) -> ToolMeta {
             Box::pin(async move { trash_facts(&services, i).await })
         })),
         stored: None,
+        finished: None,
     }
 }
 

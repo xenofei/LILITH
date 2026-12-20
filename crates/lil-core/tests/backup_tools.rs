@@ -1148,3 +1148,102 @@ fn a_run_holds_the_lock_until_it_ends_or_is_cancelled() {
     drop(app);
     fx.stop();
 }
+
+/// Makes every state database refuse to finish the idempotency row of `key`, as a full disk or
+/// a failing database would: the call runs, and its answer can't be stored.
+fn refuse_to_store(env: &TestEnv, key: &str) {
+    let mut files = Vec::new();
+    files_under(env.root(), &mut files);
+    let mut armed = 0;
+    for (path, _) in files.iter().filter(|(p, _)| p.ends_with("state.db")) {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.busy_timeout(DEADLINE).unwrap();
+        let has_table: bool = db
+            .query_row(
+                "SELECT count(*) > 0 FROM sqlite_master WHERE name = 'idempotency'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if has_table {
+            db.execute_batch(&format!(
+                "CREATE TRIGGER \"refuse {key}\" BEFORE UPDATE ON idempotency \
+                 WHEN NEW.key = '{key}' AND NEW.state = 'done' \
+                 BEGIN SELECT RAISE(ABORT, 'the test refuses to store this outcome'); END;"
+            ))
+            .unwrap();
+            armed += 1;
+        }
+    }
+    assert!(armed > 0, "no state database to arm");
+}
+
+/// An add that made the password, whose answer can't be stored, would leave a password whose
+/// recovery sheet nobody saw: it is undone (no record, no folder, no entry) and the caller is
+/// told to add the drive again, with no sheet. An add that took the existing password made no
+/// sheet: it is kept, and the answer is the usual "ran but not saved".
+#[test] // spec: OPS-050
+fn an_add_whose_sheet_cant_be_kept_is_undone() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    let pending = app.tool("backup.destination_add", args.clone(), Some(&key));
+    let id = pending["confirmation_id"].as_str().unwrap().to_string();
+    let answered = app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": id, "answer": "approve"}),
+    );
+    assert_eq!(answered["result"]["status"], "ok", "{answered}");
+    refuse_to_store(&fx.env, &key);
+    let out = app.tool("backup.destination_add", args, Some(&key));
+    assert_eq!(out["status"], "error", "{out}");
+    assert_eq!(out["error"]["code"], "state.unavailable", "{out}");
+    assert_eq!(
+        out["error"]["message"],
+        "Nothing was added. Add BLUE as a backup drive again."
+    );
+    assert!(out.get("structured").is_none(), "no sheet: {out}");
+    assert!(!out.to_string().contains("recovery"), "{out}");
+    let listed = app.tool("backup.destinations", json!({}), None);
+    assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
+    assert!(
+        !fx.drive.root.join(BACKUPS_FOLDER).exists(),
+        "no folder left"
+    );
+    let saved = fx.store.saved.lock().unwrap().clone();
+    assert_eq!(saved.len(), 1, "the add had saved its entry: {saved:?}");
+    let dst = saved[0].rsplit('/').next().unwrap().to_string();
+    assert!(
+        fx.shared.secrets.get(&entry(&dst)).unwrap().is_none(),
+        "no entry left"
+    );
+
+    // The drive again, stored this time; then a second drive whose answer can't be stored: it
+    // took the first's password, so it is kept.
+    let first = add_drive(&mut app);
+    assert!(first["recovery_sheet"].is_object(), "{first}");
+    let args = json!({"kind": "drive", "volume_guid": GUID2});
+    let key = next_key();
+    let pending = app.tool("backup.destination_add", args.clone(), Some(&key));
+    let id = pending["confirmation_id"].as_str().unwrap().to_string();
+    app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": id, "answer": "approve"}),
+    );
+    refuse_to_store(&fx.env, &key);
+    let out = app.tool("backup.destination_add", args, Some(&key));
+    assert_eq!(out["error"]["code"], "state.unavailable", "{out}");
+    assert_eq!(out["error"]["data"]["ran"], true, "{out}");
+    let listed = app.tool("backup.destinations", json!({}), None);
+    assert_eq!(
+        listed["structured"]["destinations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "{listed}"
+    );
+    drop(app);
+    fx.stop();
+}

@@ -28,13 +28,16 @@
 //! entry. The recovery sheet goes once, in the answer to the `ui:*` or `cli` caller that made
 //! the password: the stored outcome of the call's idempotency key holds `recovery_sheet: null`
 //! ([`ToolMeta::stored`]). No log line, event, job or confirmation record holds either. If that
-//! row can't be finished (the suite `state.db` fails just then), the dispatcher answers
-//! `state.unavailable` with `data.ran: true` instead, and the sheet is never shown, though the
-//! destination and its password's entry were made. Appendix L names no way forward for that
-//! case.
+//! row can't be finished (the suite `state.db` fails just then), the sheet would never be seen,
+//! and every later drive would inherit a password nobody has: the add that made the password is
+//! undone as a failed add is (its record, its password's entry, the folders it made), and the
+//! answer is `state.unavailable` "Nothing was added. Add <label> as a backup drive again."
+//! ([`ToolMeta::finished`]). An add that took the existing password made no sheet: it is kept,
+//! and the answer is the dispatcher's usual `state.unavailable` with `data.ran: true`.
 //!
 //! **One change of the destinations at a time.** `backup.destination_add` runs from its checks
-//! to its password's entry under one lock, which `backup.destination_remove` takes too, and
+//! to its password's entry under one lock (an add that made the password, until its answer is
+//! stored or the add undone), which `backup.destination_remove` takes too, and
 //! makes its checks again under it: of two adds at once, the second finds the first's
 //! destination and takes its password, so one password still covers every repository, and
 //! only the first gives a recovery sheet. A `backup.list` while a run is out is `backup.busy`.
@@ -105,6 +108,17 @@ fn new_token() -> u64 {
     u64::from_le_bytes(bytes)
 }
 
+/// An add that made the password, between its body and the storing of its answer.
+struct UnsavedAdd {
+    id: String,
+    label: String,
+    root: std::path::PathBuf,
+    repo_id: String,
+    /// `LILITH-Backups` was there before the add.
+    existed: bool,
+    _changing: tokio::sync::OwnedMutexGuard<()>,
+}
+
 /// What the run slot holds while a run is out (module docs).
 struct RunSlot {
     token: u64,
@@ -127,7 +141,11 @@ pub struct Backups {
     /// Held from the checks of a `backup.destination_add` to its password's entry, and by a
     /// `backup.destination_remove`: one change of the destinations at a time, so two adds
     /// never both make a password (Appendix L "The password").
-    changing: tokio::sync::Mutex<()>,
+    changing: Arc<tokio::sync::Mutex<()>>,
+    /// The add that made the password, until its answer is stored: it keeps holding
+    /// `changing`, so no other add takes that password before its sheet is sure to be seen
+    /// ([`Backups::finish_add`]).
+    unsaved: Mutex<Option<UnsavedAdd>>,
     /// What a backup would read now, by the idempotency key of the add that measured it, so an
     /// add walks the workspace once: when it asks, not again for its retry or its body.
     needed: Mutex<Vec<(String, u64)>>,
@@ -399,7 +417,8 @@ impl Backups {
             events: parts.events,
             fp: parts.fp,
             slot: Mutex::new(None),
-            changing: tokio::sync::Mutex::new(()),
+            changing: Arc::new(tokio::sync::Mutex::new(())),
+            unsaved: Mutex::new(None),
             needed: Mutex::new(Vec::new()),
         })
     }
@@ -1041,7 +1060,7 @@ impl Backups {
         let workspace = ctx.workspace.as_ref().map(|w| w.ws.clone());
         // One change of the destinations at a time, and the checks made again under it: an add
         // that waited for another finds that one's destination, and takes its password.
-        let _changing = self.changing.lock().await;
+        let changing = self.changing.clone().lock_owned().await;
         let plan = self
             .plan_add(
                 &ctx.session.caller,
@@ -1114,6 +1133,19 @@ impl Backups {
             }
         });
         drop(password);
+        if recovery_sheet.is_some() {
+            // Held until the answer is stored, or the add undone ([`Backups::finish_add`]).
+            *self.unsaved.lock().unwrap_or_else(PoisonError::into_inner) = Some(UnsavedAdd {
+                id: id.clone(),
+                label: record.label.clone(),
+                root: plan.volume.root.clone(),
+                repo_id: record.repo_id.clone(),
+                existed,
+                _changing: changing,
+            });
+        } else {
+            drop(changing);
+        }
         self.changed().await;
         let summary = format!("Added {} as a backup drive.", record.label);
         Ok((
@@ -1123,6 +1155,44 @@ impl Backups {
             },
             summary,
         ))
+    }
+
+    /// After `backup.destination_add`'s answer was stored (`saved`) or couldn't be. An add that
+    /// made the password and whose answer couldn't be stored would leave a password whose sheet
+    /// nobody saw, which every later drive would inherit: it is undone as a failed add is (its
+    /// record, its entry, its folders), and the caller is told to add the drive again. An add
+    /// that took an existing password made no sheet and is kept. `None`: the answer stands.
+    async fn finish_add(&self, saved: bool, trace: &str) -> Option<Outcome<ToolOutput>> {
+        // Only the add that holds `changing` can have filled the slot, so it is this call's.
+        let unsaved = self
+            .unsaved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        if saved {
+            return None;
+        }
+        let id = unsaved.id.as_str();
+        tracing::warn!(destination = %id, "a new backup drive's answer couldn't be stored, so its recovery sheet would never be seen: the add is undone");
+        if let Err(e) = records::remove(&self.env, id, &self.fp).await {
+            tracing::error!(destination = %id, error = %e, "the add whose answer couldn't be stored couldn't be undone: its record stays");
+            return None;
+        }
+        if let Err(e) = self.shared.secrets.remove(&entry(id)) {
+            tracing::error!(destination = %id, error = %e.0, "an undone add's password entry couldn't be removed");
+        }
+        self.undo(&unsaved.root, Some(&unsaved.repo_id), id, unsaved.existed)
+            .await;
+        let label = unsaved.label.clone();
+        drop(unsaved);
+        self.changed().await;
+        Some(Outcome::Error {
+            error: ErrorBody::new(
+                &codes::STATE_UNAVAILABLE,
+                format!("Nothing was added. Add {label} as a backup drive again."),
+                trace,
+            ),
+        })
     }
 
     /// "19 December 2026": today's local date.
@@ -1551,6 +1621,7 @@ pub fn register_backup_tools(reg: &mut Registry, backups: &Arc<Backups>) {
 
     let b = backups.clone();
     let facts_b = backups.clone();
+    let finish_b = backups.clone();
     reg.register_with(
         typed_tool(
             "backup.destination_add",
@@ -1582,6 +1653,10 @@ pub fn register_backup_tools(reg: &mut Registry, backups: &Arc<Backups>) {
                 })
             })),
             stored: Some(without_sheet),
+            finished: Some(Arc::new(move |_, saved, trace| {
+                let b = finish_b.clone();
+                Box::pin(async move { b.finish_add(saved, &trace).await })
+            })),
         },
     );
 
@@ -1615,6 +1690,7 @@ pub fn register_backup_tools(reg: &mut Registry, backups: &Arc<Backups>) {
                 })
             })),
             stored: None,
+            finished: None,
         },
     );
 }
