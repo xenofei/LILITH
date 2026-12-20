@@ -562,12 +562,12 @@ pub(super) fn purge_payload(
 }
 
 /// A purge's last step, once [`purge_payload`] is done: anything else left in the entry folder
-/// (a stray temp), then the record, the entry's commit marker, then the empty entry folder and
-/// the day's folder when that is empty. It is refused while the payload is still there, so
-/// the record never goes before the payload, whatever order the folder lists them in; and a
-/// stray file that can't be removed leaves the record too, so the entry is still listed and
-/// the next pass purges it. A record already gone (a [`husk`]) is fine. The links are checked
-/// again as in [`purge_payload`].
+/// (a stray temp; a stray link goes itself, never followed), then the record, the entry's
+/// commit marker, then the empty entry folder and the day's folder when that is empty. It is
+/// refused while the payload is still there, so the record never goes before the payload,
+/// whatever order the folder lists them in; and a stray file that can't be removed leaves the
+/// record too, so the entry is still listed and the next pass purges it. A record already gone
+/// (a [`husk`]) is fine. The links are checked again as in [`purge_payload`].
 pub(super) fn finish_purge(
     root: &Path,
     probe: &dyn Probe,
@@ -589,12 +589,17 @@ pub(super) fn finish_purge(
             }
         }
     }
+    const DIRECTORY: u32 = 0x10; // FILE_ATTRIBUTE_DIRECTORY
     for left in list(dir)? {
         if left.name.eq_ignore_ascii_case(RECORD) {
             continue;
         }
         if left.folder {
             fsops::remove_dir_all(&left.path)?;
+        } else if lil_platform::fs::attributes(&left.path)? & DIRECTORY != 0 {
+            // A linked folder (a junction, a directory symbolic link): the link itself goes,
+            // and what it points to is never followed.
+            fsops::remove_empty_dir(&left.path)?;
         } else {
             fsops::remove_file(&left.path)?;
         }

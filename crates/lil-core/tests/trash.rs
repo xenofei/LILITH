@@ -611,6 +611,24 @@ async fn a_held_stray_file_keeps_the_record_until_a_later_purge() {
     assert!(store.trash_list().await.unwrap().is_empty());
 }
 
+/// CORE-110: a junction left among an entry's strays is removed by the purge as a link, and the
+/// folder it points to is left whole.
+#[tokio::test(start_paused = true)] // spec: CORE-110, ARCH-058
+async fn a_purge_removes_a_stray_junction_without_following_it() {
+    let ws = workspace();
+    write_file(&ws.file("notes/a.txt"), b"a");
+    write_file(&ws.file("kept/k.txt"), b"k");
+    let store = ws.store();
+    let record = store.trash(&p("notes/a.txt"), "test").await.unwrap();
+    let dir = entry_dir(&ws, &record);
+    junction(&dir.join("stray-link"), &ws.file("kept"));
+
+    let purged = store.maintenance(ws.after_days(31)).await.unwrap();
+    assert_eq!(purged.purged, std::slice::from_ref(&record.entry_id));
+    assert!(!dir.exists());
+    assert_eq!(std::fs::read(ws.file("kept/k.txt")).unwrap(), b"k");
+}
+
 /// CORE-110: an entry folder an earlier purge left with neither record nor payload (only a
 /// stray file) is removed by the next pass once its day is 30 days past, and never listed; one
 /// from today, which may be an entry still being made, is left alone.
