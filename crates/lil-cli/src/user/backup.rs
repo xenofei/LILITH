@@ -393,12 +393,14 @@ pub(crate) fn run_backups(
             say(err, &refusal(&started));
             return Ok(EXIT_ERROR_RESULT);
         };
-        // A destination added since the status was read: its run is out. Its phases go under
-        // the label read again (the one named, else the first listed; its id when unlisted).
-        // Unnamed, the job backs up every destination: one outcome line for each it covered.
+        // A destination added since the status was read: its run is out. Named, its phases go
+        // under its label, read again (its id when unlisted). Unnamed, the job backs up every
+        // destination: each phase goes under the destination `backup.status` says is running,
+        // and there is one outcome line for each destination it covered.
+        let every = destination.is_none();
         let (id, label) = named_or_first(core, destination)?;
-        let job = follow(core, &job_id, &label, interrupted, out, err)?;
-        let parts = every_outcome(core, &job, &id, &label, out)?;
+        let job = follow(core, &job_id, &label, every, interrupted, out, err)?;
+        let parts = every_outcome(core, &job, &id, &label, every, out)?;
         if interrupted() {
             return Ok(EXIT_ERROR_RESULT);
         }
@@ -412,7 +414,7 @@ pub(crate) fn run_backups(
         let started = core.call("backup.run", json!({ "destination": id }))?;
         let part = match job_of(&started) {
             Some(job_id) => {
-                let job = follow(core, &job_id, label, interrupted, out, err)?;
+                let job = follow(core, &job_id, label, false, interrupted, out, err)?;
                 ended(core, &job, id, label, out)?
             }
             None => {
@@ -470,11 +472,14 @@ fn job_of(started: &Outcome<ToolOutput>) -> Option<String> {
     }
 }
 
-/// Follows the job to its end, printing its phases under `label`: the finished job.
+/// Follows the job to its end, printing its phases under `label`, or, when `by_running`, under
+/// the label of the destination `backup.status` says is running, read each time the phase's
+/// words change (no event names it): the finished job.
 fn follow(
     core: &dyn Core,
     job_id: &str,
     label: &str,
+    by_running: bool,
     interrupted: &dyn Fn() -> bool,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -505,6 +510,11 @@ fn follow(
                     if let Some(word) = phase_word(job)
                         && shown != Some(word)
                     {
+                        let label = if by_running {
+                            running_label(core, label)?
+                        } else {
+                            label.to_string()
+                        };
                         say(out, &format!("{label}: {word}"));
                         shown = Some(word);
                     }
@@ -596,38 +606,90 @@ fn ended(
 /// Prints the outcome of each destination a finished job covered (its result's rows, under
 /// their labels from `backup.status`), or, for a job that failed or has no rows, its one line
 /// as [`ended`] prints it under `label`.
+///
+/// A failed job carries no rows: when it backed up `every` destination, the destinations it
+/// covered are those whose `last_run` began in its first second or later, each with its
+/// `last_run`'s message (its code when it has none).
 fn every_outcome(
     core: &dyn Core,
     job: &Value,
     destination: &str,
     label: &str,
+    every: bool,
     out: &mut dyn Write,
 ) -> Result<Vec<Part>, Exit> {
     let rows = job["result"]["structured"]["results"]
         .as_array()
         .filter(|rows| job["status"] == "succeeded" && !rows.is_empty());
-    let Some(rows) = rows else {
-        return Ok(vec![ended(core, job, destination, label, out)?]);
-    };
-    let labels: Vec<(String, String)> = match core.call("backup.status", json!({}))? {
+    if let Some(rows) = rows {
+        let listed = listed(core)?;
+        return rows
+            .iter()
+            .map(|row| {
+                let id = text(&row["destination"]);
+                row_ended(core, row, id, label_of(&listed, id), out)
+            })
+            .collect();
+    }
+    let started = text(&job["started"]);
+    if every && job["status"] == "failed" && !started.is_empty() {
+        let second = |t: &str| t.get(..19).unwrap_or(t).to_string();
+        let covered: Vec<Value> = listed(core)?
+            .into_iter()
+            .filter(|d| {
+                let at = text(&d["last_run"]["at"]);
+                !at.is_empty() && second(at) >= second(started)
+            })
+            .collect();
+        if !covered.is_empty() {
+            for d in &covered {
+                let last_run = &d["last_run"];
+                let message = last_run["message"]
+                    .as_str()
+                    .or_else(|| last_run["code"].as_str())
+                    .unwrap_or_default();
+                say(out, &format!("{}: {message}", text(&d["label"])));
+            }
+            return Ok(vec![Part::Failed; covered.len()]);
+        }
+    }
+    Ok(vec![ended(core, job, destination, label, out)?])
+}
+
+/// The destinations `backup.status` lists now; none when it can't be read.
+fn listed(core: &dyn Core) -> Result<Vec<Value>, Exit> {
+    Ok(match core.call("backup.status", json!({}))? {
         Outcome::Ok(output) => output.structured["destinations"]
             .as_array()
-            .into_iter()
-            .flatten()
-            .map(|d| (text(&d["id"]).to_string(), text(&d["label"]).to_string()))
-            .collect(),
+            .cloned()
+            .unwrap_or_default(),
         _ => Vec::new(),
+    })
+}
+
+/// The label of the destination `id` among `listed`; `id` when it isn't listed.
+fn label_of<'a>(listed: &'a [Value], id: &'a str) -> &'a str {
+    listed
+        .iter()
+        .find(|d| d["id"] == id)
+        .map_or(id, |d| text(&d["label"]))
+}
+
+/// The label of the destination `backup.status` says is running (its id when it isn't
+/// listed); `fallback` when none is running or the status can't be read.
+fn running_label(core: &dyn Core, fallback: &str) -> Result<String, Exit> {
+    let Outcome::Ok(output) = core.call("backup.status", json!({}))? else {
+        return Ok(fallback.to_string());
     };
-    rows.iter()
-        .map(|row| {
-            let id = text(&row["destination"]);
-            let label = labels
-                .iter()
-                .find(|(known, _)| known == id)
-                .map_or(id, |(_, label)| label.as_str());
-            row_ended(core, row, id, label, out)
-        })
-        .collect()
+    let status = output.structured;
+    let Some(id) = status["running"]["destination"].as_str() else {
+        return Ok(fallback.to_string());
+    };
+    let listed = status["destinations"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    Ok(label_of(&listed, id).to_string())
 }
 
 /// Prints one result row's outcome for `destination` (Appendix L's lines).
@@ -1009,6 +1071,8 @@ mod tests {
         refuse_cancel: RefCell<Option<Outcome<ToolOutput>>>,
         /// The status once `backup.run` started a job (a destination added meanwhile).
         status_after_run: RefCell<Option<Value>>,
+        /// The status's `running` once the n-th event (from 1) was heard, the last one after.
+        running: RefCell<Vec<Value>>,
     }
 
     struct FakeWatch<'a> {
@@ -1034,7 +1098,15 @@ mod tests {
                 .borrow_mut()
                 .push((tool.to_string(), args.clone()));
             Ok(match tool {
-                "backup.status" => ok(self.status.borrow().clone()),
+                "backup.status" => {
+                    let mut status = self.status.borrow().clone();
+                    let running = self.running.borrow();
+                    if let Some(last) = running.len().checked_sub(1) {
+                        let at = self.heard.get().saturating_sub(1).min(last);
+                        status["running"] = running[at].clone();
+                    }
+                    ok(status)
+                }
                 "backup.run" => {
                     let named = text(&args["destination"]).to_string();
                     let refused = self.refuse.borrow().iter().position(|(d, _)| *d == named);
@@ -1255,6 +1327,72 @@ mod tests {
                 "{out}"
             );
         }
+    }
+
+    /// Unnamed, a job of destinations added meanwhile shows each phase under the destination
+    /// `backup.status` says is running, as it moves from one to the next.
+    #[test] // spec: OPS-078
+    fn its_phases_go_under_the_destination_that_runs() {
+        let id = "j_race";
+        let phase = |p: Option<&str>| event(job(id, "running", p));
+        let mut end = job(id, "succeeded", Some("retention"));
+        end["result"] = json!({ "structured": { "results": [
+            { "destination": "dst_00000003", "outcome": "ok", "bytes_added": 1 },
+            { "destination": "dst_00000004", "outcome": "ok", "bytes_added": 2 }
+        ] } });
+        let mut events = vec![phase(None)];
+        for _ in 0..2 {
+            events.extend(["backup", "second pass", "retention"].map(|p| phase(Some(p))));
+        }
+        events.push(event(end.clone()));
+        let fake = Fake::with(&[], vec![Script { events, end }]);
+        let mut after = fake.status.borrow().clone();
+        after["destinations"] = json!([
+            { "id": "dst_00000003", "label": "GREEN" },
+            { "id": "dst_00000004", "label": "RED" }
+        ]);
+        *fake.status_after_run.borrow_mut() = Some(after);
+        let running = |d: &str| json!({ "destination": d, "phase": "backup", "percent": null });
+        *fake.running.borrow_mut() = [3, 3, 3, 3, 4]
+            .map(|n| running(&format!("dst_0000000{n}")))
+            .to_vec();
+        let (code, out, _) = run_with(&fake, None);
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(
+            out,
+            "GREEN: Getting ready\nGREEN: Backing up files\nGREEN: Catching files that changed\n\
+             GREEN: Removing old backups\nRED: Backing up files\nRED: Catching files that changed\n\
+             RED: Removing old backups\nBacked up to GREEN: 1 B added.\nBacked up to RED: 2 B added.\n"
+        );
+    }
+
+    /// Unnamed, a job of destinations added meanwhile that backed up none fails with no rows:
+    /// one line for each destination whose last run began with it, from that last run, exit 1.
+    #[test] // spec: OPS-078
+    fn when_every_destination_fails_each_says_why() {
+        let mut script = unfinished("dst_00000003", "failed", "No backup was made.");
+        for job in [
+            &mut script.end,
+            &mut script.events.last_mut().unwrap()["job"],
+        ] {
+            job["started"] = json!("2026-12-20T00:00:00.500Z");
+        }
+        let fake = Fake::with(&[], vec![script]);
+        let mut after = fake.status.borrow().clone();
+        let last_run =
+            |at: &str, message: &str| json!({ "at": at, "outcome": "failed", "message": message });
+        after["destinations"] = json!([
+            { "id": "dst_00000003", "label": "GREEN", "last_run": last_run("2026-12-20T00:00:01Z", "GREEN's message.") },
+            { "id": "dst_00000004", "label": "RED", "last_run": last_run("2026-12-20T00:00:00Z", "RED's message.") },
+            { "id": "dst_00000005", "label": "BLUE", "last_run": last_run("2026-12-19T23:59:59Z", "An old run.") }
+        ]);
+        *fake.status_after_run.borrow_mut() = Some(after);
+        let (code, out, _) = run_with(&fake, None);
+        assert_eq!(code, 1, "{out}");
+        assert_eq!(
+            out,
+            "GREEN: Getting ready\nGREEN: GREEN's message.\nRED: RED's message.\n"
+        );
     }
 
     /// Ctrl+C asks the core to cancel the job, once; a job that keeps its backup anyway (its
