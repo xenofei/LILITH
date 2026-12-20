@@ -550,13 +550,15 @@ impl Restic {
         let failed = |message: String| Outcome::Failed {
             message: without_paths(&message, &known),
         };
-        // A restic.exe that is missing, isn't the pinned one or can't be read is never run
-        // (OPS-049); the checked file is held against writes until restic has started.
-        let mut held = match super::pin::hold(&self.exe, &self.pin) {
-            Ok(held) => Some(held),
+        // A restic.exe that is missing, reached through a link, isn't the pinned one or can't
+        // be read is never run (OPS-049); the checked file is held against writes until
+        // restic has started, which is started by the file's canonical path.
+        let (spawn, mut held) = match super::pin::hold(&self.exe, &self.pin) {
+            Ok(held) => (held.path().to_path_buf(), Some(held)),
             Err(state) => {
                 let (words, why) = match state {
                     super::pin::ExeState::Missing => (super::pin::MISSING, "missing"),
+                    super::pin::ExeState::Linked => (super::pin::LINKED, "linked"),
                     super::pin::ExeState::Unreadable => (super::pin::UNREADABLE, "unreadable"),
                     _ => (super::pin::MISMATCH, "mismatch"),
                 };
@@ -601,7 +603,7 @@ impl Restic {
         let mut pid = None;
         let started_at = Instant::now();
         let ran = lil_platform::process::run_hidden_streaming_observed(
-            &self.exe,
+            &spawn,
             &command_line,
             &self.cache_dir,
             &env,
