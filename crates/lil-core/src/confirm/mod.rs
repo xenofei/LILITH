@@ -1455,8 +1455,22 @@ fn sweep_transition(
 mod tests {
     use super::*;
 
-    /// A `Confirm` over a fresh suite database, and the env it lives in.
-    fn confirm() -> (Arc<Confirm>, lil_testkit::TestEnv) {
+    /// A `Confirm` over a fresh suite database, and the env it lives in. The fields drop in
+    /// order: the `Confirm`, which holds `state.db` open, before the env removes its folder.
+    struct Fixture {
+        confirm: Arc<Confirm>,
+        env: lil_testkit::TestEnv,
+    }
+
+    impl std::ops::Deref for Fixture {
+        type Target = Arc<Confirm>;
+
+        fn deref(&self) -> &Arc<Confirm> {
+            &self.confirm
+        }
+    }
+
+    fn confirm() -> Fixture {
         let env = lil_testkit::TestEnv::new();
         let states = Arc::new(
             StateRegistry::open(&env.env, Arc::new(|what: &str| panic!("fatal: {what}"))).unwrap(),
@@ -1473,7 +1487,19 @@ mod tests {
             McpConfirmation::Core,
             FailPoints::none(),
         );
-        (confirm, env)
+        Fixture { confirm, env }
+    }
+
+    /// A test over the fixture leaves nothing of its folder: the `Confirm`, which holds the
+    /// suite's `state.db` open, goes before the env removes the folder.
+    #[test] // spec: QA-040
+    fn a_test_over_the_fixture_leaves_no_folder_behind() {
+        let root = {
+            let c = confirm();
+            assert!(c.track(&row("cf_1")));
+            c.env.root().to_path_buf()
+        };
+        assert!(!root.exists(), "{} was left behind", root.display());
     }
 
     /// ARCH-025 (the pending list's pages): the expired rows are ended before the rows are
@@ -1482,7 +1508,7 @@ mod tests {
     /// newest just expired, pages of 100: 101 rows, each once.
     #[tokio::test] // spec: ARCH-025, CORE-115
     async fn every_pending_row_left_after_an_expiry_is_reached_through_the_cursor() {
-        let (confirm, _env) = confirm();
+        let confirm = confirm();
         let now = confirm.now();
         let db = confirm.states.writable_dbs()[0].1.clone();
         let mut want = Vec::new();
@@ -1692,7 +1718,7 @@ mod tests {
     /// is put back (P4a-R9).
     #[test] // spec: APP-022, ARCH-053
     fn a_toast_token_is_taken_once_and_restored_after_a_failed_deny() {
-        let (c, _env) = confirm();
+        let c = confirm();
         c.track(&row("cf_1"));
         c.track(&row("cf_2"));
         assert!(c.bind_toast_token("cf_1", "a".repeat(32)));
