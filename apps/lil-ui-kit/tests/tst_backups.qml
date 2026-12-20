@@ -6,6 +6,7 @@
 // refusals and result in words, the keyboard and accessible names of every control, and labels
 // from outside shown as plain text.
 import QtQuick
+import QtQuick.Dialogs
 import QtTest
 import Lilith.Core
 import Lilith.Shim
@@ -35,6 +36,21 @@ TestCase {
         }
     }
 
+    // What prints and saves the sheet, recorded: never the real SheetOut, so no test prints. A plain
+    // object, since a QML object can't declare a method named `print`.
+    function makeSheetOut() {
+        const out = {ok: true, printed: [], written: []}
+        out.print = (text, window) => {
+            out.printed.push({text: text, window: window})
+            return out.ok
+        }
+        out.writeTo = (url, text) => {
+            out.written.push({url: String(url), text: text})
+            return out.ok
+        }
+        return out
+    }
+
     // What "Open folder" opens, recorded.
     Component {
         id: openerComponent
@@ -54,6 +70,8 @@ TestCase {
             required property var core
             property var shell: null
             property var opener: null
+            // Null or a fake: the panel never gets the real SheetOut here.
+            property var sheetOut: null
             readonly property alias panel: backups
             width: 1280
             height: 800
@@ -67,6 +85,7 @@ TestCase {
                 title: "Backups"
                 shell: host.shell
                 openExternally: url => host.opener ? host.opener.open(url) : false
+                sheetOut: host.sheetOut
             }
         }
     }
@@ -231,11 +250,20 @@ TestCase {
                 if (typeof v === "string") {
                     if (v.indexOf(needle) >= 0)
                         found.push(path + "." + key)
-                } else if (v && typeof v === "object"
+                } else if (v && typeof v === "object" && typeof v.objectName !== "string"
                            && (Array.isArray(v) || Object.getPrototypeOf(v) === Object.prototype)) {
                     let json = ""
                     try {
-                        json = JSON.stringify(v) || ""
+                        const met = []
+                        json = JSON.stringify(v, (k, x) => {
+                            if (x && typeof x === "object") {
+                                // A QObject is visited as an object of its own, not as a value.
+                                if (typeof x.objectName === "string" || met.indexOf(x) >= 0)
+                                    return undefined
+                                met.push(x)
+                            }
+                            return x
+                        }) || ""
                     } catch (e) {
                     }
                     if (json.indexOf(needle) >= 0)
@@ -471,7 +499,7 @@ TestCase {
         compare(s.printButton.text, "Print")
         compare(s.saveButton.text, "Save as a file")
         compare(s.suggestedName, "LILITH recovery sheet.txt")
-        verify(!s.printButton.enabled && !s.saveButton.enabled, "the kit has neither yet")
+        verify(!s.printButton.enabled && !s.saveButton.enabled, "nothing to print or save with")
         compare(s.storedBox.text, "I have stored this")
         verify(!s.storedBox.checked)
         compare(s.closeButton.text, "Close")
@@ -528,6 +556,81 @@ TestCase {
         TestFiles.stopCapture()
         compare(logged.filter(m => m.indexOf(password) >= 0 || m.indexOf("recovery sheet") >= 0), [],
                 "no log line holds it")
+    }
+
+    function test_print_and_save_take_the_sheets_exact_words() { // spec: OPS-050
+        const core = makeCore()
+        const shell = fakeShellComponent.createObject(tc)
+        const out = makeSheetOut()
+        const host = loaded(core, [], {shell: shell, sheetOut: out})
+        const panel = host.panel
+        const s = addWithSheet(core, panel, shell, sheet)
+        verify(s.printButton.enabled && s.saveButton.enabled)
+        // Print: the sheet's words, owned by the panel's window.
+        s.printButton.click()
+        compare(out.printed.length, 1)
+        compare(out.printed[0].text, sheet)
+        verify(out.printed[0].window === host, "the panel's window owns the dialog")
+        verify(!s.outcomeText.visible)
+        out.ok = false
+        s.printButton.click()
+        compare(s.outcomeText.text, "Nothing was printed.")
+        // Save: the dialog asks for a text file, suggesting the panel's name; a cancel writes nothing.
+        out.ok = true
+        s.saveButton.click()
+        verify(!s.outcomeText.visible, "a new try clears the last word")
+        tryVerify(() => s.saveDialog.item !== null, 5000, "the dialog is made")
+        const dialog = s.saveDialog.item
+        compare(dialog.fileMode, FileDialog.SaveFile)
+        compare(dialog.nameFilters, ["Text (*.txt)"])
+        compare(dialog.defaultSuffix, "txt")
+        verify(decodeURIComponent(String(dialog.selectedFile)).endsWith("/LILITH recovery sheet.txt"),
+               "it suggests the panel's name")
+        dialog.reject()
+        wait(50)
+        compare(out.written, [], "a cancel writes nothing")
+        // What the dialog accepts is written with the sheet's words.
+        s.saveButton.click()
+        tryVerify(() => dialog.visible, 5000, "the dialog again")
+        // Accepted as it stands (the fake writes nothing): the file it names gets the sheet's words.
+        const chosen = String(dialog.selectedFile)
+        dialog.accept()
+        tryCompare(out.written, "length", 1)
+        verify(out.written[0].url === chosen, "the file the dialog gave")
+        compare(out.written[0].text, sheet)
+        verify(!s.outcomeText.visible)
+        out.ok = false
+        s.saveTo("file:///X:/kept/sheet.txt")
+        compare(s.outcomeText.text, "The sheet wasn't saved. Pick another folder, then try again.")
+        compare(s.outcomeText.textFormat, Text.PlainText)
+        // "I have stored this" still decides.
+        verify(!s.closeButton.enabled)
+        s.close()
+        compare(panel.view, "sheet")
+        s.storedBox.click()
+        s.closeButton.click()
+        tryVerify(() => panel.sheetLoader.item === null, 2000)
+        compare(walk.report(panel), [])
+    }
+
+    // The real SheetOut's write (print can't run offscreen: its dialog is the system's).
+    function test_sheet_out_writes_the_exact_bytes_and_leaves_no_temporary_file() { // spec: OPS-050
+        const dir = TestFiles.newDir("sheet")
+        const target = dir + "/sheet.txt"
+        verify(TestFiles.write(target, "an older file"))
+        const text = "LILITH backup recovery sheet\nPassword: ABCD EFGH\r\nLast line \u00e9"
+        verify(SheetOut.writeTo("file:///" + target, text))
+        const expected = "LILITH backup recovery sheet\r\nPassword: ABCD EFGH\r\nLast line \u00e9"
+        compare(TestFiles.read(target), expected, "UTF-8 with CRLF line ends, no BOM, replacing the older file")
+        compare(TestFiles.size(target), expected.length + 1, "the bytes: one character takes two")
+        compare(TestFiles.list(dir), ["sheet.txt"], "no temporary file is left")
+        // A folder that isn't there, a folder in the target's place, and no local file: false.
+        verify(!SheetOut.writeTo("file:///" + dir + "/missing/sheet.txt", text))
+        verify(TestFiles.mkpath(dir + "/taken.txt"))
+        verify(!SheetOut.writeTo("file:///" + dir + "/taken.txt", text))
+        verify(!SheetOut.writeTo("https://example.invalid/sheet.txt", text))
+        compare(TestFiles.list(dir), ["sheet.txt"], "a failed write leaves nothing")
+        compare(TestFiles.read(target), expected, "and changes nothing")
     }
 
     function test_an_add_with_the_password_already_made_shows_no_sheet() { // spec: OPS-050

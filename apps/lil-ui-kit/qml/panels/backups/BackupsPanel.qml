@@ -17,6 +17,7 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import Lilith.Core
+import Lilith.Shim
 import Lilith.UiKit
 import "BackupWords.js" as Words
 
@@ -30,8 +31,9 @@ Rectangle {
     property var shell: null
     // What "Open folder" opens: Qt's own, or a test's fake.
     property var openExternally: url => Qt.openUrlExternally(url)
-    // What prints and saves the recovery sheet (RecoverySheet), or null: the kit has neither yet.
-    property var sheetOut: null
+    // What prints and saves the recovery sheet (RecoverySheet): Lilith.Shim's SheetOut, or a test's
+    // fake.
+    property var sheetOut: SheetOut
 
     // "main", "add", "restore" or "sheet".
     property string view: "main"
@@ -462,6 +464,7 @@ Rectangle {
                 sourceComponent: RecoverySheet {
                     width: sheetLoader.width
                     sheetOut: root.sheetOut
+                    suggestedName: "LILITH recovery sheet.txt"
                     onClosed: root.sheetClosed()
                 }
             }
