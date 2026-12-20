@@ -337,7 +337,7 @@ pub struct BackupParts {
 
 /// Whether `caller` may start a backup or change the destinations, and see paths: `ui:*` and
 /// `cli` (Appendix L).
-fn is_owner(caller: &CallerKind) -> bool {
+pub(super) fn is_owner(caller: &CallerKind) -> bool {
     matches!(caller, CallerKind::Ui(_) | CallerKind::Cli)
 }
 
@@ -448,7 +448,7 @@ fn invalid(message: impl Into<String>, trace_id: &str) -> ErrorBody {
     ErrorBody::new(&codes::PARAMS_INVALID, message, trace_id)
 }
 
-fn state_error(e: &StateError, trace_id: &str) -> ErrorBody {
+pub(super) fn state_error(e: &StateError, trace_id: &str) -> ErrorBody {
     ErrorBody::new(
         &codes::STATE_UNAVAILABLE,
         format!("The suite's state database can't be read: {e}"),

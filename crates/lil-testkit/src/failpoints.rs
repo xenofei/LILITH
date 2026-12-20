@@ -54,6 +54,8 @@ pub const NAMES: &[&str] = &[
     "backup.learned_read",
     // Plan 6c: before a restored workspace's filled local data folder is renamed into place.
     "restore.before_fill_rename",
+    // Plan 6c: in an integrity step, after a file's first block is read (it waits while it errs).
+    "integrity.mid_hash",
     // Plan 4b, Task 9: after `collection.delete` put the entry in the trash, before the YAML edit.
     "collections.after_payload",
     // Plan 4b, Task 18: after the inbox copied a file into `inbox/<import_id>/`, before its
@@ -116,7 +118,7 @@ mod tests {
             "store.between_renames=abort,watch.start=unsupported,store.write_temp=disk_full"
         );
         // Every name and action of the closed lists is accepted.
-        assert_eq!((NAMES.len(), ACTIONS.len()), (43, 5));
+        assert_eq!((NAMES.len(), ACTIONS.len()), (44, 5));
         for name in NAMES {
             for action in ACTIONS {
                 assert_eq!(spec(&[(name, action)]), format!("{name}={action}"));

@@ -250,6 +250,13 @@ Rectangle {
         Qt.callLater(focusView)
     }
 
+    // Restore, with `what` ({kind: "file", path} or {kind: "workspace"}) filled in: Diagnostics'
+    // "Restore from backup" (the shell's openPanelOn).
+    function showRestore(what, focus) {
+        showView("restore")
+        restoreView.fill(what && what.kind, what && what.path)
+    }
+
     function focusView() {
         if (view === "add")
             addDrive.backButton.forceActiveFocus(Qt.TabFocusReason)

@@ -96,6 +96,9 @@ pub const NAMES: &[&str] = &[
     // before that folder is renamed into place (a test fails the fill here; Appendix L
     // "Bringing work back").
     "restore.before_fill_rename",
+    // Plan 6c: in an integrity step, after a file's first block is read: the step waits while
+    // it errs, a minute at most (a test holds a step here, mid-hash).
+    "integrity.mid_hash",
     // After `collection.delete` put the deleted entry in the trash, before the YAML edit takes
     // it out of `registry/collections.yaml` (plan 4b, Task 9; CORE-155).
     "collections.after_payload",

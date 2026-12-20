@@ -329,7 +329,7 @@ pub struct Learned {
     pub check_message: Option<String>,
 }
 
-fn sql(e: &rusqlite::Error) -> StateError {
+pub(super) fn sql(e: &rusqlite::Error) -> StateError {
     match e.sqlite_error_code() {
         Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase) => {
             StateError::Corrupt(e.to_string())
