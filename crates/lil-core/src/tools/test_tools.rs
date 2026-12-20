@@ -1181,6 +1181,7 @@ pub fn register_test_tools(reg: &mut Registry, gates: Arc<TestGates>, states: Ar
             })),
             stored: None,
             finished: None,
+            replay: None,
         },
     );
 

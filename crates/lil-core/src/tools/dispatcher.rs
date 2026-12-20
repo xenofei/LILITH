@@ -12,7 +12,8 @@
 //! 2. **Validate.** The tool checks the arguments (`params.invalid`). For effect ≠ `read`,
 //!    `idem_begin` in the session's workspace `state.db`, or the suite one without a
 //!    workspace, under the scope `"<caller kind>|<workspace id or none>"`: a finished call
-//!    with the same arguments is replayed byte for byte, another hash is
+//!    with the same arguments is replayed byte for byte (unless the tool's `replay` hook
+//!    refuses a stored `ok`, [`ToolMeta::replay`](super::ToolMeta::replay)), another hash is
 //!    `idempotency.conflict`, a running one `idempotency.in_progress`.
 //! 3. **Settings**, 4. **estimate**, 5. **confirm and caps** (`confirm.unavailable`,
 //!    `cap.exceeded`, or a `pending_confirmation` result), 6. **reserve** (under a fresh
@@ -672,7 +673,16 @@ impl Inner {
                     .await
                 {
                     Ok(Begun::Fresh(claim)) => (Some(claim), None),
-                    Ok(Begun::Done(outcome)) => return *outcome,
+                    Ok(Begun::Done(outcome)) => {
+                        // A stored `ok` its tool says may not be replayed now.
+                        if matches!(*outcome, Outcome::Ok(_))
+                            && let Some(refuse) = &self.reg.meta(&p.name).replay
+                            && let Some(error) = refuse(&scope, key, trace_id)
+                        {
+                            return Outcome::Error { error };
+                        }
+                        return *outcome;
+                    }
                     Ok(Begun::Pending { db, stored }) => {
                         let idem = IdemRef {
                             scope: &scope,

@@ -3537,6 +3537,7 @@ fn trash_meta(services: &AssetServices) -> ToolMeta {
         })),
         stored: None,
         finished: None,
+        replay: None,
     }
 }
 

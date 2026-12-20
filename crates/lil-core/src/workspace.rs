@@ -962,7 +962,8 @@ impl WorkspaceHub {
     }
 
     /// Forgets the idempotency row `scope_key`/`key` in the workspace `ws`, which this hub
-    /// doesn't serve, through its `state.db` alone: its locks taken as an open takes them (D4,
+    /// hasn't opened (the default too, before the core serves), through its `state.db` alone:
+    /// its locks taken as an open takes them (D4,
     /// [`take_core_locks`]), the database opened read-write, the row forgotten, then the
     /// database closed and the locks released. Nothing else of the workspace is opened (no
     /// recovery, index or watcher). `Ok(false)`: a lock is held elsewhere (another core, or

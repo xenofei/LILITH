@@ -516,6 +516,10 @@ pub type FinishedFn = Arc<
         + Sync,
 >;
 
+/// A tool's [`ToolMeta::replay`] hook: given the call's idempotency scope, key and trace id,
+/// `Some` refuses the replay of a stored `ok` with that error.
+pub type ReplayFn = Arc<dyn Fn(&str, &str, &str) -> Option<ErrorBody> + Send + Sync>;
+
 /// What the core keeps beside a tool's descriptor and never puts on the wire (P4b-R33): its
 /// confirmation policy, the paths its calls touch, its facts function, and what its stored
 /// outcome keeps. The default: `AgentsOnly`, no touches, no facts, the answer stored as given.
@@ -543,6 +547,11 @@ pub struct ToolMeta {
     /// refuses a job such a tool made (`job.not_retryable`): the retry is not a call of the
     /// tool's own, so the hook couldn't settle it.
     pub finished: Option<FinishedFn>,
+    /// Asked before a stored `ok` of the tool is replayed for a retry with its key; its `Some`
+    /// answers instead, and the row stays as it is. `backup.destination_add` refuses the
+    /// replay of an add a stopped core left unseen while its key can't be released yet
+    /// (Appendix L "The recovery sheet").
+    pub replay: Option<ReplayFn>,
 }
 
 impl std::fmt::Debug for ToolMeta {
@@ -553,6 +562,7 @@ impl std::fmt::Debug for ToolMeta {
             .field("facts", &self.facts.is_some())
             .field("stored", &self.stored.is_some())
             .field("finished", &self.finished.is_some())
+            .field("replay", &self.replay.is_some())
             .finish()
     }
 }
@@ -564,6 +574,7 @@ static DEFAULT_META: ToolMeta = ToolMeta {
     facts: None,
     stored: None,
     finished: None,
+    replay: None,
 };
 
 /// Every tool the core serves, by name.

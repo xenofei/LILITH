@@ -2341,6 +2341,9 @@ const CHECKING_BLUE: &str = "LILITH is checking the backup drive BLUE. Try again
 const AWAY_BLUE: &str = "LILITH is still checking the backup drive BLUE. Connect it, then start \
                          LILITH again, before adding another drive, or remove BLUE in the \
                          Backups panel.";
+/// The words for a drive whose add's key a start couldn't release.
+const HELD_BLUE: &str = "LILITH is still checking the backup drive BLUE. Start LILITH again, or \
+                         remove BLUE in the Backups panel.";
 /// The words for a drive away, to a run or a list.
 const AWAY_BLUE_USE: &str = "LILITH is still checking the backup drive BLUE. Connect it, then \
                              start LILITH again, or remove BLUE in the Backups panel.";
@@ -2941,6 +2944,159 @@ fn an_add_whose_answer_waits_behind_an_unread_backlog_is_undone() {
     assert!(slow.wait_closed(Duration::from_secs(5)));
     let listed = app.tool("backup.destinations", json!({}), None);
     assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
+    drop(app);
+    fx.stop();
+}
+
+/// An add left unseen in the default workspace: its key is released before the core serves,
+/// so a retry with it straight after the start runs as a new call (refused while the drive is
+/// checked) instead of replaying the stored `ok`.
+#[test] // spec: OPS-050
+fn a_default_workspace_key_is_released_before_the_core_serves() {
+    let mut fx = Fx::new();
+    let (id, key) = leave_unseen(&mut fx);
+    let holding = Arc::new(AtomicBool::new(true));
+    {
+        let holding = holding.clone();
+        fx.fp.on(
+            "backup.before_unseen_pass",
+            Box::new(move || {
+                if holding.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test holds the pass"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    fx.start();
+    assert_eq!(unseen_released(&fx.env), [(id, true)]);
+    let mut cli = fx.cli();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let retry = cli.tool("backup.destination_add", args, Some(&key));
+    assert_eq!(checking_words(&retry), CHECKING_BLUE);
+    drop(cli);
+    holding.store(false, Ordering::SeqCst);
+    wait_unmarked(&fx.env);
+    fx.stop();
+}
+
+/// An add left unseen whose key a start can't release: its drive is left as it is, unchecked
+/// and shown as `checking`; every add is refused, a retry with its key too (never its stored
+/// `ok`), also once it is removed; its mark stays, flagged, till a start releases the key and
+/// drops it without touching the drive.
+#[test] // spec: OPS-050
+fn a_key_that_cant_be_released_leaves_its_drive_for_the_next_start() {
+    let mut fx = Fx::new();
+    let (id, key) = leave_unseen(&mut fx);
+    let (fails, passed) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    {
+        let fails = fails.clone();
+        fx.fp.on(
+            "backup.key_release",
+            Box::new(move || {
+                if fails.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test fails the release"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+        let passed = passed.clone();
+        fx.fp.on(
+            "backup.before_unseen_pass",
+            Box::new(move || {
+                passed.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+    }
+    fx.start();
+    assert_eq!(unseen_released(&fx.env), [(id.clone(), false)]);
+    let mut app = fx.app();
+    assert_eq!(checking(&mut app), std::slice::from_ref(&id));
+    assert_eq!(add_refused(&mut app, GUID2), HELD_BLUE);
+    let mut cli = fx.cli();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let retry = cli.tool("backup.destination_add", args.clone(), Some(&key));
+    assert_eq!(checking_words(&retry), HELD_BLUE);
+    // The pass leaves it alone: a remove, which waits for the pass, finds it as it was.
+    wait_until("the pass starts", || passed.load(Ordering::SeqCst));
+    let (removed, _) = approved(&mut app, "backup.destination_remove", json!({"id": id}));
+    assert_eq!(removed["status"], "ok", "{removed}");
+    assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
+    let retry = cli.tool("backup.destination_add", args, Some(&key));
+    assert_eq!(retry["error"]["code"], "state.unavailable", "{retry}");
+    assert_eq!(
+        retry["error"]["message"],
+        "Nothing was added. Add BLUE as a backup drive again."
+    );
+    assert_eq!(unseen_marks(&fx.env), std::slice::from_ref(&id));
+    drop(cli);
+    drop(app);
+    fx.stop();
+
+    fails.store(false, Ordering::SeqCst);
+    fx.start();
+    wait_unmarked(&fx.env);
+    assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
+    fx.stop();
+}
+
+/// An add left unseen in a workspace whose locks something else holds at the start: its key
+/// stays unreleased and its drive as it is, and the next start, with the locks free, releases
+/// it and checks the drive.
+#[test] // spec: OPS-050
+fn a_key_whose_workspace_is_locked_is_released_at_the_next_start() {
+    let logs = captured();
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    let locks = lil_core::workspace::take_core_locks(&fx.ws, &lil_platform::fs::SystemProbe)
+        .unwrap()
+        .expect("the workspace's locks");
+    fx.start();
+    assert_eq!(unseen_released(&fx.env), [(id.clone(), false)]);
+    // The pass leaves it alone: its record, entry, folder and mark stay for the next start.
+    wait_until("the pass leaves it", || {
+        logs.0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("key isn't released") && l.contains(&id))
+    });
+    let mut app = fx.app();
+    assert_eq!(checking(&mut app), std::slice::from_ref(&id));
+    drop(app);
+    assert_eq!(unseen_released(&fx.env), [(id.clone(), false)]);
+    assert!(fx.store.get(&entry(&id)).unwrap().is_some());
+    assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
+    fx.stop();
+    drop(locks);
+    fx.start();
+    wait_unmarked(&fx.env);
+    assert!(fx.store.get(&entry(&id)).unwrap().is_none());
+    fx.stop();
+}
+
+/// A remove of a destination with no mark writes nothing to the suite database: it goes
+/// through even while the flag can't be written.
+#[test] // spec: OPS-050
+fn an_ordinary_remove_writes_no_flag() {
+    let mut fx = Fx::new();
+    fx.fp.on(
+        "backup.unseen_flag",
+        Box::new(|| Err(std::io::Error::other("the test fails the flag"))),
+    );
+    let mut app = fx.app();
+    let id = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (removed, _) = approved(&mut app, "backup.destination_remove", json!({"id": id}));
+    assert_eq!(removed["status"], "ok", "{removed}");
     drop(app);
     fx.stop();
 }
