@@ -441,7 +441,24 @@ impl Restic {
         args: &[A],
         mut on_message: impl FnMut(Message),
     ) -> Outcome {
-        match self.run(args, &mut on_message) {
+        self.unlocking(|| self.run(args, &mut on_message))
+    }
+
+    /// [`Restic::run_text`] under OPS-081, as [`Restic::run_unlocking`]: the text is the last
+    /// attempt's.
+    pub fn run_text_unlocking<A: AsRef<OsStr>>(&self, args: &[A]) -> (Outcome, String) {
+        let mut text = String::new();
+        let outcome = self.unlocking(|| {
+            let (outcome, printed) = self.run_text(args);
+            text = printed;
+            outcome
+        });
+        (outcome, text)
+    }
+
+    /// `attempt`, and on a stale lock `restic unlock` and `attempt` once more (OPS-081).
+    fn unlocking(&self, mut attempt: impl FnMut() -> Outcome) -> Outcome {
+        match attempt() {
             Outcome::Locked => {}
             other => return other,
         }
@@ -450,7 +467,7 @@ impl Restic {
             unlocked = matches!(unlocked, Outcome::Ok),
             "restic met a stale lock; unlocked it, and the call runs once more"
         );
-        match self.run(args, &mut on_message) {
+        match attempt() {
             Outcome::Locked => Outcome::Failed {
                 message: "The backup repository is still locked after restic unlock: another \
                           backup tool may be using it."

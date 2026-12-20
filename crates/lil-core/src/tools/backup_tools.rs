@@ -28,15 +28,21 @@
 //! restic restores anything, each refusal in Appendix L's words and with no job: the folder
 //! (absolute, missing or empty, outside the registered workspaces, the settings folder and the
 //! local data folders, not synced), then the lock (held by a run or another restore:
-//! `backup.busy`), the drive, the password's entry, and through restic the backup (`snapshots`),
-//! its `stage-map.json` (`dump`), whether it holds what was picked and its size (`ls`), and the
-//! room for it. It then holds the lock and what it checked in a slot under a token the job's
+//! `backup.busy`, in the words of the one out), the drive, the password's entry, and through
+//! restic the backup (`snapshots`; a short id two backups share is refused), its
+//! `stage-map.json` (`dump`), whether it holds what was picked and its size (`ls`; a file named
+//! in another case is looked for in the workspace's listing, and restored as the backup names
+//! it; a whole workspace counts its stage folder twice, as the overlay copies it again), and the
+//! room for it. Every restic call meets a stale lock with `restic unlock` and one retry
+//! (OPS-081). It then holds the lock and what it checked in a slot under a token the job's
 //! arguments carry, so the job's row holds no path; the job keeps no copy of the call's
-//! arguments either (no `origin`). The job restores each part of the plan, verifies, and for a
-//! whole workspace overlays and writes `restore.json`, in the phases `restore`, `verify` and
-//! `overlay`; its result's `folder` and `mismatched` reach `ui:*` and `cli` callers only
-//! ([`crate::jobs::record::OWNER_ONLY`]). A job that ends without running lets its slot go in
-//! its completion.
+//! arguments either (no `origin`), and a restart never holds it for later: it is interrupted.
+//! The job restores each part of the plan, verifies, and for a whole workspace overlays and
+//! writes `restore.json`, in the phases `restore`, `verify` and `overlay`; a manifest it can't
+//! read, and a staged copy that doesn't match the map (not put in place), are listed in
+//! `mismatched` with the files that don't match. Its result's `folder` and `mismatched` reach
+//! `ui:*` and `cli` callers only ([`crate::jobs::record::OWNER_ONLY`]). A job that ends without
+//! running lets its slot go in its completion.
 //!
 //! **Secrets** (Appendix L "The password", "The recovery sheet"). The password is made, or read
 //! from the first destination's entry, inside `backup.destination_add`, given to restic only
@@ -316,10 +322,6 @@ fn add_call(ctx: &CallCtx) -> Result<CallKey, ErrorBody> {
 
 fn invalid(message: impl Into<String>, trace_id: &str) -> ErrorBody {
     ErrorBody::new(&codes::PARAMS_INVALID, message, trace_id)
-}
-
-fn busy(trace_id: &str) -> ErrorBody {
-    ErrorBody::new(&codes::BACKUP_BUSY, run::BUSY_MESSAGE, trace_id)
 }
 
 fn state_error(e: &StateError, trace_id: &str) -> ErrorBody {
@@ -718,9 +720,30 @@ impl Backups {
         }
     }
 
-    /// A run that is out holds the lock, or a submitted one waits for its job.
+    /// A run that is out holds the lock, or a submitted one waits for its job; or a restore
+    /// holds it.
     fn busy_now(&self) -> bool {
         self.slot().is_some() || self.shared.lock.is_held()
+    }
+
+    /// `backup.busy` for a call that finds a run or a restore out, in the words of the one out
+    /// (Appendix L).
+    fn busy(&self, trace_id: &str) -> ErrorBody {
+        ErrorBody::new(
+            &codes::BACKUP_BUSY,
+            self.shared.lock.busy_message(),
+            trace_id,
+        )
+    }
+
+    /// `backup.busy` for a restore: another restore's words, or a run's (Appendix L).
+    fn restore_busy(&self, trace_id: &str) -> ErrorBody {
+        let message = if self.shared.lock.restoring() {
+            run::RESTORE_BUSY_MESSAGE
+        } else {
+            run::RUN_BUSY_FOR_RESTORE_MESSAGE
+        };
+        ErrorBody::new(&codes::BACKUP_BUSY, message, trace_id)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -834,7 +857,7 @@ impl Backups {
         // A run holds the lock through its retention, prune and check, whose restic lock a list
         // would meet (exit code 11), unlock and meet again: it waits for the run instead.
         if self.busy_now() {
-            return Err(busy(trace_id));
+            return Err(self.busy(trace_id));
         }
         let volumes = self.volumes().await;
         let Found::Here(repo) = drive::find(&record.drive(), &volumes) else {
@@ -920,9 +943,13 @@ impl Backups {
     fn reserve(&self, first: &str, trace_id: &str) -> Result<u64, ErrorBody> {
         let mut slot = self.slot();
         if slot.is_some() {
-            return Err(busy(trace_id));
+            return Err(self.busy(trace_id));
         }
-        let guard = self.shared.lock.try_take().ok_or_else(|| busy(trace_id))?;
+        let guard = self
+            .shared
+            .lock
+            .try_take()
+            .ok_or_else(|| self.busy(trace_id))?;
         let token = new_token();
         *slot = Some(RunSlot {
             token,
@@ -1094,7 +1121,7 @@ impl Backups {
         };
         let first = args.destinations.first().cloned().unwrap_or_default();
         let Some(guard) = self.claim(args.token, &first) else {
-            return Err(JobFailure::Final(busy(trace)));
+            return Err(JobFailure::Final(self.busy(trace)));
         };
         // Announced here too, so a job whose call's announcement comes late (it ended first)
         // still gives its first change before its others and its end.
@@ -1655,7 +1682,7 @@ impl Backups {
     ) -> Result<Record, ErrorBody> {
         owner_only(caller, trace_id)?;
         if self.busy_now() {
-            return Err(busy(trace_id));
+            return Err(self.busy(trace_id));
         }
         self.records(trace_id)?
             .into_iter()
@@ -1675,9 +1702,12 @@ impl Backups {
         let guard = {
             let slot = self.slot();
             if slot.is_some() {
-                return Err(busy(trace));
+                return Err(self.busy(trace));
             }
-            self.shared.lock.try_take().ok_or_else(|| busy(trace))?
+            self.shared
+                .lock
+                .try_take()
+                .ok_or_else(|| self.busy(trace))?
         };
         let removed = records::remove(&self.env, &record.id, &self.fp)
             .await
@@ -1854,9 +1884,13 @@ impl Backups {
         // One restore or run at a time: a run holds the lock through its retention, prune and
         // check, whose restic locks a restore would meet.
         if self.busy_now() {
-            return Err(busy(trace));
+            return Err(self.restore_busy(trace));
         }
-        let guard = self.shared.lock.try_take().ok_or_else(|| busy(trace))?;
+        let guard = self
+            .shared
+            .lock
+            .try_take_for_restore()
+            .ok_or_else(|| self.restore_busy(trace))?;
         let volumes = self.volumes().await;
         let Found::Here(repo) = drive::find(&record.drive(), &volumes) else {
             return Err(ErrorBody::new(
@@ -1891,11 +1925,12 @@ impl Backups {
                 .map_err(|why| folder_refused(&why, trace))?;
         }
         let token = new_token();
+        let what = read.what;
         let includes = restore::plan(&what, &read.map);
         {
             let mut slot = self.restore_slot();
             if slot.is_some() {
-                return Err(busy(trace));
+                return Err(self.restore_busy(trace));
             }
             *slot = Some(RestoreSlot {
                 token,
@@ -1960,10 +1995,12 @@ impl Backups {
                 trace,
             )
         })?;
+        // A restart never holds a restore's job (it is interrupted, Appendix L): this is the
+        // fallback for one that runs without its slot all the same.
         let Some(slot) = self.restore_slot().take_if(|s| s.token == args.token) else {
             return Err(final_error(
-                &codes::BACKUP_TOOL,
-                "This restore can't go on, since LILITH stopped after it began. Start it again.",
+                &codes::PARAMS_INVALID,
+                restore::RESTARTED,
                 trace,
             ));
         };
@@ -2077,7 +2114,7 @@ impl Backups {
 
         // Verify: the sealed files against their manifests.
         job.set_phase(PHASE_VERIFY);
-        let found = {
+        let mut found = {
             let (side, what, map) = (p.to.clone(), p.what.clone(), p.map.clone());
             let (stage, id) = (p.stage.clone(), p.backup_id.clone());
             let restic = restic.clone();
@@ -2097,7 +2134,7 @@ impl Backups {
                             return Some(text);
                         }
                     }
-                    let (outcome, text) = restic.run_text(&[
+                    let (outcome, text) = restic.run_text_unlocking(&[
                         "dump".to_string(),
                         id.clone(),
                         format!("{stage}/workspace/{rel}"),
@@ -2123,17 +2160,22 @@ impl Backups {
                 workspace_id: p.workspace_id.clone(),
                 made: lil_schema::time::rfc3339(self.now()),
             };
-            blocking(move || {
-                restore::overlay(&side, &map).map_err(|e| (e.code(), e.to_string()))?;
+            let not_overlaid = blocking(move || {
+                let not_overlaid = restore::overlay(&side, &map)
+                    .map_err(|e| (e.code(), restore::overlay_message(&e)))?;
                 restore::write_restore_file(&side, &file).map_err(|e| {
                     (
                         codes::STORE_IO.code,
                         format!("restore.json can't be written: {}.", e.kind()),
                     )
-                })
+                })?;
+                Ok(not_overlaid)
             })
             .await
             .map_err(|(code, message)| final_error(spec_of(code), message, trace))?;
+            found.mismatched.extend(not_overlaid);
+            found.mismatched.sort();
+            found.mismatched.dedup();
         }
         let (files, bytes) = {
             let side = p.to.clone();
@@ -2181,6 +2223,8 @@ struct ReadBackup {
     workspace_id: Option<String>,
     map: StageMap,
     stage: String,
+    /// What it restores: the one asked for, a file named as the backup names it (case aside).
+    what: restore::What,
     /// The bytes the restore writes, about.
     needed: u64,
 }
@@ -2205,12 +2249,14 @@ fn read_backup(
         return Err(e);
     }
     let mut matching = found.into_iter().filter(|s| s.id.starts_with(wanted));
-    let (Some(snapshot), None) = (matching.next(), matching.next()) else {
-        return Err(invalid(restore::gone_message(label), trace));
+    let snapshot = match (matching.next(), matching.next()) {
+        (Some(snapshot), None) => snapshot,
+        (Some(_), Some(_)) => return Err(invalid(restore::ambiguous_message(label), trace)),
+        (None, _) => return Err(invalid(restore::gone_message(label), trace)),
     };
     let not_held = || invalid(restore::NOT_HELD, trace);
     let stage = restore::stage_in_backup(&snapshot.paths).ok_or_else(not_held)?;
-    let (outcome, text) = restic.run_text(&[
+    let (outcome, text) = restic.run_text_unlocking(&[
         "dump".to_string(),
         snapshot.id.clone(),
         format!("{stage}/{}", stage::MAP_FILE),
@@ -2219,17 +2265,9 @@ fn read_backup(
         return Err(e);
     }
     let map: StageMap = serde_json::from_str(&text).map_err(|_| not_held())?;
-    let needed = if what.is_whole() {
-        snapshot
-            .summary
-            .as_ref()
-            .map_or(0, |s| s.total_bytes_processed)
-    } else {
-        let paths: Vec<String> = restore::plan(what, &map)
-            .iter()
-            .map(|inc| restore::include_in_backup(inc, &map.roots))
-            .collect::<Option<_>>()
-            .ok_or_else(not_held)?;
+    // `ls --recursive` of `paths` in the backup: whether it holds any of them, and the bytes of
+    // the files it lists; each node's path to `each` as well.
+    let list = |paths: &[String], each: &mut dyn FnMut(&str)| {
         let mut args = vec![
             "ls".to_string(),
             "--recursive".to_string(),
@@ -2250,10 +2288,49 @@ fn read_backup(
                 if node.kind == "file" {
                     bytes += node.size;
                 }
+                each(&node.path);
             }
         });
-        if let Some(e) = restic_error(outcome, label, trace) {
-            return Err(e);
+        match restic_error(outcome, label, trace) {
+            Some(e) => Err(e),
+            None => Ok((held, bytes)),
+        }
+    };
+    let mut what = what.clone();
+    let needed = if what.is_whole() {
+        // The workspace as the backup's summary sizes it, and the stage folder once more: the
+        // restore writes the stage as it was, then the overlay a second copy of each item.
+        let (_, staged) = list(std::slice::from_ref(&stage), &mut |_| {})?;
+        snapshot
+            .summary
+            .as_ref()
+            .map_or(0, |s| s.total_bytes_processed)
+            .saturating_add(staged)
+    } else {
+        let paths = |what: &restore::What| -> Result<Vec<String>, ErrorBody> {
+            restore::plan(what, &map)
+                .iter()
+                .map(|inc| restore::include_in_backup(inc, &map.roots))
+                .collect::<Option<_>>()
+                .ok_or_else(not_held)
+        };
+        let (mut held, mut bytes) = list(&paths(&what)?, &mut |_| {})?;
+        // A file named in another case than the backup's (a Windows path's case doesn't
+        // matter, restic's does): the workspace's listing names it as the backup does.
+        if !held && let restore::What::File { path } = &what {
+            let root =
+                restore::token_in_backup(stage::WORKSPACE, &map.roots).ok_or_else(not_held)?;
+            let wanted = format!("{root}/{path}");
+            let mut named = None;
+            list(std::slice::from_ref(&root), &mut |node| {
+                if named.is_none() && node.eq_ignore_ascii_case(&wanted) {
+                    named = node.get(root.len() + 1..).map(str::to_string);
+                }
+            })?;
+            if let Some(path) = named {
+                what = restore::What::File { path };
+                (held, bytes) = list(&paths(&what)?, &mut |_| {})?;
+            }
         }
         if !held {
             return Err(not_held());
@@ -2273,6 +2350,7 @@ fn read_backup(
         backup_time,
         map,
         stage,
+        what,
         needed,
     })
 }

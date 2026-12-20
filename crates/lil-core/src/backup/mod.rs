@@ -28,10 +28,12 @@
 //!
 //! **One run at a time** ([`BackupLock`]): the core holds one lock for a run, whichever caller
 //! started it, so a run from `lil` and one from the app exclude each other, and Sync (OPS-037)
-//! takes the same lock when it is built. A run that finds it held is refused at once with
-//! `backup.busy` (Appendix L).
+//! takes the same lock when it is built. A restore takes it too ([`BackupLock::try_take_for_restore`]),
+//! so a run and a restore exclude each other. A run or restore that finds it held is refused at
+//! once with `backup.busy`, in words that say which holds it (Appendix L).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lil_platform::Env;
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -53,6 +55,8 @@ pub mod status;
 #[derive(Debug, Default)]
 pub struct BackupLock {
     held: Arc<Mutex<()>>,
+    /// Whether a restore holds it.
+    restoring: Arc<AtomicBool>,
 }
 
 impl BackupLock {
@@ -66,24 +70,72 @@ impl BackupLock {
             .clone()
             .try_lock_owned()
             .ok()
-            .map(|guard| BackupGuard(Arc::new(guard)))
+            .map(|guard| BackupGuard::new(guard, None))
+    }
+
+    /// The lock for a restore, when nothing holds it: while it is held, [`BackupLock::restoring`]
+    /// says so.
+    pub fn try_take_for_restore(&self) -> Option<BackupGuard> {
+        let guard = self.held.clone().try_lock_owned().ok()?;
+        self.restoring.store(true, Ordering::SeqCst);
+        Some(BackupGuard::new(guard, Some(self.restoring.clone())))
     }
 
     /// The lock, once whatever holds it lets it go.
     pub async fn take(&self) -> BackupGuard {
-        BackupGuard(Arc::new(self.held.clone().lock_owned().await))
+        BackupGuard::new(self.held.clone().lock_owned().await, None)
     }
 
-    /// Whether a run (or Sync) holds it now.
+    /// Whether a run (or Sync, or a restore) holds it now.
     pub fn is_held(&self) -> bool {
         self.held.try_lock().is_err()
+    }
+
+    /// Whether a restore holds it now.
+    pub fn restoring(&self) -> bool {
+        self.restoring.load(Ordering::SeqCst)
+    }
+
+    /// `backup.busy`'s message for a run (or another call that waits for the lock) that finds
+    /// it held: a restore's words while a restore holds it, else a run's (Appendix L).
+    pub fn busy_message(&self) -> &'static str {
+        if self.restoring() {
+            run::RESTORE_BUSY_MESSAGE
+        } else {
+            run::BUSY_MESSAGE
+        }
     }
 }
 
 /// The held [`BackupLock`]: it is let go when the last clone is dropped, so a task a run
 /// starts keeps the lock until that task ends, even when the run's caller has stopped waiting.
 #[derive(Debug, Clone)]
-pub struct BackupGuard(#[allow(dead_code)] Arc<OwnedMutexGuard<()>>);
+pub struct BackupGuard(#[allow(dead_code)] Arc<Held>);
+
+impl BackupGuard {
+    fn new(guard: OwnedMutexGuard<()>, restoring: Option<Arc<AtomicBool>>) -> BackupGuard {
+        BackupGuard(Arc::new(Held {
+            restoring,
+            _guard: guard,
+        }))
+    }
+}
+
+/// What a [`BackupGuard`] holds: the lock, and for a restore the flag it clears as it lets the
+/// lock go (before the lock itself, a field dropped after `drop`).
+#[derive(Debug)]
+struct Held {
+    restoring: Option<Arc<AtomicBool>>,
+    _guard: OwnedMutexGuard<()>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.restoring {
+            flag.store(false, Ordering::SeqCst);
+        }
+    }
+}
 
 /// What every backup operation of one core shares: the operations that run restic and the
 /// guard on their password ([`secret::Operations`]), the secret store, and the [`BackupLock`].
@@ -124,5 +176,27 @@ mod tests {
         drop(clone);
         assert!(!lock.is_held());
         assert!(lock.try_take().is_some());
+    }
+
+    /// A restore's hold is told apart from a run's, for `backup.busy`'s words, until its last
+    /// clone is gone.
+    #[test] // spec: OPS-075
+    fn a_restore_holding_the_lock_is_told_apart() {
+        let lock = BackupLock::new();
+        let run = lock.try_take().expect("free");
+        assert!(lock.try_take_for_restore().is_none());
+        assert!(!lock.restoring());
+        assert_eq!(lock.busy_message(), run::BUSY_MESSAGE);
+        drop(run);
+        let restore = lock.try_take_for_restore().expect("free");
+        let clone = restore.clone();
+        assert!(lock.try_take().is_none());
+        assert!(lock.restoring());
+        assert_eq!(lock.busy_message(), run::RESTORE_BUSY_MESSAGE);
+        drop(restore);
+        assert!(lock.restoring(), "a clone still holds it");
+        drop(clone);
+        assert!(!lock.restoring());
+        assert!(!lock.is_held());
     }
 }

@@ -73,7 +73,8 @@
 //! workspace is created and served as one without stable IDs. The same check
 //! ([`volume_warnings`]) runs at `workspace.set_default`, which returns its warnings, and at
 //! every open of a workspace (`WorkspaceHub::open`), which publishes them, with the workspace's id
-//! and path, as a `volume_warning` event.
+//! and path, as a `volume_warning` event. A restored workspace whose new local data folder
+//! couldn't be filled gives a warning too, at either call (Appendix L "Bringing work back").
 //!
 //! **`workspace.set_default`:** the folder must hold a workspace file (`lilith.yaml`, or the
 //! legacy one), and is refused like `workspace.create`'s under an instruction-named component
@@ -801,30 +802,39 @@ async fn adopt(
 /// A restored workspace (`<side folder>\workspace`, Appendix L "Bringing work back") whose local
 /// data folder doesn't exist yet, as a copy beside its original or in place of it on another
 /// volume: that folder is filled from the side folder's `local-data\workspace\` before its first
-/// open. An existing local data folder, the original's, is left as it is. A fill that
-/// fails is logged, by the workspace's id only, and the workspace opens as a new one would.
-async fn fill_restored(env: &Env, ws: &WorkspaceRef) {
-    let (env, path, id) = (env.clone(), ws.path.clone(), ws.id.clone());
+/// open ([`crate::backup::restore::fill_local_data`]). An existing local data folder, the
+/// original's, is left as it is. A fill that fails leaves no local data folder, is logged by the
+/// workspace's id only, and gives the call's warning: `opens`, when the call then opens the
+/// workspace (which makes it a new local data folder), else that it is tried again.
+async fn fill_restored(t: &Tools, ws: &WorkspaceRef, opens: bool) -> Option<String> {
+    use crate::backup::restore::{FillError, fill_local_data};
+    let (env, path, id) = (t.env.clone(), ws.path.clone(), ws.id.clone());
+    let fp = t.hub.failpoints().clone();
     let filled = tokio::task::spawn_blocking(move || {
         let local = env
             .workspace_local_dir_for(&path, &id)
-            .map_err(|_| std::io::Error::other("the local data folder can't be named"))?;
-        crate::backup::restore::fill_local_data(&path, &local)
+            .map_err(|_| FillError::Io(std::io::ErrorKind::InvalidInput))?;
+        fill_local_data(&path, &local, &lil_platform::volume::free_bytes, &fp)
     })
-    .await;
+    .await
+    .unwrap_or(Err(FillError::Io(std::io::ErrorKind::Other)));
     match filled {
-        Ok(Ok(true)) => tracing::info!(
-            id = %ws.id,
-            "a restored workspace's new local data folder was filled from its side folder"
-        ),
-        Ok(Ok(false)) => {}
-        Ok(Err(e)) => tracing::warn!(
-            id = %ws.id,
-            error_kind = ?e.kind(),
-            "a restored workspace's new local data folder couldn't be filled"
-        ),
+        Ok(true) => {
+            tracing::info!(
+                id = %ws.id,
+                "a restored workspace's new local data folder was filled from its side folder"
+            );
+            None
+        }
+        Ok(false) => None,
         Err(e) => {
-            tracing::warn!(id = %ws.id, error = %e, "the fill of a restored workspace's local data folder stopped")
+            tracing::warn!(
+                id = %ws.id,
+                why = %e.why(),
+                opens,
+                "a restored workspace's new local data folder couldn't be filled"
+            );
+            Some(e.warning(opens))
         }
     }
 }
@@ -1320,7 +1330,12 @@ async fn create(
     } else {
         let (ws, copied) = adopt(t, ws, trace_id).await?;
         warnings.extend(copied);
-        fill_restored(&t.env, &ws).await;
+        // Whether this call makes it the default, and so opens it (step 5).
+        let opens = args.default.unwrap_or_else(|| {
+            t.hub.refresh_default();
+            t.hub.default_ref().is_none()
+        });
+        warnings.extend(fill_restored(t, &ws, opens).await);
         ws
     };
     if created {
@@ -1404,7 +1419,7 @@ async fn set_default(
     let mut warnings = volume_warnings(t.probe.as_ref(), &ws.path);
     let (ws, copied) = adopt(t, ws, trace_id).await?;
     warnings.extend(copied);
-    fill_restored(&t.env, &ws).await;
+    warnings.extend(fill_restored(t, &ws, true).await);
     t.hub.refresh_default();
     let old = t.hub.default_ref();
     let registered = register_workspace_moving(&t.env, &ws.path, true, t.hub.failpoints())

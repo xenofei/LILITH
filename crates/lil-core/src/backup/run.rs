@@ -298,6 +298,12 @@ pub fn partial_message(count: u64) -> String {
 
 /// `backup.busy`'s message when a run holds the lock.
 pub const BUSY_MESSAGE: &str = "A backup is already running. Wait for it to finish.";
+/// `backup.busy`'s message when a restore holds the lock: for a run, a restore or any other
+/// call that waits for it (Appendix L).
+pub const RESTORE_BUSY_MESSAGE: &str = "A restore is running. Wait for it to finish.";
+/// `backup.busy`'s message for a restore while a run is out (Appendix L).
+pub const RUN_BUSY_FOR_RESTORE_MESSAGE: &str =
+    "A backup is running. Wait for it to finish, then restore.";
 
 /// Backs up the session's workspace to `destination` with the tag `tag` (module docs).
 ///
@@ -305,8 +311,15 @@ pub const BUSY_MESSAGE: &str = "A backup is already running. Wait for it to fini
 /// [`Cancelled`] when [`RunCtx::cancel`] stopped it before its backup was saved.
 pub async fn backup(ctx: RunCtx, destination: &str, tag: &str) -> Result<RunResult, Cancelled> {
     let Some(guard) = ctx.shared.lock.try_take() else {
-        tracing::info!(destination, "a backup run was refused: another one is out");
-        return Ok(refused(destination, &codes::BACKUP_BUSY, BUSY_MESSAGE));
+        tracing::info!(
+            destination,
+            "a backup run was refused: another run or a restore is out"
+        );
+        return Ok(refused(
+            destination,
+            &codes::BACKUP_BUSY,
+            ctx.shared.lock.busy_message(),
+        ));
     };
     backup_holding(ctx, guard, destination, tag).await
 }

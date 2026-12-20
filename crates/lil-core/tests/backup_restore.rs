@@ -20,9 +20,10 @@ use lil_core::backup::Shared;
 use lil_core::backup::drive::Location;
 use lil_core::backup::run::{Facts, Setup};
 use lil_core::backup::secret::{MemoryStore, Secret, SecretEnv};
-use lil_core::identity::TrustedDirs;
+use lil_core::identity::{MCP_EXE, TrustedDirs};
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
 use lil_platform::fs::SyncProvider;
+use lil_platform::process::{ProcessInfo, ProcessInspector, SystemInspector};
 use lil_platform::volume::Volume;
 use lil_testkit::files::write_file;
 use lil_testkit::{RawPipe, SeqIds, TestApp, TestEnv, ensure_built};
@@ -82,6 +83,31 @@ fn captured() -> &'static Captured {
 // ---------------------------------------------------------------------------------------------
 // The core, the drive and the stand-in.
 // ---------------------------------------------------------------------------------------------
+
+/// Says this test process is `lil-mcp.exe` in a trusted MCP folder and its parent (the test
+/// runner) is `claude.exe`, so a hello that declares `mcp` is granted it (ARCH-046, ARCH-047);
+/// one that declares nothing is `cli`, and every other process is the real one.
+#[derive(Debug)]
+struct McpHere {
+    dir: PathBuf,
+}
+
+impl ProcessInspector for McpHere {
+    fn inspect(&self, pid: u32) -> std::io::Result<ProcessInfo> {
+        let mut info = SystemInspector.inspect(pid)?;
+        let me = SystemInspector.inspect(std::process::id())?;
+        if pid == me.pid {
+            info.image = self.dir.join(MCP_EXE);
+        } else if Some(pid) == me.parent_pid {
+            info.image = self.dir.join("claude.exe");
+        }
+        Ok(info)
+    }
+
+    fn started(&self, pid: u32) -> std::io::Result<u64> {
+        SystemInspector.started(pid)
+    }
+}
 
 /// The core's write gate is one per process: every test here takes its turn.
 static ONE: Mutex<()> = Mutex::new(());
@@ -201,10 +227,13 @@ impl Fx {
             backup: self.shared.clone(),
             ids: Arc::new(SeqIds::new()),
             test_parent_pid: None,
+            inspector: Arc::new(McpHere {
+                dir: self.env.root().join("mcp"),
+            }),
             trusted: TrustedDirs {
                 app_dirs: vec![ensure_built().dir.clone()],
+                mcp_dirs: vec![self.env.root().join("mcp")],
                 test_app: true,
-                ..base.trusted.clone()
             },
             backup_setup: self.setup.clone(),
             ..base
@@ -421,6 +450,19 @@ fn backup_rows(fx: &Fx, map: &Value, nodes: &[String]) -> Vec<Value> {
     ]
 }
 
+/// An `ls` of `path` in the backup [`SNAP`] listing the files `nodes`, 100 bytes each.
+fn ls_row(path: &str, nodes: &[String]) -> Value {
+    let lines: Vec<String> = std::iter::once(json!({"message_type": "snapshot", "id": SNAP}))
+        .chain(
+            nodes
+                .iter()
+                .map(|p| json!({"message_type": "node", "type": "file", "path": p, "size": 100})),
+        )
+        .map(|v| v.to_string())
+        .collect();
+    row(&["ls", path], &lines)
+}
+
 /// A stage map of `fx`'s workspace whose items are `items`.
 fn map_of(fx: &Fx, items: Value) -> Value {
     json!({
@@ -451,7 +493,11 @@ fn every_refusal_comes_before_restic_restores_anything() {
         "{}/projects/sketchbook/assets/chr_paper_crane/a.png",
         in_backup(&fx.ws)
     );
-    fx.script(&backup_rows(&fx, &map_of(&fx, json!([])), &[node]));
+    // The stage folder's listing: its 100 bytes are written twice by a whole restore.
+    let stage = in_backup(&fx.env.env.local_dir().join("backup-stage"));
+    let mut rows = vec![ls_row(&stage, &[format!("{stage}/workspace/lilith.yaml")])];
+    rows.extend(backup_rows(&fx, &map_of(&fx, json!([])), &[node]));
+    fx.script(&rows);
     let mut app = fx.app();
     let dst = add_drive(&mut app);
     let mut cli = fx.cli_in(&fx.ws);
@@ -517,7 +563,8 @@ fn every_refusal_comes_before_restic_restores_anything() {
         );
     }
     // No room: less free space than what the restore needs (an asset's files as `ls` lists
-    // them; a whole workspace's size as its backup's summary gives it).
+    // them; a whole workspace's size as its backup's summary gives it, and its stage folder's
+    // files once more, as `ls` lists them).
     fx.knobs.free.store(99, Ordering::SeqCst);
     let crane = json!({"kind": "asset", "ref": "sketchbook/chr_paper_crane"});
     let out = restore(&mut cli, &dst, &SNAP[..8], crane, &new);
@@ -530,12 +577,43 @@ fn every_refusal_comes_before_restic_restores_anything() {
         )
     );
     fx.knobs.free.store(1000, Ordering::SeqCst);
-    let out = restore(&mut cli, &dst, &SNAP[..8], whole, &new);
+    let out = restore(&mut cli, &dst, &SNAP[..8], whole.clone(), &new);
     assert_eq!(
         refusal(&out),
         (
             "store.disk_full".to_string(),
-            "That drive has 1,000 B free and the restore needs about 4 KiB. Pick another folder."
+            "That drive has 1,000 B free and the restore needs about 4.1 KiB. Pick another \
+             folder."
+                .to_string()
+        )
+    );
+    // Room for the backup's 4,096 bytes, not for the stage's 100 more.
+    fx.knobs.free.store(4100, Ordering::SeqCst);
+    let out = restore(&mut cli, &dst, &SNAP[..8], whole.clone(), &new);
+    assert_eq!(
+        refusal(&out),
+        (
+            "store.disk_full".to_string(),
+            "That drive has 4 KiB free and the restore needs about 4.1 KiB. Pick another folder."
+                .to_string()
+        )
+    );
+    assert!(!new.exists());
+    // A short id two backups share.
+    let mut two = backup_rows(&fx, &map_of(&fx, json!([])), &[]);
+    let mut listed: Vec<Value> =
+        serde_json::from_str(two[0]["stdout"][0].as_str().unwrap()).unwrap();
+    let mut other = listed[0].clone();
+    other["id"] = json!(format!("{}{}", &SNAP[..8], "0".repeat(56)));
+    listed.push(other);
+    two[0]["stdout"] = json!([Value::Array(listed).to_string()]);
+    fx.script(&two);
+    let out = restore(&mut cli, &dst, &SNAP[..8], whole, &new);
+    assert_eq!(
+        refusal(&out),
+        (
+            "params.invalid".to_string(),
+            "That backup id matches more than one backup on BLUE. Give more of its characters."
                 .to_string()
         )
     );
@@ -550,7 +628,9 @@ fn every_refusal_comes_before_restic_restores_anything() {
 
 /// An asset restores its folder and its staged manifest into the side folder; the sealed file
 /// whose bytes aren't its manifest's is listed and the job ends `partial`. Its folder and the
-/// listed path reach the `cli` caller only: not the job's events, nor any log line.
+/// listed path reach the `cli` caller only: an agent's `job.wait` and `jobs.list` (the tools
+/// that read a job) leave them out, and the job's events, which do reach the app, and every log line name
+/// neither.
 #[test] // spec: OPS-075, CORE-034
 fn a_mismatched_file_is_listed_for_its_owner_and_the_job_ends_partial() {
     let fx = Fx::stand_in();
@@ -645,8 +725,38 @@ fn a_mismatched_file_is_listed_for_its_owner_and_the_job_ends_partial() {
     };
     assert_eq!(restores, [call(&from_ws), call(&from_stage)]);
 
-    // An agent that reads the job sees neither the folder nor the list; nor do the job's
-    // events or any log line.
+    // The owner reads both through jobs.list too; an agent that reads the job sees neither,
+    // through either tool.
+    let listed = cli.tool_ok("jobs.list", json!({}), None);
+    let mine = listed["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["job_id"] == job_id.as_str())
+        .unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!(mine["result"]["structured"], *result, "{listed}");
+    let mut agent = RawPipe::connect(&fx.env);
+    let hello =
+        agent.hello(json!({"workspace": fx.env.workspace_id(&fx.ws), "caller_kind": "mcp"}));
+    assert_eq!(hello["result"]["caller_kind"], "mcp", "{hello}");
+    let waited = agent.tool_ok("job.wait", json!({"job_id": job_id, "timeout_s": 1}), None);
+    let listed = agent.tool_ok("jobs.list", json!({}), None);
+    let theirs = listed["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["job_id"] == job_id.as_str())
+        .unwrap_or_else(|| panic!("{listed}"))
+        .clone();
+    for seen in [&waited["job"], &theirs] {
+        let structured = &seen["result"]["structured"];
+        assert_eq!(structured["outcome"], "partial", "{seen}");
+        assert_eq!(structured["verified"], 1, "{seen}");
+        assert!(structured.get("folder").is_none(), "{seen}");
+        assert!(structured.get("mismatched").is_none(), "{seen}");
+    }
+
+    // The job's events and the log lines name neither the folder nor the file.
     let folder_json = serde_json::to_string(&to.display().to_string()).unwrap();
     let folder_json = folder_json.trim_matches('"').to_string();
     let mut events = Vec::new();
@@ -664,6 +774,365 @@ fn a_mismatched_file_is_listed_for_its_owner_and_the_job_ends_partial() {
         );
         assert!(!text.contains("bad.png"), "{text}");
     }
+}
+
+/// Starts a restore of `what` into `to` from the `cli` connection: its job id.
+fn start_restore(cli: &mut RawPipe, dst: &str, what: Value, to: &Path) -> String {
+    let out = restore(cli, dst, &SNAP[..8], what, to);
+    assert_eq!(out["status"], "ok", "{out}");
+    out["structured"]["job"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// The `restore` calls the stand-in got.
+fn restores(fx: &Fx) -> Vec<Vec<String>> {
+    fx.calls()
+        .into_iter()
+        .filter(|c| c[0] == "restore")
+        .collect()
+}
+
+/// A file asked for in another case than the backup's is found, and restic is asked for it as
+/// the backup names it (Windows paths ignore case, restic's don't).
+#[test] // spec: OPS-075
+fn a_file_named_in_another_case_is_restored_as_the_backup_names_it() {
+    let fx = Fx::stand_in();
+    let root = in_backup(&fx.ws);
+    let asked = format!("{root}/Projects/Sketchbook/Notes.MD");
+    let named = format!("{root}/projects/sketchbook/notes.md");
+    let mut rows = vec![
+        // The path as asked: nothing.
+        ls_row(&asked, &[]),
+        // The workspace: the file as the backup names it.
+        ls_row(&root, &[format!("{root}/lilith.yaml"), named.clone()]),
+        ls_row(&named, std::slice::from_ref(&named)),
+    ];
+    rows.extend(backup_rows(&fx, &map_of(&fx, json!([])), &[]));
+    let mut file = row(
+        &["restore", &format!("{SNAP}:{root}/projects/sketchbook")],
+        &[],
+    );
+    file["files"] = json!({"notes.md": "notes"});
+    rows.push(file);
+    fx.script(&rows);
+    let mut app = fx.app();
+    let dst = add_drive(&mut app);
+    let mut cli = fx.cli_in(&fx.ws);
+    let to = fx.env.root().join("restored-file");
+    let job = start_restore(
+        &mut cli,
+        &dst,
+        json!({"kind": "file", "path": "Projects\\Sketchbook\\Notes.MD"}),
+        &to,
+    );
+    let job = wait_job(&mut cli, &job, 60);
+    assert_eq!(job["status"], "succeeded", "{job}");
+    assert_eq!(job["result"]["structured"]["outcome"], "ok", "{job}");
+    assert_eq!(job["result"]["structured"]["files"], 1, "{job}");
+    let target = to.join("workspace").join("projects").join("sketchbook");
+    assert_eq!(
+        restores(&fx),
+        [vec![
+            "restore".to_string(),
+            format!("{SNAP}:{root}/projects/sketchbook"),
+            "--target".into(),
+            target.display().to_string(),
+            "--overwrite".into(),
+            "never".into(),
+            "--include".into(),
+            "/notes.md".into(),
+        ]]
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join("notes.md")).unwrap(),
+        "notes"
+    );
+}
+
+/// A file of a sealed version: its manifest isn't restored with it, so it is read with
+/// `restic dump`. A dump that meets a stale lock (exit code 11) is unlocked and retried
+/// (OPS-081), and the file is checked; one that keeps failing leaves the file unverified:
+/// it is listed, and the job ends `partial`.
+#[test] // spec: OPS-075, OPS-081, CORE-034
+fn a_manifest_dump_is_unlocked_and_retried_and_one_that_keeps_failing_is_listed() {
+    let fx = Fx::stand_in();
+    let asset = "projects/p/assets/a";
+    let manifest = json!({
+        "asset_id": "a",
+        "project": "p",
+        "hashes": {"v1/good.png": lil_schema::sha256_hex(b"good")},
+    })
+    .to_string();
+    let map = map_of(
+        &fx,
+        json!([{
+            "staged": format!("workspace/{asset}/a.manifest.json"),
+            "restores_to": format!("<workspace>/{asset}/a.manifest.json"),
+            "kind": "file",
+            "sha256": lil_schema::sha256_hex(manifest.as_bytes()),
+        }]),
+    );
+    let root = in_backup(&fx.ws);
+    let stage = in_backup(&fx.env.env.local_dir().join("backup-stage"));
+    let file = format!("{root}/{asset}/v1/good.png");
+    let dump = format!("{stage}/workspace/{asset}/a.manifest.json");
+    let script = |dump_rows: Vec<Value>| {
+        let mut rows = dump_rows;
+        rows.extend(backup_rows(&fx, &map, std::slice::from_ref(&file)));
+        let mut restored = row(&["restore", &format!("{SNAP}:{root}/{asset}/v1")], &[]);
+        restored["files"] = json!({"good.png": "good"});
+        rows.extend([restored, row(&["unlock"], &[])]);
+        fx.script(&rows);
+    };
+    let mut locked = json!({"args_contain": ["dump", dump], "stdout": [], "exit": 11});
+    locked["times"] = json!(1);
+    script(vec![
+        locked,
+        row(&["dump", &dump], std::slice::from_ref(&manifest)),
+    ]);
+    let mut app = fx.app();
+    let dst = add_drive(&mut app);
+    let mut cli = fx.cli_in(&fx.ws);
+    let what = json!({"kind": "file", "path": format!("{asset}/v1/good.png")});
+    let to = fx.env.root().join("restored-unlocked");
+    let job = start_restore(&mut cli, &dst, what.clone(), &to);
+    let job = wait_job(&mut cli, &job, 60);
+    let result = &job["result"]["structured"];
+    assert_eq!(result["outcome"], "ok", "{job}");
+    assert_eq!(result["verified"], 1, "{job}");
+    assert_eq!(result["mismatched"], json!([]), "{job}");
+    let calls: Vec<String> = fx
+        .calls()
+        .into_iter()
+        .map(|c| c[0].clone())
+        .filter(|c| c == "dump" || c == "unlock")
+        .collect();
+    // The stage map's dump, then the manifest's: locked, unlocked, and again.
+    assert_eq!(calls, ["dump", "dump", "unlock", "dump"]);
+
+    // A dump that keeps failing: the file is listed, unverified.
+    script(vec![
+        json!({"args_contain": ["dump", dump], "stdout": [], "exit": 1}),
+    ]);
+    let to = fx.env.root().join("restored-unverified");
+    let job = start_restore(&mut cli, &dst, what, &to);
+    let job = wait_job(&mut cli, &job, 60);
+    let result = &job["result"]["structured"];
+    assert_eq!(job["status"], "succeeded", "{job}");
+    assert_eq!(result["outcome"], "partial", "{job}");
+    assert_eq!(result["verified"], 0, "{job}");
+    assert_eq!(
+        result["mismatched"],
+        json!([format!("workspace/{asset}/v1/good.png")]),
+        "{job}"
+    );
+}
+
+/// A whole workspace whose staged copy doesn't match its SHA-256 in the stage map: that item
+/// isn't put in place but listed, the rest of the overlay goes on, and the job ends `partial`.
+#[test] // spec: OPS-075
+fn a_staged_copy_that_doesnt_match_the_map_is_listed_not_put_in_place() {
+    let fx = Fx::stand_in();
+    let yaml = "id: restored\n";
+    let map = map_of(
+        &fx,
+        json!([
+            {
+                "staged": "workspace/lilith.yaml",
+                "restores_to": "<workspace>/lilith.yaml",
+                "kind": "file",
+                "sha256": lil_schema::sha256_hex(yaml.as_bytes()),
+            },
+            {
+                "staged": "workspace-local/state.db",
+                "restores_to": "<workspace-local>/state.db",
+                "kind": "sqlite",
+                "sha256": lil_schema::sha256_hex(b"the database as it was staged"),
+            },
+        ]),
+    );
+    let stage = in_backup(&fx.env.env.local_dir().join("backup-stage"));
+    let mut rows = vec![ls_row(&stage, &[])];
+    rows.extend(backup_rows(&fx, &map, &[]));
+    let restored = |from: &str, files: Value| {
+        let mut r = row(&["restore", &format!("{SNAP}:{from}")], &[]);
+        r["files"] = files;
+        r
+    };
+    rows.extend([
+        restored(&in_backup(&fx.ws), json!({"notes.md": "notes"})),
+        restored(
+            &in_backup(&fx.env.env.data_dir()),
+            json!({"suite.toml": "x = 1"}),
+        ),
+        restored(
+            &stage,
+            json!({
+                "stage-map.json": map.to_string(),
+                "workspace/lilith.yaml": yaml,
+                "workspace-local/state.db": "damaged",
+            }),
+        ),
+    ]);
+    fx.script(&rows);
+    let mut app = fx.app();
+    let dst = add_drive(&mut app);
+    let mut cli = fx.cli_in(&fx.ws);
+    let to = fx.env.root().join("restored-whole");
+    let job = start_restore(&mut cli, &dst, json!({"kind": "workspace"}), &to);
+    let job = wait_job(&mut cli, &job, 60);
+    assert_eq!(job["status"], "succeeded", "{job}");
+    let result = &job["result"]["structured"];
+    assert_eq!(result["outcome"], "partial", "{job}");
+    assert_eq!(result["overlay"], true, "{job}");
+    assert_eq!(
+        result["mismatched"],
+        json!(["local-data/workspace/state.db"]),
+        "{job}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(to.join("workspace").join("lilith.yaml")).unwrap(),
+        yaml
+    );
+    assert!(
+        !to.join("local-data")
+            .join("workspace")
+            .join("state.db")
+            .exists()
+    );
+    assert!(to.join("restore.json").is_file());
+}
+
+/// A restore while a backup runs is refused with `backup.busy` in a backup's words; a backup,
+/// and another restore, while a restore is out are refused in a restore's (Appendix L).
+#[test] // spec: OPS-075, OPS-078
+fn a_restore_and_a_backup_exclude_each_other_in_their_own_words() {
+    let fx = Fx::stand_in();
+    let release = fx.env.root().join("release");
+    let summary =
+        json!({"message_type": "summary", "snapshot_id": SNAP, "data_added": 1}).to_string();
+    let mut held = row(&["backup"], &[summary]);
+    held["wait_for"] = json!(release.display().to_string());
+    let root = in_backup(&fx.ws);
+    let file = format!("{root}/notes.md");
+    let mut rows = vec![
+        held,
+        row(&["forget"], &[]),
+        row(&["prune"], &[]),
+        row(&["check"], &[]),
+    ];
+    rows.extend(backup_rows(&fx, &map_of(&fx, json!([])), &[file]));
+    let mut restoring = row(&["restore"], &[]);
+    restoring["wait_for"] = json!(release.display().to_string());
+    rows.push(restoring);
+    fx.script(&rows);
+    let mut app = fx.app();
+    let dst = add_drive(&mut app);
+    let mut cli = fx.cli_in(&fx.ws);
+    let what = json!({"kind": "file", "path": "notes.md"});
+    let busy = |out: &Value, message: &str| {
+        assert_eq!(
+            refusal(out),
+            ("backup.busy".to_string(), message.to_string())
+        );
+    };
+
+    let run = cli.tool("backup.run", json!({}), Some(&next_key()));
+    assert_eq!(run["status"], "ok", "{run}");
+    let to = fx.env.root().join("restored-busy");
+    busy(
+        &restore(&mut cli, &dst, &SNAP[..8], what.clone(), &to),
+        "A backup is running. Wait for it to finish, then restore.",
+    );
+    write_file(&release, b"go");
+    wait_job(
+        &mut cli,
+        run["structured"]["job"]["job_id"].as_str().unwrap(),
+        60,
+    );
+    lil_core::store::fsops::remove_file(&release).unwrap();
+
+    let job = start_restore(&mut cli, &dst, what.clone(), &to);
+    busy(
+        &cli.tool("backup.run", json!({}), Some(&next_key())),
+        "A restore is running. Wait for it to finish.",
+    );
+    busy(
+        &restore(
+            &mut cli,
+            &dst,
+            &SNAP[..8],
+            what,
+            &fx.env.root().join("restored-again"),
+        ),
+        "A restore is running. Wait for it to finish.",
+    );
+    write_file(&release, b"go");
+    let job = wait_job(&mut cli, &job, 60);
+    assert_eq!(job["status"], "succeeded", "{job}");
+    let run = cli.tool("backup.run", json!({}), Some(&next_key()));
+    assert_eq!(run["status"], "ok", "the lock is free again: {run}");
+    wait_job(
+        &mut cli,
+        run["structured"]["job"]["job_id"].as_str().unwrap(),
+        60,
+    );
+}
+
+/// A restore whose job is still queued when LILITH stops is never held for after the restart:
+/// it ends `interrupted` with `core.draining`, as any job that can't run again does, and
+/// `job.retry` says to start the restore again.
+#[test] // spec: OPS-075, ARCH-022
+fn a_restore_queued_at_a_restart_ends_interrupted() {
+    let mut fx = Fx::stand_in();
+    let file = format!("{}/notes.md", in_backup(&fx.ws));
+    fx.script(&backup_rows(&fx, &map_of(&fx, json!([])), &[file]));
+    let mut caps = lil_testkit::TEST_APP_CAPABILITIES.to_vec();
+    caps.push("queue.v1");
+    let mut app = TestApp::start_with_capabilities(
+        &fx.env,
+        Some(&fx.ws),
+        &["backups", "jobs", "confirmations"],
+        &caps,
+    );
+    let dst = add_drive(&mut app);
+    let paused = app.call("app/queue.pause", json!({"lane": "cpu"}));
+    assert_eq!(paused["result"]["status"], "ok", "{paused}");
+    let mut cli = fx.cli_in(&fx.ws);
+    let to = fx.env.root().join("restored-later");
+    let job = start_restore(
+        &mut cli,
+        &dst,
+        json!({"kind": "file", "path": "notes.md"}),
+        &to,
+    );
+    let queued = cli.tool_ok("job.wait", json!({"job_id": job, "timeout_s": 1}), None);
+    assert_eq!(queued["job"]["status"], "queued", "{queued}");
+    drop(cli);
+    drop(app);
+    fx.stop();
+    fx.start();
+    let mut cli = fx.cli_in(&fx.ws);
+    let after = cli.tool_ok("job.wait", json!({"job_id": job, "timeout_s": 1}), None);
+    let after = &after["job"];
+    assert_eq!(after["status"], "failed", "{after}");
+    assert_eq!(after["substatus"], "interrupted", "{after}");
+    assert_eq!(after["error"]["code"], "core.draining", "{after}");
+    let retried = cli.tool("job.retry", json!({"job_id": job}), Some(&next_key()));
+    assert_eq!(
+        refusal(&retried),
+        (
+            "job.not_retryable".to_string(),
+            format!(
+                "Job {job} is a restore, and LILITH keeps no copy of what it restores or where; \
+                 start the restore again."
+            )
+        )
+    );
+    assert!(restores(&fx).is_empty(), "{:?}", fx.calls());
+    assert!(!to.exists());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -701,6 +1170,54 @@ fn quick_check(path: &Path) -> String {
         .unwrap()
 }
 
+/// Every row of every table of the SQLite database at `path`, each as text, sorted; the rows
+/// that name any of `leave_out` left out. Read-only, so a database the core has open can be
+/// read as it stands.
+fn rows_of(path: &Path, leave_out: &[String]) -> Vec<String> {
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let tables: Vec<String> = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut rows = Vec::new();
+    for table in tables {
+        let mut select = db.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+        let columns = select.column_count();
+        let mut found = select.query([]).unwrap();
+        while let Some(row) = found.next().unwrap() {
+            let values: Vec<String> = (0..columns)
+                .map(|i| match row.get_ref(i).unwrap() {
+                    rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+                    other => format!("{other:?}"),
+                })
+                .collect();
+            let text = format!("{table}: {}", values.join(" | "));
+            if !leave_out.iter().any(|l| text.contains(l.as_str())) {
+                rows.push(text);
+            }
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// The rows in one of `before` and `after` but not the other.
+fn rows_changed(before: &[String], after: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = before
+        .iter()
+        .filter(|r| !after.contains(r))
+        .chain(after.iter().filter(|r| !before.contains(r)))
+        .cloned()
+        .collect();
+    out.sort();
+    out
+}
+
 /// The real restic (`lil dev fetch-tools`), in temporary folders, through the core: a backup
 /// made while a writer keeps creating projects, restored whole twice.
 ///
@@ -710,7 +1227,9 @@ fn quick_check(path: &Path) -> String {
 /// In place of its original, lost, on the original's volume, it keeps the original's id and the
 /// original's local data folder stays as it was, byte for byte. In both, the staged local data
 /// stays in the side folder, and nothing outside the side folder and the new local data folder
-/// changes: not the original workspace, its local data or the settings.
+/// changes: not the original workspace, its local data, the settings or the suite's local data
+/// (its stage folder and its `state.db`). The one write a restore makes outside its folder is
+/// its job's own bookkeeping, in the session workspace's job log and live `state.db`.
 #[test] // spec: OPS-075, OPS-087, CORE-005
 #[ignore = "restic"]
 fn the_real_restic_brings_a_workspace_back_beside_and_in_place_of_its_original() {
@@ -747,20 +1266,30 @@ fn the_real_restic_brings_a_workspace_back_beside_and_in_place_of_its_original()
     let mut app = fx.app();
     let dst = add_drive(&mut app);
     let stop = Arc::new(AtomicBool::new(false));
+    // Each write's times, as RFC 3339 to the second: when it was sent, when it was answered.
     let writer = {
         let (stop, mut pipe) = (stop.clone(), fx.cli_in(&fx.ws));
         std::thread::spawn(move || {
-            let mut made = 0;
+            let now = || {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                lil_schema::time::rfc3339(i64::try_from(secs).unwrap())
+            };
+            let mut writes = Vec::new();
             while !stop.load(Ordering::SeqCst) {
+                let sent = now();
+                let made = writes.len();
                 let out = pipe.tool(
                     "project.create",
                     json!({"project": format!("busy-{made}"), "name": format!("Busy {made}")}),
                     Some(&next_key()),
                 );
                 assert_eq!(out["status"], "ok", "{out}");
-                made += 1;
+                writes.push((sent, now()));
             }
-            made
+            writes
         })
     };
     let mut cli = fx.cli_in(&fx.ws);
@@ -772,9 +1301,22 @@ fn the_real_restic_brings_a_workspace_back_beside_and_in_place_of_its_original()
         600,
     );
     stop.store(true, Ordering::SeqCst);
-    let made = writer.join().unwrap();
+    let writes = writer.join().unwrap();
     assert_eq!(job["status"], "succeeded", "{job}");
-    assert!(made > 0, "the writer wrote during the backup");
+    // A write sent in a later second than the job was made, and answered in an earlier
+    // second than it ended, landed while the backup ran.
+    let (made, ended) = (
+        job["created"].as_str().unwrap(),
+        job["updated"].as_str().unwrap(),
+    );
+    let during = writes
+        .iter()
+        .filter(|(sent, done)| sent.as_str() > made && done.as_str() < ended)
+        .count();
+    assert!(
+        during > 0,
+        "no write landed while the backup ran ({made} to {ended}): {writes:?}"
+    );
     let listed = cli.tool_ok("backup.list", json!({"destination": dst}), None);
     let backup_id = listed["backups"][0]["id"].as_str().unwrap().to_string();
     // What the doctor finds in the original (the fixture's own gaps: no Git setup, a sealed
@@ -782,16 +1324,28 @@ fn the_real_restic_brings_a_workspace_back_beside_and_in_place_of_its_original()
     let original_problems =
         problems(&cli.tool_ok("workspace.doctor", json!({"fix": false}), Some(&next_key())));
 
-    // Two restores of the whole workspace; nothing outside their folders changes meanwhile
-    // (the open workspace's databases aside: the core keeps the jobs there, and holds them
-    // locked, as it does the workspace's core.lock; they are compared byte for byte below, with
-    // the core stopped).
+    // Two restores of the whole workspace; nothing outside their folders changes meanwhile.
+    // The workspace's core.lock and its local data folder's open databases (the core holds
+    // them, so their files can't be read whole) are left out of the file comparison; the
+    // databases are compared row by row instead, as are the suite's `state.db`, read as they
+    // stand. The one exception is each restore's own job bookkeeping (P6c-R7): in the session
+    // workspace's live `state.db`, the rows naming its job or its call's idempotency key and the
+    // jobs table's row counter; in its `index.db`, the row of the job log the file comparison
+    // allows; and in the suite's `state.db`, the one-row counter that orders every job
+    // submitted (`job_order`).
     let open_dbs: Vec<PathBuf> = std::fs::read_dir(&original_local)
         .unwrap()
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.to_string_lossy().contains(".db"))
         .collect();
+    let databases: Vec<PathBuf> = open_dbs
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "db"))
+        .cloned()
+        .chain([fx.env.env.local_dir().join("state.db")])
+        .collect();
+    let suite_stage = fx.env.env.local_dir().join("backup-stage");
     let core_lock = fx.ws.join(".lilith").join("core.lock");
     let watched = |fx: &Fx| {
         let skip: Vec<&Path> = open_dbs.iter().map(PathBuf::as_path).collect();
@@ -799,19 +1353,34 @@ fn the_real_restic_brings_a_workspace_back_beside_and_in_place_of_its_original()
             tree(&fx.ws, &[&core_lock]),
             tree(&original_local, &skip),
             tree(&fx.env.env.data_dir(), &[]),
+            tree(&suite_stage, &[]),
         )
     };
     let before = watched(&fx);
+    let mut bookkeeping: Vec<String> = vec![
+        "queue/jobs.".to_string(),
+        "sqlite_sequence: jobs |".to_string(),
+        "job_order: ".to_string(),
+    ];
+    let rows_before: Vec<Vec<String>> = databases.iter().map(|d| rows_of(d, &[])).collect();
     let beside = fx.env.root().join("restored-beside");
     let in_place = fx.env.root().join("restored-in-place");
     for to in [&beside, &in_place] {
-        let out = restore(&mut cli, &dst, &backup_id, json!({"kind": "workspace"}), to);
-        assert_eq!(out["status"], "ok", "{out}");
-        let job = wait_job(
-            &mut cli,
-            out["structured"]["job"]["job_id"].as_str().unwrap(),
-            600,
+        let key = next_key();
+        let out = cli.tool(
+            "backup.restore",
+            json!({
+                "destination": dst,
+                "backup_id": backup_id,
+                "what": {"kind": "workspace"},
+                "to": to.display().to_string(),
+            }),
+            Some(&key),
         );
+        assert_eq!(out["status"], "ok", "{out}");
+        let job_id = out["structured"]["job"]["job_id"].as_str().unwrap();
+        bookkeeping.extend([job_id.to_string(), key]);
+        let job = wait_job(&mut cli, job_id, 600);
         assert_eq!(job["status"], "succeeded", "{job}");
         let result = &job["result"]["structured"];
         assert_eq!(result["outcome"], "ok", "{job}");
@@ -847,9 +1416,29 @@ fn the_real_restic_brings_a_workspace_back_beside_and_in_place_of_its_original()
         Vec::<PathBuf>::new(),
         "the settings"
     );
+    assert_eq!(
+        changed(&before.3, &after.3),
+        Vec::<PathBuf>::new(),
+        "the suite's stage folder"
+    );
     drop(cli);
     drop(app);
     fx.stop();
+    // The databases, row by row, with the core stopped: only the restores' own bookkeeping.
+    let left = |rows: &[String]| -> Vec<String> {
+        rows.iter()
+            .filter(|r| !bookkeeping.iter().any(|b| r.contains(b.as_str())))
+            .cloned()
+            .collect()
+    };
+    for (db, rows) in databases.iter().zip(&rows_before) {
+        assert_eq!(
+            rows_changed(&left(rows), &rows_of(db, &bookkeeping)),
+            Vec::<String>::new(),
+            "{}",
+            db.display()
+        );
+    }
 
     // Beside the original: a copy with its own id, its new local data folder filled from the
     // staged local data before it opens.

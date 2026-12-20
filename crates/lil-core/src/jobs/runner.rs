@@ -3020,10 +3020,15 @@ fn never_ran(substatus: Option<Substatus>) -> bool {
 /// The kind of a director task (CORE-118): never held by a restart (ARCH-022 until the
 /// director plan).
 const DIRECTOR_TASK_KIND: &str = "assistant_task";
+/// `backup.restore`'s job: what it restores lives in the core's memory only (no path is in its
+/// row, Appendix L "Paths"), so a restart never holds it: it is interrupted with
+/// `core.draining`, and `job.retry` says to start it again.
+const RESTORE_KIND: &str = "backup.restore";
 
 /// Whether a restart holds `row` (P4a-R41; Appendix G "Restart hold"): a queued job that never
 /// reached an engine (`waiting`, `waiting_for_vram` or `queue_paused`, and no engine id),
-/// other than a director task and a job the core submitted itself (Checkpoint A M2). A retry
+/// other than a director task, a restore ([`RESTORE_KIND`], Appendix L) and a job the core
+/// submitted itself (Checkpoint A M2). A retry
 /// still waiting for the prompt of the job it re-runs (`submitting` with `retry_of` and
 /// `withdrawn_id`, [`JobRow::waits_for_earlier_prompt`]) and no engine id of its own is one
 /// too (audit L2): its prompt id is persisted before it is posted (CORE-120), so it posted
@@ -3036,6 +3041,7 @@ fn holdable(row: &JobRow) -> bool {
             || (row.waits_for_earlier_prompt() && !row.external_side_effects))
         && row.external_id.is_none()
         && row.kind != DIRECTOR_TASK_KIND
+        && row.kind != RESTORE_KIND
         && !cores_own(row)
 }
 
@@ -3713,9 +3719,16 @@ impl Jobs {
             }
         }
         let origin = row.origin.ok_or_else(|| {
-            not_retryable(format!(
-                "Job {id} was not started by a tool call, so there is nothing to run again."
-            ))
+            not_retryable(if row.kind == RESTORE_KIND {
+                format!(
+                    "Job {id} is a restore, and LILITH keeps no copy of what it restores or \
+                     where; start the restore again."
+                )
+            } else {
+                format!(
+                    "Job {id} was not started by a tool call, so there is nothing to run again."
+                )
+            })
         })?;
         Ok(RetryPlan {
             origin,

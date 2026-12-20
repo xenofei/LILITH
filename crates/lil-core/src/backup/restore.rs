@@ -35,9 +35,11 @@
 //!
 //! **Bringing work back** ([`fill_local_data`]): `<side>\workspace` opened as a workspace whose
 //! local data folder doesn't exist yet (a copy beside the original, OPS-087, or in place of the
-//! original on another volume) gets that folder filled from `<side>\local-data\workspace\`. An
-//! existing local data folder is never written, replaced or moved to the trash; the
-//! side folder keeps its staged local data in every case.
+//! original on another volume) gets that folder filled from `<side>\local-data\workspace\`,
+//! through a temporary folder beside it renamed into place once whole, so a fill that fails
+//! leaves no local data folder and is tried again. An existing local data folder is never
+//! written, replaced or moved to the trash; the side folder keeps its staged local data in
+//! every case.
 //!
 //! No path is ever in a log line here, nor in an error message a job keeps: paths go only to
 //! the `ui:*` and `cli` callers, in the job's result (Appendix L "Paths").
@@ -73,10 +75,19 @@ pub const NOT_EMPTY: &str = "That folder isn't empty. Pick an empty or new folde
 pub const INSIDE: &str =
     "That folder is inside a workspace or LILITH's own folders. Pick a folder outside them.";
 pub const NOT_HELD: &str = "That backup doesn't hold what you picked.";
+/// A restore's job that runs without what its call checked, kept in memory only: after a
+/// restart that didn't interrupt it (`params.invalid`; Appendix L "Restore").
+pub const RESTARTED: &str =
+    "This restore can't go on, since LILITH stopped after it began. Start it again.";
 
 /// `That backup isn't on <label> any more.`
 pub fn gone_message(label: &str) -> String {
     format!("That backup isn't on {label} any more.")
+}
+
+/// `That backup id matches more than one backup on <label>. Give more of its characters.`
+pub fn ambiguous_message(label: &str) -> String {
+    format!("That backup id matches more than one backup on {label}. Give more of its characters.")
 }
 
 /// `That folder is synced by <provider>. Pick a folder that isn't synced.`
@@ -312,12 +323,17 @@ pub fn plan(what: &What, map: &StageMap) -> Vec<Include> {
             includes
         }
         What::File { path } => {
-            let (folder, name) = split_last(path);
-            let staged = map
-                .items
-                .iter()
-                .any(|item| item.staged.is_some() && item.restores_to == in_ws(path));
-            let from = if staged {
+            // A staged file is named as the map names it: a path's case doesn't matter on
+            // Windows, and restic's does.
+            let staged = map.items.iter().find_map(|item| {
+                item.staged.as_ref()?;
+                item.restores_to
+                    .eq_ignore_ascii_case(&in_ws(path))
+                    .then(|| item.restores_to.strip_prefix(&format!("{WORKSPACE}/")))
+                    .flatten()
+            });
+            let (folder, name) = split_last(staged.unwrap_or(path));
+            let from = if staged.is_some() {
                 joined(&staged_ws, folder)
             } else {
                 joined(WORKSPACE, folder)
@@ -548,8 +564,10 @@ fn asset_folder(manifest: &str) -> Option<&str> {
 
 /// Checks what the restore into `side` brought back of `what` (module docs): each file of a
 /// sealed version against its manifest, whose text `manifest` gives by its workspace-relative
-/// path (`None`: it isn't in the backup), and, for a part restored without the overlay, each
-/// staged copy against the map's SHA-256.
+/// path, and, for a part restored without the overlay, each staged copy against the map's
+/// SHA-256. A manifest `manifest` can't give (`None`: `restic dump` failed, after its unlock and
+/// retry) or that doesn't read as one leaves its files unverified: the manifest is listed
+/// (for a file, that file), as a file that doesn't match is (Appendix L "Verification").
 pub fn verify(
     side: &Path,
     what: &What,
@@ -596,10 +614,16 @@ pub fn verify(
         if !asset_in(folder, rel) {
             continue;
         }
+        let unverified = match what {
+            What::File { path } => path.as_str(),
+            _ => rel,
+        };
         let Some(text) = manifest(rel) else {
+            found.mismatched.push(mismatched(unverified));
             continue;
         };
         let Ok((parsed, _)) = lil_schema::Manifest::parse(&text) else {
+            found.mismatched.push(mismatched(unverified));
             continue;
         };
         for (inner, want) in &parsed.view().hashes {
@@ -634,28 +658,60 @@ pub fn side_tokens(side: &Path) -> Tokens {
     }
 }
 
+/// The side folder's part a token stands for (Appendix L "Overlay"), `/`-separated.
+fn side_part(token: &str) -> Option<&'static str> {
+    match token {
+        WORKSPACE => Some(SIDE_WORKSPACE),
+        DATA => Some(SIDE_SETTINGS),
+        LOCAL => Some(SIDE_SUITE_LOCAL),
+        WORKSPACE_LOCAL => Some(SIDE_WORKSPACE_LOCAL),
+        _ => None,
+    }
+}
+
 /// The overlay of a whole workspace restored into `side` (module docs): the map's staged items
 /// from the stage restored into `local-data\suite\backup-stage\`, each to its token path under
-/// the side folder. The live items were restored where they go already.
+/// the side folder. The live items were restored where they go already. A staged copy that
+/// can't be read or doesn't match the map's SHA-256 isn't put in place: it is given back, by the
+/// path it would have had relative to the side folder, to be listed as mismatched (Appendix L
+/// "Overlay").
 ///
 /// # Errors
-/// [`stage::overlay`]'s.
-pub fn overlay(side: &Path, map: &StageMap) -> Result<(), StageError> {
-    let staged_only = StageMap {
-        items: map
-            .items
-            .iter()
-            .filter(|item| item.staged.is_some())
-            .cloned()
-            .collect(),
-        ..map.clone()
-    };
-    let targets = side_tokens(side);
+/// [`stage::overlay`]'s, for the items that match; see [`overlay_message`].
+pub fn overlay(side: &Path, map: &StageMap) -> Result<Vec<String>, StageError> {
     let stage_folder = SIDE_STAGE
         .split('/')
         .fold(side.to_path_buf(), |acc, n| acc.join(n));
+    let mut mismatched = Vec::new();
+    let mut items = Vec::new();
+    for item in map.items.iter().filter(|item| item.staged.is_some()) {
+        let copy = item.staged.as_deref().and_then(|s| stage::relative(s).ok());
+        let matches = match (copy, &item.sha256) {
+            (Some(copy), Some(want)) => stage::sha256_file(&stage_folder.join(copy))
+                .is_ok_and(|got| got.eq_ignore_ascii_case(want)),
+            // stage::overlay refuses it, in its words.
+            _ => true,
+        };
+        if matches {
+            items.push(item.clone());
+            continue;
+        }
+        let (token, rest) = item
+            .restores_to
+            .split_once('/')
+            .unwrap_or((&item.restores_to, ""));
+        match side_part(token) {
+            Some(part) if stage::relative(rest).is_ok() => mismatched.push(joined(part, rest)),
+            // stage::overlay refuses it, in its words.
+            _ => items.push(item.clone()),
+        }
+    }
+    let targets = side_tokens(side);
     stage::overlay(
-        &staged_only,
+        &StageMap {
+            items,
+            ..map.clone()
+        },
         &stage_folder,
         &targets,
         &targets,
@@ -663,7 +719,17 @@ pub fn overlay(side: &Path, map: &StageMap) -> Result<(), StageError> {
             side_folder: side,
             new_local_data: None,
         },
-    )
+    )?;
+    Ok(mismatched)
+}
+
+/// The words of an overlay's failure during a restore (Appendix L "Restoring"): never the
+/// backup's own ("The backup's copy …").
+pub fn overlay_message(e: &StageError) -> String {
+    match e {
+        StageError::Io(why) => format!("The restored local data couldn't be put in place: {why}"),
+        other => other.message(),
+    }
 }
 
 /// `restore.json` (Appendix L "The side folder").
@@ -730,28 +796,129 @@ pub fn side_folder_of(workspace: &Path) -> Option<PathBuf> {
     (file.version == RESTORE_VERSION).then(|| side.to_path_buf())
 }
 
+/// The temporary folder beside a local data folder `local` that [`fill_local_data`] fills
+/// before it renames it into place.
+pub fn filling_folder(local: &Path) -> Option<PathBuf> {
+    let name = local.file_name()?.to_str()?;
+    Some(local.with_file_name(format!("{name}.filling")))
+}
+
+/// Why [`fill_local_data`] couldn't fill a local data folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FillError {
+    /// Less free space than the side folder's `local-data\workspace\` holds.
+    NoRoom { free: u64, needed: u64 },
+    /// A file call failed.
+    Io(io::ErrorKind),
+}
+
+impl FillError {
+    /// Its reason, as a warning gives it.
+    pub fn why(&self) -> String {
+        match self {
+            FillError::NoRoom { free, needed } => format!(
+                "the drive has {} free and it needs about {}",
+                size_text(*free),
+                size_text(*needed)
+            ),
+            FillError::Io(kind) => format!("a copy failed: {kind}"),
+        }
+    }
+
+    /// The warning of `workspace.create` and `workspace.set_default` (Appendix L "Bringing work
+    /// back"): `opened`, when the call then opens the workspace, which makes it a new local data
+    /// folder; else it is tried again at the next call.
+    pub fn warning(&self, opened: bool) -> String {
+        let why = self.why();
+        if opened {
+            format!(
+                "The restored local data couldn't be put in place ({why}), so this workspace \
+                 opened with new local data. The restored copy stays in the restore folder."
+            )
+        } else {
+            format!(
+                "The restored local data couldn't be put in place ({why}). It is tried again \
+                 when this workspace is next added or made the default."
+            )
+        }
+    }
+}
+
+/// The bytes of the files under `dir`.
+fn bytes_in(dir: &Path) -> io::Result<u64> {
+    let mut total = 0;
+    for name in stage::files_in(dir)? {
+        total += std::fs::metadata(lil_platform::fs::long_path(&dir.join(&name)))?.len();
+    }
+    for name in stage::folders_in(dir)? {
+        total += bytes_in(&dir.join(name))?;
+    }
+    Ok(total)
+}
+
 /// When `workspace` is a restored whole workspace ([`side_folder_of`]) and its local data
-/// folder `local` doesn't exist yet, makes `local` and fills it from the side folder's
-/// `local-data\workspace\`, never replacing a file (module docs). Whether it filled it. An
-/// existing `local` is never touched, and the side folder keeps its copy.
+/// folder `local` doesn't exist yet, fills `local` from the side folder's
+/// `local-data\workspace\` (module docs). Whether it filled it. An existing `local` is never
+/// touched, and the side folder keeps its copy.
+///
+/// The copy goes into [`filling_folder`] first, after a check of the free space there
+/// (`free_bytes`), and that folder is renamed to `local` only once it is whole, so a fill that
+/// fails leaves no `local`, and the next call tries again. The temporary folder is the core's
+/// own copy of what the side folder keeps: one left by an earlier fill, and one a failed fill
+/// made, is deleted (CORE-110). The fail point `restore.before_fill_rename` is hit before the
+/// rename.
 ///
 /// # Errors
-/// A file call's.
-pub fn fill_local_data(workspace: &Path, local: &Path) -> io::Result<bool> {
+/// [`FillError`].
+pub fn fill_local_data(
+    workspace: &Path,
+    local: &Path,
+    free_bytes: &super::run::FreeBytes,
+    fp: &crate::store::FailPoints,
+) -> Result<bool, FillError> {
+    let io = |e: io::Error| FillError::Io(e.kind());
     let Some(side) = side_folder_of(workspace) else {
         return Ok(false);
     };
     match std::fs::symlink_metadata(lil_platform::fs::long_path(local)) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Ok(_) => return Ok(false),
-        Err(e) => return Err(e),
+        Err(e) => return Err(io(e)),
     }
     let from = side_tokens(&side).workspace_local;
     if !from.is_dir() {
         return Ok(false);
     }
-    stage::copy_tree(&from, local)?;
+    let (Some(parent), Some(filling)) = (local.parent(), filling_folder(local)) else {
+        return Err(FillError::Io(io::ErrorKind::InvalidInput));
+    };
+    fsops::ensure_dir(parent).map_err(io)?;
+    remove_filling(&filling).map_err(io)?;
+    let needed = bytes_in(&from).map_err(io)?;
+    if let Ok(free) = free_bytes(parent)
+        && free < needed
+    {
+        return Err(FillError::NoRoom { free, needed });
+    }
+    let filled = stage::copy_tree(&from, &filling)
+        .and_then(|()| fp.hit("restore.before_fill_rename"))
+        .and_then(|()| fsops::move_new(&filling, local));
+    if let Err(e) = filled {
+        if let Err(left) = remove_filling(&filling) {
+            tracing::warn!(error_kind = ?left.kind(), "a failed fill's temporary folder stays");
+        }
+        return Err(io(e));
+    }
     Ok(true)
+}
+
+/// Deletes the temporary folder `filling` of a fill ([`fill_local_data`]), if it is there: the
+/// core's own copy of the side folder's local data, never a live local data folder.
+fn remove_filling(filling: &Path) -> io::Result<()> {
+    match fsops::remove_dir_all(filling) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -933,6 +1100,21 @@ mod tests {
                 "workspace/projects/p/assets/a"
             )]
         );
+        // In another case: named as the map names it.
+        assert_eq!(
+            plan(
+                &What::File {
+                    path: "Projects/P/Assets/A/A.Manifest.JSON".into()
+                },
+                &m
+            ),
+            plan(
+                &What::File {
+                    path: "projects/p/assets/a/a.manifest.json".into()
+                },
+                &m
+            )
+        );
         assert_eq!(
             plan(
                 &What::File {
@@ -1064,6 +1246,36 @@ mod tests {
                 mismatched: Vec::new()
             }
         );
+
+        // A manifest that can't be read (its dump failed) or isn't one leaves its files
+        // unverified: the manifest is listed, or, for one file, that file.
+        for text in [None, Some("not a manifest".to_string())] {
+            let found = verify(side.path(), &What::Workspace, &m, &mut |_: &str| {
+                text.clone()
+            });
+            assert_eq!(found.verified, 0);
+            assert!(
+                found
+                    .mismatched
+                    .contains(&"workspace/projects/p/assets/a/a.manifest.json".to_string()),
+                "{found:?}"
+            );
+            let found = verify(
+                side.path(),
+                &What::File {
+                    path: "projects/p/assets/a/v1/good.png".into(),
+                },
+                &m,
+                &mut |_: &str| text.clone(),
+            );
+            assert_eq!(
+                found,
+                Verified {
+                    verified: 0,
+                    mismatched: vec!["workspace/projects/p/assets/a/v1/good.png".into()]
+                }
+            );
+        }
     }
 
     fn json_manifest(hashes: &[(&str, String)]) -> String {
@@ -1076,9 +1288,12 @@ mod tests {
 
     /// A restored workspace's new local data folder is filled from its side folder, which
     /// keeps its copy; an existing local data folder, or a workspace that isn't a restored
-    /// one, is left as it is.
-    #[test] // spec: OPS-087
+    /// one, is left as it is. A fill without room, or one that fails part way, leaves no local
+    /// data folder and no temporary one, so the next fill starts afresh.
+    #[test] // spec: OPS-087, CORE-110
     fn a_new_local_data_folder_is_filled_and_an_existing_one_never_touched() {
+        let room = |_: &Path| Ok(1u64 << 40);
+        let none = crate::store::FailPoints::none();
         let root = tempfile::tempdir().unwrap();
         let side = root.path().join("side");
         let ws = side.join("workspace");
@@ -1097,7 +1312,7 @@ mod tests {
         );
         let local = root.path().join("local").join("workspaces").join("new");
         // Not a restored workspace yet: no restore.json.
-        assert!(!fill_local_data(&ws, &local).unwrap());
+        assert!(!fill_local_data(&ws, &local, &room, &none).unwrap());
         assert!(!local.exists());
         let file = RestoreFile {
             version: RESTORE_VERSION,
@@ -1110,7 +1325,33 @@ mod tests {
         write_restore_file(&side, &file).unwrap();
         assert_eq!(side_folder_of(&ws).as_deref(), Some(side.as_path()));
         assert_eq!(side_folder_of(&side), None);
-        assert!(fill_local_data(&ws, &local).unwrap());
+        let filling = filling_folder(&local).unwrap();
+        assert_eq!(filling, local.with_file_name("new.filling"));
+        // No room for its 10 bytes.
+        assert_eq!(
+            fill_local_data(&ws, &local, &|_: &Path| Ok(3), &none),
+            Err(FillError::NoRoom {
+                free: 3,
+                needed: 10
+            })
+        );
+        assert!(!local.exists() && !filling.exists());
+        // A copy that fails part way, here before the rename.
+        let failing = crate::store::FailPoints::none();
+        failing.on(
+            "restore.before_fill_rename",
+            Box::new(|| Err(io::Error::from(io::ErrorKind::StorageFull))),
+        );
+        assert_eq!(
+            fill_local_data(&ws, &local, &room, &failing),
+            Err(FillError::Io(io::ErrorKind::StorageFull))
+        );
+        assert!(!local.exists() && !filling.exists());
+        // A temporary folder an earlier fill left is the fill's own: it goes.
+        put(&filling.join("left"), b"x");
+        assert!(fill_local_data(&ws, &local, &room, &none).unwrap());
+        assert!(!filling.exists());
+        assert!(!local.join("left").exists());
         assert_eq!(std::fs::read(local.join("state.db")).unwrap(), b"staged");
         assert_eq!(
             std::fs::read(local.join("snapshots").join("s1")).unwrap(),
@@ -1124,7 +1365,7 @@ mod tests {
         // An existing local data folder: never written.
         let live = root.path().join("local").join("workspaces").join("live");
         put(&live.join("state.db"), b"live");
-        assert!(!fill_local_data(&ws, &live).unwrap());
+        assert!(!fill_local_data(&ws, &live, &room, &none).unwrap());
         assert_eq!(std::fs::read(live.join("state.db")).unwrap(), b"live");
         assert_eq!(stage::files_in(&live).unwrap(), ["state.db"]);
     }

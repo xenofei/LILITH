@@ -67,6 +67,10 @@ pub const NAMES: &[&str] = &[
     // the call waits while it errs, a minute at most (a test holds it here until the job has
     // ended).
     "backup.run_submitted",
+    // Plan 6c: after a restored workspace's local data was copied into its temporary folder,
+    // before that folder is renamed into place (a test fails the fill here; Appendix L
+    // "Bringing work back").
+    "restore.before_fill_rename",
     // After `collection.delete` put the deleted entry in the trash, before the YAML edit takes
     // it out of `registry/collections.yaml` (plan 4b, Task 9; CORE-155).
     "collections.after_payload",

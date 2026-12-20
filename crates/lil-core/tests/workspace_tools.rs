@@ -2621,3 +2621,93 @@ fn a_held_workspace_cant_move_and_the_next_core_serves_the_moved_folder() {
     assert!(moved.join(r"notes\a.txt").is_file());
     assert!(!first.exists(), "nothing is written at the old path");
 }
+
+/// A restored workspace (Appendix L "Bringing work back") whose local data fill fails part way
+/// is registered with a warning that says so, and leaves no local data folder and no temporary
+/// one; the next call that makes it the default fills it (OPS-087).
+#[test] // spec: OPS-087, CORE-110
+fn a_failed_fill_of_a_restored_workspace_is_reported_and_tried_again() {
+    use lil_core::backup::restore::{RESTORE_VERSION, RestoreFile, write_restore_file};
+    let env = TestEnv::new();
+    let side = env.root().join("restored");
+    let made = env.make_workspace("made");
+    let ws = side.join("workspace");
+    lil_core::store::fsops::ensure_dir(&side).unwrap();
+    #[allow(clippy::disallowed_methods)] // the test's own folder, moved into the side folder
+    std::fs::rename(&made, &ws).unwrap();
+    write_restore_file(
+        &side,
+        &RestoreFile {
+            version: RESTORE_VERSION,
+            destination: "dst_0123abcd".into(),
+            backup_id: "ab".repeat(32),
+            backup_time: "2026-12-19T00:00:00Z".into(),
+            workspace_id: None,
+            made: "2026-12-19T00:00:00Z".into(),
+        },
+    )
+    .unwrap();
+    let staged = side
+        .join("local-data")
+        .join("workspace")
+        .join("snapshots")
+        .join("s1");
+    write_file(&staged, b"snap");
+    // The first fill fails before its rename, as a full disk part way would.
+    let fp = FailPoints::none();
+    let failed = Arc::new(AtomicBool::new(false));
+    {
+        let failed = failed.clone();
+        fp.on(
+            "restore.before_fill_rename",
+            Box::new(move || {
+                if failed.swap(true, Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(io::Error::from(io::ErrorKind::StorageFull))
+                }
+            }),
+        );
+    }
+    let _core = core_with(&env, Arc::new(SystemProbe), fp);
+    let mut pipe = none(&env);
+    let out = create(&mut pipe, json!({"path": arg(&ws), "default": false}));
+    assert_eq!(out["status"], "ok", "{out}");
+    let warnings: Vec<&str> = out["structured"]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap())
+        .collect();
+    let expected = format!(
+        "The restored local data couldn't be put in place (a copy failed: {}). It is tried \
+         again when this workspace is next added or made the default.",
+        io::ErrorKind::StorageFull
+    );
+    assert_eq!(warnings, [expected.as_str()], "{out}");
+    let local = env.workspace_local_dir(&ws);
+    let filling = local.with_file_name(format!(
+        "{}.filling",
+        local.file_name().unwrap().to_string_lossy()
+    ));
+    assert!(!local.exists(), "no local data folder after a failed fill");
+    assert!(!filling.exists(), "no temporary folder after a failed fill");
+
+    let out = pipe.tool(
+        "workspace.set_default",
+        json!({"path": arg(&ws)}),
+        Some(&key()),
+    );
+    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(out["structured"]["warnings"], json!([]), "{out}");
+    assert_eq!(
+        std::fs::read(local.join("snapshots").join("s1")).unwrap(),
+        b"snap"
+    );
+    assert!(!filling.exists());
+    assert_eq!(
+        std::fs::read(&staged).unwrap(),
+        b"snap",
+        "the side folder keeps it"
+    );
+}
