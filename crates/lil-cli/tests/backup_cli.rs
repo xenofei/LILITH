@@ -519,3 +519,102 @@ fn list_prints_the_backups_newest_first_or_says_why_it_cant() {
         "{out:?}"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// restore
+// ---------------------------------------------------------------------------------------------
+
+/// `path` as restic names it in a backup (`/C/a/b`).
+fn in_backup(path: &Path) -> String {
+    let text = path.display().to_string();
+    let (drive, rest) = text
+        .split_once(":\\")
+        .expect("an absolute path with a drive");
+    format!("/{drive}/{}", rest.replace('\\', "/"))
+}
+
+/// `restore --path` brings one file back into a new folder and prints the result's words: exit
+/// 0. A folder that isn't empty is refused on stderr before restic restores anything: exit 1.
+#[test] // spec: OPS-075, OPS-078
+fn restore_brings_a_file_back_into_a_new_folder_or_says_why_it_cant() {
+    let snap = "3c4f5e6d7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d";
+    let env_rows = |d: &Drives| {
+        let stage = d.env.env.local_dir().join("backup-stage");
+        let snapshot = json!([{
+            "id": snap,
+            "time": "2026-12-19T10:00:00Z",
+            "tags": ["manual", format!("ws-{}", d.env.workspace_id(&d.ws))],
+            "paths": [d.ws.display().to_string(), stage.display().to_string()],
+            "summary": {"total_files_processed": 1, "total_bytes_processed": 6},
+        }]);
+        let map = json!({
+            "version": 1,
+            "made": "2026-12-19T10:00:00Z",
+            "roots": {
+                "<workspace>": d.ws.display().to_string(),
+                "<local>": d.env.env.local_dir().display().to_string(),
+            },
+            "items": [],
+        });
+        let notes = format!("{}/notes", in_backup(&d.ws));
+        let node = json!({"message_type": "node", "type": "file",
+                          "path": format!("{notes}/a.txt"), "size": 6});
+        let mut restored = row(&["restore", &format!("{snap}:{notes}")], &[], 0);
+        restored["files"] = json!({"a.txt": "a note"});
+        vec![
+            row(&["snapshots"], &[snapshot.to_string()], 0),
+            row(
+                &["dump", &format!("{}/stage-map.json", in_backup(&stage))],
+                &[map.to_string()],
+                0,
+            ),
+            row(&["ls"], &[node.to_string()], 0),
+            restored,
+        ]
+    };
+    let d = Drives::new(&["BLUE"], &[]);
+    d.script(&env_rows(&d));
+    let to = d.env.root().join("restored");
+    let to_text = to.display().to_string();
+
+    let out = d.env.lil(&[
+        "backup",
+        "restore",
+        &d.ids[0],
+        &snap[..8],
+        "--path",
+        r"notes\a.txt",
+        "--to",
+        &to_text,
+    ]);
+    assert_eq!(out.code, 0, "{out:?}");
+    let lines: Vec<&str> = out
+        .stdout
+        .lines()
+        .filter(|l| !l.starts_with("Restoring: "))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            format!("Restored 1 file (6 B) into {to_text}.").as_str(),
+            "0 sealed files match their records.",
+            "To bring something back, add it through the Inbox or Save to project.",
+        ],
+        "{out:?}"
+    );
+    assert_eq!(
+        std::fs::read(to.join("workspace").join("notes").join("a.txt")).unwrap(),
+        b"a note"
+    );
+
+    let out = d
+        .env
+        .lil(&["backup", "restore", &d.ids[0], &snap[..8], "--to", &to_text]);
+    assert_eq!(out.code, 1, "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert_eq!(
+        out.stderr.trim_end(),
+        "That folder isn't empty. Pick an empty or new folder.",
+        "{out:?}"
+    );
+}

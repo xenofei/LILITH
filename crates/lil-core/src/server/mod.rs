@@ -113,7 +113,7 @@ use crate::session::Session;
 use crate::state::{OnFatal, StateError, StateRegistry};
 use crate::store::Personal;
 use crate::telemetry::{self, HwSources, PowerSettings, Telemetry, TickMode};
-use crate::tools::backup_tools::{BackupParts, Backups, RunJob, register_backup_tools};
+use crate::tools::backup_tools::{BackupParts, Backups, RestoreJob, RunJob, register_backup_tools};
 use crate::tools::{
     AssetServices, Dispatcher, PipelineHooks, Registry, TestGates, TestJobHandler, ToolEstimates,
     core_registry, register_desktop_tools, register_hw_tick, register_telemetry_tools,
@@ -861,6 +861,8 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     }
     let backup_job = RunJob::new(&backups);
     jobs.register(backup_job.clone());
+    let restore_job = RestoreJob::new(&backups);
+    jobs.register(restore_job.clone());
     jobs.set_preempt_agent_batches(preempt_agent_batches(&cfg.env));
     // The stall rule (ARCH-072): checked every 5 s while the core serves.
     jobs.set_stall_after(cfg.stall_after);
@@ -921,6 +923,7 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     jobs.add_completion(diagnostics.clone());
     // A backup run that ended without running lets the backup lock go.
     jobs.add_completion(backup_job);
+    jobs.add_completion(restore_job);
     jobs.set_reservations(caps.clone());
     // A dead core's held reservations, decided by its calls' usage rows before the meter's
     // recovery removes them (CORE-088); then the usage rows a dead core left become `pending`

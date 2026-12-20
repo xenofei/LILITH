@@ -637,15 +637,15 @@ fn names_in(dir: &Path, keep: fn(&std::fs::Metadata) -> bool) -> io::Result<Vec<
     Ok(names)
 }
 
-fn files_in(dir: &Path) -> io::Result<Vec<String>> {
+pub(crate) fn files_in(dir: &Path) -> io::Result<Vec<String>> {
     names_in(dir, std::fs::Metadata::is_file)
 }
 
-fn folders_in(dir: &Path) -> io::Result<Vec<String>> {
+pub(crate) fn folders_in(dir: &Path) -> io::Result<Vec<String>> {
     names_in(dir, std::fs::Metadata::is_dir)
 }
 
-fn sha256_file(path: &Path) -> io::Result<String> {
+pub(crate) fn sha256_file(path: &Path) -> io::Result<String> {
     use std::io::Read as _;
     let mut file = std::fs::File::open(lil_platform::fs::long_path(path))?;
     let mut hasher = Sha256::new();
@@ -792,7 +792,7 @@ fn token_path(path: &str) -> Result<(&str, PathBuf), StageError> {
 
 /// A `/`-separated relative path made only of plain names: no root, drive, `.` or `..`, no
 /// empty part and no `\` or `:`, so it can't leave the folder it is joined to.
-fn relative(rest: &str) -> Result<PathBuf, StageError> {
+pub(crate) fn relative(rest: &str) -> Result<PathBuf, StageError> {
     let leaves = || StageError::Refused("a path in the map would leave its folder".into());
     let mut out = PathBuf::new();
     for part in rest.split('/') {
@@ -816,7 +816,7 @@ fn may_write(token: &str, path: &Path, within: &Within<'_>) -> bool {
         || (token == WORKSPACE_LOCAL && within.new_local_data.is_some_and(|f| inside(path, f)))
 }
 
-fn inside(path: &Path, folder: &Path) -> bool {
+pub(crate) fn inside(path: &Path, folder: &Path) -> bool {
     let plain = |p: &Path| {
         p.is_absolute()
             && p.components()
@@ -838,7 +838,7 @@ fn inside(path: &Path, folder: &Path) -> bool {
 
 /// Copies the folder `from` to `to` (made), file by file, never replacing a file; links are
 /// left out.
-fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     fsops::ensure_dir(to)?;
     for name in files_in(from)? {
         fsops::copy_new(&from.join(&name), &to.join(&name))?;

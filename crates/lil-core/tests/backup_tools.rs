@@ -309,6 +309,7 @@ impl Drive {
                 }),
                 synced_by: Arc::new(|_: &Path| None),
                 protected: Arc::new(|_: &Path| (Location::Local, vec![1])),
+                free_bytes: Arc::new(|_: &Path| Ok(1 << 40)),
             },
             restic_exe: ensure_built().test_restic.clone(),
             lil_exe: env.root().join("bin").join("lil.exe"),
@@ -1335,8 +1336,8 @@ fn code(out: &Outcome<ToolOutput>) -> (String, String) {
     }
 }
 
-/// Agents read the backup state and never start a backup or change the destinations:
-/// `caller.not_allowed` with Appendix L's words, before anything runs or is asked.
+/// Agents read the backup state and never start a backup or a restore or change the
+/// destinations: `caller.not_allowed` with Appendix L's words, before anything runs or is asked.
 #[tokio::test] // spec: CORE-108, OPS-078
 async fn agents_read_but_never_start_or_change_backups() {
     let _turn = ONE.lock().await;
@@ -1377,6 +1378,15 @@ async fn agents_read_but_never_start_or_change_backups() {
                 json!({"kind": "drive", "volume_guid": GUID}),
             ),
             ("backup.destination_remove", json!({"id": "dst_00000001"})),
+            (
+                "backup.restore",
+                json!({
+                    "destination": "dst_00000001",
+                    "backup_id": "abcd1234",
+                    "what": {"kind": "workspace"},
+                    "to": "restored",
+                }),
+            ),
         ] {
             let refused = call(s.clone(), name, args).await;
             assert_eq!(

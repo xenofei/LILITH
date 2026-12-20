@@ -22,6 +22,9 @@
 //!   monthly check (OPS-080, OPS-081).
 //! - [`status`]: the state every status line is built from (`backup.status`, APP-134).
 //! - [`adding`]: what a `backup.destination_add` that failed part way removes from the drive.
+//! - [`restore`]: a `backup.restore`: what it takes from a backup, the checks before restic runs,
+//!   the verification and the overlay of what came back, and the local data folder of a restored
+//!   workspace (OPS-075, OPS-087).
 //!
 //! **One run at a time** ([`BackupLock`]): the core holds one lock for a run, whichever caller
 //! started it, so a run from `lil` and one from the app exclude each other, and Sync (OPS-037)
@@ -38,6 +41,7 @@ pub mod drive;
 pub mod exclude;
 pub mod records;
 pub mod restic;
+pub mod restore;
 pub mod retention;
 pub mod run;
 pub mod secret;

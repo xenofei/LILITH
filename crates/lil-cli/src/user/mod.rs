@@ -226,6 +226,22 @@ pub enum BackupCommand {
         /// The destination id (dst_ and 8 lowercase hex characters).
         destination: String,
     },
+    /// Restore the whole workspace, or the one file --path names, from a backup into an empty
+    /// or new folder outside the workspace; nothing in the workspace changes. Exits 0, 3 when a
+    /// restored file doesn't match its record, else 1.
+    Restore {
+        /// The destination id (dst_ and 8 lowercase hex characters).
+        destination: String,
+        /// The backup's id, short or full, as lil backup list shows it.
+        backup_id: String,
+        /// One file to restore, by its path relative to the workspace.
+        #[arg(long, value_name = "WORKSPACE-RELATIVE PATH")]
+        path: Option<String>,
+        /// The folder to restore into: empty or new, outside the workspace and LILITH's own
+        /// folders.
+        #[arg(long, value_name = "FOLDER")]
+        to: PathBuf,
+    },
     /// restic's password command, not for people: prints the backup password for a restic
     /// LILITH started, and nothing for anyone else.
     PasswordCommand {
@@ -287,6 +303,12 @@ pub fn run(cmd: UserCommand, global: &GlobalArgs) -> i32 {
         UserCommand::Backup(BackupCommand::List { destination }) => {
             backup::list(global, &destination)
         }
+        UserCommand::Backup(BackupCommand::Restore {
+            destination,
+            backup_id,
+            path,
+            to,
+        }) => backup::restore(global, &destination, &backup_id, path.as_deref(), &to),
         UserCommand::Backup(BackupCommand::PasswordCommand { destination }) => {
             Ok(backup::password_command(global, &destination))
         }

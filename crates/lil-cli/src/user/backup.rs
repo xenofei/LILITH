@@ -1,7 +1,7 @@
-//! `lil backup` (OPS-078; Appendix L "`lil backup`"): `status`, `run` and `list` for people, and
-//! restic's own `password-command`. `status` and `list` take the global flags as `lil call`
-//! does (they start a core unless `--no-start`, and with `--no-start` and none running they do
-//! nothing and exit 0); `run` never starts one.
+//! `lil backup` (OPS-078; Appendix L "`lil backup`"): `status`, `run`, `list` and `restore` for
+//! people, and restic's own `password-command`. `status`, `list` and `restore` take the global
+//! flags as `lil call` does (they start a core unless `--no-start`, and with `--no-start` and
+//! none running they do nothing and exit 0); `run` never starts one.
 //!
 //! **`status [--json]`** prints `backup.status`'s line, then one line per destination,
 //! `<label>: <Last backup: <backup's name> (<when>), or No backups yet>; <connected or not
@@ -24,6 +24,17 @@
 //! **`list <destination id>`** prints one line per backup, newest first, following every page:
 //! `<short id>  Backup of <date>, <time>  <workspace id>`. A refusal (an unknown id, the drive
 //! not connected, the password) goes to stderr: exit 1.
+//!
+//! **`restore <destination id> <backup id> [--path <workspace-relative>] --to <folder>`** takes
+//! the global flags as `list` does. It restores the whole workspace, or the one file `--path`
+//! names, with one `backup.restore` job, printing `Restoring: <phase>` at each of its phases,
+//! then the result's words (Appendix L "Restoring"): "Restored <n> files (<size>) into
+//! <folder>.", "<n> sealed files match their records.", and when some don't, "<n> files don't
+//! match their records:" and each one's path in the folder, then "To use it, open the folder
+//! workspace in it as a workspace." for the whole workspace, else "To bring something back, add
+//! it through the Inbox or Save to project." Ctrl+C asks the core to cancel the job, as `run`
+//! does. Exit 0, 3 when a file doesn't match its record, else 1: a refusal (the folder, the
+//! backup, the drive) or a failed job goes to stderr.
 //!
 //! A backup's name is in local time, "Backup of 12 December, 14:03", with the year after the
 //! month when it isn't this year; `<when>` and sizes are as the Backups panel shows them.
@@ -196,6 +207,40 @@ pub fn list(global: &GlobalArgs, destination: &str) -> Result<i32, Exit> {
         &Live(client),
         destination,
         &Times::of(&clock),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    )
+}
+
+/// `lil backup restore <destination id> <backup id> [--path <path>] --to <folder>` (module
+/// docs).
+pub fn restore(
+    global: &GlobalArgs,
+    destination: &str,
+    backup_id: &str,
+    path: Option<&str>,
+    to: &std::path::Path,
+) -> Result<i32, Exit> {
+    let to = std::path::absolute(to)
+        .map_err(|e| cannot_run(format!("The folder to restore into can't be read: {e}")))?;
+    let Some(client) = connect(global, UnknownCwdWorkspace::Fail)? else {
+        return Ok(EXIT_OK);
+    };
+    let _ = lil_platform::interrupt::catch_interrupts();
+    let interrupted = || {
+        let fired = lil_platform::interrupt::interrupted();
+        if fired {
+            let _ = lil_platform::interrupt::release_interrupts();
+        }
+        fired
+    };
+    restore_backup(
+        &Live(client),
+        destination,
+        backup_id,
+        path,
+        &to.display().to_string(),
+        &interrupted,
         &mut std::io::stdout().lock(),
         &mut std::io::stderr().lock(),
     )
@@ -610,6 +655,9 @@ fn words_of(phase: &str) -> Option<&'static str> {
         "second pass" => Some("Catching files that changed"),
         "retention" => Some("Removing old backups"),
         "check" => Some("Checking the backups"),
+        "restore" => Some("Restoring files"),
+        "verify" => Some("Checking restored files"),
+        "overlay" => Some("Putting local data in place"),
         _ => None,
     }
 }
@@ -746,6 +794,98 @@ fn every_outcome(
         }
     }
     Ok(vec![ended(core, job, destination, label, out)?])
+}
+
+/// `restore` (module docs). `interrupted`: Ctrl+C came.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn restore_backup(
+    core: &dyn Core,
+    destination: &str,
+    backup_id: &str,
+    path: Option<&str>,
+    to: &str,
+    interrupted: &dyn Fn() -> bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<i32, Exit> {
+    let what = match path {
+        Some(path) => json!({ "kind": "file", "path": path.replace('\\', "/") }),
+        None => json!({ "kind": "workspace" }),
+    };
+    let started = core.call(
+        "backup.restore",
+        json!({ "destination": destination, "backup_id": backup_id, "what": what, "to": to }),
+    )?;
+    let Some(job_id) = job_of(&started) else {
+        say(err, &refusal(&started));
+        return Ok(EXIT_ERROR_RESULT);
+    };
+    let job = follow(core, &job_id, "Restoring", None, interrupted, out, err)?;
+    if job["status"] != "succeeded" {
+        say(err, text(&job["error"]["message"]));
+        return Ok(EXIT_ERROR_RESULT);
+    }
+    let result = &job["result"]["structured"];
+    let count = |key: &str| result[key].as_u64().unwrap_or(0);
+    say(
+        out,
+        &format!(
+            "Restored {} ({}) into {}.",
+            files_text(count("files")),
+            size_text(count("bytes")),
+            text(&result["folder"])
+        ),
+    );
+    let verified = count("verified");
+    say(
+        out,
+        &if verified == 1 {
+            "1 sealed file matches its record.".to_string()
+        } else {
+            format!("{verified} sealed files match their records.")
+        },
+    );
+    let mismatched: Vec<&str> = result["mismatched"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !mismatched.is_empty() {
+        say(
+            out,
+            &if mismatched.len() == 1 {
+                "1 file doesn't match its record:".to_string()
+            } else {
+                format!("{} files don't match their records:", mismatched.len())
+            },
+        );
+        for path in &mismatched {
+            say(out, path);
+        }
+    }
+    say(
+        out,
+        if result["overlay"] == true {
+            "To use it, open the folder workspace in it as a workspace."
+        } else {
+            "To bring something back, add it through the Inbox or Save to project."
+        },
+    );
+    Ok(if result["outcome"] == "partial" {
+        EXIT_PARTIAL
+    } else {
+        EXIT_OK
+    })
+}
+
+/// "<n> files", "1 file" for one (Appendix L "Words").
+fn files_text(n: u64) -> String {
+    if n == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{n} files")
+    }
 }
 
 /// The destinations `backup.status` lists now; none when it can't be read.
@@ -1192,7 +1332,7 @@ mod tests {
                 .push((tool.to_string(), args.clone()));
             Ok(match tool {
                 "backup.status" => ok(self.status.borrow().clone()),
-                "backup.run" => {
+                "backup.run" | "backup.restore" => {
                     let named = text(&args["destination"]).to_string();
                     let refused = self.refuse.borrow().iter().position(|(d, _)| *d == named);
                     if let Some(i) = refused {
@@ -1314,6 +1454,143 @@ mod tests {
             String::from_utf8(out).unwrap(),
             String::from_utf8(err).unwrap(),
         )
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // restore
+    // -----------------------------------------------------------------------------------------
+
+    /// A restore that runs through its phases and ends with `result`.
+    fn restored(result: Value) -> Script {
+        let id = "j_restore";
+        let mut end = job(id, "succeeded", Some("overlay"));
+        end["result"] = json!({ "structured": result });
+        Script {
+            events: vec![
+                event(job(id, "running", Some("restore"))),
+                json!({ "kind": "progress", "value": 40, "max": 100 }),
+                event(job(id, "running", Some("verify"))),
+                event(job(id, "running", Some("overlay"))),
+                event(end.clone()),
+            ],
+            end,
+        }
+    }
+
+    fn restore_with(fake: &Fake, path: Option<&str>) -> (i32, String, String) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = restore_backup(
+            fake,
+            "dst_00000001",
+            "3c4f5e6d",
+            path,
+            r"D:\restored",
+            &|| false,
+            &mut out,
+            &mut err,
+        )
+        .unwrap_or_else(|Exit(code)| code);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    /// The whole workspace: each phase's words, then the result's, exit 0.
+    #[test] // spec: OPS-075, OPS-078
+    fn a_restore_prints_its_phases_and_its_result() {
+        let fake = Fake::with(
+            &[],
+            vec![restored(json!({
+                "folder": r"D:\restored", "outcome": "ok", "files": 12, "bytes": 1536,
+                "verified": 1, "mismatched": [], "overlay": true
+            }))],
+        );
+        let (code, out, err) = restore_with(&fake, None);
+        assert_eq!((code, err.as_str()), (EXIT_OK, ""));
+        assert_eq!(
+            out,
+            "Restoring: Restoring files\nRestoring: Checking restored files\n\
+             Restoring: Putting local data in place\n\
+             Restored 12 files (1.5 KiB) into D:\\restored.\n\
+             1 sealed file matches its record.\n\
+             To use it, open the folder workspace in it as a workspace.\n"
+        );
+        assert_eq!(
+            fake.calls.borrow()[0],
+            (
+                "backup.restore".to_string(),
+                json!({
+                    "destination": "dst_00000001", "backup_id": "3c4f5e6d",
+                    "what": {"kind": "workspace"}, "to": r"D:\restored"
+                })
+            )
+        );
+    }
+
+    /// One file, `\` read as `/`; a file that doesn't match its record is listed: exit 3.
+    #[test] // spec: OPS-075, OPS-078
+    fn a_mismatched_file_is_listed_and_exits_3() {
+        let fake = Fake::with(
+            &[],
+            vec![restored(json!({
+                "folder": r"D:\restored", "outcome": "partial", "files": 1, "bytes": 10,
+                "verified": 0, "mismatched": ["workspace/projects/p/assets/a/v1/a.png"],
+                "overlay": false
+            }))],
+        );
+        let (code, out, _) = restore_with(&fake, Some(r"projects\p\assets\a\v1\a.png"));
+        assert_eq!(code, EXIT_PARTIAL);
+        assert!(
+            out.ends_with(
+                "Restored 1 file (10 B) into D:\\restored.\n\
+                 0 sealed files match their records.\n\
+                 1 file doesn't match its record:\n\
+                 workspace/projects/p/assets/a/v1/a.png\n\
+                 To bring something back, add it through the Inbox or Save to project.\n"
+            ),
+            "{out}"
+        );
+        assert_eq!(
+            fake.calls.borrow()[0].1["what"],
+            json!({"kind": "file", "path": "projects/p/assets/a/v1/a.png"})
+        );
+    }
+
+    /// A refusal goes to stderr, and a failed job's message too: exit 1.
+    #[test] // spec: OPS-075, OPS-078
+    fn a_refused_or_failed_restore_exits_1() {
+        let fake = Fake::with(&[], Vec::new());
+        fake.refuse.borrow_mut().push((
+            "dst_00000001".into(),
+            error(
+                &codes::PARAMS_INVALID,
+                "That folder isn't empty. Pick an empty or new folder.",
+            ),
+        ));
+        let (code, out, err) = restore_with(&fake, None);
+        assert_eq!(code, EXIT_ERROR_RESULT);
+        assert_eq!(out, "");
+        assert_eq!(
+            err,
+            "That folder isn't empty. Pick an empty or new folder.\n"
+        );
+
+        let fake = Fake::with(
+            &[],
+            vec![unfinished(
+                "restore",
+                "failed",
+                "That backup isn't on BLUE any more.",
+            )],
+        );
+        let (code, _, err) = restore_with(&fake, None);
+        assert_eq!(code, EXIT_ERROR_RESULT);
+        assert!(
+            err.ends_with("That backup isn't on BLUE any more.\n"),
+            "{err}"
+        );
     }
 
     // -----------------------------------------------------------------------------------------

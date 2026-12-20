@@ -105,6 +105,8 @@ pub type OnProgress = Arc<dyn Fn(Phase, Option<u8>) + Send + Sync>;
 pub type SyncedBy = dyn Fn(&Path) -> Option<SyncProvider> + Send + Sync;
 /// Where a folder lies and its physical disks.
 pub type WhereIs = dyn Fn(&Path) -> (Location, Vec<u32>) + Send + Sync;
+/// The bytes free on the volume that holds a folder (or would hold it).
+pub type FreeBytes = dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync;
 
 /// The facts of this PC a run checks before restic runs: production's are
 /// [`Facts::system`]; a test gives its own (OPS-090).
@@ -116,6 +118,8 @@ pub struct Facts {
     pub synced_by: Arc<SyncedBy>,
     /// Where a folder lies and its physical disks (`volume_info`'s `remote`, `disks_of`).
     pub protected: Arc<WhereIs>,
+    /// The bytes free where a restore would write (`lil_platform::volume::free_bytes`).
+    pub free_bytes: Arc<FreeBytes>,
 }
 
 impl Facts {
@@ -133,6 +137,7 @@ impl Facts {
                 };
                 (location, lil_platform::volume::disks_of(path))
             }),
+            free_bytes: Arc::new(lil_platform::volume::free_bytes),
         }
     }
 }
@@ -184,6 +189,8 @@ impl Setup {
                 volumes: Arc::new(Vec::new),
                 synced_by: Arc::new(|_: &Path| None),
                 protected: Arc::new(|_: &Path| (Location::Local, Vec::new())),
+                // Reading the free space where a test restores writes nothing anywhere.
+                free_bytes: Arc::new(lil_platform::volume::free_bytes),
             },
             _ => Facts::system(),
         };
@@ -946,7 +953,10 @@ async fn pass(
                 }
             }
             Message::Summary(s) => summary = Some(s),
-            Message::Error(_) | Message::Initialized { .. } | Message::Snapshots(_) => {}
+            Message::Error(_)
+            | Message::Initialized { .. }
+            | Message::Snapshots(_)
+            | Message::Node(_) => {}
         });
         (outcome, summary)
     })

@@ -1,5 +1,5 @@
 //! The backup tools (Appendix L "Tools"; CORE-058, CORE-108, CORE-109, OPS-078), the `backups`
-//! topic and the `backup.run` job.
+//! topic, and the `backup.run` and `backup.restore` jobs.
 //!
 //! | Tool | Effect | Arguments | Answer |
 //! |---|---|---|---|
@@ -9,18 +9,34 @@
 //! | `backup.run` | write, a job | `{destination?, tag?}` | `{job}`; the job's result `{results}` |
 //! | `backup.destination_add` | write, asks every caller | `{kind: "drive", volume_guid, label?}` | `{destination, recovery_sheet}` |
 //! | `backup.destination_remove` | write, asks every caller | `{id}` | `{id}` |
+//! | `backup.restore` | write, a job | `{destination, backup_id, what, to}` | `{job}`; the job's result `{folder, outcome, files, bytes, verified, mismatched, overlay}` |
 //!
 //! Every tool declares the module `backup`, which isn't a project module ID, so each can be
 //! called whatever a project's `modules` says. The reads are for every caller; `backup.run`,
-//! `backup.destination_add` and `backup.destination_remove` are for `ui:*` and `cli` only, and
-//! any other caller gets `caller.not_allowed` before anything runs or is asked (the two that
-//! ask refuse in their facts function, so no confirmation is made for such a call).
+//! `backup.restore`, `backup.destination_add` and `backup.destination_remove` are for `ui:*`
+//! and `cli` only, and any other caller gets `caller.not_allowed` before anything runs or is
+//! asked (the two that ask refuse in their facts function, so no confirmation is made for such
+//! a call).
 //!
 //! **The run's lock.** `backup.run` takes the core's [`BackupLock`](crate::backup::BackupLock)
 //! before it submits its job (held: `backup.busy`, no job), and keeps it in a slot under a token
 //! the job's arguments carry: the job's handler takes it from there, and a job that ends
 //! without running (cancelled while queued) lets it go in its completion. `running` in the
 //! status comes from that slot.
+//!
+//! **Restore** (Appendix L "Restore"; [`restore`]). `backup.restore` makes every check before
+//! restic restores anything, each refusal in Appendix L's words and with no job: the folder
+//! (absolute, missing or empty, outside the registered workspaces, the settings folder and the
+//! local data folders, not synced), then the lock (held by a run or another restore:
+//! `backup.busy`), the drive, the password's entry, and through restic the backup (`snapshots`),
+//! its `stage-map.json` (`dump`), whether it holds what was picked and its size (`ls`), and the
+//! room for it. It then holds the lock and what it checked in a slot under a token the job's
+//! arguments carry, so the job's row holds no path; the job keeps no copy of the call's
+//! arguments either (no `origin`). The job restores each part of the plan, verifies, and for a
+//! whole workspace overlays and writes `restore.json`, in the phases `restore`, `verify` and
+//! `overlay`; its result's `folder` and `mismatched` reach `ui:*` and `cli` callers only
+//! ([`crate::jobs::record::OWNER_ONLY`]). A job that ends without running lets its slot go in
+//! its completion.
 //!
 //! **Secrets** (Appendix L "The password", "The recovery sheet"). The password is made, or read
 //! from the first destination's entry, inside `backup.destination_add`, given to restic only
@@ -69,8 +85,9 @@
 //! add, a remove and a run's end wait until their change is sent, so it comes before their
 //! answer or the job's end.
 
+use std::ffi::OsString;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use lil_platform::volume::Volume;
@@ -92,8 +109,9 @@ use crate::backup::records::{self, DEFAULT_LABEL, KIND_DRIVE, Record, RunOutcome
 use crate::backup::restic::{self, Message, RepoAddr, Restic};
 use crate::backup::run::{self, Cancelled, Phase, RunCtx, RunResult, Setup, TAG_MANUAL};
 use crate::backup::secret::{self, Secret, entry};
+use crate::backup::stage::StageMap;
 use crate::backup::status::{self, Known, Running, Status};
-use crate::backup::{BackupGuard, Shared, adding, stage};
+use crate::backup::{BackupGuard, Shared, adding, restore, stage};
 use crate::events::EventBus;
 use crate::jobs::{
     JobCompletion, JobCtx, JobDone, JobFailure, JobFuture, JobHandler, JobSpec, JobSummary, Lane,
@@ -107,6 +125,9 @@ pub const BACKUP_MODULE: &str = "backup";
 
 /// The kind of `backup.run`'s job.
 pub const RUN_KIND: &str = "backup.run";
+
+/// The kind of `backup.restore`'s job.
+pub const RESTORE_KIND: &str = "backup.restore";
 
 /// The topic of `backup_changed`.
 pub const TOPIC: &str = "backups";
@@ -233,6 +254,8 @@ pub struct Backups {
     /// What a backup would read now, by the call (scope and key) of the add that measured it,
     /// so an add walks the workspace once: when it asks, not again for its retry or its body.
     needed: Mutex<Vec<(CallKey, u64)>>,
+    /// The restore out, from its call to its job (module docs, "Restore").
+    restoring: Mutex<Option<RestoreSlot>>,
 }
 
 impl fmt::Debug for Backups {
@@ -526,6 +549,7 @@ impl Backups {
             changing: Arc::new(tokio::sync::Mutex::new(())),
             changes: OnceLock::new(),
             needed: Mutex::new(Vec::new()),
+            restoring: Mutex::new(None),
         })
     }
 
@@ -1675,6 +1699,612 @@ impl Backups {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// backup.restore
+// ---------------------------------------------------------------------------------------------
+
+/// What a `backup.restore` call checked, for its job: the job's arguments carry only the token
+/// of the slot that holds it, so no path is in the job's row (Appendix L "Paths").
+struct Prepared {
+    destination: String,
+    label: String,
+    backup_id: String,
+    backup_time: String,
+    workspace_id: Option<String>,
+    map: StageMap,
+    /// The backup's stage folder, as restic names it.
+    stage: String,
+    what: restore::What,
+    includes: Vec<restore::Include>,
+    to: PathBuf,
+}
+
+/// What the restore slot holds from the call to its job (module docs, "The restore's lock").
+struct RestoreSlot {
+    token: u64,
+    guard: BackupGuard,
+    prepared: Prepared,
+}
+
+/// The job's arguments: no path, no secret.
+#[derive(Debug, Serialize, Deserialize)]
+struct RestoreJobArgs {
+    destination: String,
+    /// The restore slot's token.
+    token: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WhatArgs {
+    /// `workspace`, `project`, `asset` or `file`.
+    kind: String,
+    /// A project's slug, or `<project slug>/<asset id>` for an asset.
+    #[serde(default)]
+    r#ref: Option<String>,
+    /// A file's workspace-relative path.
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RestoreArgs {
+    destination: String,
+    backup_id: String,
+    what: WhatArgs,
+    /// An absolute folder that doesn't exist yet or is empty.
+    to: String,
+}
+
+/// The job's result (Appendix L "Restore"); `folder` and `mismatched` reach `ui:*` and `cli`
+/// callers only ([`crate::jobs::record::OWNER_ONLY`]).
+#[derive(Debug, Serialize)]
+struct Restored {
+    folder: String,
+    outcome: &'static str,
+    files: u64,
+    bytes: u64,
+    verified: u64,
+    mismatched: Vec<String>,
+    overlay: bool,
+}
+
+/// A restore's refusal of its folder, as its code (Appendix L).
+fn folder_refused(why: &restore::Refusal, trace_id: &str) -> ErrorBody {
+    match why {
+        restore::Refusal::Synced(p) => {
+            let mut e = ErrorBody::new(&codes::BACKUP_SYNCED_FOLDER, why.message(), trace_id);
+            e.data = Some(json!({ "provider": p.name() }));
+            e
+        }
+        restore::Refusal::NoRoom { .. } => {
+            ErrorBody::new(&codes::STORE_DISK_FULL, why.message(), trace_id)
+        }
+        _ => invalid(why.message(), trace_id),
+    }
+}
+
+/// A short or full backup id: lowercase hex.
+fn is_backup_id(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The restore job's failure with `spec` and `message`.
+fn final_error(spec: &CodeSpec, message: impl Into<String>, trace_id: &str) -> JobFailure {
+    JobFailure::Final(ErrorBody::new(spec, message, trace_id))
+}
+
+impl Backups {
+    fn restore_slot(&self) -> std::sync::MutexGuard<'_, Option<RestoreSlot>> {
+        self.restoring
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lets the restore slot of `token` go, and the lock with it; whether it was that slot.
+    fn release_restore(&self, token: u64) -> bool {
+        let mut slot = self.restore_slot();
+        if slot.as_ref().is_some_and(|s| s.token == token) {
+            *slot = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `backup.restore` (module docs, "Restore"): every check and refusal before restic
+    /// restores anything, then the job.
+    async fn restore_tool(
+        &self,
+        ctx: &CallCtx,
+        args: RestoreArgs,
+    ) -> Result<(RunSubmitted, String), ErrorBody> {
+        let trace = ctx.trace_id.as_str();
+        owner_only(&ctx.session.caller, trace)?;
+        let what = restore::What::parse(
+            &args.what.kind,
+            args.what.r#ref.as_deref(),
+            args.what.path.as_deref(),
+        )
+        .map_err(|m| invalid(m, trace))?;
+        let Some(record) = self
+            .records(trace)?
+            .into_iter()
+            .find(|r| r.id == args.destination)
+        else {
+            return Err(invalid(
+                "destination: no backup destination has this id.",
+                trace,
+            ));
+        };
+        let to = PathBuf::from(&args.to);
+        {
+            let (env, to, synced) = (
+                self.env.clone(),
+                to.clone(),
+                self.setup.facts.synced_by.clone(),
+            );
+            blocking(move || {
+                restore::check_folder(&to, &restore::forbidden_folders(&env), &*synced)
+            })
+            .await
+            .map_err(|why| folder_refused(&why, trace))?;
+        }
+        // One restore or run at a time: a run holds the lock through its retention, prune and
+        // check, whose restic locks a restore would meet.
+        if self.busy_now() {
+            return Err(busy(trace));
+        }
+        let guard = self.shared.lock.try_take().ok_or_else(|| busy(trace))?;
+        let volumes = self.volumes().await;
+        let Found::Here(repo) = drive::find(&record.drive(), &volumes) else {
+            return Err(ErrorBody::new(
+                &codes::BACKUP_DESTINATION_MISSING,
+                run::missing_message(&record.label),
+                trace,
+            ));
+        };
+        if !matches!(self.shared.secrets.get(&entry(&record.id)), Ok(Some(_))) {
+            return Err(ErrorBody::new(
+                &codes::BACKUP_WRONG_PASSWORD,
+                run::wrong_password_message(&record.label),
+                trace,
+            ));
+        }
+        let wanted = args.backup_id.trim().to_ascii_lowercase();
+        if !is_backup_id(&wanted) {
+            return Err(invalid(restore::gone_message(&record.label), trace));
+        }
+        let operation = self.shared.operations.open(&record.id, None);
+        let restic = self.restic(RepoAddr::Folder(repo), &record.id, &operation);
+        let (label, trace_owned) = (record.label.clone(), trace.to_string());
+        let what_read = what.clone();
+        let read =
+            blocking(move || read_backup(&restic, &wanted, &what_read, &label, &trace_owned)).await;
+        drop(operation);
+        let read = read?;
+        {
+            let (to, needed, free) = (to.clone(), read.needed, self.setup.facts.free_bytes.clone());
+            blocking(move || restore::check_room(&to, needed, &*free))
+                .await
+                .map_err(|why| folder_refused(&why, trace))?;
+        }
+        let token = new_token();
+        let includes = restore::plan(&what, &read.map);
+        {
+            let mut slot = self.restore_slot();
+            if slot.is_some() {
+                return Err(busy(trace));
+            }
+            *slot = Some(RestoreSlot {
+                token,
+                guard,
+                prepared: Prepared {
+                    destination: record.id.clone(),
+                    label: record.label.clone(),
+                    backup_id: read.backup_id,
+                    backup_time: read.backup_time,
+                    workspace_id: read.workspace_id,
+                    map: read.map,
+                    stage: read.stage,
+                    what,
+                    includes,
+                    to,
+                },
+            });
+        }
+        let spec = JobSpec {
+            kind: RESTORE_KIND,
+            lane: Lane::Cpu,
+            priority: Priority::for_caller(&ctx.session.caller, false),
+            module: BACKUP_MODULE.to_string(),
+            args: serde_json::to_value(RestoreJobArgs {
+                destination: record.id,
+                token,
+            })
+            .expect("the job's arguments serialise"),
+            project: None,
+            asset_id: None,
+            doc_id: None,
+            expected_secs: 0,
+            expected_output_bytes: 0,
+            vram_need_mib: None,
+            engine: None,
+            group: None,
+            external_side_effects: false,
+        };
+        // The call's arguments hold the folder and the file's path: the job keeps no copy of
+        // them (its `job.retry` re-runs nothing, and the diagnostics bundle names no path).
+        let mut caller = ctx.job_caller();
+        caller.origin = None;
+        match ctx.jobs.submit(&caller, spec).await {
+            Ok(job) => {
+                let summary = format!("restore job {} is {}", job.job_id, job.status.wire());
+                Ok((RunSubmitted { job }, summary))
+            }
+            Err(e) => {
+                self.release_restore(token);
+                Err(e)
+            }
+        }
+    }
+
+    /// The restore job's one attempt (module docs, "Restore").
+    async fn restore_job(&self, job: &JobCtx) -> Result<JobDone, JobFailure> {
+        let trace = job.trace_id.as_str();
+        let args: RestoreJobArgs = serde_json::from_value(job.spec.args.clone()).map_err(|e| {
+            final_error(
+                &codes::CORE_BUG,
+                format!("backup.restore's job arguments can't be read: {e}"),
+                trace,
+            )
+        })?;
+        let Some(slot) = self.restore_slot().take_if(|s| s.token == args.token) else {
+            return Err(final_error(
+                &codes::BACKUP_TOOL,
+                "This restore can't go on, since LILITH stopped after it began. Start it again.",
+                trace,
+            ));
+        };
+        let RestoreSlot {
+            guard, prepared: p, ..
+        } = slot;
+        let ended = self.restoring_into(job, &p).await;
+        drop(guard);
+        ended
+    }
+
+    async fn restoring_into(&self, job: &JobCtx, p: &Prepared) -> Result<JobDone, JobFailure> {
+        let trace = job.trace_id.as_str();
+        // Checked again: the folder may have changed since the call.
+        {
+            let to = p.to.clone();
+            let still = blocking(move || {
+                restore::check_folder(&to, &[], &|_: &Path| None)
+                    .and_then(|()| fsops::ensure_dir(&to).map_err(|_| restore::Refusal::NotEmpty))
+            })
+            .await;
+            if let Err(why) = still {
+                return Err(JobFailure::Final(folder_refused(&why, trace)));
+            }
+        }
+        let Some(record) = self
+            .records(trace)
+            .map_err(JobFailure::Final)?
+            .into_iter()
+            .find(|r| r.id == p.destination)
+        else {
+            return Err(final_error(
+                &codes::PARAMS_INVALID,
+                "destination: no backup destination has this id.",
+                trace,
+            ));
+        };
+        let volumes = self.volumes().await;
+        let Found::Here(repo) = drive::find(&record.drive(), &volumes) else {
+            return Err(final_error(
+                &codes::BACKUP_DESTINATION_MISSING,
+                run::missing_message(&p.label),
+                trace,
+            ));
+        };
+        let operation = self.shared.operations.open(&record.id, None);
+        let cancel = CancellationToken::new();
+        let restic = self
+            .restic(RepoAddr::Folder(repo), &record.id, &operation)
+            .cancelled_by(cancel.clone());
+        let mut watch = job.cancel.clone();
+
+        // Restore: each include in turn.
+        job.set_phase(PHASE_RESTORE);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+        let calls: Vec<Vec<OsString>> = p
+            .includes
+            .iter()
+            .map(|inc| restore_args(&p.backup_id, inc, &p.map, &p.to))
+            .collect::<Option<_>>()
+            .ok_or_else(|| {
+                final_error(
+                    &codes::BACKUP_TOOL,
+                    run::tool_message("the backup names a folder this PC can't restore from"),
+                    trace,
+                )
+            })?;
+        let ran = {
+            let restic = restic.clone();
+            let cancel = cancel.clone();
+            tokio::task::spawn_blocking(move || {
+                let n = calls.len().max(1) as u64;
+                for (i, call) in calls.iter().enumerate() {
+                    if cancel.is_cancelled() {
+                        return restic::Outcome::Cancelled;
+                    }
+                    let base = i as u64 * 100 / n;
+                    let outcome = restic.run_unlocking(call, |m| {
+                        if let Message::Status(s) = m {
+                            let pct = (s.percent_done.clamp(0.0, 1.0) * 100.0).floor() as u64;
+                            let _ = tx.send(base + pct / n);
+                        }
+                    });
+                    if outcome != restic::Outcome::Ok {
+                        return outcome;
+                    }
+                }
+                restic::Outcome::Ok
+            })
+        };
+        tokio::pin!(ran);
+        let outcome = loop {
+            tokio::select! {
+                ended = &mut ran => break ended.unwrap_or_else(|e| restic::Outcome::Failed {
+                    message: format!("the restore stopped ({e})"),
+                }),
+                Some(percent) = rx.recv() => job.progress(percent.min(100), 100, None),
+                changed = watch.changed(), if !cancel.is_cancelled() => {
+                    if changed.is_err() || *watch.borrow() {
+                        cancel.cancel();
+                    }
+                }
+            }
+        };
+        if outcome == restic::Outcome::Cancelled {
+            return Err(JobFailure::Final(cancelled_error(trace)));
+        }
+        if let Some(e) = restic_error(outcome, &p.label, trace) {
+            return Err(JobFailure::Final(e));
+        }
+
+        // Verify: the sealed files against their manifests.
+        job.set_phase(PHASE_VERIFY);
+        let found = {
+            let (side, what, map) = (p.to.clone(), p.what.clone(), p.map.clone());
+            let (stage, id) = (p.stage.clone(), p.backup_id.clone());
+            let restic = restic.clone();
+            blocking(move || {
+                let mut manifest = |rel: &str| {
+                    let rel_path = stage::relative(rel).ok()?;
+                    for at in [
+                        side.join(restore::SIDE_WORKSPACE).join(&rel_path),
+                        restore::SIDE_STAGE
+                            .split('/')
+                            .fold(side.clone(), |a, n| a.join(n))
+                            .join("workspace")
+                            .join(&rel_path),
+                    ] {
+                        if let Ok(text) = std::fs::read_to_string(lil_platform::fs::long_path(&at))
+                        {
+                            return Some(text);
+                        }
+                    }
+                    let (outcome, text) = restic.run_text(&[
+                        "dump".to_string(),
+                        id.clone(),
+                        format!("{stage}/workspace/{rel}"),
+                    ]);
+                    (outcome == restic::Outcome::Ok).then_some(text)
+                };
+                restore::verify(&side, &what, &map, &mut manifest)
+            })
+            .await
+        };
+        drop(operation);
+
+        // Overlay: a whole workspace's staged items, and its restore.json.
+        let whole = p.what.is_whole();
+        if whole {
+            job.set_phase(PHASE_OVERLAY);
+            let (side, map) = (p.to.clone(), p.map.clone());
+            let file = restore::RestoreFile {
+                version: restore::RESTORE_VERSION,
+                destination: p.destination.clone(),
+                backup_id: p.backup_id.clone(),
+                backup_time: p.backup_time.clone(),
+                workspace_id: p.workspace_id.clone(),
+                made: lil_schema::time::rfc3339(self.now()),
+            };
+            blocking(move || {
+                restore::overlay(&side, &map).map_err(|e| (e.code(), e.to_string()))?;
+                restore::write_restore_file(&side, &file).map_err(|e| {
+                    (
+                        codes::STORE_IO.code,
+                        format!("restore.json can't be written: {}.", e.kind()),
+                    )
+                })
+            })
+            .await
+            .map_err(|(code, message)| final_error(spec_of(code), message, trace))?;
+        }
+        let (files, bytes) = {
+            let side = p.to.clone();
+            blocking(move || restore::count(&side)).await
+        };
+        tracing::info!(
+            destination = %p.destination,
+            files,
+            bytes,
+            verified = found.verified,
+            mismatched = found.mismatched.len(),
+            "backup.restore"
+        );
+        let result = Restored {
+            folder: p.to.display().to_string(),
+            outcome: if found.mismatched.is_empty() {
+                "ok"
+            } else {
+                "partial"
+            },
+            files,
+            bytes,
+            verified: found.verified,
+            mismatched: found.mismatched,
+            overlay: whole,
+        };
+        Ok(JobDone {
+            structured: serde_json::to_value(result).expect("the result serialises"),
+            artifacts: Vec::new(),
+            record: None,
+            windows: Vec::new(),
+        })
+    }
+}
+
+/// The phases of a restore's job (Appendix L "Restore").
+const PHASE_RESTORE: &str = "restore";
+const PHASE_VERIFY: &str = "verify";
+const PHASE_OVERLAY: &str = "overlay";
+
+/// What [`read_backup`] learned of the backup.
+struct ReadBackup {
+    backup_id: String,
+    backup_time: String,
+    workspace_id: Option<String>,
+    map: StageMap,
+    stage: String,
+    /// The bytes the restore writes, about.
+    needed: u64,
+}
+
+/// Reads the backup `wanted` (a short or full id) through `restic`: its snapshot, its
+/// `stage-map.json`, and whether it holds `what` and how large that is. Each refusal in
+/// Appendix L's words.
+fn read_backup(
+    restic: &Restic,
+    wanted: &str,
+    what: &restore::What,
+    label: &str,
+    trace: &str,
+) -> Result<ReadBackup, ErrorBody> {
+    let mut found = Vec::new();
+    let outcome = restic.run_unlocking(&["snapshots"], |m| {
+        if let Message::Snapshots(s) = m {
+            found = s;
+        }
+    });
+    if let Some(e) = restic_error(outcome, label, trace) {
+        return Err(e);
+    }
+    let mut matching = found.into_iter().filter(|s| s.id.starts_with(wanted));
+    let (Some(snapshot), None) = (matching.next(), matching.next()) else {
+        return Err(invalid(restore::gone_message(label), trace));
+    };
+    let not_held = || invalid(restore::NOT_HELD, trace);
+    let stage = restore::stage_in_backup(&snapshot.paths).ok_or_else(not_held)?;
+    let (outcome, text) = restic.run_text(&[
+        "dump".to_string(),
+        snapshot.id.clone(),
+        format!("{stage}/{}", stage::MAP_FILE),
+    ]);
+    if let Some(e) = restic_error(outcome, label, trace) {
+        return Err(e);
+    }
+    let map: StageMap = serde_json::from_str(&text).map_err(|_| not_held())?;
+    let needed = if what.is_whole() {
+        snapshot
+            .summary
+            .as_ref()
+            .map_or(0, |s| s.total_bytes_processed)
+    } else {
+        let paths: Vec<String> = restore::plan(what, &map)
+            .iter()
+            .map(|inc| restore::include_in_backup(inc, &map.roots))
+            .collect::<Option<_>>()
+            .ok_or_else(not_held)?;
+        let mut args = vec![
+            "ls".to_string(),
+            "--recursive".to_string(),
+            snapshot.id.clone(),
+        ];
+        args.extend(paths.iter().cloned());
+        let (mut held, mut bytes) = (false, 0u64);
+        let outcome = restic.run_unlocking(&args, |m| {
+            if let Message::Node(node) = m {
+                held |= paths.iter().any(|p| {
+                    node.path.eq_ignore_ascii_case(p)
+                        || node
+                            .path
+                            .get(..p.len())
+                            .is_some_and(|head| head.eq_ignore_ascii_case(p))
+                            && node.path.as_bytes().get(p.len()) == Some(&b'/')
+                });
+                if node.kind == "file" {
+                    bytes += node.size;
+                }
+            }
+        });
+        if let Some(e) = restic_error(outcome, label, trace) {
+            return Err(e);
+        }
+        if !held {
+            return Err(not_held());
+        }
+        bytes
+    };
+    let backup_time = snapshot
+        .time_utc()
+        .map_or_else(|| snapshot.time.clone(), lil_schema::time::rfc3339);
+    Ok(ReadBackup {
+        workspace_id: snapshot
+            .tags
+            .iter()
+            .find_map(|t| t.strip_prefix("ws-"))
+            .map(str::to_string),
+        backup_id: snapshot.id,
+        backup_time,
+        map,
+        stage,
+        needed,
+    })
+}
+
+/// `restic restore`'s arguments for `include` of the backup `id` restored into `side`;
+/// `None` when its folder can't be named in the backup.
+fn restore_args(
+    id: &str,
+    include: &restore::Include,
+    map: &StageMap,
+    side: &Path,
+) -> Option<Vec<OsString>> {
+    let from = restore::token_in_backup(&include.from, &map.roots)?;
+    let target = include
+        .into
+        .split('/')
+        .fold(side.to_path_buf(), |acc, n| acc.join(n));
+    let mut args: Vec<OsString> = vec![
+        "restore".into(),
+        format!("{id}:{from}").into(),
+        "--target".into(),
+        target.into_os_string(),
+        "--overwrite".into(),
+        "never".into(),
+    ];
+    if let Some(name) = &include.only {
+        args.push("--include".into());
+        args.push(format!("/{name}").into());
+    }
+    Some(args)
+}
+
 /// The refusal for a drive that can't hold backups (Appendix L `backup.destination_add`).
 fn refusal(why: &WhyNot, trace_id: &str) -> ErrorBody {
     match why {
@@ -1818,7 +2448,51 @@ impl JobCompletion for RunJob {
     }
 }
 
-/// Registers the six backup tools on `reg` (module docs).
+/// `backup.restore`'s job, and its completion (module docs, "Restore").
+#[derive(Debug, Clone)]
+pub struct RestoreJob(Arc<Backups>);
+
+impl RestoreJob {
+    pub fn new(backups: &Arc<Backups>) -> Arc<RestoreJob> {
+        Arc::new(RestoreJob(backups.clone()))
+    }
+}
+
+impl JobHandler for RestoreJob {
+    fn kind(&self) -> &'static str {
+        RESTORE_KIND
+    }
+
+    fn run<'a>(&'a self, job: &'a JobCtx) -> JobFuture<'a, Result<JobDone, JobFailure>> {
+        Box::pin(self.0.restore_job(job))
+    }
+
+    fn cancel_in_engine<'a>(&'a self, _job: &'a JobCtx) -> JobFuture<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
+}
+
+impl JobCompletion for RestoreJob {
+    /// A `backup.restore` job that ended without running (cancelled while it waited) lets its
+    /// slot, and the lock, go.
+    fn completed<'a>(
+        &'a self,
+        job: &'a JobCtx,
+        _outcome: &'a Outcome<ToolOutput>,
+        _done: Option<&'a JobDone>,
+    ) -> JobFuture<'a, ()> {
+        Box::pin(async move {
+            if job.spec.kind != RESTORE_KIND {
+                return;
+            }
+            if let Ok(args) = serde_json::from_value::<RestoreJobArgs>(job.spec.args.clone()) {
+                self.0.release_restore(args.token);
+            }
+        })
+    }
+}
+
+/// Registers the seven backup tools on `reg` (module docs).
 pub fn register_backup_tools(reg: &mut Registry, backups: &Arc<Backups>) {
     let b = backups.clone();
     reg.register(typed_tool(
@@ -1963,6 +2637,20 @@ pub fn register_backup_tools(reg: &mut Registry, backups: &Arc<Backups>) {
             finished: None,
         },
     );
+
+    let b = backups.clone();
+    reg.register(typed_tool(
+        "backup.restore",
+        "Restores the whole workspace, a project, an asset or a file from a backup into an \
+         empty folder outside the workspace: a job. Nothing in the workspace changes. For ui \
+         and cli callers only; the paths in its result go to them only.",
+        EffectClass::Write,
+        BACKUP_MODULE,
+        move |ctx, args: RestoreArgs| {
+            let b = b.clone();
+            Box::pin(async move { b.restore_tool(ctx, args).await })
+        },
+    ));
 }
 
 #[cfg(test)]

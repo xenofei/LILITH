@@ -125,10 +125,12 @@ pub enum Message {
     },
     /// `snapshots`' answer, a JSON array on one line.
     Snapshots(Vec<Snapshot>),
+    /// One file or folder `ls` lists.
+    Node(Node),
 }
 
-/// One backup in `restic snapshots --json` (restic calls it a snapshot). Its paths and host
-/// are not read: no path leaves the core this way.
+/// One backup in `restic snapshots --json` (restic calls it a snapshot). Its host is not read;
+/// its `paths` are read by a restore inside the core only, and never leave it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(default)]
 pub struct Snapshot {
@@ -136,8 +138,21 @@ pub struct Snapshot {
     /// When it was made, RFC 3339 with restic's fraction and the PC's offset.
     pub time: String,
     pub tags: Vec<String>,
+    /// The folders it was made of, as this PC writes them (`C:\a\b`).
+    pub paths: Vec<String>,
     /// What it holds (restic 0.17 and later).
     pub summary: Option<SnapshotSummary>,
+}
+
+/// A file or folder `restic ls --json` lists: its path in the backup (`/C/a/b`), its type
+/// (`file`, `dir`, ...) and a file's size.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default)]
+pub struct Node {
+    pub path: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub size: u64,
 }
 
 /// A snapshot's `summary`.
@@ -234,6 +249,7 @@ fn parse_line(line: &str) -> Option<Message> {
         "initialized" => Some(Message::Initialized {
             id: v.get("id")?.as_str()?.to_string(),
         }),
+        "node" => serde_json::from_value(v).ok().map(Message::Node),
         _ => None,
     }
 }
@@ -469,7 +485,27 @@ impl Restic {
 
     /// Runs restic with `args` (a subcommand and its own arguments), each message it prints
     /// going to `on_message` as it comes, and maps how it ended.
-    pub fn run<A: AsRef<OsStr>>(&self, args: &[A], mut on_message: impl FnMut(Message)) -> Outcome {
+    pub fn run<A: AsRef<OsStr>>(&self, args: &[A], on_message: impl FnMut(Message)) -> Outcome {
+        self.run_with(args, on_message, &mut |_| {})
+    }
+
+    /// [`Restic::run`] for a command whose output isn't messages (`dump`): how it ended and
+    /// everything it printed, its lines joined by line ends.
+    pub fn run_text<A: AsRef<OsStr>>(&self, args: &[A]) -> (Outcome, String) {
+        let mut text = String::new();
+        let outcome = self.run_with(args, |_| {}, &mut |line| {
+            text.push_str(line);
+            text.push('\n');
+        });
+        (outcome, text)
+    }
+
+    fn run_with<A: AsRef<OsStr>>(
+        &self,
+        args: &[A],
+        mut on_message: impl FnMut(Message),
+        on_line: &mut dyn FnMut(&str),
+    ) -> Outcome {
         let args: Vec<&OsStr> = args.iter().map(AsRef::as_ref).collect();
         let subcommand = args
             .first()
@@ -534,6 +570,7 @@ impl Restic {
                 {
                     return ControlFlow::Break(());
                 }
+                on_line(line);
                 decoder.push(line, &mut deliver);
                 decoder.push("\n", &mut deliver);
                 ControlFlow::Continue(())

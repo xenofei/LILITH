@@ -452,6 +452,14 @@ fn state_unavailable(e: &StateError, trace_id: &str) -> ErrorBody {
     )
 }
 
+/// Whether `caller` sees a job result's paths: `ui:*` and `cli` (Appendix L "Paths").
+fn is_owner(caller: &lil_protocol::CallerKind) -> bool {
+    matches!(
+        caller,
+        lil_protocol::CallerKind::Ui(_) | lil_protocol::CallerKind::Cli
+    )
+}
+
 fn job_unknown(id: &str, trace_id: &str) -> ErrorBody {
     ErrorBody::new(
         &codes::JOB_UNKNOWN,
@@ -703,11 +711,11 @@ impl Shared {
     /// [`LIST_PAGE_BYTES`] (always at least one when there is one): ARCH-025's line cap. Each is
     /// [`JobSummary::listed`], its unbounded fields cut, and is measured as `jobs.list` shows it
     /// (a stub of [`JOB_LISTED_IDS`] past `ROW_LISTED_BYTES`), so no one row passes the budget.
-    fn page(&self, rows: &[JobRow], limit: usize) -> Vec<JobSummary> {
+    fn page(&self, rows: &[JobRow], limit: usize, owner: bool) -> Vec<JobSummary> {
         let mut page = Vec::new();
         let mut bytes = 0;
         for row in rows.iter().take(limit) {
-            let summary = self.summary(row).listed();
+            let summary = self.summary_as(row, owner).listed();
             let size = serde_json::to_string(&lil_protocol::listed_row(&summary, JOB_LISTED_IDS))
                 .expect("a job summary serialises")
                 .len()
@@ -723,6 +731,12 @@ impl Shared {
 
     fn summary(&self, row: &JobRow) -> JobSummary {
         row.summary(self.live_of(&row.job_id).as_ref())
+    }
+
+    /// [`Shared::summary`] as `caller` reads it: with the result's paths for a `ui:*` or `cli`
+    /// caller only (Appendix L "Paths", [`record::OWNER_ONLY`]).
+    fn summary_as(&self, row: &JobRow, owner: bool) -> JobSummary {
+        row.summary_as(self.live_of(&row.job_id).as_ref(), owner)
     }
 
     /// A job's summary as its submission returns it: one a lane's reason holds already shows
@@ -3319,7 +3333,7 @@ impl Jobs {
     pub async fn get(&self, caller: &JobCaller, id: &JobId) -> Result<JobSummary, ErrorBody> {
         let s = &self.shared;
         let row = self.row_of(caller, id).await?;
-        Ok(s.summary(&row))
+        Ok(s.summary_as(&row, is_owner(&caller.caller)))
     }
 
     /// Job `id`'s row in `caller`'s scope, after its recovery.
@@ -3351,6 +3365,10 @@ impl Jobs {
         // one summary that does (review fix M-9; `get` serves the shown one).
         let mut summary = s.summary(&row);
         summary.result.clone_from(&row.result);
+        // Never a path, though (Appendix L "Paths").
+        if let Some(result) = summary.result.as_mut() {
+            record::without_owner_keys(&row.kind, &mut result.structured);
+        }
         Ok((summary, row.origin))
     }
 
@@ -3442,7 +3460,7 @@ impl Jobs {
                     break;
                 }
             }
-            let page = s.page(&rows, limit as usize);
+            let page = s.page(&rows, limit as usize, is_owner(&caller.caller));
             let next = (page.len() < rows.len()).then(|| places[page.len() - 1].cursor());
             return Ok((page, next));
         }
@@ -3450,7 +3468,7 @@ impl Jobs {
         let rows = record::list_brief(scope.db(), &f, since, limit + 1, before)
             .await
             .map_err(|e| state_unavailable(&e, trace_id))?;
-        let page = s.page(&rows, limit as usize);
+        let page = s.page(&rows, limit as usize, is_owner(&caller.caller));
         let next = (page.len() < rows.len()).then(|| rows[page.len() - 1].seq.to_string());
         Ok((page, next))
     }
@@ -3484,6 +3502,7 @@ impl Jobs {
             .await
             .map_err(|e| state_unavailable(&e, trace_id))?;
         let deadline = tokio::time::Instant::now() + timeout;
+        let owner = is_owner(&caller.caller);
         loop {
             // Subscribed before the read, so a change in between wakes the wait.
             let mut changed = s.changed.subscribe();
@@ -3494,11 +3513,11 @@ impl Jobs {
             if row.status.is_final() || row.substatus == Some(Substatus::InterruptedUnknown) {
                 // Its jobs log line is written once `job.wait` says it is done.
                 s.announced(id.as_str()).await;
-                return Ok((s.summary(&row), true));
+                return Ok((s.summary_as(&row, owner), true));
             }
             tokio::select! {
                 _ = changed.changed() => {}
-                () = tokio::time::sleep_until(deadline) => return Ok((s.summary(&row), false)),
+                () = tokio::time::sleep_until(deadline) => return Ok((s.summary_as(&row, owner), false)),
             }
         }
     }

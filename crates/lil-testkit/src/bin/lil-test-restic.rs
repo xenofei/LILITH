@@ -15,8 +15,10 @@
 //! `"stderr": [...]`, lines written to its standard error; `"line_ms": n`, a wait before each
 //! `stdout` line (a call that runs a while, printing as it goes); `"wait_for": "<path>"`, a file
 //! it waits for (up to a minute) before its first line, so a test decides when the call goes
-//! on; and `"times": n`, after which the row matches no more calls (its uses are counted in the
-//! file `<script>.used`, so a first call can fail and the retry succeed). When a variable is
+//! on; `"times": n`, after which the row matches no more calls (its uses are counted in the
+//! file `<script>.used`, so a first call can fail and the retry succeed); and `"files": {"<a/b>":
+//! "<text>"}`, files it writes, before its first line, under the folder its `--target` argument
+//! names (a `restore`), never replacing one. When a variable is
 //! unset, the log or the script can't be used, or no row matches, it says so on its standard
 //! error and exits 2.
 
@@ -102,6 +104,9 @@ fn run(args: &[String]) -> Result<i32, String> {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
+        if let Some(files) = row["files"].as_object() {
+            write_files(args, files)?;
+        }
         let line_ms = row["line_ms"].as_u64().unwrap_or(0);
         let mut out = std::io::stdout().lock();
         for l in row["stdout"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
@@ -124,4 +129,30 @@ fn run(args: &[String]) -> Result<i32, String> {
         return i32::try_from(code).map_err(|_| "a row's exit code is out of range".to_string());
     }
     Err(format!("no script row matches {args:?}"))
+}
+
+/// Writes each of `files` (a `/`-separated path and its text) under the folder after `--target`
+/// in `args`, never replacing a file.
+fn write_files(args: &[String], files: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let target = args
+        .iter()
+        .position(|a| a == "--target")
+        .and_then(|i| args.get(i + 1))
+        .ok_or("a row with files, but no --target")?;
+    for (rel, text) in files {
+        let path = rel
+            .split('/')
+            .fold(std::path::PathBuf::from(target), |acc, n| acc.join(n));
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("can't make a folder: {e}"))?;
+        }
+        let text = text.as_str().ok_or("a file's text isn't a string")?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut f| f.write_all(text.as_bytes()))
+            .map_err(|e| format!("can't write a file: {e}"))?;
+    }
+    Ok(())
 }

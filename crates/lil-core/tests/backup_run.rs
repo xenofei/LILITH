@@ -218,6 +218,7 @@ impl Fixture {
                     .then_some(SyncProvider::OneDrive)
             }),
             protected: Arc::new(|_: &Path| (Location::Local, vec![WORKSPACE_DISK])),
+            free_bytes: Arc::new(|_: &Path| Ok(1 << 40)),
         }
     }
 
