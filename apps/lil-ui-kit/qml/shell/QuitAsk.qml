@@ -67,11 +67,16 @@ T.Popup {
     property bool _held: false
 
     function ask(atSessionEnd) {
-        sessionEnd = atSessionEnd === true
+        hold(atSessionEnd)
         _quitting = false
         _dismissed = false
-        destinationAtHold = !!panel && panel.hasDestination === true
         open()
+    }
+
+    // A hold, the first or a newer one while the ask is open: its words follow the newest.
+    function hold(atSessionEnd) {
+        sessionEnd = atSessionEnd === true
+        destinationAtHold = !!panel && panel.hasDestination === true
     }
 
     // The reason to hold ended: closed, with no quit and no Back.

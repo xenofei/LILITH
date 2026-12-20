@@ -15,8 +15,8 @@
 // confirmation was answered, expired or cancelled), else "Adding <name>…" (the name typed, else
 // the drive's volume label, else "Unnamed drive"). A `snapshot` or `resync_required` on that topic
 // (events may have been missed) reads the confirmation again (`app/confirmation.get`): the wait
-// ends unless it is still pending; an unknown one (`confirm.unknown`) ends it too, any other
-// error keeps it.
+// ends only when it answers a state other than `pending`; any error, `confirm.unknown` included,
+// keeps it (as the app's Core keeps waiting on an unknown one), and the call settling ends it.
 pragma ComponentBehavior: Bound
 import QtQuick
 import Lilith.UiKit
@@ -141,11 +141,8 @@ Column {
         CoreCall.appCall(core, "app/confirmation.get", {confirmation_id: id}, {
             owner: root,
             ok: r => {
-                if (id === root.awaitedConfirmation && !(r && r.confirmation && r.confirmation.state === "pending"))
-                    root.endWait()
-            },
-            error: e => {
-                if (id === root.awaitedConfirmation && e && e.code === "confirm.unknown")
+                const state = r && r.confirmation ? r.confirmation.state : undefined
+                if (id === root.awaitedConfirmation && typeof state === "string" && state !== "pending")
                     root.endWait()
             }
         })

@@ -38,6 +38,7 @@ const codes = {
     "repair.not_needed": ["user_fixable", "never"],
     "manifest.needs_repair": ["user_fixable", "after_resolve"],
     "confirm.denied": ["declined", "never"],
+    "confirm.unknown": ["user_fixable", "never"],
     "confirm.expired": ["cancelled", "after_resolve"],
 }
 

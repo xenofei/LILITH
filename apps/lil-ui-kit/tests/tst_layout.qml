@@ -798,6 +798,47 @@ TestCase {
         dropShell(shell)
     }
 
+    // A newer hold while the ask is open gives it its words: a close then a session end, and a
+    // session end then a close.
+    function test_an_open_ask_takes_the_newest_holds_words() { // spec: OPS-050, APP-002
+        const since = fake.calls.length
+        const shell = makeShell()
+        showShell(shell)
+        const panel = backupsReady(shell, [Shapes.backupDestination("dst_0000000000000001", "Blue drive")], since,
+                                   [blueRecord])
+        const add = sendAdd(panel, since)
+        const ask = shell.quitAsk
+        const closing = "If you quit now, LILITH still finishes adding it, and Backups shows it next time."
+        const ending = "Signing out or shutting down now stops it before it's done: add the drive again later."
+        // A close, then a session end.
+        askedToClose(shell)
+        compare(ask.form, "adding")
+        compare(ask.message, closing)
+        verify(DockLayout.sessionEnding(true))
+        tryVerify(() => ask.sessionEnd, 2000, "the session end's words")
+        verify(ask.opened, "the same ask, still open")
+        compare(ask.message, ending)
+        // Then a close again: back to the close's words.
+        shell.close()
+        verify(shell.visible)
+        tryVerify(() => !ask.sessionEnd, 2000, "the close's words")
+        compare(ask.message, closing)
+        compare(ask.form, "adding", "the destinations checked again")
+        ask.backButton.click()
+        tryVerify(() => !ask.visible, 2000)
+        // A session end, then a close.
+        shell.requestActivate()
+        verify(DockLayout.sessionEnding(true))
+        tryVerify(() => ask.opened && ask.sessionEnd, 2000)
+        compare(ask.message, ending)
+        shell.close()
+        tryVerify(() => !ask.sessionEnd, 2000)
+        compare(ask.message, closing)
+        verify(fake.respond(add.id, Shapes.refusal("backup.same_disk", "A backup can't live on the disk it protects")))
+        tryVerify(() => !ask.visible, 2000)
+        dropShell(shell)
+    }
+
     // Events may have been missed (a snapshot, or resync_required): the add reads its confirmation
     // again, and waits only while it is still pending.
     function test_a_confirmations_resync_reads_the_wait_again() { // spec: OPS-051, APP-033
@@ -818,6 +859,14 @@ TestCase {
         verify(fake.respond(read.id, Shapes.app({confirmation: row("pending")})))
         wait(50)
         compare(panel.awaitedConfirmation, id, "still pending: still waiting")
+        compare(panel.addDrive.addingLine.text, "Waiting for your answer in Confirmations.")
+        // Unknown to the core: still waiting (as the app's Core keeps waiting on one).
+        before = fake.calls.length
+        fake.emit("confirmations", "snapshot", {})
+        read = newCall("app/confirmation.get", before)
+        verify(fake.respond(read.id, Shapes.refusal("confirm.unknown", "No such confirmation.")))
+        wait(50)
+        compare(panel.awaitedConfirmation, id, "unknown: still waiting")
         compare(panel.addDrive.addingLine.text, "Waiting for your answer in Confirmations.")
         // No longer pending: the wait ends, and the line moves on.
         before = fake.calls.length

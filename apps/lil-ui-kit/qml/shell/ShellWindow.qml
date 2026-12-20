@@ -615,7 +615,10 @@ Window {
                         root.visibility = root._shownVisibility
                     root.requestActivate()
                     quitAsk.panel = root.docks.backups ? root.docks.backups.content : null
-                    if (!quitAsk.opened)
+                    // A newer hold while the ask is open gives it its words.
+                    if (quitAsk.opened)
+                        quitAsk.hold(sessionEnd)
+                    else
                         quitAsk.ask(sessionEnd)
                 })
         }
