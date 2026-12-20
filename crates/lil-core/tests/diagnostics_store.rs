@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lil_core::diagnostics::store::{
-    ErrorRow, EventRow, FindingRow, OccurrenceRow, PINNED_CAP, PRUNE_EVERY, Row, STORE_CAP, TABLES,
-    USER_VERSION, migration_copy, ms,
+    ErrorRow, EventRow, FindingRow, MAX_QUEUED_EVENTS, OccurrenceRow, PINNED_CAP, PRUNE_EVERY, Row,
+    STORE_CAP, TABLES, USER_VERSION, migration_copy, ms,
 };
 use lil_core::diagnostics::{
     DIAGNOSTICS_TOPIC, Detail, Diagnostics, DiagnosticsSources, STORE_FILE, Store,
@@ -731,11 +731,21 @@ fn p99(mut took: Vec<Duration>) -> Duration {
 
 /// Publishes `n` events of about 600 bytes on each of `off` and `on`, one on each in turn (the
 /// first of each pair alternating), and returns `publish`'s 99th percentile on each.
-fn twin_burst(off: &EventBus, on: &EventBus, n: u64) -> (Duration, Duration) {
+///
+/// Every half of the sink's queue ([`MAX_QUEUED_EVENTS`]) it waits, untimed, for `store` (the
+/// one `on` feeds) to commit what it holds, so the queue never fills, however far behind other
+/// work on the machine holds the writer (a slow disk, a starved thread): a burst published
+/// without a pause dropped events on a loaded PC. The writer still works while each half is
+/// published.
+fn twin_burst(off: &EventBus, on: &EventBus, store: &Store, n: u64) -> (Duration, Duration) {
     let pad = "p".repeat(560);
     let len = usize::try_from(n).unwrap();
+    let chunk = u64::try_from(MAX_QUEUED_EVENTS / 2).unwrap();
     let (mut took_off, mut took_on) = (Vec::with_capacity(len), Vec::with_capacity(len));
     for i in 0..n {
+        if i > 0 && i % chunk == 0 {
+            store.flush();
+        }
         let data = json!({"kind": "error", "code": "store.io", "at": i, "pad": pad});
         for (bus, took) in if i % 2 == 0 {
             [(off, &mut took_off), (on, &mut took_on)]
@@ -783,8 +793,8 @@ fn a_burst_of_events_neither_slows_publish_nor_outgrows_the_cap() {
     let off_bus = EventBus::new(clock.clone());
     let on_bus = EventBus::new(clock.clone());
     on_bus.set_sink(store.event_sink());
-    twin_burst(&off_bus, &on_bus, WARM_UP);
-    let (off, on) = twin_burst(&off_bus, &on_bus, BURST);
+    twin_burst(&off_bus, &on_bus, &store, WARM_UP);
+    let (off, on) = twin_burst(&off_bus, &on_bus, &store, BURST);
     eprintln!("publish p99: store off {off:?}, store on {on:?}");
     assert!(
         on.as_nanos() * 10 <= off.as_nanos() * 11,
