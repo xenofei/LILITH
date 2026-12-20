@@ -664,8 +664,10 @@ fn a_closed_store_takes_no_more_events_and_the_bus_counts_them() {
 /// buffer's lock, before its last commit.
 ///
 /// The store closes once every publisher has had an event taken, and the publishers stop once
-/// every one has had one refused after that, so each publishes on both sides of the close
-/// however the machine's load schedules them.
+/// every one has had one refused that it published after `close` returned, so each publishes
+/// on both sides of the close however the machine's load schedules them. The waits have a
+/// deadline only to fail with a message (a writer that stopped taking events would otherwise
+/// hang the test); nothing is timed.
 #[test] // spec: QA-105, QA-117
 fn every_event_the_sink_takes_before_it_closes_is_kept() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -674,13 +676,13 @@ fn every_event_the_sink_takes_before_it_closes_is_kept() {
     let store = Store::open(&store_path(&env), FakeClock::new());
     let sink = store.event_sink();
     let line: Arc<str> = Arc::from(r#"{"jsonrpc":"2.0","method":"lil/event","params":{}}"#);
-    let stop = AtomicBool::new(false);
+    let (stop, closed) = (AtomicBool::new(false), AtomicBool::new(false));
     let (began, refused) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let taken: u64 = std::thread::scope(|s| {
         let publishers: Vec<_> = (0..PUBLISHERS)
             .map(|t| {
                 let (sink, line) = (sink.clone(), line.clone());
-                let (stop, began, refused) = (&stop, &began, &refused);
+                let (stop, closed, began, refused) = (&stop, &closed, &began, &refused);
                 s.spawn(move || {
                     let topic: Arc<str> = Arc::from(format!("test:{t}"));
                     let mut taken = 0;
@@ -688,12 +690,15 @@ fn every_event_the_sink_takes_before_it_closes_is_kept() {
                     let mut was_refused = false;
                     while !stop.load(SeqCst) {
                         seq += 1;
+                        // Read before the publish: a refusal counts only for an event
+                        // published after `close` returned.
+                        let after_close = closed.load(SeqCst);
                         if sink.published(&topic, seq, None, false, &line) {
                             if taken == 0 {
                                 began.fetch_add(1, SeqCst);
                             }
                             taken += 1;
-                        } else if !was_refused {
+                        } else if after_close && !was_refused {
                             was_refused = true;
                             refused.fetch_add(1, SeqCst);
                         }
@@ -702,13 +707,26 @@ fn every_event_the_sink_takes_before_it_closes_is_kept() {
                 })
             })
             .collect();
-        while began.load(SeqCst) < PUBLISHERS {
-            std::thread::yield_now();
-        }
+        let wait_for = |count: &AtomicUsize, what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while count.load(SeqCst) < PUBLISHERS {
+                if Instant::now() > deadline {
+                    stop.store(true, SeqCst);
+                    panic!("{what} within 60 s");
+                }
+                std::thread::yield_now();
+            }
+        };
+        wait_for(
+            &began,
+            "not every publisher had an event taken (has the store's writer stopped?)",
+        );
         store.close();
-        while refused.load(SeqCst) < PUBLISHERS {
-            std::thread::yield_now();
-        }
+        closed.store(true, SeqCst);
+        wait_for(
+            &refused,
+            "not every publisher had an event refused after the close",
+        );
         stop.store(true, SeqCst);
         publishers.into_iter().map(|p| p.join().unwrap()).sum()
     });
