@@ -21,6 +21,9 @@ use crate::watch::WatchConfig;
 const DEFAULT_IDLE_AFTER: Duration = Duration::from_secs(600);
 /// A connection that has not said hello after this long is closed.
 const DEFAULT_HELLO_TIMEOUT: Duration = Duration::from_secs(30);
+/// An answer whose delivery a tool waits for that hasn't reached the pipe after this long
+/// counts as not delivered, and its connection closes.
+pub const DEFAULT_DELIVER_WITHIN: Duration = Duration::from_secs(30);
 /// A confirmation expires this long after it was created (CORE-115, owner question 6).
 const DEFAULT_CONFIRM_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
@@ -183,6 +186,10 @@ pub struct CoreConfig {
     pub idle_after: Duration,
     /// 30 s.
     pub hello_timeout: Duration,
+    /// How long an answer whose delivery its tool waits for (`backup.destination_add`) may
+    /// take to reach the pipe: 30 s ([`DEFAULT_DELIVER_WITHIN`]); in-process tests may shorten
+    /// it.
+    pub deliver_within: Duration,
     /// How long a confirmation stays answerable: 30 minutes, or
     /// `LIL_TEST_CONFIRM_LIFETIME_SECS` on a test channel.
     pub confirm_lifetime: Duration,
@@ -298,6 +305,7 @@ impl CoreConfig {
                 .idle_secs
                 .map_or(DEFAULT_IDLE_AFTER, Duration::from_secs),
             hello_timeout: DEFAULT_HELLO_TIMEOUT,
+            deliver_within: DEFAULT_DELIVER_WITHIN,
             confirm_lifetime: knobs.confirm_lifetime.unwrap_or(DEFAULT_CONFIRM_LIFETIME),
             stall_after: knobs
                 .stall_after

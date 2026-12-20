@@ -390,6 +390,13 @@ pub(crate) fn show_status(
 fn status_lines(answer: &Value, times: &Times<'_>) -> Vec<String> {
     let mut lines = vec![text(&answer["line"]).to_string()];
     for d in answer["destinations"].as_array().into_iter().flatten() {
+        if d["checking"] == true {
+            lines.push(format!(
+                "{}: LILITH is checking this drive's backups.",
+                text(&d["label"])
+            ));
+            continue;
+        }
         let last = match d["last_ok"].as_str().and_then(parse_utc) {
             Some(at) => format!(
                 "Last backup: {} ({})",
@@ -1951,6 +1958,27 @@ mod tests {
             now: NOW,
             offset: Box::new(offset),
         }
+    }
+
+    /// A destination LILITH is still checking prints the panel's one line for it, and nothing
+    /// of its backups.
+    #[test] // spec: OPS-050, OPS-084
+    fn status_marks_a_destination_being_checked() {
+        let answer = json!({
+            "line": "No backups yet: your work exists only on this disk",
+            "destinations": [
+                {"label": "Blue", "checking": true, "seen": false, "last_ok": null},
+                {"label": "Red", "checking": false, "seen": true, "last_ok": null},
+            ],
+        });
+        assert_eq!(
+            status_lines(&answer, &times(|_| 0)),
+            [
+                "No backups yet: your work exists only on this disk",
+                "Blue: LILITH is checking this drive's backups.",
+                "Red: No backups yet; connected",
+            ]
+        );
     }
 
     #[test] // spec: OPS-078

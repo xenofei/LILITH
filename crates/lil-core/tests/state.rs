@@ -761,10 +761,11 @@ fn migration_10_adds_family_and_captures() {
     db.close().expect("close");
 
     let migrated = StateDb::open(&path, StateScope::Suite, no_fatal()).expect("migrate");
-    // Migrated through 10 to the newest (16, the new backup drives whose sheet nobody saw).
-    assert_eq!(migrated.schema_version(), 16);
-    assert_eq!(known(), 16);
-    assert_eq!(lil_schema::SUITE_STATE_SCHEMA, 16);
+    // Migrated through 10 to the newest (17, a removed flag on the new backup drives whose
+    // sheet nobody saw).
+    assert_eq!(migrated.schema_version(), 17);
+    assert_eq!(known(), 17);
+    assert_eq!(lil_schema::SUITE_STATE_SCHEMA, 17);
     migrated.close();
     let db = read_only(&path);
     let row: (String, Option<String>, i64) = db
@@ -1055,7 +1056,7 @@ async fn old_confirmation_rows_read_after_the_migration() {
 
     // The suite one, through the core: the row reads, and the retry with its key runs.
     let states = Arc::new(StateRegistry::open(&env.env, no_fatal()).expect("migrate"));
-    assert_eq!(states.suite().schema_version(), 16);
+    assert_eq!(states.suite().schema_version(), 17);
     let dyn_clock: Arc<dyn Clock> = clock.clone();
     let ids: Arc<dyn IdSource> = Arc::new(SeqIds::new());
     let events = Arc::new(lil_core::events::EventBus::new(dyn_clock.clone()));

@@ -100,9 +100,13 @@
 //! written here, not by the transport: the router waits until the connection's writer has
 //! written the answer ([`ConnCtx::deliver_response`]) and tells the call's
 //! [`Delivery`](crate::tools::Delivery) whether it did. A connection that closed before the
-//! answer, a writer that stopped, a write that failed, a write that took over 30 seconds (the
-//! client isn't reading: the connection then closes) and an answer over the line cap all
-//! count as not delivered. Bytes written to the pipe may still go unread if the client dies
+//! answer, a writer that stopped, a write that failed, an answer over the line cap, and an
+//! answer that hasn't reached the pipe within `CoreConfig::deliver_within` (30 s; the wait
+//! counts from the answer, so lines queued before it, events included, use it up) all count
+//! as not delivered; past that deadline the connection closes and the answer is never
+//! written. The deadline is on the answer reaching the pipe, not on the client reading it: a
+//! client that never reads is caught only once the pipe's buffer is full, and an answer the
+//! pipe takes counts as delivered. Bytes in the pipe may still go unread if the client dies
 //! before it reads them; the core can't tell. Other calls are answered as before.
 //!
 //! Hello handling follows a fixed order. `protocol` is read first and alone
@@ -206,6 +210,8 @@ pub struct RpcRouter {
     trusted: TrustedDirs,
     engine_tokens: Arc<dyn EngineTokens>,
     hello_timeout: Duration,
+    /// `CoreConfig::deliver_within` (module docs, "Delivery").
+    deliver_within: Duration,
     /// `c_<16 hex>`, minted once per core.
     instance_id: String,
     core: CoreInfo,
@@ -260,6 +266,7 @@ impl RpcRouter {
             trusted: cfg.trusted.clone(),
             engine_tokens: cfg.engine_tokens.clone(),
             hello_timeout: cfg.hello_timeout,
+            deliver_within: cfg.deliver_within,
             instance_id: cfg.ids.id("c"),
             core: CoreInfo {
                 pid: std::process::id(),
@@ -557,7 +564,20 @@ impl RpcRouter {
                             .dispatcher
                             .call_answered(session, params, delivery)
                             .await;
-                        let _ = tell.send(conn.deliver_response(&outcome(id, answered)).await);
+                        let response = outcome(id, answered);
+                        let delivered = tokio::time::timeout(
+                            self.deliver_within,
+                            conn.deliver_response(&response),
+                        )
+                        .await;
+                        if delivered.is_err() {
+                            tracing::warn!(
+                                conn_id = conn.conn_id,
+                                "an answer didn't reach the pipe in time; the connection closes"
+                            );
+                            conn.close.cancel();
+                        }
+                        let _ = tell.send(delivered.unwrap_or(false));
                         return None;
                     }
                     Ok(params) => outcome(id, self.dispatcher.call(session, params).await),

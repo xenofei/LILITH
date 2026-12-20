@@ -66,8 +66,11 @@
 //! its answer was written or the add is undone: a core that stopped in between checks it at its
 //! next start: kept from runs, lists and restores before anything is served (shown only as
 //! `checking`, and removable), and undone unless its repository holds a backup already or another
-//! destination names it ([`Backups::hide_unseen`], [`Backups::undo_unseen`]). A write of that
-//! answer that takes over 30 seconds (a client that doesn't read) counts as not written. Bytes
+//! destination names it ([`Backups::hide_unseen`], [`Backups::undo_unseen`]); a remove flags
+//! the mark first, so a later start only clears it. That answer not in the pipe within 30
+//! seconds of being ready (lines queued before it included) counts as not written, and is never
+//! written: the router's deadline (`CoreConfig::deliver_within`). A client that never reads is
+//! caught only once the pipe's buffer is full; an answer the pipe takes counts as written. Bytes
 //! written to the pipe that the app never shows (it dies right after) are beyond the core; the
 //! app's quit guard covers a normal quit there. An add that took the existing password made no sheet: it is
 //! kept, and an answer that couldn't be stored is the dispatcher's usual `state.unavailable`
@@ -358,16 +361,21 @@ fn add_call(ctx: &CallCtx) -> Result<CallKey, ErrorBody> {
     }
 }
 
-/// `backup.destination_add`'s refusal while a new drive a stopped core left marked is unresolved
-/// (Appendix L "The recovery sheet"), by where this start's pass is with it.
-fn still_checking_message(label: &str, left: Left) -> String {
+/// The refusal while a new drive a stopped core left marked is unresolved (Appendix L "The
+/// recovery sheet"), by where this start's pass is with it: of `backup.destination_add`
+/// (`adding`), or of a run or list that names it or has nothing else to use.
+fn still_checking_message(label: &str, left: Left, adding: bool) -> String {
     match left {
         Left::Checking => {
             format!("LILITH is checking the backup drive {label}. Try again in a moment.")
         }
+        Left::Away if adding => format!(
+            "LILITH is still checking the backup drive {label}. Connect it, then start LILITH \
+             again, before adding another drive, or remove {label} in the Backups panel."
+        ),
         Left::Away => format!(
             "LILITH is still checking the backup drive {label}. Connect it, then start LILITH \
-             again, before adding another drive."
+             again, or remove {label} in the Backups panel."
         ),
         Left::Failed => format!(
             "LILITH couldn't read the backups on {label}. Start LILITH again, or remove {label} \
@@ -380,6 +388,12 @@ fn still_checking_message(label: &str, left: Left) -> String {
 /// core left marked (Appendix L "The recovery sheet").
 const MARKS_UNREAD: &str = "LILITH couldn't read which backup drives it is still checking. Start \
                             LILITH again before adding a drive.";
+
+/// `backup.destination_remove`'s refusal when the remove of `label` can't be recorded for a
+/// later start (Appendix L "The recovery sheet").
+fn remove_unrecorded(label: &str) -> String {
+    format!("LILITH couldn't record the remove of {label}, so nothing was removed. Try again.")
+}
 
 fn invalid(message: impl Into<String>, trace_id: &str) -> ErrorBody {
     ErrorBody::new(&codes::PARAMS_INVALID, message, trace_id)
@@ -1022,6 +1036,9 @@ impl Backups {
 
     async fn list(&self, args: ListArgs, trace_id: &str) -> Result<ListResult, ErrorBody> {
         let skip = offset_of(args.cursor.as_deref(), "backup.list", trace_id)?;
+        if let Some(refused) = self.still_checking(Some(&args.destination), false, trace_id) {
+            return Err(refused);
+        }
         let Some(record) = self
             .records(trace_id)?
             .into_iter()
@@ -1213,6 +1230,15 @@ impl Backups {
             return Err(invalid("tag: only manual can be given.", trace));
         }
         let records = self.records(trace)?;
+        // A destination LILITH is still checking, named, or the only kind there is.
+        let checking = match &args.destination {
+            Some(named) => self.still_checking(Some(named), false, trace),
+            None if records.is_empty() => self.still_checking(None, false, trace),
+            None => None,
+        };
+        if let Some(refused) = checking {
+            return Err(refused);
+        }
         if records.is_empty() {
             return Err(ErrorBody::new(
                 &codes::BACKUP_NO_DESTINATION,
@@ -1454,12 +1480,8 @@ impl Backups {
                 trace_id,
             ));
         }
-        if let Some((label, left)) = self.left_unresolved() {
-            return Err(ErrorBody::new(
-                &codes::BACKUP_DESTINATION_MISSING,
-                still_checking_message(&label, left),
-                trace_id,
-            ));
+        if let Some(refused) = self.still_checking(None, true, trace_id) {
+            return Err(refused);
         }
         if args.kind != KIND_DRIVE {
             return Err(invalid("kind: only drive can be given.", trace_id));
@@ -1618,6 +1640,7 @@ impl Backups {
                 scope: call.0.clone(),
                 key: call.1.clone(),
                 key_released: false,
+                removed: false,
             };
             if let Err(e) = records::mark_unseen(self.states.suite(), &unseen, self.now()).await {
                 self.undo(&plan.volume.root, Some(&record.repo_id), &id, existed)
@@ -1809,35 +1832,32 @@ impl Backups {
     /// At the core's start, before anything is served: hides each new drive whose add made the
     /// password and whose sheet a stopped core never knew to reach the app that asked
     /// ([`records::Unseen`]), so nothing backs up to it, lists or restores from it (it is shown
-    /// as `checking`), and releases its add's idempotency key, once. Marks that can't be read
-    /// refuse every add till the next start. What it returns is for [`Backups::undo_unseen`],
-    /// once the core serves. Its log lines name the destination only.
-    pub async fn hide_unseen(&self, hub: &WorkspaceHub) -> Vec<records::Unseen> {
+    /// as `checking`); one removed since is left alone. Marks that can't be read refuse every
+    /// add till the next start. What it returns is for [`Backups::undo_unseen`], once the core
+    /// serves. Its log lines name the destination only.
+    pub async fn hide_unseen(&self) -> Vec<records::Unseen> {
         let db = self.states.suite();
         let read = match self.fp.hit("backup.unseen_read") {
             Ok(()) => records::unseen(db).await.ok(),
             Err(_) => None,
         };
-        let Some(marks) = read else {
+        let Some(mut marks) = read else {
             self.marks_unread.store(true, Ordering::SeqCst);
             tracing::error!(
                 "the new backup drives whose sheet nobody saw can't be read; no drive is added till the next start reads them"
             );
             return Vec::new();
         };
-        for mark in &marks {
+        // A remove flags the mark before it drops the record: a record still there (or one
+        // that can't be read) means the remove didn't happen, and the mark is checked.
+        for mark in &mut marks {
+            mark.removed &= matches!(records::find(&self.env, &mark.id), Ok(None));
+        }
+        for mark in marks.iter().filter(|m| !m.removed) {
             tracing::warn!(
                 destination = %mark.id,
                 "a new backup drive whose recovery sheet nobody saw is checked before it is used"
             );
-            if !mark.key_released
-                && self.release_key(hub, mark).await
-                && records::set_key_released(db, &mark.id).await.is_err()
-            {
-                tracing::warn!(destination = %mark.id, "an undone add's released key can't be recorded");
-            }
-        }
-        for mark in &marks {
             self.hide(&mark.id);
             self.unseen_left
                 .lock()
@@ -1847,13 +1867,23 @@ impl Backups {
         marks
     }
 
-    /// Once the core serves (restic's password command asks it), with what
-    /// [`Backups::hide_unseen`] hid, under the destinations' lock, each in turn
+    /// Once the core serves (restic's password command asks it), with the marks
+    /// [`Backups::hide_unseen`] read: first each add's idempotency key is released, once
+    /// ([`Backups::release_key`]); then, under the destinations' lock, a mark whose destination
+    /// was removed is cleared without touching its drive, and each other is checked in turn
     /// ([`Backups::undo_left`]): kept, undone as a failed add is, or left marked for the next
     /// start. One kept or undone is announced and unhidden, and its mark cleared.
-    pub async fn undo_unseen(&self, marks: Vec<records::Unseen>) {
+    pub async fn undo_unseen(&self, hub: &WorkspaceHub, marks: Vec<records::Unseen>) {
         if marks.is_empty() {
             return;
+        }
+        let db = self.states.suite();
+        for mark in marks.iter().filter(|m| !m.key_released) {
+            if self.release_key(hub, mark).await
+                && records::set_key_released(db, &mark.id).await.is_err()
+            {
+                tracing::warn!(destination = %mark.id, "an undone add's released key can't be recorded");
+            }
         }
         // A test may hold the pass here, before it starts: it waits while the fail point errs,
         // a minute at most.
@@ -1867,6 +1897,10 @@ impl Backups {
         let volumes = self.volumes().await;
         for mark in marks {
             let id = mark.id.as_str();
+            if mark.removed {
+                self.forget_unseen(id).await;
+                continue;
+            }
             match self.undo_left(&mark, &volumes).await {
                 Ok(()) => {
                     self.forget_unseen(id).await;
@@ -2016,51 +2050,57 @@ impl Backups {
             .retain(|(h, _)| h != id);
     }
 
-    /// The label of a new drive a stopped core left marked that this start hasn't undone or
-    /// kept yet, if any (its record's, else the default label), and where the pass is with it.
-    fn left_unresolved(&self) -> Option<(String, Left)> {
-        let (id, left) = self.left().into_iter().next()?;
+    /// The refusal ([`still_checking_message`], `backup.destination_missing`) for a new drive a
+    /// stopped core left marked that this start hasn't undone or kept yet: `id`, or else the
+    /// first; `None` when there is none. It names the drive by its record's label, else the
+    /// default label.
+    fn still_checking(&self, id: Option<&str>, adding: bool, trace_id: &str) -> Option<ErrorBody> {
+        let (id, left) = self
+            .left()
+            .into_iter()
+            .find(|(l, _)| id.is_none_or(|id| id == l))?;
         let label = records::find(&self.env, &id)
             .ok()
             .flatten()
             .map_or_else(|| DEFAULT_LABEL.to_string(), |r| r.label);
-        Some((label, left))
+        Some(ErrorBody::new(
+            &codes::BACKUP_DESTINATION_MISSING,
+            still_checking_message(&label, left, adding),
+            trace_id,
+        ))
     }
 
     /// Releases the idempotency key of the add `mark` names, in the database it is in: the
-    /// suite's, or its workspace's, opened for it. A workspace that isn't the default is closed
-    /// again once its key is released. A workspace no longer registered can't be reached by a
-    /// call: its key is left to expire. Whether it is released.
+    /// suite's, the default workspace's (opened for it, as its first call opens it), or another
+    /// registered workspace's, through its `state.db` alone
+    /// ([`WorkspaceHub::forget_key_unopened`]). A workspace no longer registered can't be
+    /// reached by a call: its key is left to expire. Whether it is released (else the next
+    /// start tries again).
     async fn release_key(&self, hub: &WorkspaceHub, mark: &records::Unseen) -> bool {
         let forgot = if mark.workspace == lil_protocol::NO_WORKSPACE {
             self.states
                 .suite()
                 .idem_forget(&mark.scope, &mark.key)
                 .await
+                .is_ok()
+        } else if let Some(ws) = hub.default_ref().filter(|ws| ws.id == mark.workspace) {
+            match hub.open(&ws).await {
+                Ok(open) => open.state.idem_forget(&mark.scope, &mark.key).await.is_ok(),
+                Err(_) => false,
+            }
         } else {
-            let default = hub.default_ref().filter(|ws| ws.id == mark.workspace);
-            let Some(ws) = default
-                .clone()
-                .or_else(|| crate::workspace::registered_ref(&self.env, &mark.workspace))
-            else {
+            let Some(ws) = crate::workspace::registered_ref(&self.env, &mark.workspace) else {
                 return true;
             };
-            let forgot = match hub.open(&ws).await {
-                Ok(open) => open.state.idem_forget(&mark.scope, &mark.key).await,
-                Err(_) => {
-                    tracing::warn!(destination = %mark.id, "an undone add's key can't be released till its workspace opens; the next start tries again");
-                    return false;
-                }
-            };
-            if default.is_none() {
-                hub.close(&ws.id).await;
-            }
-            forgot
+            matches!(
+                hub.forget_key_unopened(&ws, &mark.scope, &mark.key).await,
+                Ok(true)
+            )
         };
-        if forgot.is_err() {
-            tracing::warn!(destination = %mark.id, "an undone add's key can't be released; the next start tries again");
+        if !forgot {
+            tracing::warn!(destination = %mark.id, "an undone add's key can't be released yet; the next start tries again");
         }
-        forgot.is_ok()
+        forgot
     }
 
     /// "19 December 2026": today's local date.
@@ -2260,6 +2300,23 @@ impl Backups {
                 .try_take()
                 .ok_or_else(|| self.busy(trace))?
         };
+        // A mark a stopped core left for it is flagged first, so a later start never touches
+        // its drive, even when the mark can't be cleared below; if even that can't be written,
+        // nothing is removed.
+        let flagged = match self.fp.hit("backup.unseen_flag") {
+            Ok(()) => records::flag_removed(self.states.suite(), &record.id)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(e) = flagged {
+            tracing::error!(destination = %record.id, error = %e, "a backup drive's remove can't be recorded; nothing is removed");
+            return Err(ErrorBody::new(
+                &codes::STATE_UNAVAILABLE,
+                remove_unrecorded(&record.label),
+                trace,
+            ));
+        }
         let removed = records::remove(&self.env, &record.id, &self.fp)
             .await
             .map_err(|e| e.to_error(trace))?;

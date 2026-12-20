@@ -376,6 +376,8 @@ struct Fx {
     /// One id source for every core started, so a later core's ids never repeat an earlier
     /// one's in the databases they share.
     ids: Arc<SeqIds>,
+    /// The next start's `CoreConfig::deliver_within`, when a test shortens it.
+    deliver_within: Option<Duration>,
     drive: Drive,
     ws: PathBuf,
     env: TestEnv,
@@ -422,6 +424,7 @@ impl Fx {
             toml_fails,
             fp,
             ids: Arc::new(SeqIds::new()),
+            deliver_within: None,
             drive,
             ws,
             env,
@@ -441,6 +444,7 @@ impl Fx {
             failpoints: self.fp.clone(),
             clock: self.clock.clone(),
             ids: self.ids.clone(),
+            deliver_within: self.deliver_within.unwrap_or(base.deliver_within),
             test_parent_pid: None,
             trusted: TrustedDirs {
                 app_dirs: vec![ensure_built().dir.clone()],
@@ -2319,7 +2323,17 @@ fn add_refused(app: &mut TestApp, guid: &str) -> String {
 
 const CHECKING_BLUE: &str = "LILITH is checking the backup drive BLUE. Try again in a moment.";
 const AWAY_BLUE: &str = "LILITH is still checking the backup drive BLUE. Connect it, then start \
-                         LILITH again, before adding another drive.";
+                         LILITH again, before adding another drive, or remove BLUE in the \
+                         Backups panel.";
+/// The words for a drive away, to a run or a list.
+const AWAY_BLUE_USE: &str = "LILITH is still checking the backup drive BLUE. Connect it, then \
+                             start LILITH again, or remove BLUE in the Backups panel.";
+
+/// The words of a refusal for a destination still being checked.
+fn checking_words(out: &Value) -> String {
+    assert_eq!(out["error"]["code"], "backup.destination_missing", "{out}");
+    out["error"]["message"].as_str().unwrap().to_string()
+}
 const FAILED_BLUE: &str = "LILITH couldn't read the backups on BLUE. Start LILITH again, or \
                            remove BLUE in the Backups panel.";
 
@@ -2392,12 +2406,6 @@ fn an_unseen_add_whose_drive_is_away_is_undone_once_it_is_back() {
     fx.start();
     let mut app = fx.app();
     assert_eq!(checking(&mut app), std::slice::from_ref(&id));
-    for args in [json!({"destination": id}), json!({})] {
-        let run = app.tool("backup.run", args, Some(&next_key()));
-        assert_eq!(run["error"]["code"], "backup.no_destination", "{run}");
-    }
-    let list = app.tool("backup.list", json!({"destination": id}), None);
-    assert_eq!(list["error"]["code"], "params.invalid", "{list}");
     assert!(fx.store.get(&entry(&id)).unwrap().is_some());
     assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
     // No other drive is added meanwhile: refused at once, with no restic call, in the words
@@ -2407,6 +2415,13 @@ fn an_unseen_add_whose_drive_is_away_is_undone_once_it_is_back() {
     wait_until("the pass finds the drive away", || {
         add_refused(&mut app, GUID2) == AWAY_BLUE
     });
+    // A run naming it, a run with nothing else to use, and a list of it say so too.
+    for args in [json!({"destination": id}), json!({})] {
+        let run = app.tool("backup.run", args, Some(&next_key()));
+        assert_eq!(checking_words(&run), AWAY_BLUE_USE);
+    }
+    let list = app.tool("backup.list", json!({"destination": id}), None);
+    assert_eq!(checking_words(&list), AWAY_BLUE_USE);
     assert_eq!(
         std::fs::read_to_string(&fx.drive.log).unwrap_or_default(),
         calls
@@ -2451,7 +2466,7 @@ fn an_unseen_add_whose_record_stays_is_never_used() {
         add_refused(&mut app, GUID2) == FAILED_BLUE
     });
     let run = app.tool("backup.run", json!({"destination": id}), Some(&next_key()));
-    assert_eq!(run["error"]["code"], "backup.no_destination", "{run}");
+    assert_eq!(checking_words(&run), FAILED_BLUE);
     assert!(fx.store.get(&entry(&id)).unwrap().is_some());
     drop(app);
     fx.stop();
@@ -2526,7 +2541,7 @@ fn an_unseen_add_whose_backups_cant_be_read_stays_unused() {
     });
     assert_eq!(checking(&mut app), std::slice::from_ref(&id));
     let run = app.tool("backup.run", json!({"destination": id}), Some(&next_key()));
-    assert_eq!(run["error"]["code"], "backup.no_destination", "{run}");
+    checking_words(&run);
     // Unresolved, it holds every add back, on its own drive too.
     wait_until("the read has failed", || {
         add_refused(&mut app, GUID) == FAILED_BLUE
@@ -2809,6 +2824,111 @@ fn a_drive_left_checking_can_be_removed() {
     fx.stop();
 }
 
+/// A remove of a drive a stopped core left marked flags the mark first: when even that can't
+/// be written, the remove is refused and nothing changes; when the mark then can't be cleared,
+/// the remove still stands, and the next start, with the drive back, clears the flagged mark
+/// without touching the drive.
+#[test] // spec: OPS-050
+fn a_removed_drives_mark_is_cleared_without_touching_the_drive() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    let (flag_fails, clear_fails) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    for (name, fails) in [
+        ("backup.unseen_flag", flag_fails.clone()),
+        ("backup.unseen_clear", clear_fails.clone()),
+    ] {
+        fx.fp.on(
+            name,
+            Box::new(move || {
+                if fails.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test fails the write"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    fx.drive.mounted.store(false, Ordering::SeqCst);
+    fx.start();
+    let mut app = fx.app();
+    assert_eq!(checking(&mut app), std::slice::from_ref(&id));
+    let (refused, _) = approved(&mut app, "backup.destination_remove", json!({"id": id}));
+    assert_eq!(refused["error"]["code"], "state.unavailable", "{refused}");
+    assert_eq!(
+        refused["error"]["message"],
+        "LILITH couldn't record the remove of BLUE, so nothing was removed. Try again."
+    );
+    assert_eq!(checking(&mut app), std::slice::from_ref(&id));
+    assert!(fx.store.get(&entry(&id)).unwrap().is_some());
+    assert_eq!(unseen_marks(&fx.env), std::slice::from_ref(&id));
+
+    flag_fails.store(false, Ordering::SeqCst);
+    clear_fails.store(true, Ordering::SeqCst);
+    let (removed, _) = approved(&mut app, "backup.destination_remove", json!({"id": id}));
+    assert_eq!(removed["status"], "ok", "{removed}");
+    assert!(fx.store.get(&entry(&id)).unwrap().is_none());
+    assert_eq!(unseen_marks(&fx.env), std::slice::from_ref(&id));
+    drop(app);
+    fx.stop();
+
+    clear_fails.store(false, Ordering::SeqCst);
+    fx.drive.mounted.store(true, Ordering::SeqCst);
+    fx.start();
+    wait_unmarked(&fx.env);
+    let mut app = fx.app();
+    assert!(checking(&mut app).is_empty());
+    assert_eq!(restic_calls(&fx.drive, "snapshots"), 0);
+    assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
+    drop(app);
+    fx.stop();
+}
+
+/// A new password's answer that can't reach the pipe in time, its caller subscribed but not
+/// reading and lines queued before the answer filling the pipe, counts as not delivered: the
+/// connection closes without the answer, and the add is undone.
+#[test] // spec: OPS-050
+fn an_add_whose_answer_waits_behind_an_unread_backlog_is_undone() {
+    let mut fx = Fx::new();
+    fx.stop();
+    fx.deliver_within = Some(Duration::from_secs(1));
+    fx.start();
+    let mut app = fx.app();
+    let mut slow = fx.cli();
+    let subscribed = slow.call("lil/subscribe", json!({"topics": ["backups"]}));
+    assert!(subscribed["result"].is_object(), "{subscribed}");
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    approve_from(&mut app, &mut slow, &args, &key);
+    for id in 0..8 {
+        let list = json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {}});
+        slow.send_line(&list.to_string());
+    }
+    send_add(&mut slow, &args, &key);
+    let (store, root) = (fx.store.clone(), fx.drive.root.clone());
+    wait_until("the add is undone", || {
+        let saved = store.saved.lock().unwrap().clone();
+        saved.len() == 1
+            && store.get(&saved[0]).unwrap().is_none()
+            && !root.join(BACKUPS_FOLDER).exists()
+    });
+    let mut ids = Vec::new();
+    while let Some(line) = slow.read_line(Duration::from_secs(5)) {
+        ids.push(serde_json::from_str::<Value>(&line).unwrap()["id"].clone());
+    }
+    assert!(
+        !ids.contains(&json!(900)),
+        "the answer is never written: {ids:?}"
+    );
+    assert!(slow.wait_closed(Duration::from_secs(5)));
+    let listed = app.tool("backup.destinations", json!({}), None);
+    assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
+    drop(app);
+    fx.stop();
+}
+
 /// Marks a start can't read: every add is refused till a start reads them, with no restic
 /// call, and the failure is logged.
 #[test] // spec: OPS-050
@@ -2857,17 +2977,26 @@ fn marks_that_cant_be_read_hold_every_add_back() {
 }
 
 /// An add left unseen in a workspace that is no longer the default: its key is released in
-/// that workspace's own database, so once it is the default again the same key adds the drive
-/// as a new call.
+/// that workspace's own database, without opening the workspace, so once it is the default
+/// again the same key adds the drive as a new call.
 #[test] // spec: OPS-050
 fn an_unseen_add_of_another_workspace_releases_its_key_there() {
+    let logs = captured();
     let mut fx = Fx::new();
     let (id, key) = leave_unseen(&mut fx);
     let other = fx.env.make_workspace("other");
     fx.env.register_workspace(&other, true);
+    let before = logs.0.lock().unwrap().len();
     fx.start();
     wait_unmarked(&fx.env);
     fx.stop();
+    let path = fx.ws.display().to_string();
+    assert!(
+        !logs.0.lock().unwrap()[before..]
+            .iter()
+            .any(|l| l.contains("workspace open") && l.contains(&path)),
+        "the workspace isn't opened"
+    );
     assert!(fx.store.get(&entry(&id)).unwrap().is_none());
     fx.env.register_workspace(&fx.ws, true);
     fx.start();

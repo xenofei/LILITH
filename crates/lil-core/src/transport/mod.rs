@@ -75,9 +75,10 @@ impl ConnCtx {
 
     /// Queues `response` as [`ConnCtx::send_response`] does, and waits until the writer has
     /// written it: whether it reached the pipe whole. `false` when the connection had closed
-    /// or its writer had stopped, when the write failed or the writer stopped before it, when
-    /// the write took over 30 seconds (the connection then closes), and when the response was
-    /// over the cap (its caller got -32603 instead). Bytes in the pipe
+    /// or its writer had stopped, when the write failed or the writer stopped before it, and
+    /// when the response was over the cap (its caller got -32603 instead). It waits as long as
+    /// the line takes: a caller that gives up drops it, and the line is then never written
+    /// (the writer's rules). Bytes in the pipe
     /// may still go unread if the client dies before it reads them.
     pub async fn deliver_response(&self, response: &Response) -> bool {
         let (line, oversized) = encode_response_capped(response);

@@ -961,6 +961,45 @@ impl WorkspaceHub {
         Arc::new(index)
     }
 
+    /// Forgets the idempotency row `scope_key`/`key` in the workspace `ws`, which this hub
+    /// doesn't serve, through its `state.db` alone: its locks taken as an open takes them (D4,
+    /// [`take_core_locks`]), the database opened read-write, the row forgotten, then the
+    /// database closed and the locks released. Nothing else of the workspace is opened (no
+    /// recovery, index or watcher). `Ok(false)`: a lock is held elsewhere (another core, or
+    /// this hub serving it), and nothing was done.
+    ///
+    /// # Errors
+    /// What went wrong, as text: a lock file or the database that can't be opened, or the
+    /// row that can't be forgotten.
+    pub async fn forget_key_unopened(
+        &self,
+        ws: &WorkspaceRef,
+        scope_key: &str,
+        key: &str,
+    ) -> Result<bool, String> {
+        check_workspace(&ws.path);
+        let root = ws.path.clone();
+        let probe = self.probe.clone();
+        let taken = tokio::task::spawn_blocking(move || take_core_locks(&root, probe.as_ref()))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("{}: {}", e.file.display(), e.error))?;
+        let Some(locks) = taken else {
+            return Ok(false);
+        };
+        let forgot = match self.states.for_workspace(ws, Access::ReadWrite).await {
+            Ok(db) => db
+                .idem_forget(scope_key, key)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        let (states, id) = (self.states.clone(), ws.id.clone());
+        let _ = tokio::task::spawn_blocking(move || states.close_workspace(&id)).await;
+        drop(locks);
+        forgot.map(|()| true)
+    }
+
     /// Lets go of the workspace `id` if it is open. Unless a call still holds it, it is closed
     /// now: its `state.db` is closed (its queued jobs run first), then `core.lock` is released.
     /// Otherwise the last call that holds it closes it as it ends, and until then a new

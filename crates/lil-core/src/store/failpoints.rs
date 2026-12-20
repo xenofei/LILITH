@@ -77,6 +77,9 @@ pub const NAMES: &[&str] = &[
     // Plan 6c: an error makes a new backup drive's mark fail to clear (as a database that
     // can't be written would).
     "backup.unseen_clear",
+    // Plan 6c: an error makes `backup.destination_remove`'s flag on a new drive's mark fail
+    // (as a database that can't be written would): nothing is removed.
+    "backup.unseen_flag",
     // Plan 6c: at the core's start, an error makes the new backup drives' marks unreadable (as
     // a database that can't be read would).
     "backup.unseen_read",

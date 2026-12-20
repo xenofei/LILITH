@@ -393,6 +393,12 @@ const BACKUP_UNSEEN_SHEETS: &str = "CREATE TABLE backup_unseen_sheets (
     marked_utc INTEGER NOT NULL
 );";
 
+/// Suite migration 17: `removed` on a new backup drive's mark, 1 once
+/// `backup.destination_remove` removed its destination (plan 6c; Appendix L "The recovery
+/// sheet"): a later start then only drops the row and never touches the drive.
+const BACKUP_UNSEEN_REMOVED: &str =
+    "ALTER TABLE backup_unseen_sheets ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;";
+
 /// The suite `state.db` (`Env::local_dir()\state.db`).
 pub const SUITE_MIGRATIONS: &[&str] = &[
     IDEMPOTENCY_V1,
@@ -411,6 +417,7 @@ pub const SUITE_MIGRATIONS: &[&str] = &[
     IDEMPOTENCY_FINISHED,
     BACKUP_DESTINATIONS,
     BACKUP_UNSEEN_SHEETS,
+    BACKUP_UNSEEN_REMOVED,
 ];
 
 /// A workspace's `state.db` (`Env::workspace_local_dir(ws)\state.db`).
@@ -500,9 +507,13 @@ mod tests {
             columns("generated_pending"),
             ["key", "path", "old_sha256", "new_sha256", "started_utc"]
         );
-        assert_eq!(SUITE_MIGRATIONS.len(), 16);
+        assert_eq!(SUITE_MIGRATIONS.len(), 17);
         assert_eq!(
             SUITE_MIGRATIONS[15], BACKUP_UNSEEN_SHEETS,
+            "appended, never inserted"
+        );
+        assert_eq!(
+            SUITE_MIGRATIONS[16], BACKUP_UNSEEN_REMOVED,
             "appended, never inserted"
         );
         assert_eq!(

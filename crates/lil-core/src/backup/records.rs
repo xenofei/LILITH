@@ -17,10 +17,11 @@
 //! twelfth of the packs it read). Never in `suite.toml`.
 //!
 //! **A sheet nobody saw yet** ([`Unseen`]) is the suite `state.db` table
-//! `backup_unseen_sheets` (suite migration 16): a new drive whose add made the password, from
-//! before its record is saved until its answer with the recovery sheet was written to the app
-//! that asked, or the add is undone. A row a stopped core left is checked at the next start:
-//! kept when its repository holds a backup or another destination names it, else undone.
+//! `backup_unseen_sheets` (suite migrations 16 and 17): a new drive whose add made the
+//! password, from before its record is saved until its answer with the recovery sheet was
+//! written to the app that asked, or the add is undone. A row a stopped core left is checked at
+//! the next start: kept when its repository holds a backup or another destination names it,
+//! else undone; one flagged `removed` (its destination removed since) is only dropped.
 
 use std::path::Path;
 
@@ -516,9 +517,13 @@ pub struct Unseen {
     pub key: String,
     /// The add's idempotency key was released.
     pub key_released: bool,
+    /// `backup.destination_remove` removed the destination: its mark is only cleared, and its
+    /// drive never touched.
+    pub removed: bool,
 }
 
-/// Records `unseen`, made at `utc` (a row for its id already there is replaced).
+/// Records `unseen`, made at `utc` (a row for its id already there is replaced; `removed` is
+/// never set here: [`flag_removed`]).
 ///
 /// # Errors
 /// The database's errors.
@@ -556,7 +561,8 @@ pub async fn unseen(db: &StateDb) -> Result<Vec<Unseen>, StateError> {
     db.call(move |conn| {
         let mut statement = conn
             .prepare(
-                "SELECT id, volume_guid, repo_id, existed, workspace, scope, key, key_released
+                "SELECT id, volume_guid, repo_id, existed, workspace, scope, key, key_released,
+                        removed
                  FROM backup_unseen_sheets ORDER BY marked_utc, id",
             )
             .map_err(|e| sql(&e))?;
@@ -571,6 +577,7 @@ pub async fn unseen(db: &StateDb) -> Result<Vec<Unseen>, StateError> {
                     scope: r.get(5)?,
                     key: r.get(6)?,
                     key_released: r.get::<_, i64>(7)? != 0,
+                    removed: r.get::<_, i64>(8)? != 0,
                 })
             })
             .map_err(|e| sql(&e))?;
@@ -588,6 +595,24 @@ pub async fn set_key_released(db: &StateDb, id: &str) -> Result<(), StateError> 
     db.call(move |conn| {
         conn.execute(
             "UPDATE backup_unseen_sheets SET key_released = 1 WHERE id = ?1",
+            params![id],
+        )
+        .map(drop)
+        .map_err(|e| sql(&e))
+    })
+    .await
+}
+
+/// Flags the mark of `id`, if there is one, as removed (`backup.destination_remove`): a later
+/// start then only clears it.
+///
+/// # Errors
+/// The database's errors.
+pub async fn flag_removed(db: &StateDb, id: &str) -> Result<(), StateError> {
+    let id = id.to_string();
+    db.call(move |conn| {
+        conn.execute(
+            "UPDATE backup_unseen_sheets SET removed = 1 WHERE id = ?1",
             params![id],
         )
         .map(drop)
