@@ -218,8 +218,8 @@ pub struct Listed {
 }
 
 /// `diagnostics.finding`'s answer: the finding and its newest [`MAX_SHOWN_OCCURRENCES`]
-/// occurrence rows, oldest first, and its fix runs. Its environment records and "what changed"
-/// come with the tasks that record them.
+/// occurrence rows, oldest first, its fix runs and what changed since the last run that worked
+/// ([`super::envrecord::WhatChanged`]).
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct Detail {
     pub finding: Finding,
@@ -230,6 +230,8 @@ pub struct Detail {
     /// Its fix runs, oldest first; none when not there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fix_runs: Vec<super::fixes::FixRun>,
+    /// What changed since the last run that worked (QA-110).
+    pub what_changed: super::envrecord::WhatChanged,
 }
 
 #[expect(
@@ -256,12 +258,14 @@ impl Occurrence {
 }
 
 /// What a new occurrence row keeps: the report's message and data, redacted, the span it was
-/// made in and the hash of the environment record it happened under.
+/// made in, the hash of the environment record it happened under and the id of the run it
+/// happened in.
 pub(crate) struct Kept {
     pub message: String,
     pub data: Option<String>,
     pub span: Option<String>,
     pub env_record: Option<String>,
+    pub run: Option<i64>,
 }
 
 /// The rows to write and the events to publish for a change, in order, the claims it
@@ -705,6 +709,7 @@ impl Findings {
                     env_record: kept.env_record,
                     span: kept.span,
                     repeats: 1,
+                    run: kept.run,
                 }));
                 entry.window = Some(Window {
                     opened: now,
@@ -1237,6 +1242,7 @@ mod tests {
             data: None,
             span: None,
             env_record: None,
+            run: None,
         };
         findings.occur(
             code,
@@ -1279,6 +1285,7 @@ mod tests {
             data: None,
             span: None,
             env_record: None,
+            run: None,
         };
         findings.occur(code, &place, None, 1_000, Duration::ZERO, keep, 0, &mut fx);
 

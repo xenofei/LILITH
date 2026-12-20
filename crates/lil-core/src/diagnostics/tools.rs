@@ -8,6 +8,7 @@ use lil_protocol::{EffectClass, ErrorBody, codes, is_valid_topic};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::envrecord::WhatChanged;
 use super::findings::is_zero;
 use super::known::{self, KnownIssue};
 use super::{
@@ -63,7 +64,18 @@ const FINDING_DESCRIPTION: &str = "Returns one finding by its id (F- and 6 hex d
     the suite's known issues, the finding's `known_issue` is its id (KI- and a number) and \
     `known_issue` beside the finding gives its title, its fix, its state (confirmed: no \
     workaround yet; mitigated: the fix works around it; resolved: fixed in the suite version \
-    `resolved_in`).";
+    `resolved_in`). `what_changed` compares the environment of its first occurrence (the suite's \
+    and apps' builds, Windows, the driver, ComfyUI and its nodes, PyTorch, Git, the models and \
+    the settings) with that of the last run that worked: the newest earlier run of the same \
+    kind (a job of the same kind, or a core start) that ended without this finding, `against` \
+    {kind, key, ended}; a finding raised outside any job belongs to the core's start, which \
+    covers the core's whole session. Each field that differs is {field, change: added, removed or changed, \
+    was?, now?}; a setting is named by its key only, never its value. With no such run, \
+    `against` is null and `reason` says why: first_run_unknown (the first occurrence happened \
+    in no run, before the core's start was recorded, or its run's row or every occurrence is \
+    no longer kept), no_earlier_good_run (no earlier run of that kind ended without it; one \
+    still running may become it once it ends), or record_unknown (the record of either run \
+    isn't kept).";
 
 const SEEN_DESCRIPTION: &str = "Marks findings as seen: each of `ids` that is new or came \
     back becomes ongoing (a finding that came back still says what it came back after). \
@@ -211,6 +223,8 @@ struct FindingAnswer {
     /// The known issue the finding matches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     known_issue: Option<&'static KnownIssue>,
+    /// What changed since the last run that worked.
+    what_changed: WhatChanged,
 }
 
 /// A finding with its `known_issue` (Appendix M "A finding"). It stands in for that field until
@@ -235,6 +249,7 @@ impl FindingAnswer {
             left_out: detail.left_out,
             fix_runs: detail.fix_runs,
             known_issue,
+            what_changed: detail.what_changed,
         }
     }
 }
@@ -656,13 +671,33 @@ mod tests {
         let schema = schema_2020_12::<FindingAnswer>();
         let mut names = Vec::new();
         required(&schema, &mut names);
-        for optional in ["left_out", "fix_runs", "known_issue", "resolved_in"] {
+        for optional in [
+            "left_out",
+            "fix_runs",
+            "known_issue",
+            "resolved_in",
+            "reason",
+            "was",
+            "now",
+        ] {
             assert!(
                 !names.iter().any(|n| n == optional),
                 "{optional}: {schema:#}"
             );
         }
-        for always in ["finding", "occurrences", "id", "code", "fix", "state"] {
+        for always in [
+            "finding",
+            "occurrences",
+            "id",
+            "code",
+            "fix",
+            "state",
+            "what_changed",
+            "against",
+            "fields",
+            "field",
+            "change",
+        ] {
             assert!(names.iter().any(|n| n == always), "{always}: {schema:#}");
         }
     }
@@ -696,6 +731,11 @@ mod tests {
             occurrences: Vec::new(),
             left_out: 0,
             fix_runs: Vec::new(),
+            what_changed: WhatChanged {
+                against: None,
+                fields: Vec::new(),
+                reason: Some(crate::diagnostics::envrecord::NoComparison::NoEarlierGoodRun),
+            },
         };
 
         let shown = serde_json::to_value(FindingAnswer::of(detail(), Some(issue))).unwrap();

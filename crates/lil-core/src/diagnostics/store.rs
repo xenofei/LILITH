@@ -10,7 +10,8 @@
 //!   ([`Row::EnvRecord`]; writing it again only moves its `at` on); **`runs`** a row per core
 //!   start and per job run ([`Row::Run`], written whole when the run's record is taken and
 //!   again when it ends; [`super::envrecord`]); [`Row::EnvFill`] gives the occurrences written
-//!   in a run before its record was taken that record.
+//!   in a run before its record was taken that record. An occurrence row also keeps the id of
+//!   the run it happened in (`run`, internal), which "what changed" starts from.
 //! - **`meta`** keeps `env_key`, this install's random key for the environment records'
 //!   HMACs ([`Store::env_key`]): made the first time a record is taken, never bundled and
 //!   never shown.
@@ -51,7 +52,9 @@
 //!   then the oldest of `occurrences`, `errors` and `events` until the file's pages are under
 //!   [`STORE_CAP`]. A pinned row is never
 //!   pruned by these: an occurrence of an open finding (any state but `verified_fixed` and
-//!   `dismissed`) or of one verified fixed less than [`PINNED_AFTER_FIX`] ago. When pinned
+//!   `dismissed`) or of one verified fixed less than [`PINNED_AFTER_FIX`] ago; nor is a run
+//!   a kept occurrence happened in, or the run such a finding's "what changed" compares
+//!   against, and so neither is their record. When pinned
 //!   evidence passes [`PINNED_CAP`], the largest finding's middle occurrences go first (it
 //!   keeps its first [`KEEP_FIRST`] and last [`KEEP_LAST`]), then the next largest's, until
 //!   it is under the cap or every finding is down to its ends. Each finding's middle goes
@@ -146,7 +149,8 @@ CREATE TABLE occurrences (
     data TEXT,
     env_record TEXT,
     span TEXT,
-    repeats INTEGER NOT NULL
+    repeats INTEGER NOT NULL,
+    run INTEGER
 );
 CREATE INDEX occurrences_finding ON occurrences (finding, at, seq);
 CREATE INDEX occurrences_at ON occurrences (at);
@@ -184,6 +188,7 @@ CREATE TABLE runs (
     ok INTEGER,
     findings TEXT
 );
+CREATE INDEX runs_kind ON runs (kind, started);
 CREATE TABLE fix_runs (
     id TEXT PRIMARY KEY,
     finding TEXT NOT NULL,
@@ -206,7 +211,10 @@ CREATE TABLE meta (
 /// The columns [`open_file`] checks beyond each table being there: those version 1 gained
 /// before it was released (`diagnostics.db` reached no release before them), so a file an
 /// earlier build made is put aside for the run rather than used.
-const CHECKED_COLUMNS: [(&str, &str); 1] = [("finding_keys", "finding, op_key, last_at, runs")];
+const CHECKED_COLUMNS: [(&str, &str); 2] = [
+    ("finding_keys", "finding, op_key, last_at, runs"),
+    ("occurrences", "run"),
+];
 
 /// Entry `v` takes the file from version `v` to `v + 1`.
 const MIGRATIONS: [&str; 1] = [SCHEMA_V1];
@@ -231,6 +239,23 @@ fn pinned(n: u8) -> String {
     format!(
         "SELECT key FROM findings WHERE state NOT IN ('verified_fixed', 'dismissed') \
          OR (state = 'verified_fixed' AND verified_fixed_at > ?{n})"
+    )
+}
+
+/// The id of the run "what changed" compares the finding of key `key` and id `id` (SQL
+/// expressions) against ([`super::envrecord`]): of the runs of its first occurrence's run's kind
+/// that started before that run, the newest that ended, with a record, without the finding;
+/// NULL for none. The read and the prune share it, so the prune keeps what the read needs. Its
+/// own tables' names (`base_run`, `first_run`, `o`) are not to be used by `key` and `id`.
+fn base_run(key: &str, id: &str) -> String {
+    format!(
+        "(SELECT base_run.id FROM runs base_run JOIN runs first_run ON first_run.id = \
+         (SELECT o.run FROM occurrences o WHERE o.finding = {key} ORDER BY o.at, o.seq, o.id \
+         LIMIT 1) \
+         WHERE base_run.kind = first_run.kind AND base_run.started < first_run.started \
+         AND base_run.ended IS NOT NULL AND base_run.env_hash IS NOT NULL \
+         AND instr(base_run.findings, '\"' || {id} || '\"') = 0 \
+         ORDER BY base_run.started DESC, base_run.id DESC LIMIT 1)"
     )
 }
 
@@ -311,6 +336,10 @@ pub struct OccurrenceRow {
     pub env_record: Option<String>,
     pub span: Option<String>,
     pub repeats: u64,
+    /// The id of the `runs` row of the run it happened in: the run open in the nearest of its
+    /// span and that span's ancestors, else this core's start ([`super::envrecord`]); `None`
+    /// before the core start opens. Internal: "what changed" reads it, and no answer shows it.
+    pub run: Option<i64>,
 }
 
 /// An operation key of a finding (the `finding_keys` table, module docs).
@@ -405,6 +434,34 @@ pub struct RunRow {
     pub ok: Option<bool>,
     /// The ids of the findings that occurred in it, as a JSON list; `None` while it runs.
     pub findings: Option<String>,
+}
+
+/// What "what changed" compares for a finding ([`Store::changed_runs`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChangedRuns {
+    /// The hash of the record its first occurrence kept happened under.
+    pub record: Option<String>,
+    /// Its first occurrence's run, when it had one and its row is kept.
+    pub first: Option<RunRow>,
+    /// The run it compares against ([`base_run`]).
+    pub base: Option<RunRow>,
+}
+
+/// The columns of a `runs` row, as [`run_row`] reads them.
+const RUN_COLUMNS: &str = "id, kind, key, started, ended, env_hash, ok, findings";
+
+/// A `runs` row read with [`RUN_COLUMNS`].
+fn run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
+    Ok(RunRow {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        key: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+        started_ms: r.get(3)?,
+        ended_ms: r.get(4)?,
+        env_hash: r.get(5)?,
+        ok: r.get::<_, Option<i64>>(6)?.map(|v| v != 0),
+        findings: r.get(7)?,
+    })
 }
 
 /// The occurrences written in a run before its record was taken get it: each of `spans`'
@@ -983,7 +1040,7 @@ impl Store {
             .unwrap_or(0);
         let rows = conn
             .prepare_cached(
-                "SELECT finding, at, seq, message, data, env_record, span, repeats \
+                "SELECT finding, at, seq, message, data, env_record, span, repeats, run \
                  FROM occurrences WHERE finding = ?1 ORDER BY at DESC, seq DESC LIMIT ?2",
             )
             .and_then(|mut stmt| {
@@ -997,6 +1054,7 @@ impl Store {
                         env_record: r.get(5)?,
                         span: r.get(6)?,
                         repeats: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
+                        run: r.get(8)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()
@@ -1058,26 +1116,56 @@ impl Store {
         let Some(conn) = guard.as_ref() else {
             return Vec::new();
         };
-        conn.prepare_cached(
-            "SELECT id, kind, key, started, ended, env_hash, ok, findings FROM runs \
-             ORDER BY started, id",
-        )
+        conn.prepare_cached(&format!(
+            "SELECT {RUN_COLUMNS} FROM runs ORDER BY started, id"
+        ))
         .and_then(|mut stmt| {
-            stmt.query_map([], |r| {
-                Ok(RunRow {
-                    id: r.get(0)?,
-                    kind: r.get(1)?,
-                    key: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    started_ms: r.get(3)?,
-                    ended_ms: r.get(4)?,
-                    env_hash: r.get(5)?,
-                    ok: r.get::<_, Option<i64>>(6)?.map(|v| v != 0),
-                    findings: r.get(7)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()
+            stmt.query_map([], run_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()
         })
         .unwrap_or_default()
+    }
+
+    /// What "what changed" compares for the committed finding of key `key` and id `id`
+    /// ([`super::envrecord`]); `None` when none of its occurrences is kept.
+    pub(crate) fn changed_runs(&self, key: &str, id: &str) -> Option<ChangedRuns> {
+        let guard = self.shared.reads();
+        let conn = guard.as_ref()?;
+        let (run, record): (Option<i64>, Option<String>) = conn
+            .query_row(
+                "SELECT run, env_record FROM occurrences WHERE finding = ?1 \
+                 ORDER BY at, seq, id LIMIT 1",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        let by_id = |id: i64| {
+            conn.query_row(
+                &format!("SELECT {RUN_COLUMNS} FROM runs WHERE id = ?1"),
+                [id],
+                run_row,
+            )
+            .optional()
+            .ok()
+            .flatten()
+        };
+        let first = run.and_then(by_id);
+        let base: Option<i64> = first.as_ref().and_then(|_| {
+            conn.query_row(
+                &format!("SELECT {}", base_run("?1", "?2")),
+                [key, id],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten()
+        });
+        Some(ChangedRuns {
+            record,
+            first,
+            base: base.and_then(by_id),
+        })
     }
 
     /// How many environment records are committed.
@@ -1554,7 +1642,7 @@ fn insert(conn: &mut Connection, rows: &[Row]) -> rusqlite::Result<()> {
             Row::Occurrence(r) => {
                 tx.prepare_cached(
                     "INSERT INTO occurrences (finding, at, seq, message, data, env_record, span, \
-                     repeats) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                     repeats, run) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 )?
                 .execute(params![
                     r.finding,
@@ -1564,7 +1652,8 @@ fn insert(conn: &mut Connection, rows: &[Row]) -> rusqlite::Result<()> {
                     r.data,
                     r.env_record,
                     r.span,
-                    i64::try_from(r.repeats).unwrap_or(i64::MAX)
+                    i64::try_from(r.repeats).unwrap_or(i64::MAX),
+                    r.run
                 ])?;
             }
             Row::Repeats(r) => {
@@ -1713,7 +1802,19 @@ fn prune(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<()> {
         ),
         params![old, fixed],
     )?;
-    deleted += conn.execute("DELETE FROM runs WHERE started < ?1", [old])?;
+    // A run a kept occurrence happened in, or that a pinned finding's "what changed" compares
+    // against, is kept, and so is its record (below).
+    deleted += conn.execute(
+        &format!(
+            "DELETE FROM runs WHERE started < ?1 \
+             AND id NOT IN (SELECT run FROM occurrences WHERE run IS NOT NULL) \
+             AND id NOT IN (SELECT base FROM (SELECT {} AS base FROM findings pinned_finding \
+             WHERE pinned_finding.key IN ({})) WHERE base IS NOT NULL)",
+            base_run("pinned_finding.key", "pinned_finding.id"),
+            pinned(2)
+        ),
+        params![old, fixed],
+    )?;
     deleted += conn.execute(
         "DELETE FROM env_records WHERE at < ?1 \
          AND hash NOT IN (SELECT env_record FROM occurrences WHERE env_record IS NOT NULL) \
@@ -1970,6 +2071,7 @@ mod tests {
                 env_record: env.map(String::from),
                 span: None,
                 repeats: 1,
+                run: None,
             })
         };
         store.write(vec![

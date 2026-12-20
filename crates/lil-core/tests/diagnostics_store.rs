@@ -114,6 +114,7 @@ fn occurrences(key: &str, n: u64, from_ms: i64, bytes: usize) -> Vec<Row> {
                 env_record: None,
                 span: None,
                 repeats: 1,
+                run: None,
             })
         })
         .collect()

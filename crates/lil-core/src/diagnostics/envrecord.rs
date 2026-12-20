@@ -31,9 +31,15 @@
 //!   (`job:<kind>`, keyed by the job's id). A run is opened in its span ([`Diagnostics::
 //!   run_opened`]), its record is taken and its row written ([`Diagnostics::run_recorded`]),
 //!   and at its end the row is written again with `ended`, `ok` and the ids of the findings
-//!   that occurred in its span ([`Diagnostics::run_closed`]).
-//! - **An occurrence's record** is the record of the run open in the span it was reported in
-//!   (else in that span's parent), else the newest record taken. One reported in a run's span
+//!   that occurred in it ([`Diagnostics::run_closed`]).
+//! - **An occurrence's run** is the run open in the nearest of the span it was reported in and
+//!   that span's ancestors; outside every run, the core start's: the core start's run ends
+//!   before the core serves, and the rest of the session's occurrences outside a job's run
+//!   still belong to it, its row written again (through the writer) the first time each finding
+//!   joins it. "Ended without that finding" so covers a core start's whole session. The
+//!   occurrence row keeps the run's row id ([`super::store::OccurrenceRow::run`]).
+//! - **An occurrence's record** is the record of its run when it is in a run open in its span
+//!   or an ancestor's, else the newest record taken. One reported in a run's span
 //!   before the run's record is taken (early in a core start) is written without one and given
 //!   it once it is taken ([`super::store::Row::EnvFill`], always queued after the occurrence's
 //!   row). One whose run ended between its report and its row being queued keeps none, and
@@ -42,6 +48,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Mutex, OnceLock};
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -51,6 +58,7 @@ use super::{Diagnostics, lock};
 use crate::engines::comfyui::client::TorchBuild;
 use crate::engines::comfyui::{PROMPT_KIND, environment};
 use crate::events::span::Span;
+use crate::telemetry::format_ts;
 
 /// A core start's run kind.
 pub const CORE_START: &str = "core_start";
@@ -407,16 +415,117 @@ impl EnvRecord {
     }
 }
 
-/// The fields that differ from `older` to `newer`, by their dotted paths, sorted (a list's
+/// How a field differs ([`FieldChange`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Change {
+    /// Only the newer record has it, or knows it (a list's entry, a setting, a null field).
+    Added,
+    /// Only the older record has it, or knows it.
+    Removed,
+    /// Both have it, with different values.
+    Changed,
+}
+
+/// A field that differs from one record to another ([`diff`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct FieldChange {
+    /// Its dotted path: `driver`, `suite.commit`, `comfyui.nodes.<name>`, `models.<id>`,
+    /// `apps.<name>.version`, `settings.<key>`.
+    pub field: String,
+    pub change: Change,
+    /// Its value in the older record, as text; left out where it had none, and for a setting,
+    /// whose value is never shown. A model's is its SHA-256.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<String>,
+    /// Its value in the newer record, as `was` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<String>,
+}
+
+/// The fields that differ from `older` to `newer`, sorted by their dotted paths (a list's
 /// entries by their name: `comfyui.nodes.<name>`, `models.<id>`, `apps.<name>.version`); a
-/// setting by its key (`settings.<key>`), never its value, which the record doesn't hold.
-pub fn changed(older: &EnvRecord, newer: &EnvRecord) -> Vec<String> {
+/// setting by its key (`settings.<key>`) only, never its value or its hash. A field that is
+/// null (not known) counts as absent: from null to a value is `added`, the other way
+/// `removed`.
+pub fn diff(older: &EnvRecord, newer: &EnvRecord) -> Vec<FieldChange> {
     let (a, b) = (older.fields(), newer.fields());
     let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
     keys.into_iter()
-        .filter(|k| a.get(*k) != b.get(*k))
-        .cloned()
+        .filter_map(|k| {
+            let (was, now) = (
+                a.get(k).filter(|v| !v.is_empty()),
+                b.get(k).filter(|v| !v.is_empty()),
+            );
+            if was == now {
+                return None;
+            }
+            let change = match (was, now) {
+                (None, _) => Change::Added,
+                (_, None) => Change::Removed,
+                _ => Change::Changed,
+            };
+            let shown = |v: Option<&String>| v.filter(|_| !k.starts_with("settings.")).cloned();
+            Some(FieldChange {
+                field: k.clone(),
+                change,
+                was: shown(was),
+                now: shown(now),
+            })
+        })
         .collect()
+}
+
+/// The dotted paths of the fields that differ from `older` to `newer` ([`diff`]).
+pub fn changed(older: &EnvRecord, newer: &EnvRecord) -> Vec<String> {
+    diff(older, newer).into_iter().map(|c| c.field).collect()
+}
+
+/// Why "what changed" compares against no run ([`WhatChanged`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NoComparison {
+    /// The finding's first occurrence happened in no run (before any run, or outside one, its
+    /// record the newest taken), or that run's row isn't kept: its kind isn't known.
+    FirstRunUnknown,
+    /// No earlier run of the same kind ended without the finding.
+    NoEarlierGoodRun,
+    /// The record of the first occurrence or of the run it compares against isn't kept.
+    RecordUnknown,
+}
+
+/// The run "what changed" compares against.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Against {
+    /// `core_start` or `job:<kind>`.
+    pub kind: String,
+    /// The core start's span id, or the job's id.
+    pub key: String,
+    /// When it ended (RFC 3339 UTC).
+    pub ended: String,
+}
+
+/// A finding's "what changed" (QA-110; module docs): the fields that differ between the record
+/// of its first occurrence and the record of the newest earlier run of the same kind that ended
+/// without it (`against`); with no such run, `against` is null, `fields` empty and `reason`
+/// says why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct WhatChanged {
+    #[schemars(required)]
+    pub against: Option<Against>,
+    pub fields: Vec<FieldChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<NoComparison>,
+}
+
+impl WhatChanged {
+    fn none(reason: NoComparison) -> WhatChanged {
+        WhatChanged {
+            against: None,
+            fields: Vec::new(),
+            reason: Some(reason),
+        }
+    }
 }
 
 /// A run that is open (module docs).
@@ -438,13 +547,18 @@ struct OpenRun {
 }
 
 impl OpenRun {
-    fn row(&self, ended: Option<(i64, bool)>) -> RunRow {
+    /// Its row's id: made from its kind, key and start, so each of its rows replaces the last.
+    fn id(&self) -> i64 {
         let id_text = format!("{}\n{}\n{}", self.kind, self.key, self.started_ms);
         let digest = Sha256::digest(id_text.as_bytes());
         let mut id = [0u8; 8];
         id.copy_from_slice(&digest[..8]);
+        i64::from_be_bytes(id) & i64::MAX
+    }
+
+    fn row(&self, ended: Option<(i64, bool)>) -> RunRow {
         RunRow {
-            id: i64::from_be_bytes(id) & i64::MAX,
+            id: self.id(),
             kind: self.kind.clone(),
             key: self.key.clone(),
             started_ms: self.started_ms,
@@ -458,17 +572,12 @@ impl OpenRun {
     }
 }
 
-/// Where in `open` the run of an occurrence reported in span `span` is: the run open in that
-/// span, else in its parent.
+/// Where in `open` the run of an occurrence reported in span `span` is: the run open in the
+/// nearest of that span and its ancestors.
 fn run_of(open: &[OpenRun], span: &Span) -> Option<usize> {
-    let exact = open
-        .iter()
-        .position(|r| r.span.as_deref() == Some(span.id()));
-    exact.or_else(|| {
-        let parent = span.fields().parent?;
-        open.iter()
-            .position(|r| r.span.as_deref() == Some(parent.as_str()))
-    })
+    std::iter::once(span.id())
+        .chain(span.ancestors().iter().map(String::as_str))
+        .find_map(|id| open.iter().position(|r| r.span.as_deref() == Some(id)))
 }
 
 /// The records and runs inside [`Diagnostics`].
@@ -480,6 +589,10 @@ pub(super) struct EnvBook {
     stored: Mutex<HashSet<String>>,
     /// The runs that are open.
     open: Mutex<Vec<OpenRun>>,
+    /// This core's start once its run has ended, with its end: the occurrences outside any
+    /// job run for the rest of the session belong to it (module docs). Set under `open`'s
+    /// lock, so an occurrence always finds the core start, open or ended.
+    session: Mutex<Option<OpenRun>>,
     /// Git's and Git LFS's versions, read once per core run (the `git_floor` check reads its
     /// own each time it runs).
     git: tokio::sync::OnceCell<(Option<String>, Option<String>)>,
@@ -613,15 +726,32 @@ impl Diagnostics {
                     }));
                 }
                 match run.ended {
-                    Some(ended) => rows.push(Row::Run(open.swap_remove(at).row(Some(ended)))),
-                    None => rows.push(Row::Run(run.row(None))),
+                    Some(ended) => self.write_ended(rows, open.swap_remove(at), ended),
+                    None => {
+                        rows.push(Row::Run(run.row(None)));
+                        self.store.write(rows);
+                    }
                 }
             }
         }
-        if !rows.is_empty() {
+        hash
+    }
+
+    /// Writes `rows`, then the row of `run`, ended `ended`; a core start becomes the session's
+    /// run ([`EnvBook::session`]). Called under `open`'s lock, so a finding the session gains
+    /// is written after it.
+    fn write_ended(&self, mut rows: Vec<Row>, run: OpenRun, ended: (i64, bool)) {
+        rows.push(Row::Run(run.row(Some(ended))));
+        if run.kind == CORE_START {
+            let mut session = lock(&self.envs.session);
+            self.store.write(rows);
+            *session = Some(OpenRun {
+                ended: Some(ended),
+                ..run
+            });
+        } else {
             self.store.write(rows);
         }
-        hash
     }
 
     /// Run `key` of `kind` ended now, `ok` or not: its row is written with the findings that
@@ -629,39 +759,52 @@ impl Diagnostics {
     /// is left alone.
     pub fn run_closed(&self, kind: &str, key: &str, ok: bool) {
         let now_ms = ms(self.clock.utc_now());
-        let run = {
-            let mut open = lock(&self.envs.open);
-            let Some(at) = open.iter().position(|r| r.kind == kind && r.key == key) else {
-                return;
-            };
-            if open[at].recording {
-                open[at].ended = Some((now_ms, ok));
-                return;
-            }
-            open.swap_remove(at)
+        let mut open = lock(&self.envs.open);
+        let Some(at) = open.iter().position(|r| r.kind == kind && r.key == key) else {
+            return;
         };
-        self.store
-            .write(vec![Row::Run(run.row(Some((now_ms, ok))))]);
+        if open[at].recording {
+            open[at].ended = Some((now_ms, ok));
+            return;
+        }
+        let run = open.swap_remove(at);
+        self.write_ended(Vec::new(), run, (now_ms, ok));
     }
 
-    /// The hash of the record an occurrence reported in span `span` happened under (module
-    /// docs: the run open in that span, else in its parent), and its finding (`finding` gives
-    /// its id) joins that run. In a run whose record isn't taken yet it is `None`, and the
-    /// occurrence gets the record once it is taken ([`Diagnostics::unrecorded_written`]).
+    /// The hash of the record an occurrence reported in span `span` happened under, and the id
+    /// of the row of the run it happened in (module docs); its finding (`finding` gives its
+    /// id) joins that run.
+    /// - In the run open in the nearest of its span and its ancestors: that run's record, `None`
+    ///   while it isn't taken (the occurrence gets it once it is,
+    ///   [`Diagnostics::unrecorded_written`]).
+    /// - Else the newest record, and the run is this core's start, open or ended; an ended
+    ///   start's row is written again the first time a finding joins it this session. Before
+    ///   the core start opens, no run.
     pub(super) fn occurred_in(
         &self,
         span: Option<&Span>,
         finding: impl FnOnce() -> String,
-    ) -> Option<String> {
-        if let Some(span) = span {
-            let mut open = lock(&self.envs.open);
-            if let Some(at) = run_of(&open, span) {
-                let run = &mut open[at];
-                run.findings.insert(finding());
-                return run.env_hash.clone();
-            }
+    ) -> (Option<String>, Option<i64>) {
+        let mut open = lock(&self.envs.open);
+        if let Some(at) = span.and_then(|span| run_of(&open, span)) {
+            let run = &mut open[at];
+            run.findings.insert(finding());
+            return (run.env_hash.clone(), Some(run.id()));
         }
-        lock(&self.envs.current).clone()
+        let record = lock(&self.envs.current).clone();
+        if let Some(run) = open.iter_mut().find(|r| r.kind == CORE_START) {
+            run.findings.insert(finding());
+            return (record, Some(run.id()));
+        }
+        let mut session = lock(&self.envs.session);
+        drop(open);
+        let Some(run) = session.as_mut() else {
+            return (record, None);
+        };
+        if run.findings.insert(finding()) {
+            self.store.write(vec![Row::Run(run.row(run.ended))]);
+        }
+        (record, Some(run.id()))
     }
 
     /// An occurrence reported in span `span` with no record ([`Diagnostics::occurred_in`]) was
@@ -688,6 +831,51 @@ impl Diagnostics {
             }
         };
         self.store.write(vec![Row::EnvFill(fill)]);
+    }
+
+    /// The "what changed" of the finding of key `key` and id `id` ([`WhatChanged`]): the record
+    /// of its first occurrence's run (the occurrence's own when the run has none) against the
+    /// record of the newest earlier run of that run's kind that ended without it, so a core
+    /// start's record is compared with a core start's. Each field, value and name
+    /// is redacted as an occurrence's message is. It reads the store as committed: flush first.
+    pub(super) fn what_changed(&self, key: &str, id: &str) -> WhatChanged {
+        let Some(runs) = self.store.changed_runs(key, id) else {
+            return WhatChanged::none(NoComparison::FirstRunUnknown);
+        };
+        let Some(first) = runs.first else {
+            return WhatChanged::none(NoComparison::FirstRunUnknown);
+        };
+        let Some(base) = runs.base else {
+            return WhatChanged::none(NoComparison::NoEarlierGoodRun);
+        };
+        let record = |hash: Option<&str>| {
+            serde_json::from_str::<EnvRecord>(&self.store.env_record(hash?)?).ok()
+        };
+        let now = record(first.env_hash.as_deref().or(runs.record.as_deref()));
+        let (Some(was), Some(now)) = (record(base.env_hash.as_deref()), now) else {
+            return WhatChanged::none(NoComparison::RecordUnknown);
+        };
+        let mut fields = diff(&was, &now);
+        if !fields.is_empty() {
+            let suite_toml = self.env.read_suite_toml().ok();
+            let redactor = crate::redact::redactor_for(&self.env, suite_toml.as_deref());
+            let clean = |text: &mut String| *text = redactor.text(text).0;
+            for f in &mut fields {
+                clean(&mut f.field);
+                for value in [&mut f.was, &mut f.now].into_iter().flatten() {
+                    clean(value);
+                }
+            }
+        }
+        WhatChanged {
+            against: Some(Against {
+                kind: base.kind,
+                key: base.key,
+                ended: format_ts(base.ended_ms.unwrap_or(base.started_ms)),
+            }),
+            fields,
+            reason: None,
+        }
     }
 
     /// The graph a job of kind `kind` with `args` runs, whose model files its record lists:

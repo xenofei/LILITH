@@ -547,14 +547,15 @@ impl Diagnostics {
         let now_ms = store::ms(self.clock.utc_now());
         let now = self.clock.monotonic();
         let current = crate::events::span::current();
-        let env_record = self.occurred_in(current.as_deref(), || finding_id(code.code, place));
+        let (env_record, run) =
+            self.occurred_in(current.as_deref(), || finding_id(code.code, place));
         let span = current.as_ref().map(|s| s.id().to_string());
         // The redaction reads suite.toml and asks Windows for a short name: done before the
         // findings' lock is taken, and only when this report opens a row. Should another
         // report change the finding in between so that this one opens a row after all, it is
         // done under the lock instead.
         let opens = lock(&self.findings).opens_row(code.code, place, now);
-        let kept = opens.then(|| self.kept(message, data, span.clone(), env_record.clone()));
+        let kept = opens.then(|| self.kept(message, data, span.clone(), env_record.clone(), run));
         let limited = data.get("limited").and_then(Value::as_u64).unwrap_or(0);
         let unrecorded = env_record.is_none();
         let mut findings = lock(&self.findings);
@@ -565,7 +566,7 @@ impl Diagnostics {
             op_key,
             now_ms,
             now,
-            || kept.unwrap_or_else(|| self.kept(message, data, span, env_record)),
+            || kept.unwrap_or_else(|| self.kept(message, data, span, env_record, run)),
             limited,
             &mut fx,
         );
@@ -580,14 +581,15 @@ impl Diagnostics {
     }
 
     /// `message` and `data` as an occurrence row keeps them: redacted, and cut; with the
-    /// id of the span it was reported in and the hash of the environment record it happened
-    /// under ([`envrecord`]).
+    /// id of the span it was reported in, the hash of the environment record it happened
+    /// under and the id of the run it happened in ([`envrecord`]).
     fn kept(
         &self,
         message: &str,
         data: &Value,
         span: Option<String>,
         env_record: Option<String>,
+        run: Option<i64>,
     ) -> Kept {
         let suite_toml = self.env.read_suite_toml().ok();
         let redactor = crate::redact::redactor_for(&self.env, suite_toml.as_deref());
@@ -598,6 +600,7 @@ impl Diagnostics {
             data,
             span,
             env_record,
+            run,
         }
     }
 
@@ -648,20 +651,22 @@ impl Diagnostics {
         self.change(|f, _, _| f.needs_you())
     }
 
-    /// `diagnostics.finding`: the finding `id` with its newest occurrence rows and its fix
-    /// runs; `None` for no
-    /// such finding. It waits for the store's writer: on the runtime, call it with
+    /// `diagnostics.finding`: the finding `id` with its newest occurrence rows, its fix runs
+    /// and what changed since the last run that worked ([`envrecord`]); `None` for no such
+    /// finding. It waits for the store's writer: on the runtime, call it with
     /// `spawn_blocking`.
     pub fn finding(&self, id: &str) -> Option<Detail> {
         let (finding, key) = self.change(|f, _, _| f.get(id))?;
         self.store.flush();
         let (rows, all) = self.store.occurrences(&key, MAX_SHOWN_OCCURRENCES);
         let shown = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+        let what_changed = self.what_changed(&key, &finding.id);
         Some(Detail {
             finding,
             occurrences: rows.into_iter().map(Occurrence::of).collect(),
             left_out: all.saturating_sub(shown),
             fix_runs: self.fix_runs_of(&key),
+            what_changed,
         })
     }
 

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use lil_core::diagnostics::envrecord::{CORE_START, EnvInputs, EnvRecord, changed};
+use lil_core::diagnostics::envrecord::{CORE_START, EnvInputs, EnvRecord, changed, diff};
 use lil_core::diagnostics::known::for_finding;
 use lil_core::diagnostics::store::ms;
 use lil_core::diagnostics::{
@@ -18,6 +18,7 @@ use lil_core::diagnostics::{
 use lil_core::engines::comfyui::inventory::{ModelFile, models_used};
 use lil_core::engines::comfyui::{ModelRef, PROMPT_KIND};
 use lil_core::events::EventBus;
+use lil_core::events::span::Span;
 use lil_core::store::FailPoints;
 use lil_platform::Clock;
 use lil_protocol::{SpanKind, codes};
@@ -684,4 +685,421 @@ fn a_core_start_and_a_job_are_runs() {
         );
         assert!(run.findings.is_some(), "its findings: {run:?}");
     }
+}
+
+/// Opens run `key` of `kind` now, in a span of its own, and takes its record (the environment
+/// as `env`'s `suite.toml` now stands); the span, for [`hit`].
+async fn open_run(d: &Diagnostics, bus: &EventBus, kind: &str, key: &str) -> Arc<Span> {
+    let span = bus.open_span(SpanKind::Internal, Vec::new());
+    span.clone()
+        .scope(async {
+            d.run_opened(kind, key);
+            d.run_recorded(kind, key, None).await;
+        })
+        .await;
+    span
+}
+
+/// One occurrence of the pending-usage finding at `place`, reported in `span`.
+fn hit(d: &Diagnostics, span: &Arc<Span>, place: &Place) {
+    span.enter(|| d.report(&codes::USAGE_PENDING, place.clone(), "pending", Value::Null));
+}
+
+/// A run of `kind` that ends without any finding.
+async fn good_run(d: &Diagnostics, bus: &EventBus, clock: &FakeClock, kind: &str, key: &str) {
+    clock.advance(Duration::from_secs(60));
+    open_run(d, bus, kind, key).await;
+    d.run_closed(kind, key, true);
+}
+
+/// The "what changed" of the finding `id`, as `diagnostics.finding` answers it.
+fn what_changed(d: &Diagnostics, id: &str) -> Value {
+    let detail = d.finding(id).expect("the finding");
+    serde_json::to_value(detail.what_changed).unwrap()
+}
+
+/// QA-110: "what changed" compares the record of the finding's first occurrence with that of
+/// the newest earlier run of the same kind that ended without the finding. Passed over: a
+/// newer core start (another kind), a run of the kind still open, an earlier run that had
+/// the finding too (it started first, the finding came to it second), and a good run that
+/// started after the first occurrence's run. One that ended not ok,
+/// without the finding, counts. A setting shows by its key and how it changed, never its value
+/// or its hash.
+#[tokio::test] // spec: QA-110
+async fn diff_compares_with_the_newest_earlier_run_of_the_same_kind_without_the_finding() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics_on(&env, &clock);
+    let place = Place::new(Component::Workspace, "00000000000000cc");
+    let id = finding_id(codes::USAGE_PENDING.code, &place);
+    let job = "job:test.job";
+
+    env.suite_toml_set("[caps]\nmonthly = 10\n");
+    good_run(&d, &bus, &clock, job, "j1").await;
+    env.suite_toml_set("[caps]\nmonthly = 20\n");
+    clock.advance(Duration::from_secs(60));
+    open_run(&d, &bus, job, "j2").await;
+    d.run_closed(job, "j2", false);
+    env.suite_toml_set("[caps]\nmonthly = 25\n");
+    good_run(&d, &bus, &clock, CORE_START, "s1").await;
+    clock.advance(Duration::from_secs(60));
+    let _never_ends = open_run(&d, &bus, job, "j3").await;
+
+    env.suite_toml_set("[caps]\nmonthly = 30\n[comfy]\nextra = \"value-now-z\"\n");
+    clock.advance(Duration::from_secs(60));
+    let earlier = open_run(&d, &bus, job, "j4").await;
+    clock.advance(Duration::from_secs(60));
+    let first = open_run(&d, &bus, job, "j5").await;
+    hit(&d, &first, &place);
+    clock.advance(Duration::from_secs(1));
+    hit(&d, &earlier, &place);
+    d.run_closed(job, "j4", false);
+    d.run_closed(job, "j5", false);
+    // Started after the first occurrence's run and ended good: not earlier, so not the base.
+    good_run(&d, &bus, &clock, job, "j6").await;
+
+    let shown = what_changed(&d, &id);
+    assert_eq!(shown["against"]["kind"], job, "{shown}");
+    assert_eq!(shown["against"]["key"], "j2", "{shown}");
+    assert!(shown["against"]["ended"].is_string(), "{shown}");
+    assert!(shown.get("reason").is_none(), "{shown}");
+    assert_eq!(
+        shown["fields"],
+        json!([
+            {"field": "settings.caps.monthly", "change": "changed"},
+            {"field": "settings.comfy.extra", "change": "added"},
+        ]),
+        "{shown}"
+    );
+    let record: Value = serde_json::from_str(
+        &read(
+            &env,
+            "SELECT record FROM env_records WHERE hash = \
+             (SELECT env_hash FROM runs WHERE key = ?1)",
+            "j5",
+        )
+        .expect("its record"),
+    )
+    .unwrap();
+    let hash = record["settings"]["comfy.extra"].as_str().unwrap();
+    let text = shown.to_string();
+    assert!(
+        !text.contains(hash) && !text.contains("value-now-z"),
+        "{text}"
+    );
+}
+
+/// QA-110: when the record of the first occurrence equals that of the run it compares against,
+/// nothing changed: the run is named and no field is.
+#[tokio::test] // spec: QA-110
+async fn diff_is_empty_when_nothing_changed() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics_on(&env, &clock);
+    let place = Place::new(Component::Workspace, "00000000000000dd");
+    let id = finding_id(codes::USAGE_PENDING.code, &place);
+    env.suite_toml_set("[caps]\nmonthly = 20\n");
+    good_run(&d, &bus, &clock, CORE_START, "s1").await;
+    clock.advance(Duration::from_secs(60));
+    let span = open_run(&d, &bus, CORE_START, "s2").await;
+    hit(&d, &span, &place);
+    d.run_closed(CORE_START, "s2", true);
+
+    let shown = what_changed(&d, &id);
+    assert_eq!(
+        shown,
+        json!({
+            "against": {"kind": CORE_START, "key": "s1", "ended": shown["against"]["ended"]},
+            "fields": [],
+        })
+    );
+}
+
+/// QA-110: with no earlier run of the same kind that ended without the finding (the only
+/// earlier one of its kind still runs; a core start is another kind), `against` is null and
+/// the answer says why.
+#[tokio::test] // spec: QA-110
+async fn no_earlier_good_run_says_so() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics_on(&env, &clock);
+    let place = Place::new(Component::Workspace, "00000000000000ee");
+    let id = finding_id(codes::USAGE_PENDING.code, &place);
+    let job = "job:test.job";
+    good_run(&d, &bus, &clock, CORE_START, "s1").await;
+    clock.advance(Duration::from_secs(60));
+    let _still_runs = open_run(&d, &bus, job, "j1").await;
+    clock.advance(Duration::from_secs(60));
+    let span = open_run(&d, &bus, job, "j2").await;
+    hit(&d, &span, &place);
+    d.run_closed(job, "j2", false);
+
+    assert_eq!(
+        what_changed(&d, &id),
+        json!({"against": null, "fields": [], "reason": "no_earlier_good_run"})
+    );
+}
+
+/// QA-110: a finding whose first occurrence happened in no run (reported before the core
+/// start's run opened, its record the newest taken) has no kind to compare by: the answer says
+/// so rather than guess, even when a later occurrence happens in a run and an earlier good run
+/// of that run's kind exists.
+#[tokio::test] // spec: QA-110
+async fn a_first_occurrence_outside_a_run_says_so() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let place = Place::new(Component::Workspace, "00000000000000ff");
+    let id = finding_id(codes::USAGE_PENDING.code, &place);
+    {
+        let (d, bus) = diagnostics_on(&env, &clock);
+        good_run(&d, &bus, &clock, CORE_START, "s1").await;
+    }
+    let (d, bus) = diagnostics_on(&env, &clock);
+    clock.advance(Duration::from_secs(60));
+    d.report(&codes::USAGE_PENDING, place.clone(), "pending", Value::Null);
+    clock.advance(Duration::from_secs(1));
+    let span = open_run(&d, &bus, CORE_START, "s2").await;
+    hit(&d, &span, &place);
+    d.run_closed(CORE_START, "s2", true);
+
+    assert_eq!(
+        what_changed(&d, &id),
+        json!({"against": null, "fields": [], "reason": "first_run_unknown"})
+    );
+}
+
+/// One session of a core over `env`'s store: its start's run `key` opens, takes its record
+/// (with `suite_toml` set first) and ends, as the server's does before it serves; the
+/// `Diagnostics` of the session, with its bus.
+async fn session(
+    env: &TestEnv,
+    clock: &Arc<FakeClock>,
+    key: &str,
+    suite_toml: &str,
+) -> (Arc<Diagnostics>, Arc<EventBus>) {
+    env.suite_toml_set(suite_toml);
+    clock.advance(Duration::from_secs(60));
+    let (d, bus) = diagnostics_on(env, clock);
+    let span = open_run(&d, &bus, CORE_START, key).await;
+    d.run_closed(CORE_START, key, true);
+    bus.end_span(&span);
+    (d, bus)
+}
+
+/// The ids of the findings `env`'s store names in the run row `key`.
+fn run_findings(env: &TestEnv, key: &str) -> Vec<String> {
+    let text = read(env, "SELECT findings FROM runs WHERE key = ?1", key).expect("its findings");
+    serde_json::from_str(&text).unwrap()
+}
+
+/// QA-110 (the core start's session): a background finding raised once the core serves, after
+/// its start's run ended and outside any job, belongs to that core start: the start's row names
+/// it (once, however often it happens), and "what changed" compares the start's record with the
+/// previous core start's, showing the setting that changed.
+#[tokio::test] // spec: QA-110
+async fn a_finding_raised_while_serving_compares_with_the_previous_core_start() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let place = Place::new(Component::Workspace, "0000000000000021");
+    let id = finding_id(codes::USAGE_PENDING.code, &place);
+    drop(session(&env, &clock, "s1", "[caps]\nmonthly = 20\n").await);
+    let (d, _bus) = session(&env, &clock, "s2", "[caps]\nmonthly = 30\n").await;
+    for _ in 0..3 {
+        clock.advance(Duration::from_secs(1));
+        d.report(&codes::USAGE_PENDING, place.clone(), "pending", Value::Null);
+    }
+
+    let shown = what_changed(&d, &id);
+    assert_eq!(shown["against"]["kind"], CORE_START, "{shown}");
+    assert_eq!(shown["against"]["key"], "s1", "{shown}");
+    assert_eq!(
+        shown["fields"],
+        json!([{"field": "settings.caps.monthly", "change": "changed"}]),
+        "{shown}"
+    );
+    assert_eq!(run_findings(&env, "s2"), std::slice::from_ref(&id));
+    assert!(run_findings(&env, "s1").is_empty());
+}
+
+/// QA-110 (the core start's session): an earlier core start whose session had the finding did
+/// not end without it, so it is passed over for the one before it. The finding's occurrences of
+/// that session are gone (aged out), so its first kept occurrence is in a later session.
+#[tokio::test] // spec: QA-110
+async fn an_earlier_core_start_whose_session_had_the_finding_is_skipped() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let place = Place::new(Component::Workspace, "0000000000000022");
+    let id = finding_id(codes::USAGE_PENDING.code, &place);
+    let key = lil_core::diagnostics::finding_key(codes::USAGE_PENDING.code, &place);
+    drop(session(&env, &clock, "s1", "[caps]\nmonthly = 10\n").await);
+    {
+        let (d, _bus) = session(&env, &clock, "s2", "[caps]\nmonthly = 20\n").await;
+        d.report(&codes::USAGE_PENDING, place.clone(), "pending", Value::Null);
+    }
+    assert_eq!(run_findings(&env, "s2"), std::slice::from_ref(&id));
+    let conn = Connection::open(store_path(&env)).unwrap();
+    conn.execute("DELETE FROM occurrences WHERE finding = ?1", [&key])
+        .unwrap();
+    drop(conn);
+    let (d, _bus) = session(&env, &clock, "s3", "[caps]\nmonthly = 30\n").await;
+    d.report(&codes::USAGE_PENDING, place.clone(), "pending", Value::Null);
+
+    let shown = what_changed(&d, &id);
+    assert_eq!(shown["against"]["key"], "s1", "{shown}");
+    assert_eq!(
+        shown["fields"],
+        json!([{"field": "settings.caps.monthly", "change": "changed"}]),
+        "{shown}"
+    );
+}
+
+/// QA-110: an occurrence's run is the run of the nearest of its span and all its ancestors: a
+/// report two spans deep inside a job belongs to the job's run, not to the core start.
+#[tokio::test] // spec: QA-110
+async fn a_report_two_spans_deep_in_a_job_belongs_to_its_run() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = session(&env, &clock, "s1", "[caps]\nmonthly = 20\n").await;
+    let place = Place::new(Component::Workspace, "0000000000000023");
+    let id = finding_id(codes::USAGE_PENDING.code, &place);
+    let key = lil_core::diagnostics::finding_key(codes::USAGE_PENDING.code, &place);
+    let job = "job:test.job";
+    good_run(&d, &bus, &clock, job, "j1").await;
+    clock.advance(Duration::from_secs(60));
+    let span = open_run(&d, &bus, job, "j2").await;
+    span.clone()
+        .scope(async {
+            let child = bus.open_span(SpanKind::Internal, Vec::new());
+            child
+                .clone()
+                .scope(async {
+                    let grandchild = bus.open_span(SpanKind::Internal, Vec::new());
+                    assert_eq!(grandchild.ancestors(), [child.id(), span.id()]);
+                    hit(&d, &grandchild, &place);
+                })
+                .await;
+        })
+        .await;
+    d.run_closed(job, "j2", false);
+    d.store().flush();
+
+    assert_eq!(
+        read(
+            &env,
+            "SELECT r.key FROM occurrences o JOIN runs r ON r.id = o.run WHERE o.finding = ?1",
+            &key
+        )
+        .as_deref(),
+        Some("j2")
+    );
+    assert_eq!(run_findings(&env, "j2"), std::slice::from_ref(&id));
+    assert!(run_findings(&env, "s1").is_empty(), "not the core start's");
+    let shown = what_changed(&d, &id);
+    assert_eq!(shown["against"]["key"], "j1", "{shown}");
+}
+
+/// QA-110: a field that isn't known (null) counts as absent: from null to a value it is
+/// `added`, from a value to null `removed`, and the null side shows no value.
+#[test] // spec: QA-110
+fn a_null_field_reads_as_added_or_removed() {
+    let mut unknown = inputs(1, "2.11.0+cu130");
+    unknown.capture = None;
+    unknown.driver = None;
+    let known = inputs(1, "2.11.0+cu130");
+    let (without, with) = (EnvRecord::of(&unknown), EnvRecord::of(&known));
+    let as_json = |older: &EnvRecord, newer: &EnvRecord| -> Vec<Value> {
+        diff(older, newer)
+            .into_iter()
+            .filter(|c| c.field == "driver")
+            .map(|c| serde_json::to_value(c).unwrap())
+            .collect()
+    };
+    assert_eq!(
+        as_json(&without, &with),
+        [json!({"field": "driver", "change": "added", "now": "581.57"})]
+    );
+    assert_eq!(
+        as_json(&with, &without),
+        [json!({"field": "driver", "change": "removed", "was": "581.57"})]
+    );
+    assert!(diff(&without, &without).is_empty());
+}
+
+/// Appendix M "The store", QA-110: past the 90 days runs and records are kept, a pinned
+/// finding keeps the run its first occurrence happened in (a kept occurrence names it) and the
+/// run its "what changed" compares against, with their records; an old run nothing needs goes.
+/// - `F`'s first occurrence is 100 days old, in `old-hit`; its base is the older `older-good`.
+/// - `G`'s first occurrence is now; its only good earlier run of its kind is 100 days old.
+#[tokio::test] // spec: QA-110, QA-105
+async fn pruning_keeps_the_run_an_open_findings_diff_needs() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics_on(&env, &clock);
+    let (f, g) = (
+        Place::new(Component::Workspace, "0000000000000011"),
+        Place::new(Component::Workspace, "0000000000000012"),
+    );
+    let id = |place: &Place| finding_id(codes::USAGE_PENDING.code, place);
+    let (job, other_job) = ("job:test.job", "job:other");
+    env.suite_toml_set("[caps]\nmonthly = 10\n");
+    good_run(&d, &bus, &clock, job, "older-good").await;
+    good_run(&d, &bus, &clock, other_job, "old-other-good").await;
+    good_run(&d, &bus, &clock, "job:unneeded", "old-unneeded").await;
+    env.suite_toml_set("[caps]\nmonthly = 20\n");
+    clock.advance(Duration::from_secs(60));
+    let span = open_run(&d, &bus, job, "old-hit").await;
+    hit(&d, &span, &f);
+    d.run_closed(job, "old-hit", false);
+
+    clock.advance(Duration::from_secs(100 * 24 * 3600));
+    env.suite_toml_set("[caps]\nmonthly = 30\n");
+    let span = open_run(&d, &bus, other_job, "now").await;
+    hit(&d, &span, &g);
+    d.run_closed(other_job, "now", false);
+    d.store().flush();
+    let base_hash = read(
+        &env,
+        "SELECT env_hash FROM runs WHERE key = ?1",
+        "older-good",
+    )
+    .expect("the old run's record");
+
+    d.store().prune(clock.utc_now());
+    let kept = |key: &str| {
+        read(
+            &env,
+            "SELECT CAST(id AS TEXT) FROM runs WHERE key = ?1",
+            key,
+        )
+    };
+    assert!(kept("old-hit").is_some(), "the run a kept occurrence names");
+    assert!(kept("older-good").is_some(), "F's base");
+    assert!(kept("old-other-good").is_some(), "G's base");
+    assert!(
+        kept("old-unneeded").is_none(),
+        "a run nothing needs is pruned"
+    );
+    assert!(
+        read(
+            &env,
+            "SELECT hash FROM env_records WHERE hash = ?1",
+            &base_hash
+        )
+        .is_some(),
+        "the base's record is kept"
+    );
+    let shown = what_changed(&d, &id(&f));
+    assert_eq!(shown["against"]["key"], "older-good", "{shown}");
+    assert_eq!(
+        shown["fields"],
+        json!([{"field": "settings.caps.monthly", "change": "changed"}]),
+        "{shown}"
+    );
+    let shown = what_changed(&d, &id(&g));
+    assert_eq!(shown["against"]["key"], "old-other-good", "{shown}");
+    assert_eq!(
+        shown["fields"],
+        json!([{"field": "settings.caps.monthly", "change": "changed"}]),
+        "{shown}"
+    );
 }

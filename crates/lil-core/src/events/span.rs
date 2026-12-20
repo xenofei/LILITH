@@ -3,8 +3,9 @@
 //! item (CORE-014).
 //!
 //! - **A span** has an id (16 lowercase hex digits), its parent's id (the span current where
-//!   it was opened), links (the spans that caused it without containing it: a job links to the
-//!   tool call that queued it), a kind and a status (`unset` until it ends).
+//!   it was opened) and the ids of all its ancestors ([`Span::ancestors`]), links (the spans
+//!   that caused it without containing it: a job links to the tool call that queued it), a
+//!   kind and a status (`unset` until it ends).
 //! - **The current span** is a task-local ([`Span::scope`], [`current`]).
 //!   [`EventBus::publish`] writes it on each event, with the registry version (module docs of
 //!   [`crate::events`]). A task spawned inside a span doesn't inherit it: wrap its future in
@@ -55,7 +56,8 @@ tokio::task_local! {
 #[derive(Debug)]
 pub struct Span {
     id: String,
-    parent: Option<String>,
+    /// The ids of its ancestors, its parent first.
+    ancestors: Vec<String>,
     links: Vec<String>,
     kind: SpanKind,
     /// When it opened, by the bus clock's monotonic time.
@@ -84,6 +86,12 @@ impl Span {
         &self.id
     }
 
+    /// The ids of its ancestors, nearest first: its parent, its parent's parent, and so on to
+    /// the span opened outside any other.
+    pub fn ancestors(&self) -> &[String] {
+        &self.ancestors
+    }
+
     /// Its kind.
     pub fn kind(&self) -> SpanKind {
         self.kind
@@ -98,7 +106,7 @@ impl Span {
     pub fn fields(&self) -> SpanFields {
         SpanFields {
             id: self.id.clone(),
-            parent: self.parent.clone(),
+            parent: self.ancestors.first().cloned(),
             links: self.links.clone(),
             kind: self.kind,
             status: *self.status.lock().unwrap_or_else(PoisonError::into_inner),
@@ -158,7 +166,11 @@ impl EventBus {
     fn open(&self, kind: SpanKind, links: Vec<String>, budget_ms: Option<u64>) -> Arc<Span> {
         let span = Arc::new(Span {
             id: new_span_id(),
-            parent: current().map(|p| p.id.clone()),
+            ancestors: current().map_or_else(Vec::new, |p| {
+                std::iter::once(p.id.clone())
+                    .chain(p.ancestors.iter().cloned())
+                    .collect()
+            }),
             links,
             kind,
             opened: self.clock.monotonic(),
@@ -281,6 +293,17 @@ mod tests {
             .await;
         let fields = inner.fields();
         assert_eq!(fields.parent.as_deref(), Some(outer.id()));
+        assert_eq!(inner.ancestors(), [outer.id()]);
+        let deeper = inner
+            .clone()
+            .scope(async { bus.open_span(SpanKind::Internal, Vec::new()) })
+            .await;
+        assert_eq!(
+            deeper.ancestors(),
+            [inner.id(), outer.id()],
+            "nearest first"
+        );
+        assert!(outer.ancestors().is_empty());
         assert_eq!(fields.links, ["00000000000000aa"]);
         assert_eq!(fields.kind, SpanKind::Internal);
         assert_eq!(fields.status, SpanStatus::Unset);
