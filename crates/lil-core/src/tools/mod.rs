@@ -37,7 +37,7 @@ pub use asset_read_tools::register_asset_read_tools;
 pub use asset_tools::register_asset_tools;
 pub use collection_tools::register_collection_tools;
 pub use desktop_tools::register_desktop_tools;
-pub use dispatcher::{Dispatcher, ErrorSink, Redispatch};
+pub use dispatcher::{Dispatcher, ErrorSink, KeyRelease, Redispatch};
 pub use doctor_tools::{DoctorArgs, DoctorCheck, register_doctor_tools};
 pub use job_tools::{JOB_RETRY, register_job_tools};
 pub use note_tools::register_note_tools;
@@ -46,8 +46,8 @@ pub use project_tools::{DIAGNOSTICS_MODULE, register_project_tools};
 pub use record_stage::WorkspaceRecord;
 pub use ref_tools::register_ref_tools;
 pub use registry::{
-    CallCtx, CallHold, ConfirmPolicy, FactsFn, FactsFuture, FinishedCall, FinishedFn, Registry,
-    StoredFn, Tool, ToolFuture, ToolMeta, TouchDecl, facts_fn, fill_touches, typed_tool,
+    CallCtx, CallHold, ConfirmPolicy, Delivery, FactsFn, FactsFuture, FinishedCall, FinishedFn,
+    Registry, StoredFn, Tool, ToolFuture, ToolMeta, TouchDecl, facts_fn, fill_touches, typed_tool,
     with_estimate_key,
 };
 pub use services::{

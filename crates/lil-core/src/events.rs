@@ -387,6 +387,15 @@ impl EventBus {
     /// `lil/event` lines. A forwarder attached earlier for the client is stopped. Must be
     /// called inside a tokio runtime.
     pub fn attach(&self, client: ClientId, outbound: mpsc::Sender<String>) {
+        self.attach_to(client, outbound);
+    }
+
+    /// [`EventBus::attach`], into a channel of any line type made from a `String` (a
+    /// connection's outbound lines).
+    pub fn attach_to<L>(&self, client: ClientId, outbound: mpsc::Sender<L>)
+    where
+        L: From<String> + Send + 'static,
+    {
         let mut inner = self.lock();
         let entry = inner.clients.entry(client).or_insert_with(Client::new);
         entry.stop_forwarder();
@@ -867,7 +876,10 @@ fn event_line(topic: &str, seq: u64, kind: EventKind, data: Value) -> Arc<str> {
 
 /// A client's forwarder: moves its queued events into `outbound`, in order, until `stop` is
 /// cancelled or `outbound` closes. No lock is held across an `.await`.
-async fn forward(pending: Arc<Pending>, stop: CancellationToken, outbound: mpsc::Sender<String>) {
+async fn forward<L>(pending: Arc<Pending>, stop: CancellationToken, outbound: mpsc::Sender<L>)
+where
+    L: From<String> + Send + 'static,
+{
     loop {
         let next = pending.lock().pop_front();
         match next {
@@ -875,7 +887,7 @@ async fn forward(pending: Arc<Pending>, stop: CancellationToken, outbound: mpsc:
                 tokio::select! {
                     biased;
                     () = stop.cancelled() => return,
-                    sent = outbound.send(item.line.to_string()) => {
+                    sent = outbound.send(item.line.to_string().into()) => {
                         if sent.is_err() {
                             return; // the connection's writer is gone
                         }

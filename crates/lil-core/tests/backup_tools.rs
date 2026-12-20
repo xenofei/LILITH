@@ -2055,3 +2055,147 @@ fn a_run_is_answered_while_an_earlier_change_waits_to_be_sent() {
     drop(app);
     fx.stop();
 }
+
+/// `caller` asks for `backup.destination_add` of `args` with `key`, and `app` approves it.
+fn approve_from(app: &mut TestApp, caller: &mut RawPipe, args: &Value, key: &str) {
+    let pending = caller.tool("backup.destination_add", args.clone(), Some(key));
+    assert_eq!(pending["status"], "pending_confirmation", "{pending}");
+    let id = pending["confirmation_id"].as_str().unwrap();
+    let answered = app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": id, "answer": "approve"}),
+    );
+    assert_eq!(answered["result"]["status"], "ok", "{answered}");
+}
+
+/// Sends `caller`'s approved add of `args` with `key`, without waiting for its answer.
+fn send_add(caller: &mut RawPipe, args: &Value, key: &str) {
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 900,
+        "method": "tools/call",
+        "params": {"name": "backup.destination_add", "arguments": args, "idempotency_key": key},
+    });
+    caller.send_line(&request.to_string());
+}
+
+/// An add that made the password, whose caller's connection closed before its answer: the
+/// sheet reached nobody, so the add is undone (no record, folder or entry) and its key
+/// released. The same key then adds the drive as a new call, from a caller that stays, and
+/// that add stands: a later add, which waits for the lock the first holds until its answer
+/// is delivered, finds it.
+#[test] // spec: OPS-050
+fn an_add_whose_caller_left_is_undone_and_its_key_runs_again() {
+    let mut fx = Fx::new();
+    let release = fx.env.root().join("release-init");
+    fx.drive.script(&[held_init(&release)]);
+    let mut app = fx.app();
+    let mut gone = fx.cli();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    approve_from(&mut app, &mut gone, &args, &key);
+    send_add(&mut gone, &args, &key);
+    wait_until("the add is in restic init", || {
+        restic_calls(&fx.drive, "init") == 1
+    });
+    drop(gone);
+    write_file(&release, b"");
+    let (store, root) = (fx.store.clone(), fx.drive.root.clone());
+    wait_until("the add is undone", || {
+        let saved = store.saved.lock().unwrap().clone();
+        let listed = app.tool("backup.destinations", json!({}), None);
+        saved.len() == 1
+            && store.get(&saved[0]).unwrap().is_none()
+            && listed["structured"]["destinations"] == json!([])
+            && !root.join(BACKUPS_FOLDER).exists()
+    });
+
+    let mut cli = fx.cli();
+    approve_from(&mut app, &mut cli, &args, &key);
+    let added = cli.tool("backup.destination_add", args, Some(&key));
+    assert_eq!(added["status"], "ok", "{added}");
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    let id = added["structured"]["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let second = json!({"kind": "drive", "volume_guid": GUID2});
+    let second_key = next_key();
+    approve_from(&mut app, &mut cli, &second, &second_key);
+    let also = cli.tool("backup.destination_add", second, Some(&second_key));
+    assert_eq!(also["status"], "ok", "{also}");
+    assert!(also["structured"]["recovery_sheet"].is_null(), "{also}");
+    let listed = app.tool("backup.destinations", json!({}), None);
+    let ids: Vec<&str> = listed["structured"]["destinations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        ids.contains(&id.as_str()),
+        "the delivered add stands: {listed}"
+    );
+    assert_eq!(ids.len(), 2, "{listed}");
+    assert!(fx.store.get(&entry(&id)).unwrap().is_some());
+    drop(app);
+    fx.stop();
+}
+
+/// An add that took the existing password made no sheet: when its caller's connection closes
+/// before its answer, the add is kept, and its stored answer stays for its key.
+#[test] // spec: OPS-050
+fn an_add_that_took_the_password_is_kept_when_its_caller_left() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let mut seen = Vec::new();
+    let first = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    next_change(&mut app, &mut seen);
+    let release = fx.env.root().join("release-init");
+    fx.drive.script(&[held_init(&release)]);
+    let mut gone = fx.cli();
+    let args = json!({"kind": "drive", "volume_guid": GUID2});
+    let key = next_key();
+    approve_from(&mut app, &mut gone, &args, &key);
+    send_add(&mut gone, &args, &key);
+    wait_until("the add is in restic init", || {
+        restic_calls(&fx.drive, "init") == 2
+    });
+    drop(gone);
+    write_file(&release, b"");
+    let added = next_change(&mut app, &mut seen);
+    let second = added["destination"].as_str().unwrap().to_string();
+    assert_ne!(second, first, "{added}");
+    // A remove takes the lock an add holds while it settles: after it, any undo is done.
+    let (removed, _) = approved(&mut app, "backup.destination_remove", json!({"id": first}));
+    assert_eq!(removed["status"], "ok", "{removed}");
+    let listed = app.tool("backup.destinations", json!({}), None);
+    let ids: Vec<&str> = listed["structured"]["destinations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [second.as_str()], "{listed}");
+    assert!(
+        fx.store.get(&entry(&second)).unwrap().is_some(),
+        "the kept add's entry"
+    );
+    assert!(
+        fx.drive.root2.join(BACKUPS_FOLDER).exists(),
+        "the kept add's folder"
+    );
+    let mut cli = fx.cli();
+    let replayed = cli.tool("backup.destination_add", args, Some(&key));
+    assert_eq!(replayed["status"], "ok", "the stored answer: {replayed}");
+    assert_eq!(
+        replayed["structured"]["destination"]["id"],
+        second.as_str(),
+        "{replayed}"
+    );
+    drop(app);
+    fx.stop();
+}

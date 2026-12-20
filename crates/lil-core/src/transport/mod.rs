@@ -44,7 +44,7 @@ pub struct ConnCtx {
     /// From `GetNamedPipeClientProcessId` (ARCH-045); 0 if Windows did not report it.
     pub client_pid: u32,
     /// Lines to send to the client, without their `\n`.
-    pub outbound: tokio::sync::mpsc::Sender<String>,
+    pub outbound: tokio::sync::mpsc::Sender<OutLine>,
     /// Cancelling it ends the connection.
     pub close: CancellationToken,
 }
@@ -67,7 +67,53 @@ impl ConnCtx {
     /// Queues `response` ([`ConnCtx::response_line`]). A connection whose writer has stopped
     /// drops it.
     pub async fn send_response(&self, response: &Response) {
-        let _ = self.outbound.send(self.response_line(response)).await;
+        let _ = self
+            .outbound
+            .send(self.response_line(response).into())
+            .await;
+    }
+
+    /// Queues `response` as [`ConnCtx::send_response`] does, and waits until the writer has
+    /// written it: whether it reached the pipe whole. `false` when the connection had closed
+    /// or its writer had stopped, when the write failed or the writer stopped before it, and
+    /// when the response was over the cap (its caller got -32603 instead). Bytes in the pipe
+    /// may still go unread if the client dies before it reads them.
+    pub async fn deliver_response(&self, response: &Response) -> bool {
+        let (line, oversized) = encode_response_capped(response);
+        if let Some(bytes) = oversized {
+            tracing::error!(
+                conn_id = self.conn_id,
+                bytes,
+                "a response was too large to send; the caller gets -32603 instead"
+            );
+        }
+        let (written, heard) = tokio::sync::oneshot::channel();
+        let queued = self
+            .outbound
+            .send(OutLine {
+                line,
+                written: Some(written),
+            })
+            .await;
+        queued.is_ok() && heard.await.unwrap_or(false) && oversized.is_none()
+    }
+}
+
+/// One line for the client, without its `\n`, and who to tell whether it was written.
+#[derive(Debug)]
+pub struct OutLine {
+    pub line: String,
+    /// Told `true` once the line is written, `false` if its write failed; dropped untold if
+    /// the writer stops before it.
+    pub written: Option<tokio::sync::oneshot::Sender<bool>>,
+}
+
+impl From<String> for OutLine {
+    fn from(line: String) -> OutLine {
+        OutLine {
+            line,
+            written: None,
+        }
     }
 }
 

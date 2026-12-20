@@ -96,6 +96,14 @@
 //! `since_seq` cursor for a topic not in `topics`, is -32602; the results are
 //! `Outcome<SubscribeResult>` and `Outcome<UnsubscribeResult>`.
 //!
+//! **Delivery.** A `tools/call` of a tool with a `finished` hook (`backup.destination_add`) is
+//! written here, not by the transport: the router waits until the connection's writer has
+//! written the answer ([`ConnCtx::deliver_response`]) and tells the call's
+//! [`Delivery`](crate::tools::Delivery) whether it did. A connection that closed before the
+//! answer, a writer that stopped, a write that failed and an answer over the line cap all
+//! count as not delivered. Bytes written to the pipe may still go unread if the client dies
+//! before it reads them; the core can't tell. Other calls are answered as before.
+//!
 //! Hello handling follows a fixed order. `protocol` is read first and alone
 //! ([`peek_protocol`]), so a client of any version gets the frozen refusal before any other
 //! field is checked; only then are the params parsed strictly (-32602 on an unknown field).
@@ -533,6 +541,24 @@ impl RpcRouter {
             }
             (ConnState::Ready(session), method::TOOLS_CALL) => {
                 match parse_params::<ToolCallParams>(req.params) {
+                    // A tool whose `finished` hook settles each call learns whether the answer
+                    // was written to this connection (module docs, "Delivery").
+                    Ok(params)
+                        if self
+                            .dispatcher
+                            .registry()
+                            .meta(&params.name)
+                            .finished
+                            .is_some() =>
+                    {
+                        let (tell, delivery) = crate::tools::Delivery::told();
+                        let answered = self
+                            .dispatcher
+                            .call_answered(session, params, delivery)
+                            .await;
+                        let _ = tell.send(conn.deliver_response(&outcome(id, answered)).await);
+                        return None;
+                    }
                     Ok(params) => outcome(id, self.dispatcher.call(session, params).await),
                     Err(error) => Response::Error {
                         id: Some(id),
@@ -1214,7 +1240,7 @@ impl RpcRouter {
         };
         self.settle_ready(conn.conn_id, session, &p.build_id, app);
         // Events can reach the connection from now on.
-        self.events.attach(conn.conn_id, conn.outbound.clone());
+        self.events.attach_to(conn.conn_id, conn.outbound.clone());
         // 9. The reply.
         Some(outcome(id, Outcome::Ok(result)))
     }

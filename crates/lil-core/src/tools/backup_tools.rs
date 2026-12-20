@@ -58,17 +58,22 @@
 //! dispatcher releases the key, so a retry with it adds the drive as a new call
 //! ([`ToolMeta::finished`]). A call that ends before that hook (a panic, a dropped future) is
 //! undone the same way, by the drop of what the add left in its call's hold
-//! ([`CallHold`](crate::tools::CallHold)), and its key is released too. An add that took the
-//! existing password made no sheet: it is kept, and an answer that couldn't be stored is the
-//! dispatcher's usual `state.unavailable` with `data.ran: true`.
+//! ([`CallHold`](crate::tools::CallHold)), and its key is released too. A stored answer that
+//! doesn't reach its caller (its connection closed first, or the write failed: the connection
+//! tells, [`FinishedCall::delivery`]) showed the sheet to nobody: once that is known its key is
+//! released and the add undone the same way, the lock held till then. Bytes written to the pipe
+//! that the app never shows (it dies right after) are beyond the core; the app's quit guard
+//! covers a normal quit there. An add that took the existing password made no sheet: it is
+//! kept, and an answer that couldn't be stored is the dispatcher's usual `state.unavailable`
+//! with `data.ran: true`.
 //!
-//! **One change of the destinations at a time.** `backup.destination_add` runs from its checks
-//! to its password's entry under one lock (an add that made the password, until its call's
-//! answer is settled: the guard is in the call's hold, so every end of the call lets it go),
-//! which `backup.destination_remove` takes too, and makes its checks again under it: of two
-//! adds at once, the second finds the first's destination and takes its password, so one
-//! password still covers every repository, and only the first gives a recovery sheet. A
-//! `backup.list` while a run is out is `backup.busy`.
+//! **One change of the destinations at a time.** `backup.destination_add` runs from its checks to
+//! its password's entry under one lock (an add that made the password, until its call's answer is
+//! settled and delivered: the guard is in the call's hold, so every end of the call lets it go),
+//! which `backup.destination_remove` takes too, and makes its checks again under it: of two adds at
+//! once, the second finds the first's destination and takes its password, so one password still
+//! covers every repository, and only the first gives a recovery sheet. A `backup.list` while a run
+//! is out is `backup.busy`.
 //!
 //! **Events** on `backups`: `backup_changed {kind, state, line, destination, phase, job}` after a
 //! destination is added or removed, and when a run starts, changes phase or destination, and
@@ -1466,11 +1471,14 @@ impl Backups {
     /// At the end of every `backup.destination_add` call that reached the dispatcher's stages
     /// ([`ToolMeta::finished`]), with what that call's own add left in its hold: none for
     /// another call's ask or refusal, nor for an add that took an existing password. Its answer
-    /// reached its caller with the sheet and was stored: the add stands and the lock goes.
-    /// Else (the row couldn't be finished, or the answer was cut) nobody would see the sheet,
-    /// and every later drive would inherit a password nobody has: the add is undone as a
-    /// failed add is (its record, its entry, its folders), and the caller is told to add the
-    /// drive again. `None`: the answer stands.
+    /// with the sheet was stored: the answer stands, and once it is known to have reached its
+    /// caller ([`FinishedCall::delivery`]) the add stands and the lock goes. An answer that
+    /// didn't reach its caller (the connection had closed, or the write failed) showed the
+    /// sheet to nobody: its key is released and the add undone, in a task of its own that
+    /// holds the lock till then. Else (the row couldn't be finished, or the answer was cut)
+    /// nobody would see the sheet either, and every later drive would inherit a password
+    /// nobody has: the add is undone as a failed add is (its record, its entry, its folders),
+    /// and the caller is told to add the drive again. `None`: the answer stands.
     async fn finish_add(&self, call: FinishedCall) -> Option<Outcome<ToolOutput>> {
         let undo = call.hold.take::<UnsavedAdd>()?.settle()?;
         let sheet_sent = call.output.as_ref().is_some_and(|o| {
@@ -1479,6 +1487,21 @@ impl Backups {
                 .is_some_and(Value::is_object)
         });
         if call.saved && sheet_sent {
+            let backups = self
+                .me
+                .upgrade()
+                .expect("the backup tools outlive their calls");
+            let (delivery, release) = (call.delivery, call.release);
+            tokio::spawn(async move {
+                if delivery.delivered().await {
+                    return;
+                }
+                tracing::warn!(destination = %undo.id, "a new backup drive's recovery sheet never reached the app that asked: the add is undone");
+                // The key first: a retry that finds the add undone finds its key free (it
+                // waits for the lock, held till the undo is done).
+                release.release().await;
+                backups.undo_add(&undo).await;
+            });
             return None;
         }
         tracing::warn!(destination = %undo.id, "a new backup drive's recovery sheet would never be seen: the add is undone");

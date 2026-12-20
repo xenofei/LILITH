@@ -108,7 +108,7 @@ use serde_json::{Value, json};
 use tokio::task::JoinError;
 use tracing::Instrument as _;
 
-use super::registry::{CallCtx, CallHold, FinishedCall, Registry, Tool};
+use super::registry::{CallCtx, CallHold, Delivery, FinishedCall, Registry, Tool};
 use super::stages::{
     Approval, ConfirmDecision, ConfirmInput, IdemRef, PipelineHooks, ReplayDecision, ReserveInput,
     ReserveOutcome, SettingsInput, SettleInput,
@@ -458,7 +458,19 @@ impl Dispatcher {
 
     /// Runs one `tools/call` through every stage (module docs). Never fails: every failure is
     /// an `Outcome::Error`, and each goes to the error sink, also when the caller has gone.
+    /// The answer counts as delivered once returned ([`Delivery::assumed`]).
     pub async fn call(&self, session: Arc<Session>, p: ToolCallParams) -> Outcome<ToolOutput> {
+        self.call_answered(session, p, Delivery::assumed()).await
+    }
+
+    /// [`Dispatcher::call`], for a caller that tells, through `delivery`, whether the answer
+    /// reached it: a tool's [`ToolMeta::finished`](super::ToolMeta::finished) hook gets it.
+    pub async fn call_answered(
+        &self,
+        session: Arc<Session>,
+        p: ToolCallParams,
+        delivery: Delivery,
+    ) -> Outcome<ToolOutput> {
         let trace_id = match p.trace_id.as_deref() {
             Some(t) if is_trace_id(t) => t.to_string(),
             other => {
@@ -490,7 +502,12 @@ impl Dispatcher {
         // Its own task: a caller that goes away cannot cut the pipeline short. The call stays
         // in flight until the pipeline ends.
         let pipeline = tokio::spawn(
-            async move { inner.pipeline(&in_flight, session, p, trace).await }.instrument(span),
+            async move {
+                inner
+                    .pipeline(&in_flight, session, p, trace, delivery)
+                    .await
+            }
+            .instrument(span),
         );
         match pipeline.await {
             Ok(outcome) => outcome,
@@ -561,9 +578,12 @@ impl Inner {
         session: Arc<Session>,
         p: ToolCallParams,
         trace_id: String,
+        delivery: Delivery,
     ) -> Outcome<ToolOutput> {
         let name = p.name.clone();
-        let outcome = self.stages(in_flight, &session, p, &trace_id).await;
+        let outcome = self
+            .stages(in_flight, &session, p, &trace_id, delivery)
+            .await;
         match &outcome {
             Outcome::Ok(_) => {
                 tracing::info!(tool = %name, caller = %session.caller, trace_id, "tool call ok")
@@ -585,6 +605,7 @@ impl Inner {
         session: &Arc<Session>,
         p: ToolCallParams,
         trace_id: &str,
+        delivery: Delivery,
     ) -> Outcome<ToolOutput> {
         let fail = |spec: &CodeSpec, message: String| Outcome::Error {
             error: ErrorBody::new(spec, message, trace_id),
@@ -785,6 +806,13 @@ impl Inner {
             scope: scope.clone(),
             key: key.clone(),
             trace_id: trace_id.to_string(),
+            delivery,
+            release: KeyRelease {
+                row: db
+                    .clone()
+                    .zip(key.clone())
+                    .map(|(db, key)| (db, scope.clone(), key)),
+            },
         };
         let replaced = finished(call).await;
         unsettled.settled();
@@ -1552,6 +1580,36 @@ impl DbHandle {
         match self {
             DbHandle::Suite(states) => states.suite(),
             DbHandle::Workspace(open) => &open.state,
+        }
+    }
+}
+
+/// A call's idempotency row, for its tool's `finished` hook to release later
+/// ([`FinishedCall::release`]).
+pub struct KeyRelease {
+    row: Option<(DbHandle, String, String)>,
+}
+
+impl std::fmt::Debug for KeyRelease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyRelease")
+            .field(
+                "row",
+                &self.row.as_ref().map(|(_, scope, key)| (scope, key)),
+            )
+            .finish()
+    }
+}
+
+impl KeyRelease {
+    /// Removes the row, stored or not, so no replay answers with what the tool undid and a
+    /// retry with the key runs as a new call. A call without a key has none.
+    pub async fn release(self) {
+        let Some((db, scope, key)) = self.row else {
+            return;
+        };
+        if let Err(e) = db.get().idem_forget(&scope, &key).await {
+            tracing::warn!(scope, key, error = %e, "an undone call's idempotency row couldn't be released; a retry with its key waits for the core to restart");
         }
     }
 }

@@ -34,7 +34,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::codec::{FramedRead, LinesCodecError};
 use tokio_util::sync::CancellationToken;
 
-use super::{ConnCtx, MAX_IN_FLIGHT_PER_CONN, OUTBOUND_CAPACITY, Router};
+use super::{ConnCtx, MAX_IN_FLIGHT_PER_CONN, OUTBOUND_CAPACITY, OutLine, Router};
 
 /// How long a closed connection may still spend writing the lines queued before it closed.
 const FLUSH_GRACE: Duration = Duration::from_secs(1);
@@ -188,12 +188,13 @@ async fn send(ctx: &ConnCtx, response: &Response) {
     ctx.send_response(response).await;
 }
 
-/// Writes each queued line with its `\n`. Stops once the queue is empty after `close` or
-/// `finish` is cancelled. After `close`, what is still queued may take at most `FLUSH_GRACE`
-/// to write, so a client that does not read cannot hold the connection open.
+/// Writes each queued line with its `\n`, and tells a line that asks whether it was written.
+/// Stops once the queue is empty after `close` or `finish` is cancelled, or once a write
+/// fails. After `close`, what is still queued may take at most `FLUSH_GRACE` to write, so a
+/// client that does not read cannot hold the connection open.
 async fn write_lines(
     mut write: WriteHalf<NamedPipeServer>,
-    mut queue: mpsc::Receiver<String>,
+    mut queue: mpsc::Receiver<OutLine>,
     close: CancellationToken,
     finish: CancellationToken,
 ) {
@@ -213,6 +214,10 @@ async fn write_lines(
             () = close.cancelled() => return,
             () = finish.cancelled() => return,
         };
+        let OutLine {
+            line,
+            written: tell,
+        } = line;
         let mut bytes = line.into_bytes();
         bytes.push(b'\n');
         let written = tokio::select! {
@@ -220,6 +225,9 @@ async fn write_lines(
             () = &mut out_of_grace => return,
             written = write.write_all(&bytes) => written,
         };
+        if let Some(tell) = tell {
+            let _ = tell.send(written.is_ok());
+        }
         if written.is_err() {
             return;
         }

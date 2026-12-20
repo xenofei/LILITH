@@ -21,7 +21,7 @@ use schemars::generate::SchemaSettings;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::dispatcher::Redispatch;
+use super::dispatcher::{KeyRelease, Redispatch};
 use super::stages::{ConfirmInput, ConfirmedVia, Settings};
 use crate::events::EventBus;
 use crate::jobs::{EstimateKey, JobCaller, JobId, JobOrigin, Jobs, SubmittedSlot};
@@ -410,7 +410,7 @@ where
 pub type StoredFn = fn(&ToolOutput) -> ToolOutput;
 
 /// What a tool's [`ToolMeta::finished`] hook is told about one call.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct FinishedCall {
     /// What the tool left in its call's hold, for the hook to take.
     pub hold: CallHold,
@@ -424,6 +424,39 @@ pub struct FinishedCall {
     pub scope: String,
     pub key: Option<String>,
     pub trace_id: String,
+    /// Whether the answer reaches the caller, told once the hook has run and the answer has
+    /// been written to the caller's connection (or couldn't be).
+    pub delivery: Delivery,
+    /// Releases the call's idempotency row, for a hook that undoes the call's work later
+    /// (once the answer turned out not to reach its caller).
+    pub release: KeyRelease,
+}
+
+/// Whether a call's answer reached its caller ([`FinishedCall::delivery`]).
+#[derive(Debug)]
+pub struct Delivery(Option<tokio::sync::oneshot::Receiver<bool>>);
+
+impl Delivery {
+    /// For a caller without a connection to write to (an in-process call): the answer is
+    /// delivered as it is returned.
+    pub fn assumed() -> Delivery {
+        Delivery(None)
+    }
+
+    /// A delivery the caller's connection tells through the sender: `true` once the answer is
+    /// written to it, `false` when it can't be.
+    pub fn told() -> (tokio::sync::oneshot::Sender<bool>, Delivery) {
+        let (tell, heard) = tokio::sync::oneshot::channel();
+        (tell, Delivery(Some(heard)))
+    }
+
+    /// Whether the answer was delivered; a teller gone without a word: it wasn't.
+    pub async fn delivered(self) -> bool {
+        match self.0 {
+            None => true,
+            Some(heard) => heard.await.unwrap_or(false),
+        }
+    }
 }
 
 /// What a tool leaves for its own [`ToolMeta::finished`] hook: one value, which the dispatcher
@@ -505,7 +538,8 @@ pub struct ToolMeta {
     /// workspace, a key already running, or a replay of a stored outcome). Its `Some`
     /// replaces the answer; when the row couldn't be finished, the dispatcher then releases
     /// it, so a retry with the same key runs as a new call. `backup.destination_add` undoes
-    /// an add whose recovery sheet would otherwise never be seen (Appendix L). `job.retry`
+    /// an add whose recovery sheet would otherwise never be seen (Appendix L), also later,
+    /// once [`FinishedCall::delivery`] says its answer never reached the caller. `job.retry`
     /// refuses a job such a tool made (`job.not_retryable`): the retry is not a call of the
     /// tool's own, so the hook couldn't settle it.
     pub finished: Option<FinishedFn>,
