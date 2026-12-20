@@ -14,8 +14,7 @@
 //! on `job:<id>`; "Getting ready" while it runs with none yet), then "Backed up to <label>:
 //! <size> added.", "Partial backup to <label>: <n> files could not be read:" and the files
 //! (`backup.status`'s `files_unread`, the only paths it prints), or "<label>: <the error's
-//! message>" ("The backup was cancelled." for a cancelled job with none: Appendix L has no word
-//! for it). Ctrl+C asks the core to cancel the job that runs (`job.cancel`; a refusal is said on
+//! message>". Ctrl+C asks the core to cancel the job that runs (`job.cancel`; a refusal is said on
 //! stderr, and the job is followed to its end), and a second
 //! Ctrl+C ends `lil` at once. After a cancel, whether the job ended cancelled or kept the backup
 //! of its first pass, no further destination is started, and the exit is 1. Otherwise exit 0
@@ -64,9 +63,6 @@ pub const EXIT_PARTIAL: i32 = 3;
 /// `lil backup run` with no core running (Appendix L).
 pub const NO_CORE: &str =
     "No LILITH core is running, and lil backup run starts none. Open LILITH, then run it again.";
-
-/// A cancelled job's line when the core gives no message (Appendix L has no word for it).
-const CANCELLED: &str = "The backup was cancelled.";
 
 /// How long `run` waits for the job's next event before it looks at Ctrl+C again.
 const TICK: Duration = Duration::from_millis(200);
@@ -397,14 +393,16 @@ pub(crate) fn run_backups(
             say(err, &refusal(&started));
             return Ok(EXIT_ERROR_RESULT);
         };
-        // A destination added since the status was read: its run is out, and is followed under
-        // its label, read again (the one named, else the first listed; its id when unlisted).
+        // A destination added since the status was read: its run is out. Its phases go under
+        // the label read again (the one named, else the first listed; its id when unlisted).
+        // Unnamed, the job backs up every destination: one outcome line for each it covered.
         let (id, label) = named_or_first(core, destination)?;
-        let part = follow(core, &job_id, &id, &label, interrupted, out, err)?;
+        let job = follow(core, &job_id, &label, interrupted, out, err)?;
+        let parts = every_outcome(core, &job, &id, &label, out)?;
         if interrupted() {
             return Ok(EXIT_ERROR_RESULT);
         }
-        return Ok(exit_code(&[part], 1));
+        return Ok(exit_code(&parts, parts.len()));
     }
     let mut parts = Vec::new();
     for (id, label) in &targets {
@@ -413,7 +411,10 @@ pub(crate) fn run_backups(
         }
         let started = core.call("backup.run", json!({ "destination": id }))?;
         let part = match job_of(&started) {
-            Some(job_id) => follow(core, &job_id, id, label, interrupted, out, err)?,
+            Some(job_id) => {
+                let job = follow(core, &job_id, label, interrupted, out, err)?;
+                ended(core, &job, id, label, out)?
+            }
             None => {
                 say(out, &format!("{label}: {}", refusal(&started)));
                 Part::Failed
@@ -469,16 +470,15 @@ fn job_of(started: &Outcome<ToolOutput>) -> Option<String> {
     }
 }
 
-/// Follows the job of `destination` to its end, printing its phases and then its outcome.
+/// Follows the job to its end, printing its phases under `label`: the finished job.
 fn follow(
     core: &dyn Core,
     job_id: &str,
-    destination: &str,
     label: &str,
     interrupted: &dyn Fn() -> bool,
     out: &mut dyn Write,
     err: &mut dyn Write,
-) -> Result<Part, Exit> {
+) -> Result<Value, Exit> {
     let mut cancel_asked = false;
     let mut cancel_on_ctrl_c = |core: &dyn Core| -> Result<(), Exit> {
         if !cancel_asked && interrupted() {
@@ -528,7 +528,7 @@ fn follow(
             other => return Err(cannot_run(refusal(&other))),
         }
     };
-    ended(core, &job, destination, label, out)
+    Ok(job)
 }
 
 /// A job summary in an event's data (`{kind: "status", job}`) or a snapshot (the summary).
@@ -576,7 +576,6 @@ fn ended(
     match job["status"].as_str() {
         Some("succeeded") => {}
         Some("cancelled") => {
-            let error = if error.is_empty() { CANCELLED } else { error };
             say(out, &format!("{label}: {error}"));
             return Ok(Part::Cancelled);
         }
@@ -591,6 +590,54 @@ fn ended(
         .or_else(|| rows.and_then(|rows| rows.first()))
         .cloned()
         .unwrap_or(Value::Null);
+    row_ended(core, &row, destination, label, out)
+}
+
+/// Prints the outcome of each destination a finished job covered (its result's rows, under
+/// their labels from `backup.status`), or, for a job that failed or has no rows, its one line
+/// as [`ended`] prints it under `label`.
+fn every_outcome(
+    core: &dyn Core,
+    job: &Value,
+    destination: &str,
+    label: &str,
+    out: &mut dyn Write,
+) -> Result<Vec<Part>, Exit> {
+    let rows = job["result"]["structured"]["results"]
+        .as_array()
+        .filter(|rows| job["status"] == "succeeded" && !rows.is_empty());
+    let Some(rows) = rows else {
+        return Ok(vec![ended(core, job, destination, label, out)?]);
+    };
+    let labels: Vec<(String, String)> = match core.call("backup.status", json!({}))? {
+        Outcome::Ok(output) => output.structured["destinations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|d| (text(&d["id"]).to_string(), text(&d["label"]).to_string()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    rows.iter()
+        .map(|row| {
+            let id = text(&row["destination"]);
+            let label = labels
+                .iter()
+                .find(|(known, _)| known == id)
+                .map_or(id, |(_, label)| label.as_str());
+            row_ended(core, row, id, label, out)
+        })
+        .collect()
+}
+
+/// Prints one result row's outcome for `destination` (Appendix L's lines).
+fn row_ended(
+    core: &dyn Core,
+    row: &Value,
+    destination: &str,
+    label: &str,
+    out: &mut dyn Write,
+) -> Result<Part, Exit> {
     match row["outcome"].as_str() {
         Some("ok") => {
             let added = size_text(row["bytes_added"].as_u64().unwrap_or(0));
@@ -1125,18 +1172,6 @@ mod tests {
         assert_eq!(fake.started(), ["dst_00000001"]);
     }
 
-    /// A cancelled job whose error has no message still says it was cancelled.
-    #[test] // spec: OPS-078
-    fn a_cancelled_job_with_no_message_says_so() {
-        let fake = Fake::with(
-            &[("dst_00000001", "BLUE")],
-            vec![unfinished("dst_00000001", "cancelled", "")],
-        );
-        let (code, out, _) = run_with(&fake, None);
-        assert_eq!(code, 1, "{out}");
-        assert!(out.ends_with("BLUE: The backup was cancelled.\n"), "{out}");
-    }
-
     /// A cancel the core refuses is said on stderr, and the job is followed to its end.
     #[test] // spec: OPS-078
     fn a_refused_cancel_is_said() {
@@ -1171,6 +1206,54 @@ mod tests {
             assert!(out.starts_with("GREEN: Getting ready\n"), "{out}");
             assert!(out.ends_with("Backed up to GREEN: 1 B added.\n"), "{out}");
             assert_eq!((code, fake.cancels()), if ctrl_c { (1, 1) } else { (0, 0) });
+        }
+    }
+
+    /// Unnamed, the job of destinations added between the status and the run backs up every one
+    /// of them: one outcome line for each, and the exit code over all of them.
+    #[test] // spec: OPS-076, OPS-078
+    fn a_job_of_destinations_added_meanwhile_says_each_ones_outcome() {
+        for (second, exit, last_line) in [
+            (
+                "failed",
+                1,
+                "RED: The backup drive RED isn't connected. Connect it, then back up again.",
+            ),
+            ("partial", 3, "<workspace>/a.png"),
+        ] {
+            let mut script = backed_up("dst_00000003", "ok", 1, 0);
+            let row = json!({"destination": "dst_00000004", "outcome": second,
+                             "partial_count": 1, "bytes_added": 0});
+            for job in [&mut script.end, script.events.last_mut().unwrap()] {
+                let job = if job["job"].is_object() {
+                    &mut job["job"]
+                } else {
+                    job
+                };
+                job["result"]["structured"]["results"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(row.clone());
+            }
+            let fake = Fake::with(&[], vec![script]);
+            let mut after = fake.status.borrow().clone();
+            after["destinations"] = json!([
+                { "id": "dst_00000003", "label": "GREEN" },
+                { "id": "dst_00000004", "label": "RED", "last_run": {
+                    "message": "The backup drive RED isn't connected. Connect it, then back up again.",
+                    "files_unread": ["<workspace>/a.png"] } }
+            ]);
+            *fake.status_after_run.borrow_mut() = Some(after);
+            let (code, out, _) = run_with(&fake, None);
+            assert_eq!(code, exit, "{out}");
+            let outcomes: Vec<&str> = out.lines().filter(|l| !l.starts_with("GREEN: ")).collect();
+            assert_eq!(outcomes[0], "Backed up to GREEN: 1 B added.", "{out}");
+            assert_eq!(outcomes.last().copied(), Some(last_line), "{out}");
+            assert_eq!(
+                outcomes.len(),
+                if second == "partial" { 3 } else { 2 },
+                "{out}"
+            );
         }
     }
 
