@@ -867,13 +867,14 @@ fn idem_rows(path: &Path) -> Vec<(String, String, String)> {
         .unwrap()
 }
 
-/// A dispatcher over `env` with the test tools and `extra`, its state registry and its hub.
+/// A dispatcher over `env` with the test tools and `extra`, its state registry (closed when
+/// dropped) and its hub.
 fn direct(
     env: &TestEnv,
     extra: Vec<Arc<dyn lil_core::tools::Tool>>,
 ) -> (
     lil_core::tools::Dispatcher,
-    Arc<lil_core::state::StateRegistry>,
+    ClosesStates,
     Arc<lil_core::workspace::WorkspaceHub>,
 ) {
     direct_with(
@@ -892,7 +893,7 @@ fn direct_with(
     clock: Arc<FakeClock>,
 ) -> (
     lil_core::tools::Dispatcher,
-    Arc<lil_core::state::StateRegistry>,
+    ClosesStates,
     Arc<lil_core::workspace::WorkspaceHub>,
 ) {
     use lil_core::tools::{TestGates, core_registry};
@@ -942,7 +943,26 @@ fn direct_with(
         clock,
         lifecycle,
     );
-    (dispatcher, states, hub)
+    (dispatcher, ClosesStates(states), hub)
+}
+
+/// A direct dispatcher's state registry, closed when this drops. A test binds it after its
+/// `TestEnv`, so it drops first: no state database is still open (a running job's task can
+/// outlive the test's body) when the env removes its folder.
+struct ClosesStates(Arc<lil_core::state::StateRegistry>);
+
+impl std::ops::Deref for ClosesStates {
+    type Target = Arc<lil_core::state::StateRegistry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ClosesStates {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 /// `ws` as a resolved workspace: its canonical path without `\\?\`, and its id.
@@ -1316,8 +1336,15 @@ fn destructive_job_tool() -> Arc<dyn lil_core::tools::Tool> {
 }
 
 /// A dispatcher over `env` with the test tools, `x.destructive_job`, the `test.job` handler
-/// and the confirm stage of a [`lil_core::confirm::Confirm`] (no app connected yet).
-fn confirming(env: &TestEnv) -> (lil_core::tools::Dispatcher, Arc<lil_core::confirm::Confirm>) {
+/// and the confirm stage of a [`lil_core::confirm::Confirm`] (no app connected yet), and its
+/// state registry.
+fn confirming(
+    env: &TestEnv,
+) -> (
+    lil_core::tools::Dispatcher,
+    Arc<lil_core::confirm::Confirm>,
+    ClosesStates,
+) {
     use lil_core::confirm::{
         AgentConfirm, Confirm, McpConfirmation, NoNotificationPath, UiPresence,
     };
@@ -1371,12 +1398,20 @@ fn confirming(env: &TestEnv) -> (lil_core::tools::Dispatcher, Arc<lil_core::conf
         ..PipelineHooks::plan2()
     };
     let lifecycle = lil_core::Lifecycle::new(clock.clone(), lil_core::lifecycle::IDLE_EXIT_AFTER);
-    let dispatcher =
-        lil_core::tools::Dispatcher::new(reg, hooks, states, events, hub, ids, clock, lifecycle);
+    let dispatcher = lil_core::tools::Dispatcher::new(
+        reg,
+        hooks,
+        states.clone(),
+        events,
+        hub,
+        ids,
+        clock,
+        lifecycle,
+    );
     dispatcher
         .jobs()
         .register(Arc::new(TestJobHandler::new(gates)));
-    (dispatcher, confirm)
+    (dispatcher, confirm, ClosesStates(states))
 }
 
 fn ui_session() -> Arc<lil_core::session::Session> {
@@ -1453,7 +1488,7 @@ async fn job_count(d: &lil_core::tools::Dispatcher) -> usize {
 #[tokio::test] // spec: CORE-146, ARCH-052, ARCH-055, QA-016
 async fn job_retry_of_a_confirm_tool_is_pending_and_runs_once() {
     let env = TestEnv::new();
-    let (d, confirm) = confirming(&env);
+    let (d, confirm, _states) = confirming(&env);
     let made = d
         .call(
             ui_session(),
@@ -1506,7 +1541,7 @@ async fn job_retry_of_a_confirm_tool_is_pending_and_runs_once() {
 #[tokio::test] // spec: CORE-128, CORE-146, ARCH-052
 async fn job_retry_of_an_interrupted_job_with_side_effects_needs_a_confirmation() {
     let env = TestEnv::new();
-    let (d, confirm) = confirming(&env);
+    let (d, confirm, _states) = confirming(&env);
     let mut ids = Vec::new();
     // A job is retried once (Appendix G): the third is yours to retry.
     for (n, external) in [false, true, true].into_iter().enumerate() {
@@ -1631,17 +1666,29 @@ async fn before_a_marker(
     }
 }
 
-/// `d`'s error sink: the core's diagnostics, over `env`.
-fn wire_diagnostics(env: &TestEnv, d: &lil_core::tools::Dispatcher) {
+/// `d`'s error sink: the core's diagnostics, over `env`. Its store closes when the returned
+/// guard drops (bound after the `TestEnv`, as [`ClosesStates`] is).
+fn wire_diagnostics(env: &TestEnv, d: &lil_core::tools::Dispatcher) -> ClosesStore {
     use lil_core::diagnostics::{Diagnostics, DiagnosticsSources, STORE_FILE, Store};
     let clock: Arc<dyn lil_platform::Clock> = FakeClock::new();
-    d.set_error_sink(Diagnostics::new(
+    let diagnostics = Diagnostics::new(
         env.env.clone(),
         clock.clone(),
         d.events().clone(),
         DiagnosticsSources::default(),
         Store::open(&env.env.local_dir().join(STORE_FILE), clock),
-    ));
+    );
+    d.set_error_sink(diagnostics.clone());
+    ClosesStore(diagnostics)
+}
+
+/// Closes the diagnostics' store when it drops ([`wire_diagnostics`]).
+struct ClosesStore(Arc<lil_core::diagnostics::Diagnostics>);
+
+impl Drop for ClosesStore {
+    fn drop(&mut self) {
+        self.0.store().close();
+    }
 }
 
 /// A read that waits `secs` seconds and does not wait by design.
@@ -1682,7 +1729,7 @@ async fn a_job_wait_past_the_budget_publishes_no_slow_operation() {
     );
     d.jobs()
         .register(Arc::new(TestJobHandler::new(Arc::new(TestGates::new()))));
-    wire_diagnostics(&env, &d);
+    let _diagnostics = wire_diagnostics(&env, &d);
     let mut feed = diagnostics_feed(d.events()).await;
     let watchdog = tokio::spawn(lil_core::events::span::watch_span_budgets(
         d.events().clone(),
@@ -1767,7 +1814,7 @@ impl lil_core::tools::EstimateStage for PanickingEstimate {
 async fn a_failed_or_panicked_calls_error_event_carries_its_span_ended_error() {
     let env = TestEnv::new();
     let (d, _states, _hub) = direct(&env, Vec::new());
-    wire_diagnostics(&env, &d);
+    let _diagnostics = wire_diagnostics(&env, &d);
     let mut feed = diagnostics_feed(d.events()).await;
     for (tool, code) in [("no.such_tool", "tool.unknown"), ("test.panic", "core.bug")] {
         let out = d
@@ -1791,7 +1838,7 @@ async fn a_failed_or_panicked_calls_error_event_carries_its_span_ended_error() {
         ..lil_core::tools::PipelineHooks::plan2()
     };
     let (d, _states, _hub) = direct_with(&env, Vec::new(), hooks, FakeClock::new());
-    wire_diagnostics(&env, &d);
+    let _diagnostics = wire_diagnostics(&env, &d);
     let mut feed = diagnostics_feed(d.events()).await;
     let out = d
         .call(

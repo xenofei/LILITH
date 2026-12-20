@@ -1213,6 +1213,10 @@ impl Telemetry {
         .await;
         match slice {
             Ok(Ok(slice)) => slice,
+            Ok(Err(e)) if db::is_closed_error(&e) => {
+                tracing::debug!("a job's energy is not read: telemetry.db is closed");
+                EnergySlice::default()
+            }
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, "a job's energy could not be read from telemetry.db");
                 EnergySlice::default()
@@ -1240,9 +1244,17 @@ impl Telemetry {
             .await
             .ok()
             .and_then(|r| {
-                r.map_err(|e| tracing::warn!(error = %e, "a job's sample times could not be read"))
-                    .ok()
-                    .flatten()
+                r.map_err(|e| {
+                    if db::is_closed_error(&e) {
+                        tracing::debug!(
+                            "a job's sample times are not read: telemetry.db is closed"
+                        );
+                    } else {
+                        tracing::warn!(error = %e, "a job's sample times could not be read");
+                    }
+                })
+                .ok()
+                .flatten()
             })
     }
 
@@ -1393,15 +1405,30 @@ impl Telemetry {
         self.cancel.clone()
     }
 
-    /// Stops sampling and flushes `telemetry.db`.
-    pub async fn shutdown(&self) {
+    /// Stops sampling, then flushes and closes `telemetry.db`; later reads and writes of the
+    /// database get an error.
+    ///
+    /// # Errors
+    /// Why the flush or the close failed (the database is closed either way); the server
+    /// reports it.
+    pub async fn shutdown(&self) -> Result<(), String> {
         self.cancel.cancel();
         let task = lock(&self.task).take();
         if let Some(task) = task {
             let _ = task.await;
         }
         let inner = self.inner.clone();
-        let _ = tokio::task::spawn_blocking(move || inner.db.checkpoint()).await;
+        match tokio::task::spawn_blocking(move || inner.db.close()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(e) => Err(format!("the close did not finish: {e}")),
+        }
+    }
+
+    /// Whether `telemetry.db` is closed (its [`shutdown`](Telemetry::shutdown) has run): a write
+    /// that failed then is a leftover of the shutdown, not a failure.
+    pub fn is_closed(&self) -> bool {
+        self.inner.db.is_closed()
     }
 }
 

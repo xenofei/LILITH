@@ -254,7 +254,7 @@ async fn real_telemetry_snapshot_has_measured_gpu_energy() {
         .as_u64()
         .unwrap_or_else(|| panic!("{later}"));
     assert!(e1 > e0, "the energy counter moves: {e0} then {e1}");
-    telemetry.shutdown().await;
+    telemetry.shutdown().await.expect("telemetry.db closes");
 }
 
 /// `job.wait` (90 s at a time) until the job is done, at most [`DEADLINE`].

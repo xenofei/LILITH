@@ -1552,7 +1552,7 @@ async fn the_real_sampler_runs_on_its_own_and_stops() {
     telemetry.tick(50).await;
     assert!(telemetry.sample_count() <= before + 1);
     // `shutdown` returns once the sampler task has ended, so the count can't move again.
-    telemetry.shutdown().await;
+    telemetry.shutdown().await.expect("telemetry.db closes");
     let after = telemetry.sample_count();
     for _ in 0..5 {
         tokio::task::yield_now().await;
@@ -2113,7 +2113,11 @@ async fn version_1_migrates_to_2_keeping_rows() {
     first.run(2).await;
     let energy = first.total("gpu.energy", "1s").await;
     assert_eq!(energy, 2000.0);
-    first.telemetry.shutdown().await;
+    first
+        .telemetry
+        .shutdown()
+        .await
+        .expect("telemetry.db closes");
     // What a plan-3 core left: version 1, without the history table (nor version 3's
     // columns and quarter-hour rows).
     {
@@ -3139,7 +3143,11 @@ async fn energy_reads_the_stored_system_energy_of_old_ranges() {
         (measured.gpu_mj + measured.cpu_mj) * 2,
         "at 500 permille"
     );
-    first.telemetry.shutdown().await;
+    first
+        .telemetry
+        .shutdown()
+        .await
+        .expect("telemetry.db closes");
 
     // Today's settings differ; 40 days on, the range comes from e15.
     let later = Rig::at(

@@ -478,6 +478,12 @@ impl RunningCore {
         self.dispatcher.registry()
     }
 
+    /// The jobs (tests: that a stopped core frees them).
+    #[doc(hidden)]
+    pub fn jobs(&self) -> &Arc<crate::jobs::Jobs> {
+        self.dispatcher.jobs()
+    }
+
     /// The fullscreen poll and the sleep log.
     pub fn desktop_watch(&self) -> &Arc<DesktopWatch> {
         &self.desktop_watch
@@ -569,10 +575,19 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     let pipe = listener.name().to_string();
     let lifecycle = Lifecycle::new(cfg.clock.clone(), cfg.idle_after);
     let on_fatal: OnFatal = {
-        let lifecycle = lifecycle.clone();
-        Arc::new(move |what: &str| {
-            tracing::error!(what, "fatal error; the core stops");
-            lifecycle.begin_drain(DrainReason::Fatal(what.to_string()));
+        // Held weakly: the lifecycle holds the jobs and the confirmations (its blockers), which
+        // hold the state databases that keep this hook, so a strong hold would be a loop that
+        // keeps the whole core (its telemetry, bus and stores) alive after it stops.
+        let lifecycle = Arc::downgrade(&lifecycle);
+        Arc::new(move |what: &str| match lifecycle.upgrade() {
+            Some(lifecycle) => {
+                tracing::error!(what, "fatal error; the core stops");
+                lifecycle.begin_drain(DrainReason::Fatal(what.to_string()));
+            }
+            None => tracing::info!(
+                what,
+                "a fatal error after the core stopped; there is nothing left to drain"
+            ),
         })
     };
     // The bus first: its reporting route reaches Diagnostics once that is built, and holds
@@ -1331,8 +1346,20 @@ async fn supervise(s: Supervised) -> ShutdownReport {
     }
     let mut report = lifecycle.run_shutdown().await;
 
-    // Sampling stops and telemetry.db is flushed; it is disposable, so nothing waits on it.
-    telemetry.shutdown().await;
+    // Sampling stops and telemetry.db is flushed and closed; it is disposable, so nothing
+    // else waits on it.
+    if let Err(e) = telemetry.shutdown().await {
+        tracing::warn!(error = %e, "telemetry.db did not close cleanly");
+        // The diagnostics' store is still open: it closes once the pipe is.
+        diagnostics.report(
+            &codes::CORE_UPKEEP_FAILED,
+            crate::diagnostics::Place::new(PlaceComponent::Process, CORE_PROCESS),
+            &format!(
+                "The hardware history (telemetry.db) did not close cleanly as the core stopped: {e}"
+            ),
+            Value::Null,
+        );
+    }
 
     // The open workspaces close before the state databases (module docs). It is part of the
     // state step, so the report's steps stay as plan 2 named them.

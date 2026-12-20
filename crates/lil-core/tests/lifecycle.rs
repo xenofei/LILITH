@@ -852,3 +852,83 @@ fn idle_core_exits_0_end_to_end() {
         "an idle test core with LIL_TEST_IDLE_SECS=1 must exit 0"
     );
 }
+
+/// Whether `path` can be opened with no sharing at all: only when no other handle holds it
+/// (SQLite opens its files sharing read and write, so an open connection fails this).
+#[allow(clippy::disallowed_methods)] // it only reads, to learn whether the file is held
+fn held_by_nobody(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path)
+        .is_ok()
+}
+
+#[test] // spec: ARCH-021, CORE-004
+fn telemetry_db_is_closed_after_shutdown() {
+    let env = TestEnv::new();
+    let db = env.env.local_dir().join("telemetry.db");
+    let core = core(&env);
+    // The telemetry opened its database before the core started serving.
+    assert!(db.exists(), "{} is created at start", db.display());
+    assert!(!held_by_nobody(&db), "the running core holds telemetry.db");
+
+    core.core().request_drain();
+    let report = core.wait_stopped(DEADLINE).expect("the core stops");
+    assert_eq!(report.reason, DrainReason::Requested);
+
+    // The core has stopped: nothing holds the file, and the write-ahead log was folded in.
+    assert!(
+        held_by_nobody(&db),
+        "telemetry.db is still open after the core stopped"
+    );
+    let wal = env.env.local_dir().join("telemetry.db-wal");
+    assert!(!wal.exists(), "{} is left behind", wal.display());
+}
+
+/// A probe of `part`: whether it is still alive.
+fn alive_probe<T: ?Sized + 'static>(
+    name: &'static str,
+    part: &Arc<T>,
+) -> (&'static str, Box<dyn Fn() -> bool>) {
+    let weak = Arc::downgrade(part);
+    (name, Box::new(move || weak.upgrade().is_some()))
+}
+
+#[test] // spec: ARCH-021
+fn telemetry_is_freed_after_shutdown() {
+    let env = TestEnv::new();
+    let core = core(&env);
+    let c = core.core();
+    // Every part the core hands out, so a loop that avoids the bus is caught too.
+    let probes = [
+        alive_probe("telemetry", c.telemetry()),
+        alive_probe("lifecycle", c.lifecycle()),
+        alive_probe("state", c.state()),
+        alive_probe("events", c.events()),
+        alive_probe("jobs", c.jobs()),
+        alive_probe("hub", c.hub()),
+        alive_probe("confirm", c.confirm()),
+        alive_probe("notifier", c.notifier()),
+        alive_probe("active_projects", c.active_projects()),
+        alive_probe("desktop_watch", c.desktop_watch()),
+        alive_probe("desktop_settings", c.desktop_settings()),
+        alive_probe("ui_apps", c.ui_apps()),
+    ];
+
+    core.core().request_drain();
+    let report = core.wait_stopped(DEADLINE).expect("the core stops");
+    assert_eq!(report.reason, DrainReason::Requested);
+
+    // Nothing of the stopped core is left alive by a loop of references.
+    let alive: Vec<&str> = probes
+        .iter()
+        .filter(|(_, alive)| alive())
+        .map(|(name, _)| *name)
+        .collect();
+    assert!(
+        alive.is_empty(),
+        "these outlive the stopped core: {alive:?}"
+    );
+}

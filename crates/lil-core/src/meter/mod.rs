@@ -845,7 +845,11 @@ impl Meter {
             system_mj: e.map_or(0, |e| e.system_mj),
         };
         if let Err(err) = self.telemetry.put_job_stats(&row).await {
-            tracing::warn!(job_id = %job.id, error = %err.message, "a job's history row could not be stored");
+            if err.code == codes::STORE_IO.code && self.telemetry.is_closed() {
+                tracing::debug!(job_id = %job.id, "a job's history row is not stored: telemetry.db is closed");
+            } else {
+                tracing::warn!(job_id = %job.id, error = %err.message, "a job's history row could not be stored");
+            }
         }
     }
 
@@ -885,7 +889,11 @@ impl Meter {
             e.from = format_ts(from);
             e.to = format_ts(to);
             if let Err(err) = self.telemetry.put_job_energy(&e).await {
-                tracing::warn!(job_id = %job.id, error = %err.message, "a job's energy could not be stored");
+                if err.code == codes::STORE_IO.code && self.telemetry.is_closed() {
+                    tracing::debug!(job_id = %job.id, "a job's energy is not stored: telemetry.db is closed");
+                } else {
+                    tracing::warn!(job_id = %job.id, error = %err.message, "a job's energy could not be stored");
+                }
             }
             energy = Some(e);
         }
