@@ -1934,7 +1934,8 @@ impl Backups {
     /// Once the core serves (restic's password command asks it), with the marks
     /// [`Backups::hide_unseen`] read, under the destinations' lock: a mark whose add's key
     /// couldn't be released is left for a later start, one whose destination was removed is
-    /// cleared without touching its drive, and each other is checked in turn
+    /// cleared without touching its drive, one removed once the core served (no longer left:
+    /// the remove dealt with its mark) is skipped, and each other is checked in turn
     /// ([`Backups::undo_left`]): kept, undone as a failed add is, or left marked for the next
     /// start. One kept or undone is announced and unhidden, and its mark cleared.
     pub async fn undo_unseen(&self, marks: Vec<records::Unseen>) {
@@ -1964,6 +1965,16 @@ impl Backups {
             }
             if mark.removed {
                 self.forget_unseen(id).await;
+                continue;
+            }
+            // Removed since the start read the marks (a remove takes this lock too, and drops
+            // the destination from the left ones): its record, entry and mark were the remove's
+            // to handle, and its drive is left as it is.
+            if !self.left().iter().any(|(l, _)| l == id) {
+                tracing::info!(
+                    destination = id,
+                    "a new backup drive removed once the core served isn't checked"
+                );
                 continue;
             }
             match self.undo_left(&mark, &volumes).await {
@@ -2364,9 +2375,13 @@ impl Backups {
         // A mark a stopped core left for it (or one that can't be read) is flagged first, so a
         // later start never touches its drive, even when the mark can't be cleared below; if
         // even that can't be written, nothing is removed. With no mark, nothing is written.
-        let marked = records::unseen(self.states.suite())
-            .await
-            .map(|marks| marks.into_iter().find(|m| m.id == record.id));
+        let marked = match self.fp.hit("backup.unseen_read") {
+            Ok(()) => records::unseen(self.states.suite())
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        }
+        .map(|marks| marks.into_iter().find(|m| m.id == record.id));
         let flagged = match (&marked, self.fp.hit("backup.unseen_flag")) {
             (Ok(None), _) => Ok(()),
             (_, Ok(())) => records::flag_removed(self.states.suite(), &record.id)

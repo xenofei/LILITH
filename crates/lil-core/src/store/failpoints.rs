@@ -83,8 +83,8 @@ pub const NAMES: &[&str] = &[
     // Plan 6c: an error makes the start's release of an unseen add's idempotency key fail (as
     // a workspace whose locks are held elsewhere would): the drive is left for the next start.
     "backup.key_release",
-    // Plan 6c: at the core's start, an error makes the new backup drives' marks unreadable (as
-    // a database that can't be read would).
+    // Plan 6c: an error makes the new backup drives' marks unreadable (as a database that
+    // can't be read would), at the core's start and at `backup.destination_remove`'s read.
     "backup.unseen_read",
     // Plan 6c: at the core's start, before its pass over the new backup drives a stopped core
     // left marked: the pass waits while it errs, a minute at most.

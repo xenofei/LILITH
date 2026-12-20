@@ -2301,6 +2301,22 @@ fn unseen_released(env: &TestEnv) -> Vec<(String, bool)> {
     marks.into_iter().map(|m| (m.id, m.key_released)).collect()
 }
 
+/// Each new drive the suite database holds as unseen, with whether a remove flagged it.
+fn unseen_removed(env: &TestEnv) -> Vec<(String, bool)> {
+    let db = StateDb::open_read_only(
+        &env.env.local_dir().join("state.db"),
+        StateScope::Suite,
+        Arc::new(|what: &str| panic!("fatal: {what}")),
+    )
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let marks = rt.block_on(lil_core::backup::records::unseen(&db)).unwrap();
+    db.close();
+    marks.into_iter().map(|m| (m.id, m.removed)).collect()
+}
+
 /// Waits until the suite database holds no new drive as unseen.
 fn wait_unmarked(env: &TestEnv) {
     wait_until("no mark is left", || unseen_marks(env).is_empty());
@@ -2979,6 +2995,139 @@ fn a_default_workspace_key_is_released_before_the_core_serves() {
     holding.store(false, Ordering::SeqCst);
     wait_unmarked(&fx.env);
     fx.stop();
+}
+
+/// A drive being checked that is removed once the core serves, before the start's pass takes
+/// the lock: the pass, holding marks read at the start, doesn't check it, so its folder stays,
+/// and the remove has dropped its mark.
+#[test] // spec: OPS-050
+fn a_drive_removed_before_the_pass_is_not_checked() {
+    let logs = captured();
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    let holding = Arc::new(AtomicBool::new(true));
+    {
+        let holding = holding.clone();
+        fx.fp.on(
+            "backup.before_unseen_pass",
+            Box::new(move || {
+                if holding.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test holds the pass"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    fx.start();
+    let mut app = fx.app();
+    assert_eq!(checking(&mut app), std::slice::from_ref(&id));
+    let (removed, _) = approved(&mut app, "backup.destination_remove", json!({"id": id}));
+    assert_eq!(removed["status"], "ok", "{removed}");
+    assert!(unseen_marks(&fx.env).is_empty());
+    holding.store(false, Ordering::SeqCst);
+    wait_until("the pass skips it", || {
+        logs.0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("removed once the core served") && l.contains(&id))
+    });
+    assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
+    assert!(unseen_marks(&fx.env).is_empty());
+    let listed = app.tool("backup.destinations", json!({}), None);
+    assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
+    drop(app);
+    fx.stop();
+}
+
+/// A remove that can't read the marks fails closed: it flags the destination's mark as a remove
+/// of a marked drive does, and is refused, changing nothing, when even the flag can't be
+/// written; once flagged, the mark stays and the next start drops it without touching the drive.
+#[test] // spec: OPS-050
+fn a_remove_that_cant_read_the_marks_flags_the_mark() {
+    let logs = captured();
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    let (holding, unreadable, flag_fails) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    for (name, on) in [
+        ("backup.before_unseen_pass", holding.clone()),
+        ("backup.unseen_read", unreadable.clone()),
+        ("backup.unseen_flag", flag_fails.clone()),
+    ] {
+        fx.fp.on(
+            name,
+            Box::new(move || {
+                if on.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test fails it"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    fx.start();
+    unreadable.store(true, Ordering::SeqCst);
+    flag_fails.store(true, Ordering::SeqCst);
+    let mut app = fx.app();
+    let (refused, _) = approved(&mut app, "backup.destination_remove", json!({"id": id}));
+    assert_eq!(refused["error"]["code"], "state.unavailable", "{refused}");
+    assert_eq!(
+        refused["error"]["message"],
+        "LILITH couldn't record the remove of BLUE, so nothing was removed. Try again."
+    );
+    assert_eq!(checking(&mut app), std::slice::from_ref(&id));
+    assert!(fx.store.get(&entry(&id)).unwrap().is_some());
+    assert_eq!(unseen_removed(&fx.env), [(id.clone(), false)]);
+    flag_fails.store(false, Ordering::SeqCst);
+    let (removed, _) = approved(&mut app, "backup.destination_remove", json!({"id": id}));
+    assert_eq!(removed["status"], "ok", "{removed}");
+    assert!(fx.store.get(&entry(&id)).unwrap().is_none());
+    assert_eq!(unseen_removed(&fx.env), [(id.clone(), true)]);
+    holding.store(false, Ordering::SeqCst);
+    wait_until("the pass skips it", || {
+        logs.0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("removed once the core served") && l.contains(&id))
+    });
+    drop(app);
+    fx.stop();
+    unreadable.store(false, Ordering::SeqCst);
+    fx.start();
+    wait_unmarked(&fx.env);
+    assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
+    fx.stop();
+}
+
+/// An add left unseen in the default workspace while another core holds that workspace's
+/// locks: its key isn't released, the workspace is served read-only, and a retry with the key
+/// is refused as a write there, never answered with the stored `ok`.
+#[test] // spec: OPS-050
+fn a_retry_while_the_default_workspace_is_read_only_is_refused() {
+    let mut fx = Fx::new();
+    let (id, key) = leave_unseen(&mut fx);
+    let locks = lil_core::workspace::take_core_locks(&fx.ws, &lil_platform::fs::SystemProbe)
+        .unwrap()
+        .expect("the workspace's locks");
+    fx.start();
+    assert_eq!(unseen_released(&fx.env), [(id, false)]);
+    let mut cli = fx.cli();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let retry = cli.tool("backup.destination_add", args, Some(&key));
+    assert_eq!(retry["error"]["code"], "workspace.read_only", "{retry}");
+    assert_eq!(
+        retry["error"]["message"],
+        "another LILITH core serves this workspace, so it is read-only here"
+    );
+    drop(cli);
+    fx.stop();
+    drop(locks);
 }
 
 /// An add left unseen whose key a start can't release: its drive is left as it is, unchecked
