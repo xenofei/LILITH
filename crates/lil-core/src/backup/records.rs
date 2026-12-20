@@ -19,7 +19,8 @@
 //! **A sheet nobody saw yet** ([`Unseen`]) is the suite `state.db` table
 //! `backup_unseen_sheets` (suite migration 16): a new drive whose add made the password, from
 //! before its record is saved until its answer with the recovery sheet was written to the app
-//! that asked, or the add is undone. A row a stopped core left is undone at the next start.
+//! that asked, or the add is undone. A row a stopped core left is checked at the next start:
+//! kept when its repository holds a backup or another destination names it, else undone.
 
 use std::path::Path;
 

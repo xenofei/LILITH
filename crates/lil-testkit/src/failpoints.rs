@@ -46,6 +46,9 @@ pub const NAMES: &[&str] = &[
     "backup.run_submitted",
     "backup.before_unseen_undo",
     "backup.before_unseen_clear",
+    "backup.unseen_clear",
+    "backup.unseen_read",
+    "backup.before_unseen_pass",
     // Plan 6c: before a restored workspace's filled local data folder is renamed into place.
     "restore.before_fill_rename",
     // Plan 4b, Task 9: after `collection.delete` put the entry in the trash, before the YAML edit.
@@ -110,7 +113,7 @@ mod tests {
             "store.between_renames=abort,watch.start=unsupported,store.write_temp=disk_full"
         );
         // Every name and action of the closed lists is accepted.
-        assert_eq!((NAMES.len(), ACTIONS.len()), (37, 5));
+        assert_eq!((NAMES.len(), ACTIONS.len()), (40, 5));
         for name in NAMES {
             for action in ACTIONS {
                 assert_eq!(spec(&[(name, action)]), format!("{name}={action}"));

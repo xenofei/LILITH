@@ -95,6 +95,9 @@ pub struct DestinationStatus {
     pub pending_copies: u64,
     pub monthly_cost: Option<MonthlyCost>,
     pub protection: String,
+    /// A new drive a stopped core left with its sheet unseen, not yet resolved by this start
+    /// (Appendix L "The recovery sheet"): nothing runs to it, lists or restores from it.
+    pub checking: bool,
 }
 
 /// The `backup.status` answer (Appendix L).
@@ -113,6 +116,8 @@ pub struct Known {
     pub learned: Learned,
     /// Its drive is here now (`drive::find`).
     pub seen: bool,
+    /// [`DestinationStatus::checking`].
+    pub checking: bool,
 }
 
 /// `<when>` (Appendix L "Words"): `secs` ago, in whole units rounded down.
@@ -277,6 +282,7 @@ fn destination(k: &Known, paths: bool) -> DestinationStatus {
         pending_copies: 0,
         monthly_cost: None,
         protection: PROTECTION_THIS_PC.to_string(),
+        checking: k.checking,
     }
 }
 
@@ -303,6 +309,7 @@ mod tests {
             },
             learned: Learned::default(),
             seen: true,
+            checking: false,
         }
     }
 
@@ -538,6 +545,7 @@ mod tests {
         assert_eq!(d["pending_copies"], 0);
         assert_eq!(d["monthly_cost"], json!(null));
         assert_eq!(d["protection"], "this PC");
+        assert_eq!(d["checking"], false);
         assert_eq!(d["last_run"]["outcome"], "partial");
         assert_eq!(d["last_run"]["files_unread"].as_array().unwrap().len(), 100);
         assert_eq!(d["last_run"]["files_unread_cut"], true);

@@ -373,6 +373,9 @@ struct Fx {
     toml_fails: Arc<AtomicBool>,
     /// The core's fail points, for a test's own hooks.
     fp: Arc<FailPoints>,
+    /// One id source for every core started, so a later core's ids never repeat an earlier
+    /// one's in the databases they share.
+    ids: Arc<SeqIds>,
     drive: Drive,
     ws: PathBuf,
     env: TestEnv,
@@ -418,6 +421,7 @@ impl Fx {
             store,
             toml_fails,
             fp,
+            ids: Arc::new(SeqIds::new()),
             drive,
             ws,
             env,
@@ -428,7 +432,7 @@ impl Fx {
     }
 
     /// Starts a core (another one after [`Fx::stop`]) on the same secret store, fail points,
-    /// clock and drives.
+    /// clock, ids and drives.
     fn start(&mut self) {
         assert!(self.core.is_none());
         let base = CoreConfig::for_env(self.env.env.clone()).expect("core config");
@@ -436,7 +440,7 @@ impl Fx {
             backup: self.shared.clone(),
             failpoints: self.fp.clone(),
             clock: self.clock.clone(),
-            ids: Arc::new(SeqIds::new()),
+            ids: self.ids.clone(),
             test_parent_pid: None,
             trusted: TrustedDirs {
                 app_dirs: vec![ensure_built().dir.clone()],
@@ -2282,6 +2286,73 @@ fn wait_unmarked(env: &TestEnv) {
     wait_until("no mark is left", || unseen_marks(env).is_empty());
 }
 
+/// The ids `backup.destinations` and `backup.status` show as `checking`, once both agree.
+fn checking(app: &mut TestApp) -> Vec<String> {
+    let listed = app.tool("backup.destinations", json!({}), None);
+    let ids = |all: &Value, flag: bool| -> Vec<String> {
+        all.as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["checking"] == flag)
+            .map(|d| d["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let shown = ids(&listed["structured"]["destinations"], true);
+    let status = status(app);
+    assert_eq!(ids(&status["destinations"], true), shown, "{status}");
+    shown
+}
+
+/// The words of `backup.destination_add`'s refusal of the drive `guid`, when it asks.
+fn add_refused(app: &mut TestApp, guid: &str) -> String {
+    let refused = app.tool(
+        "backup.destination_add",
+        json!({"kind": "drive", "volume_guid": guid}),
+        Some(&next_key()),
+    );
+    assert_eq!(
+        refused["error"]["code"], "backup.destination_missing",
+        "{refused}"
+    );
+    refused["error"]["message"].as_str().unwrap().to_string()
+}
+
+const CHECKING_BLUE: &str = "LILITH is checking the backup drive BLUE. Try again in a moment.";
+const AWAY_BLUE: &str = "LILITH is still checking the backup drive BLUE. Connect it, then start \
+                         LILITH again, before adding another drive.";
+const FAILED_BLUE: &str = "LILITH couldn't read the backups on BLUE. Start LILITH again, or \
+                           remove BLUE in the Backups panel.";
+
+/// Removes the record and the entry of the destination `id` while no core runs, leaving its
+/// mark and its repository.
+fn forget_record(fx: &Fx, id: &str) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let removed = rt
+        .block_on(lil_core::backup::records::remove(
+            &fx.env.env,
+            id,
+            &FailPoints::none(),
+        ))
+        .unwrap();
+    assert!(removed);
+    fx.store.remove(&entry(id)).unwrap();
+}
+
+/// A file in the repository's `snapshots` folder, as a backup leaves one.
+fn put_snapshot_file(drive: &Drive) {
+    write_file(
+        &drive
+            .root
+            .join(BACKUPS_FOLDER)
+            .join(REPO_ID)
+            .join("snapshots")
+            .join("aaaa1111bbbb2222"),
+        b"encrypted",
+    );
+}
+
 /// An add whose sheet didn't reach the app that asked, with the core stopped before it undid
 /// the add: the next start hides it before anything is served and, its repository holding no
 /// backup, undoes it (no record, entry or folder left); its key is released, so the same key
@@ -2292,9 +2363,9 @@ fn an_add_a_stopped_core_left_unseen_is_undone_at_its_next_start() {
     let (id, key) = leave_unseen(&mut fx);
     fx.start();
     let mut app = fx.app();
+    wait_unmarked(&fx.env);
     let listed = app.tool("backup.destinations", json!({}), None);
     assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
-    wait_unmarked(&fx.env);
     assert!(fx.store.get(&entry(&id)).unwrap().is_none());
     assert!(!fx.drive.root.join(BACKUPS_FOLDER).exists());
     assert_eq!(restic_calls(&fx.drive, "snapshots"), 1);
@@ -2310,9 +2381,9 @@ fn an_add_a_stopped_core_left_unseen_is_undone_at_its_next_start() {
     fx.stop();
 }
 
-/// An add left unseen whose drive isn't connected at the next start: it stays as it is but
-/// hidden (listed nowhere, and a run refuses it) and marked, and a later start with the drive
-/// back undoes it and clears the mark.
+/// An add left unseen whose drive isn't connected at the next start: it stays as it is,
+/// shown as `checking` but never backed up to, listed or restored from, and marked, and a later
+/// start with the drive back undoes it and clears the mark.
 #[test] // spec: OPS-050
 fn an_unseen_add_whose_drive_is_away_is_undone_once_it_is_back() {
     let mut fx = Fx::new();
@@ -2320,29 +2391,22 @@ fn an_unseen_add_whose_drive_is_away_is_undone_once_it_is_back() {
     fx.drive.mounted.store(false, Ordering::SeqCst);
     fx.start();
     let mut app = fx.app();
-    let listed = app.tool("backup.destinations", json!({}), None);
-    assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
-    assert_eq!(status(&mut app)["destinations"], json!([]));
+    assert_eq!(checking(&mut app), std::slice::from_ref(&id));
     for args in [json!({"destination": id}), json!({})] {
         let run = app.tool("backup.run", args, Some(&next_key()));
         assert_eq!(run["error"]["code"], "backup.no_destination", "{run}");
     }
+    let list = app.tool("backup.list", json!({"destination": id}), None);
+    assert_eq!(list["error"]["code"], "params.invalid", "{list}");
     assert!(fx.store.get(&entry(&id)).unwrap().is_some());
     assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
-    // No other drive is added meanwhile: refused at once, with no restic call.
+    // No other drive is added meanwhile: refused at once, with no restic call, in the words
+    // for a drive away once the pass has found it so.
     let calls = std::fs::read_to_string(&fx.drive.log).unwrap_or_default();
     let other = json!({"kind": "drive", "volume_guid": GUID2});
-    let refused = app.tool("backup.destination_add", other.clone(), Some(&next_key()));
-    assert_eq!(
-        refused["error"]["code"], "backup.destination_missing",
-        "{refused}"
-    );
-    assert_eq!(
-        refused["error"]["message"],
-        "LILITH is still checking the backup drive BLUE. Connect it, then start LILITH again, \
-         before adding another drive.",
-        "{refused}"
-    );
+    wait_until("the pass finds the drive away", || {
+        add_refused(&mut app, GUID2) == AWAY_BLUE
+    });
     assert_eq!(
         std::fs::read_to_string(&fx.drive.log).unwrap_or_default(),
         calls
@@ -2370,10 +2434,10 @@ fn an_unseen_add_whose_drive_is_away_is_undone_once_it_is_back() {
 }
 
 /// An add left unseen whose record the next start can't remove (`suite.toml` can't be
-/// written): the record and its entry stay till a later start, and meanwhile it is listed
-/// nowhere and a run refuses it.
+/// written): the record and its entry stay till a later start, and meanwhile it is shown as
+/// `checking` only, a run refuses it, and an add is refused in the words for a failed check.
 #[test] // spec: OPS-050
-fn an_unseen_add_whose_record_stays_is_listed_nowhere() {
+fn an_unseen_add_whose_record_stays_is_never_used() {
     let mut fx = Fx::new();
     let (id, _) = leave_unseen(&mut fx);
     fx.toml_fails.store(true, Ordering::SeqCst);
@@ -2382,9 +2446,10 @@ fn an_unseen_add_whose_record_stays_is_listed_nowhere() {
     wait_until("the backups are read", || {
         restic_calls(&fx.drive, "snapshots") == 1
     });
-    let listed = app.tool("backup.destinations", json!({}), None);
-    assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
-    assert_eq!(status(&mut app)["destinations"], json!([]));
+    assert_eq!(checking(&mut app), std::slice::from_ref(&id));
+    wait_until("the undo has failed", || {
+        add_refused(&mut app, GUID2) == FAILED_BLUE
+    });
     let run = app.tool("backup.run", json!({"destination": id}), Some(&next_key()));
     assert_eq!(run["error"]["code"], "backup.no_destination", "{run}");
     assert!(fx.store.get(&entry(&id)).unwrap().is_some());
@@ -2428,32 +2493,44 @@ fn an_unseen_add_whose_repository_holds_a_backup_is_kept() {
 }
 
 /// An add left unseen whose repository's backups can't be read at the next start: never
-/// undone on that, it stays marked and hidden, with its entry and folder.
+/// undone on that, it stays marked and shown as `checking` only, with its entry and folder.
+/// While the pass is held before it starts, an add is refused in the words for a check still
+/// running; once the read has failed, in the words for a failed check, on its own drive too.
 #[test] // spec: OPS-050
-fn an_unseen_add_whose_backups_cant_be_read_stays_hidden() {
+fn an_unseen_add_whose_backups_cant_be_read_stays_unused() {
     let mut fx = Fx::new();
     let (id, _) = leave_unseen(&mut fx);
     fx.drive.script(&[row(&["snapshots"], &[], 1)]);
+    let holding = Arc::new(AtomicBool::new(true));
+    {
+        let holding = holding.clone();
+        fx.fp.on(
+            "backup.before_unseen_pass",
+            Box::new(move || {
+                if holding.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test holds the pass"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
     fx.start();
     let mut app = fx.app();
+    assert_eq!(checking(&mut app), std::slice::from_ref(&id));
+    assert_eq!(add_refused(&mut app, GUID2), CHECKING_BLUE);
+    assert_eq!(restic_calls(&fx.drive, "snapshots"), 0);
+    holding.store(false, Ordering::SeqCst);
     wait_until("the backups are read", || {
         restic_calls(&fx.drive, "snapshots") == 1
     });
-    let listed = app.tool("backup.destinations", json!({}), None);
-    assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
-    assert_eq!(status(&mut app)["destinations"], json!([]));
+    assert_eq!(checking(&mut app), std::slice::from_ref(&id));
     let run = app.tool("backup.run", json!({"destination": id}), Some(&next_key()));
     assert_eq!(run["error"]["code"], "backup.no_destination", "{run}");
     // Unresolved, it holds every add back, on its own drive too.
-    let again = app.tool(
-        "backup.destination_add",
-        json!({"kind": "drive", "volume_guid": GUID}),
-        Some(&next_key()),
-    );
-    assert_eq!(
-        again["error"]["code"], "backup.destination_missing",
-        "{again}"
-    );
+    wait_until("the read has failed", || {
+        add_refused(&mut app, GUID) == FAILED_BLUE
+    });
     drop(app);
     fx.stop();
     assert_eq!(
@@ -2563,6 +2640,248 @@ fn a_delivered_add_leaves_no_mark() {
         "{listed}"
     );
     assert!(fx.store.get(&entry(&id)).unwrap().is_some());
+    drop(app);
+    fx.stop();
+}
+
+/// A mark a stopped core left for a destination since removed, whose repository's `snapshots`
+/// folder holds a file: with no record and no password's entry, the folder alone shows the
+/// backup, and the repository is kept (no restic call); the mark is cleared.
+#[test] // spec: OPS-050
+fn a_stale_mark_whose_repository_holds_a_backup_keeps_it() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    forget_record(&fx, &id);
+    put_snapshot_file(&fx.drive);
+    fx.start();
+    wait_unmarked(&fx.env);
+    fx.stop();
+    assert!(
+        fx.drive
+            .root
+            .join(BACKUPS_FOLDER)
+            .join(REPO_ID)
+            .join("snapshots")
+            .join("aaaa1111bbbb2222")
+            .is_file()
+    );
+    assert_eq!(restic_calls(&fx.drive, "snapshots"), 0);
+}
+
+/// A mark whose repository another destination names: kept as it is (its record, its entry,
+/// the repository), with no restic call, and the mark cleared.
+#[test] // spec: OPS-050
+fn a_mark_whose_repository_another_destination_names_is_kept() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    let saved = lil_core::backup::records::load(&fx.env.env).unwrap();
+    let other = lil_core::backup::records::Record {
+        id: "dst_3333cccc".into(),
+        label: "Other".into(),
+        ..saved[0].clone()
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    rt.block_on(lil_core::backup::records::add(
+        &fx.env.env,
+        &other,
+        &FailPoints::none(),
+    ))
+    .unwrap();
+    fx.start();
+    wait_unmarked(&fx.env);
+    let mut app = fx.app();
+    assert!(checking(&mut app).is_empty());
+    let listed = app.tool("backup.destinations", json!({}), None);
+    assert_eq!(
+        listed["structured"]["destinations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "{listed}"
+    );
+    drop(app);
+    fx.stop();
+    assert!(fx.store.get(&entry(&id)).unwrap().is_some());
+    assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
+    assert_eq!(restic_calls(&fx.drive, "snapshots"), 0);
+}
+
+/// A mark whose add stopped before it saved its record (and so its password's entry), its
+/// repository holding no backup: undone (its folders go, no restic call: there is no password
+/// to ask with), the mark cleared, and an add then goes through.
+#[test] // spec: OPS-050
+fn a_mark_whose_record_was_never_saved_is_undone() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    forget_record(&fx, &id);
+    fx.start();
+    wait_unmarked(&fx.env);
+    assert!(!fx.drive.root.join(BACKUPS_FOLDER).exists());
+    assert_eq!(restic_calls(&fx.drive, "snapshots"), 0);
+    let mut app = fx.app();
+    assert!(checking(&mut app).is_empty());
+    let (added, _) = approved(
+        &mut app,
+        "backup.destination_add",
+        json!({"kind": "drive", "volume_guid": GUID}),
+    );
+    assert_eq!(added["status"], "ok", "{added}");
+    drop(app);
+    fx.stop();
+}
+
+/// An add whose sheet reached the app that asked but whose mark couldn't be cleared: it is
+/// listed and backed up to as any other, and the next start, finding its repository holds a
+/// backup, keeps it and clears the mark.
+#[test] // spec: OPS-050
+fn a_delivered_add_whose_mark_stays_is_kept_once_it_holds_a_backup() {
+    let mut fx = Fx::new();
+    let fails = Arc::new(AtomicBool::new(true));
+    {
+        let fails = fails.clone();
+        fx.fp.on(
+            "backup.unseen_clear",
+            Box::new(move || {
+                if fails.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test fails the clear"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    let mut app = fx.app();
+    let id = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(checking(&mut app).is_empty());
+    let job = run_backup(&mut app);
+    assert_eq!(job["status"], "succeeded", "{job}");
+    drop(app);
+    fx.stop();
+    assert_eq!(unseen_marks(&fx.env), std::slice::from_ref(&id));
+    // The stand-in leaves no file where restic would.
+    put_snapshot_file(&fx.drive);
+    fails.store(false, Ordering::SeqCst);
+    fx.start();
+    wait_unmarked(&fx.env);
+    let mut app = fx.app();
+    assert_eq!(status(&mut app)["destinations"][0]["id"], json!(id));
+    assert!(checking(&mut app).is_empty());
+    drop(app);
+    fx.stop();
+    assert!(fx.store.get(&entry(&id)).unwrap().is_some());
+}
+
+/// A drive a stopped core left marked, its drive away: shown as `checking`, it can be removed
+/// with its confirmation, which drops its record, its entry and its mark and leaves the drive
+/// as it is; an add then goes through.
+#[test] // spec: OPS-050
+fn a_drive_left_checking_can_be_removed() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    fx.drive.mounted.store(false, Ordering::SeqCst);
+    fx.start();
+    let mut app = fx.app();
+    assert_eq!(checking(&mut app), std::slice::from_ref(&id));
+    let (removed, _) = approved(&mut app, "backup.destination_remove", json!({"id": id}));
+    assert_eq!(removed["status"], "ok", "{removed}");
+    assert!(unseen_marks(&fx.env).is_empty());
+    assert!(
+        lil_core::backup::records::load(&fx.env.env)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(fx.store.get(&entry(&id)).unwrap().is_none());
+    assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
+    let (added, _) = approved(
+        &mut app,
+        "backup.destination_add",
+        json!({"kind": "drive", "volume_guid": GUID2}),
+    );
+    assert_eq!(added["status"], "ok", "{added}");
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    drop(app);
+    fx.stop();
+}
+
+/// Marks a start can't read: every add is refused till a start reads them, with no restic
+/// call, and the failure is logged.
+#[test] // spec: OPS-050
+fn marks_that_cant_be_read_hold_every_add_back() {
+    let logs = captured();
+    let mut fx = Fx::new();
+    fx.stop();
+    let fails = Arc::new(AtomicBool::new(true));
+    {
+        let fails = fails.clone();
+        fx.fp.on(
+            "backup.unseen_read",
+            Box::new(move || {
+                if fails.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test fails the read"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    fx.start();
+    let mut app = fx.app();
+    assert_eq!(
+        add_refused(&mut app, GUID),
+        "LILITH couldn't read which backup drives it is still checking. Start LILITH again \
+         before adding a drive."
+    );
+    assert_eq!(restic_calls(&fx.drive, "init"), 0);
+    assert!(
+        logs.0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("the new backup drives whose sheet nobody saw can't be read")),
+        "the failure is logged"
+    );
+    drop(app);
+    fx.stop();
+    fails.store(false, Ordering::SeqCst);
+    fx.start();
+    let mut app = fx.app();
+    add_drive(&mut app);
+    drop(app);
+    fx.stop();
+}
+
+/// An add left unseen in a workspace that is no longer the default: its key is released in
+/// that workspace's own database, so once it is the default again the same key adds the drive
+/// as a new call.
+#[test] // spec: OPS-050
+fn an_unseen_add_of_another_workspace_releases_its_key_there() {
+    let mut fx = Fx::new();
+    let (id, key) = leave_unseen(&mut fx);
+    let other = fx.env.make_workspace("other");
+    fx.env.register_workspace(&other, true);
+    fx.start();
+    wait_unmarked(&fx.env);
+    fx.stop();
+    assert!(fx.store.get(&entry(&id)).unwrap().is_none());
+    fx.env.register_workspace(&fx.ws, true);
+    fx.start();
+    let mut app = fx.app();
+    let mut cli = fx.cli();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    approve_from(&mut app, &mut cli, &args, &key);
+    let added = cli.tool("backup.destination_add", args, Some(&key));
+    assert_eq!(added["status"], "ok", "{added}");
+    assert_eq!(
+        lil_core::backup::records::load(&fx.env.env).unwrap().len(),
+        1
+    );
+    drop(cli);
     drop(app);
     fx.stop();
 }

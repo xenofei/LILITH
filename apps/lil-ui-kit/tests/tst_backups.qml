@@ -421,6 +421,26 @@ TestCase {
         verify(panel.cardRepeater.itemAt(0).removeButton.enabled)
     }
 
+    function test_a_drive_being_checked_shows_one_line_and_remove() { // spec: OPS-050, OPS-084
+        const core = makeCore()
+        const checked = Shapes.backupDestination(blue, "Blue drive", {checking: true, seen: false})
+        const panel = loaded(core, [checked]).panel
+        tryCompare(panel.cardRepeater, "count", 1)
+        const card = panel.cardRepeater.itemAt(0)
+        compare(card.title, "Blue drive")
+        compare(cardLines(card), ["LILITH is checking this drive's backups."])
+        verify(!shows(card, "Protection"), "no other line")
+        verify(!card.filesButton.visible)
+        verify(card.removeButton.visible)
+        compare(card.removeButton.text, "Remove…")
+        // Nothing backs up to it or restores from it.
+        verify(!panel.backUpButton.enabled)
+        verify(!panel.restoreButton.enabled)
+        compare(panel.restoreView.destinations, [])
+        card.removeButton.click()
+        compare(nextCall(core, isTool("backup.destination_remove")).args, {id: blue})
+    }
+
     // --- Adding a drive -------------------------------------------------------------------------
 
     function test_the_candidates_and_their_reasons() { // spec: OPS-051, OPS-061, OPS-062, OPS-084

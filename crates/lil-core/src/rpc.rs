@@ -100,7 +100,8 @@
 //! written here, not by the transport: the router waits until the connection's writer has
 //! written the answer ([`ConnCtx::deliver_response`]) and tells the call's
 //! [`Delivery`](crate::tools::Delivery) whether it did. A connection that closed before the
-//! answer, a writer that stopped, a write that failed and an answer over the line cap all
+//! answer, a writer that stopped, a write that failed, a write that took over 30 seconds (the
+//! client isn't reading: the connection then closes) and an answer over the line cap all
 //! count as not delivered. Bytes written to the pipe may still go unread if the client dies
 //! before it reads them; the core can't tell. Other calls are answered as before.
 //!

@@ -2,7 +2,9 @@
 // its lines (BackupWords.destinationLines: the last backup, the size, the protection and each
 // warning), "Remove…", and for a partial backup "Show the files" with the files restic couldn't
 // read (`files_unread`, at most 100; "and <n> more" when the core listed fewer than it counted)
-// and what to do about them. Every value from outside is plain text.
+// and what to do about them. One LILITH is still checking (`checking`: a new drive whose recovery
+// sheet a stopped LILITH never knew to be seen) shows only "LILITH is checking this drive's
+// backups." and "Remove…". Every value from outside is plain text.
 pragma ComponentBehavior: Bound
 import QtQuick
 import Lilith.UiKit
@@ -20,8 +22,11 @@ LCard {
 
     signal removeAsked(string id)
 
-    readonly property var lines: destination ? Words.destinationLines(core, destination, nowMs) : []
-    readonly property var run: destination ? destination.last_run : null
+    readonly property bool checking: !!destination && destination.checking === true
+    readonly property var lines: !destination ? []
+                                 : checking ? [{text: "LILITH is checking this drive's backups.", tone: ""}]
+                                 : Words.destinationLines(core, destination, nowMs)
+    readonly property var run: destination && !checking ? destination.last_run : null
     readonly property bool partial: !!run && run.outcome === "partial"
     readonly property var unread: partial && run.files_unread ? run.files_unread : []
     readonly property int unreadMore: partial ? Math.max(0, Math.max(1, run.partial_count || 0) - unread.length) : 0

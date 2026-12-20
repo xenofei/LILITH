@@ -74,6 +74,15 @@ pub const NAMES: &[&str] = &[
     // Plan 6c: after a new backup drive's answer with its sheet was written, before its mark is
     // cleared and it is listed: the add waits while it errs, a minute at most.
     "backup.before_unseen_clear",
+    // Plan 6c: an error makes a new backup drive's mark fail to clear (as a database that
+    // can't be written would).
+    "backup.unseen_clear",
+    // Plan 6c: at the core's start, an error makes the new backup drives' marks unreadable (as
+    // a database that can't be read would).
+    "backup.unseen_read",
+    // Plan 6c: at the core's start, before its pass over the new backup drives a stopped core
+    // left marked: the pass waits while it errs, a minute at most.
+    "backup.before_unseen_pass",
     // Plan 6c: after a restored workspace's local data was copied into its temporary folder,
     // before that folder is renamed into place (a test fails the fill here; Appendix L
     // "Bringing work back").

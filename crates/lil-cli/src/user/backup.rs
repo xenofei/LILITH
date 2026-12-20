@@ -432,10 +432,12 @@ pub(crate) fn run_backups(
             return Ok(EXIT_ERROR_RESULT);
         }
     };
+    // One LILITH is still checking (`checking`) is never backed up to.
     let targets: Vec<(String, String)> = answer["destinations"]
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|d| d["checking"] != true)
         .map(|d| (text(&d["id"]).to_string(), text(&d["label"]).to_string()))
         .filter(|(id, _)| destination.is_none_or(|named| named == id))
         .collect();
@@ -501,15 +503,16 @@ pub(crate) fn run_backups(
     Ok(exit_code(&parts, targets.len()))
 }
 
-/// The id and label of the destination `named`, else of the first one `backup.status` lists;
-/// the id (`named`, else "backup") for both when the status doesn't list it.
+/// The id and label of the destination `named`, else of the first one `backup.status` lists
+/// that LILITH isn't still checking; the id (`named`, else "backup") for both when the status
+/// doesn't list it.
 fn named_or_first(core: &dyn Core, named: Option<&str>) -> Result<(String, String), Exit> {
     let listed = match core.call("backup.status", json!({}))? {
         Outcome::Ok(output) => output.structured["destinations"]
             .as_array()
             .into_iter()
             .flatten()
-            .find(|d| named.is_none_or(|n| d["id"] == n))
+            .find(|d| named.is_none_or(|n| d["id"] == n) && d["checking"] != true)
             .map(|d| (text(&d["id"]).to_string(), text(&d["label"]).to_string())),
         _ => None,
     };

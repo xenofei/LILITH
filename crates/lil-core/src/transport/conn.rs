@@ -20,6 +20,9 @@
 //!   Notifications are ignored; a partial line at end-of-stream is dropped.
 //! - Cancelling `ConnCtx::close` ends the connection. Lines already queued by then (the reply
 //!   to `core/drain` among them) are still written for up to `FLUSH_GRACE`.
+//! - A line whose writing is waited for (`ConnCtx::deliver_response`) is written within
+//!   `DELIVER_WITHIN`, or it counts as not written and the connection closes: a client that
+//!   doesn't read can't hold a confirmed answer as neither delivered nor undelivered.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -38,6 +41,12 @@ use super::{ConnCtx, MAX_IN_FLIGHT_PER_CONN, OUTBOUND_CAPACITY, OutLine, Router}
 
 /// How long a closed connection may still spend writing the lines queued before it closed.
 const FLUSH_GRACE: Duration = Duration::from_secs(1);
+
+/// How long a line whose writing is waited for ([`ConnCtx::deliver_response`]) may take to
+/// write: past it, the line counts as not written and the connection closes.
+///
+/// [`ConnCtx::deliver_response`]: super::ConnCtx::deliver_response
+const DELIVER_WITHIN: Duration = Duration::from_secs(30);
 
 /// Serves one connected pipe instance until the client leaves, an over-long line arrives or
 /// `close` is cancelled.
@@ -191,7 +200,8 @@ async fn send(ctx: &ConnCtx, response: &Response) {
 /// Writes each queued line with its `\n`, and tells a line that asks whether it was written.
 /// Stops once the queue is empty after `close` or `finish` is cancelled, or once a write
 /// fails. After `close`, what is still queued may take at most `FLUSH_GRACE` to write, so a
-/// client that does not read cannot hold the connection open.
+/// client that does not read cannot hold the connection open. A line that asks may take at
+/// most `DELIVER_WITHIN`: past it, it is told `false` and `close` is cancelled.
 async fn write_lines(
     mut write: WriteHalf<NamedPipeServer>,
     mut queue: mpsc::Receiver<OutLine>,
@@ -220,15 +230,29 @@ async fn write_lines(
         } = line;
         let mut bytes = line.into_bytes();
         bytes.push(b'\n');
+        let waited_for = tell.is_some();
+        let write_line = async {
+            if waited_for {
+                tokio::time::timeout(DELIVER_WITHIN, write.write_all(&bytes)).await
+            } else {
+                Ok(write.write_all(&bytes).await)
+            }
+        };
         let written = tokio::select! {
             biased;
             () = &mut out_of_grace => return,
-            written = write.write_all(&bytes) => written,
+            written = write_line => written,
         };
+        let late = written.is_err();
+        let ok = matches!(written, Ok(Ok(())));
         if let Some(tell) = tell {
-            let _ = tell.send(written.is_ok());
+            let _ = tell.send(ok);
         }
-        if written.is_err() {
+        if late {
+            // Part of the line may be in the pipe: nothing more can follow it.
+            close.cancel();
+        }
+        if !ok {
             return;
         }
     }

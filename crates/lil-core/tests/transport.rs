@@ -38,7 +38,9 @@ const POLL: Duration = Duration::from_millis(10);
 
 /// `echo` returns its params; `ack` returns `"ack"` whatever its params; `big` returns a
 /// result longer than a line may be; `slow` waits until the test calls [`Fake::release`];
-/// anything else is -32601. Records what happened.
+/// `deliver` writes a result just under the cap itself, waits until it is written
+/// (`ConnCtx::deliver_response`) and records whether it was; anything else is -32601. Records
+/// what happened.
 struct Fake {
     handshake_done: bool,
     opened: AtomicUsize,
@@ -90,7 +92,7 @@ impl Router for Fake {
 
     fn handle<'a>(
         &'a self,
-        _conn: &'a ConnCtx,
+        conn: &'a ConnCtx,
         req: Request,
     ) -> Pin<Box<dyn Future<Output = Option<Response>> + Send + 'a>> {
         Box::pin(async move {
@@ -118,6 +120,14 @@ impl Router for Fake {
                     id,
                     result: json!("a".repeat(lil_protocol::MAX_LINE_BYTES)),
                 }),
+                "deliver" => {
+                    let result = json!("a".repeat(lil_protocol::MAX_LINE_BYTES - 1024));
+                    let written = conn
+                        .deliver_response(&Response::Result { id, result })
+                        .await;
+                    self.note(&format!("delivered:{written}"));
+                    None
+                }
                 "slow" => {
                     self.note("slow:start");
                     let _ = self.slow_started.lock().unwrap().send(());
@@ -745,6 +755,35 @@ fn cancelling_close_ends_the_connection() {
     let response = pipe.call("echo", json!({"n": 3}));
     assert_eq!(response["result"], json!({"n": 3}), "{response}");
     assert_eq!(fake.closed.load(Ordering::SeqCst), 1);
+}
+
+/// An answer whose writing is waited for, to a client that never reads: the first such answer
+/// is taken whole by the pipe's write (it holds one pending write, larger than the pipe's
+/// buffer), and the next can't be written till the client reads the first. After 30 seconds
+/// it counts as not written, and the connection closes.
+#[test] // spec: ARCH-025, OPS-050
+fn an_answer_a_client_never_reads_is_not_delivered() {
+    let env = TestEnv::new();
+    let name = env.env.pipe_name();
+    let (fake, _started) = Fake::new(true);
+    let served = Served::start(&name, fake.clone());
+    let mut bare = Bare::connect(&name);
+    bare.write(format!("{}\n", request(1, "deliver", json!({}))).as_bytes());
+    wait_until("the first answer to be taken", || {
+        fake.log() == ["delivered:true"]
+    });
+    bare.write(format!("{}\n", request(2, "deliver", json!({}))).as_bytes());
+    // The deadline is the core's 30 seconds and a margin.
+    let deadline = Instant::now() + DEADLINE * 2;
+    while fake.log().len() < 2 {
+        assert!(Instant::now() < deadline, "the second write never ended");
+        std::thread::sleep(POLL);
+    }
+    assert_eq!(fake.log(), ["delivered:true", "delivered:false"]);
+    wait_until("the connection to close", || {
+        fake.closed.load(Ordering::SeqCst) == 1 && served.connections() == 0
+    });
+    drop(bare);
 }
 
 // ---------------------------------------------------------------------------------------------

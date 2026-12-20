@@ -46,6 +46,8 @@ Rectangle {
 
     readonly property var status: statusRead.result
     readonly property var destinations: status && status.destinations ? status.destinations : []
+    // Those a backup or a restore can use: not one LILITH is still checking (`checking`).
+    readonly property var usable: destinations.filter(d => !d.checking)
     readonly property bool running: !!status && status.state === "running" && !!status.running
     // The run that is out: its job (followed for its percent), the phase the newest change or read
     // gave, and the percent its job reported in that phase (null for none yet).
@@ -429,7 +431,7 @@ Rectangle {
                         id: backUpButton
                         primary: true
                         text: "Back up now"
-                        enabled: root.destinations.length > 0 && !root.running && root._runCall === null
+                        enabled: root.usable.length > 0 && !root.running && root._runCall === null
                         onClicked: root.backUp()
                     }
 
@@ -442,7 +444,7 @@ Rectangle {
                     LButton {
                         id: restoreButton
                         text: "Restore…"
-                        enabled: root.destinations.length > 0
+                        enabled: root.usable.length > 0
                         onClicked: root.showView("restore")
                     }
                 }
@@ -477,7 +479,7 @@ Rectangle {
                 width: parent.width
                 visible: root.view === "restore"
                 core: root.core
-                destinations: root.destinations
+                destinations: root.usable
                 openExternally: root.openExternally
                 onBack: root.showView("main")
             }

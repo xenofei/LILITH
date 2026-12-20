@@ -1173,6 +1173,21 @@ pub(crate) fn default_of(env: &Env) -> Option<WorkspaceRef> {
     Some(WorkspaceRef { id, path })
 }
 
+/// The registered workspace (default or not) whose folder has the id `id`, resolved; `None`
+/// for no file, a file that doesn't parse, or no such folder.
+pub(crate) fn registered_ref(env: &Env, id: &str) -> Option<WorkspaceRef> {
+    let text = env.read_suite_toml().ok()?;
+    let suite = SuiteToml::parse(&text).ok()?;
+    suite
+        .default_workspace
+        .iter()
+        .chain(suite.workspaces.iter().map(|w| &w.path))
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| id_of(Path::new(p)))
+        .find(|(found, _)| found == id)
+        .map(|(id, path)| WorkspaceRef { id, path })
+}
+
 /// `state.unavailable` for a workspace `state.db` that can't be opened. A damaged, newer or
 /// mid-write file needs the person: a retry can't help, and `lil doctor` offers the repair.
 fn state_unavailable(ws: &WorkspaceRef, e: &StateError) -> ErrorBody {

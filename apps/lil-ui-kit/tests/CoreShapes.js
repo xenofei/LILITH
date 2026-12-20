@@ -857,11 +857,11 @@ codes["store.disk_full"] = ["user_fixable", "after_resolve"]
 
 // One destination of `backup.status` (status.rs DestinationStatus): a drive's `pending_copies` 0,
 // `monthly_cost` null, `protection` "this PC"; `last_run` null until a run, `last_seen`/`last_ok`
-// RFC 3339 UTC or null.
+// RFC 3339 UTC or null; `checking` true only for a new drive LILITH is still checking.
 function backupDestination(id, label, over) {
     return Object.assign({id: id, kind: "drive", label: label, seen: true, last_seen: null, last_ok: null,
                           last_run: null, size_bytes: null, pending_copies: 0, monthly_cost: null,
-                          protection: "this PC"}, over || {})
+                          protection: "this PC", checking: false}, over || {})
 }
 
 // A destination's `last_run` (status.rs LastRunStatus); `files_unread`/`files_unread_cut` only for
