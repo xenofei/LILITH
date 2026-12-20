@@ -473,8 +473,9 @@ fn job_of(started: &Outcome<ToolOutput>) -> Option<String> {
 }
 
 /// Follows the job to its end, printing its phases under `label`, or, when `by_running`, under
-/// the label of the destination `backup.status` says is running, read each time the phase's
-/// words change (no event names it): the finished job.
+/// the label of the destination `backup.status` says is running, read for each event with a
+/// phase (no event names it), a line each time the label or the words change: the finished
+/// job.
 fn follow(
     core: &dyn Core,
     job_id: &str,
@@ -498,7 +499,7 @@ fn follow(
         Ok(())
     };
     {
-        let mut shown: Option<&str> = None;
+        let mut shown: Option<(String, &str)> = None;
         let mut watch = core.watch(job_id)?;
         loop {
             cancel_on_ctrl_c(core)?;
@@ -507,16 +508,20 @@ fn follow(
                     let Some(job) = summary_of(&data) else {
                         continue;
                     };
-                    if let Some(word) = phase_word(job)
-                        && shown != Some(word)
-                    {
+                    if let Some(word) = phase_word(job) {
+                        // By running, the status is read for every event with a phase (the core
+                        // sends one on a change of phase or destination), so a destination that
+                        // starts on the words the last one ended on still gets its line.
                         let label = if by_running {
                             running_label(core, label)?
                         } else {
                             label.to_string()
                         };
-                        say(out, &format!("{label}: {word}"));
-                        shown = Some(word);
+                        let now = (label, word);
+                        if shown.as_ref() != Some(&now) {
+                            say(out, &format!("{}: {}", now.0, now.1));
+                            shown = Some(now);
+                        }
                     }
                     if is_final(job) {
                         break;
@@ -677,6 +682,11 @@ fn label_of<'a>(listed: &'a [Value], id: &'a str) -> &'a str {
 
 /// The label of the destination `backup.status` says is running (its id when it isn't
 /// listed); `fallback` when none is running or the status can't be read.
+///
+/// It is the destination running when the status is read, not when the event was sent: no
+/// event `lil` receives names its destination, so this is inherent to a job of every
+/// destination. A phase of one destination handled late can show under the next, and a last
+/// event, sent when none runs any more, under `fallback`.
 fn running_label(core: &dyn Core, fallback: &str) -> Result<String, Exit> {
     let Outcome::Ok(output) = core.call("backup.status", json!({}))? else {
         return Ok(fallback.to_string());
@@ -1363,6 +1373,42 @@ mod tests {
             "GREEN: Getting ready\nGREEN: Backing up files\nGREEN: Catching files that changed\n\
              GREEN: Removing old backups\nRED: Backing up files\nRED: Catching files that changed\n\
              RED: Removing old backups\nBacked up to GREEN: 1 B added.\nBacked up to RED: 2 B added.\n"
+        );
+    }
+
+    /// Unnamed, a destination that fails in its checks ends on "Getting ready", and the next
+    /// one, starting on the same words, still gets its own line.
+    #[test] // spec: OPS-078
+    fn the_next_destination_gets_its_line_on_the_same_words() {
+        let id = "j_race";
+        let mut end = job(id, "succeeded", Some("retention"));
+        end["result"] = json!({ "structured": { "results": [
+            { "destination": "dst_00000003", "outcome": "failed", "code": "backup.same_disk" },
+            { "destination": "dst_00000004", "outcome": "ok", "bytes_added": 2 }
+        ] } });
+        let events = vec![
+            event(job(id, "running", None)),
+            event(job(id, "running", None)),
+            event(job(id, "running", Some("backup"))),
+            event(end.clone()),
+        ];
+        let fake = Fake::with(&[], vec![Script { events, end }]);
+        let mut after = fake.status.borrow().clone();
+        after["destinations"] = json!([
+            { "id": "dst_00000003", "label": "GREEN",
+              "last_run": { "message": "A backup can't live on the disk it protects" } },
+            { "id": "dst_00000004", "label": "RED" }
+        ]);
+        *fake.status_after_run.borrow_mut() = Some(after);
+        let running = |d: &str| json!({ "destination": d, "phase": "staging", "percent": null });
+        *fake.running.borrow_mut() = vec![running("dst_00000003"), running("dst_00000004")];
+        let (code, out, _) = run_with(&fake, None);
+        assert_eq!(code, 1, "{out}");
+        assert_eq!(
+            out,
+            "GREEN: Getting ready\nRED: Getting ready\nRED: Backing up files\n\
+             RED: Removing old backups\nGREEN: A backup can't live on the disk it protects\n\
+             Backed up to RED: 2 B added.\n"
         );
     }
 
