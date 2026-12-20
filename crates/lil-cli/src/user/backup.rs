@@ -66,6 +66,8 @@ pub const NO_CORE: &str =
 
 /// How long `run` waits for the job's next event before it looks at Ctrl+C again.
 const TICK: Duration = Duration::from_millis(200);
+/// The topic of `backup_changed` (Appendix L).
+const BACKUPS_TOPIC: &str = "backups";
 
 /// What asking the core came to.
 pub(crate) enum Asked {
@@ -206,9 +208,11 @@ pub(crate) trait Core {
     fn call(&self, tool: &str, args: Value) -> Result<Outcome<ToolOutput>, Exit>;
     /// Follows `job:<job_id>` from its first event.
     fn watch(&self, job_id: &str) -> Result<Box<dyn Watch + '_>, Exit>;
+    /// Follows `backups` from now on.
+    fn changes(&self) -> Result<Box<dyn Watch + '_>, Exit>;
 }
 
-/// The events of one job's topic.
+/// The events of one topic.
 pub(crate) trait Watch {
     /// The next event's data, waiting at most `within`.
     fn next(&mut self, within: Duration) -> Heard;
@@ -241,6 +245,14 @@ impl Core for Live {
         let events = self
             .0
             .subscribe(vec![topic.clone()], BTreeMap::from([(topic, 0)]))
+            .map_err(cannot_run)?;
+        Ok(Box::new(LiveWatch(events)))
+    }
+
+    fn changes(&self) -> Result<Box<dyn Watch + '_>, Exit> {
+        let events = self
+            .0
+            .subscribe(vec![BACKUPS_TOPIC.to_string()], BTreeMap::new())
             .map_err(cannot_run)?;
         Ok(Box::new(LiveWatch(events)))
     }
@@ -388,6 +400,12 @@ pub(crate) fn run_backups(
         if let Some(named) = destination {
             args["destination"] = json!(named);
         }
+        // Unnamed, a job that starts backs up every destination, each one's phases named only
+        // by `backup_changed`: heard from before the job starts.
+        let mut changes = match destination {
+            None => Some(core.changes()?),
+            Some(_) => None,
+        };
         let started = core.call("backup.run", args)?;
         let Some(job_id) = job_of(&started) else {
             say(err, &refusal(&started));
@@ -395,11 +413,19 @@ pub(crate) fn run_backups(
         };
         // A destination added since the status was read: its run is out. Named, its phases go
         // under its label, read again (its id when unlisted). Unnamed, the job backs up every
-        // destination: each phase goes under the destination `backup.status` says is running,
-        // and there is one outcome line for each destination it covered.
+        // destination: each phase goes under the destination its `backup_changed` names, and
+        // there is one outcome line for each destination it covered.
         let every = destination.is_none();
         let (id, label) = named_or_first(core, destination)?;
-        let job = follow(core, &job_id, &label, every, interrupted, out, err)?;
+        let job = follow(
+            core,
+            &job_id,
+            &label,
+            changes.as_deref_mut(),
+            interrupted,
+            out,
+            err,
+        )?;
         let parts = every_outcome(core, &job, &id, &label, every, out)?;
         if interrupted() {
             return Ok(EXIT_ERROR_RESULT);
@@ -414,7 +440,7 @@ pub(crate) fn run_backups(
         let started = core.call("backup.run", json!({ "destination": id }))?;
         let part = match job_of(&started) {
             Some(job_id) => {
-                let job = follow(core, &job_id, label, false, interrupted, out, err)?;
+                let job = follow(core, &job_id, label, None, interrupted, out, err)?;
                 ended(core, &job, id, label, out)?
             }
             None => {
@@ -472,15 +498,14 @@ fn job_of(started: &Outcome<ToolOutput>) -> Option<String> {
     }
 }
 
-/// Follows the job to its end, printing its phases under `label`, or, when `by_running`, under
-/// the label of the destination `backup.status` says is running, read for each event with a
-/// phase (no event names it), a line each time the label or the words change: the finished
-/// job.
+/// Follows the job to its end, printing its phases under `label`, or, given the `backups`
+/// topic's `changes`, the phases they name, under the destinations they name
+/// ([`say_changes`]): the finished job.
 fn follow(
     core: &dyn Core,
     job_id: &str,
     label: &str,
-    by_running: bool,
+    mut changes: Option<&mut (dyn Watch + '_)>,
     interrupted: &dyn Fn() -> bool,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -499,29 +524,25 @@ fn follow(
         Ok(())
     };
     {
-        let mut shown: Option<(String, &str)> = None;
+        let mut shown: Option<&str> = None;
+        let mut said = Said::default();
         let mut watch = core.watch(job_id)?;
         loop {
             cancel_on_ctrl_c(core)?;
+            if let Some(changes) = changes.as_deref_mut() {
+                say_changes(core, changes, &mut said, out)?;
+            }
             match watch.next(TICK) {
                 Heard::Event(data) => {
                     let Some(job) = summary_of(&data) else {
                         continue;
                     };
-                    if let Some(word) = phase_word(job) {
-                        // By running, the status is read for every event with a phase (the core
-                        // sends one on a change of phase or destination), so a destination that
-                        // starts on the words the last one ended on still gets its line.
-                        let label = if by_running {
-                            running_label(core, label)?
-                        } else {
-                            label.to_string()
-                        };
-                        let now = (label, word);
-                        if shown.as_ref() != Some(&now) {
-                            say(out, &format!("{}: {}", now.0, now.1));
-                            shown = Some(now);
-                        }
+                    if changes.is_none()
+                        && let Some(word) = phase_word(job)
+                        && shown != Some(word)
+                    {
+                        say(out, &format!("{label}: {word}"));
+                        shown = Some(word);
                     }
                     if is_final(job) {
                         break;
@@ -530,6 +551,10 @@ fn follow(
                 Heard::Quiet => {}
                 Heard::Lost => break,
             }
+        }
+        // Each change is sent before the job's end.
+        if let Some(changes) = changes {
+            say_changes(core, changes, &mut said, out)?;
         }
     }
     // The whole job, its result and error included.
@@ -568,15 +593,71 @@ fn is_final(job: &Value) -> bool {
 /// none yet (a run's first phase, staging, isn't always reported).
 fn phase_word(job: &Value) -> Option<&'static str> {
     match job["phase"].as_str() {
-        Some("staging") => Some("Getting ready"),
-        Some("backup") => Some("Backing up files"),
-        Some("second pass") => Some("Catching files that changed"),
-        Some("retention") => Some("Removing old backups"),
-        Some("check") => Some("Checking the backups"),
-        Some(_) => None,
+        Some(phase) => words_of(phase),
         None if job["status"] == "running" => Some("Getting ready"),
         None => None,
     }
+}
+
+/// The words of a phase key (Appendix L "Words").
+fn words_of(phase: &str) -> Option<&'static str> {
+    match phase {
+        "staging" => Some("Getting ready"),
+        "backup" => Some("Backing up files"),
+        "second pass" => Some("Catching files that changed"),
+        "retention" => Some("Removing old backups"),
+        "check" => Some("Checking the backups"),
+        _ => None,
+    }
+}
+
+/// What [`say_changes`] said: the labels it read, and the destination and words of its last
+/// line.
+#[derive(Default)]
+struct Said {
+    labels: BTreeMap<String, String>,
+    last: Option<(String, &'static str)>,
+}
+
+/// Prints the phases `changes` has heard so far, those of the `backup_changed` events that
+/// name a destination and a phase: each under that destination's label, read from
+/// `backup.status` once for each destination (its id when unlisted), a line each time the
+/// destination or the phase changes.
+fn say_changes(
+    core: &dyn Core,
+    changes: &mut dyn Watch,
+    said: &mut Said,
+    out: &mut dyn Write,
+) -> Result<(), Exit> {
+    while let Heard::Event(data) = changes.next(Duration::ZERO) {
+        let (Some(id), Some(words)) = (
+            data["destination"].as_str(),
+            data["phase"].as_str().and_then(words_of),
+        ) else {
+            continue;
+        };
+        if data["kind"] != "backup_changed"
+            || said
+                .last
+                .as_ref()
+                .is_some_and(|(d, w)| d == id && *w == words)
+        {
+            continue;
+        }
+        if !said.labels.contains_key(id) {
+            for d in listed(core)? {
+                said.labels
+                    .entry(text(&d["id"]).to_string())
+                    .or_insert_with(|| text(&d["label"]).to_string());
+            }
+            said.labels
+                .entry(id.to_string())
+                .or_insert_with(|| id.to_string());
+        }
+        say(out, &format!("{}: {words}", said.labels[id]));
+        said.last = Some((id.to_string(), words));
+    }
+    Ok(())
 }
 
 /// Prints how the finished `job` ended for `destination`.
@@ -678,28 +759,6 @@ fn label_of<'a>(listed: &'a [Value], id: &'a str) -> &'a str {
         .iter()
         .find(|d| d["id"] == id)
         .map_or(id, |d| text(&d["label"]))
-}
-
-/// The label of the destination `backup.status` says is running (its id when it isn't
-/// listed); `fallback` when none is running or the status can't be read.
-///
-/// It is the destination running when the status is read, not when the event was sent: no
-/// event `lil` receives names its destination, so this is inherent to a job of every
-/// destination. A phase of one destination handled late can show under the next, and a last
-/// event, sent when none runs any more, under `fallback`.
-fn running_label(core: &dyn Core, fallback: &str) -> Result<String, Exit> {
-    let Outcome::Ok(output) = core.call("backup.status", json!({}))? else {
-        return Ok(fallback.to_string());
-    };
-    let status = output.structured;
-    let Some(id) = status["running"]["destination"].as_str() else {
-        return Ok(fallback.to_string());
-    };
-    let listed = status["destinations"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    Ok(label_of(&listed, id).to_string())
 }
 
 /// Prints one result row's outcome for `destination` (Appendix L's lines).
@@ -1081,8 +1140,26 @@ mod tests {
         refuse_cancel: RefCell<Option<Outcome<ToolOutput>>>,
         /// The status once `backup.run` started a job (a destination added meanwhile).
         status_after_run: RefCell<Option<Value>>,
-        /// The status's `running` once the n-th event (from 1) was heard, the last one after.
-        running: RefCell<Vec<Value>>,
+        /// The `backups` topic's events, heard once `backup.run` was called.
+        changes: RefCell<VecDeque<Value>>,
+        /// Whether `backups` was followed before `backup.run` was called.
+        changes_first: Cell<bool>,
+    }
+
+    struct FakeChanges<'a>(&'a Fake);
+
+    impl Watch for FakeChanges<'_> {
+        fn next(&mut self, _within: Duration) -> Heard {
+            let ran = self.0.calls.borrow().iter().any(|(t, _)| t == "backup.run");
+            match self.0.changes.borrow_mut().pop_front() {
+                Some(data) if ran => Heard::Event(data),
+                Some(data) => {
+                    self.0.changes.borrow_mut().push_front(data);
+                    Heard::Quiet
+                }
+                None => Heard::Quiet,
+            }
+        }
     }
 
     struct FakeWatch<'a> {
@@ -1108,15 +1185,7 @@ mod tests {
                 .borrow_mut()
                 .push((tool.to_string(), args.clone()));
             Ok(match tool {
-                "backup.status" => {
-                    let mut status = self.status.borrow().clone();
-                    let running = self.running.borrow();
-                    if let Some(last) = running.len().checked_sub(1) {
-                        let at = self.heard.get().saturating_sub(1).min(last);
-                        status["running"] = running[at].clone();
-                    }
-                    ok(status)
-                }
+                "backup.status" => ok(self.status.borrow().clone()),
                 "backup.run" => {
                     let named = text(&args["destination"]).to_string();
                     let refused = self.refuse.borrow().iter().position(|(d, _)| *d == named);
@@ -1161,6 +1230,12 @@ mod tests {
                 heard: &self.heard,
             }))
         }
+
+        fn changes(&self) -> Result<Box<dyn Watch + '_>, Exit> {
+            let ran = self.calls.borrow().iter().any(|(t, _)| t == "backup.run");
+            self.changes_first.set(!ran);
+            Ok(Box::new(FakeChanges(self)))
+        }
     }
 
     impl Fake {
@@ -1199,6 +1274,22 @@ mod tests {
                 .get()
                 .is_some_and(|after| self.heard.get() >= after)
         }
+    }
+
+    /// A `backup_changed` about `destination` in `phase`.
+    fn change(destination: Option<&str>, phase: Option<&str>) -> Value {
+        json!({ "kind": "backup_changed", "state": "running", "line": "Backing up",
+                "destination": destination, "phase": phase })
+    }
+
+    /// `changes` of each destination in turn through `phases`, then the run's end.
+    fn changes(fake: &Fake, runs: &[(&str, &[&str])]) {
+        let mut all: VecDeque<Value> = runs
+            .iter()
+            .flat_map(|(d, phases)| phases.iter().map(|p| change(Some(d), Some(p))))
+            .collect();
+        all.push_back(change(None, None));
+        *fake.changes.borrow_mut() = all;
     }
 
     fn run_with(fake: &Fake, destination: Option<&str>) -> (i32, String, String) {
@@ -1281,11 +1372,16 @@ mod tests {
             let mut after = fake.status.borrow().clone();
             after["destinations"] = json!([{ "id": "dst_00000003", "label": "GREEN" }]);
             *fake.status_after_run.borrow_mut() = Some(after);
+            changes(&fake, &[("dst_00000003", &["staging", "backup"])]);
             if ctrl_c {
                 fake.interrupt_after.set(Some(3));
             }
             let (code, out, _) = run_with(&fake, None);
-            assert!(out.starts_with("GREEN: Getting ready\n"), "{out}");
+            assert!(fake.changes_first.get());
+            assert!(
+                out.starts_with("GREEN: Getting ready\nGREEN: Backing up files\n"),
+                "{out}"
+            );
             assert!(out.ends_with("Backed up to GREEN: 1 B added.\n"), "{out}");
             assert_eq!((code, fake.cancels()), if ctrl_c { (1, 1) } else { (0, 0) });
         }
@@ -1339,8 +1435,9 @@ mod tests {
         }
     }
 
-    /// Unnamed, a job of destinations added meanwhile shows each phase under the destination
-    /// `backup.status` says is running, as it moves from one to the next.
+    /// Unnamed, a job of destinations added meanwhile shows each phase under the destination its
+    /// `backup_changed` names, as it moves from one to the next; the job's own phases name none
+    /// and print nothing.
     #[test] // spec: OPS-078
     fn its_phases_go_under_the_destination_that_runs() {
         let id = "j_race";
@@ -1350,11 +1447,7 @@ mod tests {
             { "destination": "dst_00000003", "outcome": "ok", "bytes_added": 1 },
             { "destination": "dst_00000004", "outcome": "ok", "bytes_added": 2 }
         ] } });
-        let mut events = vec![phase(None)];
-        for _ in 0..2 {
-            events.extend(["backup", "second pass", "retention"].map(|p| phase(Some(p))));
-        }
-        events.push(event(end.clone()));
+        let events = vec![phase(None), phase(Some("check")), event(end.clone())];
         let fake = Fake::with(&[], vec![Script { events, end }]);
         let mut after = fake.status.borrow().clone();
         after["destinations"] = json!([
@@ -1362,17 +1455,45 @@ mod tests {
             { "id": "dst_00000004", "label": "RED" }
         ]);
         *fake.status_after_run.borrow_mut() = Some(after);
-        let running = |d: &str| json!({ "destination": d, "phase": "backup", "percent": null });
-        *fake.running.borrow_mut() = [3, 3, 3, 3, 4]
-            .map(|n| running(&format!("dst_0000000{n}")))
-            .to_vec();
+        let phases: &[&str] = &["staging", "backup", "second pass", "retention"];
+        changes(&fake, &[("dst_00000003", phases), ("dst_00000004", phases)]);
+        // A change with no phase, and one that repeats the last, print nothing.
+        fake.changes
+            .borrow_mut()
+            .insert(1, change(Some("dst_00000003"), None));
+        fake.changes
+            .borrow_mut()
+            .insert(2, change(Some("dst_00000003"), Some("staging")));
         let (code, out, _) = run_with(&fake, None);
         assert_eq!(code, 0, "{out}");
         assert_eq!(
             out,
             "GREEN: Getting ready\nGREEN: Backing up files\nGREEN: Catching files that changed\n\
-             GREEN: Removing old backups\nRED: Backing up files\nRED: Catching files that changed\n\
-             RED: Removing old backups\nBacked up to GREEN: 1 B added.\nBacked up to RED: 2 B added.\n"
+             GREEN: Removing old backups\nRED: Getting ready\nRED: Backing up files\n\
+             RED: Catching files that changed\nRED: Removing old backups\n\
+             Backed up to GREEN: 1 B added.\nBacked up to RED: 2 B added.\n"
+        );
+    }
+
+    /// Unnamed, a destination `backup.status` doesn't list (removed meanwhile) has its phases
+    /// under its id.
+    #[test] // spec: OPS-078
+    fn an_unlisted_destination_goes_under_its_id() {
+        let fake = Fake::with(&[], vec![backed_up("dst_00000003", "ok", 1, 0)]);
+        let mut after = fake.status.borrow().clone();
+        after["destinations"] = json!([{ "id": "dst_00000003", "label": "GREEN" }]);
+        *fake.status_after_run.borrow_mut() = Some(after);
+        changes(
+            &fake,
+            &[
+                ("dst_00000003", &["staging"]),
+                ("dst_00000009", &["staging"]),
+            ],
+        );
+        let (_, out, _) = run_with(&fake, None);
+        assert!(
+            out.starts_with("GREEN: Getting ready\ndst_00000009: Getting ready\n"),
+            "{out}"
         );
     }
 
@@ -1400,8 +1521,13 @@ mod tests {
             { "id": "dst_00000004", "label": "RED" }
         ]);
         *fake.status_after_run.borrow_mut() = Some(after);
-        let running = |d: &str| json!({ "destination": d, "phase": "staging", "percent": null });
-        *fake.running.borrow_mut() = vec![running("dst_00000003"), running("dst_00000004")];
+        changes(
+            &fake,
+            &[
+                ("dst_00000003", &["staging"]),
+                ("dst_00000004", &["staging", "backup", "retention"]),
+            ],
+        );
         let (code, out, _) = run_with(&fake, None);
         assert_eq!(code, 1, "{out}");
         assert_eq!(
@@ -1433,11 +1559,19 @@ mod tests {
             { "id": "dst_00000005", "label": "BLUE", "last_run": last_run("2026-12-19T23:59:59Z", "An old run.") }
         ]);
         *fake.status_after_run.borrow_mut() = Some(after);
+        changes(
+            &fake,
+            &[
+                ("dst_00000003", &["staging"]),
+                ("dst_00000004", &["staging"]),
+            ],
+        );
         let (code, out, _) = run_with(&fake, None);
         assert_eq!(code, 1, "{out}");
         assert_eq!(
             out,
-            "GREEN: Getting ready\nGREEN: GREEN's message.\nRED: RED's message.\n"
+            "GREEN: Getting ready\nRED: Getting ready\nGREEN: GREEN's message.\n\
+             RED: RED's message.\n"
         );
     }
 

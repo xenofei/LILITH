@@ -43,9 +43,12 @@
 //! destination and takes its password, so one password still covers every repository, and
 //! only the first gives a recovery sheet. A `backup.list` while a run is out is `backup.busy`.
 //!
-//! **Events** on `backups`: `backup_changed {kind, state, line}` after a destination is added or
-//! removed, and when a run starts, changes phase or destination, and ends. Its snapshot is the
-//! status as an agent gets it (no paths). No event holds a path, the password or the sheet.
+//! **Events** on `backups`: `backup_changed {kind, state, line, destination, phase}` after a
+//! destination is added or removed, and when a run starts, changes phase or destination, and
+//! ends. `destination` is the id of the one destination it is about (null at the end of a run
+//! of several), `phase` the phase the run is in for it (staging as a run starts; null after an
+//! add or remove and as a run ends). Its snapshot is the status as an agent gets it (no paths). No event
+//! holds a path, a label, the password or the sheet.
 
 use std::fmt;
 use std::path::Path;
@@ -181,6 +184,14 @@ pub struct BackupParts {
 /// `cli` (Appendix L).
 fn is_owner(caller: &CallerKind) -> bool {
     matches!(caller, CallerKind::Ui(_) | CallerKind::Cli)
+}
+
+/// The one destination of a run's `destinations`; none for a run of several.
+fn only(destinations: &[String]) -> Option<&str> {
+    match destinations {
+        [one] => Some(one),
+        _ => None,
+    }
 }
 
 fn owner_only(caller: &CallerKind, trace_id: &str) -> Result<(), ErrorBody> {
@@ -484,13 +495,20 @@ impl Backups {
         Ok(status::status(&known, running.as_ref(), self.now(), paths))
     }
 
-    /// `backup_changed` on `backups`, with the status as an agent gets it.
-    async fn changed(&self) {
+    /// `backup_changed` on `backups`, with the status as an agent gets it: about `destination`
+    /// (an id, never a label or path), in `phase` when a run reports one for it.
+    async fn changed(&self, destination: Option<&str>, phase: Option<Phase>) {
         match self.status(false, "").await {
             Ok(s) => {
                 self.events.publish(
                     TOPIC,
-                    json!({"kind": "backup_changed", "state": s.state, "line": s.line}),
+                    json!({
+                        "kind": "backup_changed",
+                        "state": s.state,
+                        "line": s.line,
+                        "destination": destination,
+                        "phase": phase.map(Phase::as_str),
+                    }),
                 );
             }
             Err(e) => {
@@ -799,7 +817,10 @@ impl Backups {
         };
         ctx.workspace()?;
         let token = self.reserve(&destinations[0], trace)?;
-        self.changed().await;
+        // The run starts as the status says: getting the first destination ready.
+        self.changed(Some(&destinations[0]), Some(Phase::Staging))
+            .await;
+        let about = only(&destinations).map(str::to_string);
         let spec = JobSpec {
             kind: RUN_KIND,
             lane: Lane::Cpu,
@@ -828,7 +849,7 @@ impl Backups {
             }
             Err(e) => {
                 if self.release(token) {
-                    self.changed().await;
+                    self.changed(about.as_deref(), None).await;
                 }
                 Err(e)
             }
@@ -860,7 +881,7 @@ impl Backups {
         let ended = self.each_destination(job, &args, &workspace, &guard).await;
         drop(guard);
         self.release(args.token);
-        self.changed().await;
+        self.changed(only(&args.destinations), None).await;
         let results = match ended {
             Ok(results) => results,
             Err(Cancelled) => return Err(JobFailure::Final(cancelled_error(trace))),
@@ -953,7 +974,7 @@ impl Backups {
     ) {
         if self.moved(token, destination, phase, percent) {
             job.set_phase(phase.as_str());
-            self.changed().await;
+            self.changed(Some(destination), Some(phase)).await;
         }
         if let Some(p) = percent {
             job.progress(u64::from(p), 100, None);
@@ -1160,7 +1181,7 @@ impl Backups {
         } else {
             drop(changing);
         }
-        self.changed().await;
+        self.changed(Some(&id), None).await;
         let summary = format!("Added {} as a backup drive.", record.label);
         Ok((
             AddResult {
@@ -1210,8 +1231,9 @@ impl Backups {
         self.undo(&unsaved.root, Some(&unsaved.repo_id), id, unsaved.existed)
             .await;
         let label = unsaved.label.clone();
+        let id = id.to_string();
         drop(unsaved);
-        self.changed().await;
+        self.changed(Some(&id), None).await;
         Some(Outcome::Error {
             error: ErrorBody::new(
                 &codes::STATE_UNAVAILABLE,
@@ -1424,7 +1446,7 @@ impl Backups {
         }
         drop(guard);
         tracing::info!(destination = %record.id, "a backup drive was removed; its backups stay on it");
-        self.changed().await;
+        self.changed(Some(&record.id), None).await;
         let summary = format!(
             "{} is no longer a backup drive; its backups stay on it.",
             record.label
@@ -1568,7 +1590,7 @@ impl JobCompletion for RunJob {
                 return;
             };
             if self.0.release(args.token) {
-                self.0.changed().await;
+                self.0.changed(only(&args.destinations), None).await;
             }
         })
     }

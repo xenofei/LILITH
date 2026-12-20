@@ -946,6 +946,92 @@ fn a_run_is_a_job_and_the_status_follows_it() {
     fx.stop();
 }
 
+/// `backup_changed` names the destination each change is about, by id, and the phase a run is
+/// in for it: a run of two destinations starts on the first's staging, moves to the second's,
+/// and ends about neither. No payload holds a label or a path.
+#[test] // spec: OPS-078, ARCH-032
+fn each_change_names_its_destination_and_phase() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let mut seen = Vec::new();
+    let first = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let added = next_change(&mut app, &mut seen);
+    assert_eq!(added["destination"], first.as_str(), "{added}");
+    assert_eq!(added["phase"], Value::Null, "{added}");
+    let (second, _) = approved(
+        &mut app,
+        "backup.destination_add",
+        json!({"kind": "drive", "volume_guid": GUID2}),
+    );
+    assert_eq!(second["status"], "ok", "{second}");
+    let second = second["structured"]["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        next_change(&mut app, &mut seen)["destination"],
+        second.as_str()
+    );
+
+    let job = run_backup(&mut app);
+    assert_eq!(job["status"], "succeeded", "{job}");
+    let mut changes = vec![next_change(&mut app, &mut seen)];
+    while changes.last().unwrap()["state"] == "running" {
+        changes.push(next_change(&mut app, &mut seen));
+    }
+    let about: Vec<(Value, Value)> = changes
+        .iter()
+        .map(|c| (c["destination"].clone(), c["phase"].clone()))
+        .collect();
+    assert_eq!(about[0], (json!(first), json!("staging")), "{about:?}");
+    let at_second = about
+        .iter()
+        .position(|a| *a == (json!(second), json!("staging")))
+        .unwrap_or_else(|| panic!("the second destination's staging: {about:?}"));
+    assert!(
+        about[1..at_second]
+            .iter()
+            .all(|(d, p)| *d == json!(first) && p.is_string()),
+        "{about:?}"
+    );
+    assert!(
+        about[at_second..about.len() - 1]
+            .iter()
+            .all(|(d, p)| *d == json!(second) && p.is_string()),
+        "{about:?}"
+    );
+    assert_eq!(
+        about.last().unwrap(),
+        &(Value::Null, Value::Null),
+        "{about:?}"
+    );
+    let roots = [&fx.drive.root, &fx.drive.root2].map(|r| r.display().to_string());
+    for change in &changes {
+        let keys: Vec<&str> = change
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys.len(),
+            5,
+            "kind, state, line, destination, phase: {change}"
+        );
+        for value in change.as_object().unwrap().values() {
+            let text = value.as_str().unwrap_or_default();
+            for word in ["BLUE", "RED", roots[0].as_str(), roots[1].as_str()] {
+                assert!(!text.contains(word), "{word} in {change}");
+            }
+        }
+    }
+    drop(app);
+    fx.stop();
+}
+
 /// `backup.list` reads the drive's backups, newest first, the workspace from its tag.
 #[test] // spec: OPS-078
 fn the_list_is_newest_first() {

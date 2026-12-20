@@ -875,9 +875,11 @@ function backupStatus(state, line, destinations, running) {
     return tool({state: state, line: line, destinations: destinations || [], running: running || null})
 }
 
-// The `backups` topic's `backup_changed` (backup_tools.rs Backups::changed).
-function backupChanged(state, line) {
-    return {kind: "backup_changed", state: state, line: line}
+// The `backups` topic's `backup_changed` (backup_tools.rs Backups::changed): `destination` an
+// id or null, `phase` a phase key or null.
+function backupChanged(state, line, destination, phase) {
+    return {kind: "backup_changed", state: state, line: line,
+            destination: destination || null, phase: phase || null}
 }
 
 // A destination's record as `backup.destinations` and `backup.destination_add` give it
