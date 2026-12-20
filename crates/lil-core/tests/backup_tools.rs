@@ -1840,27 +1840,42 @@ fn a_run_that_fails_at_once_is_announced_before_its_end() {
         .to_string();
     next_change(&mut app, &mut seen);
     fx.drive.mounted.store(false, Ordering::SeqCst);
-    // The call waits, after it submitted the job, until the job has listed the volumes and
-    // sent its end (which lists them again for the status): its own announcement comes late.
-    let base = fx.drive.volume_calls.load(Ordering::SeqCst);
-    let calls = fx.drive.volume_calls.clone();
-    let (asked, ended) = (std::time::Instant::now(), Mutex::new(None));
-    fx.fp.on(
-        "backup.run_submitted",
-        Box::new(move || {
-            let now = std::time::Instant::now();
-            let mut ended = ended.lock().unwrap();
-            if ended.is_none() && calls.load(Ordering::SeqCst) >= base + 2 {
-                *ended = Some(now);
+    // The call waits, after it submitted the job, until another app has heard the job's end:
+    // its own announcement comes late.
+    let ended = Arc::new(AtomicBool::new(false));
+    let mut watcher = fx.app();
+    let watching = {
+        let ended = ended.clone();
+        std::thread::spawn(move || {
+            let mut heard = Vec::new();
+            loop {
+                let change = next_change(&mut watcher, &mut heard);
+                if change["job"].is_string() && change["phase"].is_null() {
+                    ended.store(true, Ordering::SeqCst);
+                    return watcher;
+                }
             }
-            match *ended {
-                _ if now > asked + DEADLINE => Ok(()),
-                Some(at) if now > at + Duration::from_millis(300) => Ok(()),
-                _ => Err(std::io::Error::other("the test holds the call")),
-            }
-        }),
-    );
+        })
+    };
+    {
+        let ended = ended.clone();
+        fx.fp.on(
+            "backup.run_submitted",
+            Box::new(move || {
+                if ended.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("the test holds the call"))
+                }
+            }),
+        );
+    }
     let job = run_backup(&mut app);
+    assert!(
+        ended.load(Ordering::SeqCst),
+        "the call was held until the end was heard"
+    );
+    drop(watching.join().unwrap());
     assert_eq!(job["status"], "failed", "{job}");
     let job_id = job["job_id"].as_str().unwrap().to_string();
     let mut changes = vec![next_change(&mut app, &mut seen)];
@@ -1887,6 +1902,8 @@ fn a_run_that_fails_at_once_is_announced_before_its_end() {
         &(json!(dst), Value::Null, json!(job_id)),
         "{about:?}"
     );
+    assert_eq!(changes.first().unwrap()["state"], "running", "{changes:?}");
+    assert_eq!(changes.last().unwrap()["state"], "failed", "{changes:?}");
     drop(app);
     fx.stop();
 }
@@ -1983,10 +2000,19 @@ fn a_run_is_answered_while_an_earlier_change_waits_to_be_sent() {
         app
     });
     let submitted = heard.recv_timeout(DEADLINE);
-    drive.hold.release();
+    if submitted.is_err() {
+        drive.hold.release();
+    }
     let submitted = submitted.expect("backup.run answers while a change waits to be sent");
     assert_eq!(submitted["status"], "ok", "{submitted}");
     let mut app = running.join().unwrap();
+    // The run has ended (its drive is gone) while its changes wait behind the add's: they are
+    // sent with the run as it was when they were queued.
+    wait_until("the run has ended", || {
+        let now = status(&mut app);
+        now["state"] == "failed" && now["running"].is_null()
+    });
+    drive.hold.release();
     let (added, _cli) = added.join().unwrap();
     assert_eq!(added["status"], "ok", "{added}");
     let job_id = submitted["structured"]["job"]["job_id"]
@@ -2001,12 +2027,21 @@ fn a_run_is_answered_while_an_earlier_change_waits_to_be_sent() {
     {
         changes.push(next_change(&mut app, &mut seen));
     }
-    let of_run: Vec<Value> = changes
+    let of_run: Vec<(Value, Value)> = changes
         .iter()
         .filter(|c| c["job"] == job_id.as_str())
-        .map(|c| c["phase"].clone())
+        .map(|c| (c["state"].clone(), c["phase"].clone()))
         .collect();
-    assert_eq!(of_run.first().unwrap(), "staging", "{changes:?}");
+    assert_eq!(
+        of_run.first().unwrap(),
+        &(json!("running"), json!("staging")),
+        "the announcement: {changes:?}"
+    );
+    assert_eq!(
+        of_run.last().unwrap(),
+        &(json!("failed"), Value::Null),
+        "the end: {changes:?}"
+    );
     drop(app);
     fx.stop();
 }

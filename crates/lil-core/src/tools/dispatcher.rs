@@ -1247,6 +1247,15 @@ impl Inner {
                     origin.tool
                 ))
             })?;
+        // A tool whose `finished` hook settles each call's answer isn't run again here: the
+        // retry has no call of the tool's own for the hook to settle, so what the tool held
+        // for it would be undone (registry, `ToolMeta::finished`).
+        if self.reg.meta(&origin.tool).finished.is_some() {
+            return Err(not_retryable(format!(
+                "Job {id} can't be retried: call {} again instead.",
+                origin.tool
+            )));
+        }
         tool.validate(&origin.arguments).map_err(|why| {
             not_retryable(format!(
                 "Job {id}'s arguments no longer fit {}: {why}",
@@ -1547,9 +1556,6 @@ impl DbHandle {
     }
 }
 
-/// A `running` idempotency row this call owns. [`Claim::finish`] ends it; a claim dropped
-/// without finishing releases the row in a task of its own, which stays in flight until the
-/// release is done.
 /// A call between its row's finish and its tool's `finished` hook ([`CallHold`]): dropped
 /// unsettled after the tool held something, it releases the call's idempotency row.
 struct Unsettled {
@@ -1591,6 +1597,9 @@ impl Drop for Unsettled {
     }
 }
 
+/// A `running` idempotency row this call owns. [`Claim::finish`] ends it; a claim dropped
+/// without finishing releases the row in a task of its own, which stays in flight until the
+/// release is done.
 struct Claim {
     db: DbHandle,
     scope: String,

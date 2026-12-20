@@ -64,7 +64,8 @@ pub const NAMES: &[&str] = &[
     "tools.before_finished",
     "tools.result_too_large",
     // Plan 6c: in `backup.run`, after its job was submitted and before the call announces it:
-    // the call waits while it errs (a test holds it here until the job has ended).
+    // the call waits while it errs, a minute at most (a test holds it here until the job has
+    // ended).
     "backup.run_submitted",
     // After `collection.delete` put the deleted entry in the trash, before the YAML edit takes
     // it out of `registry/collections.yaml` (plan 4b, Task 9; CORE-155).

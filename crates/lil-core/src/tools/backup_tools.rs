@@ -60,10 +60,13 @@
 //! `line` can name a destination by its label (a drive unseen, a failed run).
 //!
 //! **Sending the changes.** They are queued, in the order made, and one task sends them one at
-//! a time, each with the status as it is when sent. That status reads the suite `state.db`,
-//! which a run's stage parks for its pause: only that task waits on it for a change, never a
-//! run (which queues its phases and goes on) nor `backup.run` (which queues its announcement).
-//! An add, a remove and a run's end wait until their change is sent, so it comes before their
+//! a time. Each keeps the run that was out when it was queued: a run's changes, its
+//! announcement included, are `running` with their phase even when the run ended before they
+//! were sent, and only its end, queued once the run let go, has the state the run left. With
+//! no run out, the state is read when the change is sent, from the suite `state.db`, which a
+//! run's stage parks for its pause: only that task waits on it for a change, never a run
+//! (which queues its phases and goes on) nor `backup.run` (which queues its announcement). An
+//! add, a remove and a run's end wait until their change is sent, so it comes before their
 //! answer or the job's end.
 
 use std::fmt;
@@ -134,6 +137,9 @@ fn new_token() -> u64 {
 /// tells calls apart.
 type CallKey = (String, String);
 
+/// The longest the fail point `backup.run_submitted` holds a `backup.run` call.
+const SUBMITTED_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// An add that made the password, from its body to its [`Backups::finish_add`], in its call's
 /// hold ([`CallHold`](crate::tools::CallHold)). Dropped unsettled (the call ended before its
 /// hook: a panic, a dropped future), it undoes the add, and lets `changing` go only once that
@@ -187,6 +193,9 @@ struct Change {
     destination: Option<String>,
     phase: Option<Phase>,
     job: Option<String>,
+    /// The run that was out when it was queued, if any: the change's state and line are of
+    /// then, not of when it is sent.
+    running: Option<Running>,
     /// Told once it is sent.
     sent: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -578,18 +587,20 @@ impl Backups {
     /// Sent before this returns, after every change queued before it.
     async fn changed(&self, destination: Option<&str>, phase: Option<Phase>, job: Option<&str>) {
         let (sent, heard) = tokio::sync::oneshot::channel();
-        self.queue_change(destination, phase, job, Some(sent));
+        let running = self.slot().as_ref().map(|s| s.running.clone());
+        self.queue_change(destination, phase, job, running, Some(sent));
         // A sender gone (the core stopping) tells nothing more: nothing to wait for.
         let _ = heard.await;
     }
 
-    /// Queues a `backup_changed` for the task that sends them, in the order queued (module
-    /// docs, "Sending the changes"). Never waits.
+    /// Queues a `backup_changed` for the task that sends them, in the order queued, with
+    /// `running`, the run out now (module docs, "Sending the changes"). Never waits.
     fn queue_change(
         &self,
         destination: Option<&str>,
         phase: Option<Phase>,
         job: Option<&str>,
+        running: Option<Running>,
         sent: Option<tokio::sync::oneshot::Sender<()>>,
     ) {
         let queue = self.changes.get_or_init(|| {
@@ -601,7 +612,12 @@ impl Backups {
                         break;
                     };
                     backups
-                        .send_changed(c.destination.as_deref(), c.phase, c.job.as_deref())
+                        .send_changed(
+                            c.destination.as_deref(),
+                            c.phase,
+                            c.job.as_deref(),
+                            c.running.as_ref(),
+                        )
                         .await;
                     drop(backups);
                     if let Some(sent) = c.sent {
@@ -615,6 +631,7 @@ impl Backups {
             destination: destination.map(str::to_string),
             phase,
             job: job.map(str::to_string),
+            running,
             sent,
         });
     }
@@ -638,8 +655,14 @@ impl Backups {
             return;
         };
         s.job = Some(job.to_string());
-        let first = s.first.clone();
-        self.queue_change(Some(&first), Some(Phase::Staging), Some(job), None);
+        let (first, running) = (s.first.clone(), s.running.clone());
+        self.queue_change(
+            Some(&first),
+            Some(Phase::Staging),
+            Some(job),
+            Some(running),
+            None,
+        );
     }
 
     /// Makes and publishes one `backup_changed`: the sending task's.
@@ -648,9 +671,11 @@ impl Backups {
         destination: Option<&str>,
         phase: Option<Phase>,
         job: Option<&str>,
+        running: Option<&Running>,
     ) {
-        match self.status(false, "").await {
-            Ok(s) => {
+        match self.known("").await {
+            Ok(known) => {
+                let s = status::status(&known, running, self.now(), false);
                 self.events.publish(
                     TOPIC,
                     json!({
@@ -1003,10 +1028,14 @@ impl Backups {
         match ctx.jobs.submit(&ctx.job_caller(), spec).await {
             Ok(job) => {
                 // A test may hold the call here, after its job started: it waits while the
-                // fail point errs.
-                while self.fp.hit("backup.run_submitted").is_err() {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
+                // fail point errs, for at most `SUBMITTED_HOLD`, then goes on (an armed action
+                // that always errs never stalls the call).
+                let _ = tokio::time::timeout(SUBMITTED_HOLD, async {
+                    while self.fp.hit("backup.run_submitted").is_err() {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
                 self.announce(token, &job.job_id);
                 let summary = format!("backup job {} is {}", job.job_id, job.status.wire());
                 Ok((RunSubmitted { job }, summary))
@@ -1144,10 +1173,18 @@ impl Backups {
     ) {
         let moved = {
             let mut slot = self.slot();
+            // Announced first, with the run as it was before this report.
+            self.announce_in(&mut slot, token, job.id.as_str());
             let moved = Self::moved_in(&mut slot, token, destination, phase, percent);
             if moved {
-                self.announce_in(&mut slot, token, job.id.as_str());
-                self.queue_change(Some(destination), Some(phase), Some(job.id.as_str()), None);
+                let running = slot.as_ref().map(|s| s.running.clone());
+                self.queue_change(
+                    Some(destination),
+                    Some(phase),
+                    Some(job.id.as_str()),
+                    running,
+                    None,
+                );
             }
             moved
         };

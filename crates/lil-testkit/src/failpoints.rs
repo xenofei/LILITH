@@ -37,6 +37,11 @@ pub const NAMES: &[&str] = &[
     "workspace.after_create",
     // Plan 4b, Task 11: after `asset.trash` moved the asset folder, before the index hears.
     "store.after_asset_trash",
+    // Plan 6c: in the dispatcher, before a tool's `finished` hook, and at the line cap (an
+    // error makes an `ok` too large to send); in `backup.run`, after its job was submitted.
+    "tools.before_finished",
+    "tools.result_too_large",
+    "backup.run_submitted",
     // Plan 4b, Task 9: after `collection.delete` put the entry in the trash, before the YAML edit.
     "collections.after_payload",
     // Plan 4b, Task 18: after the inbox copied a file into `inbox/<import_id>/`, before its
@@ -99,7 +104,7 @@ mod tests {
             "store.between_renames=abort,watch.start=unsupported,store.write_temp=disk_full"
         );
         // Every name and action of the closed lists is accepted.
-        assert_eq!((NAMES.len(), ACTIONS.len()), (31, 5));
+        assert_eq!((NAMES.len(), ACTIONS.len()), (34, 5));
         for name in NAMES {
             for action in ACTIONS {
                 assert_eq!(spec(&[(name, action)]), format!("{name}={action}"));

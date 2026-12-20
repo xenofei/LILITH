@@ -505,7 +505,9 @@ pub struct ToolMeta {
     /// workspace, a key already running, or a replay of a stored outcome). Its `Some`
     /// replaces the answer; when the row couldn't be finished, the dispatcher then releases
     /// it, so a retry with the same key runs as a new call. `backup.destination_add` undoes
-    /// an add whose recovery sheet would otherwise never be seen (Appendix L).
+    /// an add whose recovery sheet would otherwise never be seen (Appendix L). `job.retry`
+    /// refuses a job such a tool made (`job.not_retryable`): the retry is not a call of the
+    /// tool's own, so the hook couldn't settle it.
     pub finished: Option<FinishedFn>,
 }
 
