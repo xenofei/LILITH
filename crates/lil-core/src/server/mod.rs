@@ -1005,9 +1005,9 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     }
     let router: Arc<dyn Router> = Arc::new(router);
     // A new backup drive whose recovery sheet an earlier core never knew to reach the app that
-    // asked is undone before any call can list it or back up to it (Appendix L "The recovery
-    // sheet").
-    backups.undo_unseen(&hub).await;
+    // asked is hidden before any call can list it or back up to it, and undone once the core
+    // serves, as restic's password command asks it (Appendix L "The recovery sheet").
+    let unseen = backups.hide_unseen(&hub).await;
     let stats = Arc::new(ServerStats::default());
     let stop = CancellationToken::new();
     let serving = tokio::spawn(serve_with(
@@ -1017,6 +1017,10 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         stop.clone(),
         cfg.pipe_instance_fault.clone(),
     ));
+    if !unseen.is_empty() {
+        let backups = backups.clone();
+        tokio::spawn(async move { backups.undo_unseen(unseen).await });
+    }
 
     if let Some(ws) = hub.default_ref() {
         let (hub, jobs, telemetry) = (hub.clone(), jobs.clone(), telemetry.clone());
