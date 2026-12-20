@@ -1714,8 +1714,31 @@ fn sleeps() -> Arc<dyn lil_core::tools::Tool> {
     )
 }
 
+/// Makes the call `params`, during which the fake clock moves on by `by`. A call opens its span
+/// at its start, before its first await, and runs its pipeline in a task of its own, which a
+/// current-thread test runtime doesn't run until the test awaits. So after one poll the span
+/// is open and nothing has run in it, and the advance falls inside the span alone, however
+/// slow the machine is.
+async fn call_lasting(
+    d: &lil_core::tools::Dispatcher,
+    params: lil_protocol::ToolCallParams,
+    clock: &FakeClock,
+    by: Duration,
+) -> lil_protocol::Outcome<lil_protocol::ToolOutput> {
+    use std::task::Poll;
+    let mut call = std::pin::pin!(d.call(direct_session(None), params));
+    let first = std::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+    assert!(
+        first.is_pending(),
+        "the call ended before it was polled again"
+    );
+    clock.advance(by);
+    call.await
+}
+
 /// `job.wait` waits by design: past the 5 s budget of a tool call it publishes no
-/// `slow_operation`, where a call that doesn't wait by design does.
+/// `slow_operation`, where a call that doesn't wait by design does. Only the fake clock
+/// decides how long a call took ([`call_lasting`]).
 #[tokio::test] // spec: QA-107
 async fn a_job_wait_past_the_budget_publishes_no_slow_operation() {
     use lil_core::tools::{TestGates, TestJobHandler};
@@ -1734,16 +1757,9 @@ async fn a_job_wait_past_the_budget_publishes_no_slow_operation() {
     let watchdog = tokio::spawn(lil_core::events::span::watch_span_budgets(
         d.events().clone(),
     ));
-    // The fake clock runs a second every 50 ms, so each 2 s call below takes 40 s on it.
-    let ticking = tokio::spawn({
-        let clock = clock.clone();
-        async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                clock.advance(Duration::from_secs(1));
-            }
-        }
-    });
+    // Each long call below takes 40 s on the fake clock, well past the 5 s budget; every
+    // other call takes none.
+    let long = Duration::from_secs(40);
     let made = d
         .call(
             direct_session(None),
@@ -1755,23 +1771,25 @@ async fn a_job_wait_past_the_budget_publishes_no_slow_operation() {
         )
         .await;
     let id = ok_of(&made)["job"]["job_id"].as_str().unwrap().to_string();
-    let waited = d
-        .call(
-            direct_session(None),
-            call_params("job.wait", json!({"job_id": id, "timeout_s": 2}), None),
-        )
-        .await;
+    let waited = call_lasting(
+        &d,
+        call_params("job.wait", json!({"job_id": id, "timeout_s": 1}), None),
+        &clock,
+        long,
+    )
+    .await;
     assert_eq!(ok_of(&waited)["done"], false, "the gated job still runs");
     let before = before_a_marker(&d, &mut feed).await;
     assert!(before.is_empty(), "job.wait has no budget: {before:?}");
 
     // The control: a call that doesn't wait by design, as long, reports once.
-    let slept = d
-        .call(
-            direct_session(None),
-            call_params("rec.sleep", json!({"secs": 2}), None),
-        )
-        .await;
+    let slept = call_lasting(
+        &d,
+        call_params("rec.sleep", json!({"secs": 0}), None),
+        &clock,
+        long,
+    )
+    .await;
     ok_of(&slept);
     let (data, span) = next_diagnostic(&mut feed).await;
     assert_eq!(data["kind"], "slow_operation", "{data}");
@@ -1782,7 +1800,6 @@ async fn a_job_wait_past_the_budget_publishes_no_slow_operation() {
     );
     let before = before_a_marker(&d, &mut feed).await;
     assert!(before.is_empty(), "once: {before:?}");
-    ticking.abort();
     watchdog.abort();
     let cancelled = d
         .call(
