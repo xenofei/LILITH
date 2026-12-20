@@ -41,6 +41,18 @@ use crate::bins::ensure_built;
 use crate::core::DrainCounts;
 use crate::gitops::LEAKY_GIT_VARS;
 
+/// A core's restic on a test channel (`lil_core::config::ENV_TEST_RESTIC_EXE`).
+const ENV_TEST_RESTIC_EXE: &str = "LIL_TEST_RESTIC_EXE";
+/// The SHA-256 a test core checks its restic against (`lil_core::config::ENV_TEST_RESTIC_PIN`).
+const ENV_TEST_RESTIC_PIN: &str = "LIL_TEST_RESTIC_PIN";
+
+/// The stand-in restic's SHA-256, lowercase hex, read once.
+fn stand_in_restic_sha256() -> String {
+    static SHA: OnceLock<String> = OnceLock::new();
+    SHA.get_or_init(|| crate::files::sha256_file(&ensure_built().test_restic))
+        .clone()
+}
+
 /// An isolated `Env`: channel `Test(<8 lowercase hex>)`, roots under a fresh temporary
 /// directory that is deleted on drop.
 pub struct TestEnv {
@@ -143,8 +155,11 @@ impl TestEnv {
     /// The variables that put a child process on this test channel: `LIL_CHANNEL=test-<id>`,
     /// `LIL_TEST_ROOT=<root>` and `LIL_TEST_PARENT_PID=<this process>`, then
     /// [`TestEnv::git_env`], so every `lil` and core a test starts, and every `git` they run,
-    /// is isolated from the system and user git config (QA-038). The same type as
-    /// `SpawnRequest::extra_env`.
+    /// is isolated from the system and user git config (QA-038). Before the git isolation, a
+    /// core's restic is the stand-in (`LIL_TEST_RESTIC_EXE`), pinned to its own SHA-256
+    /// (`LIL_TEST_RESTIC_PIN`), so no test core runs a real restic (OPS-090) and `lil doctor`'s
+    /// tool check passes where no restic was fetched; a test that wants otherwise sets them
+    /// again after these. The same type as `SpawnRequest::extra_env`.
     pub fn child_env(&self) -> Vec<(OsString, OsString)> {
         let mut vars = vec![
             (
@@ -162,6 +177,14 @@ impl TestEnv {
             // Tests answer `lil doctor` through a pipe (a person's `lil doctor` takes answers
             // only from a terminal).
             (OsString::from(ENV_TEST_DOCTOR_STDIN), OsString::from("1")),
+            (
+                OsString::from(ENV_TEST_RESTIC_EXE),
+                ensure_built().test_restic.as_os_str().to_owned(),
+            ),
+            (
+                OsString::from(ENV_TEST_RESTIC_PIN),
+                OsString::from(stand_in_restic_sha256()),
+            ),
         ];
         vars.extend(self.git_env());
         vars
@@ -1208,10 +1231,18 @@ mod tests {
             OsString::from(std::process::id().to_string())
         );
         assert_eq!(get("LIL_TEST_DOCTOR_STDIN"), OsString::from("1"));
-        // The three channel variables and the doctor's test override come first; the git
-        // isolation follows them.
-        assert_eq!(vars.len(), 4 + t.git_env().len(), "{vars:?}");
-        assert_eq!(&vars[4..], t.git_env().as_slice(), "{vars:?}");
+        assert_eq!(
+            get("LIL_TEST_RESTIC_EXE"),
+            ensure_built().test_restic.as_os_str()
+        );
+        assert_eq!(
+            get("LIL_TEST_RESTIC_PIN"),
+            OsString::from(crate::files::sha256_file(&ensure_built().test_restic))
+        );
+        // The three channel variables, the doctor's test override and the stand-in restic
+        // come first; the git isolation follows them.
+        assert_eq!(vars.len(), 6 + t.git_env().len(), "{vars:?}");
+        assert_eq!(&vars[6..], t.git_env().as_slice(), "{vars:?}");
 
         // A child given these variables resolves the same isolated folders.
         let child = Env::from_vars("dev", &|name| {

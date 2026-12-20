@@ -5,6 +5,7 @@
 //!
 //! - [`drive`]: finding a drive destination by identity (volume GUID and marker file, never a
 //!   drive letter, OPS-051) and the drives that could become one (OPS-061, OPS-062).
+//! - [`pin`]: the pin restic.exe is checked against before it is run (OPS-049).
 //! - [`restic`]: the restic runner, the only code that starts restic (OPS-049), and how its
 //!   messages and exit codes map (OPS-076, OPS-081).
 //! - [`secret`]: the repository password, the secret store (Credential Manager, or memory on a
@@ -41,6 +42,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 pub mod adding;
 pub mod drive;
 pub mod exclude;
+pub mod pin;
 pub mod records;
 pub mod restic;
 pub mod restore;

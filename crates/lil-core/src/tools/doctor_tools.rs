@@ -4,7 +4,7 @@
 //!
 //! | Tool | Effect | Arguments | `structured` result |
 //! |---|---|---|---|
-//! | `workspace.doctor` | write | `{fix, offers?}` | `{checks: [{id, state: "ok"\|"fixed"\|"problem"\|"info"\|"skipped", detail}]}` |
+//! | `workspace.doctor` | write | `{fix, offers?}` | `{checks: [{id, state: "ok"\|"fixed"\|"problem"\|"warning"\|"info"\|"skipped", detail}]}` |
 //!
 //! The checks, in this order:
 //! - `git.repository`: whether the workspace root holds `.git`. Without it the three git checks
@@ -79,6 +79,11 @@
 //!   folder itself has such a component (registered before the workspace tools refused one),
 //!   so every write the core makes in it lands in a folder Claude Code reads. The detail names
 //!   the folder and says to move the workspace out of it. Nothing is changed.
+//! - The backup checks (OPS-103; Appendix L "`lil doctor`'s backup checks"), last, in a core
+//!   that serves backups ([`Backups::doctor_checks`]): `backup.restic`, the tool against its
+//!   pin; `backup.destinations` (`warning`) when there is no backup drive; one
+//!   `backup.drive.<destination id>` per drive; and `backup.age`, the newest backup. A
+//!   `warning` is worth a look, and nothing fails.
 //!
 //! Git runs go through [`Store::git`](crate::store::Store::git) with the core's git
 //! environment. A second run changes nothing (QA-060).
@@ -99,6 +104,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::backup_tools::Backups;
 use super::registry::{CallCtx, Registry, typed_tool};
 use super::workspace_tools::{
     GITATTRIBUTES_ENTRY, GITIGNORE_ENTRIES, HookState, LFS_BEGIN, LFS_CLASSES, LFS_END, LfsBlock,
@@ -123,8 +129,9 @@ const DOCTOR_DESCRIPTION: &str = "Check the session's workspace and repair what 
     Git LFS, an inherited core.autocrlf, sealed files edited outside the suite, a \
     network, cloud or ID-less volume, a missing folder watch, orphans, manifests that need \
     repair, missing files and missing Claude Code permission rules for the suite's tools in \
-    .claude/settings.json. With fix false nothing is changed. Running it twice changes \
-    nothing the second time.";
+    .claude/settings.json. Last come the backup checks: restic against its pin, each backup \
+    drive and its backups, and the newest backup's age. With fix false nothing is changed. \
+    Running it twice changes nothing the second time.";
 
 /// The `ok` state.
 const OK: &str = "ok";
@@ -170,9 +177,9 @@ pub enum DoctorOffer {
 pub struct DoctorCheck {
     /// The check, for example `git.core_longpaths`.
     pub id: String,
-    /// One of five states: `ok` (nothing to do), `fixed` (repaired by this run), `problem`
-    /// (needs you; the detail says what to do), `info` (worth knowing, nothing to do) or
-    /// `skipped` (left as it is on purpose).
+    /// One of six states: `ok` (nothing to do), `fixed` (repaired by this run), `problem`
+    /// (needs you; the detail says what to do), `warning` (worth a look; nothing fails), `info`
+    /// (worth knowing, nothing to do) or `skipped` (left as it is on purpose).
     pub state: String,
     /// What was found or done, in plain words; a `problem` ends with ` — <what to do>`.
     pub detail: String,
@@ -206,12 +213,14 @@ struct DoctorResult {
     checks: Vec<DoctorCheck>,
 }
 
-/// What the tool keeps: the core's probe and git environment, and every registered tool's
-/// descriptor (set once every tool is registered).
+/// What the tool keeps: the core's probe and git environment, every registered tool's
+/// descriptor (set once every tool is registered), and the backup services (set when the
+/// backup tools are registered).
 struct Doctor {
     probe: Arc<dyn Probe>,
     git_env: Arc<Vec<(OsString, OsString)>>,
     tools: Arc<OnceLock<Vec<ToolDescriptor>>>,
+    backups: Arc<OnceLock<Arc<Backups>>>,
 }
 
 /// Registers `workspace.doctor` on `reg`. `git_env` is added to every `git` it runs.
@@ -224,6 +233,7 @@ pub fn register_doctor_tools(
         probe,
         git_env,
         tools: reg.all_tools(),
+        backups: reg.backups(),
     });
     reg.register(typed_tool(
         "workspace.doctor",
@@ -287,6 +297,14 @@ async fn run(
     checks.push(claude_rules_check(&open.store, tools, rules).await);
     checks.extend(instruction_folder_check(&open));
     checks.extend(instruction_check(&open).await);
+    if let Some(backups) = d.backups.get() {
+        let backup = backups.doctor_checks().await;
+        checks.extend(
+            backup
+                .into_iter()
+                .map(|(id, state, detail)| DoctorCheck::new(&id, state, detail)),
+        );
+    }
     let count = |state: &str| checks.iter().filter(|c| c.state == state).count();
     let summary = format!(
         "{} ok, {} fixed, {} problem(s)",

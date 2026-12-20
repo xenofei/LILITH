@@ -1,12 +1,14 @@
-//! The two core methods of protocol 1.5 that serve `lil`'s own backup commands (Appendix D,
-//! "Methods and results"; Appendix L, "The password"): `backup/password`, which restic's
-//! `--password-command` (`lil backup password-command <destination id>`) asks for the
-//! repository password, and `backup/reconnect`, which `lil backup reconnect` hands a recovery
-//! sheet's password. Neither is a tool: both are outside the registry, the call journal,
+//! The three core methods of protocol 1.5 that serve `lil`'s own backup commands (Appendix D,
+//! "Methods and results"; Appendix L, "The password", "`lil backup`"): `backup/password`, which
+//! restic's `--password-command` (`lil backup password-command <destination id>`) asks for the
+//! repository password; `backup/reconnectable`, which lists the repositories `lil backup
+//! reconnect` can offer; and `backup/reconnect`, which `lil backup reconnect` hands a recovery
+//! sheet's password. None is a tool: each is outside the registry, the call journal,
 //! idempotency and every record, and neither the password nor an answer holding it is logged.
 //!
-//! Both are for `cli` sessions only, after the hello, and need [`BACKUPS_CAPABILITY`] in the
-//! session's shared capabilities; any other call gets `caller.not_allowed`. Params are parsed
+//! Each is for `cli` sessions only, after the hello, and needs [`BACKUPS_CAPABILITY`] in the
+//! session's shared capabilities (the two reconnect methods also a hello with
+//! `non_interactive: false`); any other call gets `caller.not_allowed`. Params are parsed
 //! strictly: an unknown field is -32602. `Debug` never shows a password.
 
 use std::fmt;
@@ -18,6 +20,8 @@ use serde::{Deserialize, Serialize};
 pub const PASSWORD: &str = "backup/password";
 /// `backup/reconnect` (protocol 1.5).
 pub const RECONNECT: &str = "backup/reconnect";
+/// `backup/reconnectable` (protocol 1.5).
+pub const RECONNECTABLE: &str = "backup/reconnectable";
 /// The capability both methods need (protocol 1.5).
 pub const BACKUPS_CAPABILITY: &str = "backups.v1";
 
@@ -44,13 +48,44 @@ impl fmt::Debug for BackupPasswordResult {
     }
 }
 
-/// `backup/reconnect` params: the volume that holds the backups, and the password from the
-/// recovery sheet, read from the console with no echo (never from an argument).
+/// `backup/reconnectable` params: none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BackupReconnectableParams {}
+
+/// One repository `lil backup reconnect` can offer: on a connected volume, its marker named by
+/// no destination here, or named by one whose password on this PC doesn't open it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReconnectableDrive {
+    /// `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`, as Windows names the volume.
+    pub volume_guid: String,
+    /// restic's repository id, as the marker holds it.
+    pub repo_id: String,
+    /// The volume's label, `""` when it has none.
+    pub label: String,
+    /// Where the volume is mounted now, for this answer only.
+    pub root: String,
+    /// When the repository was made: the marker's `created`, RFC 3339 in UTC.
+    pub made: String,
+}
+
+/// `backup/reconnectable` result, inside the `Outcome`: one entry per repository, a volume
+/// that holds several giving several.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BackupReconnectableResult {
+    pub drives: Vec<ReconnectableDrive>,
+}
+
+/// `backup/reconnect` params: the volume and repository that hold the backups, and the
+/// password from the recovery sheet, read from the console with no echo (never from an
+/// argument).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BackupReconnectParams {
     /// `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`, as Windows names the volume.
     pub volume_guid: String,
+    /// restic's repository id, as `backup/reconnectable` gave it.
+    pub repo_id: String,
     /// With or without its spaces, in any letter case.
     pub password: String,
 }
@@ -59,6 +94,7 @@ impl fmt::Debug for BackupReconnectParams {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BackupReconnectParams")
             .field("volume_guid", &self.volume_guid)
+            .field("repo_id", &self.repo_id)
             .field("password", &"<redacted>")
             .finish()
     }
@@ -84,6 +120,7 @@ mod tests {
     fn the_methods_and_their_capability_have_their_names() {
         assert_eq!(PASSWORD, "backup/password");
         assert_eq!(RECONNECT, "backup/reconnect");
+        assert_eq!(RECONNECTABLE, "backup/reconnectable");
         assert_eq!(BACKUPS_CAPABILITY, "backups.v1");
     }
 
@@ -101,9 +138,31 @@ mod tests {
         assert!(serde_json::from_value::<BackupPasswordParams>(json!({})).is_err());
         assert!(
             serde_json::from_value::<BackupReconnectParams>(
-                json!({"volume_guid": "{g}", "password": "p", "label": "x"})
+                json!({"volume_guid": "{g}", "repo_id": "r", "password": "p", "label": "x"})
             )
             .is_err()
+        );
+        assert!(
+            serde_json::from_value::<BackupReconnectParams>(
+                json!({"volume_guid": "{g}", "password": "p"})
+            )
+            .is_err(),
+            "repo_id is required"
+        );
+        assert!(serde_json::from_value::<BackupReconnectableParams>(json!({"x": 1})).is_err());
+        let listed = Outcome::Ok(BackupReconnectableResult {
+            drives: vec![ReconnectableDrive {
+                volume_guid: "{g}".into(),
+                repo_id: "5f1e00aa".into(),
+                label: "BLUE".into(),
+                root: "E:\\".into(),
+                made: "2026-12-01T10:00:00Z".into(),
+            }],
+        });
+        assert_eq!(
+            serde_json::to_value(&listed).unwrap(),
+            json!({"status": "ok", "drives": [{"volume_guid": "{g}", "repo_id": "5f1e00aa",
+                "label": "BLUE", "root": "E:\\", "made": "2026-12-01T10:00:00Z"}]})
         );
         let ok = Outcome::Ok(BackupPasswordResult {
             password: "P".into(),
@@ -133,6 +192,7 @@ mod tests {
             },
             BackupReconnectParams {
                 volume_guid: "{g}".into(),
+                repo_id: "r".into(),
                 password: secret.into()
             }
         );

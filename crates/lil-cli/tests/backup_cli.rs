@@ -618,3 +618,87 @@ fn restore_brings_a_file_back_into_a_new_folder_or_says_why_it_cant() {
         "{out:?}"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// reconnect
+// ---------------------------------------------------------------------------------------------
+
+/// Without a terminal (`--non-interactive`) it asks for nothing: Appendix L's words, exit 2.
+#[test] // spec: OPS-103
+fn reconnect_needs_a_terminal() {
+    let env = TestEnv::new();
+    let out = env.lil_with_stdin(&["--non-interactive", "backup", "reconnect"], "PASSWORD\n");
+    assert_eq!(out.code, 2, "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert_eq!(
+        out.stderr.trim_end(),
+        "lil backup reconnect asks for your recovery sheet's password, so it needs a terminal.",
+        "{out:?}"
+    );
+}
+
+/// A drive another PC's LILITH backed up to: listed, the sheet's password typed (through the
+/// test channel's pipe), and the drive is a backup drive here.
+#[test] // spec: OPS-103, OPS-050
+fn reconnect_adds_a_drive_from_the_recovery_sheet() {
+    let env = TestEnv::new();
+    let ws = env.make_workspace("w");
+    env.register_workspace(&ws, true);
+    let root = env.root().join("drives").join("GREEN");
+    write_file(
+        &root
+            .join("LILITH-Backups")
+            .join("5f1e00cc")
+            .join(".lilith-destination.json"),
+        json!({"id": "dst_9999eeee", "repo_id": "5f1e00cc", "created": "2026-12-01T10:00:00Z"})
+            .to_string()
+            .as_bytes(),
+    );
+    let (volumes, script_file, log) = (
+        env.root().join("volumes.json"),
+        env.root().join("restic-script.json"),
+        env.root().join("restic-calls.jsonl"),
+    );
+    write_file(
+        &volumes,
+        json!([volume(1, "GREEN", &root)]).to_string().as_bytes(),
+    );
+    write_file(&script_file, script(&[]).to_string().as_bytes());
+    let _core = CoreFixture::start_with_env(
+        &env,
+        &[
+            ("LIL_TEST_FAKE_VOLUMES", &volumes.display().to_string()),
+            ("LIL_TEST_RESTIC_SCRIPT", &script_file.display().to_string()),
+            ("LIL_TEST_RESTIC_LOG", &log.display().to_string()),
+        ],
+    );
+    let out = env.lil_with_stdin(&["backup", "reconnect"], "qwer tyui zxcv\n");
+    assert_eq!(out.code, 0, "{out:?}");
+    let lines: Vec<&str> = out.stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{out:?}");
+    assert_eq!(lines[0], "Backups found on:");
+    assert!(
+        lines[1].starts_with(&format!("1) GREEN ({}), made ", root.display())),
+        "{out:?}"
+    );
+    assert_eq!(lines[2], "Reconnected GREEN as a backup drive.");
+    assert_eq!(
+        out.stderr, "Type the password from your recovery sheet (it isn't shown): ",
+        "{out:?}"
+    );
+    assert!(!out.stdout.contains("qwer") && !out.stdout.contains("QWER"));
+
+    let status = env.lil(&["backup", "status"]);
+    assert_eq!(status.code, 0, "{status:?}");
+    assert!(status.stdout.contains("GREEN: "), "{status:?}");
+
+    // Now a destination here whose password opens it: nothing more to reconnect.
+    let again = env.lil_with_stdin(&["backup", "reconnect"], "qwer tyui zxcv\n");
+    assert_eq!(again.code, 1, "{again:?}");
+    assert_eq!(
+        again.stderr.trim_end(),
+        "No LILITH backups were found on a connected drive. Connect the backup drive, then try \
+         again.",
+        "{again:?}"
+    );
+}

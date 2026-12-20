@@ -38,6 +38,11 @@ use zeroize::{Zeroize as _, Zeroizing};
 /// The refusal's words, for every `backup/password` call the guard doesn't answer (Appendix L).
 pub const NOT_ALLOWED: &str = "Only the backup tool, started by LILITH for a backup in progress, can read the backup password.";
 
+/// The refusal's words for `backup/reconnectable` and `backup/reconnect` from any caller but
+/// `lil backup reconnect` in a terminal (Appendix L "`lil backup`").
+pub const RECONNECT_NEEDS_TERMINAL: &str =
+    "lil backup reconnect asks for your recovery sheet's password, so it needs a terminal.";
+
 /// The random bytes in a repository password.
 pub const PASSWORD_BYTES: usize = 32;
 /// The characters of a repository password: `PASSWORD_BYTES` in base32 without padding.
@@ -92,6 +97,18 @@ pub fn new_password() -> Secret {
     lil_platform::ids::random_bytes(&mut *bytes)
         .expect("the operating system random generator failed");
     Secret(base32(&*bytes))
+}
+
+/// The password a person typed from the recovery sheet, as restic gets it: without its spaces
+/// (or any other white space), in upper case (Appendix L "The recovery sheet").
+pub fn from_sheet(typed: &str) -> Secret {
+    let mut out = Zeroizing::new(String::with_capacity(typed.len()));
+    for c in typed.chars().filter(|c| !c.is_whitespace()) {
+        for u in c.to_uppercase() {
+            out.push(u);
+        }
+    }
+    Secret(out)
 }
 
 /// RFC 4648 base32, upper case, without padding.
@@ -564,6 +581,14 @@ mod tests {
             .set(&entry(DST), &Secret::new(password.into()))
             .unwrap();
         store
+    }
+
+    #[test] // spec: OPS-050
+    fn a_typed_sheet_password_loses_its_spaces_and_case() {
+        let made = new_password();
+        let typed = made.grouped().to_lowercase();
+        assert_eq!(from_sheet(&typed), made);
+        assert_eq!(from_sheet(&format!(" {}\r\n", made.expose())), made);
     }
 
     #[test] // spec: OPS-050

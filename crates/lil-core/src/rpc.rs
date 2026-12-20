@@ -57,6 +57,11 @@
 //!   [`NOT_ALLOWED`]. It is outside the dispatcher, so outside the call journal, idempotency
 //!   and the recent errors; a refusal is logged with the destination id and the client's
 //!   process id, and the answer, which holds the password, never is.
+//!   `backup/reconnectable` and `backup/reconnect` (Appendix L "`lil backup`") are not tools
+//!   either: they go to the backup services for a `cli` session whose hello said
+//!   `non_interactive: false` and that shares `backups.v1` (else `caller.not_allowed`), each
+//!   with an in-flight permit, outside the call journal and idempotency; the password is never
+//!   logged.
 //!   `core/drain` and `lil/*` run on the connection's reader ([`Router::runs_inline`]): they
 //!   are cheap and take no in-flight permit, so they are not refused or delayed for want of
 //!   one. Reading stays in order, though: one read after a request that waits for a permit
@@ -145,7 +150,9 @@ use serde::{Deserialize as _, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::backup::secret::{NOT_ALLOWED, Operations, Refusal, Store, is_destination_id};
+use crate::backup::secret::{
+    NOT_ALLOWED, Operations, RECONNECT_NEEDS_TERMINAL, Refusal, Store, is_destination_id,
+};
 use crate::config::CoreConfig;
 use crate::confirm::{
     ConfState, Confirm, ConfirmRequest, ConfirmationRow, ListState, can_answer,
@@ -159,6 +166,7 @@ use crate::lifecycle::{DrainReason, Lifecycle};
 use crate::meter::Caps;
 use crate::session::Session;
 use crate::store::WsPath;
+use crate::tools::backup_tools::Backups;
 use crate::tools::{Dispatcher, ThumbState, Thumbnails, thumbs_request_px};
 use crate::transport::{ConnCtx, ConnObserver, Router};
 use crate::workspace::{WorkspaceRef, resolve_workspace};
@@ -236,6 +244,9 @@ pub struct RpcRouter {
     /// The backup operations and the secret store `backup/password` reads; `None`: the method
     /// is -32601.
     backup: Option<(Arc<Operations>, Arc<dyn Store>)>,
+    /// The backup services `backup/reconnectable` and `backup/reconnect` ask; `None`: the
+    /// methods are -32601.
+    backups: Option<Arc<Backups>>,
     /// Told when a session is established and when its connection ends.
     observers: Vec<Arc<dyn ConnObserver>>,
     /// Unit tests only: requests with this method panic (`CoreConfig::panic_on_method`).
@@ -283,6 +294,7 @@ impl RpcRouter {
             desktop: None,
             thumbs: None,
             backup: None,
+            backups: None,
             observers: Vec::new(),
             #[cfg(test)]
             panic_on_method: cfg.panic_on_method,
@@ -318,6 +330,13 @@ impl RpcRouter {
         secrets: Arc<dyn Store>,
     ) -> RpcRouter {
         self.backup = Some((operations, secrets));
+        self
+    }
+
+    /// Serves `backup/reconnectable` and `backup/reconnect` with `backups`.
+    #[must_use]
+    pub fn with_backups(mut self, backups: Arc<Backups>) -> RpcRouter {
+        self.backups = Some(backups);
         self
     }
 
@@ -597,6 +616,13 @@ impl RpcRouter {
             }
             (ConnState::Ready(session), lil_protocol::backup::PASSWORD) => {
                 self.backup_password(conn, id, &session, req.params).await
+            }
+            (
+                ConnState::Ready(session),
+                m @ (lil_protocol::backup::RECONNECTABLE | lil_protocol::backup::RECONNECT),
+            ) => {
+                self.backup_reconnect(conn, id, &session, m, req.params)
+                    .await
             }
             (ConnState::Ready(_), _) => not_found(id),
         };
@@ -959,6 +985,97 @@ impl RpcRouter {
             _ => jobs.resume(lane, PauseReason::Manual).await,
         };
         outcome(id, Outcome::Ok(state))
+    }
+
+    /// `backup/reconnectable` and `backup/reconnect` (Appendix D; Appendix L "`lil backup`"),
+    /// for `lil backup reconnect` alone: a `cli` session whose hello said
+    /// `non_interactive: false` and that shares `backups.v1`, else `caller.not_allowed` with
+    /// [`RECONNECT_NEEDS_TERMINAL`]. Each counts as a call in flight until it is answered, and a
+    /// draining core answers `core.draining`. Outside the call journal and idempotency; the
+    /// password is never logged.
+    async fn backup_reconnect(
+        &self,
+        conn: &ConnCtx,
+        id: Id,
+        session: &Session,
+        m: &str,
+        params: Option<Value>,
+    ) -> Response {
+        use lil_protocol::backup::{
+            BACKUPS_CAPABILITY, BackupReconnectParams, BackupReconnectResult,
+            BackupReconnectableParams, BackupReconnectableResult, RECONNECT,
+        };
+        let Some(backups) = self.backups.clone() else {
+            return not_found(id);
+        };
+        let trace_id = self.ids.id("t");
+        let refused = |error: ErrorBody| {
+            if m == RECONNECT {
+                outcome::<BackupReconnectResult>(id.clone(), Outcome::Error { error })
+            } else {
+                outcome::<BackupReconnectableResult>(id.clone(), Outcome::Error { error })
+            }
+        };
+        let why = if session.caller != CallerKind::Cli {
+            Some("the caller isn't cli")
+        } else if session.non_interactive {
+            Some("the session is non-interactive")
+        } else if !session.capabilities.iter().any(|c| c == BACKUPS_CAPABILITY) {
+            Some("the session doesn't share backups.v1")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            tracing::warn!(conn_id = conn.conn_id, caller = %session.caller, method = m, why, trace_id, "backup reconnect refused");
+            return refused(ErrorBody::new(
+                &codes::CALLER_NOT_ALLOWED,
+                RECONNECT_NEEDS_TERMINAL,
+                trace_id,
+            ));
+        }
+        let Some(_in_flight) = self.lifecycle.try_call_started() else {
+            tracing::info!(
+                conn_id = conn.conn_id,
+                method = m,
+                trace_id,
+                "backup reconnect refused: the core is draining"
+            );
+            return refused(ErrorBody::new(
+                &codes::CORE_DRAINING,
+                "The core is shutting down, so this was not done. Call it again once a core runs.",
+                trace_id,
+            ));
+        };
+        if m == RECONNECT {
+            let mut p: BackupReconnectParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(error) => {
+                    return Response::Error {
+                        id: Some(id),
+                        error,
+                    };
+                }
+            };
+            let answer = backups
+                .reconnect(&p.volume_guid, &p.repo_id, &p.password, &trace_id)
+                .await;
+            zeroize::Zeroize::zeroize(&mut p.password);
+            match answer {
+                Ok(result) => outcome(id, Outcome::Ok(result)),
+                Err(error) => refused(error),
+            }
+        } else {
+            if let Err(error) = parse_params::<BackupReconnectableParams>(params) {
+                return Response::Error {
+                    id: Some(id),
+                    error,
+                };
+            }
+            match backups.reconnectable(&trace_id).await {
+                Ok(result) => outcome(id, Outcome::Ok(result)),
+                Err(error) => refused(error),
+            }
+        }
     }
 
     /// `backup/password` (module docs; Appendix L "The password"): the guard's answer for a

@@ -391,6 +391,8 @@ pub fn without_paths(text: &str, known: &[&Path]) -> String {
 #[derive(Debug, Clone)]
 pub struct Restic {
     exe: PathBuf,
+    /// What `exe` must be before it is run ([`super::pin::check`]).
+    pin: super::pin::Pin,
     repo: RepoAddr,
     cache_dir: PathBuf,
     password_command: Vec<String>,
@@ -401,12 +403,14 @@ pub struct Restic {
 }
 
 impl Restic {
-    /// restic at `exe` for `repo`, its cache in `cache_dir` (`<local>\cache\restic\`, Appendix
-    /// L), its password from `password_command` ([`password_command`]), and `extra_env` in its
-    /// environment only. Each restic it runs is recorded with `operation`, so its password
-    /// command is answered while the operation is open, and only then.
+    /// restic at `exe`, run only while it matches `pin` ([`super::pin::check`]), for `repo`,
+    /// its cache in `cache_dir` (`<local>\cache\restic\`, Appendix L), its password from
+    /// `password_command` ([`password_command`]), and `extra_env` in its environment only.
+    /// Each restic it runs is recorded with `operation`, so its password command is answered
+    /// while the operation is open, and only then.
     pub fn new(
         exe: PathBuf,
+        pin: super::pin::Pin,
         repo: RepoAddr,
         cache_dir: PathBuf,
         password_command: Vec<String>,
@@ -415,6 +419,7 @@ impl Restic {
     ) -> Restic {
         Restic {
             exe,
+            pin,
             repo,
             cache_dir,
             password_command,
@@ -537,6 +542,22 @@ impl Restic {
         let failed = |message: String| Outcome::Failed {
             message: without_paths(&message, &known),
         };
+        // A restic.exe that is missing or isn't the pinned one is never run (OPS-049).
+        match super::pin::check(&self.exe, &self.pin) {
+            super::pin::ExeState::Matches => {}
+            super::pin::ExeState::Missing => {
+                tracing::warn!(subcommand, "restic.exe is missing; it isn't run");
+                return Outcome::Failed {
+                    message: format!("{}.", super::pin::MISSING),
+                };
+            }
+            super::pin::ExeState::Mismatch => {
+                tracing::warn!(subcommand, "restic.exe doesn't match its pin; it isn't run");
+                return Outcome::Failed {
+                    message: format!("{}.", super::pin::MISMATCH),
+                };
+            }
+        }
         let Some(command_line) = self.command_line(&args) else {
             return failed("The backup tool's password command can't be given to it.".into());
         };
@@ -669,8 +690,10 @@ mod tests {
                     "LIL_TEST_RESTIC_LOG",
                     Secret::new(self.dir.path().join("calls.jsonl").display().to_string()),
                 );
+            let exe = lil_testkit::ensure_built().test_restic.clone();
             Restic::new(
-                lil_testkit::ensure_built().test_restic.clone(),
+                exe.clone(),
+                crate::backup::pin::Pin::of_file(&exe),
                 RepoAddr::Folder(self.dir.path().join("repo")),
                 self.dir.path().join("cache").join("restic"),
                 password_command(Path::new(r"C:\Program Files\LILITH\lil.exe"), DST),
@@ -766,7 +789,46 @@ mod tests {
         );
     }
 
-    /// The messages reach the callback as restic prints them, in order.
+    /// A restic.exe that isn't the pinned one is never started: the call fails in the pin's
+    /// words and the stand-in records no call.
+    #[test] // spec: OPS-049
+    fn an_exe_that_doesnt_match_its_pin_is_never_run() {
+        let s = StandIn::new(json!([row(&["snapshots"], &["[]"], 0)]));
+        let exe = lil_testkit::ensure_built().test_restic.clone();
+        let restic = Restic::new(
+            exe,
+            crate::backup::pin::Pin::expecting(&"0".repeat(64)),
+            RepoAddr::Folder(s.dir.path().join("repo")),
+            s.dir.path().join("cache").join("restic"),
+            password_command(Path::new(r"C:\Program Files\LILITH\lil.exe"), DST),
+            SecretEnv::none().with(
+                "LIL_TEST_RESTIC_LOG",
+                Secret::new(s.dir.path().join("calls.jsonl").display().to_string()),
+            ),
+            &s.op,
+        );
+        assert_eq!(
+            restic.run(&["snapshots"], |_| {}),
+            Outcome::Failed {
+                message: "restic.exe doesn't match its pin, so it won't be run; reinstall LILITH."
+                    .to_string()
+            }
+        );
+        assert!(s.calls().is_empty(), "restic ran: {:?}", s.calls());
+        let missing = Restic::new(
+            s.dir.path().join("no restic.exe"),
+            crate::backup::pin::Pin::compiled(),
+            RepoAddr::Folder(s.dir.path().join("repo")),
+            s.dir.path().join("cache").join("restic"),
+            password_command(Path::new(r"C:\Program Files\LILITH\lil.exe"), DST),
+            SecretEnv::none(),
+            &s.op,
+        );
+        assert!(
+            matches!(missing.run(&["snapshots"], |_| {}), Outcome::Failed { message } if message.starts_with("restic.exe is missing;")),
+        );
+    }
+
     #[test] // spec: OPS-049
     fn messages_reach_the_callback() {
         let stand_in = StandIn::new(json!([row(
@@ -926,6 +988,7 @@ mod tests {
         let restic = |script: &Path| {
             Restic::new(
                 exe.clone(),
+                crate::backup::pin::Pin::compiled(),
                 RepoAddr::Folder(dir.path().join("repo")),
                 dir.path().join("cache").join("restic"),
                 password_command(&command, DST),

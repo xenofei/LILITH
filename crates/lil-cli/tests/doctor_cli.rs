@@ -168,8 +168,15 @@ fn doctor_sets_autocrlf_only_after_yes() {
     assert_eq!(again.code, 0, "{again:?}");
     let lines = printed(&again);
     assert!(!lines.is_empty(), "{again:?}");
+    // Only ok lines, but for the backup warnings of a PC with no backup drive yet.
+    let no_backups = [
+        "warning: backups: no backup drive yet; add one in the Backups panel",
+        "warning: last backup: none yet",
+    ];
     assert!(
-        lines.iter().all(|l| l.starts_with("ok:")),
+        lines
+            .iter()
+            .all(|l| l.starts_with("ok:") || no_backups.contains(l)),
         "a second run prints only ok lines: {again:?}"
     );
 }

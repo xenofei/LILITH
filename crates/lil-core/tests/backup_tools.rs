@@ -313,6 +313,7 @@ impl Drive {
                 free_bytes: Arc::new(|_: &Path| Ok(1 << 40)),
             },
             restic_exe: ensure_built().test_restic.clone(),
+            restic_pin: lil_core::backup::pin::Pin::of_file(&ensure_built().test_restic),
             lil_exe: env.root().join("bin").join("lil.exe"),
             restic_env: SecretEnv::none()
                 .with(
@@ -3346,6 +3347,333 @@ fn an_unseen_add_of_another_workspace_releases_its_key_there() {
         1
     );
     drop(cli);
+    drop(app);
+    fx.stop();
+}
+
+// ---------------------------------------------------------------------------------------------
+// lil backup reconnect: backup/reconnectable and backup/reconnect.
+// ---------------------------------------------------------------------------------------------
+
+/// A repository folder with its marker under `root`, as another PC's LILITH left it.
+fn put_repository(root: &Path, repo_id: &str, made: &str) {
+    write_file(
+        &root.join(BACKUPS_FOLDER).join(repo_id).join(MARKER_FILE),
+        json!({"id": "dst_9999eeee", "repo_id": repo_id, "created": made})
+            .to_string()
+            .as_bytes(),
+    );
+}
+
+fn reconnectable(cli: &mut RawPipe) -> Value {
+    let response = cli.call("backup/reconnectable", json!({}));
+    response["result"].clone()
+}
+
+fn reconnect(cli: &mut RawPipe, guid: &str, repo_id: &str, password: &str) -> Value {
+    let response = cli.call(
+        "backup/reconnect",
+        json!({"volume_guid": guid, "repo_id": repo_id, "password": password}),
+    );
+    response["result"].clone()
+}
+
+/// The destination ids `backup.destinations` lists.
+fn destination_ids(app: &mut TestApp) -> Vec<String> {
+    let listed = app.tool("backup.destinations", json!({}), None);
+    listed["structured"]["destinations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Two repositories on one volume are two entries, newest first, each with that volume; a
+/// volume with none lists nothing. A non-interactive session, or one that doesn't share
+/// `backups.v1`, is refused.
+#[test] // spec: OPS-103, OPS-051
+fn reconnectable_lists_each_repository_on_a_volume() {
+    let mut fx = Fx::new();
+    put_repository(&fx.drive.root, "aaaa1111", "2026-11-01T10:00:00Z");
+    put_repository(&fx.drive.root, "bbbb2222", "2026-12-01T10:00:00Z");
+    let mut cli = fx.cli();
+    let found = reconnectable(&mut cli);
+    assert_eq!(found["status"], "ok", "{found}");
+    let root = fx.drive.root.display().to_string();
+    assert_eq!(
+        found["drives"],
+        json!([
+            {"volume_guid": GUID, "repo_id": "bbbb2222", "label": "BLUE", "root": root,
+             "made": "2026-12-01T10:00:00Z"},
+            {"volume_guid": GUID, "repo_id": "aaaa1111", "label": "BLUE", "root": root,
+             "made": "2026-11-01T10:00:00Z"},
+        ]),
+        "{found}"
+    );
+    drop(cli);
+
+    // (A caller this test process can't be resolved as is left to the router's own checks.)
+    for hello in [
+        json!({"non_interactive": true}),
+        json!({"capabilities": ["events.v1", "tools.v1"]}),
+    ] {
+        let mut pipe = RawPipe::connect(&fx.env);
+        let answered = pipe.hello(hello.clone());
+        assert_eq!(answered["result"]["status"], "ok", "{answered}");
+        let refused = reconnectable(&mut pipe);
+        assert_eq!(
+            refused["error"]["code"], "caller.not_allowed",
+            "{hello}: {refused}"
+        );
+        assert_eq!(
+            refused["error"]["message"],
+            "lil backup reconnect asks for your recovery sheet's password, so it needs a terminal."
+        );
+    }
+    fx.stop();
+}
+
+/// The password from the sheet, typed with spaces in lower case, opens the repository: the
+/// destination is added with the volume's label, its marker's id and its repository, the
+/// password goes to its entry as restic takes it, and no log line holds it.
+#[test] // spec: OPS-103, OPS-050
+fn reconnect_adds_the_drive_with_the_sheets_password() {
+    let logs = captured();
+    let mut fx = Fx::new();
+    put_repository(&fx.drive.root2, "cccc3333", "2026-12-01T10:00:00Z");
+    let mut cli = fx.cli();
+    let typed = "qwer tyui zxcv";
+    let done = reconnect(&mut cli, GUID2, "cccc3333", typed);
+    assert_eq!(done["status"], "ok", "{done}");
+    assert_eq!(done["label"], "RED", "{done}");
+    assert_eq!(done["added"], true, "{done}");
+    let id = done["destination"].as_str().unwrap().to_string();
+    assert_eq!(
+        fx.store.get(&entry(&id)).unwrap().unwrap().expose(),
+        "QWERTYUIZXCV"
+    );
+    assert!(restic_calls(&fx.drive, "snapshots") >= 1);
+    let mut app = fx.app();
+    assert_eq!(destination_ids(&mut app), std::slice::from_ref(&id));
+    let toml = std::fs::read_to_string(fx.env.env.suite_toml()).unwrap();
+    assert!(toml.contains("marker = \"dst_9999eeee\""), "{toml}");
+    assert!(toml.contains("repo_id = \"cccc3333\""), "{toml}");
+    assert!(!toml.contains("QWER"), "{toml}");
+    let lines = logs.0.lock().unwrap().clone();
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains("QWER") || l.contains("qwer")),
+        "the password was logged"
+    );
+    drop(app);
+    drop(cli);
+    fx.stop();
+}
+
+/// Nothing on the drive, in `suite.toml` or in Credential Manager changes (no file, record or
+/// entry is left).
+fn assert_nothing_left(fx: &Fx, before: &[(PathBuf, Vec<u8>)], ids: &[String]) {
+    let mut after = Vec::new();
+    files_under(&fx.drive.root2, &mut after);
+    assert_eq!(after, before, "the drive changed");
+    let mut app = fx.app();
+    assert_eq!(destination_ids(&mut app), ids);
+    let saved = fx.store.saved.lock().unwrap().clone();
+    let expected: Vec<String> = ids.iter().map(|id| entry(id)).collect();
+    assert_eq!(saved, expected, "an entry was saved");
+}
+
+/// A password that doesn't open the repository (restic's exit code 12): Appendix L's words,
+/// and nothing is left.
+#[test] // spec: OPS-103, OPS-050
+fn reconnect_with_a_wrong_password_leaves_nothing() {
+    let mut fx = Fx::new();
+    put_repository(&fx.drive.root2, "cccc3333", "2026-12-01T10:00:00Z");
+    fx.drive.script(&[row(&["snapshots"], &[], 12)]);
+    let mut before = Vec::new();
+    files_under(&fx.drive.root2, &mut before);
+    let mut cli = fx.cli();
+    let refused = reconnect(&mut cli, GUID2, "cccc3333", "WRONG");
+    assert_eq!(
+        refused["error"]["code"], "backup.wrong_password",
+        "{refused}"
+    );
+    assert_eq!(
+        refused["error"]["message"],
+        "That password doesn't open these backups. Nothing was changed."
+    );
+    drop(cli);
+    assert_nothing_left(&fx, &before, &[]);
+    fx.stop();
+}
+
+/// With a destination already here, a password that opens the repository but isn't that one's
+/// is `backup.password_differs`, and nothing is left.
+#[test] // spec: OPS-103, OPS-050
+fn reconnect_with_another_password_than_the_others_leaves_nothing() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let blue = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    drop(app);
+    put_repository(&fx.drive.root2, "cccc3333", "2026-12-01T10:00:00Z");
+    let mut before = Vec::new();
+    files_under(&fx.drive.root2, &mut before);
+    let mut cli = fx.cli();
+    let refused = reconnect(&mut cli, GUID2, "cccc3333", "NOTTHESAMEPASSWORD");
+    assert_eq!(
+        refused["error"]["code"], "backup.password_differs",
+        "{refused}"
+    );
+    assert_eq!(
+        refused["error"]["message"],
+        "These backups use another password than LILITH's other backups on this PC, and \
+         LILITH keeps one password for all of them. Nothing was changed."
+    );
+    drop(cli);
+    assert_nothing_left(&fx, &before, &[blue]);
+    fx.stop();
+}
+
+/// While a drive a stopped core left is still checked, both methods are refused before
+/// anything is read, as an add is, and nothing is left.
+#[test] // spec: OPS-103, OPS-050
+fn reconnect_while_a_drive_is_still_checked_leaves_nothing() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    fx.drive.mounted.store(false, Ordering::SeqCst);
+    fx.start();
+    put_repository(&fx.drive.root2, "cccc3333", "2026-12-01T10:00:00Z");
+    let mut before = Vec::new();
+    files_under(&fx.drive.root2, &mut before);
+    let calls = {
+        let mut app = fx.app();
+        assert_eq!(checking(&mut app), std::slice::from_ref(&id));
+        wait_until("the pass finds the drive away", || {
+            add_refused(&mut app, GUID2) == AWAY_BLUE
+        });
+        std::fs::read_to_string(&fx.drive.log).unwrap_or_default()
+    };
+    fx.store.saved.lock().unwrap().clear();
+    let mut cli = fx.cli();
+    let listed = reconnectable(&mut cli);
+    assert_eq!(checking_words(&listed), AWAY_BLUE);
+    let refused = reconnect(&mut cli, GUID2, "cccc3333", "ABCD");
+    assert_eq!(checking_words(&refused), AWAY_BLUE);
+    drop(cli);
+    assert_eq!(
+        std::fs::read_to_string(&fx.drive.log).unwrap_or_default(),
+        calls,
+        "restic ran"
+    );
+    let mut after = Vec::new();
+    files_under(&fx.drive.root2, &mut after);
+    assert_eq!(after, before);
+    assert!(fx.store.saved.lock().unwrap().is_empty());
+    let mut app = fx.app();
+    assert_eq!(destination_ids(&mut app), [id]);
+    drop(app);
+    fx.stop();
+}
+
+// ---------------------------------------------------------------------------------------------
+// lil doctor's backup checks (workspace.doctor).
+// ---------------------------------------------------------------------------------------------
+
+/// `workspace.doctor`'s backup lines, `(id, state, detail)`.
+fn backup_lines(fx: &Fx) -> Vec<(String, String, String)> {
+    let mut cli = fx.cli();
+    let out = cli.tool_ok("workspace.doctor", json!({"fix": false}), Some(&next_key()));
+    out["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["id"].as_str().unwrap().starts_with("backup."))
+        .map(|c| {
+            (
+                c["id"].as_str().unwrap().to_string(),
+                c["state"].as_str().unwrap().to_string(),
+                c["detail"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn line(id: &str, state: &str, detail: &str) -> (String, String, String) {
+    (id.to_string(), state.to_string(), detail.to_string())
+}
+
+/// A drive whose backups open, then not connected, then whose password doesn't open them; the
+/// newest backup none yet, just now, then 8 days ago. No line names a path.
+#[test] // spec: OPS-103
+fn the_doctor_checks_each_drive_and_the_newest_backup() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let id = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let drive = format!("backup.drive.{id}");
+    let tool = line(
+        "backup.restic",
+        "ok",
+        "backup tool: restic 0.20.0, matching its pin",
+    );
+    assert_eq!(
+        backup_lines(&fx),
+        [
+            tool.clone(),
+            line(
+                &drive,
+                "ok",
+                "backup drive BLUE: connected, and its backups open"
+            ),
+            line("backup.age", "warning", "last backup: none yet"),
+        ]
+    );
+
+    assert_eq!(run_backup(&mut app)["status"], "succeeded");
+    assert_eq!(
+        backup_lines(&fx)[2],
+        line("backup.age", "ok", "last backup: just now")
+    );
+
+    fx.drive.mounted.store(false, Ordering::SeqCst);
+    fx.clock.advance(8 * DAY);
+    let lines = backup_lines(&fx);
+    assert_eq!(
+        lines,
+        [
+            tool.clone(),
+            line(&drive, "warning", "backup drive BLUE: not connected"),
+            line(
+                "backup.age",
+                "warning",
+                "last backup: 8 days ago; back up now"
+            ),
+        ]
+    );
+
+    fx.drive.mounted.store(true, Ordering::SeqCst);
+    fx.drive.script(&[row(&["snapshots"], &[], 12)]);
+    assert_eq!(
+        backup_lines(&fx)[1],
+        line(
+            &drive,
+            "problem",
+            "backup drive BLUE: the password on this PC doesn't open its backups; run lil \
+             backup reconnect"
+        )
+    );
+    let root = fx.drive.root.display().to_string();
+    assert!(
+        backup_lines(&fx).iter().all(|l| !l.2.contains(&root)),
+        "a line names a path"
+    );
     drop(app);
     fx.stop();
 }

@@ -117,6 +117,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use lil_platform::volume::Volume;
 use lil_platform::{Clock, Env};
 use lil_protocol::app::{BackupAddFacts, BackupRemoveFacts, ConfirmFacts, SheetTo};
+use lil_protocol::backup::{BackupReconnectResult, BackupReconnectableResult, ReconnectableDrive};
 use lil_protocol::codes::{self, CodeSpec};
 use lil_protocol::{CallerKind, EffectClass, ErrorBody, Listed, Outcome, ToolOutput};
 use schemars::JsonSchema;
@@ -129,6 +130,7 @@ use super::registry::{
     CallCtx, ConfirmPolicy, FinishedCall, Registry, ToolMeta, facts_fn, typed_tool,
 };
 use crate::backup::drive::{self, BACKUPS_FOLDER, Found, MARKER_FILE, Marker, Protected, WhyNot};
+use crate::backup::pin;
 use crate::backup::records::{self, DEFAULT_LABEL, KIND_DRIVE, Record, RunOutcome};
 use crate::backup::restic::{self, Message, RepoAddr, Restic};
 use crate::backup::run::{self, Cancelled, Phase, RunCtx, RunResult, Setup, TAG_MANUAL};
@@ -403,6 +405,28 @@ fn still_checking_message(label: &str, left: Left, adding: bool) -> String {
 /// core left marked (Appendix L "The recovery sheet").
 const MARKS_UNREAD: &str = "LILITH couldn't read which backup drives it is still checking. Start \
                             LILITH again before adding a drive.";
+
+/// `backup/reconnect`'s refusal when no connected volume holds the repository it names, or
+/// any it could take (Appendix L "`lil backup`").
+pub const RECONNECT_NOTHING_FOUND: &str =
+    "No LILITH backups were found on a connected drive. Connect the backup drive, then try again.";
+/// `backup/reconnect`'s `backup.wrong_password` (Appendix L "`lil backup`").
+pub const RECONNECT_WRONG_PASSWORD: &str =
+    "That password doesn't open these backups. Nothing was changed.";
+/// `backup/reconnect`'s `backup.password_differs` (Appendix D; Appendix L "`lil backup`").
+pub const RECONNECT_PASSWORD_DIFFERS: &str = "These backups use another password than \
+    LILITH's other backups on this PC, and LILITH keeps one password for all of them. Nothing \
+    was changed.";
+/// `lil doctor`'s line for a drive whose password here doesn't open its backups.
+const DOCTOR_WRONG_PASSWORD: &str =
+    "the password on this PC doesn't open its backups; run lil backup reconnect";
+
+/// A reconnected drive's label: its volume's, else [`DEFAULT_LABEL`].
+fn volume_label(volume: &Volume) -> String {
+    Some(volume.label.trim().to_string())
+        .filter(|l| records::valid_label(l))
+        .unwrap_or_else(|| DEFAULT_LABEL.to_string())
+}
 
 /// `backup.destination_remove`'s refusal when the remove of `label` can't be recorded for a
 /// later start (Appendix L "The recovery sheet").
@@ -1136,6 +1160,7 @@ impl Backups {
     fn restic(&self, repo: RepoAddr, id: &str, operation: &secret::Operation) -> Restic {
         Restic::new(
             self.setup.restic_exe.clone(),
+            self.setup.restic_pin.clone(),
             repo,
             self.env.local_dir().join("cache").join("restic"),
             restic::password_command(&self.setup.lil_exe, id),
@@ -1399,6 +1424,7 @@ impl Backups {
                 states: self.states.clone(),
                 workspace: workspace.clone(),
                 restic_exe: self.setup.restic_exe.clone(),
+                restic_pin: self.setup.restic_pin.clone(),
                 lil_exe: self.setup.lil_exe.clone(),
                 clock: self.clock.clone(),
                 facts: self.setup.facts.clone(),
@@ -2124,6 +2150,427 @@ impl Backups {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|(h, _)| h != id);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // lil backup reconnect: backup/reconnectable and backup/reconnect
+    // -----------------------------------------------------------------------------------------
+
+    /// What refuses `backup/reconnectable` and `backup/reconnect` before anything is read, as
+    /// it refuses `backup.destination_add` (one password covers every repository, and a drive
+    /// left checking may keep its own): marks this start couldn't read, a drive a stopped core
+    /// left marked that is still checked, and a run or restore that is out.
+    fn reconnect_refusal(&self, trace_id: &str) -> Option<ErrorBody> {
+        if self.marks_unread.load(Ordering::SeqCst) {
+            return Some(ErrorBody::new(
+                &codes::BACKUP_DESTINATION_MISSING,
+                MARKS_UNREAD,
+                trace_id,
+            ));
+        }
+        if let Some(refused) = self.still_checking(None, true, trace_id) {
+            return Some(refused);
+        }
+        self.busy_now().then(|| self.busy(trace_id))
+    }
+
+    /// Whether the password this PC holds for `record`, whose repository is the folder `repo`,
+    /// doesn't open it: no entry, or restic's exit code 12 (`snapshots`, a stale lock unlocked
+    /// once). `false` when it opens, or when that can't be told.
+    async fn password_fails(&self, record: &Record, repo: PathBuf) -> bool {
+        match self.shared.secrets.get(&entry(&record.id)) {
+            Ok(Some(_)) => {}
+            Ok(None) => return true,
+            Err(_) => return false,
+        }
+        let operation = self.shared.operations.open(&record.id, None);
+        let restic = self.restic(RepoAddr::Folder(repo), &record.id, &operation);
+        let outcome = blocking(move || restic.run_unlocking(&["snapshots"], |_| {})).await;
+        drop(operation);
+        outcome == restic::Outcome::WrongPassword
+    }
+
+    /// The repositories `lil backup reconnect` can offer (Appendix L "`lil backup`"), each with
+    /// its volume and the destination here that names it, if any: on every connected volume,
+    /// each repository whose marker no destination here names, and each that a destination
+    /// here names, on that destination's own volume, whose password on this PC doesn't open it.
+    /// A marker a destination names on another volume (a copied folder) is not offered.
+    async fn offered(
+        &self,
+        trace_id: &str,
+    ) -> Result<Vec<(Volume, Marker, Option<Record>)>, ErrorBody> {
+        let records = self.all_records(trace_id)?;
+        let hidden = self.hidden();
+        let mut offered = Vec::new();
+        for volume in self.volumes().await {
+            let root = volume.root.clone();
+            let markers = blocking(move || drive::repositories(&root)).await;
+            for marker in markers {
+                let named = records
+                    .iter()
+                    .find(|r| r.marker == marker.id && r.repo_id == marker.repo_id);
+                match named {
+                    None => offered.push((volume.clone(), marker, None)),
+                    Some(r)
+                        if r.volume_guid.eq_ignore_ascii_case(&volume.guid)
+                            && !hidden.contains(&r.id) =>
+                    {
+                        let repo = volume.root.join(BACKUPS_FOLDER).join(&marker.repo_id);
+                        if self.password_fails(r, repo).await {
+                            offered.push((volume.clone(), marker, Some(r.clone())));
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        Ok(offered)
+    }
+
+    /// `backup/reconnectable` (Appendix D; Appendix L "`lil backup`"): the repositories
+    /// [`Backups::offered`] lists, one entry each, under the destinations' lock so no add is
+    /// half made meanwhile. The router has checked the caller.
+    pub async fn reconnectable(
+        &self,
+        trace_id: &str,
+    ) -> Result<BackupReconnectableResult, ErrorBody> {
+        let _changing = self.changing.lock().await;
+        if let Some(refused) = self.reconnect_refusal(trace_id) {
+            return Err(refused);
+        }
+        let drives = self
+            .offered(trace_id)
+            .await?
+            .into_iter()
+            .map(|(volume, marker, _)| ReconnectableDrive {
+                label: volume_label(&volume),
+                volume_guid: volume.guid,
+                repo_id: marker.repo_id,
+                root: volume.root.display().to_string(),
+                made: marker.created,
+            })
+            .collect();
+        Ok(BackupReconnectableResult { drives })
+    }
+
+    /// `backup/reconnect {volume_guid, repo_id, password}` (Appendix D; Appendix L "The
+    /// password", "`lil backup`"), under the destinations' lock, after the refusals of
+    /// [`Backups::reconnect_refusal`]. The repository is one [`Backups::offered`] lists, found by
+    /// its volume's GUID and its marker, never a drive letter; else `backup.destination_missing`.
+    /// Nothing is written until restic has opened it with the password, which is held in memory
+    /// for its operation only (`snapshots`, a stale lock unlocked once): exit code 12 is
+    /// `backup.wrong_password`, another failure `backup.tool`. With another destination whose
+    /// password this PC holds, the password must be that one (`backup.password_differs`). Then
+    /// a new destination's record is saved (its `marker` the marker's id, its label the
+    /// volume's) and its password's entry, the record removed again if the entry fails; a
+    /// destination already here keeps its record and gets the password as its entry. The
+    /// password is never logged; the log names the destination only.
+    pub async fn reconnect(
+        &self,
+        volume_guid: &str,
+        repo_id: &str,
+        typed: &str,
+        trace_id: &str,
+    ) -> Result<BackupReconnectResult, ErrorBody> {
+        let _changing = self.changing.lock().await;
+        if let Some(refused) = self.reconnect_refusal(trace_id) {
+            return Err(refused);
+        }
+        let password = secret::from_sheet(typed);
+        let Some((volume, marker, named)) = self
+            .offered(trace_id)
+            .await?
+            .into_iter()
+            .find(|(v, m, _)| v.guid.eq_ignore_ascii_case(volume_guid) && m.repo_id == repo_id)
+        else {
+            return Err(ErrorBody::new(
+                &codes::BACKUP_DESTINATION_MISSING,
+                RECONNECT_NOTHING_FOUND,
+                trace_id,
+            ));
+        };
+        let records = self.all_records(trace_id)?;
+        let id = named
+            .as_ref()
+            .map_or_else(|| records::new_id(&records), |r| r.id.clone());
+        let repo = volume.root.join(BACKUPS_FOLDER).join(&marker.repo_id);
+        let operation = self.shared.operations.open(&id, Some(password.clone()));
+        let restic = self.restic(RepoAddr::Folder(repo), &id, &operation);
+        let outcome = blocking(move || restic.run_unlocking(&["snapshots"], |_| {})).await;
+        drop(operation);
+        match outcome {
+            restic::Outcome::Ok => {}
+            restic::Outcome::WrongPassword => {
+                tracing::info!(destination = %id, "a reconnect's password doesn't open the backups; nothing was changed");
+                return Err(ErrorBody::new(
+                    &codes::BACKUP_WRONG_PASSWORD,
+                    RECONNECT_WRONG_PASSWORD,
+                    trace_id,
+                ));
+            }
+            restic::Outcome::NoRepo => {
+                return Err(ErrorBody::new(
+                    &codes::BACKUP_DESTINATION_MISSING,
+                    RECONNECT_NOTHING_FOUND,
+                    trace_id,
+                ));
+            }
+            other => {
+                let label = named
+                    .as_ref()
+                    .map_or_else(|| volume_label(&volume), |r| r.label.clone());
+                return Err(restic_error(other, &label, trace_id).unwrap_or_else(|| {
+                    ErrorBody::new(
+                        &codes::BACKUP_TOOL,
+                        run::tool_message("it ended with an exit code it shouldn't have here"),
+                        trace_id,
+                    )
+                }));
+            }
+        }
+        // One password for every repository: the other destinations' (the first in
+        // `suite.toml`'s order whose password this PC holds).
+        for other in records.iter().filter(|r| r.id != id) {
+            match self.shared.secrets.get(&entry(&other.id)) {
+                Ok(Some(held)) if held == password => break,
+                Ok(Some(_)) => {
+                    tracing::info!(destination = %id, "a reconnect's password differs from the other destinations'; nothing was changed");
+                    return Err(ErrorBody::new(
+                        &codes::BACKUP_PASSWORD_DIFFERS,
+                        RECONNECT_PASSWORD_DIFFERS,
+                        trace_id,
+                    ));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(ErrorBody::new(
+                        &codes::STORE_IO,
+                        format!(
+                            "The backup password can't be read from Credential Manager: {}",
+                            e.0
+                        ),
+                        trace_id,
+                    ));
+                }
+            }
+        }
+        let saved_entry = |e: secret::StoreError| {
+            ErrorBody::new(
+                &codes::STORE_IO,
+                format!(
+                    "The backup password can't be saved in Credential Manager: {}",
+                    e.0
+                ),
+                trace_id,
+            )
+        };
+        let (label, added) = match named {
+            Some(record) => {
+                self.shared
+                    .secrets
+                    .set(&entry(&id), &password)
+                    .map_err(saved_entry)?;
+                (record.label, false)
+            }
+            None => {
+                let label = volume_label(&volume);
+                let record = Record {
+                    id: id.clone(),
+                    label: label.clone(),
+                    created: lil_schema::time::rfc3339(self.now()),
+                    repo_id: marker.repo_id.clone(),
+                    volume_guid: volume.guid.clone(),
+                    marker: marker.id.clone(),
+                    path: records::repository_path(&marker.repo_id),
+                };
+                records::add(&self.env, &record, &self.fp)
+                    .await
+                    .map_err(|e| e.to_error(trace_id))?;
+                if let Err(e) = self.shared.secrets.set(&entry(&id), &password) {
+                    if let Err(e) = records::remove(&self.env, &id, &self.fp).await {
+                        tracing::error!(destination = %id, error = %e, "a reconnected destination whose password couldn't be saved couldn't be forgotten");
+                    }
+                    return Err(saved_entry(e));
+                }
+                (label, true)
+            }
+        };
+        drop(password);
+        tracing::info!(destination = %id, added, "a backup drive was reconnected");
+        self.changed(Some(&id), None, None).await;
+        Ok(BackupReconnectResult {
+            destination: id,
+            label,
+            added,
+        })
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // workspace.doctor's backup checks
+    // -----------------------------------------------------------------------------------------
+
+    /// `lil doctor`'s backup checks (Appendix L "`lil doctor`'s backup checks"), as
+    /// `(id, state, detail)`: `backup.restic`, then `backup.destinations` when there is no
+    /// destination, one `backup.drive.<destination id>` per destination, and `backup.age`. A
+    /// drive's repository is opened with `snapshots` (its operation open, a stale lock unlocked
+    /// once), except while a run or restore is out. No path is in any detail.
+    pub(crate) async fn doctor_checks(&self) -> Vec<(String, &'static str, String)> {
+        let mut checks = Vec::new();
+        let (exe, pin) = (self.setup.restic_exe.clone(), self.setup.restic_pin.clone());
+        let version = pin.version.clone();
+        let state = blocking(move || pin::check(&exe, &pin)).await;
+        checks.push(match state {
+            pin::ExeState::Matches => (
+                "backup.restic".to_string(),
+                "ok",
+                format!("backup tool: restic {version}, matching its pin"),
+            ),
+            pin::ExeState::Missing => (
+                "backup.restic".to_string(),
+                "problem",
+                format!("backup tool: {}", pin::MISSING),
+            ),
+            pin::ExeState::Mismatch => (
+                "backup.restic".to_string(),
+                "problem",
+                format!("backup tool: {}", pin::MISMATCH),
+            ),
+        });
+        let shown = match self.shown("") {
+            Ok(shown) => shown,
+            Err(e) => {
+                checks.push((
+                    "backup.destinations".to_string(),
+                    "problem",
+                    format!("backups: the backup drives can't be read: {}", e.message),
+                ));
+                return checks;
+            }
+        };
+        if shown.is_empty() {
+            checks.push((
+                "backup.destinations".to_string(),
+                "warning",
+                "backups: no backup drive yet; add one in the Backups panel".to_string(),
+            ));
+        }
+        let volumes = self.volumes().await;
+        let db = self.states.suite();
+        let mut newest_ok = None;
+        for (record, checking) in shown {
+            let learned = records::learned(db, &record.id).await.unwrap_or_default();
+            newest_ok = newest_ok.max(learned.last_ok);
+            let (state, detail) = if checking {
+                (
+                    "warning",
+                    "LILITH is checking this drive's backups".to_string(),
+                )
+            } else {
+                self.drive_check(&record, &learned, &volumes).await
+            };
+            checks.push((
+                format!("backup.drive.{}", record.id),
+                state,
+                format!("backup drive {}: {detail}", record.label),
+            ));
+        }
+        let now = self.now();
+        checks.push(match newest_ok {
+            None => (
+                "backup.age".to_string(),
+                "warning",
+                "last backup: none yet".to_string(),
+            ),
+            Some(at) if now - at >= status::WARN_AFTER_SECS => (
+                "backup.age".to_string(),
+                "warning",
+                format!("last backup: {} days ago; back up now", (now - at) / 86_400),
+            ),
+            Some(at) => (
+                "backup.age".to_string(),
+                "ok",
+                format!("last backup: {}", status::when(now - at)),
+            ),
+        });
+        checks
+    }
+
+    /// One destination's doctor line, its state and the words after its label.
+    async fn drive_check(
+        &self,
+        record: &Record,
+        learned: &records::Learned,
+        volumes: &[Volume],
+    ) -> (&'static str, String) {
+        let check_failed = || {
+            let message = learned
+                .check_message
+                .clone()
+                .or_else(|| learned.last_run.as_ref().and_then(|r| r.message.clone()))
+                .unwrap_or_default();
+            (
+                "problem",
+                format!(
+                    "its last check found a problem: {message}; back up again to check it again"
+                ),
+            )
+        };
+        let repo = match drive::find(&record.drive(), volumes) {
+            Found::Imposter => {
+                return (
+                    "problem",
+                    "the drive that holds its backups isn't the one that was added, so nothing \
+                     is written to it"
+                        .to_string(),
+                );
+            }
+            Found::Absent => return ("warning", "not connected".to_string()),
+            Found::Here(repo) => repo,
+        };
+        if !matches!(self.shared.secrets.get(&entry(&record.id)), Ok(Some(_))) {
+            return ("problem", DOCTOR_WRONG_PASSWORD.to_string());
+        }
+        if self.busy_now() {
+            return (
+                "ok",
+                "connected; its backups aren't opened while a backup or a restore runs".to_string(),
+            );
+        }
+        let operation = self.shared.operations.open(&record.id, None);
+        let restic = self.restic(RepoAddr::Folder(repo), &record.id, &operation);
+        let outcome = blocking(move || restic.run_unlocking(&["snapshots"], |_| {})).await;
+        drop(operation);
+        match outcome {
+            restic::Outcome::Ok => {}
+            restic::Outcome::WrongPassword => {
+                return ("problem", DOCTOR_WRONG_PASSWORD.to_string());
+            }
+            other => {
+                let message = restic_error(other, &record.label, "")
+                    .map(|e| e.message)
+                    .unwrap_or_default();
+                return ("problem", format!("its backups can't be read: {message}"));
+            }
+        }
+        if learned.check_failed {
+            return check_failed();
+        }
+        let cleanup = learned.last_run.as_ref().filter(|r| {
+            matches!(
+                r.failed_step,
+                Some(records::Step::Retention | records::Step::Prune)
+            )
+        });
+        if let Some(run) = cleanup {
+            return (
+                "warning",
+                format!(
+                    "old backups couldn't be removed: {}",
+                    run.message.clone().unwrap_or_default()
+                ),
+            );
+        }
+        ("ok", "connected, and its backups open".to_string())
     }
 
     /// The refusal ([`still_checking_message`], `backup.destination_missing`) for a new drive a
@@ -3266,6 +3713,8 @@ impl JobCompletion for RestoreJob {
 
 /// Registers the seven backup tools on `reg` (module docs).
 pub fn register_backup_tools(reg: &mut Registry, backups: &Arc<Backups>) {
+    // `workspace.doctor`'s backup checks ask these services.
+    let _ = reg.backups().set(backups.clone());
     let b = backups.clone();
     reg.register(typed_tool(
         "backup.status",

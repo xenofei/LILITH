@@ -155,6 +155,9 @@ pub struct Setup {
     pub facts: Facts,
     /// restic (`Env::tool_path("restic")`).
     pub restic_exe: PathBuf,
+    /// What `restic_exe` must be before it is run: the compiled pin, or on a test channel
+    /// `LIL_TEST_RESTIC_PIN`'s hash ([`super::pin`]).
+    pub restic_pin: super::pin::Pin,
     /// The `lil.exe` restic runs as its password command.
     pub lil_exe: PathBuf,
     /// Variables for restic's environment only.
@@ -197,6 +200,7 @@ impl Setup {
         Setup {
             facts,
             restic_exe: env.tool_path("restic").unwrap_or_default(),
+            restic_pin: super::pin::Pin::compiled(),
             lil_exe,
             restic_env: SecretEnv::none(),
             drain_within: crate::write_gate::DRAIN_WITHIN,
@@ -218,6 +222,8 @@ pub struct RunCtx {
     pub workspace: WorkspaceRef,
     /// restic (`Env::tool_path("restic")`).
     pub restic_exe: PathBuf,
+    /// [`Setup::restic_pin`].
+    pub restic_pin: super::pin::Pin,
     /// The `lil.exe` restic runs as its password command.
     pub lil_exe: PathBuf,
     pub clock: Arc<dyn Clock>,
@@ -635,6 +641,7 @@ async fn attempt(
     let make = |cancel: Option<&CancellationToken>| {
         let restic = Restic::new(
             ctx.restic_exe.clone(),
+            ctx.restic_pin.clone(),
             RepoAddr::Folder(repo.clone()),
             ctx.env.local_dir().join("cache").join("restic"),
             restic::password_command(&ctx.lil_exe, id),
@@ -774,6 +781,7 @@ async fn finish(
     let operation = ctx.shared.operations.open(id, None);
     let restic = Restic::new(
         ctx.restic_exe.clone(),
+        ctx.restic_pin.clone(),
         RepoAddr::Folder(saved.repo.clone()),
         ctx.env.local_dir().join("cache").join("restic"),
         restic::password_command(&ctx.lil_exe, id),
