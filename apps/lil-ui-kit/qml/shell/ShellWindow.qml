@@ -605,7 +605,7 @@ Window {
         function onSaveRequested() {
             root.saveLayout()
         }
-        function onCloseHeld(name) {
+        function onCloseHeld(name, sessionEnd) {
             // After the close event's delivery. The main window takes the keys for the ask (the
             // sheet may be in a floating window, which had them).
             // A minimized window is shown again first, as it was, or the ask would open unseen.
@@ -616,7 +616,7 @@ Window {
                     root.requestActivate()
                     quitAsk.panel = root.docks.backups ? root.docks.backups.content : null
                     if (!quitAsk.opened)
-                        quitAsk.ask()
+                        quitAsk.ask(sessionEnd)
                 })
         }
     }

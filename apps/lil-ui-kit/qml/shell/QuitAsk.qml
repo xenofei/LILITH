@@ -8,9 +8,10 @@
 // - "first": an add is running and no destination was listed when the hold started, so the add
 //   likely makes the password: the sheet's words, and one more line saying the sheet is coming;
 // - "adding": an add is running and a destination was listed then (the password exists): quitting
-//   doesn't stop the add, which the core finishes;
-// - "confirmation": the add still waits for its confirmation: quitting means it isn't added, and
-//   the first button goes to Confirmations (the shell's onBack).
+//   doesn't stop the add, which the core finishes; but at a logoff or shutdown (`sessionEnd`)
+//   Windows ends the core too, so the add stops and must be made again;
+// - "confirmation": the add still waits for its confirmation: quitting (or the session's end)
+//   means it isn't added, and the first button goes to Confirmations (the shell's onBack).
 // When the panel's reason to hold ends while it is open (the add ends with no sheet, fails, or the
 // sheet is stored), it closes by itself, quitting nothing and going nowhere.
 //
@@ -27,6 +28,8 @@ T.Popup {
     property var panel: null
     // The panel listed a destination when the hold started.
     property bool destinationAtHold: false
+    // Held at a logoff or shutdown, not at a close.
+    property bool sessionEnd: false
     readonly property bool sheetShown: !!panel && !!panel.sheetLoader.item
     readonly property bool sheetAwaited: !!panel && panel.sheetAwaited === true && !sheetShown
     readonly property string form: !sheetAwaited ? "sheet"
@@ -35,10 +38,15 @@ T.Popup {
     readonly property string title: form === "sheet" || form === "first" ? "Your recovery sheet isn't stored yet."
                                                                          : "A backup drive is still being added."
     readonly property string message: form === "confirmation"
-                                      ? "It's waiting for your answer in Confirmations. If you quit now, it isn't added: "
-                                        + "add it again later."
+                                      ? (sessionEnd ? "It's waiting for your answer in Confirmations. If Windows signs "
+                                                      + "out or shuts down now, it isn't added: add it again later."
+                                                    : "It's waiting for your answer in Confirmations. If you quit now, "
+                                                      + "it isn't added: add it again later.")
                                       : form === "adding"
-                                      ? "If you quit now, LILITH still finishes adding it, and Backups shows it next time."
+                                      ? (sessionEnd ? "Signing out or shutting down now stops it before it's done: add "
+                                                      + "the drive again later."
+                                                    : "If you quit now, LILITH still finishes adding it, and Backups "
+                                                      + "shows it next time.")
                                       : "LILITH shows the backup password only once. If you quit now, you can't see "
                                         + "it again, and these backups can't be restored on another PC."
     readonly property string awaitedLine: "A backup drive is still being added. If that makes the backup password, "
@@ -58,7 +66,8 @@ T.Popup {
     property bool _dismissed: false
     property bool _held: false
 
-    function ask() {
+    function ask(atSessionEnd) {
+        sessionEnd = atSessionEnd === true
         _quitting = false
         _dismissed = false
         destinationAtHold = !!panel && panel.hasDestination === true

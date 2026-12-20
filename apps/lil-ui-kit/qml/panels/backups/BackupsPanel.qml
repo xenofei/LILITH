@@ -59,8 +59,12 @@ Rectangle {
     readonly property bool sheetAwaited: addDrive.adding
     // The confirmation the add that is out still waits for, "" for none.
     readonly property string awaitedConfirmation: addDrive.awaitedConfirmation
-    // The status lists a destination: a password was made before (the shell's quit ask words).
-    readonly property bool hasDestination: destinations.length > 0
+    // Both the status and the add view's own `backup.destinations` answer list a destination: a
+    // password was made before (the shell's quit ask words). Either listing none, or not read, is
+    // taken as none.
+    readonly property bool hasDestination: destinations.length > 0 && !!addDrive.answer
+                                           && Array.isArray(addDrive.answer.destinations)
+                                           && addDrive.answer.destinations.length > 0
     // A recovery sheet is open and "I have stored this" isn't checked, or may yet come: the shell
     // holds the main window's close and asks first (ShellWindow.holdsClose). It carries no secret.
     readonly property bool sheetPending: (!!sheetLoader.item && !sheetLoader.item.stored) || sheetAwaited

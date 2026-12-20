@@ -10,12 +10,13 @@
 //                                 whose QML function holdsClose() returns true keeps its close:
 //                                 the close event is ignored before KDDockWidgets or the shell
 //                                 sees it (its docks stay as they are, nothing is saved), and
-//                                 closeHeld(name) asks the window what to do. The Backups panel's
-//                                 unconfirmed recovery sheet holds it so (the shell's holdsClose).
+//                                 closeHeld(name, false) asks the window what to do. The Backups
+//                                 panel's unconfirmed recovery sheet holds it so (the shell's
+//                                 holdsClose).
 //                                 A logoff or shutdown sends no close event: the layout is saved,
 //                                 then, if a main window holds its close and the session manager
 //                                 lets the app interact, the end of the session is cancelled
-//                                 (Windows names LILITH as what stops it) and closeHeld(name)
+//                                 (Windows names LILITH as what stops it) and closeHeld(name, true)
 //                                 asks the window, as for a close. When it may not interact, the
 //                                 session ends unheld. sessionEnding(interactionAllowed) is the
 //                                 same step without a session manager (the test hook);
@@ -87,7 +88,8 @@ signals:
     void mainWindowClosing(const QString &name);
     // Main window `name` was asked to close, or the session to end, and its holdsClose() kept it
     // open.
-    void closeHeld(const QString &name);
+    // `sessionEnd`: held at a logoff or shutdown, not at a close.
+    void closeHeld(const QString &name, bool sessionEnd);
     // A press, a touch or a pen reached this window (a floating dock's is another window: a popup's own
     // close-on-press-outside never hears of it, and it may not change which window is active).
     void windowPressed(QWindow *window);

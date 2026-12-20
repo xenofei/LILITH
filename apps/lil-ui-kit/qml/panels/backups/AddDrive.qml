@@ -13,7 +13,10 @@
 // While the add is out a line says so: "Waiting for your answer in Confirmations." while its
 // confirmation is pending (from the call's `pending` until the `confirmations` topic says that
 // confirmation was answered, expired or cancelled), else "Adding <name>…" (the name typed, else
-// the drive's volume label, else "Unnamed drive").
+// the drive's volume label, else "Unnamed drive"). A `snapshot` or `resync_required` on that topic
+// (events may have been missed) reads the confirmation again (`app/confirmation.get`): the wait
+// ends unless it is still pending; an unknown one (`confirm.unknown`) ends it too, any other
+// error keeps it.
 pragma ComponentBehavior: Bound
 import QtQuick
 import Lilith.UiKit
@@ -120,10 +123,32 @@ Column {
         awaitedConfirmation = id
         if (!_confirmations)
             _confirmations = CoreCall.subscribe(core, "confirmations", root, (kind, seq, data) => {
+                if (kind === "snapshot" || kind === "resync_required") {
+                    root.readWait()
+                    return
+                }
                 const c = kind === "event" && data ? data.confirmation : null
                 if (c && c.id === root.awaitedConfirmation && data.kind !== "pending")
                     root.endWait()
             })
+    }
+
+    // Whether the confirmation waited for is still pending, read again.
+    function readWait() {
+        const id = awaitedConfirmation
+        if (id === "")
+            return
+        CoreCall.appCall(core, "app/confirmation.get", {confirmation_id: id}, {
+            owner: root,
+            ok: r => {
+                if (id === root.awaitedConfirmation && !(r && r.confirmation && r.confirmation.state === "pending"))
+                    root.endWait()
+            },
+            error: e => {
+                if (id === root.awaitedConfirmation && e && e.code === "confirm.unknown")
+                    root.endWait()
+            }
+        })
     }
 
     function endWait() {

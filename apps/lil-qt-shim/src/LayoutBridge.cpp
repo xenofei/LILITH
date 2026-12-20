@@ -119,7 +119,7 @@ bool LayoutBridge::eventFilter(QObject *watched, QEvent *event)
         // with no holdsClose() function holds nothing.
         if (holdsClose(w)) {
             event->ignore();
-            emit closeHeld(it.value());
+            emit closeHeld(it.value(), false);
             return true;
         }
         emit mainWindowClosing(it.value());
@@ -145,7 +145,7 @@ bool LayoutBridge::endSession(const std::function<bool()> &mayInteract)
             continue;
         if (!mayInteract())
             return false;
-        emit closeHeld(it.value());
+        emit closeHeld(it.value(), true);
         return true;
     }
     return false;
