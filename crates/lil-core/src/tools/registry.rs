@@ -84,7 +84,7 @@ impl CallCtx {
     pub fn job_caller(&self) -> JobCaller {
         JobCaller {
             caller: self.session.caller.clone(),
-            idem_scope: format!("{}|{}", self.session.caller, self.session.workspace_id()),
+            idem_scope: self.session.idem_scope(),
             workspace: self.workspace.clone(),
             trace_id: self.trace_id.clone(),
             idem_key: self.idem_key.clone(),
@@ -406,15 +406,24 @@ where
 /// caller gets once ([`ToolMeta::stored`]).
 pub type StoredFn = fn(&ToolOutput) -> ToolOutput;
 
-/// What runs after a tool's call once the dispatcher has tried to store its outcome
-/// ([`ToolMeta::finished`]): its `ok` answer if it had one, whether its idempotency row was
-/// finished, and the call's trace id. `Some` replaces what the caller gets.
+/// What a tool's [`ToolMeta::finished`] hook is told about one call.
+#[derive(Debug, Clone)]
+pub struct FinishedCall {
+    /// The call's `ok` answer, as sent; `None` for any other outcome.
+    pub output: Option<ToolOutput>,
+    /// `false` only when the tool ran and its idempotency row couldn't be finished (the answer
+    /// is `state.unavailable` with `data.ran: true`).
+    pub saved: bool,
+    /// The call's idempotency scope (`<caller>|<workspace id>`) and key, which tell one call
+    /// from every other.
+    pub scope: String,
+    pub key: Option<String>,
+    pub trace_id: String,
+}
+
+/// A tool's [`ToolMeta::finished`] hook. `Some` replaces what the caller gets.
 pub type FinishedFn = Arc<
-    dyn Fn(
-            Option<ToolOutput>,
-            bool,
-            String,
-        ) -> Pin<Box<dyn Future<Output = Option<Outcome<ToolOutput>>> + Send>>
+    dyn Fn(FinishedCall) -> Pin<Box<dyn Future<Output = Option<Outcome<ToolOutput>>> + Send>>
         + Send
         + Sync,
 >;
@@ -432,11 +441,16 @@ pub struct ToolMeta {
     /// whole answer once (Appendix L: `backup.destination_add`'s recovery sheet is stored as
     /// `null`). `None`: the answer is stored as given.
     pub stored: Option<StoredFn>,
-    /// Runs after every call of the tool that got as far as running it, once its idempotency
-    /// row is finished (`true`, also for a call with no key or an error that released it) or
-    /// couldn't be (`false`: `state.unavailable` with `data.ran`). Its `Some` replaces the
-    /// answer: `backup.destination_add` undoes an add whose recovery sheet would otherwise
-    /// never be seen (Appendix L).
+    /// Runs at the end of every call of the tool that reached stages 3–9 (a fresh call, or one
+    /// resumed once its confirmation was answered), after the dispatcher finished or released
+    /// the call's row, whatever the outcome: also when the call answered
+    /// `pending_confirmation` or a stage refused it before the tool ran, so the hook tells its
+    /// own call from others by [`FinishedCall::scope`] and [`FinishedCall::key`]. It is not
+    /// run for a call that ended before stage 3 (invalid arguments, no key, a read-only
+    /// workspace, a key already running, or a replay of a stored outcome). Its `Some`
+    /// replaces the answer; when the row couldn't be finished, the dispatcher then releases
+    /// it, so a retry with the same key runs as a new call. `backup.destination_add` undoes
+    /// an add whose recovery sheet would otherwise never be seen (Appendix L).
     pub finished: Option<FinishedFn>,
 }
 

@@ -10,8 +10,8 @@
 //! durations are failure deadlines only (QA-031).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use lil_core::backup::Shared;
@@ -31,6 +31,7 @@ use lil_core::tools::{Dispatcher, PipelineHooks, Registry};
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
 use lil_platform::volume::Volume;
 use lil_platform::{Clock, IdSource};
+use lil_protocol::app::{Answer, ConfirmationAnswerParams};
 use lil_protocol::{CallerKind, Outcome, ToolCallParams, ToolOutput};
 use lil_testkit::files::write_file;
 use lil_testkit::{FakeClock, RawPipe, SeqIds, TestApp, TestEnv, ensure_built};
@@ -150,6 +151,66 @@ struct Drive {
     script: PathBuf,
     log: PathBuf,
     mounted: Arc<AtomicBool>,
+    /// How many times the core has listed the volumes.
+    volume_calls: Arc<AtomicUsize>,
+    hold: Arc<Hold>,
+}
+
+/// Holds one listing of the volumes, when armed, until released: a test's way to stop a call
+/// at a known point.
+#[derive(Default)]
+struct Hold {
+    state: Mutex<HoldState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct HoldState {
+    armed: bool,
+    holding: bool,
+    released: bool,
+}
+
+impl Hold {
+    /// The next listing waits for [`Hold::release`]; the ones after it don't.
+    fn arm(&self) {
+        let mut s = self.state.lock().unwrap();
+        *s = HoldState {
+            armed: true,
+            ..HoldState::default()
+        };
+    }
+
+    fn pass(&self) {
+        let mut s = self.state.lock().unwrap();
+        if !s.armed {
+            return;
+        }
+        s.armed = false;
+        s.holding = true;
+        self.changed.notify_all();
+        let (mut s, waited) = self
+            .changed
+            .wait_timeout_while(s, DEADLINE, |s| !s.released)
+            .unwrap();
+        assert!(!waited.timed_out(), "the held listing was never released");
+        s.holding = false;
+    }
+
+    /// Waits until a listing is held.
+    fn wait_holding(&self) {
+        let s = self.state.lock().unwrap();
+        let (_s, waited) = self
+            .changed
+            .wait_timeout_while(s, DEADLINE, |s| !s.holding)
+            .unwrap();
+        assert!(!waited.timed_out(), "no listing was held");
+    }
+
+    fn release(&self) {
+        self.state.lock().unwrap().released = true;
+        self.changed.notify_all();
+    }
 }
 
 impl Drive {
@@ -164,6 +225,8 @@ impl Drive {
             script: env.root().join("script.json"),
             log: env.root().join("calls.jsonl"),
             mounted: Arc::new(AtomicBool::new(true)),
+            volume_calls: Arc::new(AtomicUsize::new(0)),
+            hold: Arc::new(Hold::default()),
         };
         d.script(&[]);
         d
@@ -182,9 +245,12 @@ impl Drive {
 
     fn setup(&self, env: &TestEnv) -> Setup {
         let (root, root2, mounted) = (self.root.clone(), self.root2.clone(), self.mounted.clone());
+        let (calls, hold) = (self.volume_calls.clone(), self.hold.clone());
         Setup {
             facts: Facts {
                 volumes: Arc::new(move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    hold.pass();
                     let first = mounted.load(Ordering::SeqCst).then(|| Volume {
                         guid: GUID.into(),
                         root: root.clone(),
@@ -349,6 +415,41 @@ impl Fx {
 fn next_key() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     format!("bk-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// How many stand-in calls had `arg` among their arguments.
+fn restic_calls(drive: &Drive, arg: &str) -> usize {
+    std::fs::read_to_string(&drive.log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| {
+            serde_json::from_str::<Value>(l).is_ok_and(|v| {
+                v["args"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|x| x == arg))
+            })
+        })
+        .count()
+}
+
+/// Waits until `done`, failing at the deadline.
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let until = std::time::Instant::now() + DEADLINE;
+    while !done() {
+        assert!(std::time::Instant::now() < until, "never: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A `restic init` row that waits for the file `release` (the stand-in's `wait_for`).
+fn held_init(release: &Path) -> Value {
+    let mut held = row(
+        &["init"],
+        &[json!({"message_type": "initialized", "id": REPO_ID, "repository": "x"}).to_string()],
+        0,
+    );
+    held["wait_for"] = json!(release.display().to_string());
+    held
 }
 
 /// Calls `name` from `app` with a confirmation the app approves: the answer of the retry with
@@ -688,19 +789,15 @@ fn each_later_failure_of_an_add_undoes_the_earlier_steps() {
     fx.stop();
 }
 
-/// Two adds at once, from the app and from `lil`, while `restic init` takes a while: one
-/// password covers both destinations, and only one add gives a recovery sheet (Appendix L "The
+/// Two adds at once, from the app and from `lil`: the app's waits in `restic init` while the
+/// cli's checks that it makes the password, as it was told, and waits its turn. One password
+/// covers both destinations, and only one add gives a recovery sheet (Appendix L "The
 /// password").
 #[test] // spec: OPS-050
 fn two_adds_at_once_make_one_password() {
     let mut fx = Fx::new();
-    let mut slow = row(
-        &["init"],
-        &[json!({"message_type": "initialized", "id": REPO_ID, "repository": "x"}).to_string()],
-        0,
-    );
-    slow["line_ms"] = json!(1_500);
-    fx.drive.script(&[slow]);
+    let release = fx.env.root().join("release-init");
+    fx.drive.script(&[held_init(&release)]);
     let mut app = fx.app();
     let mut cli = fx.cli();
     // Both asked and approved before either runs: each was told it makes the password.
@@ -742,10 +839,21 @@ fn two_adds_at_once_make_one_password() {
         assert_eq!(answered["result"]["status"], "ok", "{answered}");
     }
     let (by_app, by_cli) = std::thread::scope(|scope| {
+        let from_app =
+            scope.spawn(|| app.tool("backup.destination_add", first_args, Some(&app_key)));
+        wait_until("the app's add is in restic init", || {
+            restic_calls(&fx.drive, "init") == 1
+        });
+        // The app's add holds the lock; the cli's checks its facts (listing the volumes once
+        // the destinations are read), then waits for the lock.
+        let listed = fx.drive.volume_calls.load(Ordering::SeqCst);
         let from_cli =
             scope.spawn(|| cli.tool("backup.destination_add", second_args, Some(&cli_key)));
-        let from_app = app.tool("backup.destination_add", first_args, Some(&app_key));
-        (from_app, from_cli.join().unwrap())
+        wait_until("the cli's add checked its facts", || {
+            fx.drive.volume_calls.load(Ordering::SeqCst) > listed
+        });
+        write_file(&release, b"");
+        (from_app.join().unwrap(), from_cli.join().unwrap())
     });
     assert_eq!(by_app["status"], "ok", "{by_app}");
     assert_eq!(by_cli["status"], "ok", "{by_cli}");
@@ -963,6 +1071,126 @@ fn session(caller: CallerKind) -> Arc<Session> {
     })
 }
 
+/// A dispatcher with the backup tools, built here, whose sessions are made with [`session`].
+struct Bare {
+    dispatcher: Dispatcher,
+    confirm: Arc<Confirm>,
+    store: Arc<Flaky>,
+}
+
+impl Bare {
+    fn new(env: &TestEnv, drive: &Drive) -> Bare {
+        let store = Arc::new(Flaky {
+            inner: MemoryStore::for_env(&env.env),
+            refuse_set: AtomicBool::new(false),
+            saved: Mutex::new(Vec::new()),
+        });
+        let states = Arc::new(
+            StateRegistry::open(&env.env, Arc::new(|what: &str| panic!("fatal: {what}"))).unwrap(),
+        );
+        let clock = FakeClock::new();
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let events = Arc::new(lil_core::events::EventBus::new(dyn_clock.clone()));
+        let ids: Arc<dyn IdSource> = Arc::new(SeqIds::new());
+        let hub = lil_core::workspace::WorkspaceHub::new(
+            env.env.clone(),
+            states.clone(),
+            events.clone(),
+            dyn_clock.clone(),
+            ids.clone(),
+            lil_core::store::FailPoints::none(),
+            Arc::new(lil_platform::fs::SystemProbe),
+            lil_core::watch::WatchConfig::default(),
+        );
+        let mut reg = Registry::new();
+        let backups = Backups::new(BackupParts {
+            env: env.env.clone(),
+            shared: Shared {
+                secrets: store.clone(),
+                ..Shared::for_env(&env.env)
+            },
+            setup: drive.setup(env),
+            states: states.clone(),
+            clock: dyn_clock.clone(),
+            events: events.clone(),
+            fp: lil_core::store::FailPoints::none(),
+        });
+        register_backup_tools(&mut reg, &backups);
+        let confirm = Confirm::new(
+            states.clone(),
+            events.clone(),
+            dyn_clock.clone(),
+            ids.clone(),
+            UiPresence::new(),
+            Arc::new(NoNotificationPath),
+            Duration::from_secs(30 * 60),
+            McpConfirmation::Core,
+            lil_core::store::FailPoints::none(),
+        );
+        confirm.presence().opened();
+        let hooks = PipelineHooks {
+            confirm: AgentConfirm::new(confirm.clone()),
+            ..PipelineHooks::plan2()
+        };
+        let lifecycle = Lifecycle::new(dyn_clock.clone(), lil_core::lifecycle::IDLE_EXIT_AFTER);
+        let dispatcher =
+            Dispatcher::new(reg, hooks, states, events, hub, ids, dyn_clock, lifecycle);
+        Bare {
+            dispatcher,
+            confirm,
+            store,
+        }
+    }
+
+    async fn call(
+        &self,
+        s: &Arc<Session>,
+        name: &str,
+        args: Value,
+        key: Option<&str>,
+    ) -> Outcome<ToolOutput> {
+        let Value::Object(arguments) = args else {
+            unreachable!()
+        };
+        self.dispatcher
+            .call(
+                s.clone(),
+                ToolCallParams {
+                    name: name.into(),
+                    arguments,
+                    idempotency_key: key.map(str::to_string),
+                    trace_id: None,
+                },
+            )
+            .await
+    }
+
+    async fn approve(&self, by: &Session, pending: &Outcome<ToolOutput>) {
+        let Outcome::PendingConfirmation(p) = pending else {
+            panic!("expected pending_confirmation, got {pending:?}")
+        };
+        self.confirm
+            .answer(
+                by,
+                ConfirmationAnswerParams {
+                    confirmation_id: p.confirmation_id.clone(),
+                    answer: Answer::Approve,
+                    cap: None,
+                    toast_token: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+}
+
+fn code(out: &Outcome<ToolOutput>) -> (String, String) {
+    match out {
+        Outcome::Error { error } => (error.code.clone(), error.message.clone()),
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
 /// Agents read the backup state and never start a backup or change the destinations:
 /// `caller.not_allowed` with Appendix L's words, before anything runs or is asked.
 #[tokio::test] // spec: CORE-108, OPS-078
@@ -970,52 +1198,11 @@ async fn agents_read_but_never_start_or_change_backups() {
     let _turn = ONE.lock().await;
     let env = TestEnv::new();
     let drive = Drive::new(&env);
-    let states = Arc::new(
-        StateRegistry::open(&env.env, Arc::new(|what: &str| panic!("fatal: {what}"))).unwrap(),
-    );
-    let clock = FakeClock::new();
-    let dyn_clock: Arc<dyn Clock> = clock.clone();
-    let events = Arc::new(lil_core::events::EventBus::new(dyn_clock.clone()));
-    let ids: Arc<dyn IdSource> = Arc::new(SeqIds::new());
-    let hub = lil_core::workspace::WorkspaceHub::new(
-        env.env.clone(),
-        states.clone(),
-        events.clone(),
-        dyn_clock.clone(),
-        ids.clone(),
-        lil_core::store::FailPoints::none(),
-        Arc::new(lil_platform::fs::SystemProbe),
-        lil_core::watch::WatchConfig::default(),
-    );
-    let mut reg = Registry::new();
-    let backups = Backups::new(BackupParts {
-        env: env.env.clone(),
-        shared: Shared::for_env(&env.env),
-        setup: drive.setup(&env),
-        states: states.clone(),
-        clock: dyn_clock.clone(),
-        events: events.clone(),
-        fp: lil_core::store::FailPoints::none(),
-    });
-    register_backup_tools(&mut reg, &backups);
-    let confirm = Confirm::new(
-        states.clone(),
-        events.clone(),
-        dyn_clock.clone(),
-        ids.clone(),
-        UiPresence::new(),
-        Arc::new(NoNotificationPath),
-        Duration::from_secs(30 * 60),
-        McpConfirmation::Core,
-        lil_core::store::FailPoints::none(),
-    );
-    confirm.presence().opened();
-    let hooks = PipelineHooks {
-        confirm: AgentConfirm::new(confirm.clone()),
-        ..PipelineHooks::plan2()
-    };
-    let lifecycle = Lifecycle::new(dyn_clock.clone(), lil_core::lifecycle::IDLE_EXIT_AFTER);
-    let dispatcher = Dispatcher::new(reg, hooks, states, events, hub, ids, dyn_clock, lifecycle);
+    let Bare {
+        dispatcher,
+        confirm,
+        ..
+    } = Bare::new(&env, &drive);
     let call = |s: Arc<Session>, name: &str, args: Value| {
         let Value::Object(arguments) = args else {
             unreachable!()
@@ -1030,12 +1217,6 @@ async fn agents_read_but_never_start_or_change_backups() {
             },
         )
     };
-    fn code(out: &Outcome<ToolOutput>) -> (String, String) {
-        match out {
-            Outcome::Error { error } => (error.code.clone(), error.message.clone()),
-            other => panic!("expected an error, got {other:?}"),
-        }
-    }
     for caller in [CallerKind::Mcp, CallerKind::Assistant] {
         let s = session(caller.clone());
         let read = call(s.clone(), "backup.status", json!({})).await;
@@ -1150,8 +1331,9 @@ fn a_run_holds_the_lock_until_it_ends_or_is_cancelled() {
 }
 
 /// Makes every state database refuse to finish the idempotency row of `key`, as a full disk or
-/// a failing database would: the call runs, and its answer can't be stored.
-fn refuse_to_store(env: &TestEnv, key: &str) {
+/// a failing database would: the call runs, and its answer can't be stored. `false`: stops
+/// refusing.
+fn refuse_to_store(env: &TestEnv, key: &str, refuse: bool) {
     let mut files = Vec::new();
     files_under(env.root(), &mut files);
     let mut armed = 0;
@@ -1165,7 +1347,11 @@ fn refuse_to_store(env: &TestEnv, key: &str) {
                 |r| r.get(0),
             )
             .unwrap();
-        if has_table {
+        if has_table && !refuse {
+            db.execute_batch(&format!("DROP TRIGGER \"refuse {key}\";"))
+                .unwrap();
+            armed += 1;
+        } else if has_table {
             db.execute_batch(&format!(
                 "CREATE TRIGGER \"refuse {key}\" BEFORE UPDATE ON idempotency \
                  WHEN NEW.key = '{key}' AND NEW.state = 'done' \
@@ -1195,8 +1381,8 @@ fn an_add_whose_sheet_cant_be_kept_is_undone() {
         json!({"confirmation_id": id, "answer": "approve"}),
     );
     assert_eq!(answered["result"]["status"], "ok", "{answered}");
-    refuse_to_store(&fx.env, &key);
-    let out = app.tool("backup.destination_add", args, Some(&key));
+    refuse_to_store(&fx.env, &key, true);
+    let out = app.tool("backup.destination_add", args.clone(), Some(&key));
     assert_eq!(out["status"], "error", "{out}");
     assert_eq!(out["error"]["code"], "state.unavailable", "{out}");
     assert_eq!(
@@ -1219,10 +1405,21 @@ fn an_add_whose_sheet_cant_be_kept_is_undone() {
         "no entry left"
     );
 
-    // The drive again, stored this time; then a second drive whose answer can't be stored: it
-    // took the first's password, so it is kept.
-    let first = add_drive(&mut app);
-    assert!(first["recovery_sheet"].is_object(), "{first}");
+    // The key was released: a retry with it, stored this time, adds the drive as a new call.
+    refuse_to_store(&fx.env, &key, false);
+    let again = app.tool("backup.destination_add", args.clone(), Some(&key));
+    assert_eq!(again["status"], "pending_confirmation", "{again}");
+    let id = again["confirmation_id"].as_str().unwrap().to_string();
+    app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": id, "answer": "approve"}),
+    );
+    let first = app.tool("backup.destination_add", args, Some(&key));
+    assert_eq!(first["status"], "ok", "{first}");
+    assert!(first["structured"]["recovery_sheet"].is_object(), "{first}");
+
+    // A second drive whose answer can't be stored: it took the first's password, so it is
+    // kept.
     let args = json!({"kind": "drive", "volume_guid": GUID2});
     let key = next_key();
     let pending = app.tool("backup.destination_add", args.clone(), Some(&key));
@@ -1231,7 +1428,7 @@ fn an_add_whose_sheet_cant_be_kept_is_undone() {
         "app/confirmation.answer",
         json!({"confirmation_id": id, "answer": "approve"}),
     );
-    refuse_to_store(&fx.env, &key);
+    refuse_to_store(&fx.env, &key, true);
     let out = app.tool("backup.destination_add", args, Some(&key));
     assert_eq!(out["error"]["code"], "state.unavailable", "{out}");
     assert_eq!(out["error"]["data"]["ran"], true, "{out}");
@@ -1246,4 +1443,86 @@ fn an_add_whose_sheet_cant_be_kept_is_undone() {
     );
     drop(app);
     fx.stop();
+}
+
+/// While an add that made the password waits for its answer to be stored, another call of
+/// `backup.destination_add` (a fresh ask from you, an agent's refused add) ends without
+/// touching it: when that answer then can't be stored, the add is still the one undone, and its
+/// caller is told so.
+#[tokio::test(flavor = "multi_thread")] // spec: OPS-050
+async fn other_adds_meanwhile_leave_an_unsaved_add_alone() {
+    let _turn = ONE.lock().await;
+    let env = TestEnv::new();
+    let drive = Drive::new(&env);
+    let release = env.root().join("release-init");
+    drive.script(&[held_init(&release)]);
+    let bare = Bare::new(&env, &drive);
+    let you = session(CallerKind::Ui("test".into()));
+    let agent = session(CallerKind::Mcp);
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let other = json!({"kind": "drive", "volume_guid": GUID2});
+    let key = next_key();
+    let asked = bare
+        .call(&you, "backup.destination_add", args.clone(), Some(&key))
+        .await;
+    bare.approve(&you, &asked).await;
+    refuse_to_store(&env, &key, true);
+
+    let add = bare.call(&you, "backup.destination_add", args, Some(&key));
+    let meanwhile = async {
+        let log = drive.clone();
+        tokio::task::spawn_blocking(move || {
+            wait_until("the add is in restic init", || {
+                restic_calls(&log, "init") == 1
+            });
+        })
+        .await
+        .unwrap();
+        // The add's next listing of the volumes is its `backup_changed`, after its body.
+        drive.hold.arm();
+        write_file(&release, b"");
+        let hold = drive.hold.clone();
+        tokio::task::spawn_blocking(move || hold.wait_holding())
+            .await
+            .unwrap();
+        let asked = bare
+            .call(
+                &you,
+                "backup.destination_add",
+                other.clone(),
+                Some(&next_key()),
+            )
+            .await;
+        assert!(
+            matches!(asked, Outcome::PendingConfirmation(_)),
+            "{asked:?}"
+        );
+        let refused = bare
+            .call(&agent, "backup.destination_add", other, Some(&next_key()))
+            .await;
+        assert_eq!(code(&refused).0, "caller.not_allowed");
+        drive.hold.release();
+    };
+    let (added, ()) = tokio::join!(add, meanwhile);
+    assert_eq!(
+        code(&added),
+        (
+            "state.unavailable".to_string(),
+            "Nothing was added. Add BLUE as a backup drive again.".to_string()
+        )
+    );
+    let listed = bare
+        .call(&you, "backup.destinations", json!({}), None)
+        .await;
+    let Outcome::Ok(listed) = listed else {
+        panic!("{listed:?}")
+    };
+    assert_eq!(listed.structured["destinations"], json!([]));
+    assert!(!drive.root.join(BACKUPS_FOLDER).exists(), "no folder left");
+    let saved = bare.store.saved.lock().unwrap().clone();
+    assert_eq!(saved.len(), 1, "the add had saved its entry: {saved:?}");
+    assert!(
+        bare.store.get(&saved[0]).unwrap().is_none(),
+        "no entry left"
+    );
 }

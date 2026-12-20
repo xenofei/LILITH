@@ -13,10 +13,12 @@
 //! `args_contain` strings is one of its arguments (an empty list matches any call), writes that
 //! row's `stdout` lines to its standard output and exits with its `exit`. A row may also have
 //! `"stderr": [...]`, lines written to its standard error; `"line_ms": n`, a wait before each
-//! `stdout` line (a call that runs a while, printing as it goes); and `"times": n`, after which
-//! the row matches no more calls (its uses are counted in the file `<script>.used`, so a
-//! first call can fail and the retry succeed). When a variable is unset, the log or the script
-//! can't be used, or no row matches, it says so on its standard error and exits 2.
+//! `stdout` line (a call that runs a while, printing as it goes); `"wait_for": "<path>"`, a file
+//! it waits for (up to a minute) before its first line, so a test decides when the call goes
+//! on; and `"times": n`, after which the row matches no more calls (its uses are counted in the
+//! file `<script>.used`, so a first call can fail and the retry succeed). When a variable is
+//! unset, the log or the script can't be used, or no row matches, it says so on its standard
+//! error and exits 2.
 
 use std::io::Write as _;
 
@@ -89,6 +91,16 @@ fn run(args: &[String]) -> Result<i32, String> {
             used.insert(i.to_string(), Value::from(count + 1));
             std::fs::write(&used_file, Value::Object(used.clone()).to_string())
                 .map_err(|e| format!("can't count the row's uses: {e}"))?;
+        }
+        if let Some(path) = row["wait_for"].as_str() {
+            let path = std::path::Path::new(path);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !path.exists() {
+                if std::time::Instant::now() > until {
+                    return Err(format!("{} didn't appear within a minute", path.display()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
         }
         let line_ms = row["line_ms"].as_u64().unwrap_or(0);
         let mut out = std::io::stdout().lock();

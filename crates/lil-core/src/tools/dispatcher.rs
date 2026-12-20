@@ -108,7 +108,7 @@ use serde_json::{Value, json};
 use tokio::task::JoinError;
 use tracing::Instrument as _;
 
-use super::registry::{CallCtx, Registry, Tool};
+use super::registry::{CallCtx, FinishedCall, Registry, Tool};
 use super::stages::{
     Approval, ConfirmDecision, ConfirmInput, IdemRef, PipelineHooks, ReplayDecision, ReserveInput,
     ReserveOutcome, SettingsInput, SettleInput,
@@ -625,7 +625,7 @@ impl Inner {
                 error: StoreError::ReadOnly.to_error(trace_id),
             };
         }
-        let scope = format!("{}|{}", session.caller, session.workspace_id());
+        let scope = session.idem_scope();
 
         // 2. Validate.
         let args = Value::Object(p.arguments);
@@ -734,12 +734,14 @@ impl Inner {
 
         // Finish the idempotency row: `ok` and `pending_confirmation` are stored, an error
         // releases the key (except the one above). A row that can't be finished after the
-        // tool ran stays `running`: the tool must not run again for this key.
+        // tool ran stays `running`: the tool must not run again for this key (unless its
+        // `finished` hook, below, undid what it did).
         let finished = self.reg.meta(&p.name).finished.clone();
         let ran_ok = match &outcome {
             Outcome::Ok(output) if finished.is_some() => Some(output.clone()),
             _ => None,
         };
+        let db = claim.as_ref().map(|c| c.db.clone());
         let (answer, saved) = match claim {
             None => (outcome, true),
             Some(claim) => match claim.finish(keep.then(|| (encoded, self.now_secs()))).await {
@@ -749,12 +751,28 @@ impl Inner {
             },
         };
         // The tool's own last word ([`ToolMeta::finished`]).
-        if let Some(finished) = finished
-            && let Some(replaced) = finished(ran_ok, saved, trace_id.to_string()).await
+        let Some(finished) = finished else {
+            return answer;
+        };
+        let call = FinishedCall {
+            output: ran_ok,
+            saved,
+            scope: scope.clone(),
+            key: key.clone(),
+            trace_id: trace_id.to_string(),
+        };
+        let Some(replaced) = finished(call).await else {
+            return answer;
+        };
+        // The tool undid what it did: the row left `running` is released, so a retry with the
+        // same key runs as a new call.
+        if !saved
+            && let (Some(db), Some(key)) = (db, &key)
+            && let Err(e) = db.get().idem_finish(&scope, key, None).await
         {
-            return replaced;
+            tracing::warn!(tool = %p.name, trace_id, error = %e, "an undone call's idempotency row couldn't be released; a retry with its key waits for the core to restart");
         }
-        answer
+        replaced
     }
 
     /// Stage 1's workspace part: `None` without a session workspace; `workspace.unsupported`

@@ -28,10 +28,11 @@
 //! entry. The recovery sheet goes once, in the answer to the `ui:*` or `cli` caller that made
 //! the password: the stored outcome of the call's idempotency key holds `recovery_sheet: null`
 //! ([`ToolMeta::stored`]). No log line, event, job or confirmation record holds either. If that
-//! row can't be finished (the suite `state.db` fails just then), the sheet would never be seen,
-//! and every later drive would inherit a password nobody has: the add that made the password is
-//! undone as a failed add is (its record, its password's entry, the folders it made), and the
-//! answer is `state.unavailable` "Nothing was added. Add <label> as a backup drive again."
+//! row can't be finished (the `state.db` fails just then), the sheet would never be seen, and
+//! every later drive would inherit a password nobody has: the add that made the password is
+//! undone as a failed add is (its record, its password's entry, the folders it made), the
+//! answer is `state.unavailable` "Nothing was added. Add <label> as a backup drive again.", and
+//! the dispatcher releases the key, so a retry with it adds the drive as a new call
 //! ([`ToolMeta::finished`]). An add that took the existing password made no sheet: it is kept,
 //! and the answer is the dispatcher's usual `state.unavailable` with `data.ran: true`.
 //!
@@ -61,7 +62,9 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::paging::{offset_of, offset_page};
-use super::registry::{CallCtx, ConfirmPolicy, Registry, ToolMeta, facts_fn, typed_tool};
+use super::registry::{
+    CallCtx, ConfirmPolicy, FinishedCall, Registry, ToolMeta, facts_fn, typed_tool,
+};
 use crate::backup::drive::{self, BACKUPS_FOLDER, Found, MARKER_FILE, Marker, Protected, WhyNot};
 use crate::backup::records::{self, DEFAULT_LABEL, KIND_DRIVE, Record, RunOutcome};
 use crate::backup::restic::{self, Message, RepoAddr, Restic};
@@ -108,8 +111,14 @@ fn new_token() -> u64 {
     u64::from_le_bytes(bytes)
 }
 
+/// One call, by its idempotency scope (`<caller>|<workspace id>`) and key, as the dispatcher
+/// tells calls apart.
+type CallKey = (String, String);
+
 /// An add that made the password, between its body and the storing of its answer.
 struct UnsavedAdd {
+    /// The add's call: only its own [`Backups::finish_add`] takes the slot.
+    call: Option<CallKey>,
     id: String,
     label: String,
     root: std::path::PathBuf,
@@ -146,9 +155,9 @@ pub struct Backups {
     /// `changing`, so no other add takes that password before its sheet is sure to be seen
     /// ([`Backups::finish_add`]).
     unsaved: Mutex<Option<UnsavedAdd>>,
-    /// What a backup would read now, by the idempotency key of the add that measured it, so an
-    /// add walks the workspace once: when it asks, not again for its retry or its body.
-    needed: Mutex<Vec<(String, u64)>>,
+    /// What a backup would read now, by the call (scope and key) of the add that measured it,
+    /// so an add walks the workspace once: when it asks, not again for its retry or its body.
+    needed: Mutex<Vec<(CallKey, u64)>>,
 }
 
 impl fmt::Debug for Backups {
@@ -532,11 +541,11 @@ impl Backups {
         .await
     }
 
-    /// The bytes measured for the add with the idempotency key `key`, if any.
-    fn needed_for(&self, key: Option<&str>, take: bool) -> Option<u64> {
-        let key = key?;
+    /// The bytes measured for the add `call`, if any.
+    fn needed_for(&self, call: Option<&CallKey>, take: bool) -> Option<u64> {
+        let call = call?;
         let mut kept = self.needed.lock().unwrap_or_else(PoisonError::into_inner);
-        let at = kept.iter().position(|(k, _)| k == key)?;
+        let at = kept.iter().position(|(c, _)| c == call)?;
         let bytes = kept[at].1;
         if take {
             kept.remove(at);
@@ -544,14 +553,14 @@ impl Backups {
         Some(bytes)
     }
 
-    fn keep_needed(&self, key: Option<&str>, bytes: u64) {
-        let Some(key) = key else { return };
+    fn keep_needed(&self, call: Option<&CallKey>, bytes: u64) {
+        let Some(call) = call else { return };
         let mut kept = self.needed.lock().unwrap_or_else(PoisonError::into_inner);
-        kept.retain(|(k, _)| k != key);
+        kept.retain(|(c, _)| c != call);
         if kept.len() >= NEEDED_KEPT {
             kept.remove(0);
         }
-        kept.push((key.to_string(), bytes));
+        kept.push((call.clone(), bytes));
     }
 
     async fn destinations(
@@ -956,14 +965,14 @@ impl Backups {
     // -----------------------------------------------------------------------------------------
 
     /// Every refusal of `backup.destination_add`, before anything is written (Appendix L).
-    /// `key` is the call's idempotency key: the bytes a backup would read are measured once for
-    /// it, when it asks, and taken (`last`) by its body.
+    /// `call` is the call's idempotency scope and key: the bytes a backup would read are
+    /// measured once for it, when it asks, and taken (`last`) by its body.
     async fn plan_add(
         &self,
         caller: &CallerKind,
         workspace: Option<&WorkspaceRef>,
         args: &AddArgs,
-        key: Option<&str>,
+        call: Option<&CallKey>,
         last: bool,
         trace_id: &str,
     ) -> Result<AddPlan, ErrorBody> {
@@ -999,9 +1008,9 @@ impl Backups {
                 trace_id,
             ));
         };
-        let protected = self.protected(workspace, self.needed_for(key, last)).await;
+        let protected = self.protected(workspace, self.needed_for(call, last)).await;
         if !last {
-            self.keep_needed(key, protected.needed_bytes);
+            self.keep_needed(call, protected.needed_bytes);
         }
         let synced_by = self.setup.facts.synced_by.clone();
         let checked = volume.clone();
@@ -1032,13 +1041,13 @@ impl Backups {
         caller: &CallerKind,
         workspace: Option<&WorkspaceRef>,
         args: &Value,
-        key: Option<&str>,
+        call: Option<&CallKey>,
         trace_id: &str,
     ) -> Result<Option<ConfirmFacts>, ErrorBody> {
         let args: AddArgs = serde_json::from_value(args.clone())
             .map_err(|e| invalid(format!("invalid arguments: {e}"), trace_id))?;
         let plan = self
-            .plan_add(caller, workspace, &args, key, false, trace_id)
+            .plan_add(caller, workspace, &args, call, false, trace_id)
             .await?;
         Ok(Some(ConfirmFacts::BackupAdd(BackupAddFacts {
             volume_guid: plan.volume.guid.clone(),
@@ -1061,12 +1070,16 @@ impl Backups {
         // One change of the destinations at a time, and the checks made again under it: an add
         // that waited for another finds that one's destination, and takes its password.
         let changing = self.changing.clone().lock_owned().await;
+        let call = ctx
+            .idem_key
+            .clone()
+            .map(|key| (ctx.session.idem_scope(), key));
         let plan = self
             .plan_add(
                 &ctx.session.caller,
                 workspace.as_ref(),
                 &args,
-                ctx.idem_key.as_deref(),
+                call.as_ref(),
                 true,
                 trace,
             )
@@ -1136,6 +1149,7 @@ impl Backups {
         if recovery_sheet.is_some() {
             // Held until the answer is stored, or the add undone ([`Backups::finish_add`]).
             *self.unsaved.lock().unwrap_or_else(PoisonError::into_inner) = Some(UnsavedAdd {
+                call,
                 id: id.clone(),
                 label: record.label.clone(),
                 root: plan.volume.root.clone(),
@@ -1157,23 +1171,35 @@ impl Backups {
         ))
     }
 
-    /// After `backup.destination_add`'s answer was stored (`saved`) or couldn't be. An add that
-    /// made the password and whose answer couldn't be stored would leave a password whose sheet
-    /// nobody saw, which every later drive would inherit: it is undone as a failed add is (its
-    /// record, its entry, its folders), and the caller is told to add the drive again. An add
-    /// that took an existing password made no sheet and is kept. `None`: the answer stands.
-    async fn finish_add(&self, saved: bool, trace: &str) -> Option<Outcome<ToolOutput>> {
-        // Only the add that holds `changing` can have filled the slot, so it is this call's.
-        let unsaved = self
-            .unsaved
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()?;
-        if saved {
+    /// At the end of every `backup.destination_add` call that reached the dispatcher's stages
+    /// ([`ToolMeta::finished`]). Only the add that made the password and holds the slot acts,
+    /// so another call's ask or refusal meanwhile neither lets the slot go nor undoes the add.
+    /// Its answer reached its caller with the sheet and was stored: the add stands and the lock
+    /// goes. Else (the row couldn't be finished, or the answer was cut) nobody would see the
+    /// sheet, and every later drive would inherit a password nobody has: the add is undone as
+    /// a failed add is (its record, its entry, its folders), and the caller is told to add the
+    /// drive again. An add that took an existing password made no sheet and never fills the
+    /// slot. `None`: the answer stands.
+    async fn finish_add(&self, call: FinishedCall) -> Option<Outcome<ToolOutput>> {
+        let unsaved = {
+            let mut slot = self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
+            let mine = call.key.clone().map(|key| (call.scope.clone(), key));
+            match slot.as_ref() {
+                Some(u) if u.call.is_some() && u.call == mine => slot.take(),
+                _ => None,
+            }
+        }?;
+        let sheet_sent = call.output.as_ref().is_some_and(|o| {
+            o.structured
+                .get("recovery_sheet")
+                .is_some_and(Value::is_object)
+        });
+        if call.saved && sheet_sent {
             return None;
         }
+        let trace = call.trace_id.as_str();
         let id = unsaved.id.as_str();
-        tracing::warn!(destination = %id, "a new backup drive's answer couldn't be stored, so its recovery sheet would never be seen: the add is undone");
+        tracing::warn!(destination = %id, "a new backup drive's recovery sheet would never be seen: the add is undone");
         if let Err(e) = records::remove(&self.env, id, &self.fp).await {
             tracing::error!(destination = %id, error = %e, "the add whose answer couldn't be stored couldn't be undone: its record stays");
             return None;
@@ -1641,21 +1667,21 @@ pub fn register_backup_tools(reg: &mut Registry, backups: &Arc<Backups>) {
                 let b = facts_b.clone();
                 Box::pin(async move {
                     let workspace = input.session.workspace.clone();
-                    let key = input.idem.map(|i| i.key);
+                    let call = input.idem.map(|i| (i.scope.to_string(), i.key.to_string()));
                     b.add_facts(
                         &input.session.caller,
                         workspace.as_ref(),
                         input.args,
-                        key,
+                        call.as_ref(),
                         "",
                     )
                     .await
                 })
             })),
             stored: Some(without_sheet),
-            finished: Some(Arc::new(move |_, saved, trace| {
+            finished: Some(Arc::new(move |call| {
                 let b = finish_b.clone();
-                Box::pin(async move { b.finish_add(saved, &trace).await })
+                Box::pin(async move { b.finish_add(call).await })
             })),
         },
     );
