@@ -1358,9 +1358,13 @@ TestCase {
             answerAll()
             return backupLine(panel).text === "Backed up just now" && !panel.status.backupRunningRefresh.running
         }, 5000, "the final line, and the timer stops")
-        // A read asked for while it ran may still come once its one-second gate opens; after that, none.
-        wait(1100)
-        answerAll()
+        // A read asked for while it ran may still come once its one-second gate opens: settled when
+        // none is out, none is due and the gate is shut. After that, none.
+        tryVerify(() => {
+            answerAll()
+            const r = panel.status.backupRead
+            return !r._reading && !r._due && !r._gate.running
+        }, 5000, "the reads settle")
         const reads = callsOf(core, "backup.status").length
         wait(1000)
         compare(callsOf(core, "backup.status").length, reads, "nothing is read once no backup runs")

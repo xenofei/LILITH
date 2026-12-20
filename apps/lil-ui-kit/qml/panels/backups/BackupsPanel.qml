@@ -385,7 +385,8 @@ Rectangle {
                 Text {
                     id: statusText
                     width: parent.width
-                    visible: text !== ""
+                    // A running backup's own line carries its phase and live percent instead.
+                    visible: text !== "" && !runningLine.visible
                     text: root.status ? Words.shown(root.core, root.status.line, 400)
                           : statusRead.error ? Words.statusProblem(root.core, statusRead.error) : ""
                     textFormat: Text.PlainText

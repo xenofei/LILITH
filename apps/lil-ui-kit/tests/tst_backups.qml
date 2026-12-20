@@ -763,6 +763,30 @@ TestCase {
         verify(panel.backUpButton.enabled)
     }
 
+    // While a run reports progress only its running line shows, not the core's status line too (whose
+    // percent moves only when the status is read again); after the run, the status line is back.
+    function test_a_running_backup_shows_one_percent() { // spec: OPS-084, APP-133, APP-134
+        const core = makeCore()
+        const panel = loaded(core, [backedUp(blue, "Blue drive")]).panel
+        const dest = [backedUp(blue, "Blue drive")]
+        const job = "job_000000000001"
+        verify(panel.statusText.visible)
+        core.emit("backups", "event", Shapes.backupChanged("running", "Backing up…", blue, "backup", job))
+        answerStatus(core, "running", "Backing up… 7%", dest, {destination: blue, phase: "backup", percent: 7})
+        tryCompare(panel.runningLine, "text", "Backing up: Backing up files 7%")
+        tryCompare(core, "subscribed", ["backups", "job:" + job])
+        core.emit("job:" + job, "event", Shapes.jobProgress(42, 100))
+        tryCompare(panel.runningLine, "text", "Backing up: Backing up files 42%")
+        verify(panel.runningLine.visible)
+        verify(!panel.statusText.visible, "the core's line is hidden while the run shows its own")
+        verify(!shows(panel, "Backing up… 7%"), texts(panel).join(" | "))
+        core.emit("backups", "event", Shapes.backupChanged("ok", "Backed up just now", blue, null, job))
+        answerStatus(core, "ok", "Backed up just now", dest)
+        tryCompare(panel.statusText, "visible", true)
+        compare(panel.statusText.text, "Backed up just now")
+        verify(!panel.runningLine.visible)
+    }
+
     function test_a_run_started_elsewhere_shows_its_phase() { // spec: OPS-084, OPS-078
         const core = makeCore()
         const host = makeHost(core)
