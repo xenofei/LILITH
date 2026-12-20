@@ -11,6 +11,7 @@ import QtTest
 import Lilith.Shim
 import Lilith.UiKit
 import "../qml/shell/Panels.js" as Panels
+import "CoreShapes.js" as Shapes
 
 TestCase {
     id: tc
@@ -515,6 +516,81 @@ TestCase {
         verify(!DockLayout.sessionEnding(true), "a stored sheet doesn't hold it")
         wait(50)
         verify(!shell.quitAsk.visible)
+        dropShell(shell)
+    }
+
+    function test_a_minimized_window_is_shown_again_for_the_ask() { // spec: OPS-050
+        const shell = makeShell()
+        showShell(shell)
+        const panel = openSheet(shell)
+        shell.showMinimized()
+        tryVerify(() => shell.visibility === Window.Minimized, 2000, "minimized")
+        shell.close()
+        tryVerify(() => shell.quitAsk.opened, 2000, "the ask shows")
+        tryVerify(() => shell.visibility !== Window.Minimized && shell.visibility !== Window.Hidden, 2000,
+                  "the window is shown again: " + shell.visibility)
+        compare(shell.visibility, Window.Windowed, "as it was")
+        verify(shell.visible)
+        shell.quitAsk.backButton.click()
+        tryVerify(() => !shell.quitAsk.visible, 2000)
+        panel.sheetLoader.item.storedBox.click()
+        dropShell(shell)
+    }
+
+    // The newest call `name` the shared fake has had.
+    function lastCall(name) {
+        let call = null
+        tryVerify(() => {
+            const all = fake.calls.filter(c => c.name === name)
+            call = all.length > 0 ? all[all.length - 1] : null
+            return call !== null
+        }, 5000, name + " is called")
+        return call
+    }
+
+    function test_an_add_still_out_holds_the_close() { // spec: OPS-050, OPS-051
+        const shell = makeShell()
+        showShell(shell)
+        shell.openPanelOn("backups", "", "", true)
+        const panel = shell.docks.backups.content
+        tryVerify(() => panel.shown, 5000, shell.docks.backups.onScreenTerms())
+        panel.sheetOut = {print: (text, window) => true, writeTo: (url, text) => true}
+        const before = fake.calls.length
+        panel.addButton.click()
+        compare(panel.view, "add")
+        const read = lastCall("backup.destinations")
+        verify(fake.calls.indexOf(read) >= before)
+        const guid = "{aaaaaaaa-0000-0000-0000-000000000001}"
+        verify(fake.respond(read.id, Shapes.backupDestinations([], [Shapes.backupCandidate(guid, "X:\\", "Spare",
+                                                                                          1073741824, null)])))
+        tryCompare(panel.addDrive.candidateRepeater, "count", 1)
+        panel.addDrive.candidateRepeater.itemAt(0).pickButton.click()
+        panel.addDrive.addButton.click()
+        const add = lastCall("backup.destination_add")
+        verify(fake.calls.indexOf(add) >= before)
+        // Out, with no sheet yet: the close is held all the same, and the ask says why.
+        verify(panel.sheetAwaited && panel.sheetPending)
+        verify(!panel.sheetLoader.item, "no sheet yet")
+        panel.showView("main")   // gone elsewhere in the panel meanwhile
+        askedToClose(shell)
+        const ask = shell.quitAsk
+        verify(ask.awaitedText.visible)
+        compare(ask.awaitedText.text, "A backup drive is still being added. If that makes the backup password, the "
+                                      + "recovery sheet shows when it's done.")
+        compare(walk.report(ask.contentItem), [])
+        ask.backButton.click()
+        tryVerify(() => !ask.visible, 2000)
+        verify(shell.visible, "the window stays open")
+        tryVerify(() => shell.docks.backups.isOpen && panel.view === "add", 2000, "the add's view is in front")
+        compare(panel.addDrive.candidateRepeater.count, 1, "as it stood, not read again")
+        // The add answers with the sheet: it shows, and still holds the close.
+        verify(fake.respond(add.id, Shapes.backupAdded(Shapes.backupRecord("dst_0000000000000001", "Spare", "5f1e", guid),
+                                                       {password: "unused here", text: "LILITH backup recovery sheet"})))
+        tryVerify(() => panel.view === "sheet" && panel.sheetLoader.item, 2000, "the sheet follows")
+        verify(!panel.sheetAwaited && panel.sheetPending)
+        verify(!ask.awaitedText.visible)
+        panel.sheetLoader.item.storedBox.click()
+        verify(!panel.sheetPending)
         dropShell(shell)
     }
 

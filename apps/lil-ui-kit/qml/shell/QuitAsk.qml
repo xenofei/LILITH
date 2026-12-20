@@ -2,7 +2,9 @@
 // open and "I have stored this" isn't checked (OPS-050; Appendix L "The recovery sheet"): the
 // backup password is shown only once, so quitting then loses it. A modal popup over the window:
 // "Back to the recovery sheet" has the keyboard first and is also what Escape does; "Quit anyway"
-// closes the window for real. It says nothing of the sheet's words.
+// closes the window for real. It says nothing of the sheet's words. While a drive is still being
+// added (`sheetAwaited`: the sheet isn't there yet, and comes if the add makes the password), it
+// says so in one more line.
 //
 // While it is open the shell's app-wide shortcuts wait (OpenPrompts), as for the other modal
 // dialogs.
@@ -16,6 +18,12 @@ T.Popup {
     readonly property string title: "Your recovery sheet isn't stored yet."
     readonly property string message: "LILITH shows the backup password only once. If you quit now, you can't see "
                                       + "it again, and these backups can't be restored on another PC."
+    readonly property string awaitedLine: "A backup drive is still being added. If that makes the backup password, "
+                                          + "the recovery sheet shows when it's done."
+    // The Backups panel: while a drive is still being added there, the sheet may yet come.
+    property var panel: null
+    readonly property bool sheetAwaited: !!panel && panel.sheetAwaited === true
+    readonly property alias awaitedText: awaitedText
     readonly property alias backButton: backButton
     readonly property alias quitButton: quitButton
 
@@ -97,6 +105,19 @@ T.Popup {
         Text {
             width: parent.width
             text: root.message
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            color: Theme.text
+            font.pixelSize: Theme.fontSize
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
+        }
+
+        Text {
+            id: awaitedText
+            width: parent.width
+            visible: root.sheetAwaited
+            text: root.awaitedLine
             textFormat: Text.PlainText
             wrapMode: Text.Wrap
             color: Theme.text

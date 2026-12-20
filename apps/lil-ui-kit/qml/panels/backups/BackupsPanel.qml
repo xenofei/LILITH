@@ -54,9 +54,12 @@ Rectangle {
     property var runPercent: null
     property var _runSubscription: null
     property var _runCall: null
-    // A recovery sheet is open and "I have stored this" isn't checked: the shell holds the main
-    // window's close and asks first (ShellWindow.holdsClose). It carries no secret.
-    readonly property bool sheetPending: !!sheetLoader.item && !sheetLoader.item.stored
+    // A drive is still being added: if the add makes the password, its recovery sheet comes when it
+    // answers (the panel can't tell whether it will, so any add counts).
+    readonly property bool sheetAwaited: addDrive.adding
+    // A recovery sheet is open and "I have stored this" isn't checked, or may yet come: the shell
+    // holds the main window's close and asks first (ShellWindow.holdsClose). It carries no secret.
+    readonly property bool sheetPending: (!!sheetLoader.item && !sheetLoader.item.stored) || sheetAwaited
 
     // The destination whose remove is out, "" for none.
     property string removingId: ""
@@ -263,10 +266,15 @@ Rectangle {
         showView("sheet")
     }
 
-    // Brings the open recovery sheet back to view, with the keyboard (the shell's quit ask).
+    // Brings the open recovery sheet back to view, with the keyboard (the shell's quit ask); while
+    // the add that may make it is out, the add's view, as it stands (not read again).
     function showSheet() {
-        if (sheetLoader.item)
+        if (sheetLoader.item) {
             showView("sheet")
+        } else if (sheetAwaited) {
+            view = "add"
+            Qt.callLater(focusView)
+        }
     }
 
     function sheetClosed() {
