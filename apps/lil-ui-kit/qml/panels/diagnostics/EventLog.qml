@@ -1,8 +1,9 @@
-// The event log (ARCH-121, APP-134): the newest 1,000 events of every topic the app follows, but
-// for what repeats state at a high rate (EventLogModel, the shell's when it has one), oldest first.
-// It stays on the newest until you scroll or arrow back, and picks it up again when you return to
-// the last row. One tab stop; the arrow keys move through it. Every field comes from outside: plain
-// text, cut (P4a-R8).
+// The event log (ARCH-121, APP-134, QA-106): the core's events from the diagnostics store, then
+// every topic the app follows, but for what repeats state at a high rate (EventLogModel, the
+// shell's when it has one), oldest first. It stays on the newest until you scroll or arrow back,
+// and picks it up again when you return to the last row; at the top it reads the older rows
+// (`fetchOlder`). One tab stop; the arrow keys move through it. Every field comes from outside:
+// plain text, cut (P4a-R8).
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -37,6 +38,9 @@ LCard {
         function onRowsInserted() {
             Qt.callLater(root.followNewest)
         }
+        function onModelReset() {
+            Qt.callLater(root.followNewest)
+        }
     }
 
     Column {
@@ -56,8 +60,15 @@ LCard {
         }
         LineText {
             tone: "muted"
-            text: "It keeps the newest 1,000, about 100 jobs' worth, so a long batch pushes older rows out. "
-                  + "Recent errors keep their own list."
+            text: "It starts with the events from before the app started; Diagnostics keeps them 90 days. "
+                  + "Scroll up for older rows. Recent errors keep their own list."
+        }
+        // A core too old to take every topic (`coreTakesAllTopics`; the session never asks it)
+        // has no history to read either: the log stays empty, and says why.
+        LineText {
+            visible: root.core.connection === "ready" && !root.core.coreTakesAllTopics
+            text: "This core speaks protocol " + root.core.coreProtocol + ", older than the event log "
+                  + "needs: it shows no events until a newer core runs."
         }
 
         ListView {
@@ -85,6 +96,11 @@ LCard {
                     Qt.callLater(root.followNewest)
             }
             onMovementEnded: root.following = root.lastRowIsShown()
+            // Older rows from the history at the top.
+            onAtYBeginningChanged: {
+                if (atYBeginning && !root.following && root.model.hasOlder)
+                    root.model.fetchOlder()
+            }
             Keys.onUpPressed: event => {
                 root.following = false
                 event.accepted = false

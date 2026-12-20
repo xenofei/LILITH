@@ -103,7 +103,11 @@ fn events(d: &Diagnostics, path: &Path, kind: &str) -> Vec<Value> {
         ),
     )
     .into_iter()
-    .map(|r| serde_json::from_str(r[0].as_str().unwrap()).unwrap())
+    .map(|r| {
+        // The column holds the event's `lil/event` line.
+        let line: Value = serde_json::from_str(r[0].as_str().unwrap()).unwrap();
+        line["params"]["data"].clone()
+    })
     .collect()
 }
 
@@ -412,7 +416,14 @@ fn a_snooze_ends_at_its_time_with_nothing_read() {
 fn a_report_in_a_span_keeps_the_span() {
     struct Keep(Arc<Mutex<Vec<Value>>>);
     impl EventSink for Keep {
-        fn published(&self, _topic: &Arc<str>, _seq: u64, line: &Arc<str>) -> bool {
+        fn published(
+            &self,
+            _topic: &Arc<str>,
+            _seq: u64,
+            _kind: Option<&str>,
+            _left_out: bool,
+            line: &Arc<str>,
+        ) -> bool {
             self.0
                 .lock()
                 .unwrap()

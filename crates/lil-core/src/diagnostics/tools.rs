@@ -4,13 +4,13 @@
 
 use std::sync::Arc;
 
-use lil_protocol::{EffectClass, ErrorBody, codes};
+use lil_protocol::{EffectClass, ErrorBody, codes, is_valid_topic};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CheckInfo, DEFAULT_RECENT, DIAGNOSTICS_MODULE, Diagnostics, ErrorGroup, Finding, MAX_RECENT,
-    Refused, State,
+    CheckInfo, DEFAULT_RECENT, DIAGNOSTICS_MODULE, Diagnostics, ErrorGroup, Finding,
+    MAX_EVENT_PAGE, MAX_RECENT, Refused, State,
 };
 use crate::jobs::JobId;
 use crate::telemetry::{format_ts, parse_ts};
@@ -65,6 +65,16 @@ const SEEN_DESCRIPTION: &str = "Marks findings as seen: each of `ids` that is ne
 
 const SNOOZE_DESCRIPTION: &str = "Snoozes an open finding until `until` (RFC 3339 UTC, in the \
     future): it is snoozed until then, then ongoing (verifying if a fix was claimed). Returns it.";
+
+const EVENTS_DESCRIPTION: &str = "Returns the event log's history from the diagnostics store: \
+    the newest `limit` (1-1,000) of the events the core published, oldest first; of `topics` \
+    when given; older than the event whose `id` is `before` when given. Telemetry samples, a \
+    job's progress and status, and preview frames are not kept; the rest are kept 90 days, \
+    within the store's 100 MB, across restarts. Each event has its `id` (higher for a later \
+    one), when it was published (`at`, RFC 3339 UTC), and its topic, seq, kind, data, `v` and \
+    `span` as it was published. Without `before`, `seqs` gives each topic's seq when the \
+    history was read: a live event of that topic at or below it is already in the history (or \
+    left out), and a later one isn't.";
 
 const DISMISS_DESCRIPTION: &str = "Dismisses a finding. If it happens again it comes back \
     (came_back). Returns it.";
@@ -129,6 +139,20 @@ struct SnoozeArgs {
     id: String,
     /// RFC 3339 UTC, in the future.
     until: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct EventsArgs {
+    /// Only events older than this one: an event's `id` from an earlier answer.
+    #[serde(default)]
+    before: Option<i64>,
+    /// Only events of these topics.
+    #[serde(default)]
+    topics: Option<Vec<String>>,
+    /// 1–1000.
+    #[schemars(range(min = 1, max = 1000))]
+    limit: u32,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -242,6 +266,45 @@ pub fn register_diagnostics_tools(reg: &mut Registry, diagnostics: &Arc<Diagnost
                     result.redactions
                 );
                 Ok((result, summary))
+            })
+        },
+    ));
+    let d = diagnostics.clone();
+    reg.register(typed_tool(
+        "diagnostics.events",
+        EVENTS_DESCRIPTION,
+        EffectClass::Read,
+        DIAGNOSTICS_MODULE,
+        move |ctx, args: EventsArgs| {
+            let d = d.clone();
+            Box::pin(async move {
+                let invalid = |message: String| {
+                    ErrorBody::new(&codes::PARAMS_INVALID, message, ctx.trace_id.clone())
+                };
+                if !(1..=MAX_EVENT_PAGE).contains(&args.limit) {
+                    return Err(invalid(format!(
+                        "limit is 1-{MAX_EVENT_PAGE}, not {}",
+                        args.limit
+                    )));
+                }
+                if let Some(bad) = args.topics.iter().flatten().find(|t| !is_valid_topic(t)) {
+                    return Err(invalid(format!("{bad:?} is not a valid topic name")));
+                }
+                let limit = usize::try_from(args.limit).unwrap_or(usize::MAX);
+                // The read waits for the store's writer: off the runtime's workers.
+                let history = tokio::task::spawn_blocking(move || {
+                    d.event_history(args.before, args.topics.as_deref(), limit)
+                })
+                .await
+                .map_err(|e| {
+                    ErrorBody::new(
+                        &codes::CORE_BUG,
+                        format!("diagnostics.events stopped: {e}. This is a bug in LILITH."),
+                        ctx.trace_id.clone(),
+                    )
+                })?;
+                let summary = format!("{} event(s)", history.events.len());
+                Ok((history, summary))
             })
         },
     ));

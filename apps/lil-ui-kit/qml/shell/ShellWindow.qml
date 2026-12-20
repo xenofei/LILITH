@@ -3,10 +3,11 @@
 // with or without the focus.
 //
 // Top (APP-006, APP-016, APP-034): the top bar (TopBar) and the connection and no-workspace banners
-// stack above the shell's own banners and the docks. `eventLog` runs from the shell's start, and the
-// shell follows the topics Diagnostics reads whatever is shown (`eventLogTopics`), so Diagnostics
-// shows the events from before it was opened. The log keeps the newest 1,000 of them, without what
-// repeats state at a high rate, such as the telemetry samples the top bar follows (EventLogModel).
+// stack above the shell's own banners and the docks. `eventLog` runs from the shell's start: it
+// follows every topic (`*`) whatever is shown and reads the core's history from the diagnostics
+// store, so Diagnostics shows the events from before it was opened, and from before the app
+// started, a job's own (`job:<id>`) among them. The log leaves out what repeats state at a high
+// rate, such as the telemetry samples the top bar follows (EventLogModel, APP-134).
 //
 // Layout (APP-002 to APP-004, P4a-R16, P4a-R33): when it is made it restores the last layout from
 // `stateDir` in APP-003's order (DockLayout: the windows exist, the dock factory is registered,
@@ -156,8 +157,6 @@ Window {
     property EventLogModel eventLog: EventLogModel {
         core: root.core
     }
-    readonly property var eventLogTopics: ["engines", "diagnostics", "desktop", "telemetry", "jobs"]
-    property var _eventLogSubscriptions: []
 
     onGpuPauseToggleRequested: topBar.togglePause()
 
@@ -604,8 +603,6 @@ Window {
         _settling = false
         if (core)
             _openRequests = CoreCall.subscribe(core, "open_requests:image", root, onOpenRequest)
-        if (core)
-            _eventLogSubscriptions = eventLogTopics.map(topic => CoreCall.subscribe(core, topic, root))
         if (_notesLive) {
             notes.refresh()
             // A small note left queued or waiting has no runner yet (P4e-R9).
@@ -625,8 +622,6 @@ Window {
         // While the core (a test's own FakeCore child among them) is still there.
         if (_openRequests)
             _openRequests.unsubscribe()
-        for (const subscription of _eventLogSubscriptions)
-            subscription.unsubscribe()
         if (_thumbsDefault)
             _thumbsDefault.unsubscribe()
         if (Thumbs.core === core)

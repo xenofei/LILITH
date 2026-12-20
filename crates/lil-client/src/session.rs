@@ -114,6 +114,18 @@
 //! - **Topic names** that aren't topics (Appendix D's pattern) never reach the core, which
 //!   would refuse the whole subscribe: [`Session::start`] leaves them out, and
 //!   [`Session::subscribe`] refuses them.
+//! - **Every topic** (`*`, [`ALL_TOPICS`]; since `ALL_TOPICS_SINCE`) is a topic the session takes
+//!   too: the core then sends every event but APP-134's leave-outs, each on its own topic. It has
+//!   no seq, so it is subscribed again with no cursor on each connection (live events only), and an
+//!   event of a topic the session doesn't name reaches the stream while it holds `*`. So does one
+//!   of a topic whose subscription has ended, as long as the topic isn't named again and `*` covers
+//!   the event: the core kept it for `*`. Seqs of such a topic aren't kept: a reader that needs the
+//!   missed events reads them elsewhere (the event log, from the diagnostics store), and each
+//!   connection after the first puts a `resync_required` with seq 0 on `*` into the stream, as
+//!   "Reloading" does, before any of its events, which says so whether or not the app sees
+//!   [`SessionState::Ready`] leave and come back. A core older than `ALL_TOPICS_SINCE` doesn't take
+//!   `*` (it would refuse the whole subscribe): the session keeps `*` but never sends it there, so
+//!   it brings nothing on such a connection, and the app tells that from the hello's `protocol`.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -122,9 +134,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use lil_protocol::codes::{CORE_DRAINING, PARAMS_INVALID};
+use lil_protocol::events_registry::left_out_of_event_log;
 use lil_protocol::{
-    CLIENT_QUEUE, ErrorBody, EventKind, EventParams, HelloResult, Outcome, RetryPolicy, ToolOutput,
-    TopicState, is_valid_topic,
+    ALL_TOPICS, CLIENT_QUEUE, ErrorBody, EventKind, EventParams, HelloResult, Outcome, RetryPolicy,
+    ToolOutput, TopicState, is_subscribable_topic,
 };
 use serde_json::Value;
 use tokio::sync::mpsc::error::TrySendError;
@@ -258,7 +271,7 @@ impl Session {
             topics: Mutex::new(
                 topics
                     .into_iter()
-                    .filter(|t| is_valid_topic(t))
+                    .filter(|t| is_subscribable_topic(t))
                     .map(|t| (t, None))
                     .collect(),
             ),
@@ -364,7 +377,7 @@ impl Session {
     /// first also gets to the core first, so the last call wins on both. The `start_hard_cap`
     /// counts from the call, waiting included.
     pub async fn subscribe(&self, topics: Vec<String>) -> Result<(), ClientError> {
-        if let Some(bad) = topics.iter().find(|t| !is_valid_topic(t)) {
+        if let Some(bad) = topics.iter().find(|t| !is_subscribable_topic(t)) {
             return Err(ClientError::Refused(ErrorBody::new(
                 &PARAMS_INVALID,
                 format!("\"{bad}\" is not a topic name"),
@@ -698,6 +711,10 @@ async fn run(shared: Arc<Shared>, commands: mpsc::UnboundedReceiver<Command>, ou
         if streamed.as_ref().is_some_and(|before| *before != now) {
             let topics: Vec<String> = lock(&shared.topics).keys().cloned().collect();
             ctl.out.reload(topics);
+        } else if streamed.is_some() && lock(&shared.topics).contains_key(ALL_TOPICS) {
+            // `*` has no cursor: what it missed meanwhile comes back only by a reload (module
+            // docs, "Every topic").
+            ctl.out.reload(vec![ALL_TOPICS.to_string()]);
         }
         streamed = Some(now);
         shared
@@ -777,8 +794,10 @@ async fn establish(
                 *last = Some(0);
             }
         }
+        // `*` takes no cursor (module docs).
         let since: BTreeMap<String, u64> = known
             .iter()
+            .filter(|(topic, _)| topic.as_str() != ALL_TOPICS)
             .filter_map(|(topic, last)| last.map(|seq| (topic.clone(), seq)))
             .collect();
         (known.keys().cloned().collect::<Vec<_>>(), since)
@@ -994,16 +1013,27 @@ fn mark_stale(shared: &Shared, client: &Arc<Client>, topics: &[String]) {
 /// `false` for a topic no longer subscribed (one still on its way after an unsubscribe), for
 /// an event of a subscription that has ended while the topic is subscribed again, and for an
 /// `event` at or below the topic's last seq: seqs only rise within a connection, so it is from
-/// an earlier subscription or a duplicate (a snapshot or resync request is kept).
+/// an earlier subscription or a duplicate (a snapshot or resync request is kept). An event of
+/// a topic the session doesn't name is taken, unrecorded, while it holds `*`, and so is one of
+/// an ended subscription that `*` covers.
 fn took(shared: &Shared, event: &EventParams, position: u64) -> bool {
     let ended = lock(&shared.history)
         .stale
         .get(&event.topic)
         .is_some_and(|upto| position <= *upto);
+    let mut known = lock(&shared.topics);
     if ended {
-        return false;
+        // The core keeps what `*` covers for it past the topic's unsubscribe; once the topic
+        // is named again, it is older than the new subscription.
+        return !known.contains_key(&event.topic)
+            && known.contains_key(ALL_TOPICS)
+            && event.kind == EventKind::Event
+            && !left_out_of_event_log(
+                &event.topic,
+                event.data.get("kind").and_then(Value::as_str),
+            );
     }
-    match lock(&shared.topics).get_mut(&event.topic) {
+    match known.get_mut(&event.topic) {
         Some(last) => {
             if event.kind == EventKind::Event && last.is_some_and(|seq| event.seq <= seq) {
                 return false;
@@ -1011,7 +1041,8 @@ fn took(shared: &Shared, event: &EventParams, position: u64) -> bool {
             *last = Some(event.seq);
             true
         }
-        None => false,
+        // A topic only `*` brings (module docs, "Every topic").
+        None => known.contains_key(ALL_TOPICS),
     }
 }
 
@@ -2072,6 +2103,128 @@ mod tests {
             assert!(!history_says(3, "test:r"));
             assert!(history_says(4, "test:r"));
             assert!(history_says(3, "test:o"));
+            session.close().await;
+            drop(fake);
+        });
+    }
+
+    /// An event of a topic unsubscribed while the session holds `*` that the connection had
+    /// received when the unsubscribe was answered is the ended subscription's, but the core
+    /// kept it for `*` too: it still comes, unless `*` leaves it out or the topic is named
+    /// again (it is then older than the new subscription).
+    #[test] // spec: APP-134, APP-035, ARCH-032
+    fn an_unsubscribed_topic_s_events_still_reach_every_topic() {
+        let env = lil_testkit::TestEnv::new();
+        let cfg = fake_config(&env);
+        let pipe = env.env.pipe_name();
+        current_thread().block_on(async {
+            let server = lil_platform::pipe::create_instance(&pipe, true).expect("the pipe");
+            let topics = ["*", "test:r"].map(str::to_string).to_vec();
+            let session = Session::start(cfg, topics);
+            let (mut state, mut events) = (session.state(), session.events());
+            let mut fake = FakeCore::accept(server, "c_0000000000000001").await;
+            let first = fake.request("lil/subscribe").await;
+            fake.reply_subscribed(&first, &[("*", 0), ("test:r", 0)])
+                .await;
+            wait_until(&mut state, |s| matches!(s, SessionState::Ready(_))).await;
+
+            let call = session.unsubscribe(vec!["test:r".to_string()]);
+            let core = async {
+                let off = fake.request("lil/unsubscribe").await;
+                fake.event("test:r", 1).await;
+                fake.reply_unsubscribed(&off).await;
+            };
+            let (called, ()) = tokio::join!(call, core);
+            called.expect("unsubscribe");
+            assert_eq!(lock(&session.shared.history).stale.get("test:r"), Some(&1));
+            assert_eq!(next(&mut events).await, ("test:r".to_string(), 1));
+
+            let ended = |topic: &str, data: Value| {
+                let event = EventParams {
+                    topic: topic.to_string(),
+                    seq: 1,
+                    kind: EventKind::Event,
+                    data,
+                    v: None,
+                    span: None,
+                };
+                took(&session.shared, &event, 1)
+            };
+            assert!(ended("test:r", json!({"n": 1})));
+            lock(&session.shared.history)
+                .stale
+                .insert("job:j_1".to_string(), 1);
+            assert!(!ended("job:j_1", json!({"kind": "progress"})));
+            assert!(ended("job:j_1", json!({"kind": "watchdog"})));
+            lock(&session.shared.topics).insert("test:r".to_string(), None);
+            assert!(!ended("test:r", json!({"n": 1})));
+            session.close().await;
+            drop(fake);
+        });
+    }
+
+    /// `*` has no cursor, so a reconnect to the same core puts a reload mark on `*` into the
+    /// stream before the new connection's events: what was published meanwhile is read again,
+    /// whether or not the app saw the state leave `Ready`.
+    #[test] // spec: APP-134, APP-035, ARCH-100
+    fn a_reconnect_marks_every_topic_for_a_reload() {
+        let env = lil_testkit::TestEnv::new();
+        let cfg = fake_config(&env);
+        let pipe = env.env.pipe_name();
+        current_thread().block_on(async {
+            let server = lil_platform::pipe::create_instance(&pipe, true).expect("the pipe");
+            let session = Session::start(cfg, vec!["*".to_string()]);
+            let mut events = session.events();
+            let mut fake = FakeCore::accept(server, "c_0000000000000001").await;
+            fake.subscribed("*", 0).await;
+            fake.event("test:a", 1).await;
+            assert_eq!(next(&mut events).await, ("test:a".to_string(), 1));
+
+            let server = lil_platform::pipe::create_instance(&pipe, false).expect("the pipe");
+            drop(fake);
+            let mut fake = FakeCore::accept(server, "c_0000000000000001").await;
+            assert_eq!(
+                fake.subscribed("*", 0).await,
+                json!({"topics": ["*"], "since_seq": {}})
+            );
+            fake.event("test:a", 3).await;
+            assert_reload_mark(&next_event(&mut events).await, "*");
+            assert_eq!(next(&mut events).await, ("test:a".to_string(), 3));
+            session.close().await;
+            drop(fake);
+        });
+    }
+
+    /// A core older than `ALL_TOPICS_SINCE` would refuse a whole subscribe naming `*`: the session
+    /// keeps `*` but never sends it there.
+    #[test] // spec: APP-134, ARCH-032, ARCH-029
+    fn every_topic_never_reaches_a_core_older_than_1_5() {
+        let env = lil_testkit::TestEnv::new();
+        let cfg = fake_config(&env);
+        let pipe = env.env.pipe_name();
+        current_thread().block_on(async {
+            let server = lil_platform::pipe::create_instance(&pipe, true).expect("the pipe");
+            let topics = ["*", "test:r"].map(str::to_string).to_vec();
+            let session = Session::start(cfg, topics);
+            let mut state = session.state();
+            let mut hello = hello_result("c_0000000000000001");
+            hello.protocol = "1.4".into();
+            let mut fake = FakeCore::accept_with(server, hello).await;
+            assert_eq!(
+                fake.subscribed("test:r", 0).await,
+                json!({"topics": ["test:r"], "since_seq": {}})
+            );
+            wait_until(&mut state, |s| matches!(s, SessionState::Ready(_))).await;
+            session
+                .unsubscribe(vec!["*".to_string()])
+                .await
+                .expect("unsubscribe");
+            session
+                .subscribe(vec!["*".to_string()])
+                .await
+                .expect("subscribe");
+            assert!(fake.quiet_for(Duration::from_millis(300)).await);
+            assert!(lock(&session.shared.topics).contains_key(ALL_TOPICS));
             session.close().await;
             drop(fake);
         });

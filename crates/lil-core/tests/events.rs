@@ -184,7 +184,14 @@ fn every_event_carries_registry_version_and_span() {
     let line = Arc::new(std::sync::Mutex::new(Vec::new()));
     struct Keep(Arc<std::sync::Mutex<Vec<String>>>);
     impl lil_core::events::EventSink for Keep {
-        fn published(&self, _topic: &Arc<str>, _seq: u64, line: &Arc<str>) -> bool {
+        fn published(
+            &self,
+            _topic: &Arc<str>,
+            _seq: u64,
+            _kind: Option<&str>,
+            _left_out: bool,
+            line: &Arc<str>,
+        ) -> bool {
             self.0.lock().unwrap().push(line.to_string());
             true
         }

@@ -53,9 +53,10 @@ use lil_platform::process::{
 };
 use lil_protocol::codes::{CORE_DRAINING, PROTOCOL_INCOMPATIBLE, WORKSPACE_UNKNOWN};
 use lil_protocol::{
-    CAPABILITIES, DrainResult, HelloParams, HelloResult, NO_WORKSPACE, Outcome, ProveParams,
-    RpcError, SubscribeParams, SubscribeResult, ToolCallParams, ToolDescriptor, ToolOutput,
-    ToolsListResult, UnsubscribeParams, UnsubscribeResult, method, rpc_code, schema_hash,
+    ALL_TOPICS, CAPABILITIES, DrainResult, HelloParams, HelloResult, NO_WORKSPACE, Outcome,
+    ProveParams, RpcError, SubscribeParams, SubscribeResult, ToolCallParams, ToolDescriptor,
+    ToolOutput, ToolsListResult, UnsubscribeParams, UnsubscribeResult, method, rpc_code,
+    schema_hash, takes_all_topics,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -233,13 +234,28 @@ impl Client {
         &self.conn
     }
 
+    /// `topics` as this connection's core takes them: `*` only from
+    /// [`lil_protocol::ALL_TOPICS_SINCE`] (an older core would refuse the whole call).
+    fn on_the_wire(&self, mut topics: Vec<String>) -> Vec<String> {
+        if !takes_all_topics(&self.hello.protocol) {
+            topics.retain(|t| t != ALL_TOPICS);
+        }
+        topics
+    }
+
     /// `lil/subscribe` on this connection with no stream of its own: the events reach every
-    /// sink that wants them (the session's).
+    /// sink that wants them (the session's). `*` isn't sent to a core older than
+    /// [`lil_protocol::ALL_TOPICS_SINCE`] (nothing is answered for it); nothing left to send
+    /// answers at once.
     pub(crate) async fn subscribe_only(
         &self,
         topics: Vec<String>,
         since_seq: BTreeMap<String, u64>,
     ) -> Result<SubscribeResult, ClientError> {
+        let topics = self.on_the_wire(topics);
+        if topics.is_empty() {
+            return Ok(SubscribeResult { topics: Vec::new() });
+        }
         let params = SubscribeParams { topics, since_seq };
         let result = self.conn.call(method::SUBSCRIBE, to_value(&params)).await?;
         match decode::<SubscribeResult>(result, method::SUBSCRIBE)? {
@@ -249,8 +265,12 @@ impl Client {
         }
     }
 
-    /// `lil/unsubscribe` on this connection.
+    /// `lil/unsubscribe` on this connection; as [`Client::subscribe_only`] for `*`.
     pub(crate) async fn unsubscribe_only(&self, topics: Vec<String>) -> Result<(), ClientError> {
+        let topics = self.on_the_wire(topics);
+        if topics.is_empty() {
+            return Ok(());
+        }
         let params = UnsubscribeParams { topics };
         let result = self
             .conn

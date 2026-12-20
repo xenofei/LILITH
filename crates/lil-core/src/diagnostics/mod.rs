@@ -14,6 +14,7 @@
 //! | `diagnostics.dismiss` | write | `{id}` | `{findings: [Finding]}` |
 //! | `diagnostics.checks` | read | `{}` | `{checks: [CheckInfo]}` |
 //! | `diagnostics.check_run` | write | `{id}` | [`CheckRan`] |
+//! | `diagnostics.events` | read | `{before?, topics?, limit}` (1–1,000) | [`EventHistory`] |
 //!
 //! [`tools`] registers them.
 //!
@@ -45,6 +46,15 @@
 //!   the error with the job's kind as the tool and the job's id; a cancel, a job that never
 //!   started and a resolved unknown job are not failures. Every message is kept redacted as a
 //!   bundle's entries are (review fix M-6).
+//! - **The event log** (APP-134, QA-106; Appendix M "The event log"): the server hands every
+//!   event the bus publishes to the store's sink from the bus's start, and the store keeps
+//!   them all but APP-134's leave-outs. [`Diagnostics::event_history`] reads the newest of them
+//!   back by the store's row id (`diagnostics.events`), so the log shows the events from before
+//!   the app or the core started. A first page (no `before`) reads every topic's
+//!   seq first ([`EventBus::seqs`]), then waits for the store to commit every event published
+//!   before, and leaves out this run's events published after: with those `seqs`, an app tells
+//!   which live events the page already holds (at or below its topic's seq) from those that
+//!   follow it, so its log has no gap and no repeat.
 //! - **The bundle** ([`bundle`]): one zip in `<local dir>\diagnostics\`, written through the
 //!   store's cache writer, never holding a workspace file, every entry redacted
 //!   ([`crate::redact`]). Nothing is sent anywhere (ARCH-122): the bundle leaves the machine only
@@ -68,13 +78,13 @@ pub mod recent;
 pub mod store;
 pub mod tools;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use lil_platform::{Clock, Env};
-use lil_protocol::{CallerKind, CodeSpec, ErrorBody, Outcome, ToolOutput, codes};
+use lil_protocol::{CallerKind, CodeSpec, ErrorBody, EventParams, Outcome, ToolOutput, codes};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -115,6 +125,8 @@ pub use crate::tools::DIAGNOSTICS_MODULE;
 pub const DIAGNOSTICS_TOPIC: &str = "diagnostics";
 /// The process at whose place `diagnostics.store_unavailable` is a finding: the core.
 pub const STORE_PROCESS: &str = "lil-core";
+/// The most events one `diagnostics.events` call returns.
+pub const MAX_EVENT_PAGE: u32 = 1000;
 /// The longest the snooze timer waits while a snooze is pending before it reads the clock
 /// again, so a wall clock that jumped (the PC slept) is caught up with.
 pub const SNOOZE_RECHECK: Duration = Duration::from_secs(60);
@@ -132,6 +144,31 @@ pub struct Health {
     pub dropped: BTreeMap<String, u64>,
     /// The events the core published of a kind the event registry doesn't declare.
     pub unknown_kinds: u64,
+}
+
+/// The event log's history (`diagnostics.events`; module docs).
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct EventHistory {
+    /// At most `limit` events, oldest first.
+    pub events: Vec<LoggedEvent>,
+    /// For a first page (no `before`): each topic's seq when the history was read, for every
+    /// live topic asked for and every topic of this run's events in the page (one the bus has
+    /// forgotten since included). Every event of the topic at or below it is in the history,
+    /// unless it is left out or older than the page; every later one isn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seqs: Option<BTreeMap<String, u64>>,
+}
+
+/// One event of the event log's history.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct LoggedEvent {
+    /// The store's row id: a later event has a higher one; `before` takes it.
+    pub id: i64,
+    /// When it was published (RFC 3339 UTC).
+    pub at: String,
+    /// Its `lil/event` params as it was published: topic, seq, kind, data, `v` and `span`.
+    #[serde(flatten)]
+    pub event: EventParams,
 }
 
 /// Where the bundle reads the hardware and the engines; either may be missing (tests).
@@ -358,6 +395,65 @@ impl Diagnostics {
             g.last_message = cut_message(&g.last_message, MAX_MESSAGE_CHARS);
         }
         groups
+    }
+
+    /// The event log's history (module docs): the newest `limit` events kept, below the row id
+    /// `before` when given, of `topics` when given, oldest first; a first page (no `before`)
+    /// says each topic's seq it stands for. It waits for the store's writer: on the runtime,
+    /// call it with `spawn_blocking`.
+    pub fn event_history(
+        &self,
+        before: Option<i64>,
+        topics: Option<&[String]>,
+        limit: usize,
+    ) -> EventHistory {
+        // The seqs before the flush: every event at or below them is then committed.
+        let seqs = before.is_none().then(|| self.events.seqs());
+        self.event_history_as_of(seqs, before, topics, limit)
+    }
+
+    /// [`Diagnostics::event_history`] with a first page's cut `seqs` taken by the caller from
+    /// the same bus ([`EventBus::seqs`]; `None` for a later page). It waits for the store's
+    /// writer too.
+    #[doc(hidden)]
+    pub fn event_history_as_of(
+        &self,
+        seqs: Option<crate::events::Seqs>,
+        before: Option<i64>,
+        topics: Option<&[String]>,
+        limit: usize,
+    ) -> EventHistory {
+        self.store.flush();
+        let run_from = self.store.run_from();
+        // This run's topics in the page: their seqs are said even once the bus forgot them.
+        let mut paged: BTreeSet<String> = BTreeSet::new();
+        // Kept, and parsed, as the rows are read, so a row past the cut or that doesn't parse
+        // doesn't make the page short.
+        let events = self.store.events(before, topics, limit, |row| {
+            let this_run = row.id >= run_from;
+            if this_run && seqs.as_ref().is_some_and(|s| row.seq > s.of(&row.topic)) {
+                return None;
+            }
+            let mut message: Value = serde_json::from_str(&row.line).ok()?;
+            let event = serde_json::from_value(message.get_mut("params")?.take()).ok()?;
+            if this_run {
+                paged.insert(row.topic);
+            }
+            Some(LoggedEvent {
+                id: row.id,
+                at: format_ts(row.at_ms),
+                event,
+            })
+        });
+        let seqs = seqs.map(|s| {
+            s.live()
+                .keys()
+                .filter(|topic| topics.is_none_or(|t| t.contains(topic)))
+                .chain(paged.iter())
+                .map(|topic| (topic.clone(), s.of(topic)))
+                .collect()
+        });
+        EventHistory { events, seqs }
     }
 
     /// One occurrence of `code` at `place` (module docs), with `message` and `data` (`null`

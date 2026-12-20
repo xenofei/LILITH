@@ -677,7 +677,7 @@ TestCase {
         load(core)
         verify(shows(panel.log, "Telemetry samples, job progress, a job's repeated status and preview frames aren't kept here"),
                texts(panel.log).join(" | "))
-        verify(shows(panel.log, "It keeps the newest 1,000, about 100 jobs' worth, so a long batch pushes older rows out. Recent errors keep their own list."),
+        verify(shows(panel.log, "It starts with the events from before the app started; Diagnostics keeps them 90 days. Scroll up for older rows. Recent errors keep their own list."),
                texts(panel.log).join(" | "))
         core.emit("diagnostics", "event", {kind: "error", code: "store.io", tool: "asset.get", at: "2026-10-30T10:00:00Z"})
         for (let i = 0; i < 1000; ++i)
@@ -685,6 +685,23 @@ TestCase {
         tryVerify(() => shows(panel.log, "1 event"), 5000, texts(panel.log).join(" | "))
         compare(panel.log.view.count, 1, "1,000 samples push nothing out")
         verify(panel.log.model.get(0).text.indexOf("store.io") >= 0)
+    }
+
+    // A core too old to take every topic sends the log nothing: it says so, and only then
+    // (Core.coreTakesAllTopics; its Rust unit test pins the protocols).
+    function test_event_log_says_when_the_core_is_too_old_for_it() { // spec: APP-134, ARCH-029
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const note = "older than the event log needs"
+        verify(!shows(panel.log, note), "a core that takes every topic gets no note")
+        core.applyState({connection: "ready", coreProtocol: "1.4", coreTakesAllTopics: false})
+        tryVerify(() => shows(panel.log, "This core speaks protocol 1.4, " + note), 2000,
+                  texts(panel.log).join(" | "))
+        core.applyState({connection: "reconnecting", coreTakesAllTopics: false})
+        tryVerify(() => !shows(panel.log, note), 2000, "only while ready")
+        core.applyState({connection: "ready", coreProtocol: "1.5", coreTakesAllTopics: true})
+        tryVerify(() => !shows(panel.log, note), 2000, texts(panel.log).join(" | "))
     }
 
     function test_event_log_takes_the_shells_model_when_it_has_one() { // spec: ARCH-121
@@ -1336,9 +1353,8 @@ TestCase {
         const panelCalls = name => callsOf(core, name).filter(c => name !== "desktop.get" || c.args.fresh === true)
         for (const name of own)
             compare(panelCalls(name), [], name + " isn't read behind a tab")
-        // The shell keeps the log's topics followed, whatever is shown, and its log is the panel's.
-        for (const topic of shell.eventLogTopics)
-            verify(core.subscriberCount(topic) >= 1, topic)
+        // The shell's log follows every topic, whatever is shown, and it is the panel's.
+        compare(core.subscriberCount("*"), 1)
         verify(shell.docks.diagnostics.content.eventLog === shell.eventLog, "the panel shows the shell's log")
         compare(panel.log.model, shell.eventLog)
         // A job's change behind the tab costs no read of its own.

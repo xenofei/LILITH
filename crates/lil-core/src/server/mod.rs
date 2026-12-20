@@ -601,6 +601,10 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         }
     };
     let test_gates = Arc::new(TestGates::new());
+    // The diagnostics store (QA-105), opened with the bus so the event log keeps every event
+    // this core publishes but APP-134's leave-outs (QA-106; the store's sink leaves them out).
+    let diagnostics_store = Store::open(&cfg.env.local_dir().join(STORE_FILE), cfg.clock.clone());
+    events.set_sink(diagnostics_store.event_sink());
     let hub = WorkspaceHub::new(
         cfg.env.clone(),
         state.clone(),
@@ -718,7 +722,7 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
             telemetry: Some(telemetry.clone()),
             engines: Some(engine_slot.clone()),
         },
-        Store::open(&cfg.env.local_dir().join(STORE_FILE), cfg.clock.clone()),
+        diagnostics_store,
     );
     // The reporting route (QA-106): from here every module's report reaches Diagnostics, and
     // the ones made so far are handed over.

@@ -36,15 +36,19 @@
 //!   only come again, so the call ends with it instead.
 //! - **Events.** Each topic counts its QML subscribers ([`Runtime::subscribe`], [`Topics`]): the
 //!   session subscribes it for the first and unsubscribes it after the last (`confirmations`
-//!   never), so a panel that stops following a topic never stops another's events. A subscribe
-//!   the session refused or timed out is sent again by the topic's next subscriber or on the
-//!   next connection. The session's
-//!   subscribes and unsubscribes go out one at a time, in the order QML made them, through one
-//!   task, so an unsubscribe and a subscribe of the same topic in a row end subscribed. The
-//!   followed topics' events reach QML through the throttle ([`Coalescer`], APP-027); a topic
-//!   no longer followed loses its waiting update. `confirmations` reaches QML only when QML
-//!   subscribed to it. Before the throttle, each event goes through the live-preview feed
-//!   ([`super::preview_feed`]), which takes a preview's frame out of it for the image provider.
+//!   never), so a panel that stops following a topic never stops another's events. A subscribe the
+//!   session refused or timed out is sent again by the topic's next subscriber or on the next
+//!   connection. The session's subscribes and unsubscribes go out one at a time, in the order QML
+//!   made them, through one task, so an unsubscribe and a subscribe of the same topic in a row end
+//!   subscribed. The followed topics' events reach QML through the throttle ([`Coalescer`],
+//!   APP-027); a topic no longer followed loses its waiting update. While QML follows `*` (every
+//!   topic, since `ALL_TOPICS_SINCE`: the event log), every event the session takes reaches it.
+//!   When the session's subscribe of a topic comes back ok, `Core.topicSubscribed(topic)` says so
+//!   ([`Delivery::Subscribed`]), and a later subscriber of a topic already answered is told at
+//!   once: the event log reads its history only once its live events come. `confirmations` reaches
+//!   QML only when QML subscribed to it. Before the throttle, each event goes through the
+//!   live-preview feed ([`super::preview_feed`]), which takes a preview's frame out of it for the
+//!   image provider.
 //! - **Shutdown.** Dropping the runtime gives its tasks 100 ms to end; the session is dropped
 //!   with the last of them, which closes its connection.
 
@@ -59,7 +63,8 @@ use lil_client::session::{Session, SessionState, UnavailableCause};
 use lil_client::{ClientConfig, ClientError};
 use lil_protocol::codes::{CONFIRM_EXPIRED, PARAMS_INVALID};
 use lil_protocol::{
-    CLIENT_QUEUE, ErrorBody, EventKind, EventParams, HelloResult, NO_WORKSPACE, Outcome, ToolOutput,
+    ALL_TOPICS, CLIENT_QUEUE, ErrorBody, EventKind, EventParams, HelloResult, NO_WORKSPACE,
+    Outcome, ToolOutput,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, broadcast, mpsc};
@@ -110,6 +115,9 @@ pub enum Delivery {
     },
     /// An event of a topic QML follows.
     Event(EventParams),
+    /// The session's subscribe of a topic QML follows came back ok (`Core.topicSubscribed`):
+    /// the core sends its events from now on.
+    Subscribed(String),
 }
 
 /// The shell's words for a hello refused over its workspace (`refused` with a `workspace.*`
@@ -127,6 +135,8 @@ pub struct StateView {
     /// `connecting`, `ready`, `reconnecting`, `incompatible` or `unavailable`.
     pub connection: &'static str,
     pub core_protocol: Option<String>,
+    /// The connection is ready and its core takes the topic `*` (`takes_all_topics`).
+    pub takes_all_topics: bool,
     /// The `build_id` of the core's hello.
     pub core_build_id: Option<String>,
     /// The hello's workspace as JSON (`None` inside: no workspace).
@@ -143,6 +153,7 @@ impl StateView {
         let only = |connection| StateView {
             connection,
             core_protocol: None,
+            takes_all_topics: false,
             core_build_id: None,
             workspace: None,
             unavailable: None,
@@ -158,6 +169,7 @@ impl StateView {
             SessionState::Incompatible { core_protocol } => StateView {
                 connection: "incompatible",
                 core_protocol: Some(core_protocol.clone()),
+                takes_all_topics: false,
                 // No hello: the build of the core before this one is no longer the core's.
                 core_build_id: Some(String::new()),
                 workspace: None,
@@ -167,6 +179,7 @@ impl StateView {
             SessionState::Ready(hello) => StateView {
                 connection: "ready",
                 core_protocol: Some(hello.protocol.clone()),
+                takes_all_topics: lil_protocol::takes_all_topics(&hello.protocol),
                 core_build_id: Some(hello.build_id.clone()),
                 workspace: Some(hello.workspace.as_ref().map(to_json)),
                 unavailable: None,
@@ -340,8 +353,10 @@ impl Shared {
         self.session.as_ref().ok_or(ClientError::NotConnected)
     }
 
+    /// Whether QML follows `topic`, by name or through `*`.
     fn follows(&self, topic: &str) -> bool {
-        lock(&self.qml_topics).follows(topic)
+        let topics = lock(&self.qml_topics);
+        topics.follows(topic) || topics.follows(ALL_TOPICS)
     }
 }
 
@@ -392,6 +407,7 @@ impl Runtime {
             None => shared.gui.push(Delivery::State(StateView {
                 connection: "unavailable",
                 core_protocol: None,
+                takes_all_topics: false,
                 core_build_id: None,
                 workspace: Some(None),
                 unavailable: Some(
@@ -535,10 +551,21 @@ impl Runtime {
     /// One more QML subscriber of `topic`; the first makes the session subscribe it (live
     /// events only; module docs, "Events").
     pub fn subscribe(&self, topic: String) {
-        let send = lock(&self.shared().qml_topics).subscribe(&topic);
-        if let Some(generation) = send
-            && topic != CONFIRMATIONS
-        {
+        let (send, answered) = {
+            let mut topics = lock(&self.shared().qml_topics);
+            let send = topics.subscribe(&topic);
+            if let Some(generation) = send
+                && topic == CONFIRMATIONS
+            {
+                // The session always holds it.
+                topics.answered(&topic, generation);
+            }
+            (send, topics.is_answered(&topic))
+        };
+        if answered {
+            // A later subscriber of a topic the session holds: told at once, as the first was.
+            self.shared().gui.push(Delivery::Subscribed(topic));
+        } else if let Some(generation) = send {
             // The editor task ends only with the runtime.
             let _ = self
                 .shared()
@@ -657,7 +684,11 @@ async fn edit_topics(shared: Arc<Shared>, mut edits: mpsc::UnboundedReceiver<Top
     while let Some(edit) = edits.recv().await {
         match edit {
             TopicEdit::Subscribe(topic, generation) => {
-                if let Err(e) = session.subscribe(vec![topic.clone()]).await {
+                let result = session.subscribe(vec![topic.clone()]).await;
+                if result.is_ok() && lock(&shared.qml_topics).answered(&topic, generation) {
+                    shared.gui.push(Delivery::Subscribed(topic.clone()));
+                }
+                if let Err(e) = result {
                     // The session dropped it; QML still follows it, so its next subscriber, or
                     // the next connection, sends it again (re-review R-M1).
                     tracing::warn!(topic, error = %e, "the subscribe failed");
@@ -1200,6 +1231,39 @@ mod tests {
         assert!(matches!(got, ClientError::WorkspaceChanged), "{got:?}");
         let got = unanswered(false, ClientError::Closed);
         assert!(matches!(got, ClientError::Closed), "{got:?}");
+    }
+
+    /// `Core.coreTakesAllTopics`: a ready core of `ALL_TOPICS_SINCE` or later takes `*`; an
+    /// older one, or no ready core, doesn't.
+    #[test] // spec: APP-134, ARCH-029
+    fn the_core_takes_every_topic_from_its_protocol() {
+        let ready = |protocol: &str| {
+            let hello = HelloResult {
+                session_id: "s_0000000000000001".into(),
+                instance_id: "i_1".into(),
+                protocol: protocol.into(),
+                build_id: "b".into(),
+                schema_hash: String::new(),
+                capabilities: Vec::new(),
+                caller_kind: "ui:test".into(),
+                workspace: None,
+                core: CoreInfo {
+                    pid: 1,
+                    channel: "test-fake".into(),
+                    pipe: "fake".into(),
+                },
+            };
+            StateView::of(&SessionState::Ready(Box::new(hello))).takes_all_topics
+        };
+        assert!(!ready("1.4"));
+        assert!(ready("1.5"));
+        assert!(ready("2.0"));
+        assert!(!StateView::of(&SessionState::Connecting).takes_all_topics);
+        assert!(!StateView::of(&SessionState::Reconnecting { attempt: 1 }).takes_all_topics);
+        let incompatible = SessionState::Incompatible {
+            core_protocol: "2.0".into(),
+        };
+        assert!(!StateView::of(&incompatible).takes_all_topics);
     }
 
     #[test] // spec: ARCH-121, ARCH-027

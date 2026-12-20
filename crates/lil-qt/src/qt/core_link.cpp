@@ -19,6 +19,7 @@ constexpr const char *kRoutes[][2] = {
     {"callPendingConfirmation", "coreCallPending(QString,QString)"},
     {"coreEvent", "coreEventReceived(QString,QString,double,QString)"},
     {"connectionChanged", "coreConnectionChanged()"},
+    {"topicSubscribed", "coreTopicSubscribed(QString)"},
 };
 
 QMetaMethod findMethod(const QMetaObject *meta, const char *name, int parameters, QMetaMethod::MethodType type)

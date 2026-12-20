@@ -35,6 +35,19 @@ pub struct ProtocolVersion {
 /// may carry `v` and `span`, which an older client ignores. 1.0 to 1.4 clients keep working.
 pub const PROTOCOL: ProtocolVersion = ProtocolVersion { major: 1, minor: 5 };
 
+/// The protocol that brought the topic `*` ([`crate::ALL_TOPICS`]; plan DF, Appendix M): a core
+/// of an older protocol refuses a subscribe that names it. It moves with plan DF's protocol
+/// number, and is the one place that number is pinned for `*`.
+pub const ALL_TOPICS_SINCE: ProtocolVersion = ProtocolVersion { major: 1, minor: 5 };
+
+/// Whether a core whose hello says `protocol` takes the topic `*` ([`ALL_TOPICS_SINCE`]);
+/// `false` for one that doesn't read as `"M.m"`.
+pub fn takes_all_topics(protocol: &str) -> bool {
+    protocol
+        .parse::<ProtocolVersion>()
+        .is_ok_and(|v| (v.major, v.minor) >= (ALL_TOPICS_SINCE.major, ALL_TOPICS_SINCE.minor))
+}
+
 /// The capabilities this build offers. A minor version adds features only as new strings:
 /// 1.0 had `events.v1` and `tools.v1`; 1.1 adds `jobs.v1`, `confirmations.v1` and `caps.v1`
 /// (the `app/*` methods need `confirmations.v1` or `caps.v1` in the shared capabilities); 1.2

@@ -50,29 +50,53 @@
 //! - `get(row)`: the row as a map. When the model goes, its page asked for is cancelled and its
 //!   topic left.
 //!
-//! **`EventLogModel`** (Diagnostics' event log): the newest [`EVENT_LOG_ROWS`] events of every
-//! topic the app follows, oldest first, from when it was made: the shell makes one at start. What
-//! repeats state at a high rate is left out ([`is_heartbeat`]), or one running job would push
-//! everything else out in about 100 s. It reads `core`'s `coreEvent` and subscribes to nothing
-//! itself. Roles `topic`, `kind`, `seq`,
-//! `text` (the event's data as JSON, cut to [`EVENT_LOG_TEXT_CHARS`] characters, with no image
-//! bytes: a preview shows its format and size, never `data_b64`) and `receivedMs` (Unix ms);
-//! `get(row)` as for the list model.
+//! **`EventLogModel`** (Diagnostics' event log; APP-134, QA-106): the events the core kept in
+//! its diagnostics store, then every topic's as they come, oldest first: the shell makes one at
+//! start. What repeats state at a high rate is left out ([`is_heartbeat`], APP-134's list, which
+//! the store and `*` leave out too).
+//! - **Subscribe first.** Bound to a `core`, it subscribes `*` (every topic, since
+//!   `ALL_TOPICS_SINCE`) and holds the live rows from then on. Once `topicSubscribed("*")` says the
+//!   core sends them, it asks `diagnostics.events` for the newest [`EVENT_LOG_ROWS`]. It asks again
+//!   on a `snapshot` or a `resync_required` (a core restart, or events a full queue lost: the store
+//!   has them), and whenever the connection becomes `ready` (what came while it was away is in the
+//!   store). Live rows go on showing meanwhile; when the page lands, it replaces the rows, followed
+//!   by the held rows it doesn't hold. `loaded` says a first page is in. When the model goes, or
+//!   its `core` changes, it unsubscribes `*` there.
+//! - **No gap and no repeat** (by seq). The page holds every event published before the core
+//!   read it, and says each topic's seq it stands for (`seqs`); every event published after came
+//!   live, as `*` was subscribed before the call. A live event at or below its topic's seq is in
+//!   the page already (or left out), and is dropped; a later one follows it. The seqs go at a
+//!   `snapshot` or `resync_required` and when the connection leaves `ready`: a new core's seqs
+//!   start again, and its first events are no repeats.
+//! - **Bounds.** It holds the newest [`EVENT_LOG_ROWS`] (a live row past them pushes the oldest
+//!   out); `fetchOlder()` (the view at its top) reads the [`EVENT_LOG_PAGE`] before the oldest held
+//!   while `hasOlder`, and those raise the bound, up to [`EVENT_LOG_MAX_ROWS`].
+//! - **Rows.** Roles `topic`, `kind`, `seq`, `text` (the event's data as JSON, cut to
+//!   [`EVENT_LOG_TEXT_CHARS`] characters, with no image bytes: a preview shows its format and
+//!   size, never `data_b64`) and `receivedMs` (Unix ms: when it was published, for a row of the
+//!   history, else when it came); `get(row)` as for the list model.
 //!
 //! Both reach `core` through `src/qt/core_link.h`, which works with Core and FakeCore alike.
 
 use core::pin::Pin;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QModelIndex, QString, QVariant};
+use lil_protocol::{ALL_TOPICS, events_registry};
 use serde_json::Value;
 
 use super::core_object::qobject::json_variant;
 use crate::paging::{Change, PageState, Rows, row_id};
 
-/// The newest events the event log keeps.
+/// The newest events the event log keeps, and its first page.
 pub const EVENT_LOG_ROWS: usize = 1000;
+/// The rows each older page of the event log reads.
+pub const EVENT_LOG_PAGE: usize = 200;
+/// The most rows the event log holds with the older pages read.
+pub const EVENT_LOG_MAX_ROWS: usize = 10_000;
+/// The tool that reads the event log's history.
+const EVENTS_TOOL: &str = "diagnostics.events";
 /// The longest `text` an event log row keeps.
 pub const EVENT_LOG_TEXT_CHARS: usize = 2000;
 /// `pageSize`'s default.
@@ -200,13 +224,29 @@ pub mod qobject {
         #[base = QAbstractListModel]
         #[qml_element]
         #[qproperty(QVariant, core)]
+        #[qproperty(bool, loaded, READ, NOTIFY)]
+        #[qproperty(bool, has_older, READ, NOTIFY)]
         type EventLogModel = super::EventLogModelRust;
 
         /// Row `row` as a map; null past the end.
         #[qinvokable]
         fn get(self: &EventLogModel, row: i32) -> QVariant;
 
-        /// `core`'s `coreEvent` (`src/qt/core_link.h`), not for QML.
+        /// Reads the page before the oldest row held, while `hasOlder` (module docs).
+        #[qinvokable]
+        fn fetch_older(self: Pin<&mut EventLogModel>);
+
+        /// `core`'s signals (`src/qt/core_link.h`), not for QML.
+        #[qinvokable]
+        fn core_call_finished(self: Pin<&mut EventLogModel>, id: &QString, result_json: &QString);
+        #[qinvokable]
+        fn core_call_failed(self: Pin<&mut EventLogModel>, id: &QString, error_json: &QString);
+        #[qinvokable]
+        fn core_call_pending(self: Pin<&mut EventLogModel>, id: &QString, pending_json: &QString);
+        #[qinvokable]
+        fn core_connection_changed(self: Pin<&mut EventLogModel>);
+        #[qinvokable]
+        fn core_topic_subscribed(self: Pin<&mut EventLogModel>, topic: &QString);
         #[qinvokable]
         fn core_event_received(
             self: Pin<&mut EventLogModel>,
@@ -223,6 +263,10 @@ pub mod qobject {
         #[cxx_override]
         fn role_names(self: &EventLogModel) -> QHash_i32_QByteArray;
 
+        #[inherit]
+        unsafe fn begin_reset_model(self: Pin<&mut EventLogModel>);
+        #[inherit]
+        unsafe fn end_reset_model(self: Pin<&mut EventLogModel>);
         #[inherit]
         unsafe fn begin_insert_rows(
             self: Pin<&mut EventLogModel>,
@@ -245,6 +289,7 @@ pub mod qobject {
 
     impl cxx_qt::Threading for JsonListModel {}
     impl cxx_qt::Initialize for JsonListModel {}
+    impl cxx_qt::Threading for EventLogModel {}
     impl cxx_qt::Initialize for EventLogModel {}
 
     #[namespace = "lil_qt"]
@@ -754,12 +799,36 @@ impl qobject::JsonListModel {
 }
 
 /// One event of the log.
+#[derive(Clone)]
 struct Entry {
+    /// Its row id in the store, for a row of the history.
+    id: Option<i64>,
     topic: String,
     kind: String,
     seq: f64,
     text: String,
     received_ms: f64,
+}
+
+impl Entry {
+    /// A row of `diagnostics.events`' answer; `None` for one that doesn't read as an event.
+    fn from_history(event: &Value) -> Option<Entry> {
+        let topic = event.get("topic")?.as_str()?.to_string();
+        let kind = event.get("kind")?.as_str()?.to_string();
+        let data = event.get("data").unwrap_or(&Value::Null).to_string();
+        Some(Entry {
+            id: event.get("id").and_then(Value::as_i64),
+            received_ms: event
+                .get("at")
+                .and_then(Value::as_str)
+                .and_then(crate::format::parse_utc_ms)
+                .map_or(0.0, |ms| ms as f64),
+            text: log_text(&data),
+            seq: event.get("seq")?.as_f64()?,
+            topic,
+            kind,
+        })
+    }
 }
 
 impl Entry {
@@ -787,20 +856,14 @@ fn is_heartbeat(topic: &str, kind: &str, data_json: &str) -> bool {
     if kind != "event" {
         return false;
     }
-    if topic.starts_with("preview:") {
+    if events_registry::left_out_of_event_log(topic, None) {
         return true;
     }
-    let beats: &[&str] = if topic == "telemetry" {
-        &["sample"]
-    } else if topic.starts_with("job:") {
-        &["progress", "status"]
-    } else {
+    if topic != "telemetry" && !topic.starts_with("job:") {
         return false;
-    };
+    }
     serde_json::from_str::<Value>(data_json).is_ok_and(|data| {
-        data.get("kind")
-            .and_then(Value::as_str)
-            .is_some_and(|kind| beats.contains(&kind))
+        events_registry::left_out_of_event_log(topic, data.get("kind").and_then(Value::as_str))
     })
 }
 
@@ -844,7 +907,37 @@ fn now_ms() -> f64 {
 /// `EventLogModel`'s Rust side (module docs).
 pub struct EventLogModelRust {
     core: QVariant,
+    loaded: bool,
+    has_older: bool,
     entries: VecDeque<Entry>,
+    /// The page asked for: its request id, and the rows asked for an older page (`None`: a
+    /// first page).
+    asked: Option<(QString, Option<usize>)>,
+    /// Each topic's seq the landed first page stands for (module docs).
+    seqs: HashMap<String, f64>,
+    /// Whether it subscribed `*` on its core, and whether that subscribe was answered
+    /// (`topicSubscribed`).
+    following: bool,
+    subscribed: bool,
+    /// The connection was `ready` when last told.
+    ready: bool,
+    /// From a subscribe or a first page asked for until that page lands: the live rows that came
+    /// meanwhile are held too, and whether more came than it holds ([`EVENT_BUFFER_MAX`]): it
+    /// then loads once more.
+    holding: bool,
+    held: Vec<Entry>,
+    overflowed: bool,
+    /// The last page said there are older rows (it was full, or a row of the history was
+    /// pushed out since).
+    more: bool,
+    /// The `before` of the next older page when the oldest row held isn't of the history: one
+    /// past the id of the newest history row pushed out.
+    floor: Option<i64>,
+    /// The most rows held now (module docs, "Bounds").
+    bound: usize,
+    reload_queued: bool,
+    /// The last first page failed: it is asked again when the connection is `ready`.
+    failed: bool,
     link: cxx::UniquePtr<qobject::CoreLink>,
 }
 
@@ -852,8 +945,49 @@ impl Default for EventLogModelRust {
     fn default() -> Self {
         Self {
             core: QVariant::default(),
+            loaded: false,
+            has_older: false,
             entries: VecDeque::new(),
+            asked: None,
+            seqs: HashMap::new(),
+            following: false,
+            subscribed: false,
+            ready: false,
+            holding: false,
+            held: Vec::new(),
+            overflowed: false,
+            more: false,
+            floor: None,
+            bound: EVENT_LOG_ROWS,
+            reload_queued: false,
+            failed: false,
             link: qobject::new_core_link(),
+        }
+    }
+}
+
+impl Drop for EventLogModelRust {
+    fn drop(&mut self) {
+        if let Some((id, _)) = self.asked.take() {
+            qobject::core_cancel(&self.link, &id);
+        }
+        if self.following {
+            qobject::core_unsubscribe(&self.link, &QString::from(ALL_TOPICS));
+        }
+    }
+}
+
+impl EventLogModelRust {
+    /// The `before` of the next older page: the oldest row's id, else [`Self::floor`].
+    fn next_before(&self) -> Option<i64> {
+        self.entries.front().and_then(|e| e.id).or(self.floor)
+    }
+
+    /// Drops the oldest row; a row of the history leaves an older page to read.
+    fn pop_oldest(&mut self) {
+        if let Some(id) = self.entries.pop_front().and_then(|e| e.id) {
+            self.floor = Some(id + 1);
+            self.more = true;
         }
     }
 }
@@ -861,14 +995,256 @@ impl Default for EventLogModelRust {
 impl cxx_qt::Initialize for EventLogModel {
     fn initialize(mut self: Pin<&mut Self>) {
         self.as_mut()
-            .on_core_changed(|model| {
+            .on_core_changed(|mut model| {
+                model.as_mut().give_up_page();
+                if std::mem::take(&mut model.as_mut().rust_mut().following) {
+                    qobject::core_unsubscribe(&model.link, &QString::from(ALL_TOPICS));
+                }
                 qobject::bind_log_model(&model.link, &model, &model.core);
+                model.follow();
             })
             .release();
     }
 }
 
 impl qobject::EventLogModel {
+    /// Subscribes `*` on the core bound (module docs, "History"): the first page is asked for
+    /// once it is answered, and the live rows are held from now.
+    fn follow(mut self: Pin<&mut Self>) {
+        let bound = qobject::core_bound(&self.link);
+        let ready = bound && qobject::core_connection(&self.link) == QString::from("ready");
+        {
+            let mut rust = self.as_mut().rust_mut();
+            rust.following = bound;
+            rust.subscribed = false;
+            rust.ready = ready;
+            rust.holding = bound;
+            rust.held.clear();
+            rust.overflowed = false;
+            rust.seqs.clear();
+            rust.failed = false;
+        }
+        self.as_mut().set_loaded_to(false);
+        if bound {
+            qobject::core_subscribe(&self.link, &QString::from(ALL_TOPICS));
+        }
+    }
+
+    pub fn core_topic_subscribed(mut self: Pin<&mut Self>, topic: &QString) {
+        if self.following && !self.subscribed && *topic == QString::from(ALL_TOPICS) {
+            self.as_mut().rust_mut().subscribed = true;
+            self.queue_reload();
+        }
+    }
+
+    fn give_up_page(mut self: Pin<&mut Self>) {
+        if let Some((id, _)) = self.as_mut().rust_mut().asked.take() {
+            qobject::core_cancel(&self.link, &id);
+        }
+    }
+
+    fn queue_reload(mut self: Pin<&mut Self>) {
+        if self.reload_queued {
+            return;
+        }
+        self.as_mut().rust_mut().reload_queued = true;
+        // A model that is gone loads nothing.
+        let _ = self.qt_thread().queue(|mut model| {
+            model.as_mut().rust_mut().reload_queued = false;
+            model.reload();
+        });
+    }
+
+    /// Asks for a first page (module docs, "History"), once `*` is answered.
+    fn reload(mut self: Pin<&mut Self>) {
+        if !self.subscribed {
+            return;
+        }
+        self.as_mut().give_up_page();
+        {
+            let mut rust = self.as_mut().rust_mut();
+            rust.holding = true;
+            rust.held.clear();
+            rust.overflowed = false;
+            rust.seqs.clear();
+            rust.failed = false;
+        }
+        self.as_mut().set_loaded_to(false);
+        self.ask(serde_json::json!({ "limit": EVENT_LOG_ROWS }), None);
+    }
+
+    fn ask(mut self: Pin<&mut Self>, args: Value, older: Option<usize>) {
+        let id = qobject::core_call(
+            &self.link,
+            &QString::from(EVENTS_TOOL),
+            &QString::from(args.to_string()),
+        );
+        if id.is_empty() {
+            if older.is_none() {
+                self.as_mut().rust_mut().failed = true;
+            }
+            return;
+        }
+        self.as_mut().rust_mut().asked = Some((id, older));
+    }
+
+    fn set_loaded_to(mut self: Pin<&mut Self>, loaded: bool) {
+        if self.loaded != loaded {
+            self.as_mut().rust_mut().loaded = loaded;
+            self.loaded_changed();
+        }
+    }
+
+    fn update_has_older(mut self: Pin<&mut Self>) {
+        let has = self.more
+            && self.entries.len() < EVENT_LOG_MAX_ROWS
+            && self.rust().next_before().is_some();
+        if self.has_older != has {
+            self.as_mut().rust_mut().has_older = has;
+            self.has_older_changed();
+        }
+    }
+
+    pub fn fetch_older(mut self: Pin<&mut Self>) {
+        if !self.has_older || self.asked.is_some() {
+            return;
+        }
+        let Some(before) = self.rust().next_before() else {
+            return;
+        };
+        let limit = EVENT_LOG_PAGE.min(EVENT_LOG_MAX_ROWS - self.entries.len());
+        self.as_mut().ask(
+            serde_json::json!({ "before": before, "limit": limit }),
+            Some(limit),
+        );
+    }
+
+    /// Whether `id` is the page asked for: it is then no longer asked, and the rows asked for an
+    /// older page are returned (`None`: a first page).
+    fn answered(mut self: Pin<&mut Self>, id: &QString) -> Option<Option<usize>> {
+        match &self.asked {
+            Some((asked, older)) if asked == id => {
+                let older = *older;
+                self.as_mut().rust_mut().asked = None;
+                Some(older)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn core_call_finished(mut self: Pin<&mut Self>, id: &QString, result_json: &QString) {
+        let Some(older) = self.as_mut().answered(id) else {
+            return;
+        };
+        let result: Value = serde_json::from_str(&result_json.to_string()).unwrap_or_default();
+        let structured = &result["structured"];
+        let events = structured["events"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let rows: Vec<Entry> = events.iter().filter_map(Entry::from_history).collect();
+        match older {
+            None => {
+                let seqs: HashMap<String, f64> = structured["seqs"]
+                    .as_object()
+                    .map(|m| {
+                        m.iter()
+                            .filter_map(|(topic, seq)| Some((topic.clone(), seq.as_f64()?)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let overflowed = self.overflowed;
+                // SAFETY: the reset is begun and ended around the change, on the GUI thread.
+                unsafe { self.as_mut().begin_reset_model() };
+                {
+                    let mut rust = self.as_mut().rust_mut();
+                    let held = std::mem::take(&mut rust.held);
+                    rust.holding = false;
+                    rust.overflowed = false;
+                    rust.entries = rows.into_iter().collect();
+                    // The live rows the page doesn't hold follow it (module docs).
+                    rust.entries.extend(held.into_iter().filter(|e| {
+                        e.kind != "event" || seqs.get(&e.topic).is_none_or(|s| e.seq > *s)
+                    }));
+                    rust.seqs = seqs;
+                    rust.more = events.len() >= EVENT_LOG_ROWS;
+                    rust.floor = None;
+                    rust.bound = EVENT_LOG_ROWS;
+                    while rust.entries.len() > rust.bound {
+                        rust.pop_oldest();
+                    }
+                }
+                unsafe { self.as_mut().end_reset_model() };
+                self.as_mut().set_loaded_to(true);
+                self.as_mut().update_has_older();
+                if overflowed {
+                    self.queue_reload();
+                }
+            }
+            Some(asked) => {
+                {
+                    let mut rust = self.as_mut().rust_mut();
+                    rust.more = events.len() >= asked;
+                    rust.floor = None;
+                }
+                if !rows.is_empty() {
+                    let last = to_i32(rows.len()) - 1;
+                    // SAFETY: the insert is begun and ended around the change, on the GUI
+                    // thread.
+                    unsafe {
+                        self.as_mut()
+                            .begin_insert_rows(&QModelIndex::default(), 0, last);
+                    }
+                    let mut rust = self.as_mut().rust_mut();
+                    for row in rows.into_iter().rev() {
+                        rust.entries.push_front(row);
+                    }
+                    rust.bound = rust.bound.max(rust.entries.len()).min(EVENT_LOG_MAX_ROWS);
+                    unsafe { self.as_mut().end_insert_rows() };
+                }
+                self.update_has_older();
+            }
+        }
+    }
+
+    pub fn core_call_failed(mut self: Pin<&mut Self>, id: &QString, error_json: &QString) {
+        if let Some(older) = self.as_mut().answered(id) {
+            // The core records the error outcome itself (`diagnostics.recent`).
+            tracing::info!(error = %error_json, "the event log's history failed");
+            if older.is_none() {
+                let mut rust = self.as_mut().rust_mut();
+                rust.failed = true;
+                rust.holding = false;
+                rust.held.clear();
+                rust.overflowed = false;
+            }
+        }
+    }
+
+    /// A read never waits on a confirmation: the page is given up as failed.
+    pub fn core_call_pending(self: Pin<&mut Self>, id: &QString, pending_json: &QString) {
+        if self.asked.as_ref().is_some_and(|(asked, _)| asked == id) {
+            qobject::core_cancel(&self.link, id);
+            self.core_call_failed(id, pending_json);
+        }
+    }
+
+    /// A connection that becomes `ready` reads the history again: events published while it
+    /// was away come from there (the session subscribes `*` again before it is ready, and puts
+    /// a reload mark on `*` in the stream as well, should `ready` never seem to leave). One that
+    /// leaves `ready` lets go of the page's seqs: they are that connection's, and a new core's
+    /// first events, which may come before `ready`, are no repeats of them.
+    pub fn core_connection_changed(mut self: Pin<&mut Self>) {
+        let ready = qobject::core_connection(&self.link) == QString::from("ready");
+        let again = ready && (!self.ready || self.failed);
+        if !ready && self.ready {
+            self.as_mut().rust_mut().seqs.clear();
+        }
+        self.as_mut().rust_mut().ready = ready;
+        if again {
+            self.reload();
+        }
+    }
+
     pub fn core_event_received(
         mut self: Pin<&mut Self>,
         topic: &QString,
@@ -880,20 +1256,39 @@ impl qobject::EventLogModel {
         if is_heartbeat(&topic, &kind, &data_json) {
             return;
         }
+        // In the history already (module docs, "No gap and no repeat").
+        if kind == "event" && self.seqs.get(&topic).is_some_and(|s| seq <= *s) {
+            return;
+        }
+        let mark = kind != "event";
+        if mark {
+            // A core restart's seqs start again: the page's no longer apply (module docs).
+            self.as_mut().rust_mut().seqs.clear();
+        }
         let entry = Entry {
+            id: None,
             topic,
             kind,
             seq,
             text: log_text(&data_json),
             received_ms: now_ms(),
         };
-        if self.entries.len() >= EVENT_LOG_ROWS {
+        if self.holding {
+            let mut rust = self.as_mut().rust_mut();
+            if rust.held.len() < EVENT_BUFFER_MAX {
+                rust.held.push(entry.clone());
+            } else {
+                rust.held.clear();
+                rust.overflowed = true;
+            }
+        }
+        if self.entries.len() >= self.bound {
             // SAFETY: each change is begun and ended around it, on the GUI thread.
             unsafe {
                 self.as_mut()
                     .begin_remove_rows(&QModelIndex::default(), 0, 0)
             };
-            self.as_mut().rust_mut().entries.pop_front();
+            self.as_mut().rust_mut().pop_oldest();
             unsafe { self.as_mut().end_remove_rows() };
         }
         let at = to_i32(self.entries.len());
@@ -903,6 +1298,11 @@ impl qobject::EventLogModel {
         };
         self.as_mut().rust_mut().entries.push_back(entry);
         unsafe { self.as_mut().end_insert_rows() };
+        self.as_mut().update_has_older();
+        // A core restart, or events a full queue lost: the history has them (module docs).
+        if mark {
+            self.queue_reload();
+        }
     }
 
     pub fn get(&self, row: i32) -> QVariant {

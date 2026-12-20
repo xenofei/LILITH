@@ -2,8 +2,8 @@
 //! pinned evidence of open and recently fixed findings, the hourly prune, the copy before a
 //! migration, a store that can't open (a read-only file, a newer version: the core runs on, in
 //! memory, and raises `diagnostics.store_unavailable` once) or stops writing mid-run (it keeps
-//! what it had), a closed store's sink, recent errors that outlast a restart, and Review Focus
-//! 1's burst of 200,000 events.
+//! what it had), a closed store's sink, no event taken and lost at close, recent errors that
+//! outlast a restart, and Review Focus 1's burst of 200,000 events.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -634,6 +634,46 @@ fn a_closed_store_takes_no_more_events_and_the_bus_counts_them() {
     );
     assert_eq!(bus.dropped().store_queue_full, 2);
     assert_eq!(bus.dropped().client_queue_full, 0);
+}
+
+/// An event the sink takes is never lost at close: the writer stops taking events, under the
+/// buffer's lock, before its last commit.
+#[test] // spec: QA-105, QA-117
+fn every_event_the_sink_takes_before_it_closes_is_kept() {
+    let env = TestEnv::new();
+    let store = Store::open(&store_path(&env), FakeClock::new());
+    let sink = store.event_sink();
+    let line: Arc<str> = Arc::from(r#"{"jsonrpc":"2.0","method":"lil/event","params":{}}"#);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let taken: u64 = std::thread::scope(|s| {
+        let publishers: Vec<_> = (0..4)
+            .map(|t| {
+                let (sink, line, stop) = (sink.clone(), line.clone(), &stop);
+                s.spawn(move || {
+                    let topic: Arc<str> = Arc::from(format!("test:{t}"));
+                    let mut taken = 0;
+                    let mut seq = 0;
+                    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        seq += 1;
+                        if sink.published(&topic, seq, None, false, &line) {
+                            taken += 1;
+                        }
+                    }
+                    taken
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(50));
+        store.close();
+        std::thread::sleep(Duration::from_millis(20));
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        publishers.into_iter().map(|p| p.join().unwrap()).sum()
+    });
+    assert!(taken > 0);
+    assert_eq!(
+        query(&store_path(&env), "SELECT COUNT(*) FROM events"),
+        i64::try_from(taken).unwrap()
+    );
 }
 
 #[test] // spec: QA-105, QA-083

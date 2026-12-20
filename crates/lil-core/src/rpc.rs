@@ -118,7 +118,7 @@ use lil_protocol::{
     HelloParams, HelloResult, Id, NO_WORKSPACE, Negotiation, Outcome, PROTOCOL, ProtocolVersion,
     ProveParams, ProveResult, Request, Response, RpcError, SubscribeParams, SubscribeResult,
     ToolCallParams, ToolOutput, ToolsListParams, ToolsListResult, UnsubscribeParams,
-    UnsubscribeResult, WorkspaceInfo, codes, incompatible_refusal, is_valid_topic, method,
+    UnsubscribeResult, WorkspaceInfo, codes, incompatible_refusal, is_subscribable_topic, method,
     negotiate, peek_protocol, rpc_code, schema_hash, shared_capabilities,
 };
 use serde::de::DeserializeOwned;
@@ -1406,9 +1406,10 @@ pub fn parse_params<T: DeserializeOwned>(params: Option<Value>) -> Result<T, Rpc
         .map_err(|e| RpcError::new(rpc_code::INVALID_PARAMS, format!("invalid params: {e}")))
 }
 
-/// -32602 unless every topic is a valid name (`^[a-z][a-z0-9_]*(:.+)?$`, ARCH-032).
+/// -32602 unless every topic is a valid name (`^[a-z][a-z0-9_]*(:.+)?$`, ARCH-032) or `*`, every
+/// topic (since `lil_protocol::ALL_TOPICS_SINCE`).
 fn check_topics(topics: &[String]) -> Result<(), RpcError> {
-    match topics.iter().find(|t| !is_valid_topic(t)) {
+    match topics.iter().find(|t| !is_subscribable_topic(t)) {
         Some(t) => Err(RpcError::new(
             rpc_code::INVALID_PARAMS,
             format!("{t:?} is not a valid topic name"),

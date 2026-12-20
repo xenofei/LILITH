@@ -11,11 +11,20 @@
 //!   buffer (waking the writer at a batch's first event and at its [`BATCH_ROWS`]th), so
 //!   neither a tool call nor `EventBus::publish` ever waits on the disk; the writer takes its
 //!   rows in batches ([`BATCH_ROWS`] or [`BATCH_EVERY`], whichever comes first), one
-//!   transaction each, parsing the events' lines there. The buffer holds at most
-//!   [`MAX_QUEUED_EVENTS`]; an event past it, or after the writer has stopped (closed, or
-//!   panicked), is not taken, and the bus counts it as dropped (`store_queue_full`).
-//!   Reads ([`Store::flush`] first, when they must see every queued row) share the writer's
-//!   connection behind a mutex, so a read waits at most for one batch.
+//!   transaction each. The buffer holds at most [`MAX_QUEUED_EVENTS`]; an event past it, or
+//!   after the writer has stopped (closed, or panicked), is not taken, and the bus counts it as
+//!   dropped (`store_queue_full`). Every event the sink takes before the store closes is
+//!   committed: the writer stops taking events, under the buffer's lock, before its last
+//!   commit. Reads ([`Store::flush`] first, when they must see every queued row) go through
+//!   a read-only connection of their own, so in WAL a read neither waits behind a commit nor
+//!   holds one up; a store in memory has only the writer's, which its reads share.
+//! - **The event log** (APP-134, QA-106; Appendix M "The event log"): the sink keeps every
+//!   event but APP-134's leave-outs (the bus says which), each as its `lil/event` line as
+//!   published, never parsed again, with its data's `kind`; a leave-out isn't kept and isn't a
+//!   drop. [`Store::events`] reads them back by the row id, which goes up in the order the bus
+//!   published them and is never given twice (`AUTOINCREMENT`: a prune that empties the table
+//!   doesn't start it again); `events_topic` (topic, id) serves its `topics` filter, one
+//!   ordered read per topic.
 //! - **Migration:** forward only. Before a migration from an older version the writer copies
 //!   the file to `diagnostics.db.v<old version>` with `VACUUM INTO` (an existing copy of that
 //!   version is kept); a new, empty file is no migration. A migrated file is then vacuumed
@@ -53,7 +62,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lil_platform::Clock;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use serde_json::Value;
 
 use crate::events::EventSink;
 use crate::store::fsops;
@@ -129,7 +137,7 @@ CREATE TABLE errors (
 );
 CREATE INDEX errors_at ON errors (at);
 CREATE TABLE events (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     at INTEGER NOT NULL,
     topic TEXT NOT NULL,
     seq INTEGER NOT NULL,
@@ -137,6 +145,7 @@ CREATE TABLE events (
     data TEXT NOT NULL
 );
 CREATE INDEX events_at ON events (at);
+CREATE INDEX events_topic ON events (topic, id);
 CREATE TABLE env_records (
     hash TEXT PRIMARY KEY,
     at INTEGER NOT NULL,
@@ -220,8 +229,20 @@ pub struct EventRow {
     pub seq: u64,
     /// Its data's string `kind`, if it has one.
     pub kind: Option<String>,
-    /// Its data, as JSON.
+    /// Its `lil/event` line, as the bus published it (the `data` column).
     pub data: String,
+}
+
+/// One event the store kept, as [`Store::events`] reads it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredEvent {
+    /// Its row id: higher for an event published later.
+    pub id: i64,
+    pub at_ms: i64,
+    pub topic: String,
+    pub seq: u64,
+    /// Its `lil/event` line, as the bus published it.
+    pub line: String,
 }
 
 /// A finding, written whole (an existing `key` is replaced). Its state machine is plan DF
@@ -309,19 +330,22 @@ enum Command {
     Close,
 }
 
-/// An event the bus published, as the sink queues it: its `lil/event` line, which the writer
-/// parses.
+/// An event the bus published, as the sink queues it: its `lil/event` line, kept as it is.
 struct Line {
     at_ms: i64,
     topic: Arc<str>,
     seq: u64,
+    kind: Option<String>,
     line: Arc<str>,
 }
 
 /// The store's state shared by the writer and every handle.
 struct Shared {
-    /// The one connection; `None` once closed.
+    /// The writer's connection; `None` once closed.
     conn: Mutex<Option<Connection>>,
+    /// A read-only connection to the file for the reads, so a read never waits behind a commit
+    /// nor holds one up (WAL); `None` in memory, and once closed ([`Shared::reads`]).
+    reader: Mutex<Option<Connection>>,
     /// The events the bus's sink queued for the writer. A buffer rather than a message each:
     /// `publish` pays one uncontended lock and a push, and the writer is woken twice a batch.
     lines: Mutex<Vec<Line>>,
@@ -348,6 +372,30 @@ impl Shared {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The connection the reads take: the reader on the file, else (in memory, or when the
+    /// reader couldn't be opened) the writer's.
+    fn reads(&self) -> MutexGuard<'_, Option<Connection>> {
+        if !self.memory_only.load(Ordering::SeqCst) {
+            let reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            if reader.is_some() {
+                return reader;
+            }
+        }
+        self.conn()
+    }
+
+    /// Closes the reader (the store went to memory, or closes).
+    fn close_reader(&self) {
+        let reader = self
+            .reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(reader) = reader {
+            let _ = reader.close();
+        }
+    }
+
     fn lines(&self) -> MutexGuard<'_, Vec<Line>> {
         self.lines.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -362,6 +410,7 @@ impl Shared {
     /// goes to the hook, once. Called with no connection lock held.
     fn went_to_memory(&self, why: String) {
         self.memory_only.store(true, Ordering::SeqCst);
+        self.close_reader();
         let raise = {
             let mut u = self.unavailable();
             u.why.get_or_insert(why);
@@ -394,6 +443,8 @@ pub struct Store {
     clock: Arc<dyn Clock>,
     writer: Mutex<Option<JoinHandle<()>>>,
     path: PathBuf,
+    /// The row id of the first event this run keeps ([`Store::run_from`]).
+    run_from: i64,
 }
 
 impl std::fmt::Debug for Store {
@@ -415,6 +466,38 @@ fn ms_of(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
+/// The newest events below a row id (`?1`), newest first: on the rowid, no sort.
+const EVENTS_NEWEST: &str =
+    "SELECT id, at, topic, seq, data FROM events WHERE id < ?1 ORDER BY id DESC";
+/// The same of one topic (`?1`) below a row id (`?2`): on `events_topic`, no sort.
+const EVENTS_NEWEST_OF_TOPIC: &str =
+    "SELECT id, at, topic, seq, data FROM events WHERE topic = ?1 AND id < ?2 ORDER BY id DESC";
+
+/// The next row of `rows`, as a [`StoredEvent`].
+fn next_stored(rows: &mut rusqlite::Rows<'_>) -> rusqlite::Result<Option<StoredEvent>> {
+    let Some(r) = rows.next()? else {
+        return Ok(None);
+    };
+    Ok(Some(StoredEvent {
+        id: r.get(0)?,
+        at_ms: r.get(1)?,
+        topic: r.get(2)?,
+        seq: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+        line: r.get(4)?,
+    }))
+}
+
+/// A read-only connection to the store's file (the writer made it, in WAL), or `None`.
+fn open_reader(path: &Path) -> Option<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    conn.busy_timeout(BUSY_TIMEOUT).ok()?;
+    Some(conn)
+}
+
 impl Store {
     /// Opens (creating, or migrating forward) the store at `path` and starts its writer, which
     /// prunes first as of `clock`'s wall time. Never fails: a file that can't be had gives a
@@ -430,8 +513,24 @@ impl Store {
                 )),
             ),
         };
+        // `events` is AUTOINCREMENT: a new row's id is above every id the table ever gave, so
+        // above this one, even once the writer's first prune (after this) has emptied the table.
+        let highest: i64 = conn
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))
+            .unwrap_or(0);
+        // The highest id it ever gave (none yet: no row).
+        let given: i64 = conn
+            .query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'events'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let run_from = highest.max(given) + 1;
+        let reader = why.is_none().then(|| open_reader(path)).flatten();
         let shared = Arc::new(Shared {
             conn: Mutex::new(Some(conn)),
+            reader: Mutex::new(reader),
             lines: Mutex::new(Vec::with_capacity(BATCH_ROWS)),
             file: why.is_none().then(|| path.to_path_buf()),
             writer_gone: AtomicBool::new(false),
@@ -461,6 +560,7 @@ impl Store {
             clock,
             writer: Mutex::new(Some(writer)),
             path: path.to_path_buf(),
+            run_from,
         }
     }
 
@@ -491,7 +591,7 @@ impl Store {
     /// The bytes of the file's pages in use (the page size times the pages not on the free
     /// list), what [`STORE_CAP`] caps.
     pub fn bytes(&self) -> u64 {
-        let guard = self.shared.conn();
+        let guard = self.shared.reads();
         guard
             .as_ref()
             .and_then(|c| used_bytes(c).ok())
@@ -537,7 +637,7 @@ impl Store {
 
     /// The newest `n` error outcomes committed, oldest first.
     pub(crate) fn recent_errors(&self, n: usize) -> Vec<ErrorRow> {
-        let guard = self.shared.conn();
+        let guard = self.shared.reads();
         let Some(conn) = guard.as_ref() else {
             return Vec::new();
         };
@@ -562,9 +662,76 @@ impl Store {
         rows
     }
 
+    /// The row id of the first event this run of the store keeps: every event of an earlier
+    /// run has a lower one.
+    pub fn run_from(&self) -> i64 {
+        self.run_from
+    }
+
+    /// The newest `limit` events committed whose row id is below `before` (when given), of
+    /// `topics` (when given), that `keep` keeps (and maps), oldest first. Rows are read newest
+    /// first and only as far as `limit` kept ones: one query for every topic, or one per topic
+    /// of `topics` on `events_topic`, merged by id, so no read sorts what it skips.
+    pub fn events<T>(
+        &self,
+        before: Option<i64>,
+        topics: Option<&[String]>,
+        limit: usize,
+        mut keep: impl FnMut(StoredEvent) -> Option<T>,
+    ) -> Vec<T> {
+        let guard = self.shared.reads();
+        let Some(conn) = guard.as_ref() else {
+            return Vec::new();
+        };
+        let before = before.unwrap_or(i64::MAX);
+        let mut read = || -> rusqlite::Result<Vec<T>> {
+            let mut topics: Option<Vec<&String>> = topics.map(|t| t.iter().collect());
+            if let Some(t) = &mut topics {
+                t.sort();
+                t.dedup();
+            }
+            let mut statements = Vec::new();
+            match &topics {
+                None => statements.push(conn.prepare(EVENTS_NEWEST)?),
+                Some(t) => {
+                    for _ in t.iter() {
+                        statements.push(conn.prepare(EVENTS_NEWEST_OF_TOPIC)?);
+                    }
+                }
+            }
+            let mut streams = Vec::with_capacity(statements.len());
+            for (i, statement) in statements.iter_mut().enumerate() {
+                streams.push(match &topics {
+                    None => statement.query(params![before])?,
+                    Some(t) => statement.query(params![t[i], before])?,
+                });
+            }
+            let mut heads = Vec::with_capacity(streams.len());
+            for stream in &mut streams {
+                heads.push(next_stored(stream)?);
+            }
+            let mut kept = Vec::new();
+            while kept.len() < limit {
+                let newest = heads
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, h)| h.as_ref().map(|e| (e.id, i)))
+                    .max();
+                let Some((_, i)) = newest else { break };
+                let event = heads[i].take().expect("the newest head is there");
+                heads[i] = next_stored(&mut streams[i])?;
+                kept.extend(keep(event));
+            }
+            Ok(kept)
+        };
+        let mut rows = read().unwrap_or_default();
+        rows.reverse();
+        rows
+    }
+
     /// Every finding committed.
     pub(crate) fn findings(&self) -> Vec<FindingRow> {
-        let guard = self.shared.conn();
+        let guard = self.shared.reads();
         let Some(conn) = guard.as_ref() else {
             return Vec::new();
         };
@@ -617,7 +784,7 @@ impl Store {
     /// The newest `n` occurrence rows committed of the finding whose key is `key`, oldest
     /// first, and how many it has in all.
     pub(crate) fn occurrences(&self, key: &str, n: usize) -> (Vec<OccurrenceRow>, u64) {
-        let guard = self.shared.conn();
+        let guard = self.shared.reads();
         let Some(conn) = guard.as_ref() else {
             return (Vec::new(), 0);
         };
@@ -669,6 +836,8 @@ impl Store {
                 let _ = writer.join();
             }
         }
+        // A writer that stopped on its own (a panic) left it open.
+        self.shared.close_reader();
     }
 }
 
@@ -677,8 +846,9 @@ struct WriterGone<'a>(&'a Shared);
 
 impl Drop for WriterGone<'_> {
     fn drop(&mut self) {
+        let mut lines = self.0.lines();
         self.0.writer_gone.store(true, Ordering::SeqCst);
-        self.0.lines().clear();
+        lines.clear();
     }
 }
 
@@ -696,20 +866,31 @@ struct StoreSink {
 }
 
 impl EventSink for StoreSink {
-    fn published(&self, topic: &Arc<str>, seq: u64, line: &Arc<str>) -> bool {
-        if self.shared.writer_gone.load(Ordering::SeqCst) {
-            return false;
+    /// `true` for a leave-out too (module docs): the event log doesn't keep it by design.
+    fn published(
+        &self,
+        topic: &Arc<str>,
+        seq: u64,
+        kind: Option<&str>,
+        left_out: bool,
+        line: &Arc<str>,
+    ) -> bool {
+        if left_out {
+            return true;
         }
         let at_ms = ms(self.clock.utc_now());
         let queued = {
             let mut lines = self.shared.lines();
-            if lines.len() >= MAX_QUEUED_EVENTS {
+            // Under the buffer's lock: the writer stops taking events under it, then commits
+            // what the buffer holds, so an event taken here is always committed.
+            if self.shared.writer_gone.load(Ordering::SeqCst) || lines.len() >= MAX_QUEUED_EVENTS {
                 return false;
             }
             lines.push(Line {
                 at_ms,
                 topic: topic.clone(),
                 seq,
+                kind: kind.map(str::to_owned),
                 line: line.clone(),
             });
             lines.len()
@@ -756,6 +937,19 @@ fn copy_into(conn: &Connection, file: &Path) -> rusqlite::Result<()> {
         for table in TABLES {
             tx.execute(
                 &format!("INSERT INTO main.{table} SELECT * FROM disk.{table}"),
+                [],
+            )?;
+        }
+        // The ids the file gave, so the copy never gives one again (an emptied table's too).
+        let given: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM disk.sqlite_master WHERE name = 'sqlite_sequence')",
+            [],
+            |r| r.get(0),
+        )?;
+        if given {
+            tx.execute("DELETE FROM main.sqlite_sequence", [])?;
+            tx.execute(
+                "INSERT INTO main.sqlite_sequence SELECT * FROM disk.sqlite_sequence",
                 [],
             )?;
         }
@@ -918,7 +1112,14 @@ fn write_loop(shared: &Shared, rx: &Receiver<Command>, clock: &dyn Clock) {
                 let _ = done.send(());
             }
             Ok(Command::Close) | Err(RecvTimeoutError::Disconnected) => {
+                // No event is taken after this, and every one taken before it is in the buffer
+                // the last commit takes (module docs).
+                {
+                    let _lines = shared.lines();
+                    shared.writer_gone.store(true, Ordering::SeqCst);
+                }
                 commit(shared, &mut pending, &mut batch_due);
+                shared.close_reader();
                 if let Some(conn) = shared.conn().take() {
                     let _ = conn.close();
                 }
@@ -934,33 +1135,21 @@ fn write_loop(shared: &Shared, rx: &Receiver<Command>, clock: &dyn Clock) {
     }
 }
 
-/// The row of an event the bus published, from its `lil/event` line.
-fn event_row(at_ms: i64, topic: &str, seq: u64, line: &str) -> EventRow {
-    let mut message: Value = serde_json::from_str(line).unwrap_or(Value::Null);
-    let data = message
-        .get_mut("params")
-        .and_then(|p| p.get_mut("data"))
-        .map_or(Value::Null, Value::take);
-    EventRow {
-        at_ms,
-        topic: topic.to_string(),
-        seq,
-        kind: data.get("kind").and_then(Value::as_str).map(str::to_string),
-        data: data.to_string(),
-    }
-}
-
 /// Commits the pending rows, and the events the sink queued, in one transaction (module docs:
 /// a failure moves the store to memory with them).
 fn commit(shared: &Shared, pending: &mut Vec<Row>, batch_due: &mut Option<Instant>) {
     *batch_due = None;
     let lines = std::mem::replace(&mut *shared.lines(), Vec::with_capacity(BATCH_ROWS));
     let mut rows = std::mem::take(pending);
-    rows.extend(
-        lines
-            .iter()
-            .map(|l| Row::Event(event_row(l.at_ms, &l.topic, l.seq, &l.line))),
-    );
+    rows.extend(lines.into_iter().map(|l| {
+        Row::Event(EventRow {
+            at_ms: l.at_ms,
+            topic: l.topic.to_string(),
+            seq: l.seq,
+            kind: l.kind,
+            data: l.line.to_string(),
+        })
+    }));
     if rows.is_empty() {
         return;
     }
@@ -1239,20 +1428,11 @@ fn trim_to_cap(conn: &Connection, fixed: i64) -> rusqlite::Result<usize> {
 mod tests {
     use super::*;
 
-    #[test] // spec: QA-105
-    fn an_event_line_gives_its_kind_and_data() {
-        let line = r#"{"jsonrpc":"2.0","method":"lil/event","params":{"topic":"t","seq":3,"kind":"event","data":{"kind":"error","code":"x"}}}"#;
-        let row = event_row(5, "t", 3, line);
-        assert_eq!(row.kind.as_deref(), Some("error"));
-        assert_eq!(row.data, r#"{"kind":"error","code":"x"}"#);
-        let row = event_row(5, "t", 3, "not json");
-        assert_eq!((row.kind, row.data.as_str()), (None, "null"));
-    }
-
     #[test] // spec: QA-105, QA-117
     fn the_sink_takes_no_more_than_its_bound() {
         let shared = Arc::new(Shared {
             conn: Mutex::new(None),
+            reader: Mutex::new(None),
             lines: Mutex::new(Vec::new()),
             file: None,
             writer_gone: AtomicBool::new(false),
@@ -1268,14 +1448,46 @@ mod tests {
         };
         let (topic, line): (Arc<str>, Arc<str>) = (Arc::from("t"), Arc::from("{}"));
         for seq in 0..MAX_QUEUED_EVENTS {
-            assert!(sink.published(&topic, seq as u64, &line));
+            assert!(sink.published(&topic, seq as u64, None, false, &line));
         }
-        assert!(!sink.published(&topic, 0, &line), "one past the bound");
+        assert!(
+            !sink.published(&topic, 0, None, false, &line),
+            "one past the bound"
+        );
+        assert_eq!(shared.lines().len(), MAX_QUEUED_EVENTS);
+        // A leave-out isn't queued, and isn't a drop.
+        let telemetry: Arc<str> = Arc::from("telemetry");
+        assert!(sink.published(&telemetry, 1, Some("sample"), true, &line));
         assert_eq!(shared.lines().len(), MAX_QUEUED_EVENTS);
         // A stopped writer takes nothing, even with room.
         shared.lines().clear();
         shared.writer_gone.store(true, Ordering::SeqCst);
-        assert!(!sink.published(&topic, 0, &line));
+        assert!(!sink.published(&topic, 0, None, false, &line));
+    }
+
+    /// Neither read of the event log sorts: the newest-first read walks the rowid, the read
+    /// of one topic walks `events_topic` (`topics` takes one such read per topic).
+    #[test] // spec: APP-134, QA-106
+    fn the_event_log_reads_walk_an_index_and_never_sort() {
+        let conn = memory().unwrap();
+        for (sql, index) in [
+            (EVENTS_NEWEST, "INTEGER PRIMARY KEY"),
+            (EVENTS_NEWEST_OF_TOPIC, "events_topic"),
+        ] {
+            let args = if sql == EVENTS_NEWEST { 1 } else { 2 };
+            let plan: Vec<String> = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(rusqlite::params_from_iter((0..args).map(|_| 1_i64)), |r| {
+                    r.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let plan = plan.join("; ");
+            assert!(plan.contains(index), "{sql}: {plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{sql}: {plan}");
+        }
     }
 
     #[test] // spec: QA-105

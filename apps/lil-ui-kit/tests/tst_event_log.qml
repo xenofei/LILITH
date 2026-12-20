@@ -1,6 +1,7 @@
-// EventLogModel (Diagnostics' event log): the newest 1,000 events of every topic the app
-// follows, fed from the core object's coreEvent without a subscription of its own, bounded in
-// memory, with no image bytes.
+// EventLogModel (Diagnostics' event log): it subscribes every topic (`*`), then reads its first
+// page from the core's history (`diagnostics.events`) once that subscribe is answered, then the
+// live events from the core object's coreEvent, with no gap and no repeat by seq; older pages on
+// request; bounded in memory, with no image bytes.
 import QtQuick
 import QtTest
 import Lilith.Core
@@ -37,7 +38,7 @@ TestCase {
         compare(log.get(999).topic, "confirmations")
         compare(log.get(999).kind, "resync_required")
         verify(log.get(999).receivedMs > 0)
-        compare(core.subscribed, [], "no subscription of its own")
+        compare(core.subscribed, ["*"], "its one subscription: every topic")
 
         // No image bytes: a preview event shows its format and size.
         const payload = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4z8Dwn4EBAAj+Af9IxWaQAAAAAElFTkSuQmCC"
@@ -61,7 +62,7 @@ TestCase {
         compare(log.rowCount(), 1000)
     }
 
-    // What the panel's "about 100 jobs' worth" rests on. On a real test core with the fake ComfyUI, one
+    // How far the bound of 1,000 reaches while the log follows the newest. On a real test core with the fake ComfyUI, one
     // tiny job costs 10 rows on `jobs`; its `status` on `job:<id>` (the same summary) and its progress
     // cost none. So an early row outlasts a batch of 90, and is gone after one of 110.
     function test_about_100_jobs_fill_the_log() { // spec: APP-134
@@ -119,5 +120,202 @@ TestCase {
         // An event whose data doesn't read as a kind stays too.
         core.emit("telemetry", "event", "not an object")
         compare(log.rowCount(), 2 + kept.length)
+    }
+
+    // --- The history (QA-106) ---------------------------------------------------------------
+
+    function historyCalls(core) {
+        return core.calls.filter(c => c.name === "diagnostics.events")
+    }
+
+    function row(id, topic, seq, data) {
+        return {id: id, at: "2026-12-19T10:00:0" + (id % 10) + ".000Z", topic: topic, seq: seq,
+                kind: "event", data: data, v: 2}
+    }
+
+    // Answers the log's subscribe of every topic, and waits for its first history call.
+    function started(core) {
+        core.topicSubscribed("*")
+        tryVerify(() => historyCalls(core).length === 1, 5000, "it asks for the history")
+    }
+
+    function shown(log) {
+        const rows = []
+        for (let i = 0; i < log.rowCount(); ++i)
+            rows.push(log.get(i).topic + "#" + log.get(i).seq)
+        return rows
+    }
+
+    // It follows every topic first, and reads the history only once that subscribe is answered;
+    // then the page comes first and the live rows follow it in order, by seq, with no gap and no
+    // repeat, those published between the subscribe and the answer included: what the page holds
+    // already is dropped, what came after it follows.
+    function test_history_first_then_live_rows_with_no_gap_or_repeat() { // spec: APP-134, QA-106
+        const core = createTemporaryObject(fakeComponent, tc)
+        const log = createTemporaryObject(logComponent, tc, {core: core})
+        compare(core.subscribed, ["*"], "it follows every topic")
+        wait(50)
+        compare(historyCalls(core), [], "no history before the subscribe is answered")
+        const live = (topic, seq, data) => core.coreEvent(topic, "event", seq, JSON.stringify(data))
+        // Published after the subscribe took effect, before it was answered: shown at once.
+        live("jobs", 2, {kind: "job", n: 2})
+        core.topicSubscribed("*")
+        tryVerify(() => historyCalls(core).length === 1, 5000, "it asks for the history")
+        const asked = historyCalls(core)[0]
+        compare(asked.args, {limit: 1000})
+        verify(!log.loaded)
+
+        // While the page is asked for, live events show at once.
+        live("jobs", 3, {kind: "job", n: 3})       // published before the page was read: a repeat
+        live("jobs", 4, {kind: "job", n: 4})       // after it
+        live("engines", 1, {kind: "status", n: 1}) // a topic the page has no seq of
+        compare(shown(log), ["jobs#2", "jobs#3", "jobs#4", "engines#1"])
+
+        core.respond(asked.id, {status: "ok", structured: {
+            events: [row(11, "jobs", 1, {kind: "job", n: 1}), row(12, "jobs", 2, {kind: "job", n: 2}),
+                     row(13, "jobs", 3, {kind: "job", n: 3}),
+                     row(14, "diagnostics", 1, {kind: "error", code: "store.io"})],
+            seqs: {jobs: 3, diagnostics: 1}}})
+        verify(log.loaded)
+        compare(shown(log), ["jobs#1", "jobs#2", "jobs#3", "diagnostics#1", "jobs#4", "engines#1"])
+        verify(log.get(2).text.indexOf('"n":3') >= 0, log.get(2).text)
+        compare(log.get(0).kind, "event")
+        compare(log.get(1).receivedMs, Date.parse("2026-12-19T10:00:02.000Z"), "a history row's time is when it was published")
+        verify(!log.hasOlder, "a page that isn't full has nothing older")
+
+        // Live again: at or below the page's seq is a repeat; above it follows, in order.
+        live("jobs", 3, {kind: "job", n: 3})
+        live("diagnostics", 1, {kind: "error", code: "store.io"})
+        live("diagnostics", 2, {kind: "error", code: "store.io"})
+        live("jobs", 5, {kind: "job", n: 5})
+        compare(shown(log), ["jobs#1", "jobs#2", "jobs#3", "diagnostics#1", "jobs#4", "engines#1",
+                             "diagnostics#2", "jobs#5"])
+
+        // A second answer of the same subscribe asks nothing more.
+        core.topicSubscribed("*")
+        wait(50)
+        compare(historyCalls(core).length, 1)
+    }
+
+    // A connection that comes back reads the history again (what came while it was away is in
+    // the store); a log that goes stops following every topic.
+    function test_a_reconnect_reads_the_history_again_and_the_log_leaves_with_its_subscription() { // spec: APP-134, QA-106
+        const core = createTemporaryObject(fakeComponent, tc)
+        let log = createTemporaryObject(logComponent, tc, {core: core})
+        started(core)
+        core.respond(historyCalls(core)[0].id, {status: "ok", structured: {
+            events: [row(1, "jobs", 1, {kind: "job"})], seqs: {jobs: 1}}})
+        core.connection = "reconnecting"
+        wait(50)
+        compare(historyCalls(core).length, 1, "nothing to read while it is away")
+        core.connection = "ready"
+        tryVerify(() => historyCalls(core).length === 2, 5000, "it reads again")
+        core.respond(historyCalls(core)[1].id, {status: "ok", structured: {
+            events: [row(1, "jobs", 1, {kind: "job"}), row(2, "jobs", 2, {kind: "job"})], seqs: {jobs: 2}}})
+        compare(shown(log), ["jobs#1", "jobs#2"])
+        log.destroy()
+        tryVerify(() => core.subscriberCount("*") === 0, 5000, "it leaves every topic")
+    }
+
+    // A core restart's resync_required asks for the history again: the new core's seqs start again,
+    // and the page it reads holds both cores' events.
+    function test_a_core_restart_reads_the_history_again() { // spec: APP-134, QA-106
+        const core = createTemporaryObject(fakeComponent, tc)
+        const log = createTemporaryObject(logComponent, tc, {core: core})
+        started(core)
+        core.respond(historyCalls(core)[0].id, {status: "ok", structured: {
+            events: [row(1, "jobs", 7, {kind: "job"})], seqs: {jobs: 7}}})
+        compare(shown(log), ["jobs#7"])
+        core.coreEvent("jobs", "resync_required", 0, "null")
+        // The new core's first event, before the page is asked: not taken for a repeat.
+        core.coreEvent("jobs", "event", 1, JSON.stringify({kind: "job", n: "new"}))
+        compare(shown(log), ["jobs#7", "jobs#0", "jobs#1"])
+        tryVerify(() => historyCalls(core).length === 2, 5000, "it asks again")
+        verify(!log.loaded)
+        core.respond(historyCalls(core)[1].id, {status: "ok", structured: {
+            events: [row(1, "jobs", 7, {kind: "job"}), row(2, "jobs", 1, {kind: "job", n: "new"})],
+            seqs: {jobs: 1}}})
+        compare(shown(log), ["jobs#7", "jobs#1"])
+        core.coreEvent("jobs", "event", 2, JSON.stringify({kind: "job"}))
+        compare(shown(log), ["jobs#7", "jobs#1", "jobs#2"])
+    }
+
+    // A log of every topic only: a core restart reaches it as the session's reload mark on `*`
+    // (seq 0), and asks for the history again.
+    function test_a_core_restart_reaches_a_log_of_every_topic_by_its_mark() { // spec: APP-134, QA-106
+        const core = createTemporaryObject(fakeComponent, tc)
+        const log = createTemporaryObject(logComponent, tc, {core: core})
+        started(core)
+        core.respond(historyCalls(core)[0].id, {status: "ok", structured: {
+            events: [row(1, "jobs", 7, {kind: "job"})], seqs: {jobs: 7}}})
+        core.coreEvent("*", "resync_required", 0, "null")
+        core.coreEvent("jobs", "event", 1, JSON.stringify({kind: "job", n: "new"}))
+        compare(shown(log), ["jobs#7", "*#0", "jobs#1"])
+        tryVerify(() => historyCalls(core).length === 2, 5000, "it asks again")
+        core.respond(historyCalls(core)[1].id, {status: "ok", structured: {
+            events: [row(1, "jobs", 7, {kind: "job"}), row(2, "jobs", 1, {kind: "job", n: "new"})],
+            seqs: {jobs: 1}}})
+        compare(shown(log), ["jobs#7", "jobs#1"])
+    }
+
+    // A connection that leaves `ready` lets go of the page's seqs: a new core's first events can
+    // come before `ready` (and before any mark), and aren't taken for repeats; `ready` reads the
+    // history again.
+    function test_a_reconnect_drops_no_new_event_before_ready() { // spec: APP-134, QA-106
+        const core = createTemporaryObject(fakeComponent, tc)
+        const log = createTemporaryObject(logComponent, tc, {core: core})
+        started(core)
+        core.respond(historyCalls(core)[0].id, {status: "ok", structured: {
+            events: [row(1, "jobs", 5, {kind: "job"})], seqs: {jobs: 5}}})
+        core.connection = "reconnecting"
+        core.coreEvent("jobs", "event", 1, JSON.stringify({kind: "job", n: "new"}))
+        compare(shown(log), ["jobs#5", "jobs#1"])
+        core.connection = "ready"
+        tryVerify(() => historyCalls(core).length === 2, 5000, "it reads again")
+        core.coreEvent("jobs", "event", 2, JSON.stringify({kind: "job", n: "newer"}))
+        core.respond(historyCalls(core)[1].id, {status: "ok", structured: {
+            events: [row(1, "jobs", 5, {kind: "job"}), row(2, "jobs", 1, {kind: "job", n: "new"})],
+            seqs: {jobs: 1}}})
+        compare(shown(log), ["jobs#5", "jobs#1", "jobs#2"])
+    }
+
+    // Older rows: a full first page has more before it; fetchOlder reads the page before the oldest
+    // row held, by its id, and puts it first; a page that isn't full is the last.
+    function test_older_rows_load_on_request() { // spec: APP-134, QA-106
+        const core = createTemporaryObject(fakeComponent, tc)
+        const log = createTemporaryObject(logComponent, tc, {core: core})
+        started(core)
+        const page = []
+        for (let i = 0; i < 1000; ++i)
+            page.push(row(1001 + i, "jobs", 101 + i, {kind: "job"}))
+        core.respond(historyCalls(core)[0].id, {status: "ok", structured: {events: page, seqs: {jobs: 1100}}})
+        compare(log.rowCount(), 1000)
+        verify(log.hasOlder)
+        log.fetchOlder()
+        compare(historyCalls(core).length, 2)
+        compare(historyCalls(core)[1].args, {before: 1001, limit: 200})
+        const older = []
+        for (let i = 0; i < 200; ++i)
+            older.push(row(801 + i, "jobs", i + 1, {kind: "job"}))
+        core.respond(historyCalls(core)[1].id, {status: "ok", structured: {events: older}})
+        compare(log.rowCount(), 1200, "the older rows stay")
+        compare(log.get(0).seq, 1)
+        compare(log.get(200).seq, 101)
+        verify(log.hasOlder)
+        log.fetchOlder()
+        compare(historyCalls(core)[2].args, {before: 801, limit: 200})
+        core.respond(historyCalls(core)[2].id, {status: "ok", structured: {events: [row(5, "engines", 1, {kind: "status"})]}})
+        compare(log.rowCount(), 1201)
+        compare(log.get(0).topic, "engines")
+        verify(!log.hasOlder, "nothing older")
+        log.fetchOlder()
+        compare(historyCalls(core).length, 3, "nothing more is asked")
+        // A live row now pushes the oldest out, and the log reads it again on request.
+        core.coreEvent("jobs", "event", 1101, JSON.stringify({kind: "job"}))
+        compare(log.rowCount(), 1201)
+        compare(log.get(0).seq, 1)
+        verify(log.hasOlder)
+        log.fetchOlder()
+        compare(historyCalls(core)[3].args, {before: 801, limit: 200})
     }
 }

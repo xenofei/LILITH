@@ -8,6 +8,9 @@
 //!   topic sends the subscribe again, and so does the next connection ([`Topics::unheld`]),
 //!   until one is answered. A failure reported for an older subscribe (the topic was left and
 //!   followed again since) changes nothing: each subscribe carries its generation.
+//! - **Answered** ([`Topics::answered`], [`Topics::is_answered`]): the session's subscribe of
+//!   the latest generation came back ok, so the core sends the topic's events from then on; a
+//!   newer subscribe or a failure clears it.
 //!
 //! Qt-free: the bridge's runtime keeps one, and sends what it says to the session in order.
 
@@ -21,6 +24,8 @@ struct Entry {
     held: bool,
     /// The generation of the latest subscribe sent for it.
     generation: u64,
+    /// Whether that subscribe came back ok.
+    answered: bool,
 }
 
 /// The topics QML follows (module docs).
@@ -44,6 +49,7 @@ impl Topics {
             count: 0,
             held: false,
             generation,
+            answered: false,
         });
         entry.count += 1;
         if entry.held {
@@ -51,6 +57,7 @@ impl Topics {
         }
         entry.held = true;
         entry.generation = generation;
+        entry.answered = false;
         Some(generation)
     }
 
@@ -77,6 +84,7 @@ impl Topics {
             && entry.generation == generation
         {
             entry.held = false;
+            entry.answered = false;
         }
     }
 
@@ -89,10 +97,28 @@ impl Topics {
                 self.next_generation += 1;
                 entry.held = true;
                 entry.generation = self.next_generation;
+                entry.answered = false;
                 out.push((topic.clone(), entry.generation));
             }
         }
         out
+    }
+
+    /// The session's subscribe of generation `generation` came back ok: `true` when it is the
+    /// latest subscribe of a topic still followed, now answered.
+    pub fn answered(&mut self, topic: &str, generation: u64) -> bool {
+        match self.entries.get_mut(topic) {
+            Some(entry) if entry.held && entry.generation == generation => {
+                entry.answered = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the latest subscribe of `topic` came back ok (module docs, "Answered").
+    pub fn is_answered(&self, topic: &str) -> bool {
+        self.entries.get(topic).is_some_and(|e| e.answered)
     }
 
     /// Whether QML follows `topic`.
@@ -157,5 +183,28 @@ mod tests {
         // A failure for a topic no longer followed is ignored.
         t.failed("gone", 1);
         assert!(!t.follows("gone"));
+    }
+
+    /// A subscribe is answered once its latest generation comes back ok; an older one's answer,
+    /// a newer subscribe after a failure and the last unsubscribe clear it.
+    #[test] // spec: APP-028, QA-106
+    fn only_the_latest_subscribe_answers_a_topic() {
+        let mut t = Topics::new();
+        let first = t.subscribe("*").unwrap();
+        assert!(!t.is_answered("*"));
+        assert!(t.answered("*", first));
+        assert!(t.is_answered("*"));
+        assert!(t.subscribe("*").is_none(), "shared, and still answered");
+        assert!(t.is_answered("*"));
+        t.failed("*", first);
+        assert!(!t.is_answered("*"));
+        let again = t.subscribe("*").unwrap();
+        assert!(!t.answered("*", first), "an older subscribe's answer");
+        assert!(!t.is_answered("*"));
+        assert!(t.answered("*", again));
+        assert!(!t.unsubscribe("*"));
+        assert!(!t.unsubscribe("*"));
+        assert!(t.unsubscribe("*"));
+        assert!(!t.is_answered("*"));
     }
 }

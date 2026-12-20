@@ -120,6 +120,17 @@ pub enum EventKind {
     ResyncRequired,
 }
 
+/// The topic `lil/subscribe` and `lil/unsubscribe` take for every topic: each event the
+/// diagnostics store keeps, so all but APP-134's leave-outs
+/// ([`crate::events_registry::left_out_of_event_log`]). No event is published on it, and it takes
+/// no cursor (since [`crate::ALL_TOPICS_SINCE`], Appendix M).
+pub const ALL_TOPICS: &str = "*";
+
+/// A topic `lil/subscribe` and `lil/unsubscribe` take: a valid name or [`ALL_TOPICS`].
+pub fn is_subscribable_topic(t: &str) -> bool {
+    t == ALL_TOPICS || is_valid_topic(t)
+}
+
 /// `^[a-z][a-z0-9_]*(:.+)?$`, where `.` is any character but a newline.
 pub fn is_valid_topic(t: &str) -> bool {
     let (name, suffix) = match t.split_once(':') {

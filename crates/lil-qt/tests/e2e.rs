@@ -177,6 +177,8 @@ enum Seen {
         at: Instant,
     },
     Connection(String),
+    /// `topicSubscribed(topic)`.
+    Subscribed(String),
     /// What a handler of `connectionChanged` reads: `connection`, `coreProtocol` and the id of
     /// `workspace` at that moment.
     State(String, String, Option<String>),
@@ -254,6 +256,13 @@ impl Probe {
                         data: parse(&json),
                         at: Instant::now(),
                     });
+                })
+                .release();
+            let t = tx.clone();
+            pinned
+                .as_mut()
+                .on_topic_subscribed(move |_, topic| {
+                    let _ = t.send(Seen::Subscribed(topic.to_string()));
                 })
                 .release();
             let t = tx;
@@ -825,6 +834,35 @@ fn a_live_subscribe_starts_at_the_topics_seq() {
             (4, "event", Some(4))
         );
     });
+}
+
+/// `*` (since `ALL_TOPICS_SINCE`, the event log's): `topicSubscribed("*")` says the core sends
+/// every topic from then on, and an event of a topic nothing follows by name comes through `Core`.
+#[test] // spec: APP-134, QA-106, APP-028
+fn every_topic_comes_through_the_core_object_once_its_subscribe_is_answered() {
+    launch(
+        "every_topic_comes_through_the_core_object_once_its_subscribe_is_answered",
+        || {
+            let mut rig = Rig::start(|_| {});
+            rig.probe.subscribe("*");
+            rig.probe.wait_for(
+                "the subscribe's answer",
+                |s| matches!(s, Seen::Subscribed(topic) if topic == "*"),
+            );
+            let id = rig
+                .probe
+                .call("test.emit", json!({"topic": "anywhere", "data": {"n": 1}}));
+            rig.probe.finished(&id);
+            let ev = rig.probe.wait_for(
+                "the event of a topic only `*` follows",
+                |s| matches!(s, Seen::Event { topic, .. } if topic == "test:anywhere"),
+            );
+            let Seen::Event { seq, data, .. } = ev else {
+                unreachable!()
+            };
+            assert_eq!((seq, data["n"].as_u64()), (1, Some(1)));
+        },
+    );
 }
 
 /// P4a-R34: `Core.setWorkspace` says a new hello naming the workspace; its result is that hello,

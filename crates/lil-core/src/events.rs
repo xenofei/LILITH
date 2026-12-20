@@ -24,6 +24,16 @@
 //!   or else one `resync_required`. No cursor means live events only. A topic the client
 //!   already subscribes to ignores its cursor, and a replay that overflows the queue stops
 //!   (the resyncs cover it).
+//! - **Every topic** (`*`, [`ALL_TOPICS`]; QA-106, since `lil_protocol::ALL_TOPICS_SINCE`). A
+//!   client subscribed to `*` gets every event published from then on, on whatever topic, except
+//!   APP-134's leave-outs (`events_registry::left_out_of_event_log`), so what the diagnostics store
+//!   keeps: the event log follows it. It is answered at seq 0, takes no cursor (one given is
+//!   ignored: no replay, snapshot or resync), and nothing is published on it. A client that also
+//!   follows an event's own topic gets the event once, in that topic's order, as without `*`. A
+//!   full queue gives it `resync_required` on `*` (seq 0) beside its other topics'. An unsubscribe
+//!   drops the queued events no topic still followed covers: `*` covers the published events it
+//!   got. Publishing asks one more set lookup per client, and only while the event isn't a
+//!   leave-out.
 //! - **Snapshots** are computed outside every lock ([`EventBus::subscribe`]):
 //!   1. under the bus lock, the topics are recorded, the replays the history covers are
 //!      queued, and each topic that needs a snapshot is marked *pending* for the client with
@@ -89,12 +99,16 @@
 //!   its store closed. `diagnostics.health` reports them, and the test kit fails a core test
 //!   that dropped one.
 //! - **The sink** (QA-106, PDF-R6). One [`EventSink`] may be set ([`EventBus::set_sink`]): each
-//!   event a publish records (an `asset_changed` announcement too) is handed to it with its seq
-//!   and its line, under the bus lock, so per topic in seq order. A sink never waits: the
+//!   event a publish records (an `asset_changed` announcement too) is handed to it with its seq,
+//!   its data's string `kind` and its line, under the bus lock, so in the order of the publishes
+//!   (per topic, in seq order). A sink never waits: the
 //!   diagnostics store's only queues the event for its writer, so `publish` never waits on the
 //!   disk, and an event it doesn't take is counted as dropped. Snapshots and the
 //!   `resync_required` of a full queue are not handed to it; an event too large to send is, as
 //!   the `resync_required` line that replaced it.
+//! - **Seqs** ([`EventBus::seqs`]): every topic's seq at one moment, as a subscribe would read
+//!   it, so a reader of the diagnostics store can tell the events published before that moment
+//!   from those after it (`diagnostics.events`).
 //! - **The reporting route** (QA-106, QA-113; [`report`]). Every module reports a coded
 //!   problem to Diagnostics through the bus's [`DiagnosticsSink`]
 //!   ([`EventBus::diagnostics_sink`]), which the server routes to Diagnostics once it is
@@ -115,8 +129,8 @@ use std::time::Duration;
 use lil_platform::{BUILD_CHANNEL, Clock};
 use lil_protocol::events_registry;
 use lil_protocol::{
-    CLIENT_QUEUE, CLIENT_QUEUE_BYTES, EventKind, EventParams, HISTORY_MAX_EVENTS, HISTORY_SECS,
-    SpanFields, TopicState, encode_notification, fits_line, method,
+    ALL_TOPICS, CLIENT_QUEUE, CLIENT_QUEUE_BYTES, EventKind, EventParams, HISTORY_MAX_EVENTS,
+    HISTORY_SECS, SpanFields, TopicState, encode_notification, fits_line, method,
 };
 use lil_schema::SCHEME;
 use serde_json::{Value, json};
@@ -178,9 +192,44 @@ pub trait SnapshotProvider: Send + Sync {
 /// Hears every event the bus publishes (module docs, "The sink"). Called under the bus lock:
 /// it must not wait, and must not call the bus.
 pub trait EventSink: Send + Sync {
-    /// `line` is the event's `lil/event` line, as subscribers get it. `false` when the sink
-    /// didn't take it, which the bus counts as [`DROP_STORE_QUEUE_FULL`].
-    fn published(&self, topic: &Arc<str>, seq: u64, line: &Arc<str>) -> bool;
+    /// `kind` is the event's data's string `kind`, if it has one; `left_out` says the event is
+    /// one of APP-134's leave-outs (module docs, "Every topic"); `line` is the event's
+    /// `lil/event` line, as subscribers get it. `false` when the sink didn't take it, which the
+    /// bus counts as [`DROP_STORE_QUEUE_FULL`].
+    fn published(
+        &self,
+        topic: &Arc<str>,
+        seq: u64,
+        kind: Option<&str>,
+        left_out: bool,
+        line: &Arc<str>,
+    ) -> bool;
+}
+
+/// Every topic's seq at one moment ([`EventBus::seqs`]; module docs, "Seqs").
+#[derive(Debug, Clone, Default)]
+pub struct Seqs {
+    live: HashMap<String, u64>,
+    forgotten: HashMap<String, u64>,
+    base: u64,
+}
+
+impl Seqs {
+    /// `topic`'s seq then, as a subscribe read it: its live entry's, else its tombstone's,
+    /// else the base a topic with neither starts above. An event of `topic` published since
+    /// has a higher seq.
+    pub fn of(&self, topic: &str) -> u64 {
+        self.live
+            .get(topic)
+            .or_else(|| self.forgotten.get(topic))
+            .copied()
+            .unwrap_or(self.base)
+    }
+
+    /// The topics with a live entry then, with their seqs.
+    pub fn live(&self) -> &HashMap<String, u64> {
+        &self.live
+    }
 }
 
 /// The core's event bus (module docs).
@@ -309,6 +358,8 @@ struct Retained {
     seq: u64,
     /// The event's `lil/event` line, shared with every queue it is in.
     line: Arc<str>,
+    /// `*` covers it: it isn't one of APP-134's leave-outs ([`Queued::everyone`]).
+    everyone: bool,
 }
 
 /// A snapshot [`EventBus::subscribe`] computes outside the lock.
@@ -329,6 +380,8 @@ struct Queued {
     /// An event (published or replayed from the history), which a full queue counts as lost;
     /// not a snapshot or a `resync_required` (module docs).
     event: bool,
+    /// A published event a subscriber of every topic gets (module docs, "Every topic").
+    everyone: bool,
 }
 
 struct Client {
@@ -510,6 +563,25 @@ impl EventBus {
         self.lock().dropped
     }
 
+    /// Every topic's seq now (module docs, "Seqs").
+    pub fn seqs(&self) -> Seqs {
+        let inner = self.lock();
+        Seqs {
+            live: inner
+                .topics
+                .iter()
+                .map(|(name, t)| (name.clone(), t.seq))
+                .collect(),
+            forgotten: inner
+                .forgotten
+                .seqs
+                .iter()
+                .map(|(name, (seq, _))| (name.clone(), *seq))
+                .collect(),
+            base: inner.forgotten.base,
+        }
+    }
+
     /// Hands every event published from now on to `sink` (module docs, "The sink"), in place
     /// of any sink set before.
     pub fn set_sink(&self, sink: Arc<dyn EventSink>) {
@@ -588,6 +660,7 @@ impl EventBus {
                     &mut inner.dropped,
                 ),
                 event: false,
+                everyone: false,
             }];
             let log = inner.topics.get(&want.topic);
             let current = seq_of(&inner.topics, &inner.forgotten, &want.topic);
@@ -597,16 +670,20 @@ impl EventBus {
                     .is_some_and(|first| first.seq <= want.s0 + 1);
                 if covered {
                     let history = log.map(|l| &l.history).into_iter().flatten();
+                    // While the snapshot was pending, `*` got none of the topic's events
+                    // either: those it covers stay its own when the topic is unsubscribed.
                     items.extend(history.filter(|r| r.seq > want.s0).map(|r| Queued {
                         topic: shared.clone(),
                         line: r.line.clone(),
                         event: true,
+                        everyone: r.everyone,
                     }));
                 } else {
                     items.push(Queued {
                         topic: shared.clone(),
                         line: resync_line(&want.topic, current),
                         event: false,
+                        everyone: false,
                     });
                 }
             }
@@ -657,6 +734,7 @@ impl EventBus {
             // cursor is judged against its real seq (re-review fix I-1); no entry is made for
             // it (re-review 2 fix M-1).
             let current = match inner.topics.get_mut(topic) {
+                _ if topic == ALL_TOPICS => 0,
                 Some(log) => {
                     prune(&mut log.history, now, history_max(topic));
                     log.seq
@@ -679,6 +757,9 @@ impl EventBus {
             let Some(&cursor) = since.get(topic) else {
                 continue; // live events only
             };
+            if topic == ALL_TOPICS {
+                continue; // it takes no cursor
+            }
             let log = inner.topics.get(topic);
             let current = seq_of(&inner.topics, &inner.forgotten, topic);
             if cursor == current {
@@ -697,6 +778,7 @@ impl EventBus {
                         topic: shared_topic.clone(),
                         line: retained.line.clone(),
                         event: true,
+                        everyone: false,
                     });
                 }
             } else {
@@ -720,6 +802,7 @@ impl EventBus {
                         topic: shared_topic,
                         line: resync_line(topic, current),
                         event: false,
+                        everyone: false,
                     }),
                 }
             }
@@ -763,10 +846,13 @@ impl EventBus {
             entry.snapshots.remove(topic);
         }
         if !removed.is_empty() {
+            // What a topic still followed covers stays: `*` covers what it got (module docs).
+            let all = entry.topics.contains(ALL_TOPICS);
+            let topics = &entry.topics;
             entry
                 .pending
                 .lock()
-                .retain(|q| !removed.iter().any(|t| t.as_str() == &*q.topic));
+                .retain(|q| topics.contains(&*q.topic) || (all && q.everyone));
         }
         removed
     }
@@ -898,13 +984,17 @@ fn publish_locked(
     if check == Check::Registry {
         check_declared(inner, topic, &data);
     }
+    // Taken before the data goes into the line (module docs, "Every topic"), once for `*`
+    // and the sink.
+    let kind = data.get("kind").and_then(Value::as_str).map(str::to_owned);
+    let left_out = events_registry::left_out_of_event_log(topic, kind.as_deref());
     let log = live(&mut inner.topics, &mut inner.forgotten, topic);
     log.seq += 1;
     let seq = log.seq;
     let line = event_line(topic, seq, EventKind::Event, data, span, &mut inner.dropped);
     let topic_name: Arc<str> = Arc::from(topic);
     if let Some(sink) = &inner.sink
-        && !sink.published(&topic_name, seq, &line)
+        && !sink.published(&topic_name, seq, kind.as_deref(), left_out, &line)
     {
         inner.dropped.store_queue_full = inner.dropped.store_queue_full.saturating_add(1);
     }
@@ -912,6 +1002,7 @@ fn publish_locked(
         at: now,
         seq,
         line: line.clone(),
+        everyone: !left_out,
     });
     prune(&mut log.history, now, history_max(topic));
     if now.saturating_sub(inner.swept) >= SWEEP_EVERY {
@@ -938,9 +1029,12 @@ fn publish_locked(
         topic: topic_name,
         line,
         event: true,
+        everyone: !left_out,
     };
     for (id, client) in &inner.clients {
-        if client.topics.contains(topic) && !client.snapshots.contains_key(topic) {
+        let follows =
+            client.topics.contains(topic) || (!left_out && client.topics.contains(ALL_TOPICS));
+        if follows && !client.snapshots.contains_key(topic) {
             let overflowed = {
                 let mut queue = client.pending.lock();
                 enqueue(
@@ -1011,11 +1105,17 @@ fn enqueue(
     dropped.client_queue_full = dropped.client_queue_full.saturating_add(lost);
     queue.clear();
     for topic in subscribed {
-        let seq = seq_of(logs, forgotten, topic);
+        // Every topic's has no seq of its own.
+        let seq = if topic == ALL_TOPICS {
+            0
+        } else {
+            seq_of(logs, forgotten, topic)
+        };
         queue.push_back(Queued {
             topic: Arc::from(topic.as_str()),
             line: resync_line(topic, seq),
             event: false,
+            everyone: false,
         });
     }
     true
@@ -2166,5 +2266,110 @@ mod tests {
                 "{own:?} is followed by its own announcement"
             );
         }
+    }
+
+    /// A snapshot provider that waits for `release` after telling `started`.
+    struct Gated {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl SnapshotProvider for Gated {
+        fn snapshot<'a>(
+            &'a self,
+            topic: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+            Box::pin(async move {
+                self.started.notify_one();
+                self.release.notified().await;
+                json!({"topic": topic})
+            })
+        }
+    }
+
+    /// `*` and a per-job topic by name: the job's `progress`, which `*` leaves out, still
+    /// comes through the name, and an event both cover comes once (module docs, "Every topic").
+    #[tokio::test] // spec: APP-134, ARCH-032
+    async fn every_topic_and_a_named_job_topic_bring_its_progress_once() {
+        let (_clock, bus) = bus();
+        bus.subscribe(1, &names(&[ALL_TOPICS, "job:j_1"]), &cursors(&[]))
+            .await;
+        bus.publish("job:j_1", json!({"kind": "progress", "value": 1, "max": 2}));
+        bus.publish(
+            "job:j_1",
+            json!({"kind": "watchdog", "watchdog": "stalled"}),
+        );
+        let seqs: Vec<(String, u64)> = bus
+            .queued_events(1)
+            .into_iter()
+            .map(|e| (e.topic, e.seq))
+            .collect();
+        assert_eq!(
+            seqs,
+            [("job:j_1".to_string(), 1), ("job:j_1".to_string(), 2)]
+        );
+    }
+
+    /// A full queue gives `*` its own `resync_required`, at seq 0 (it has none of its own).
+    #[tokio::test] // spec: APP-134, ARCH-032
+    async fn every_topic_overflows_to_one_resync_required_on_every_topic() {
+        let (_clock, bus) = bus();
+        let (tx, _rx) = mpsc::channel(1);
+        bus.attach(7, tx);
+        bus.subscribe(7, &names(&[ALL_TOPICS]), &cursors(&[])).await;
+        bus.publish("test:a", json!(1));
+        bus.publish("test:b", json!(1));
+        drained(&bus, 7).await;
+        for n in 0..=CLIENT_QUEUE {
+            bus.publish(if n % 2 == 0 { "test:a" } else { "test:b" }, json!(n));
+        }
+        assert_eq!(
+            bus.queued_events(7),
+            [event(ALL_TOPICS, 0, EventKind::ResyncRequired, Value::Null)]
+        );
+    }
+
+    /// While a topic's snapshot is pending, `*` gets none of its events either; the catch-up
+    /// queued behind the snapshot holds them, and stays `*`'s when the topic is unsubscribed
+    /// before it is sent.
+    #[tokio::test] // spec: APP-134, ARCH-032, CORE-012
+    async fn a_snapshot_catch_up_stays_with_every_topic_past_an_unsubscribe() {
+        let (clock, bus) = bus();
+        let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        bus.register_snapshot(
+            "test:a",
+            Arc::new(Gated {
+                started: started.clone(),
+                release: release.clone(),
+            }),
+        );
+        bus.publish("test:a", json!(1));
+        bus.publish("test:a", json!(2));
+        clock.advance(Duration::from_secs(601));
+        bus.subscribe(1, &names(&[ALL_TOPICS]), &cursors(&[])).await;
+        let named = names(&["test:a"]);
+        let since = cursors(&[("test:a", 1)]);
+        tokio::join!(bus.subscribe(1, &named, &since), async {
+            started.notified().await;
+            bus.publish("test:a", json!(3));
+            bus.publish("test:a", json!(4));
+            release.notify_one();
+        });
+        assert_eq!(
+            bus.queued_events(1),
+            [
+                event("test:a", 2, EventKind::Snapshot, json!({"topic": "test:a"})),
+                event("test:a", 3, EventKind::Event, json!(3)),
+                event("test:a", 4, EventKind::Event, json!(4)),
+            ]
+        );
+        bus.unsubscribe(1, &named);
+        assert_eq!(
+            bus.queued_events(1),
+            [
+                event("test:a", 3, EventKind::Event, json!(3)),
+                event("test:a", 4, EventKind::Event, json!(4)),
+            ]
+        );
     }
 }

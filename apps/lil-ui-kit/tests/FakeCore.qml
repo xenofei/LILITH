@@ -6,6 +6,8 @@
 //                           {status: "error", error} or {status: "pending_confirmation", ...}
 //   emit(topic, kind, data) an event (kind "event", "snapshot" or "resync_required"); each topic
 //                           counts its own seq
+//   topicSubscribed(topic)  Core's signal that a topic's subscribe was answered (never sent by
+//                           itself)
 //   emitFromCore(topic, kind, data)
 //                           the same, through the bridge's event step (previews), as Core's are
 //   jobsListAnswer(args, jobs, lanes)
@@ -27,6 +29,8 @@ QtObject {
     // Core's properties.
     property string connection: "ready"
     property string coreProtocol: "1.2"
+    // Core computes it from the hello's protocol; a test sets it (the event log's note reads it).
+    property bool coreTakesAllTopics: true
     property var workspace: null
     property var unavailable: null
     property string project: ""
@@ -56,6 +60,9 @@ QtObject {
     signal callFailed(string id, string errorJson)
     signal callPendingConfirmation(string id, string pendingJson)
     signal coreEvent(string topic, string kind, real seq, string dataJson)
+    // Core's word that a topic's subscribe was answered: a test sends it when it wants
+    // (core.topicSubscribed("*")).
+    signal topicSubscribed(string topic)
 
     property int _next: 1
     property var _open: ({})      // id -> {kind, confirmation, retryToken}
@@ -110,7 +117,8 @@ QtObject {
 
     // A session state as Core applies one: every field stored before any signal, `connection`
     // signalling last. A QML property signals as it is set, so here the fields it depends on are
-    // set first. `state` is {connection, coreProtocol?, workspace?, unavailable?}; `workspace` left
+    // set first. `state` is {connection, coreProtocol?, coreTakesAllTopics?, workspace?,
+    // unavailable?}; `workspace` left
     // out stays as it is, as for every state but `ready`.
     // The gap: the real Core (crates/lil-qt/src/qt/core_object.rs, `apply`) stores every field,
     // `connection` included, before any signal, so a handler of another field's signal there sees
@@ -119,6 +127,8 @@ QtObject {
     function applyState(state) {
         if (state.coreProtocol !== undefined)
             coreProtocol = state.coreProtocol
+        if (state.coreTakesAllTopics !== undefined)
+            coreTakesAllTopics = state.coreTakesAllTopics
         unavailable = state.unavailable || null
         if (state.workspace !== undefined)
             workspace = state.workspace

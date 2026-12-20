@@ -18,6 +18,8 @@
 //! - **Span budgets** ([`SPAN_BUDGETS`], QA-107, PDF-R5). A span kind may declare a
 //!   slow-operation budget in milliseconds; the first time a span of that kind runs past it,
 //!   the core publishes one `diagnostics` `slow_operation`.
+//! - **The event log's leave-outs** ([`left_out_of_event_log`], APP-134): the kinds that repeat
+//!   state at a high rate, which the diagnostics store and the event log don't keep.
 
 use crate::events::SpanKind;
 
@@ -376,4 +378,19 @@ pub fn lookup(topic: &str, kind: &str) -> Option<&'static EventKind> {
     EVENTS
         .iter()
         .find(|e| topic_matches(e.topic, topic) && (e.kind == kind || e.kind == ANY_KIND))
+}
+
+/// Whether the event log leaves out an event on `topic` whose data's string `kind` is `kind`
+/// (APP-134; Appendix M "The event log"): a `telemetry` `sample`, a `job:<id>` `progress` or
+/// `status` (the same summary as that change's `jobs` event), and every frame of
+/// `preview:<job_id>`. Each repeats state it already carries, at a high rate.
+pub fn left_out_of_event_log(topic: &str, kind: Option<&str>) -> bool {
+    if topic_matches("preview:*", topic) {
+        return true;
+    }
+    match kind {
+        Some("sample") => topic == "telemetry",
+        Some("progress" | "status") => topic_matches("job:*", topic),
+        _ => false,
+    }
 }
