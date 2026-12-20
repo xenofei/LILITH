@@ -683,7 +683,7 @@ fn capitalised(text: &str) -> String {
 }
 
 /// On a test channel only, `LIL_TEST_DOCTOR_STDIN=1` lets a test answer through a pipe.
-fn piped_answers_allowed() -> bool {
+pub(super) fn piped_answers_allowed() -> bool {
     std::env::var(ENV_CHANNEL).is_ok_and(|c| c.starts_with("test-"))
         && std::env::var(ENV_TEST_DOCTOR_STDIN).is_ok_and(|v| v == "1")
 }

@@ -995,6 +995,7 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         .with_desktop(desktop_settings.clone())
         .with_thumbs(thumbs.clone())
         .with_backup(backup_operations, backup_secrets)
+        .with_backups(backups.clone())
         .with_observer(ui_apps.clone())
         .with_observer(holds)
         .with_observer(interchange)

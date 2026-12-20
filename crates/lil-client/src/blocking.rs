@@ -107,6 +107,26 @@ impl BlockingClient {
         self.rt.block_on(self.client.backup_password(destination))
     }
 
+    /// [`Client::backup_reconnectable`].
+    pub fn backup_reconnectable(
+        &self,
+    ) -> Result<Outcome<lil_protocol::backup::BackupReconnectableResult>, ClientError> {
+        not_on_gui_thread("blocking::BlockingClient::backup_reconnectable");
+        self.rt.block_on(self.client.backup_reconnectable())
+    }
+
+    /// [`Client::backup_reconnect`].
+    pub fn backup_reconnect(
+        &self,
+        volume_guid: &str,
+        repo_id: &str,
+        password: &str,
+    ) -> Result<Outcome<lil_protocol::backup::BackupReconnectResult>, ClientError> {
+        not_on_gui_thread("blocking::BlockingClient::backup_reconnect");
+        self.rt
+            .block_on(self.client.backup_reconnect(volume_guid, repo_id, password))
+    }
+
     /// [`Client::list_tools`].
     pub fn list_tools(&self) -> Result<Vec<ToolDescriptor>, ClientError> {
         not_on_gui_thread("blocking::BlockingClient::list_tools");

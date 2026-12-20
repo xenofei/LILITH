@@ -245,6 +245,37 @@ impl Client {
         decode(result, method)
     }
 
+    /// `backup/reconnectable` (protocol 1.5, Appendix L): the repositories on connected drives
+    /// that `lil backup reconnect` can add, one entry each. For a `cli` session whose hello said
+    /// `non_interactive: false` and that shares `backups.v1`; a refusal is an error outcome.
+    pub async fn backup_reconnectable(
+        &self,
+    ) -> Result<Outcome<lil_protocol::backup::BackupReconnectableResult>, ClientError> {
+        let method = lil_protocol::backup::RECONNECTABLE;
+        let params = lil_protocol::backup::BackupReconnectableParams {};
+        let result = self.conn.call(method, to_value(&params)).await?;
+        decode(result, method)
+    }
+
+    /// `backup/reconnect` (protocol 1.5, Appendix L): adds the repository `repo_id` on the
+    /// volume `volume_guid` with the recovery sheet's `password`, under the same rules as
+    /// [`Client::backup_reconnectable`]. The password is never logged.
+    pub async fn backup_reconnect(
+        &self,
+        volume_guid: &str,
+        repo_id: &str,
+        password: &str,
+    ) -> Result<Outcome<lil_protocol::backup::BackupReconnectResult>, ClientError> {
+        let method = lil_protocol::backup::RECONNECT;
+        let params = lil_protocol::backup::BackupReconnectParams {
+            volume_guid: volume_guid.to_string(),
+            repo_id: repo_id.to_string(),
+            password: password.to_string(),
+        };
+        let result = self.conn.call(method, to_value(&params)).await?;
+        decode(result, method)
+    }
+
     /// The connection, for the session's own event sink.
     pub(crate) fn conn(&self) -> &Arc<Conn> {
         &self.conn

@@ -39,6 +39,21 @@
 //! A backup's name is in local time, "Backup of 12 December, 14:03", with the year after the
 //! month when it isn't this year; `<when>` and sizes are as the Backups panel shows them.
 //!
+//! **`reconnect`** adds a drive that already holds LILITH backups, from your recovery sheet. It
+//! needs a terminal: with `--non-interactive`, or with stdin not a console, it prints "lil
+//! backup reconnect asks for your recovery sheet's password, so it needs a terminal." and exits
+//! 2 (on a test channel, `LIL_TEST_DOCTOR_STDIN=1` lets a test answer through a pipe). It
+//! starts a core unless `--no-start`, with no workspace; a core that doesn't share `backups.v1`
+//! gets "This LILITH core is too old for lil backup reconnect. Update LILITH, then try again."
+//! and exit 2. It lists what `backup/reconnectable` gives ("Backups found on:", then
+//! "<n>) <volume label> (<root>), made <date>"), asks "Which drive? " when there is more than
+//! one, then "Type the password from your recovery sheet (it isn't shown): ", read with no
+//! echo, never from an argument, and hands it to `backup/reconnect`. "Reconnected <label> as a
+//! backup drive." exits 0; the core's refusal goes to stderr and exits 1 (with "To use these
+//! backups instead, …" after `backup.password_differs`), or 2 for `caller.not_allowed`; none
+//! found is "No LILITH backups were found on a connected drive. Connect the backup drive, then
+//! try again.", exit 1. The password is never logged or printed.
+//!
 //! **`password-command`** is what restic runs as its `--password-command` (Appendix L "The
 //! password"); it is not for people. It never reads Credential Manager: it asks the running core
 //! with `backup/password {destination}` over the channel's pipe, as a `cli` caller with no
@@ -57,15 +72,17 @@ use std::time::{Duration, UNIX_EPOCH};
 use lil_client::blocking::{BlockingClient, Events};
 use lil_client::{ClientConfig, ClientError, StartPolicy};
 use lil_platform::{Clock as _, Env, SystemClock};
-use lil_protocol::backup::BACKUPS_CAPABILITY;
-use lil_protocol::codes::CALLER_NOT_ALLOWED;
+use lil_protocol::backup::{
+    BACKUPS_CAPABILITY, BackupReconnectResult, BackupReconnectableResult, ReconnectableDrive,
+};
+use lil_protocol::codes::{BACKUP_PASSWORD_DIFFERS, CALLER_NOT_ALLOWED};
 use lil_protocol::{CallerKind, EventKind, Outcome, ToolOutput};
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
 use super::{
     EXIT_CANNOT_RUN, EXIT_ERROR_RESULT, EXIT_OK, Exit, GlobalArgs, UnknownCwdWorkspace, cannot_run,
-    connect,
+    config, connect,
 };
 
 /// `lil backup run`: a destination's backup is partial and none failed.
@@ -147,6 +164,211 @@ fn ask(destination: &str) -> Asked {
         Ok(_) => Asked::Failed,
         Err(_) => Asked::CannotAsk,
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// reconnect
+// ---------------------------------------------------------------------------------------------
+
+/// `lil backup reconnect` without a terminal (Appendix L).
+pub const RECONNECT_NEEDS_TERMINAL: &str =
+    "lil backup reconnect asks for your recovery sheet's password, so it needs a terminal.";
+/// `lil backup reconnect` with a core that doesn't share `backups.v1` (Appendix L).
+pub const RECONNECT_TOO_OLD: &str =
+    "This LILITH core is too old for lil backup reconnect. Update LILITH, then try again.";
+/// No repository to reconnect (Appendix L).
+pub const RECONNECT_NONE_FOUND: &str =
+    "No LILITH backups were found on a connected drive. Connect the backup drive, then try again.";
+/// After `backup.password_differs` (Appendix L).
+pub const RECONNECT_REMOVE_OTHERS: &str = "To use these backups instead, remove LILITH's other \
+    backup drives in the Backups panel (their backups stay on them), then run lil backup \
+    reconnect again.";
+
+/// `lil backup reconnect` (module docs).
+pub fn reconnect(global: &GlobalArgs) -> Result<i32, Exit> {
+    let console = std::io::stdin().is_terminal() || super::doctor::piped_answers_allowed();
+    if global.non_interactive || !console {
+        return Err(cannot_run(RECONNECT_NEEDS_TERMINAL));
+    }
+    let cfg = config(global, lil_client::StartPolicy::StartIfNeeded)?;
+    let client = BlockingClient::connect(&cfg).map_err(cannot_run)?;
+    let clock = SystemClock::new();
+    Ok(reconnect_with(
+        &client,
+        &mut Terminal,
+        &Times::of(&clock),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    ))
+}
+
+/// What `reconnect` asks of the core: the client over the pipe, a fake in the tests.
+pub(crate) trait Reconnect {
+    /// Whether the core shares `backups.v1`.
+    fn shares_backups(&self) -> bool;
+    fn reconnectable(&self) -> Result<Outcome<BackupReconnectableResult>, String>;
+    fn reconnect(
+        &self,
+        volume_guid: &str,
+        repo_id: &str,
+        password: &str,
+    ) -> Result<Outcome<BackupReconnectResult>, String>;
+}
+
+impl Reconnect for BlockingClient {
+    fn shares_backups(&self) -> bool {
+        self.hello()
+            .capabilities
+            .iter()
+            .any(|c| c == BACKUPS_CAPABILITY)
+    }
+
+    fn reconnectable(&self) -> Result<Outcome<BackupReconnectableResult>, String> {
+        self.backup_reconnectable().map_err(|e| e.to_string())
+    }
+
+    fn reconnect(
+        &self,
+        volume_guid: &str,
+        repo_id: &str,
+        password: &str,
+    ) -> Result<Outcome<BackupReconnectResult>, String> {
+        self.backup_reconnect(volume_guid, repo_id, password)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Where `reconnect` asks the person: the console, a script in the tests. `None` at the end of
+/// the input.
+pub(crate) trait Console {
+    /// One line typed after `prompt`, shown as typed.
+    fn line(&mut self, prompt: &str) -> Option<String>;
+    /// One line typed after `prompt`, not shown.
+    fn secret(&mut self, prompt: &str) -> Option<Zeroizing<String>>;
+}
+
+/// The console: the prompts on stderr; the password read with no echo. On a test channel with
+/// `LIL_TEST_DOCTOR_STDIN=1` and stdin piped, both are read from stdin.
+struct Terminal;
+
+impl Terminal {
+    fn read_line(prompt: &str) -> Option<Zeroizing<String>> {
+        let mut err = std::io::stderr().lock();
+        let _ = write!(err, "{prompt}").and_then(|()| err.flush());
+        let mut line = Zeroizing::new(String::new());
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(line),
+        }
+    }
+}
+
+impl Console for Terminal {
+    fn line(&mut self, prompt: &str) -> Option<String> {
+        Terminal::read_line(prompt).map(|l| l.trim().to_string())
+    }
+
+    fn secret(&mut self, prompt: &str) -> Option<Zeroizing<String>> {
+        if std::io::stdin().is_terminal() {
+            rpassword::prompt_password(prompt).ok().map(Zeroizing::new)
+        } else {
+            Terminal::read_line(prompt)
+        }
+    }
+}
+
+/// `reconnect` once connected (module docs): the exit code.
+pub(crate) fn reconnect_with(
+    core: &dyn Reconnect,
+    console: &mut dyn Console,
+    times: &Times<'_>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let refused = |error: &lil_protocol::ErrorBody, err: &mut dyn Write| {
+        say(err, &error.message);
+        if error.code == CALLER_NOT_ALLOWED.code {
+            EXIT_CANNOT_RUN
+        } else {
+            EXIT_ERROR_RESULT
+        }
+    };
+    if !core.shares_backups() {
+        say(err, RECONNECT_TOO_OLD);
+        return EXIT_CANNOT_RUN;
+    }
+    let drives = match core.reconnectable() {
+        Ok(Outcome::Ok(found)) => found.drives,
+        Ok(Outcome::Error { error }) => return refused(&error, err),
+        Ok(Outcome::PendingConfirmation(_)) => return EXIT_ERROR_RESULT,
+        Err(e) => {
+            say(err, &e);
+            return EXIT_CANNOT_RUN;
+        }
+    };
+    if drives.is_empty() {
+        say(err, RECONNECT_NONE_FOUND);
+        return EXIT_ERROR_RESULT;
+    }
+    say(out, "Backups found on:");
+    for (n, drive) in drives.iter().enumerate() {
+        say(out, &found_line(n + 1, drive, times));
+    }
+    let chosen = if drives.len() == 1 {
+        &drives[0]
+    } else {
+        loop {
+            let Some(answer) = console.line("Which drive? ") else {
+                return EXIT_ERROR_RESULT;
+            };
+            if let Some(drive) = answer
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|i| drives.get(i))
+            {
+                break drive;
+            }
+        }
+    };
+    let Some(password) =
+        console.secret("Type the password from your recovery sheet (it isn't shown): ")
+    else {
+        return EXIT_ERROR_RESULT;
+    };
+    match core.reconnect(&chosen.volume_guid, &chosen.repo_id, &password) {
+        Ok(Outcome::Ok(done)) => {
+            say(
+                out,
+                &format!("Reconnected {} as a backup drive.", done.label),
+            );
+            EXIT_OK
+        }
+        Ok(Outcome::Error { error }) if error.code == BACKUP_PASSWORD_DIFFERS.code => {
+            say(err, &error.message);
+            say(err, RECONNECT_REMOVE_OTHERS);
+            EXIT_ERROR_RESULT
+        }
+        Ok(Outcome::Error { error }) => refused(&error, err),
+        Ok(Outcome::PendingConfirmation(_)) => EXIT_ERROR_RESULT,
+        Err(e) => {
+            say(err, &e);
+            EXIT_CANNOT_RUN
+        }
+    }
+}
+
+/// "<n>) <volume label> (<root>), made <date>", the date in local time ("19 December 2026").
+fn found_line(n: usize, drive: &ReconnectableDrive, times: &Times<'_>) -> String {
+    let made = parse_utc(&drive.made).map_or_else(
+        || drive.made.clone(),
+        |at| {
+            let (year, month, day) = civil_from_days((at + (times.offset)(at)).div_euclid(86_400));
+            let month = usize::try_from(month - 1).map_or(MONTHS[0], |m| MONTHS[m.min(11)]);
+            format!("{day} {month} {year}")
+        },
+    );
+    format!("{n}) {} ({}), made {made}", drive.label, drive.root)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2110,5 +2332,222 @@ mod tests {
             backup_name(at, &times(|_| -5 * 3_600)),
             "Backup of 30 June, 21:30"
         );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // reconnect, against a scripted core and console
+    // -----------------------------------------------------------------------------------------
+
+    struct FakeReconnect {
+        backups: bool,
+        found: Outcome<BackupReconnectableResult>,
+        answer: Outcome<BackupReconnectResult>,
+        /// `(volume_guid, repo_id, password)` of each `backup/reconnect`.
+        asked: RefCell<Vec<(String, String, String)>>,
+    }
+
+    impl Reconnect for FakeReconnect {
+        fn shares_backups(&self) -> bool {
+            self.backups
+        }
+
+        fn reconnectable(&self) -> Result<Outcome<BackupReconnectableResult>, String> {
+            Ok(self.found.clone())
+        }
+
+        fn reconnect(
+            &self,
+            volume_guid: &str,
+            repo_id: &str,
+            password: &str,
+        ) -> Result<Outcome<BackupReconnectResult>, String> {
+            self.asked.borrow_mut().push((
+                volume_guid.to_string(),
+                repo_id.to_string(),
+                password.to_string(),
+            ));
+            Ok(self.answer.clone())
+        }
+    }
+
+    /// Typed answers, in turn; `prompts` records each prompt with whether it echoed.
+    struct Typed {
+        answers: VecDeque<&'static str>,
+        prompts: Vec<(String, bool)>,
+    }
+
+    impl Console for Typed {
+        fn line(&mut self, prompt: &str) -> Option<String> {
+            self.prompts.push((prompt.to_string(), true));
+            self.answers.pop_front().map(str::to_string)
+        }
+
+        fn secret(&mut self, prompt: &str) -> Option<Zeroizing<String>> {
+            self.prompts.push((prompt.to_string(), false));
+            self.answers
+                .pop_front()
+                .map(|a| Zeroizing::new(a.to_string()))
+        }
+    }
+
+    fn drive(n: u8, label: &str) -> ReconnectableDrive {
+        ReconnectableDrive {
+            volume_guid: format!("{{aaaaaaaa-0000-0000-0000-00000000000{n}}}"),
+            repo_id: format!("repo{n}"),
+            label: label.to_string(),
+            root: format!("{}:\\", char::from(b'D' + n)),
+            made: "2026-12-01T23:30:00Z".to_string(),
+        }
+    }
+
+    fn reconnect_run(
+        core: &FakeReconnect,
+        answers: &[&'static str],
+    ) -> (i32, String, String, Vec<(String, bool)>) {
+        let mut console = Typed {
+            answers: answers.iter().copied().collect(),
+            prompts: Vec::new(),
+        };
+        // UTC+1: the drive made late on 1 December UTC was made on 2 December here.
+        let times = Times {
+            now: 1_800_000_000,
+            offset: Box::new(|_| 3_600),
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = reconnect_with(core, &mut console, &times, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+            console.prompts,
+        )
+    }
+
+    fn fake(
+        drives: Vec<ReconnectableDrive>,
+        answer: Outcome<BackupReconnectResult>,
+    ) -> FakeReconnect {
+        FakeReconnect {
+            backups: true,
+            found: Outcome::Ok(BackupReconnectableResult { drives }),
+            answer,
+            asked: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn reconnected(label: &str) -> Outcome<BackupReconnectResult> {
+        Outcome::Ok(BackupReconnectResult {
+            destination: "dst_0123abcd".into(),
+            label: label.into(),
+            added: true,
+        })
+    }
+
+    /// Two drives listed in Appendix L's words, the second picked after a wrong pick, the
+    /// password asked with no echo and handed over as typed.
+    #[test] // spec: OPS-103, OPS-050
+    fn reconnect_lists_the_drives_asks_which_then_the_password() {
+        let core = fake(vec![drive(1, "BLUE"), drive(2, "RED")], reconnected("RED"));
+        let (code, out, err, prompts) = reconnect_run(&core, &["3", "two", "2", "abcd efgh"]);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(
+            out,
+            "Backups found on:\n\
+             1) BLUE (E:\\), made 2 December 2026\n\
+             2) RED (F:\\), made 2 December 2026\n\
+             Reconnected RED as a backup drive.\n"
+        );
+        assert!(err.is_empty(), "{err}");
+        let which = ("Which drive? ".to_string(), true);
+        let password = (
+            "Type the password from your recovery sheet (it isn't shown): ".to_string(),
+            false,
+        );
+        assert_eq!(prompts, [which.clone(), which.clone(), which, password]);
+        assert_eq!(
+            *core.asked.borrow(),
+            [(
+                "{aaaaaaaa-0000-0000-0000-000000000002}".to_string(),
+                "repo2".to_string(),
+                "abcd efgh".to_string()
+            )]
+        );
+        assert!(!out.contains("abcd") && !err.contains("abcd"));
+    }
+
+    /// One drive: no "Which drive?".
+    #[test] // spec: OPS-103
+    fn one_drive_is_not_asked_for() {
+        let core = fake(vec![drive(1, "BLUE")], reconnected("BLUE"));
+        let (code, _, _, prompts) = reconnect_run(&core, &["PASSWORD"]);
+        assert_eq!(code, 0);
+        assert_eq!(prompts.len(), 1);
+        assert!(!prompts[0].1, "the password isn't shown");
+    }
+
+    fn refusal_of(spec: &CodeSpec, message: &str) -> Outcome<BackupReconnectResult> {
+        Outcome::Error {
+            error: ErrorBody::new(spec, message, "t-1"),
+        }
+    }
+
+    /// The core's refusals: its words on stderr, exit 1 (2 for `caller.not_allowed`), and after
+    /// `backup.password_differs` the way out.
+    #[test] // spec: OPS-103, OPS-050
+    fn reconnect_refusals_go_to_stderr() {
+        let wrong = "That password doesn't open these backups. Nothing was changed.";
+        let core = fake(
+            vec![drive(1, "BLUE")],
+            refusal_of(&codes::BACKUP_WRONG_PASSWORD, wrong),
+        );
+        let (code, _, err, _) = reconnect_run(&core, &["X"]);
+        assert_eq!((code, err.as_str()), (1, format!("{wrong}\n").as_str()));
+
+        let differs = "These backups use another password than LILITH's other backups on this \
+                       PC, and LILITH keeps one password for all of them. Nothing was changed.";
+        let core = fake(
+            vec![drive(1, "BLUE")],
+            refusal_of(&codes::BACKUP_PASSWORD_DIFFERS, differs),
+        );
+        let (code, _, err, _) = reconnect_run(&core, &["X"]);
+        assert_eq!(code, 1);
+        assert_eq!(err, format!("{differs}\n{RECONNECT_REMOVE_OTHERS}\n"));
+
+        let core = fake(
+            vec![drive(1, "BLUE")],
+            refusal_of(&codes::CALLER_NOT_ALLOWED, RECONNECT_NEEDS_TERMINAL),
+        );
+        let (code, _, err, _) = reconnect_run(&core, &["X"]);
+        assert_eq!(
+            (code, err.as_str()),
+            (2, format!("{RECONNECT_NEEDS_TERMINAL}\n").as_str())
+        );
+    }
+
+    /// Nothing to reconnect: Appendix L's words, exit 1, nothing asked.
+    #[test] // spec: OPS-103
+    fn no_backups_found_exits_1() {
+        let core = fake(Vec::new(), reconnected("X"));
+        let (code, out, err, prompts) = reconnect_run(&core, &[]);
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert_eq!(err, format!("{RECONNECT_NONE_FOUND}\n"));
+        assert!(prompts.is_empty());
+    }
+
+    /// A core without `backups.v1`: Appendix L's words, exit 2, nothing asked of it or of you.
+    #[test] // spec: OPS-103, ARCH-029
+    fn a_core_without_backups_v1_is_too_old() {
+        let mut core = fake(vec![drive(1, "BLUE")], reconnected("BLUE"));
+        core.backups = false;
+        let (code, out, err, prompts) = reconnect_run(&core, &["X"]);
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        assert_eq!(
+            err,
+            "This LILITH core is too old for lil backup reconnect. Update LILITH, then try again.\n"
+        );
+        assert!(prompts.is_empty());
+        assert!(core.asked.borrow().is_empty());
     }
 }

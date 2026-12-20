@@ -36,6 +36,9 @@ pub const ENV_TEST_FAKE_VOLUMES: &str = "LIL_TEST_FAKE_VOLUMES";
 /// Test channels only: the program the backup operations run as restic instead of the pinned
 /// one (the test kit's stand-in, `lil-test-restic`, OPS-090).
 pub const ENV_TEST_RESTIC_EXE: &str = "LIL_TEST_RESTIC_EXE";
+/// Test channels only: the SHA-256 restic.exe is checked against instead of the compiled pin's
+/// (`crate::backup::pin`, OPS-049), so a test core can pin the stand-in.
+pub const ENV_TEST_RESTIC_PIN: &str = "LIL_TEST_RESTIC_PIN";
 /// Test channels only: a confirmation's lifetime in seconds instead of 30 minutes.
 pub const ENV_TEST_CONFIRM_LIFETIME_SECS: &str = "LIL_TEST_CONFIRM_LIFETIME_SECS";
 
@@ -74,6 +77,8 @@ struct TestKnobs {
     fake_volumes: Option<PathBuf>,
     /// `LIL_TEST_RESTIC_EXE`.
     restic_exe: Option<PathBuf>,
+    /// `LIL_TEST_RESTIC_PIN`.
+    restic_pin: Option<String>,
 }
 
 fn test_knobs(channel: &Channel, var: &dyn Fn(&str) -> Option<String>) -> TestKnobs {
@@ -104,6 +109,9 @@ fn test_knobs(channel: &Channel, var: &dyn Fn(&str) -> Option<String>) -> TestKn
             .map(Duration::from_millis),
         fake_volumes: path(ENV_TEST_FAKE_VOLUMES),
         restic_exe: path(ENV_TEST_RESTIC_EXE),
+        restic_pin: var(ENV_TEST_RESTIC_PIN)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty()),
     }
 }
 
@@ -262,7 +270,8 @@ impl CoreConfig {
     /// `env.test_overrides`, so they apply on test channels only), `LIL_TEST_FAKE_HW`,
     /// `LIL_TEST_CONFIRM_LIFETIME_SECS`, `LIL_TEST_FAKE_SOCKETS`, `LIL_TEST_STALL_SECS`,
     /// `LIL_TEST_DESKTOP_POLL_MS`, `LIL_TEST_THUMB_SLOW_MS`, `LIL_TEST_INBOX_STABLE_MS`,
-    /// `LIL_TEST_FAKE_VOLUMES` and `LIL_TEST_RESTIC_EXE` (test channels only too),
+    /// `LIL_TEST_FAKE_VOLUMES`, `LIL_TEST_RESTIC_EXE` and `LIL_TEST_RESTIC_PIN` (test channels
+    /// only too),
     /// the system socket table, the fail points of
     /// `LIL_TEST_FAILPOINTS` (`FailPoints::from_env`), and the real probe.
     pub fn for_env(env: Env) -> io::Result<CoreConfig> {
@@ -293,6 +302,9 @@ impl CoreConfig {
         }
         if let Some(exe) = knobs.restic_exe {
             backup_setup.restic_exe = exe;
+        }
+        if let Some(sha256) = knobs.restic_pin {
+            backup_setup.restic_pin = crate::backup::pin::Pin::expecting(&sha256);
         }
         Ok(CoreConfig {
             env,
@@ -409,8 +421,9 @@ mod tests {
 
     /// `LIL_TEST_FAKE_HW`, `LIL_TEST_CONFIRM_LIFETIME_SECS`, `LIL_TEST_FAKE_SOCKETS`,
     /// `LIL_TEST_STALL_SECS`, `LIL_TEST_DESKTOP_POLL_MS`, `LIL_TEST_THUMB_SLOW_MS`,
-    /// `LIL_TEST_INBOX_STABLE_MS`, `LIL_TEST_FAKE_VOLUMES` and `LIL_TEST_RESTIC_EXE` count on
-    /// test channels only; a lifetime that does not parse is ignored.
+    /// `LIL_TEST_INBOX_STABLE_MS`, `LIL_TEST_FAKE_VOLUMES`, `LIL_TEST_RESTIC_EXE` and
+    /// `LIL_TEST_RESTIC_PIN` count on test channels only; a lifetime that does not parse is
+    /// ignored.
     #[test] // spec: QA-066, CORE-115, OPS-090
     fn test_knobs_are_read_on_test_channels_only() {
         let set = |name: &str| match name {
@@ -423,6 +436,7 @@ mod tests {
             ENV_TEST_INBOX_STABLE_MS => Some("300".to_string()),
             ENV_TEST_FAKE_VOLUMES => Some(r"C:\t\volumes.json".to_string()),
             ENV_TEST_RESTIC_EXE => Some(r"C:\t\lil-test-restic.exe".to_string()),
+            ENV_TEST_RESTIC_PIN => Some("ab".repeat(32)),
             _ => None,
         };
         let test = Channel::Test("ab12cd34".into());
@@ -438,6 +452,7 @@ mod tests {
                 inbox_stable: Some(Duration::from_millis(300)),
                 fake_volumes: Some(PathBuf::from(r"C:\t\volumes.json")),
                 restic_exe: Some(PathBuf::from(r"C:\t\lil-test-restic.exe")),
+                restic_pin: Some("ab".repeat(32)),
             }
         );
         let unparsable =

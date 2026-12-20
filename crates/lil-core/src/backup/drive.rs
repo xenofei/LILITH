@@ -125,6 +125,30 @@ pub fn find(record: &DriveRecord, volumes: &[Volume]) -> Found {
     }
 }
 
+/// The repositories in the `LILITH-Backups` folder of the volume mounted at `root`: each
+/// folder there whose marker parses and names that folder as its repository
+/// (`LILITH-Backups\<repo_id>`, Appendix L "Marker file"), newest `created` first. A folder
+/// that can't be read lists nothing. Read only: nothing on the drive is changed.
+pub fn repositories(root: &Path) -> Vec<Marker> {
+    let Ok(entries) = std::fs::read_dir(lil_platform::fs::long_path(&root.join(BACKUPS_FOLDER)))
+    else {
+        return Vec::new();
+    };
+    let mut found: Vec<Marker> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            match read_marker(&root.join(BACKUPS_FOLDER).join(&name)) {
+                Read::Holds(m) if m.repo_id == name => Some(m),
+                _ => None,
+            }
+        })
+        .collect();
+    found.sort_by(|a, b| b.created.cmp(&a.created).then(a.repo_id.cmp(&b.repo_id)));
+    found
+}
+
 /// Why a volume can't hold backups (Appendix L "Drives that could be a destination").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WhyNot {
@@ -302,6 +326,30 @@ mod tests {
         ensure_dir(&one).unwrap();
         ensure_dir(&two).unwrap();
         (dir, one, two)
+    }
+
+    /// Every repository folder whose marker names it, newest first; a folder without a marker,
+    /// or whose marker names another folder, is not one.
+    #[test] // spec: OPS-051, OPS-103
+    fn a_volumes_repositories_are_those_whose_marker_names_their_folder() {
+        let (_dir, root, _) = roots();
+        assert!(repositories(&root).is_empty());
+        let put = |folder: &str, repo_id: &str, created: &str| {
+            let at = root.join(BACKUPS_FOLDER).join(folder);
+            ensure_dir(&at).unwrap();
+            let m = Marker {
+                id: "dst_0a1b2c3d".into(),
+                repo_id: repo_id.into(),
+                created: created.into(),
+            };
+            write_file_atomic(&at.join(MARKER_FILE), &serde_json::to_vec(&m).unwrap()).unwrap();
+        };
+        put("aaaa", "aaaa", "2026-11-01T10:00:00Z");
+        put("bbbb", "bbbb", "2026-12-01T10:00:00Z");
+        put("cccc", "dddd", "2026-12-05T10:00:00Z");
+        ensure_dir(&root.join(BACKUPS_FOLDER).join("empty")).unwrap();
+        let found: Vec<String> = repositories(&root).into_iter().map(|m| m.repo_id).collect();
+        assert_eq!(found, ["bbbb", "aaaa"]);
     }
 
     #[test] // spec: OPS-051

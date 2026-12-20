@@ -166,6 +166,7 @@ impl Fx {
         let mut fx = Fx::with(env, |env, knobs| Setup {
             facts: knobs.facts(),
             restic_exe: ensure_built().test_restic.clone(),
+            restic_pin: lil_core::backup::pin::Pin::of_file(&ensure_built().test_restic),
             lil_exe: env.root().join("bin").join("lil.exe"),
             restic_env: SecretEnv::none()
                 .with(
@@ -1265,6 +1266,7 @@ fn the_real_restic_brings_a_workspace_back_beside_and_in_place_of_its_original()
         Setup {
             facts: knobs.facts(),
             restic_exe: exe.clone(),
+            restic_pin: lil_core::backup::pin::Pin::compiled(),
             lil_exe: lil.clone(),
             restic_env,
             drain_within: Duration::from_secs(30),

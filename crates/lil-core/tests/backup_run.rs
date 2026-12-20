@@ -230,6 +230,9 @@ impl Fixture {
             states: self.states.clone(),
             workspace: self.ws.clone(),
             restic_exe: lil_testkit::ensure_built().test_restic.clone(),
+            restic_pin: lil_core::backup::pin::Pin::of_file(
+                &lil_testkit::ensure_built().test_restic,
+            ),
             lil_exe: self.env.root().join("bin").join("lil.exe"),
             clock: self.clock.clone(),
             facts: self.facts(),
@@ -985,6 +988,7 @@ async fn real_runs(f: &Fixture, exe: &Path, password: &Secret) {
     let lil = lil_beside_this_core();
     let ctx = || RunCtx {
         restic_exe: exe.clone(),
+        restic_pin: lil_core::backup::pin::Pin::compiled(),
         lil_exe: lil.clone(),
         restic_env: restic_env.clone(),
         restic_within: Duration::from_secs(600),
@@ -996,6 +1000,7 @@ async fn real_runs(f: &Fixture, exe: &Path, password: &Secret) {
         let operation = f.shared.operations.open(DST, None);
         let restic = lil_core::backup::restic::Restic::new(
             exe.clone(),
+            lil_core::backup::pin::Pin::compiled(),
             lil_core::backup::restic::RepoAddr::Folder(f.repo.clone()),
             f.env.env.local_dir().join("cache").join("restic"),
             lil_core::backup::restic::password_command(&lil, DST),

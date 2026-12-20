@@ -242,6 +242,9 @@ pub enum BackupCommand {
         #[arg(long, value_name = "FOLDER")]
         to: PathBuf,
     },
+    /// Add a drive that already holds LILITH backups, from your recovery sheet: pick the drive,
+    /// then type the sheet's password (it isn't shown). Needs a terminal.
+    Reconnect,
     /// restic's password command, not for people: prints the backup password for a restic
     /// LILITH started, and nothing for anyone else.
     PasswordCommand {
@@ -309,6 +312,7 @@ pub fn run(cmd: UserCommand, global: &GlobalArgs) -> i32 {
             path,
             to,
         }) => backup::restore(global, &destination, &backup_id, path.as_deref(), &to),
+        UserCommand::Backup(BackupCommand::Reconnect) => backup::reconnect(global),
         UserCommand::Backup(BackupCommand::PasswordCommand { destination }) => {
             Ok(backup::password_command(global, &destination))
         }
@@ -763,10 +767,16 @@ mod tests {
             user(parse(&["lil", "backup", "list", "dst_0123abcd"])),
             UserCommand::Backup(BackupCommand::List { destination }) if destination == "dst_0123abcd"
         ));
+        assert!(matches!(
+            user(parse(&["lil", "backup", "reconnect"])),
+            UserCommand::Backup(BackupCommand::Reconnect)
+        ));
         for bad in [
             &["lil", "backup"][..],
             &["lil", "backup", "list"],
             &["lil", "backup", "run", "dst_0123abcd"],
+            // The password is never an argument.
+            &["lil", "backup", "reconnect", "ABCD EFGH"],
         ] {
             assert!(Cli::try_parse_from(bad).is_err(), "{bad:?} parsed");
         }

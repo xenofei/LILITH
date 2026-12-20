@@ -585,6 +585,9 @@ pub struct Registry {
     metas: BTreeMap<String, ToolMeta>,
     /// Every tool's descriptor, set once by [`Registry::seal`].
     all_tools: Arc<OnceLock<Vec<ToolDescriptor>>>,
+    /// The backup services, set once the backup tools are registered
+    /// ([`Registry::backups`]).
+    backups: Arc<OnceLock<Arc<super::backup_tools::Backups>>>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -668,6 +671,12 @@ impl Registry {
     /// rules, AI-114).
     pub fn all_tools(&self) -> Arc<OnceLock<Vec<ToolDescriptor>>> {
         self.all_tools.clone()
+    }
+
+    /// A handle to the backup services, set when the backup tools are registered: for
+    /// `workspace.doctor`'s backup checks, which a registry without them leaves out.
+    pub fn backups(&self) -> Arc<OnceLock<Arc<super::backup_tools::Backups>>> {
+        self.backups.clone()
     }
 
     /// Fills [`Registry::all_tools`] with [`Registry::descriptors`]; the dispatcher calls it
