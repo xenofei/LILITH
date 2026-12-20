@@ -949,6 +949,15 @@ pub fn remove_if(
     }
 }
 
+/// Opens the existing file `path` for reading with `FILE_SHARE_READ` only
+/// (`lil_platform::fs::open_shared`): while the handle is held nobody can write to the file,
+/// rename it or delete it. The pinned backup tool's check holds one from the hash until restic
+/// has started (`backup::pin`).
+#[allow(clippy::disallowed_methods)]
+pub fn open_read_denying_writes(path: &Path) -> std::io::Result<std::fs::File> {
+    lil_platform::fs::open_shared(path, lil_platform::fs::Share::Read)
+}
+
 /// Sets or clears `FILE_ATTRIBUTE_READONLY`.
 #[allow(clippy::disallowed_methods)]
 pub fn set_readonly(path: &Path, on: bool) -> std::io::Result<()> {

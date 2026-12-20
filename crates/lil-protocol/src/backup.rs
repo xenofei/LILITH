@@ -61,7 +61,7 @@ pub struct ReconnectableDrive {
     pub volume_guid: String,
     /// restic's repository id, as the marker holds it.
     pub repo_id: String,
-    /// The volume's label, `""` when it has none.
+    /// The volume's label, "Backup drive" when it has none.
     pub label: String,
     /// Where the volume is mounted now, for this answer only.
     pub root: String,

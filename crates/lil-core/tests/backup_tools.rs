@@ -23,7 +23,7 @@ use lil_core::backup::secret::{MemoryStore, Secret, SecretEnv, Store, StoreError
 use lil_core::confirm::{
     AgentConfirm, Confirm, ListState, McpConfirmation, NoNotificationPath, UiPresence,
 };
-use lil_core::identity::TrustedDirs;
+use lil_core::identity::{MCP_EXE, TrustedDirs};
 use lil_core::lifecycle::Lifecycle;
 use lil_core::session::Session;
 use lil_core::state::{StateDb, StateRegistry, StateScope};
@@ -31,6 +31,7 @@ use lil_core::store::FailPoints;
 use lil_core::tools::backup_tools::{BackupParts, Backups, NOT_ALLOWED, register_backup_tools};
 use lil_core::tools::{Dispatcher, PipelineHooks, Registry};
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
+use lil_platform::process::{ProcessInfo, ProcessInspector, SystemInspector};
 use lil_platform::volume::Volume;
 use lil_platform::{Clock, IdSource};
 use lil_protocol::app::{Answer, ConfirmationAnswerParams};
@@ -313,7 +314,7 @@ impl Drive {
                 free_bytes: Arc::new(|_: &Path| Ok(1 << 40)),
             },
             restic_exe: ensure_built().test_restic.clone(),
-            restic_pin: lil_core::backup::pin::Pin::of_file(&ensure_built().test_restic),
+            restic_pin: lil_core::backup::pin::Pin::for_tests_of_file(&ensure_built().test_restic),
             lil_exe: env.root().join("bin").join("lil.exe"),
             restic_env: SecretEnv::none()
                 .with(
@@ -334,6 +335,31 @@ impl Drive {
 // ---------------------------------------------------------------------------------------------
 // An in-process core.
 // ---------------------------------------------------------------------------------------------
+
+/// Says this test process is `lil-mcp.exe` in a trusted MCP folder and its parent (the test
+/// runner) is `claude.exe`, so a hello that declares `mcp` is granted it (ARCH-046, ARCH-047);
+/// one that declares nothing is `cli`, and every other process is the real one.
+#[derive(Debug)]
+struct McpHere {
+    dir: PathBuf,
+}
+
+impl ProcessInspector for McpHere {
+    fn inspect(&self, pid: u32) -> std::io::Result<ProcessInfo> {
+        let mut info = SystemInspector.inspect(pid)?;
+        let me = SystemInspector.inspect(std::process::id())?;
+        if pid == me.pid {
+            info.image = self.dir.join(MCP_EXE);
+        } else if Some(pid) == me.parent_pid {
+            info.image = self.dir.join("claude.exe");
+        }
+        Ok(info)
+    }
+
+    fn started(&self, pid: u32) -> std::io::Result<u64> {
+        SystemInspector.started(pid)
+    }
+}
 
 /// The core's write gate is one per process, and a run's stage waits for every write under it:
 /// every test here takes its turn, the one without a core too (its state writes go under it).
@@ -447,10 +473,13 @@ impl Fx {
             ids: self.ids.clone(),
             deliver_within: self.deliver_within.unwrap_or(base.deliver_within),
             test_parent_pid: None,
+            inspector: Arc::new(McpHere {
+                dir: self.env.root().join("mcp"),
+            }),
             trusted: TrustedDirs {
                 app_dirs: vec![ensure_built().dir.clone()],
+                mcp_dirs: vec![self.env.root().join("mcp")],
                 test_app: true,
-                ..base.trusted.clone()
             },
             backup_setup: self.drive.setup(&self.env),
             ..base
@@ -3434,6 +3463,11 @@ fn reconnectable_lists_each_repository_on_a_volume() {
     fx.stop();
 }
 
+/// A recovery sheet's password as a person might type it: in groups, in lower case.
+const SHEET: &str = "abcd efgh ijkl mnop qrst uvwx yz23 4567 abcd efgh ijkl mnop qrst";
+/// [`SHEET`] as restic takes it.
+const SHEET_RESTIC: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRST";
+
 /// The password from the sheet, typed with spaces in lower case, opens the repository: the
 /// destination is added with the volume's label, its marker's id and its repository, the
 /// password goes to its entry as restic takes it, and no log line holds it.
@@ -3443,15 +3477,14 @@ fn reconnect_adds_the_drive_with_the_sheets_password() {
     let mut fx = Fx::new();
     put_repository(&fx.drive.root2, "cccc3333", "2026-12-01T10:00:00Z");
     let mut cli = fx.cli();
-    let typed = "qwer tyui zxcv";
-    let done = reconnect(&mut cli, GUID2, "cccc3333", typed);
+    let done = reconnect(&mut cli, GUID2, "cccc3333", SHEET);
     assert_eq!(done["status"], "ok", "{done}");
     assert_eq!(done["label"], "RED", "{done}");
     assert_eq!(done["added"], true, "{done}");
     let id = done["destination"].as_str().unwrap().to_string();
     assert_eq!(
         fx.store.get(&entry(&id)).unwrap().unwrap().expose(),
-        "QWERTYUIZXCV"
+        SHEET_RESTIC
     );
     assert!(restic_calls(&fx.drive, "snapshots") >= 1);
     let mut app = fx.app();
@@ -3459,12 +3492,12 @@ fn reconnect_adds_the_drive_with_the_sheets_password() {
     let toml = std::fs::read_to_string(fx.env.env.suite_toml()).unwrap();
     assert!(toml.contains("marker = \"dst_9999eeee\""), "{toml}");
     assert!(toml.contains("repo_id = \"cccc3333\""), "{toml}");
-    assert!(!toml.contains("QWER"), "{toml}");
+    assert!(!toml.contains("ABCDEFGH"), "{toml}");
     let lines = logs.0.lock().unwrap().clone();
     assert!(
         !lines
             .iter()
-            .any(|l| l.contains("QWER") || l.contains("qwer")),
+            .any(|l| l.contains("ABCDEFGH") || l.contains("abcd efgh")),
         "the password was logged"
     );
     drop(app);
@@ -3495,7 +3528,7 @@ fn reconnect_with_a_wrong_password_leaves_nothing() {
     let mut before = Vec::new();
     files_under(&fx.drive.root2, &mut before);
     let mut cli = fx.cli();
-    let refused = reconnect(&mut cli, GUID2, "cccc3333", "WRONG");
+    let refused = reconnect(&mut cli, GUID2, "cccc3333", SHEET);
     assert_eq!(
         refused["error"]["code"], "backup.wrong_password",
         "{refused}"
@@ -3524,7 +3557,7 @@ fn reconnect_with_another_password_than_the_others_leaves_nothing() {
     let mut before = Vec::new();
     files_under(&fx.drive.root2, &mut before);
     let mut cli = fx.cli();
-    let refused = reconnect(&mut cli, GUID2, "cccc3333", "NOTTHESAMEPASSWORD");
+    let refused = reconnect(&mut cli, GUID2, "cccc3333", SHEET);
     assert_eq!(
         refused["error"]["code"], "backup.password_differs",
         "{refused}"
@@ -3577,6 +3610,311 @@ fn reconnect_while_a_drive_is_still_checked_leaves_nothing() {
     let mut app = fx.app();
     assert_eq!(destination_ids(&mut app), [id]);
     drop(app);
+    fx.stop();
+}
+
+/// A password without a recovery sheet's shape once its spaces are gone (52 characters of `A`
+/// to `Z` and `2` to `7`), empty or blank too, is `backup.wrong_password` before restic runs,
+/// and nothing is left.
+#[test] // spec: OPS-103, OPS-050
+fn reconnect_refuses_a_password_without_a_sheets_shape_before_restic_runs() {
+    let mut fx = Fx::new();
+    put_repository(&fx.drive.root2, "cccc3333", "2026-12-01T10:00:00Z");
+    let mut before = Vec::new();
+    files_under(&fx.drive.root2, &mut before);
+    let mut cli = fx.cli();
+    let one = SHEET.replacen('a', "1", 1);
+    let long = format!("{SHEET} a");
+    for typed in ["", "   ", "abcd efgh", one.as_str(), long.as_str()] {
+        let refused = reconnect(&mut cli, GUID2, "cccc3333", typed);
+        assert_eq!(
+            refused["error"]["code"], "backup.wrong_password",
+            "{typed:?}: {refused}"
+        );
+        assert_eq!(
+            refused["error"]["message"],
+            "That isn't a recovery sheet's password, which has 52 letters and digits in groups \
+             of four. Nothing was changed."
+        );
+    }
+    assert_eq!(restic_calls(&fx.drive, "snapshots"), 0);
+    drop(cli);
+    assert_nothing_left(&fx, &before, &[]);
+    fx.stop();
+}
+
+/// A password entry that can't be saved: `store.io`, and the new record is removed again, so
+/// nothing is left. A `suite.toml` that can't be written: the call fails before any entry is
+/// saved, and nothing is left either.
+#[test] // spec: OPS-103, OPS-050
+fn reconnect_that_cant_save_its_entry_or_record_leaves_nothing() {
+    let mut fx = Fx::new();
+    put_repository(&fx.drive.root2, "cccc3333", "2026-12-01T10:00:00Z");
+    let mut before = Vec::new();
+    files_under(&fx.drive.root2, &mut before);
+    let mut cli = fx.cli();
+    fx.store.refuse_set.store(true, Ordering::SeqCst);
+    let refused = reconnect(&mut cli, GUID2, "cccc3333", SHEET);
+    fx.store.refuse_set.store(false, Ordering::SeqCst);
+    assert_eq!(refused["error"]["code"], "store.io", "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("The backup password can't be saved in Credential Manager:"),
+        "{refused}"
+    );
+    assert_nothing_left(&fx, &before, &[]);
+
+    fx.toml_fails.store(true, Ordering::SeqCst);
+    let refused = reconnect(&mut cli, GUID2, "cccc3333", SHEET);
+    fx.toml_fails.store(false, Ordering::SeqCst);
+    assert_eq!(refused["status"], "error", "{refused}");
+    assert_eq!(refused["error"]["code"], "store.io", "{refused}");
+    drop(cli);
+    assert_nothing_left(&fx, &before, &[]);
+    fx.stop();
+}
+
+/// A destination here whose entry is gone is offered on its own drive; reconnecting it keeps
+/// its record (`added: false`) and gives its entry the password typed.
+#[test] // spec: OPS-103, OPS-050
+fn reconnect_of_a_destination_here_keeps_its_record_and_replaces_its_entry() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let blue = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let password = fx.store.get(&entry(&blue)).unwrap().unwrap();
+    fx.store.remove(&entry(&blue)).unwrap();
+    let toml = std::fs::read_to_string(fx.env.env.suite_toml()).unwrap();
+    let mut cli = fx.cli();
+    let found = reconnectable(&mut cli);
+    let drives = found["drives"].as_array().unwrap();
+    assert_eq!(drives.len(), 1, "{found}");
+    assert_eq!(drives[0]["volume_guid"], GUID, "{found}");
+    assert_eq!(drives[0]["repo_id"], REPO_ID, "{found}");
+    assert_eq!(drives[0]["label"], "BLUE", "{found}");
+    fx.store.saved.lock().unwrap().clear();
+    let typed = password.grouped().to_lowercase();
+    let done = reconnect(&mut cli, GUID, REPO_ID, &typed);
+    assert_eq!(done["status"], "ok", "{done}");
+    assert_eq!(done["destination"], blue.as_str(), "{done}");
+    assert_eq!(done["label"], "BLUE", "{done}");
+    assert_eq!(done["added"], false, "{done}");
+    assert_eq!(fx.store.get(&entry(&blue)).unwrap().unwrap(), password);
+    assert_eq!(*fx.store.saved.lock().unwrap(), [entry(&blue)]);
+    assert_eq!(
+        std::fs::read_to_string(fx.env.env.suite_toml()).unwrap(),
+        toml
+    );
+    assert_eq!(destination_ids(&mut app), std::slice::from_ref(&blue));
+    drop(cli);
+    drop(app);
+    fx.stop();
+}
+
+/// A drive that holds a destination here offers no other repository on it, as an add refuses
+/// that drive, and a reconnect of one is refused in the add's words. The destination's own
+/// repository is offered when its password's probe meets a lock (exit code 11), and that
+/// probe never runs `unlock`, so listing writes nothing.
+#[test] // spec: OPS-103, OPS-051
+fn a_drive_that_holds_a_destination_offers_only_its_own_repository() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    add_drive(&mut app);
+    put_repository(&fx.drive.root, "dddd4444", "2026-12-01T10:00:00Z");
+    let mut cli = fx.cli();
+    let found = reconnectable(&mut cli);
+    assert_eq!(found["drives"], json!([]), "{found}");
+    let refused = reconnect(&mut cli, GUID, "dddd4444", SHEET);
+    assert_eq!(refused["error"]["code"], "params.invalid", "{refused}");
+    assert_eq!(
+        refused["error"]["message"],
+        "volume_guid: that drive holds a backup destination already."
+    );
+
+    fx.drive.script(&[row(&["snapshots"], &[], 11)]);
+    let unlocks = restic_calls(&fx.drive, "unlock");
+    let found = reconnectable(&mut cli);
+    let drives = found["drives"].as_array().unwrap();
+    assert_eq!(drives.len(), 1, "{found}");
+    assert_eq!(drives[0]["repo_id"], REPO_ID, "{found}");
+    assert_eq!(
+        restic_calls(&fx.drive, "unlock"),
+        unlocks,
+        "listing unlocked"
+    );
+    drop(cli);
+    drop(app);
+    fx.stop();
+}
+
+/// A reconnect whose `snapshots` meets a stale lock (exit code 11) runs `unlock`, never with
+/// `--remove-all`, and tries once more.
+#[test] // spec: OPS-103, OPS-081
+fn reconnect_meets_a_stale_lock_unlocks_and_tries_once_more() {
+    let mut fx = Fx::new();
+    put_repository(&fx.drive.root2, "cccc3333", "2026-12-01T10:00:00Z");
+    let mut locked = row(&["snapshots"], &[], 11);
+    locked["times"] = json!(1);
+    fx.drive.script(&[locked]);
+    let mut cli = fx.cli();
+    let done = reconnect(&mut cli, GUID2, "cccc3333", SHEET);
+    assert_eq!(done["status"], "ok", "{done}");
+    assert_eq!(restic_calls(&fx.drive, "snapshots"), 2);
+    assert_eq!(restic_calls(&fx.drive, "unlock"), 1);
+    assert_eq!(restic_calls(&fx.drive, "--remove-all"), 0);
+    drop(cli);
+    fx.stop();
+}
+
+/// A reconnect holds the backup lock to its end, as a restore does: a run asked for while its
+/// restic runs is `backup.busy`. A core that drains meanwhile refuses a new reconnect call
+/// with `core.draining`, and the reconnect in flight still ends.
+#[test] // spec: OPS-103, ARCH-023
+fn reconnect_holds_the_backup_lock_and_a_draining_core_refuses_new_ones() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let blue = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let typed = fx.store.get(&entry(&blue)).unwrap().unwrap().grouped();
+    put_repository(&fx.drive.root2, "cccc3333", "2026-12-01T10:00:00Z");
+    let release = fx.env.root().join("release-snapshots");
+    let mut held = row(&["snapshots"], &["[]".to_string()], 0);
+    held["wait_for"] = json!(release.display().to_string());
+    fx.drive.script(&[held]);
+    let mut other = fx.cli();
+    let mut cli = fx.cli();
+    let reconnecting = std::thread::spawn(move || {
+        let done = reconnect(&mut cli, GUID2, "cccc3333", &typed);
+        (done, cli)
+    });
+    wait_until("the reconnect's restic runs", || {
+        restic_calls(&fx.drive, "snapshots") == 1
+    });
+    let run = app.tool("backup.run", json!({}), Some(&next_key()));
+    assert_eq!(run["error"]["code"], "backup.busy", "{run}");
+    let drain = app.call("core/drain", json!({}));
+    assert_eq!(drain["result"]["draining"], true, "{drain}");
+    let refused = other.call("backup/reconnectable", json!({}));
+    assert_eq!(
+        refused["result"]["error"]["code"], "core.draining",
+        "{refused}"
+    );
+    assert_eq!(
+        refused["result"]["error"]["message"],
+        "The core is shutting down, so this was not done. Call it again once a core runs."
+    );
+    write_file(&release, b"");
+    let (done, cli) = reconnecting.join().unwrap();
+    assert_eq!(done["status"], "ok", "{done}");
+    assert_eq!(done["added"], true, "{done}");
+    drop(cli);
+    drop(other);
+    drop(app);
+    fx.stop();
+}
+
+/// While a run is out both methods are `backup.busy` in the run's words; while the marks of
+/// the drives a stopped core left can't be read they are refused in the add's words.
+#[test] // spec: OPS-103, OPS-050
+fn reconnect_is_refused_while_a_run_is_out_or_the_marks_cant_be_read() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    add_drive(&mut app);
+    put_repository(&fx.drive.root2, "cccc3333", "2026-12-01T10:00:00Z");
+    let release = fx.env.root().join("release-backup");
+    let mut held = row(&["backup"], &[summary(FIRST, 100)], 0);
+    held["wait_for"] = json!(release.display().to_string());
+    held["times"] = json!(1);
+    fx.drive.script(&[held]);
+    let submitted = app.tool("backup.run", json!({}), Some(&next_key()));
+    assert_eq!(submitted["status"], "ok", "{submitted}");
+    let job = submitted["structured"]["job"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_until("the run's restic runs", || {
+        restic_calls(&fx.drive, "backup") == 1
+    });
+    let mut cli = fx.cli();
+    for refused in [
+        reconnectable(&mut cli),
+        reconnect(&mut cli, GUID2, "cccc3333", SHEET),
+    ] {
+        assert_eq!(refused["error"]["code"], "backup.busy", "{refused}");
+        assert_eq!(
+            refused["error"]["message"],
+            "A backup is already running. Wait for it to finish."
+        );
+    }
+    drop(cli);
+    write_file(&release, b"");
+    let waited = app.tool("job.wait", json!({"job_id": job, "timeout_s": 60}), None);
+    assert_eq!(
+        waited["structured"]["job"]["status"], "succeeded",
+        "{waited}"
+    );
+    drop(app);
+    fx.stop();
+
+    let fails = Arc::new(AtomicBool::new(true));
+    {
+        let fails = fails.clone();
+        fx.fp.on(
+            "backup.unseen_read",
+            Box::new(move || {
+                if fails.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test fails the read"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    fx.start();
+    let mut cli = fx.cli();
+    for refused in [
+        reconnectable(&mut cli),
+        reconnect(&mut cli, GUID2, "cccc3333", SHEET),
+    ] {
+        assert_eq!(checking_words(&refused), MARKS_UNREAD_WORDS);
+    }
+    drop(cli);
+    fx.stop();
+    fails.store(false, Ordering::SeqCst);
+}
+
+const MARKS_UNREAD_WORDS: &str = "LILITH couldn't read which backup drives it is still checking. \
+                                  Start LILITH again before adding a drive.";
+
+/// An `mcp` session is refused both methods with the terminal sentence, before anything is
+/// read.
+#[test] // spec: OPS-103, ARCH-031
+fn reconnect_methods_refuse_an_mcp_session() {
+    let mut fx = Fx::new();
+    put_repository(&fx.drive.root2, "cccc3333", "2026-12-01T10:00:00Z");
+    let mut agent = RawPipe::connect(&fx.env);
+    let hello =
+        agent.hello(json!({"workspace": fx.env.workspace_id(&fx.ws), "caller_kind": "mcp"}));
+    assert_eq!(hello["result"]["caller_kind"], "mcp", "{hello}");
+    for refused in [
+        reconnectable(&mut agent),
+        reconnect(&mut agent, GUID2, "cccc3333", SHEET),
+    ] {
+        assert_eq!(refused["error"]["code"], "caller.not_allowed", "{refused}");
+        assert_eq!(
+            refused["error"]["message"],
+            "lil backup reconnect asks for your recovery sheet's password, so it needs a \
+             terminal."
+        );
+    }
+    assert_eq!(restic_calls(&fx.drive, "snapshots"), 0);
+    drop(agent);
     fx.stop();
 }
 
@@ -3673,6 +4011,290 @@ fn the_doctor_checks_each_drive_and_the_newest_backup() {
     assert!(
         backup_lines(&fx).iter().all(|l| !l.2.contains(&root)),
         "a line names a path"
+    );
+    drop(app);
+    fx.stop();
+}
+
+/// A restic error message line, as the stand-in prints it.
+fn restic_failure(message: &str) -> String {
+    json!({"message_type": "error", "error": {"message": message}}).to_string()
+}
+
+/// The drive line of `workspace.doctor` for `id`.
+fn drive_line(fx: &Fx, id: &str) -> (String, String, String) {
+    let lines = backup_lines(fx);
+    lines
+        .into_iter()
+        .find(|l| l.0 == format!("backup.drive.{id}"))
+        .expect("the drive's line")
+}
+
+/// A failed check is the drive's problem, in the check's own words, and stays so after a later
+/// run whose second pass failed, while that run's step is `second pass`.
+#[test] // spec: OPS-103, OPS-081
+fn the_doctor_reports_a_failed_check_after_a_failed_second_pass_too() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let id = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let damaged = restic_failure("Fatal: pack 1 is damaged");
+    fx.drive
+        .script(&[row(&["check"], std::slice::from_ref(&damaged), 1)]);
+    run_backup(&mut app);
+    let (_, state, detail) = drive_line(&fx, &id);
+    assert_eq!(state, "problem", "{detail}");
+    assert!(
+        detail.starts_with("backup drive BLUE: its last check found a problem: ")
+            && detail.contains("pack 1 is damaged")
+            && detail.ends_with("; back up again to check it again"),
+        "{detail}"
+    );
+
+    fx.drive.script(&[
+        row(
+            &["backup", "--parent"],
+            &[restic_failure("Fatal: the second pass broke")],
+            1,
+        ),
+        row(&["check"], &[damaged], 1),
+    ]);
+    run_backup(&mut app);
+    let learned = {
+        let db = StateDb::open_read_only(
+            &fx.env.env.local_dir().join("state.db"),
+            StateScope::Suite,
+            Arc::new(|what: &str| panic!("fatal: {what}")),
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let learned = rt
+            .block_on(lil_core::backup::records::learned(&db, &id))
+            .unwrap();
+        db.close();
+        learned
+    };
+    assert_eq!(
+        learned.last_run.unwrap().failed_step,
+        Some(lil_core::backup::records::Step::SecondPass)
+    );
+    assert!(learned.check_failed);
+    let (_, state, again) = drive_line(&fx, &id);
+    assert_eq!(
+        (state.as_str(), again.as_str()),
+        ("problem", detail.as_str())
+    );
+    drop(app);
+    fx.stop();
+}
+
+/// Backups restic can't read for another reason than the password, a missing entry, and a
+/// drive whose marker isn't the one added each have their line.
+#[test] // spec: OPS-103, OPS-051
+fn the_doctor_reports_unreadable_backups_a_missing_entry_and_an_imposter() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let id = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let drive = format!("backup.drive.{id}");
+    fx.drive
+        .script(&[row(&["snapshots"], &[restic_failure("Fatal: it broke")], 1)]);
+    assert_eq!(
+        drive_line(&fx, &id),
+        line(
+            &drive,
+            "problem",
+            "backup drive BLUE: its backups can't be read: The backup tool failed: Fatal: it broke"
+        )
+    );
+    fx.drive.script(&[]);
+
+    let password = fx.store.get(&entry(&id)).unwrap().unwrap();
+    fx.store.remove(&entry(&id)).unwrap();
+    assert_eq!(
+        drive_line(&fx, &id),
+        line(
+            &drive,
+            "problem",
+            "backup drive BLUE: the password on this PC doesn't open its backups; run lil \
+             backup reconnect"
+        )
+    );
+    fx.store.set(&entry(&id), &password).unwrap();
+
+    write_file(
+        &fx.drive
+            .root
+            .join(BACKUPS_FOLDER)
+            .join(REPO_ID)
+            .join(MARKER_FILE),
+        json!({"id": "dst_77770000", "repo_id": REPO_ID, "created": "2026-12-01T10:00:00Z"})
+            .to_string()
+            .as_bytes(),
+    );
+    assert_eq!(
+        drive_line(&fx, &id),
+        line(
+            &drive,
+            "problem",
+            "backup drive BLUE: the drive that holds its backups isn't the one that was added, \
+             so nothing is written to it"
+        )
+    );
+    drop(app);
+    fx.stop();
+}
+
+/// Old backups a run couldn't remove are a warning; while a run is out the drive's backups
+/// aren't opened and its line is ok.
+#[test] // spec: OPS-103, OPS-081
+fn the_doctor_warns_of_old_backups_and_leaves_a_running_drive_unopened() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let id = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fx.drive.script(&[row(
+        &["forget"],
+        &[restic_failure("Fatal: forget broke")],
+        1,
+    )]);
+    run_backup(&mut app);
+    let (_, state, detail) = drive_line(&fx, &id);
+    assert_eq!(state, "warning", "{detail}");
+    assert!(
+        detail.starts_with("backup drive BLUE: old backups couldn't be removed: ")
+            && detail.contains("forget broke"),
+        "{detail}"
+    );
+
+    let release = fx.env.root().join("release-backup");
+    let mut held = row(&["backup"], &[summary(FIRST, 100)], 0);
+    held["wait_for"] = json!(release.display().to_string());
+    held["times"] = json!(1);
+    fx.drive.script(&[held]);
+    let backups = restic_calls(&fx.drive, "backup");
+    let submitted = app.tool("backup.run", json!({}), Some(&next_key()));
+    assert_eq!(submitted["status"], "ok", "{submitted}");
+    let job = submitted["structured"]["job"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_until("the run's restic runs", || {
+        restic_calls(&fx.drive, "backup") > backups
+    });
+    let snapshots = restic_calls(&fx.drive, "snapshots");
+    assert_eq!(
+        drive_line(&fx, &id),
+        line(
+            &format!("backup.drive.{id}"),
+            "ok",
+            "backup drive BLUE: connected; its backups aren't opened while a backup or a \
+             restore runs"
+        )
+    );
+    assert_eq!(restic_calls(&fx.drive, "snapshots"), snapshots);
+    write_file(&release, b"");
+    let waited = app.tool("job.wait", json!({"job_id": job, "timeout_s": 60}), None);
+    assert_eq!(
+        waited["structured"]["job"]["status"], "succeeded",
+        "{waited}"
+    );
+    drop(app);
+    fx.stop();
+}
+
+/// A drive a stopped core left that is still checked is a warning, its backups unopened.
+#[test] // spec: OPS-103, OPS-050
+fn the_doctor_warns_of_a_drive_still_checked() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    fx.drive.mounted.store(false, Ordering::SeqCst);
+    fx.start();
+    let mut app = fx.app();
+    assert_eq!(checking(&mut app), std::slice::from_ref(&id));
+    wait_until("the pass finds the drive away", || {
+        add_refused(&mut app, GUID2) == AWAY_BLUE
+    });
+    assert_eq!(
+        drive_line(&fx, &id),
+        line(
+            &format!("backup.drive.{id}"),
+            "warning",
+            "backup drive BLUE: LILITH is checking this drive's backups"
+        )
+    );
+    drop(app);
+    fx.stop();
+}
+
+/// Destinations that can't be read are one problem line with nothing after it; what a drive's
+/// runs learned that can't be read is the drive's problem and the age's, never "none yet".
+#[test] // spec: OPS-103
+fn the_doctor_reports_records_it_cant_read() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let id = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tool = line(
+        "backup.restic",
+        "ok",
+        "backup tool: restic 0.20.0, matching its pin",
+    );
+    let unread = Arc::new(AtomicBool::new(true));
+    {
+        let unread = unread.clone();
+        fx.fp.on(
+            "backup.learned_read",
+            Box::new(move || {
+                if unread.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test fails the read"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    assert_eq!(
+        backup_lines(&fx),
+        [
+            tool.clone(),
+            line(
+                &format!("backup.drive.{id}"),
+                "problem",
+                "backup drive BLUE: LILITH's record of its backups can't be read"
+            ),
+            line(
+                "backup.age",
+                "problem",
+                "last backup: LILITH's record of its backups can't be read"
+            ),
+        ]
+    );
+    unread.store(false, Ordering::SeqCst);
+
+    fx.env.suite_toml_set("[backup]\ndestinations = 5\n");
+    let lines = backup_lines(&fx);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0], tool);
+    assert_eq!(
+        (lines[1].0.as_str(), lines[1].1.as_str()),
+        ("backup.destinations", "problem")
+    );
+    assert!(
+        lines[1]
+            .2
+            .starts_with("backups: the backup drives can't be read: "),
+        "{lines:?}"
     );
     drop(app);
     fx.stop();

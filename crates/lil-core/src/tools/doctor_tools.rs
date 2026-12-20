@@ -130,8 +130,9 @@ const DOCTOR_DESCRIPTION: &str = "Check the session's workspace and repair what 
     network, cloud or ID-less volume, a missing folder watch, orphans, manifests that need \
     repair, missing files and missing Claude Code permission rules for the suite's tools in \
     .claude/settings.json. Last come the backup checks: restic against its pin, each backup \
-    drive and its backups, and the newest backup's age. With fix false nothing is changed. \
-    Running it twice changes nothing the second time.";
+    drive and its backups, and the newest backup's age. With fix false nothing is changed, \
+    except that opening a drive's backups may write restic's cache and, on a backup drive, \
+    restic's lock files. Running it twice changes nothing the second time.";
 
 /// The `ok` state.
 const OK: &str = "ok";

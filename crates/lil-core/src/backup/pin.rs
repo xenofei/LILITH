@@ -1,19 +1,24 @@
 //! The pinned backup tool (OPS-049; Appendix L "The pinned tool"): the pin compiled into the
 //! core from `tools/pins/restic.toml`, and the check every restic start makes against it.
 //!
-//! Before the core first starts restic in a process, [`check`] reads restic.exe's SHA-256 and
-//! compares it with the pin's `exe_sha256`; it reads it again only when the file's size or
-//! modification time changes (the hashes are kept per path, for the life of the process). A
-//! missing file, or one that doesn't match, is never run: the runner ends the call as a failure
-//! in [`MISSING`]'s or [`MISMATCH`]'s words ([`crate::backup::restic::Restic`]), and
-//! `lil doctor`'s `backup.restic` line uses the same check. [`check`] reads the file, so it runs
-//! on a blocking thread, as every restic call does.
+//! Before each restic start, [`hold`] opens restic.exe for reading with `FILE_SHARE_READ` only,
+//! so while its handle is held Windows refuses any write to the file, rename or delete, and
+//! compares the file's SHA-256, read through that handle, with the pin's `exe_sha256`. The
+//! runner keeps the handle until restic has started ([`crate::backup::restic::Restic`]), so the
+//! file that runs is the file that was checked. The hash is read again only when the size or
+//! modification time, read through the handle, changes (the hashes are kept per path, for the
+//! life of the process). A missing file, one that doesn't match, and one that can't be opened
+//! or read (another program may hold it) are never run: the runner ends the call as a failure
+//! in [`MISSING`]'s, [`MISMATCH`]'s or [`UNREADABLE`]'s words, and `lil doctor`'s
+//! `backup.restic` line uses the same check ([`check`]). Both read the file, so they run on a
+//! blocking thread, as every restic call does.
 //!
 //! On a test channel only, `LIL_TEST_RESTIC_PIN` replaces the expected hash, as
 //! `LIL_TEST_RESTIC_EXE` replaces the exe (`CoreConfig::for_env`), so a test core can pin the
 //! stand-in restic.
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -63,10 +68,15 @@ impl Pin {
         }
     }
 
-    /// The compiled pin's version expecting the file at `exe` as it is now (tests: the
-    /// stand-in restic). A file that can't be read expects nothing any file has.
-    pub fn of_file(exe: &Path) -> Pin {
-        Pin::expecting(&sha256_of(exe).unwrap_or_default())
+    /// Test support only, never called by the core: the compiled pin's version expecting the
+    /// file at `exe` as it is now (the stand-in restic). A file that can't be read expects
+    /// nothing any file has.
+    #[doc(hidden)]
+    pub fn for_tests_of_file(exe: &Path) -> Pin {
+        let hash = crate::store::fsops::open_read_denying_writes(exe)
+            .ok()
+            .and_then(|mut file| sha256_of(&mut file));
+        Pin::expecting(&hash.unwrap_or_default())
     }
 }
 
@@ -77,8 +87,11 @@ pub enum ExeState {
     Matches,
     /// There is no file there.
     Missing,
-    /// A file is there whose SHA-256 isn't the pin's, or that can't be read.
+    /// A file is there whose SHA-256 isn't the pin's.
     Mismatch,
+    /// Something is there that can't be opened or read: another program may hold the file, or
+    /// it is a folder.
+    Unreadable,
 }
 
 /// Why a restic start is refused for a missing exe, and `lil doctor`'s detail (Appendix L).
@@ -89,6 +102,10 @@ pub const MISSING: &str =
 /// (Appendix L).
 pub const MISMATCH: &str = "restic.exe doesn't match its pin, so it won't be run; reinstall LILITH";
 
+/// Why a restic start is refused for an exe that can't be opened or read, and `lil doctor`'s
+/// detail (Appendix L).
+pub const UNREADABLE: &str = "restic.exe can't be read, so it isn't run; another program may be holding it, so try again later";
+
 /// A file's hash, kept with the size and modification time it was read at.
 struct Hashed {
     len: u64,
@@ -98,15 +115,28 @@ struct Hashed {
 
 /// Whether the file at `exe` is the one `pin` names (module docs). Blocking.
 pub fn check(exe: &Path, pin: &Pin) -> ExeState {
+    match hold(exe, pin) {
+        Ok(_) => ExeState::Matches,
+        Err(state) => state,
+    }
+}
+
+/// The file at `exe`, opened so that nobody can write, rename or delete it while the handle is
+/// held, when it is the one `pin` names; else what it is instead, never
+/// [`ExeState::Matches`] (module docs). Blocking.
+pub fn hold(exe: &Path, pin: &Pin) -> Result<File, ExeState> {
     static HASHED: OnceLock<Mutex<HashMap<PathBuf, Hashed>>> = OnceLock::new();
     if exe.as_os_str().is_empty() {
-        return ExeState::Missing;
+        return Err(ExeState::Missing);
     }
-    let meta = match std::fs::metadata(lil_platform::fs::long_path(exe)) {
+    let mut file = match crate::store::fsops::open_read_denying_writes(exe) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ExeState::Missing),
+        Err(_) => return Err(ExeState::Unreadable),
+    };
+    let meta = match file.metadata() {
         Ok(meta) if meta.is_file() => meta,
-        Ok(_) => return ExeState::Mismatch,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ExeState::Missing,
-        Err(_) => return ExeState::Mismatch,
+        _ => return Err(ExeState::Unreadable),
     };
     let (len, modified) = (meta.len(), meta.modified().ok());
     let hashed = HASHED.get_or_init(Mutex::default);
@@ -119,8 +149,8 @@ pub fn check(exe: &Path, pin: &Pin) -> ExeState {
     let sha256 = match known {
         Some(sha256) => sha256,
         None => {
-            let Some(sha256) = sha256_of(exe) else {
-                return ExeState::Mismatch;
+            let Some(sha256) = sha256_of(&mut file) else {
+                return Err(ExeState::Unreadable);
             };
             hashed
                 .lock()
@@ -137,15 +167,14 @@ pub fn check(exe: &Path, pin: &Pin) -> ExeState {
         }
     };
     if sha256 == pin.exe_sha256 {
-        ExeState::Matches
+        Ok(file)
     } else {
-        ExeState::Mismatch
+        Err(ExeState::Mismatch)
     }
 }
 
-/// The SHA-256 of the file at `path`, lowercase hex.
-fn sha256_of(path: &Path) -> Option<String> {
-    let mut file = std::fs::File::open(lil_platform::fs::long_path(path)).ok()?;
+/// The SHA-256 of what `file` holds from where it is read now, lowercase hex.
+fn sha256_of(file: &mut File) -> Option<String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
     loop {
@@ -167,7 +196,7 @@ fn sha256_of(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::fsops::write_file_atomic;
+    use crate::store::fsops::{append_line_locked, remove_file, write_file_atomic};
 
     #[test] // spec: OPS-049
     fn the_compiled_pin_is_the_checked_in_one() {
@@ -185,12 +214,35 @@ mod tests {
         let exe = dir.path().join("restic.exe");
         assert_eq!(check(&exe, &Pin::compiled()), ExeState::Missing);
         write_file_atomic(&exe, b"one").unwrap();
-        let pin = Pin::of_file(&exe);
+        let pin = Pin::for_tests_of_file(&exe);
         assert_eq!(check(&exe, &pin), ExeState::Matches);
         assert_eq!(check(&exe, &Pin::compiled()), ExeState::Mismatch);
         // Another size: hashed again, and no longer the pinned file.
         write_file_atomic(&exe, b"other").unwrap();
         assert_eq!(check(&exe, &pin), ExeState::Mismatch);
-        assert_eq!(check(&exe, &Pin::of_file(&exe)), ExeState::Matches);
+        assert_eq!(
+            check(&exe, &Pin::for_tests_of_file(&exe)),
+            ExeState::Matches
+        );
+        // A folder can't be read as restic.exe.
+        assert_eq!(check(dir.path(), &pin), ExeState::Unreadable);
+    }
+
+    #[test] // spec: OPS-049
+    fn while_the_checked_handle_is_held_the_exe_cant_be_written_swapped_or_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("restic.exe");
+        write_file_atomic(&exe, b"pinned").unwrap();
+        let pin = Pin::for_tests_of_file(&exe);
+        let held = hold(&exe, &pin).expect("the pinned file");
+        // Another file renamed over it, a write into it and a delete are all refused.
+        assert!(write_file_atomic(&exe, b"swapped").is_err());
+        assert!(append_line_locked(&exe, "more").is_err());
+        assert!(remove_file(&exe).is_err());
+        // Another reader, as Windows is when it starts the exe, is let in.
+        assert_eq!(check(&exe, &pin), ExeState::Matches);
+        drop(held);
+        write_file_atomic(&exe, b"swapped").unwrap();
+        assert_eq!(check(&exe, &pin), ExeState::Mismatch);
     }
 }
