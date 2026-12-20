@@ -498,6 +498,55 @@ async fn purge_of_a_read_only_payload_succeeds() {
     assert!(!entry_dir(&ws, &record).exists());
 }
 
+/// The entry folders under `.trash` that have no `restore.json`: an entry left so is never
+/// listed again, so never purged.
+fn entries_without_record(ws: &Ws) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(days) = std::fs::read_dir(ws.file(".trash")) else {
+        return out;
+    };
+    for day in days {
+        for entry in std::fs::read_dir(day.unwrap().path()).unwrap() {
+            let dir = entry.unwrap().path();
+            if !dir.join("restore.json").exists() {
+                out.push(dir);
+            }
+        }
+    }
+    out
+}
+
+/// CORE-110: a payload file held past the retries makes the purge fail part-way; the entry's
+/// record survives (it is removed last, as the commit marker), so the entry is still listed and
+/// the next pass purges what is left. No entry is ever left without its record.
+#[tokio::test(start_paused = true)] // spec: CORE-110, ARCH-058
+async fn a_held_payload_file_keeps_the_record_until_a_later_purge() {
+    let ws = workspace();
+    write_file(&ws.file("notes/pile/a.txt"), b"a");
+    write_file(&ws.file("notes/pile/z.txt"), b"z");
+    let store = ws.store();
+    let record = store.trash(&p("notes/pile"), "test").await.unwrap();
+    let dir = entry_dir(&ws, &record);
+    let held = HandleHolder::hold(&dir.join("payload/pile/z.txt"), Share::None);
+
+    let failed = store.maintenance(ws.after_days(31)).await.unwrap();
+    assert!(failed.purged.is_empty(), "{failed:?}");
+    assert!(dir.join("restore.json").exists(), "the record went first");
+    assert_eq!(entries_without_record(&ws), Vec::<PathBuf>::new());
+    assert_eq!(
+        store.trash_list().await.unwrap(),
+        std::slice::from_ref(&record),
+        "the part-purged entry is still listed"
+    );
+
+    held.release();
+    let purged = store.maintenance(ws.now()).await.unwrap();
+    assert_eq!(purged.purged, std::slice::from_ref(&record.entry_id));
+    assert!(!dir.exists());
+    assert_eq!(entries_without_record(&ws), Vec::<PathBuf>::new());
+    assert!(store.trash_list().await.unwrap().is_empty());
+}
+
 /// Clears the read-only bit as an outside program would.
 #[allow(clippy::disallowed_methods)]
 fn clear_read_only(path: &Path) {
