@@ -337,6 +337,13 @@ impl Compiled {
         (second, cx.n)
     }
 
+    /// Rule 2 alone over `s`: the user-profile folder, in every form it matches, becomes
+    /// [`PROFILE`]; nothing else changes. What an engine's error line is put through before
+    /// its paths are left out (QA-109), so a profile folder with spaces in its name goes whole.
+    pub(crate) fn profile_text(&self, s: &str) -> String {
+        self.profile(s, &mut Cx::default())
+    }
+
     /// The decode-and-redact pass, again until nothing changes, at most [`MAX_PASSES`] times,
     /// so an encoding nested in another (each pass decodes one level) is redacted too.
     fn passes(&self, s: &str, cx: &mut Cx) -> String {

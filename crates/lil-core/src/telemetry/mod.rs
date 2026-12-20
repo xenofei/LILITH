@@ -1124,6 +1124,12 @@ impl Telemetry {
         })
     }
 
+    /// Why `telemetry.db` couldn't be opened, when the telemetry is kept in memory only (the
+    /// `telemetry_memory_only` detector, QA-109); `None` while it is on disk.
+    pub fn memory_only(&self) -> Option<String> {
+        self.inner.db.memory_only().map(str::to_string)
+    }
+
     /// Opens the GPU source again after repeated failures, with `opener`
     /// (`lil_platform::hw::nvml_gpu`).
     pub fn set_gpu_opener(&self, opener: GpuOpener) {

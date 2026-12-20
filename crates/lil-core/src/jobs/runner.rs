@@ -179,6 +179,8 @@ struct Info {
     /// The span it was submitted in, the tool call that queued it: each run's span links to
     /// it (QA-107, PDF-R5). `None` for a job this run of the core didn't queue.
     queued_by: Option<String>,
+    /// When it was queued (Unix seconds, its row's `created`), also by an earlier core run.
+    created_utc: i64,
 }
 
 /// Where a withdrawal of a job's pending prompt stands (CORE-160).
@@ -234,6 +236,11 @@ struct Active {
     slow: bool,
     /// Its run's event span, once it runs: what the periodic checks publish its events in.
     span: Option<Arc<event_span::Span>>,
+    /// When it last began to wait in the queue (Unix seconds): when it was queued, or when a
+    /// preemption or a withdrawal put it back ([`Shared::held_jobs`]).
+    waiting_since_utc: i64,
+    /// When the restart's hold of it began (Unix seconds): its row's `queue_paused` write.
+    restart_held_since_utc: Option<i64>,
 }
 
 #[derive(Default)]
@@ -245,6 +252,8 @@ struct LaneState {
     reasons: Vec<PauseReason>,
     /// The prompts the current pause withdrew from the engine.
     withdrawn: u32,
+    /// When its pause began (Unix seconds): its first reason set, while one is.
+    paused_since_utc: Option<i64>,
 }
 
 impl LaneState {
@@ -999,7 +1008,9 @@ impl Shared {
         // What was held is reported even when the recovery then failed: those jobs are queued,
         // and the recovery tried again skips them.
         if !held.is_empty() {
-            tracing::warn!(
+            // A job held past 10 minutes is the `job_held` detector's finding (QA-109); the
+            // restart hold's toast tells you now.
+            tracing::info!(
                 count = held.len(),
                 scope = %scope.key(),
                 "jobs of an earlier core run that never started are held; they run once you resume them"
@@ -1078,6 +1089,7 @@ impl Shared {
             windows: Arc::default(),
             wall: row.estimate.as_ref().and_then(|e| e.wall_s.clone()),
             queued_by: None,
+            created_utc: row.created_utc,
         };
         if !self.enqueue_held(info, row) {
             return Ok(false);
@@ -1139,6 +1151,7 @@ impl Shared {
             windows: Arc::default(),
             wall: row.estimate.as_ref().and_then(|e| e.wall_s.clone()),
             queued_by: None,
+            created_utc: row.created_utc,
         };
         self.enqueue(info, false, row.order_key)
     }
@@ -1300,6 +1313,7 @@ impl Shared {
                 windows: Arc::default(),
                 wall: estimate.and_then(|e| e.wall_s),
                 queued_by: event_span::current().map(|s| s.id().to_string()),
+                created_utc: now,
             });
         }
         // Each job's lock is held from its insert to its first announcement.
@@ -1448,6 +1462,8 @@ impl Shared {
     /// A new queue entry for `info`'s job, with its class place `order_key`.
     fn active(info: Info, order_key: i64) -> Active {
         Active {
+            waiting_since_utc: info.created_utc,
+            restart_held_since_utc: None,
             info,
             order_key,
             restart_held: false,
@@ -1516,6 +1532,13 @@ impl Shared {
         }
         let mut a = Shared::active(info, row.order_key);
         a.restart_held = true;
+        // Held since its row was written `queue_paused`: earlier, by an earlier core's
+        // pause, or now, by this hold (`Shared::hold`).
+        a.restart_held_since_utc = Some(if row.substatus == Some(Substatus::QueuePaused) {
+            row.updated_utc
+        } else {
+            self.now()
+        });
         a.held_shown = true;
         a.reasons_shown = vec![RESTART_REASON.to_string()];
         a.substatus = row.substatus;
@@ -2044,6 +2067,7 @@ impl Shared {
             }
             if let Some(a) = q.jobs.get_mut(info.id.as_str()) {
                 a.running = false;
+                a.waiting_since_utc = self.now();
                 a.head = true;
                 a.preempted = false;
                 a.engine_cancel_sent = false;
@@ -2066,7 +2090,7 @@ impl Shared {
             let mut q = self.queue();
             let cancelling = q.jobs.get(info.id.as_str()).is_some_and(|a| a.cancelling);
             if !cancelling {
-                Self::leave_lane_queued(&mut q, info);
+                Self::leave_lane_queued(&mut q, info, self.now());
                 self.tell_busy(&mut q);
             }
             cancelling
@@ -2079,13 +2103,14 @@ impl Shared {
     }
 
     /// [`Shared::requeue_withdrawn`]'s change to the queue: the job leaves its lane and waits.
-    fn leave_lane_queued(q: &mut Queue, info: &Info) {
+    fn leave_lane_queued(q: &mut Queue, info: &Info, now: i64) {
         let lane = info.spec.lane.index();
         if q.lanes[lane].running.as_deref() == Some(info.id.as_str()) {
             q.lanes[lane].running = None;
         }
         if let Some(a) = q.jobs.get_mut(info.id.as_str()) {
             a.running = false;
+            a.waiting_since_utc = now;
             a.withdrawal = Withdrawal::None;
             a.engine_cancel_sent = false;
             a.exec_start = None;
@@ -2830,6 +2855,34 @@ impl Shared {
     /// `lane`'s pause now.
     fn queue_state(&self, lane: Lane) -> QueueState {
         Self::lane_state(&self.queue(), lane)
+    }
+
+    /// The queued jobs a lane's pause or a restart holds now, each with when its hold began
+    /// ([`Jobs::held_jobs`]).
+    fn held_jobs(&self) -> Vec<(String, i64)> {
+        let q = self.queue();
+        let mut held: Vec<(String, i64)> = q
+            .jobs
+            .iter()
+            .filter_map(|(id, a)| {
+                let lane = &q.lanes[a.info.spec.lane.index()];
+                // Not queued (running, ending): no hold.
+                if a.hold_reasons(lane).is_empty() {
+                    return None;
+                }
+                let paused = (!lane.holding(a.info.spec.priority).is_empty())
+                    .then_some(lane.paused_since_utc)
+                    .flatten();
+                let restart = a.restart_held.then_some(a.restart_held_since_utc).flatten();
+                let began = match (paused, restart) {
+                    (Some(p), Some(r)) => p.min(r),
+                    (one, other) => one.or(other).unwrap_or(a.waiting_since_utc),
+                };
+                Some((id.clone(), began.max(a.waiting_since_utc)))
+            })
+            .collect();
+        held.sort();
+        held
     }
 
     /// `lane`'s pause in `q`.
@@ -4033,6 +4086,9 @@ impl Jobs {
             let mut q = s.queue();
             let li = lane.index();
             if !q.lanes[li].reasons.contains(&why) {
+                if q.lanes[li].reasons.is_empty() {
+                    q.lanes[li].paused_since_utc = Some(s.now());
+                }
                 q.lanes[li].reasons.push(why);
             }
             let Queue { jobs, lanes, .. } = &mut *q;
@@ -4076,6 +4132,7 @@ impl Jobs {
             q.lanes[li].reasons.retain(|r| *r != why);
             if q.lanes[li].reasons.is_empty() {
                 q.lanes[li].withdrawn = 0;
+                q.lanes[li].paused_since_utc = None;
             }
             if why == PauseReason::Manual {
                 Shared::release_held(&mut q, lane);
@@ -4108,6 +4165,16 @@ impl Jobs {
     /// `lane`'s pause now (Appendix G `QueueState`).
     pub fn queue_state(&self, lane: Lane) -> QueueState {
         self.shared.queue_state(lane)
+    }
+
+    /// The queued jobs held now by a lane's pause or a restart (`queue_paused`), in id order,
+    /// each with when its hold began (Unix seconds): the later of when it last began to wait
+    /// (queued, or put back by a preemption or a withdrawal) and when the hold began (the
+    /// lane's pause, or the restart hold's `queue_paused` write, kept in the row across a
+    /// restart). A job running is never held. What the `job_held` detector reads (QA-109); it
+    /// only reads the queue.
+    pub fn held_jobs(&self) -> Vec<(String, i64)> {
+        self.shared.held_jobs()
     }
 
     /// The jobs of batch `batch_id`, narrowly ([`super::BatchJob`]), by index, from whichever

@@ -868,10 +868,10 @@ impl DoctorResults for Diagnostics {
     }
 }
 
-/// Ends its span when dropped ([`Diagnostics::run_one`]).
-struct SpanGuard<'a> {
-    events: &'a EventBus,
-    span: Arc<Span>,
+/// Ends its span when dropped ([`Diagnostics::run_one`]; a detector's run too).
+pub(super) struct SpanGuard<'a> {
+    pub(super) events: &'a EventBus,
+    pub(super) span: Arc<Span>,
 }
 
 impl Drop for SpanGuard<'_> {

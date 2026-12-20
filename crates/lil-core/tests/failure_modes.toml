@@ -16,16 +16,18 @@
 #   and fault. A fault that needs a fail point and calls after the fence both is a fixture that
 #   arms its own fail point (`Fixture::fail_point`).
 # - The place's component is one of Appendix M's: engine, volume, workspace, process, qml, qt,
-#   check, cap, hardware, file. `{workspace}` in a place stands for the run's workspace id (`workspace:{workspace}`);
-#   no other `{...}` is accepted. `{volume}` (the workspace's volume GUID) comes with plan DF
-#   Task 15, which first reads one.
+#   check, cap, hardware, file. `{workspace}` in a place stands for the run's workspace id (`workspace:{workspace}`),
+#   `{volume}` for the GUID of its workspace's volume (`volume:{volume}`); no other `{...}` is
+#   accepted.
 # - The fail point's action is never `abort`: the harness has no step that starts the core again.
 # - A code Appendix M calls a call's outcome, never a finding of its own, has no row.
 # - Each run: the fixture workspace is copied and registered; a fixture's `before_start(env,
 #   workspace)` plants its fault; the core starts (with the fail point armed); a session opens
 #   the workspace and waits for the watcher fence; a fixture's optional `after_fence(env,
-#   workspace, pipe)` makes the calls that meet the fault (a `thumbs.request`, a pick); then
-#   the findings are read.
+#   workspace, pipe)` makes the calls that meet the fault (a `thumbs.request`, a pick); then,
+#   once every detector of the core's registry has run after those calls (the detectors run
+#   every 200 ms in each run), the findings are read.
+# - Every detector of the registry has a row naming it (`detector`), with its code.
 #
 # Every background code (`codes_meta`'s `background`) has a row, or is named in the
 # `failure-mode` row of `dev/diagnostics-allow.toml` with the task that adds its row. The
@@ -98,3 +100,33 @@ fixture = "thumbs_cache_blocked"
 code = "core.record_failed"
 place = "process:lil-core"
 fixture = "usage_log_blocked"
+
+[[mode]]
+code = "disk.filling"
+place = "volume:{volume}"
+fixture = "volume_nearly_full"
+detector = "disk_filling"
+
+[[mode]]
+code = "job.held"
+place = "process:lil-core"
+fixture = "job_held_by_a_pause"
+detector = "job_held"
+
+[[mode]]
+code = "engine.exited"
+place = "engine:comfyui"
+fixture = "owned_engine_exits"
+detector = "engine_exited"
+
+[[mode]]
+code = "telemetry.memory_only"
+place = "process:lil-core"
+fixture = "telemetry_db_held"
+detector = "telemetry_memory_only"
+
+[[mode]]
+code = "log.capped"
+place = "process:lil-image"
+fixture = "log_capped_today"
+detector = "log_capped"

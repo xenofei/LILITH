@@ -418,6 +418,9 @@ pub(crate) fn is_closed_error(e: &rusqlite::Error) -> bool {
 pub(crate) struct Db {
     /// The one connection; `None` once closed.
     conn: Mutex<Option<Connection>>,
+    /// Why the file couldn't be had, when the database is in memory only (QA-109: the
+    /// `telemetry_memory_only` detector reads it).
+    memory_only: Option<String>,
 }
 
 /// [`Db`]'s connection, locked and open.
@@ -605,16 +608,28 @@ impl Db {
     /// Opens (or sets aside and recreates) the database at `path` (module docs). Never fails:
     /// a database that can't be had on disk is an in-memory one.
     /// A database set aside is reported at `diagnostics`.
+    /// A database in memory says why ([`Db::memory_only`]); the `telemetry_memory_only`
+    /// detector reports it (QA-109).
     pub(crate) fn open(path: &Path, now_utc_secs: i64, diagnostics: &DiagnosticsSink) -> Db {
-        let conn = open_file(path, now_utc_secs, LAYOUT, diagnostics).unwrap_or_else(|why| {
-            tracing::error!(path = %path.display(), why, "telemetry.db can't be opened; the telemetry is kept in memory only");
-            let conn = Connection::open_in_memory().expect("SQLite opens in memory");
-            create(&conn, LAYOUT).expect("the schema creates in memory");
-            conn
-        });
+        let (conn, memory_only) = match open_file(path, now_utc_secs, LAYOUT, diagnostics) {
+            Ok(conn) => (conn, None),
+            Err(why) => {
+                // The detector's finding is the record; the log says it too.
+                tracing::info!(path = %path.display(), why, "telemetry.db can't be opened; the telemetry is kept in memory only");
+                let conn = Connection::open_in_memory().expect("SQLite opens in memory");
+                create(&conn, LAYOUT).expect("the schema creates in memory");
+                (conn, Some(why))
+            }
+        };
         Db {
             conn: Mutex::new(Some(conn)),
+            memory_only,
         }
+    }
+
+    /// Why the file couldn't be had, when the database is in memory only.
+    pub(crate) fn memory_only(&self) -> Option<&str> {
+        self.memory_only.as_deref()
     }
 
     /// The connection, locked; an error once [`Db::close`] has run.

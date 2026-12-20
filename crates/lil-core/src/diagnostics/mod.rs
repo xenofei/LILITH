@@ -55,6 +55,9 @@
 //! - **The checks** ([`checks`], QA-108, PDF-R10): the named diagnostics checks, run on request
 //!   (`diagnostics.check_run`) and by themselves at start and when the core is quiet; each
 //!   failing one opens its finding at `check:<id>`, and the same check passing verifies it.
+//! - **The detectors** ([`detectors`], QA-109): the core's named detectors, each run by itself
+//!   every minute inside an `internal` span; each fault opens its finding through the reporting
+//!   route, and each healthy run passes through it. They only read: none calls a tool.
 //! - **Recent errors** ([`recent`]): the dispatcher tells [`Diagnostics::record_error`] of
 //!   every error outcome of a `tools/call` (through `tools`' `ErrorSink`, so `tools` names no
 //!   type of this module); each is written to the store's `errors` table, `diagnostics.recent`
@@ -90,6 +93,7 @@
 
 pub mod bundle;
 pub mod checks;
+pub mod detectors;
 pub mod envrecord;
 pub mod findings;
 pub mod fixes;
@@ -118,6 +122,7 @@ pub use bundle::{BundleResult, LOG_TAIL_BYTES};
 pub use checks::{
     Check, CheckInfo, CheckRan, CheckResult, CheckRun, CheckSources, CheckState, Runs, Severity,
 };
+pub use detectors::{Detector, DetectorBeat, DetectorSources};
 pub use findings::{
     Detail, Finding, GOOD_RUNS, Listed, MAX_LISTED, MAX_SHOWN_OCCURRENCES, OCCURRENCE_WINDOW,
     Occurrence, Refused, State, finding_id, finding_key,
@@ -231,6 +236,8 @@ pub struct Diagnostics {
     timer: Arc<Timer>,
     /// The checks, their last runs and their one-at-a-time lock ([`checks`]).
     checks: checks::CheckBook,
+    /// The detectors, their heartbeats and what they remember between runs ([`detectors`]).
+    detectors: detectors::DetectorBook,
     /// The fixes, their runs and the confirmations they wait on ([`fixes`]).
     fixes: fixes::FixBook,
     /// The environment records and the open runs ([`envrecord`]).
@@ -333,7 +340,9 @@ impl Diagnostics {
         let findings = Findings::load(store.findings(), store.finding_keys());
         let claimed = Mutex::new(findings.claimed());
         let findings = Mutex::new(findings);
-        let checks = checks::CheckBook::new(store.heartbeats());
+        let heartbeats = store.heartbeats();
+        let detectors = detectors::DetectorBook::new(heartbeats.clone());
+        let checks = checks::CheckBook::new(heartbeats);
         let fixes = fixes::FixBook::new(store.fix_runs());
         let diagnostics = Arc::new(Diagnostics {
             env,
@@ -347,6 +356,7 @@ impl Diagnostics {
             claimed,
             timer: Arc::new(Timer::default()),
             checks,
+            detectors,
             fixes,
             envs: envrecord::EnvBook::default(),
             toasts: notify::Toasts::default(),
@@ -762,7 +772,11 @@ impl Reporter for Diagnostics {
     }
 
     /// A module's `passed` (QA-114). Which it is comes from the code's diagnostics metadata
-    /// (`codes_meta`), as no registry names yet the codes a detector or an alert's clear tests:
+    /// (`codes_meta`) and the detector registry ([`detectors::raises`]):
+    /// - a code a detector raises is verified only by that detector's healthy run, at once and
+    ///   with or without a claim ([`detectors`], as a check's pass is): any other pass of it
+    ///   does nothing, also when the code is a background one (`engine.exited`, `log.capped`,
+    ///   `telemetry.memory_only`);
     /// - a background failure (`background`, QA-106) is a module's own operation that failed,
     ///   so its pass is a good run of that operation ([`Findings::good_run`]): it counts only
     ///   for a claimed finding whose claim holds `op`'s key, verified once each key its claim
@@ -770,11 +784,6 @@ impl Reporter for Diagnostics {
     /// - any other code is reported only by something that tests its condition again, an
     ///   alert's clear (`cap.alert`, `hardware.alert`) or a check (`check.<id>`), so its pass
     ///   verifies at once ([`Findings::pass`]).
-    ///
-    /// No detector exists yet (plan DF Task 15). Three of their codes are background ones
-    /// (`engine.exited`, `log.capped`, `telemetry.memory_only`): a detector's pass of one must go
-    /// to [`Findings::pass`] directly, as a check's does, or this rule must learn the detector
-    /// registry.
     ///
     /// Every site that reports a background code passes it with the same operation each time
     /// that operation succeeds (Appendix M), so the pass is cheap when its operation's key isn't
@@ -806,6 +815,10 @@ impl Diagnostics {
             if lock(&self.claimed).is_empty() {
                 return;
             }
+            // Its detector's healthy run alone verifies it (`Reporter::pass`).
+            if detectors::raises(code.code) {
+                return;
+            }
             // The place and its entry are made before the claimed findings' lock is taken
             // again, so a pass holds that lock only to look.
             let place = Place::new(component, subject);
@@ -822,7 +835,7 @@ impl Diagnostics {
                 key
             };
             self.change(|f, now_ms, fx| f.good_run(code.code, &place, &key, settled, now_ms, fx));
-        } else {
+        } else if !detectors::raises(code.code) {
             let place = Place::new(component, subject);
             self.change(|f, now_ms, fx| f.pass(code.code, &place, now_ms, fx));
         }

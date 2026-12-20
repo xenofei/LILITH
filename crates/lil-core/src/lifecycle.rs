@@ -229,6 +229,8 @@ struct Shared {
 struct Inner {
     connections: usize,
     in_flight: usize,
+    /// Every call admitted so far ([`Lifecycle::calls_started`]).
+    calls: u64,
     blockers: Vec<Arc<dyn IdleBlocker>>,
     steps: Vec<Arc<dyn ShutdownStep>>,
     /// Monotonic time the current idle period began; `None` while busy.
@@ -280,6 +282,7 @@ impl Lifecycle {
                 inner: Mutex::new(Inner {
                     connections: 0,
                     in_flight: 0,
+                    calls: 0,
                     blockers: Vec::new(),
                     steps: Vec::new(),
                     idle_since: Some(now),
@@ -333,6 +336,7 @@ impl Lifecycle {
     pub(crate) fn call_started(&self) -> CallGuard {
         let mut inner = self.shared.lock();
         inner.in_flight += 1;
+        inner.calls += 1;
         inner.idle_since = None;
         inner.quiet_since = None;
         CallGuard {
@@ -349,6 +353,7 @@ impl Lifecycle {
             return None;
         }
         inner.in_flight += 1;
+        inner.calls += 1;
         inner.idle_since = None;
         inner.quiet_since = None;
         Some(CallGuard {
@@ -498,6 +503,12 @@ impl Lifecycle {
     /// Calls in flight.
     pub fn in_flight(&self) -> usize {
         self.shared.lock().in_flight
+    }
+
+    /// Every call (a tool call, an app's method) admitted since the core started: a test that
+    /// nothing calls a tool meanwhile (the detectors, QA-109) reads it before and after.
+    pub fn calls_started(&self) -> u64 {
+        self.shared.lock().calls
     }
 
     /// Waits for a drain to begin, waits for running work as its reason allows (module docs),

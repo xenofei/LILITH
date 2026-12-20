@@ -44,6 +44,16 @@ pub const ENV_TEST_THUMB_SLOW_MS: &str = "LIL_TEST_THUMB_SLOW_MS";
 /// (CORE-179; plan 4b's test override).
 pub const ENV_TEST_INBOX_STABLE_MS: &str = "LIL_TEST_INBOX_STABLE_MS";
 
+/// Test channels only: the detectors run by themselves this often, in milliseconds (QA-109;
+/// plan DF's test override). Unset, a test channel's detectors run only when a test asks.
+pub const ENV_TEST_DETECTORS_EVERY_MS: &str = "LIL_TEST_DETECTORS_EVERY_MS";
+/// Test channels only: every volume the `disk_filling` detector reads has this many bytes free
+/// (QA-109; plan DF's test override), so a test can force a disk that is nearly full.
+pub const ENV_TEST_VOLUME_FREE: &str = "LIL_TEST_VOLUME_FREE";
+/// Test channels only: the `job_held` detector's time in seconds instead of 10 minutes (QA-109;
+/// plan DF's test override).
+pub const ENV_TEST_JOB_HELD_SECS: &str = "LIL_TEST_JOB_HELD_SECS";
+
 /// The plan-3 test knobs, all `None` off a test channel.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct TestKnobs {
@@ -63,6 +73,12 @@ struct TestKnobs {
     inbox_stable: Option<Duration>,
     /// `LIL_TEST_GIT_VERSIONS`; an empty value is `None`.
     git_versions: Option<String>,
+    /// `LIL_TEST_DETECTORS_EVERY_MS`; a value that does not parse, or 0, is `None`.
+    detectors_every: Option<Duration>,
+    /// `LIL_TEST_VOLUME_FREE`; a value that does not parse is `None`.
+    volume_free: Option<u64>,
+    /// `LIL_TEST_JOB_HELD_SECS`; a value that does not parse is `None`.
+    job_held_after: Option<Duration>,
 }
 
 fn test_knobs(channel: &Channel, var: &dyn Fn(&str) -> Option<String>) -> TestKnobs {
@@ -92,6 +108,14 @@ fn test_knobs(channel: &Channel, var: &dyn Fn(&str) -> Option<String>) -> TestKn
             .filter(|ms| *ms > 0)
             .map(Duration::from_millis),
         git_versions: var(ENV_TEST_GIT_VERSIONS).filter(|v| !v.trim().is_empty()),
+        detectors_every: var(ENV_TEST_DETECTORS_EVERY_MS)
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|ms| *ms > 0)
+            .map(Duration::from_millis),
+        volume_free: var(ENV_TEST_VOLUME_FREE).and_then(|v| v.trim().parse().ok()),
+        job_held_after: var(ENV_TEST_JOB_HELD_SECS)
+            .and_then(|v| v.trim().parse().ok())
+            .map(Duration::from_secs),
     }
 }
 
@@ -206,6 +230,17 @@ pub struct CoreConfig {
     /// `diagnostics::checks::run_by_themselves`): [`CHECKS_EVERY`] on stable and dev; `None` on
     /// a test channel, where a check runs only when asked, unless an in-process test sets it.
     pub checks_every: Option<Duration>,
+    /// A test's period for the detectors (QA-109; `diagnostics::detectors::run_by_themselves`),
+    /// `LIL_TEST_DETECTORS_EVERY_MS` on a test channel: they then run by themselves this often.
+    /// `None`: on stable and dev they run at their own interval
+    /// (`diagnostics::detectors::DETECTOR_INTERVAL`); on a test channel only when a test asks.
+    pub detectors_every: Option<Duration>,
+    /// Test channels only (`LIL_TEST_VOLUME_FREE`): the bytes free the `disk_filling` detector
+    /// reads for every volume instead of the real figure, else `None`.
+    pub volume_free: Option<u64>,
+    /// Test channels only (`LIL_TEST_JOB_HELD_SECS`): the `job_held` detector's time instead of
+    /// its 10 minutes, else `None`.
+    pub job_held_after: Option<Duration>,
     /// Test channels only: the core exits 0 once this process is gone.
     pub test_parent_pid: Option<u32>,
     /// The fail points `LIL_TEST_FAILPOINTS` arms (test channels of non-stable builds only;
@@ -287,6 +322,9 @@ impl CoreConfig {
             test_tools,
             git_versions: knobs.git_versions,
             checks_every: (!test_tools).then_some(CHECKS_EVERY),
+            detectors_every: knobs.detectors_every,
+            volume_free: knobs.volume_free,
+            job_held_after: knobs.job_held_after,
             test_parent_pid: overrides.parent_pid,
             failpoints,
             probe: Arc::new(SystemProbe),
@@ -378,8 +416,9 @@ mod tests {
 
     /// `LIL_TEST_FAKE_HW`, `LIL_TEST_CONFIRM_LIFETIME_SECS`, `LIL_TEST_FAKE_SOCKETS`,
     /// `LIL_TEST_STALL_SECS`, `LIL_TEST_DESKTOP_POLL_MS`, `LIL_TEST_THUMB_SLOW_MS`,
-    /// `LIL_TEST_INBOX_STABLE_MS` and `LIL_TEST_GIT_VERSIONS` count on
-    /// test channels only; a lifetime that does not parse is ignored.
+    /// `LIL_TEST_INBOX_STABLE_MS`, `LIL_TEST_GIT_VERSIONS`, `LIL_TEST_DETECTORS_EVERY_MS`,
+    /// `LIL_TEST_VOLUME_FREE` and `LIL_TEST_JOB_HELD_SECS` count on test channels only; a
+    /// lifetime that does not parse is ignored.
     #[test] // spec: QA-066, CORE-115
     fn test_knobs_are_read_on_test_channels_only() {
         let set = |name: &str| match name {
@@ -391,6 +430,9 @@ mod tests {
             ENV_TEST_THUMB_SLOW_MS => Some("2000".to_string()),
             ENV_TEST_INBOX_STABLE_MS => Some("300".to_string()),
             ENV_TEST_GIT_VERSIONS => Some("2.37.1|missing".to_string()),
+            ENV_TEST_DETECTORS_EVERY_MS => Some("200".to_string()),
+            ENV_TEST_VOLUME_FREE => Some("1000".to_string()),
+            ENV_TEST_JOB_HELD_SECS => Some("1".to_string()),
             _ => None,
         };
         let test = Channel::Test("ab12cd34".into());
@@ -405,6 +447,9 @@ mod tests {
                 thumb_slow: Some(Duration::from_millis(2000)),
                 inbox_stable: Some(Duration::from_millis(300)),
                 git_versions: Some("2.37.1|missing".to_string()),
+                detectors_every: Some(Duration::from_millis(200)),
+                volume_free: Some(1000),
+                job_held_after: Some(Duration::from_secs(1)),
             }
         );
         let unparsable =

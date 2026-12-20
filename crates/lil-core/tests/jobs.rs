@@ -5542,3 +5542,107 @@ fn sum_part_adds_p50s_and_never_p90s() {
     assert_eq!(with_gap.total, Spread::new(30.0, 35.0));
     assert_eq!((with_gap.of, with_gap.not_estimated), (3, 1));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Held time (QA-109's `job_held`).
+// ---------------------------------------------------------------------------------------------
+
+/// Unix seconds of `fx`'s clock.
+fn unix_now(fx: &Fx) -> i64 {
+    let since = fx.clock.utc_now().duration_since(std::time::UNIX_EPOCH);
+    i64::try_from(since.unwrap().as_secs()).unwrap()
+}
+
+/// [`Jobs::held_jobs`] once `f` holds of it (yielding meanwhile, no timer).
+async fn until_held(
+    jobs: &Jobs,
+    f: impl Fn(&BTreeMap<String, i64>) -> bool,
+) -> BTreeMap<String, i64> {
+    for _ in 0..10_000 {
+        let held: BTreeMap<String, i64> = jobs.held_jobs().into_iter().collect();
+        if f(&held) {
+            return held;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("held_jobs never got there: {:?}", jobs.held_jobs());
+}
+
+/// A held job counts from when its hold began, not from when it was queued: a lane's pause
+/// from the pause's start (a job that waited 15 minutes first doesn't count them); a running job
+/// is never held; a job preempted while the lane is paused from when it was put back.
+#[tokio::test(start_paused = true)] // spec: QA-109, CORE-125, CORE-160
+async fn a_held_job_counts_from_the_pause_or_its_requeue() {
+    let fx = Fx::suite().await;
+    fx.jobs.set_preempt_agent_batches(true);
+    let mut engine_job = gated(Lane::GpuHeavy, Priority::Agent, "batch");
+    engine_job.engine = Some(EngineKind::ComfyUi);
+    let batch = fx.submit(engine_job).await;
+    fx.handler.until_started(&batch.job_id).await;
+    let waiting = fx
+        .submit(gated(Lane::GpuHeavy, Priority::Agent, "waiting"))
+        .await;
+    assert!(fx.jobs.held_jobs().is_empty());
+
+    fx.clock.advance(Duration::from_secs(15 * 60));
+    fx.jobs.pause(Lane::GpuHeavy, PauseReason::Manual).await;
+    let paused = unix_now(&fx);
+    // The running batch isn't held; the waiting job counts from the pause.
+    assert_eq!(fx.jobs.held_jobs(), vec![(waiting.job_id.clone(), paused)]);
+
+    // Preempted while the lane is paused: held from when it is back in the queue.
+    fx.clock.advance(Duration::from_secs(5 * 60));
+    let requeued = unix_now(&fx);
+    let urgent = fx
+        .submit(gated(Lane::GpuHeavy, Priority::Interactive, "urgent"))
+        .await;
+    let held = until_held(&fx.jobs, |h| h.contains_key(&batch.job_id)).await;
+    let want: BTreeMap<String, i64> = [
+        (batch.job_id.clone(), requeued),
+        (waiting.job_id.clone(), paused),
+        (urgent.job_id.clone(), requeued),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(held, want);
+
+    fx.jobs.resume(Lane::GpuHeavy, PauseReason::Manual).await;
+    for gate in ["urgent", "batch", "waiting"] {
+        fx.handler.open(gate);
+    }
+    for job in [&urgent, &batch, &waiting] {
+        fx.finished(&job.job_id).await;
+    }
+    fx.shutdown().await;
+}
+
+/// A restart's hold counts from the row's `queue_paused` write: from the restart for a job that
+/// was waiting (queued 15 minutes before), from the earlier pause's write for one already held.
+#[tokio::test(start_paused = true)] // spec: QA-109, ARCH-022, CORE-160
+async fn a_restart_hold_counts_from_its_queue_paused_write() {
+    let fx = Fx::suite().await;
+    running_gate(&fx, Lane::Cpu, "never").await;
+    let waiting = fx.submit(spec(Lane::Cpu, Priority::Agent, json!({}))).await;
+    running_gate(&fx, Lane::GpuHeavy, "never").await;
+    let held_before = fx
+        .submit(spec(Lane::GpuHeavy, Priority::Agent, json!({})))
+        .await;
+    fx.clock.advance(Duration::from_secs(5 * 60));
+    fx.jobs.pause(Lane::GpuHeavy, PauseReason::Manual).await;
+    until_substatus(&fx, &held_before.job_id, "queue_paused").await;
+    let paused = unix_now(&fx);
+    assert_eq!(fx.row(&held_before.job_id).await.updated_utc, paused);
+
+    fx.clock.advance(Duration::from_secs(10 * 60));
+    let (restarted, _, _) = restart(&fx).await;
+    let restart_at = unix_now(&fx);
+    let held: BTreeMap<String, i64> = restarted.held_jobs().into_iter().collect();
+    let want: BTreeMap<String, i64> = [
+        (waiting.job_id.clone(), restart_at),
+        (held_before.job_id.clone(), paused),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(held, want);
+    fx.shutdown().await;
+}

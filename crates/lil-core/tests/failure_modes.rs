@@ -6,13 +6,19 @@
 //! the `failure-mode` row of the allow list (`dev/diagnostics-allow.toml`, PDF-R3), whose count
 //! and reason name exactly the background codes without one.
 //!
-//! Every detector having a row is the test `every_detector_has_a_mode`, which plan DF Task 15
-//! adds with the detector registry it reads.
+//! Every detector of the core's registry (`diagnostics::detectors::registry`) has a row naming it,
+//! with its code (`every_detector_has_a_mode`). Each run turns the detectors on
+//! (`LIL_TEST_DETECTORS_EVERY_MS`), and the findings are read only once every detector has run
+//! after the fixture's calls (its heartbeat in `diagnostics.db`), so a healthy run proves each
+//! detector found nothing too.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use lil_core::config::{ENV_TEST_DETECTORS_EVERY_MS, ENV_TEST_JOB_HELD_SECS, ENV_TEST_VOLUME_FREE};
+use lil_core::diagnostics::STORE_FILE;
+use lil_core::diagnostics::detectors::registry;
 use lil_core::store::failpoints::{self, FailPoints};
 use lil_core::store::fsops;
 use lil_protocol::{codes, codes_meta};
@@ -49,10 +55,12 @@ const COMPONENTS: &[&str] = &[
 /// `workspace:{workspace}`.
 const WORKSPACE_TOKEN: &str = "{workspace}";
 
-/// The place token for the workspace's volume GUID. Refused for now: nothing in the suite reads
-/// a volume GUID yet (`lil_platform::fs::volume_info` holds no id). Plan DF Task 15, whose
-/// `disk_filling` places its findings at `volume:<volume GUID>`, adds the read and allows it.
+/// The place token for the GUID of the run's workspace's volume
+/// (`lil_platform::volume::volume_guid`), as `volume:{volume}`.
 const VOLUME_TOKEN: &str = "{volume}";
+
+/// How often the detectors run in each run's core.
+const DETECTORS_EVERY_MS: &str = "200";
 
 /// One row of the table: a fault and the finding it opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +97,8 @@ struct Fixture {
     /// One fail point, `<name>=<action>`, armed for the core's start, for a fault that needs a
     /// fail point and calls after the fence both (a table row has one or the other).
     fail_point: Option<&'static str>,
+    /// Test-channel variables the core starts with (a detector's test override).
+    knobs: &'static [(&'static str, &'static str)],
 }
 
 /// The fixtures a row may name.
@@ -98,60 +108,105 @@ const FIXTURES: &[Fixture] = &[
         before_start: malformed_workspace_id,
         after_fence: None,
         fail_point: None,
+        knobs: &[],
     },
     Fixture {
         name: "pick_log_blocked",
         before_start: pick_log_blocked,
         after_fence: Some(mark_a_take),
         fail_point: None,
+        knobs: &[],
     },
     Fixture {
         name: "sealed_file_changed",
         before_start: sealed_file_changed,
         after_fence: Some(trash_and_restore_the_asset),
         fail_point: None,
+        knobs: &[],
     },
     Fixture {
         name: "keep_awake_refused",
         before_start: nothing_before_start,
         after_fence: Some(run_a_job_with_keep_awake_refused),
         fail_point: None,
+        knobs: &[],
     },
     Fixture {
         name: "index_damaged",
         before_start: index_damaged,
         after_fence: None,
         fail_point: None,
+        knobs: &[],
     },
     Fixture {
         name: "rescan_after_git_fails",
         before_start: nothing_before_start,
         after_fence: Some(git_takes_and_drops_its_lock),
         fail_point: Some("watch.before_rescan=io"),
+        knobs: &[],
     },
     Fixture {
         name: "inbox_output_is_a_file",
         before_start: comfyui_output_is_a_file,
         after_fence: Some(start_comfyui),
         fail_point: None,
+        knobs: &[],
     },
     Fixture {
         name: "call_pending_at_a_crash",
         before_start: call_pending_at_a_crash,
         after_fence: None,
         fail_point: None,
+        knobs: &[],
     },
     Fixture {
         name: "thumbs_cache_blocked",
         before_start: thumbs_cache_blocked,
         after_fence: Some(request_a_preview),
         fail_point: None,
+        knobs: &[],
     },
     Fixture {
         name: "usage_log_blocked",
         before_start: usage_log_blocked,
         after_fence: Some(meter_a_paid_call),
         fail_point: None,
+        knobs: &[],
+    },
+    Fixture {
+        name: "volume_nearly_full",
+        before_start: nothing_before_start,
+        after_fence: Some(wait_for_a_detector),
+        fail_point: None,
+        knobs: &[(ENV_TEST_VOLUME_FREE, "1000")],
+    },
+    Fixture {
+        name: "job_held_by_a_pause",
+        before_start: nothing_before_start,
+        after_fence: Some(hold_a_job),
+        fail_point: None,
+        knobs: &[(ENV_TEST_JOB_HELD_SECS, "0")],
+    },
+    Fixture {
+        name: "owned_engine_exits",
+        before_start: comfyui_that_exits,
+        after_fence: Some(start_comfyui),
+        fail_point: None,
+        knobs: &[],
+    },
+    Fixture {
+        name: "telemetry_db_held",
+        before_start: telemetry_db_held,
+        after_fence: Some(let_telemetry_db_go),
+        fail_point: None,
+        knobs: &[],
+    },
+    Fixture {
+        name: "log_capped_today",
+        before_start: log_capped_today,
+        after_fence: Some(wait_for_a_detector),
+        fail_point: None,
+        knobs: &[],
     },
 ];
 
@@ -205,14 +260,87 @@ fn comfyui_output_is_a_file(env: &TestEnv, _ws: &Path) {
     ));
 }
 
-/// Starts the owned ComfyUI and waits for the inbox's report.
+/// Starts the owned ComfyUI and waits for a report: the inbox's, or the exit's.
 fn start_comfyui(_env: &TestEnv, _ws: &Path, pipe: &mut RawPipe) {
     pipe.tool_ok(
         "engines.start",
         json!({"engine": "comfyui"}),
         Some("failure-mode-engine"),
     );
-    until_a_finding(pipe, "the inbox's watch of an output folder that is a file");
+    until_a_finding(pipe, "the owned ComfyUI's fault");
+}
+
+/// An owned ComfyUI (the kit's fake) that exits by itself once it has answered a few requests
+/// (`fake-exit`), with lines on its error output.
+fn comfyui_that_exits(env: &TestEnv, _ws: &Path) {
+    let root = comfy_root(env);
+    write_file(&root.join("main.py"), b"");
+    write_file(&root.join("fake-exit"), b"");
+    let text = |p: &Path| p.to_str().expect("a UTF-8 test path").to_string();
+    env.suite_toml_set(&format!(
+        "[engines.comfyui]\nroot = '{}'\npython = '{}'\nport = {}\nautostart = false\n",
+        text(&root),
+        text(&lil_testkit::ensure_built().fake_comfyui),
+        lil_testkit::free_loopback_port()
+    ));
+}
+
+/// Waits for a detector's report.
+fn wait_for_a_detector(_env: &TestEnv, _ws: &Path, pipe: &mut RawPipe) {
+    until_a_finding(pipe, "a detector's report");
+}
+
+/// An app pauses the `cpu` lane and a gated `cpu` job is queued behind the pause; with the
+/// held time at 0, the next `job_held` run reports it.
+fn hold_a_job(env: &TestEnv, ws: &Path, pipe: &mut RawPipe) {
+    let mut app = TestApp::start_with_capabilities(env, Some(ws), &[], lil_protocol::CAPABILITIES);
+    let paused = app.call("app/queue.pause", json!({"lane": "cpu"}));
+    assert_eq!(paused["result"]["paused"], true, "{paused}");
+    pipe.tool_ok(
+        "test.job",
+        json!({"lane": "cpu", "gated": true}),
+        Some("failure-mode-held-job"),
+    );
+    until_a_finding(pipe, "a job held by a paused queue");
+}
+
+/// The handles that keep `telemetry.db` from every other opener while its fixture runs.
+static HELD: std::sync::Mutex<Vec<std::fs::File>> = std::sync::Mutex::new(Vec::new());
+
+/// `telemetry.db` exists and is held open with no sharing, so the core can neither open it nor
+/// set it aside: its telemetry is kept in memory only.
+#[allow(clippy::disallowed_methods)] // it only opens the file, to hold it against the core
+fn telemetry_db_held(env: &TestEnv, _ws: &Path) {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let path = env.env.local_dir().join("telemetry.db");
+    write_file(&path, b"");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap_or_else(|e| panic!("{} can't be held: {e}", path.display()));
+    HELD.lock().unwrap().push(held);
+}
+
+/// Waits for the detector's report, then lets `telemetry.db` go.
+fn let_telemetry_db_go(_env: &TestEnv, _ws: &Path, pipe: &mut RawPipe) {
+    until_a_finding(pipe, "the telemetry kept in memory only");
+    HELD.lock().unwrap().clear();
+}
+
+/// An app's log that ends with its `log_capped` line, as the shared log setup writes it at the
+/// day's cap, for today (UTC) and tomorrow: whichever date the detector reads, before or after
+/// a midnight in between, has it (one finding, at one place, either way).
+fn log_capped_today(env: &TestEnv, _ws: &Path) {
+    let now = std::time::SystemTime::now();
+    for at in [now, now + Duration::from_secs(24 * 60 * 60)] {
+        let date = lil_platform::logs::utc_date(at);
+        write_file(
+            &env.env.logs_dir().join(format!("lil-image.{date}.log")),
+            b"{\"timestamp\":\"2026-01-01T00:00:00.000000Z\",\"level\":\"INFO\",\"fields\":{\"message\":\"logging started\"}}\n\
+              {\"timestamp\":\"2026-01-01T00:00:01.000000Z\",\"level\":\"WARN\",\"fields\":{\"message\":\"log_capped\",\"cap_bytes\":67108864},\"target\":\"lil_platform::logs\"}\n",
+        );
+    }
 }
 
 /// A core that ends right after a paid call's write-ahead row committed (the fail point
@@ -513,7 +641,7 @@ fn modes(text: &str) -> Result<Vec<Mode>, String> {
 }
 
 /// A place as a row writes it: `<component>:<subject>`, its component one of [`COMPONENTS`],
-/// and no `{…}` but [`WORKSPACE_TOKEN`].
+/// and no `{…}` but [`WORKSPACE_TOKEN`] and [`VOLUME_TOKEN`].
 fn check_place(place: &str) -> Result<(), String> {
     let Some((component, subject)) = place.split_once(':') else {
         return Err(format!("place {place:?} is not `<component>:<subject>`"));
@@ -532,16 +660,10 @@ fn check_place(place: &str) -> Result<(), String> {
             return Err(format!("place {place:?}: a `{{` with no `}}`"));
         };
         let token = &rest[open..=open + len];
-        if token == VOLUME_TOKEN {
+        if token != WORKSPACE_TOKEN && token != VOLUME_TOKEN {
             return Err(format!(
-                "place {place:?}: {VOLUME_TOKEN} comes with plan DF Task 15, which reads a \
-                 volume's GUID"
-            ));
-        }
-        if token != WORKSPACE_TOKEN {
-            return Err(format!(
-                "place {place:?}: {token} is not a place token; the only one is \
-                 {WORKSPACE_TOKEN}"
+                "place {place:?}: {token} is not a place token; they are {WORKSPACE_TOKEN} and \
+                 {VOLUME_TOKEN}"
             ));
         }
         rest = &rest[open + len + 1..];
@@ -553,9 +675,11 @@ fn check_place(place: &str) -> Result<(), String> {
 }
 
 /// A row's place with its tokens filled in for one run: [`WORKSPACE_TOKEN`] is the run's
-/// workspace id.
-fn expand_place(place: &str, workspace_id: &str) -> String {
-    place.replace(WORKSPACE_TOKEN, workspace_id)
+/// workspace id, [`VOLUME_TOKEN`] its workspace's volume GUID.
+fn expand_place(place: &str, workspace_id: &str, volume: &str) -> String {
+    place
+        .replace(WORKSPACE_TOKEN, workspace_id)
+        .replace(VOLUME_TOKEN, volume)
 }
 
 /// The workspace's table. Panics when it can't be read or parsed.
@@ -635,26 +759,74 @@ fn findings_with_messages(pipe: &mut RawPipe) -> Vec<Finding> {
 struct Run {
     /// The id of the run's workspace, for [`expand_place`].
     workspace_id: String,
+    /// The GUID of the run's workspace's volume, for [`expand_place`].
+    volume: String,
     findings: Vec<Finding>,
 }
 
+/// How long the read waits for the detectors' heartbeats.
+const HEARTBEAT_WAIT: Duration = Duration::from_secs(30);
+
+/// Waits until every detector of the core's registry has written a heartbeat later than
+/// `after_ms` (Unix ms) to the run's `diagnostics.db`, read only.
+fn until_every_detector_ran(env: &TestEnv, after_ms: i64) {
+    let path = env.env.local_dir().join(STORE_FILE);
+    let ids: BTreeSet<&str> = registry().iter().map(|d| d.id).collect();
+    let deadline = Instant::now() + HEARTBEAT_WAIT;
+    loop {
+        let ran: BTreeSet<String> = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .and_then(|conn| {
+            let mut stmt = conn.prepare("SELECT id FROM heartbeats WHERE last_run > ?1")?;
+            stmt.query_map([after_ms], |r| r.get::<_, String>(0))?
+                .collect()
+        })
+        .unwrap_or_default();
+        if ids.iter().all(|id| ran.contains(*id)) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the detectors {ids:?} never all ran after the fixture's calls; ran: {ran:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Now, in Unix ms.
+fn now_ms() -> i64 {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a clock after 1970");
+    i64::try_from(since.as_millis()).expect("ms fit")
+}
+
 /// Copies and registers a workspace, runs `fixture`'s `before_start` on it, starts a
-/// test-channel core with `extra` variables, opens the workspace and waits for its first
-/// reconcile (the watcher fence), runs `fixture`'s `after_fence`, then reads the findings.
+/// test-channel core with the detectors on, `extra` variables and the fixture's knobs, opens the
+/// workspace and waits for its first reconcile (the watcher fence), runs `fixture`'s
+/// `after_fence`, waits until every detector has run after it, then reads the findings.
 fn run(env: &TestEnv, extra: &[(&str, &str)], fixture: Option<&Fixture>) -> Run {
     let ws = env.copy_fixture_workspace("failure-modes");
     env.register_workspace(&ws, true);
     if let Some(fixture) = fixture {
         (fixture.before_start)(env, &ws);
     }
-    let _core = CoreFixture::start_with_env(env, extra);
+    let mut vars = vec![(ENV_TEST_DETECTORS_EVERY_MS, DETECTORS_EVERY_MS)];
+    vars.extend_from_slice(extra);
+    vars.extend_from_slice(fixture.map_or(&[], |f| f.knobs));
+    let _core = CoreFixture::start_with_env(env, &vars);
     let mut pipe = session(env, &ws);
     pipe.fence(&ws);
     if let Some(after_fence) = fixture.and_then(|f| f.after_fence) {
         after_fence(env, &ws, &mut pipe);
     }
+    until_every_detector_ran(env, now_ms());
     Run {
         workspace_id: env.workspace_id(&ws),
+        volume: lil_platform::volume::volume_guid(&ws)
+            .unwrap_or_else(|e| panic!("the workspace's volume has no GUID: {e}")),
         findings: findings_with_messages(&mut pipe),
     }
 }
@@ -696,9 +868,10 @@ fn each_mode_opens_exactly_one_finding_with_its_code() {
     for mode in table() {
         let Run {
             workspace_id,
+            volume,
             findings: found,
         } = force(&mode);
-        let place = expand_place(&mode.place, &workspace_id);
+        let place = expand_place(&mode.place, &workspace_id, &volume);
         let as_wanted = found.len() == 1
             && found[0].code == mode.code
             && found[0].place == place
@@ -778,6 +951,37 @@ fn codes_named(reason: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// Every detector of the core's registry has a row naming it, with its code (QA-122, QA-109):
+/// its fault forced, it opens exactly one finding (above).
+#[test] // spec: QA-122, QA-109
+fn every_detector_has_a_mode() {
+    let table = table();
+    let missing: Vec<String> = registry()
+        .iter()
+        .filter(|d| {
+            !table
+                .iter()
+                .any(|m| m.detector.as_deref() == Some(d.id) && m.code == d.code.code)
+        })
+        .map(|d| format!("{} ({})", d.id, d.code.code))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "detectors without a row naming them and their code in {TABLE}: {missing:?}"
+    );
+    // A row's detector is one the registry has.
+    let ids: BTreeSet<&str> = registry().iter().map(|d| d.id).collect();
+    let unknown: Vec<&String> = table
+        .iter()
+        .filter_map(|m| m.detector.as_ref())
+        .filter(|d| !ids.contains(d.as_str()))
+        .collect();
+    assert!(
+        unknown.is_empty(),
+        "rows naming no registered detector: {unknown:?}"
+    );
+}
+
 #[test] // spec: QA-122, QA-055
 fn the_table_is_read_strictly() {
     let row =
@@ -804,6 +1008,9 @@ fn the_table_is_read_strictly() {
     let tokened = "[[mode]]\ncode = \"store.busy\"\nplace = \"workspace:{workspace}\"\n\
                    fail_point = \"watch.start=io\"\n";
     assert_eq!(modes(tokened).unwrap()[0].place, "workspace:{workspace}");
+    let on_a_volume = "[[mode]]\ncode = \"store.busy\"\nplace = \"volume:{volume}\"\n\
+                       fail_point = \"watch.start=io\"\n";
+    assert_eq!(modes(on_a_volume).unwrap()[0].place, "volume:{volume}");
     // A code Appendix M calls a call's outcome only; not written here (the error catalogue
     // would count a quoted code as made by this test).
     let never = never_findings().into_iter().next().unwrap();
@@ -859,11 +1066,6 @@ fn the_table_is_read_strictly() {
             "is not a component of Appendix M",
         ),
         (
-            "[[mode]]\ncode = \"store.busy\"\nplace = \"volume:{volume}\"\nfail_point = \"watch.start=io\"\n"
-                .to_string(),
-            "comes with plan DF Task 15",
-        ),
-        (
             "[[mode]]\ncode = \"store.busy\"\nplace = \"workspace:{id}\"\nfail_point = \"watch.start=io\"\n"
                 .to_string(),
             "is not a place token",
@@ -900,10 +1102,14 @@ fn a_finding_reads_from_its_row() {
 #[test]
 fn a_place_takes_the_runs_workspace() {
     assert_eq!(
-        expand_place("workspace:{workspace}", "w-1"),
+        expand_place("workspace:{workspace}", "w-1", "v-1"),
         "workspace:w-1"
     );
-    assert_eq!(expand_place("engine:comfyui", "w-1"), "engine:comfyui");
+    assert_eq!(expand_place("volume:{volume}", "w-1", "v-1"), "volume:v-1");
+    assert_eq!(
+        expand_place("engine:comfyui", "w-1", "v-1"),
+        "engine:comfyui"
+    );
     // Appendix M's call outcomes read as codes.
     let never = never_findings();
     assert!(

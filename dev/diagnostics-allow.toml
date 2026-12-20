@@ -58,14 +58,14 @@ reason = "not an event: the kind of the alert object inside a telemetry alert ev
 #   (`crates/lil-core/tests/failure_modes.toml`) forces.
 # Every code has an explanation page, so `explanations.toml` has no row. Every code is defined in
 # `codes.rs`, and a file has one row per check, so its row names plan DF, whose Tasks 10 to 30
-# make 24 of its codes; the other 6 come with later plans. Its reason names every code it lets
+# make 20 of its codes; the other 6 come with later plans. Its reason names every code it lets
 # through with its task or plan, and the test holds the reason to exactly those codes: a task that
 # adds a test making a code lowers the count and takes the code out of the reason.
 
 [[allow]]
 check = "error-catalogue"
 file = "crates/lil-protocol/src/codes.rs"
-count = 30
+count = 26
 plan = "plan DF"
 reason = '''
 codes no test makes yet, each named by the task or plan that first returns it:
@@ -75,7 +75,6 @@ check.lfs.baseline, check.git.pre_commit, check.git.plain_binaries, check.sealed
 check.workspace.volume, check.workspace.watcher, check.workspace.needs_repair,
 check.workspace.missing, check.legacy.names, check.legacy.unreadable, check.legacy.stray_file,
 check.legacy.sealed_refs, check.claude.rules, check.instruction.workspace_folder;
-plan DF Task 15: telemetry.memory_only, log.capped, engine.exited, job.held;
 plan DF Task 18: diagnostics.heartbeat_missed;
 plan 6a: model.missing;
 plan 6b: provider.spend_limit, provider.content_refused;
@@ -87,16 +86,6 @@ engine.claude_code.not_signed_in, quota.plan_limit
 # (`codes_meta`'s `background`, QA-106) without a row in the failure-mode table. Each is counted
 # in the table's file; the reason names every code it lets through with the task that adds its
 # row, and the test holds the reason to exactly those codes.
-
-[[allow]]
-check = "failure-mode"
-file = "crates/lil-core/tests/failure_modes.toml"
-count = 3
-plan = "plan DF"
-reason = '''
-background codes without a failure mode yet, each named by the task that adds its row:
-plan DF Task 15: engine.exited, telemetry.memory_only, log.capped
-'''
 
 # background-warning (build check 4, QA-122, QA-106; crates/lil-testkit/tests/background_warnings.rs):
 # a `warn!` or `error!` in the production source of crates/lil-core/src, crates/lil-qt/src or
@@ -155,9 +144,9 @@ reason = "plan 6a: 3 (ComfyUI engine work)"
 [[allow]]
 check = "background-warning"
 file = "crates/lil-core/src/engines/comfyui/supervisor.rs"
-count = 11
-plan = "plan DF Task 15"
-reason = "plan DF Task 15: 1 (1 engine.exited); plan 6a: 10 (ComfyUI engine work)"
+count = 10
+plan = "plan 6a"
+reason = "plan 6a: 10 (ComfyUI engine work)"
 
 [[allow]]
 check = "background-warning"
@@ -190,9 +179,9 @@ reason = "not an event: answered 1 (in an ok result's warnings 1)"
 [[allow]]
 check = "background-warning"
 file = "crates/lil-core/src/jobs/runner.rs"
-count = 2
-plan = "plan DF Task 15"
-reason = "plan DF Task 15: 1 (1 job.held); not an event: answered 1 (in the job's own error 1)"
+count = 1
+plan = "none"
+reason = "not an event: answered 1 (in the job's own error 1)"
 
 [[allow]]
 check = "background-warning"
@@ -235,13 +224,6 @@ file = "crates/lil-core/src/store/write.rs"
 count = 6
 plan = "none"
 reason = "not an event: answered 6 (through a helper or a non-Err value 6)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-core/src/telemetry/db.rs"
-count = 1
-plan = "plan DF Task 15"
-reason = "plan DF Task 15: 1 (1 telemetry.memory_only)"
 
 [[allow]]
 check = "background-warning"

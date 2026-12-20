@@ -38,6 +38,7 @@ use crate::engines::{
 use crate::events::{CORE_PROCESS, EventBus, Op, PlaceComponent};
 use crate::jobs::{EngineKind, Jobs};
 use crate::meter::UsageSink;
+use crate::redact::{Compiled, Redactor};
 use crate::state::StateDb;
 use crate::telemetry::{EngineState as TelemetryEngine, Telemetry};
 
@@ -64,6 +65,13 @@ const RESTART_CLEARS_AFTER: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// The output lines a failed start shows.
 const OUTPUT_TAIL: usize = 40;
+/// The last lines of an owned engine's error output its exit keeps, paths removed, for the
+/// `engine_exited` detector's finding (QA-109).
+pub const ERROR_TAIL: usize = 20;
+
+/// How long an exit waits for the output readers to reach the end of the pipes before it takes
+/// the error output's tail.
+const OUTPUT_DRAIN: Duration = Duration::from_secs(1);
 /// How long the scheduler's unload (`/free`) may take: it waits for the unload before an
 /// oversized job starts, so one that never ends must not hold that job forever.
 pub const UNLOAD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -94,6 +102,9 @@ enum Announce {
 struct Owned {
     job: KillOnCloseJob,
     launcher: ProcessHandle,
+    /// Closed once both output readers have ended (the pipes' end of file): an exit's error
+    /// lines are all in the tail by then ([`OUTPUT_DRAIN`]).
+    output_done: tokio::sync::watch::Receiver<()>,
 }
 
 impl Owned {
@@ -126,6 +137,28 @@ const STOPPED: View = View {
 struct AttachedSeen {
     listener: Option<u32>,
     unreachable_since: Option<Duration>,
+}
+
+/// An engine that went when the suite didn't stop it (QA-109; the `engine_exited` detector
+/// reads the newest).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineExit {
+    /// Counts the exits of this core run from 1: a newer exit has a higher one.
+    pub seq: u64,
+    pub how: ExitKind,
+}
+
+/// How an engine went ([`EngineExit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExitKind {
+    /// An owned engine's process exited: its exit code (when it could be read) and the last
+    /// [`ERROR_TAIL`] lines of its error output, paths removed ([`without_paths`]).
+    Owned {
+        code: Option<u32>,
+        lines: Vec<String>,
+    },
+    /// An attached engine that had answered stopped answering for [`RESTART_CLEARS_AFTER`].
+    Attached,
 }
 
 /// When a suite job last used the engine, and whether it was freed since.
@@ -166,6 +199,10 @@ pub(crate) struct Comfy {
     ops: tokio::sync::Mutex<Option<Owned>>,
     idle: Mutex<Idle>,
     output: Arc<Mutex<VecDeque<String>>>,
+    /// The last [`ERROR_TAIL`] lines of the owned engine's error output, paths removed.
+    errors: Arc<Mutex<VecDeque<String>>>,
+    /// The newest exit the suite didn't cause ([`EngineExit`]).
+    exit: Mutex<Option<EngineExit>>,
     /// Cancelled by the `StopEngines` step: the supervisor task ends, a start gives up.
     stopped: CancellationToken,
     /// Cancelled (and replaced) by `stop` and `restart`: every start begun before gives up,
@@ -330,6 +367,8 @@ impl Comfy {
                 freed: false,
             }),
             output: Arc::default(),
+            errors: Arc::default(),
+            exit: Mutex::new(None),
             start_cancel: Mutex::new(stopped.child_token()),
             stopped,
             suite,
@@ -1050,7 +1089,15 @@ impl Comfy {
                     v.state = EngineState::Unreachable;
                     self.set_view(v);
                 } else {
-                    tracing::warn!(error = %e, "the owned ComfyUI has exited");
+                    // The `engine_exited` detector reports it (QA-109): the finding is its
+                    // record, with the exit code and the last lines of the error output.
+                    let code = owned.launcher.exit_code().ok().flatten();
+                    // The error output's last lines are read to the pipes' end first, briefly.
+                    let mut done = owned.output_done.clone();
+                    let _ = tokio::time::timeout(OUTPUT_DRAIN, done.changed()).await;
+                    tracing::info!(error = %e, code, "the owned ComfyUI has exited");
+                    let lines = lock(&self.errors).iter().cloned().collect();
+                    self.record_exit(ExitKind::Owned { code, lines });
                     if let Some(owned) = ops.take() {
                         end(owned).await;
                     }
@@ -1108,6 +1155,7 @@ impl Comfy {
             if gone && seen.listener.is_some() {
                 *seen = AttachedSeen::default();
                 self.restart_needed.store(false, Ordering::SeqCst);
+                self.record_exit(ExitKind::Attached);
             }
             gone
         };
@@ -1290,6 +1338,7 @@ impl Comfy {
                 )
             })?;
         lock(&self.output).clear();
+        lock(&self.errors).clear();
         let owned = self.launch(python, args, root, config.engine_env())?;
         let pid = owned.launcher.pid();
         tracing::info!(pid, port = config.port, "the owned ComfyUI is starting");
@@ -1351,27 +1400,66 @@ impl Comfy {
             cwd: root,
             env,
         };
-        let launcher = spawn_engine(&request, &job, self.output_sink()).map_err(|e| {
+        let (on_line, output_done) = self.output_sink();
+        let launcher = spawn_engine(&request, &job, on_line).map_err(|e| {
             start_failed(
                 format!("{} could not be started: {e}", request.exe.display()),
                 Vec::new(),
             )
         })?;
-        Ok(Owned { job, launcher })
+        Ok(Owned {
+            job,
+            launcher,
+            output_done,
+        })
     }
 
     /// Each output line into the core's log (ARCH-119) and the last [`OUTPUT_TAIL`] into the
     /// start's tail.
-    fn output_sink(&self) -> OnLine {
+    /// The error output's last [`ERROR_TAIL`] lines too, paths removed (an exit keeps them).
+    /// The receiver is closed when the sink is dropped: both readers have ended.
+    fn output_sink(&self) -> (OnLine, tokio::sync::watch::Receiver<()>) {
         let tail = self.output.clone();
-        Box::new(move |stream: &str, line: &str| {
+        let errors = self.errors.clone();
+        let (open, output_done) = tokio::sync::watch::channel(());
+        // The profile folder's forms, worked out once for the engine's run.
+        let profile = Redactor {
+            profile_dir: Some(self.env.user_profile().display().to_string()),
+            ..Redactor::default()
+        }
+        .compile();
+        let sink: OnLine = Box::new(move |stream: &str, line: &str| {
+            // Held by the sink, so it drops, closing `output_done`, with the readers' last use.
+            let _open = &open;
             tracing::info!(target: "engine.comfyui", stream, "{line}");
-            let mut tail = lock(&tail);
-            if tail.len() == OUTPUT_TAIL {
-                tail.pop_front();
+            {
+                let mut tail = lock(&tail);
+                if tail.len() == OUTPUT_TAIL {
+                    tail.pop_front();
+                }
+                tail.push_back(line.to_string());
             }
-            tail.push_back(line.to_string());
-        })
+            if stream == "stderr" {
+                let mut errors = lock(&errors);
+                if errors.len() == ERROR_TAIL {
+                    errors.pop_front();
+                }
+                errors.push_back(without_paths(line, &profile));
+            }
+        });
+        (sink, output_done)
+    }
+
+    /// Records an exit the suite didn't cause, the newest ([`EngineExit`]).
+    fn record_exit(&self, how: ExitKind) {
+        let mut exit = lock(&self.exit);
+        let seq = exit.as_ref().map_or(1, |e| e.seq + 1);
+        *exit = Some(EngineExit { seq, how });
+    }
+
+    /// The newest exit the suite didn't cause, this core run (the `engine_exited` detector).
+    pub(crate) fn last_exit(&self) -> Option<EngineExit> {
+        lock(&self.exit).clone()
     }
 
     fn output_tail(&self) -> Vec<String> {
@@ -1599,6 +1687,63 @@ fn version_of(stats: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// `line` with each path left out (QA-109: an exit's last lines name no folder). First the
+/// user-profile folder, in the forms the redaction matches (`profile`, rule 2 of
+/// [`crate::redact`]), becomes `%USERPROFILE%`, so a profile name with spaces goes whole. Then
+/// a quoted run (`"…"` or `'…'`) that holds a `\` or a `/` becomes one `<path>` inside its
+/// quotes, and so does each word with a `\` or a `/`, or the profile's placeholder, but a web
+/// address (`http://`, `https://`). A word runs between white space, quotes, brackets, `,`, `;`
+/// and `=`.
+pub(crate) fn without_paths(line: &str, profile: &Compiled) -> String {
+    let splits = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '='
+            )
+    };
+    let is_path = |word: &str| {
+        word.starts_with(crate::redact::PROFILE)
+            || ((word.contains('\\') || word.contains('/'))
+                && !(word.starts_with("http://") || word.starts_with("https://")))
+    };
+    let line = profile.profile_text(line);
+    let mut out = String::with_capacity(line.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        if is_path(word) {
+            out.push_str("<path>");
+        } else {
+            out.push_str(word);
+        }
+        word.clear();
+    };
+    let mut rest = line.as_str();
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        if (c == '"' || c == '\'')
+            && let Some(end) = after.find(c)
+            && is_path(&after[..end])
+        {
+            flush(&mut word, &mut out);
+            out.push(c);
+            out.push_str("<path>");
+            out.push(c);
+            rest = &after[end + c.len_utf8()..];
+            continue;
+        }
+        if splits(c) {
+            flush(&mut word, &mut out);
+            out.push(c);
+        } else {
+            word.push(c);
+        }
+        rest = after;
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
 /// Ends every process of an owned engine and waits (at most [`STOP_TIMEOUT`]) until each has
 /// exited. Termination is asynchronous, so the wait is on each process itself (handles opened
 /// before the job is ended, so no pid can be reused meanwhile), not on the job's list. Dropping
@@ -1708,6 +1853,64 @@ fn start_failed(message: String, tail: Vec<String>) -> ErrorBody {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+
+    /// An exit's last lines name no folder (QA-109): every path goes, in any spelling, and the
+    /// rest of the line stays; a web address stays.
+    #[test] // spec: QA-109
+    fn without_paths_leaves_out_every_path() {
+        let profile = |dir: &str| {
+            crate::redact::Redactor {
+                profile_dir: Some(dir.to_string()),
+                ..crate::redact::Redactor::default()
+            }
+            .compile_with(|_| None)
+        };
+        let fake = profile(r"C:\Users\Fake");
+        let without_paths = |line: &str| super::without_paths(line, &fake);
+        assert_eq!(
+            without_paths(r#"  File "C:\Users\Fake\ComfyUI\main.py", line 12, in <module>"#),
+            r#"  File "<path>", line 12, in <module>"#
+        );
+        assert_eq!(
+            without_paths("OSError: [Errno 28] No space left: C:/Users/Fake/out/a.png"),
+            "OSError: [Errno 28] No space left: <path>"
+        );
+        assert_eq!(
+            without_paths(r"--output-directory=D:\models (\\nas\share\x)"),
+            "--output-directory=<path> (<path>)"
+        );
+        assert_eq!(
+            without_paths("To see the GUI go to: http://127.0.0.1:8188/"),
+            "To see the GUI go to: http://127.0.0.1:8188/"
+        );
+        assert_eq!(
+            without_paths("RuntimeError: CUDA out of memory."),
+            "RuntimeError: CUDA out of memory."
+        );
+        // A profile folder with spaces goes whole, unquoted too; a quoted run with a separator
+        // is one path.
+        let spaced = profile(r"C:\Users\Fake Ann Smith");
+        assert_eq!(
+            super::without_paths(r"C:\Users\Fake Ann Smith\ComfyUI\x.py", &spaced),
+            "<path>"
+        );
+        assert_eq!(
+            super::without_paths(
+                r"error in c:\users\fake ann smith\ComfyUI\x.py, line 3",
+                &spaced
+            ),
+            "error in <path>, line 3"
+        );
+        let short = profile(r"C:\Users\Fake Smith");
+        assert_eq!(
+            super::without_paths(r"cwd: C:\Users\Fake Smith", &short),
+            "cwd: <path>"
+        );
+        assert_eq!(
+            without_paths(r#"can't open 'D:\My Models\a b.safetensors' now"#),
+            "can't open '<path>' now"
+        );
+    }
 
     /// A new fit session starts only for another known process: a lookup that finds no
     /// listener keeps the session and the pid it knew, and a first known pid joins the session

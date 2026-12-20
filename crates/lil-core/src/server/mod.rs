@@ -79,6 +79,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -100,8 +101,8 @@ use crate::desktop::{
 use crate::diagnostics::envrecord::CORE_START;
 use crate::diagnostics::fixes::build_claims;
 use crate::diagnostics::{
-    CheckSources, CoreRestart, Diagnostics, DiagnosticsSources, DiagnosticsToast, Fixes,
-    STORE_FILE, Store, register_diagnostics_tools,
+    CheckSources, CoreRestart, DetectorSources, Diagnostics, DiagnosticsSources, DiagnosticsToast,
+    Fixes, STORE_FILE, Store, register_diagnostics_tools,
 };
 use crate::docs::{Holds, TestHolds, register_doc_tools, register_test_hold};
 use crate::engines::tools::{EnginesSlot, register_engine_test_tools, register_engine_tools};
@@ -431,6 +432,9 @@ pub struct RunningCore {
     /// The dispatcher the router serves `tools/*` with, kept private: only its registry is
     /// exposed, to tests ([`RunningCore::registry`]).
     dispatcher: Dispatcher,
+    /// The diagnostics, held weakly (the jobs hold them): only for in-process tests
+    /// ([`RunningCore::diagnostics`]).
+    diagnostics: std::sync::Weak<Diagnostics>,
     /// The supervisor: ends with the shutdown's report.
     shutdown: JoinHandle<ShutdownReport>,
 }
@@ -483,6 +487,13 @@ impl RunningCore {
     #[doc(hidden)]
     pub fn registry(&self) -> &Registry {
         self.dispatcher.registry()
+    }
+
+    /// Tests only: the diagnostics, while the core holds them, so an in-process test can run a
+    /// detector at the moment it chooses. Nothing else should read them from here.
+    #[doc(hidden)]
+    pub fn diagnostics(&self) -> Option<Arc<Diagnostics>> {
+        self.diagnostics.upgrade()
     }
 
     /// The jobs (tests: that a stopped core frees them).
@@ -1104,6 +1115,43 @@ async fn start_serving(
     jobs.add_completion(caps.clone());
     // A job's final failure is a recent error (Checkpoint A ruling).
     jobs.add_completion(diagnostics.clone());
+    // The detectors (QA-109): the volumes of the default workspace, the local data and the
+    // model folder; the jobs a pause or a restart holds; on a test channel the knobs' free space
+    // and held time. They only read.
+    {
+        let (hub, local, models) = (hub.clone(), cfg.env.local_dir(), models.clone());
+        let held = Arc::downgrade(&jobs);
+        let volume: crate::diagnostics::detectors::ReadVolume = match cfg.volume_free {
+            Some(free_bytes) => Arc::new(move |path: &Path| {
+                crate::diagnostics::detectors::read_volume(path)
+                    .map(|v| crate::diagnostics::detectors::VolumeRead { free_bytes, ..v })
+            }),
+            None => Arc::new(crate::diagnostics::detectors::read_volume),
+        };
+        diagnostics.set_detectors(
+            crate::diagnostics::detectors::registry(),
+            DetectorSources {
+                folders: Arc::new(move || {
+                    let mut folders = Vec::new();
+                    if let Some(ws) = hub.default_ref() {
+                        folders.push(("the workspace", ws.path));
+                    }
+                    folders.push(("the local data", local.clone()));
+                    if let Some(models) = &models {
+                        folders.push(("the model folder", models.clone()));
+                    }
+                    folders
+                }),
+                volume,
+                held_jobs: Arc::new(move || {
+                    held.upgrade().map(|j| j.held_jobs()).unwrap_or_default()
+                }),
+                job_held_after: cfg
+                    .job_held_after
+                    .unwrap_or(crate::diagnostics::detectors::JOB_HELD_AFTER),
+            },
+        );
+    }
     jobs.set_reservations(caps.clone());
     // A dead core's held reservations, decided by its calls' usage rows before the meter's
     // recovery removes them (CORE-088); then the usage rows a dead core left become `pending`
@@ -1363,6 +1411,20 @@ async fn start_serving(
             lifecycle.drain_token(),
         )));
     }
+    // The detectors by themselves (QA-109): every minute on stable and dev; on a test channel
+    // only at a test's period. They start no call, so they are never activity (ARCH-020).
+    let detectors_every = cfg
+        .detectors_every
+        .or((!cfg.test_tools).then_some(crate::diagnostics::detectors::DETECTOR_INTERVAL));
+    if let Some(every) = detectors_every {
+        helpers.push(tokio::spawn(
+            crate::diagnostics::detectors::run_by_themselves(
+                Arc::downgrade(&diagnostics),
+                every,
+                lifecycle.drain_token(),
+            ),
+        ));
+    }
     if let Some(pid) = cfg.test_parent_pid.filter(|_| cfg.test_tools) {
         helpers.push(tokio::spawn(watch_test_parent(
             pid,
@@ -1385,6 +1447,7 @@ async fn start_serving(
         }
     };
     diagnostics.run_closed(CORE_START, &core_run, true);
+    let diagnostics_held = Arc::downgrade(&diagnostics);
     let shutdown = tokio::spawn(supervise(Supervised {
         lifecycle: lifecycle.clone(),
         state: state.clone(),
@@ -1414,6 +1477,7 @@ async fn start_serving(
         ui_apps,
         notifier,
         dispatcher: tools_dispatcher,
+        diagnostics: diagnostics_held,
         shutdown,
     })
 }
