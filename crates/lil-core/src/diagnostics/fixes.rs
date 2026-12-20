@@ -99,6 +99,7 @@ use super::place::Component;
 use super::store::{FixRunRow, Row, ms};
 use super::{DIAGNOSTICS_TOPIC, Diagnostics, Finding, Place, Refused, lock};
 use crate::confirm::{ConfState, Confirm, ConfirmRequest};
+use crate::interchange::notify::elapsed_text;
 use crate::session::Session;
 use crate::store::git_gate::STALE_LOCK_AGE;
 use crate::store::{GitGate, PutBack};
@@ -691,8 +692,8 @@ impl FixWork for RemoveStaleLock {
                     written_text(written),
                 ],
                 format!(
-                    "It deletes the Git lock file {} of {}, and nothing else. The lock was last \
-                     written {} s ago. On this PC, no Git program is running and no program has \
+                    "It deletes the Git lock file {} of {}, and nothing else. The lock hasn't \
+                     changed for {}. On this PC, no Git program is running and no program has \
                      the lock open. Git working elsewhere can't be seen from here: on another PC \
                      through a shared folder, or in a Linux environment on this PC. Remove the \
                      lock only if you know no Git is working on this repository. A deleted lock \
@@ -702,7 +703,8 @@ impl FixWork for RemoveStaleLock {
                         "the workspace",
                         Some(&(workspace_name(&git.root), git.root.clone()))
                     ),
-                    age.as_secs()
+                    // In whole minutes, as the finding says it.
+                    elapsed_text(i64::try_from(age.as_secs() / 60).unwrap_or(i64::MAX / 60) * 60)
                 ),
             )))
         }))

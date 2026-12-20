@@ -1782,13 +1782,10 @@ async fn fix_asks_rechecks_and_removes_only_the_lock() {
         ),
         "{will}"
     );
-    let age: u64 = will
-        .split("last written ")
-        .nth(1)
-        .and_then(|rest| rest.split(' ').next())
-        .and_then(|n| n.parse().ok())
-        .unwrap_or_else(|| panic!("no age: {will}"));
-    assert!((120..180).contains(&age), "{will}");
+    assert!(
+        will.contains("The lock hasn't changed for 2 min."),
+        "{will}"
+    );
     assert!(will.contains("can't be put back"), "{will}");
     assert!(lock.exists(), "nothing is removed while it waits");
 

@@ -17,8 +17,9 @@ use std::time::{Duration, SystemTime};
 use serde_json::json;
 
 use super::{Component, DetectorFuture, Diagnostics, Observed, Seen};
+use crate::interchange::notify::elapsed_text;
 use crate::store::GitGate;
-use crate::store::git_gate::STALE_LOCK_AGE;
+use crate::store::git_gate::{OUTSIDE_LOCK_NAME, STALE_LOCK_AGE};
 
 pub(super) fn run(d: &Diagnostics) -> DetectorFuture<'_> {
     Box::pin(async move {
@@ -126,15 +127,23 @@ fn observed(gate: &GitGate, look: Look) -> Observed {
         Look::GitRuns | Look::Held | Look::NoProcessList(_) | Look::Unreadable(_) => {
             Observed::Unread
         }
-        Look::Stale { age, .. } => Observed::Fault {
-            message: format!(
-                "The workspace's git lock {} was last written {} s ago, no process holds it and \
-                 no git runs: git left it behind, and the suite's writes wait for it",
-                gate.lock_name(),
-                age.as_secs()
-            ),
-            data: json!({"lock": gate.lock_name(), "age_s": age.as_secs()}),
-        },
+        Look::Stale { age, .. } => {
+            // In whole minutes: "12 min", "1 h 5 min".
+            let minutes = i64::try_from(age.as_secs() / 60).unwrap_or(i64::MAX / 60);
+            let lock = if gate.lock_name() == OUTSIDE_LOCK_NAME {
+                "A Git lock file in a Git folder outside this workspace".to_string()
+            } else {
+                format!("Git's lock file {} in this workspace", gate.lock_name())
+            };
+            Observed::Fault {
+                message: format!(
+                    "{lock} hasn't changed for {}. No program has it open and no Git program is \
+                     running on this PC, so the suite can't save changes until it's removed.",
+                    elapsed_text(minutes * 60)
+                ),
+                data: json!({"lock": gate.lock_name(), "age_s": age.as_secs()}),
+            }
+        }
     }
 }
 
@@ -149,21 +158,26 @@ mod tests {
 
     /// ARCH-083: a stale lock in a git folder outside the workspace (on a home share, under a
     /// project's folder) is a fault whose message and data hold no part of its path; one in the
-    /// workspace's `.git` names `.git\index.lock`.
+    /// workspace's `.git` names `.git\index.lock`. Both say its age in whole minutes.
     #[test] // spec: ARCH-083
     fn a_finding_holds_no_folder_name_of_a_lock_outside_the_workspace() {
         let env = TestEnv::new();
         let root = env.make_workspace("named");
         let stale = || Look::Stale {
-            age: Duration::from_secs(120),
+            age: Duration::from_secs(12 * 60 + 5),
             written: SystemTime::now(),
         };
         let fault = |gate: &GitGate| match observed(gate, stale()) {
-            Observed::Fault { message, data } => format!("{message} {data}"),
+            Observed::Fault { message, data } => (message, data.to_string()),
             other => panic!("{other:?}"),
         };
-        let inside = fault(&GitGate::new(&root));
-        assert!(inside.contains(r".git\index.lock"), "{inside}");
+        let (inside, _) = fault(&GitGate::new(&root));
+        assert_eq!(
+            inside,
+            "Git's lock file .git\\index.lock in this workspace hasn't changed for 12 min. No \
+             program has it open and no Git program is running on this PC, so the suite can't \
+             save changes until it's removed."
+        );
         for (git_dir, private) in [
             (
                 r"\\srv\home$\someone\repo.git",
@@ -180,10 +194,16 @@ mod tests {
             );
             let gate = GitGate::new(&root);
             assert_eq!(gate.lock_path(), Path::new(git_dir).join("index.lock"));
-            let text = fault(&gate);
-            assert!(text.contains("outside the workspace"), "{text}");
+            let (message, data) = fault(&gate);
+            assert_eq!(
+                message,
+                "A Git lock file in a Git folder outside this workspace hasn't changed for 12 \
+                 min. No program has it open and no Git program is running on this PC, so the \
+                 suite can't save changes until it's removed."
+            );
             for name in private {
-                assert!(!text.contains(name), "{name} in {text}");
+                assert!(!message.contains(name), "{name} in {message}");
+                assert!(!data.contains(name), "{name} in {data}");
             }
         }
     }

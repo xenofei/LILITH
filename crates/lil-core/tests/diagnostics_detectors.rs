@@ -932,16 +932,13 @@ fn lock_older_than_60s_unheld_with_no_git_is_a_finding() {
     assert_eq!((finding.state, finding.occurrences), (State::New, 1));
     assert!(message.contains(r".git\index.lock"), "{message}");
     assert!(
-        message.contains("no process holds it and no git runs"),
+        message.contains("No program has it open and no Git program is running on this PC"),
         "{message}"
     );
     assert_eq!(data["lock"], r".git\index.lock", "{data}");
     let age = data["age_s"].as_u64().unwrap();
     assert!((120..180).contains(&age), "{data}");
-    assert!(
-        message.contains(&format!("last written {age} s ago")),
-        "{message}"
-    );
+    assert!(message.contains("hasn't changed for 2 min."), "{message}");
     // Only read: the lock is as it was.
     assert_eq!(std::fs::read(&lock).unwrap(), b"DIRC");
     assert_eq!(
