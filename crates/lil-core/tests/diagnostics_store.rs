@@ -771,8 +771,9 @@ fn p99(mut took: Vec<Duration>) -> Duration {
 /// Publishes `n` events of about 600 bytes on each of `off` and `on`, one on each in turn (the
 /// first of each pair alternating), and returns `publish`'s 99th percentile on each.
 ///
-/// Every half of the sink's queue ([`MAX_QUEUED_EVENTS`]) it waits, untimed, for `store` (the
-/// one `on` feeds) to commit what it holds, so the queue never fills, however far behind other
+/// Before it starts, and again every half of the sink's queue ([`MAX_QUEUED_EVENTS`]), it waits,
+/// untimed, for `store` (the one `on` feeds) to commit what it holds, so the queue never holds
+/// more than half, even across repeated bursts, and never fills, however far behind other
 /// work on the machine holds the writer (a slow disk, a starved thread): a burst published
 /// without a pause dropped events on a loaded PC. The writer still works while each half is
 /// published.
@@ -782,7 +783,7 @@ fn twin_burst(off: &EventBus, on: &EventBus, store: &Store, n: u64) -> (Duration
     let chunk = u64::try_from(MAX_QUEUED_EVENTS / 2).unwrap();
     let (mut took_off, mut took_on) = (Vec::with_capacity(len), Vec::with_capacity(len));
     for i in 0..n {
-        if i > 0 && i % chunk == 0 {
+        if i % chunk == 0 {
             store.flush();
         }
         let data = json!({"kind": "error", "code": "store.io", "at": i, "pad": pad});
