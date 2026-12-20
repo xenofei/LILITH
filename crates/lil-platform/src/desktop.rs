@@ -39,7 +39,7 @@ pub use crate::classes::{
     HandlerPart, HandlerParts, TEST_MARKER, TEST_OWNER, TestRegistryRoot, handler_parts,
     leftover_registrations, mark_test_registry_owner, register_handlers, register_lilref,
     register_scheme, remove_notification_settings, remove_test_registry, test_registry_roots,
-    unregister_handlers,
+    unregister_handlers, windows_build,
 };
 pub use crate::power::POWER_REASON;
 pub use crate::shortcut::{

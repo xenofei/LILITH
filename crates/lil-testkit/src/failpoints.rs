@@ -57,6 +57,8 @@ pub const NAMES: &[&str] = &[
     "caps.before_repair",
     // Plan DF, Task 10: before the watcher's whole-workspace rescan reconciles anything.
     "watch.before_rescan",
+    // Plan DF, Task 19: before the core start's environment record is taken, in its own task.
+    "diagnostics.before_env_record",
 ];
 
 /// Every fail point action, a closed list.

@@ -963,6 +963,14 @@ impl Shared {
         Writer::Owner
     }
 
+    /// Tells the completions that `ctx`'s job started ([`JobCompletion::started`]), in
+    /// registration order.
+    async fn run_started(&self, ctx: &JobCtx) {
+        for c in read(&self.completions) {
+            c.started(ctx).await;
+        }
+    }
+
     /// Runs the completions, in registration order.
     async fn run_completions(
         &self,
@@ -1845,6 +1853,7 @@ impl Shared {
             if let Some(error) = self.preflight(&info).await {
                 return self.complete(&info, attempt, End::Failed(error)).await;
             }
+            let mut announced = false;
             loop {
                 // The watchdog and the stall rule measure each attempt from its own start.
                 if let Some(a) = self.queue().jobs.get_mut(&id) {
@@ -1901,6 +1910,10 @@ impl Shared {
                         _ => false,
                     }
                 };
+                if proceed && !announced {
+                    announced = true;
+                    self.run_started(&ctx).await;
+                }
                 let result = if proceed {
                     let (h, c) = (handler.clone(), ctx.clone());
                     let run = tokio::spawn(event_span::in_current(

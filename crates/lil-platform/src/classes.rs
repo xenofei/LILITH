@@ -138,6 +138,18 @@ pub(crate) fn get_string_in(root: HKEY, subkey: &str, name: Option<&str>) -> Opt
     Some(String::from_utf16_lossy(&buf[..len]))
 }
 
+/// This Windows' build number (`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`
+/// `CurrentBuildNumber`, such as `26100`), read-only; `None` when it can't be read.
+pub fn windows_build() -> Option<String> {
+    get_string_in(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+        Some("CurrentBuildNumber"),
+    )
+    .map(|b| b.trim().to_string())
+    .filter(|b| !b.is_empty())
+}
+
 /// Deletes `HKCU\<subkey>` and everything below it; a missing key is no error.
 pub(crate) fn delete_tree(subkey: &str) -> io::Result<()> {
     let subkey = HSTRING::from(subkey);

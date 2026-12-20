@@ -1,0 +1,756 @@
+//! The environment record and runs (QA-110; Appendix M "The environment record and runs").
+//!
+//! - **A record** ([`EnvRecord`]) is `{suite: {version, commit, committed, fixes}, apps:
+//!   [{name, version, commit}], windows_build, driver, comfyui: {version, nodes: [{name,
+//!   version}]}, torch: {version, cuda}, git, git_lfs, models: [{id, sha256}], settings:
+//!   {"<key>": "<HMAC of the value>"}}`, a field that isn't known `null`. `suite.committed` is
+//!   the build's commit time in Unix seconds and `suite.fixes` the finding ids its commits'
+//!   `Fixes:` trailers name, each with the number of commits naming it (`F-<id>@<commits>`,
+//!   from `LIL_FIX_CLAIMS`, sorted; `null` for a build with no git): claims from commits read
+//!   them ([`super::fixes`]). `torch.cuda` is PyTorch's own form of
+//!   its CUDA version (`12.8`, `13.0`), read from the build ComfyUI names (`2.11.0+cu130`),
+//!   never the wheel tag, so a known issue compares it as a version ([`super::known`]).
+//!   ComfyUI's part is the engine capture ([`crate::engines::comfyui::environment::
+//!   record_part`]). `models` are the model files the run uses, with the hashes the model
+//!   inventory gave them, never read again: a `comfy.prompt` job's are the files its graph
+//!   names; every other job kind (`comfy.inventory`, `comfy.install_node`, `test.job`) and a
+//!   core start list none. Nodes and models are sorted, so equal environments hash equal.
+//! - **No user path, project title or prompt.** No field holds a path: a text that looks like
+//!   one (a model's, a node's, a version that names a folder) keeps only its last part. The
+//!   settings are `suite.toml`'s values, each by its dotted key with the HMAC-SHA-256 of its
+//!   value under this install's key (a random 32 bytes the store keeps in its `meta`, never
+//!   bundled and never shown: [`super::Store::env_key`]), and a key part that looks like a path
+//!   is kept as `#` and the first 12 hex digits of its HMAC; so a changed setting is named by
+//!   its key, its value is never kept, and neither can be found by hashing guesses. Equal
+//!   values hash equal on this PC only. No prompt or project is read; a job's arguments are
+//!   read only for the model files its graph names.
+//! - **Stored once.** A record's hash is the SHA-256 of its JSON (fields in a fixed order, maps
+//!   sorted); the store keeps each distinct one once (`env_records`), however many runs and
+//!   occurrences name it.
+//! - **Runs** (`runs`): a core start (`core_start`, keyed by its span's id) and each run of a job
+//!   (`job:<kind>`, keyed by the job's id). A run is opened in its span ([`Diagnostics::
+//!   run_opened`]), its record is taken and its row written ([`Diagnostics::run_recorded`]),
+//!   and at its end the row is written again with `ended`, `ok` and the ids of the findings
+//!   that occurred in its span ([`Diagnostics::run_closed`]).
+//! - **An occurrence's record** is the record of the run open in the span it was reported in
+//!   (else in that span's parent), else the newest record taken. One reported in a run's span
+//!   before the run's record is taken (early in a core start) is written without one and given
+//!   it once it is taken ([`super::store::Row::EnvFill`], always queued after the occurrence's
+//!   row). One whose run ended between its report and its row being queued keeps none, and
+//!   claims from commits judge it by its time.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::{Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest as _, Sha256};
+
+use super::store::{EnvFillRow, EnvRecordRow, Row, RunRow, ms};
+use super::{Diagnostics, lock};
+use crate::engines::comfyui::client::TorchBuild;
+use crate::engines::comfyui::{PROMPT_KIND, environment};
+use crate::events::span::Span;
+
+/// A core start's run kind.
+pub const CORE_START: &str = "core_start";
+/// This build's commit, as `build.rs` read HEAD (empty with no git).
+pub const SUITE_COMMIT: &str = env!("LIL_SUITE_COMMIT");
+/// This build's commit time in Unix seconds, as `build.rs` read HEAD (empty with no git).
+pub const SUITE_COMMITTED: &str = env!("LIL_SUITE_COMMITTED");
+
+/// The environment record (module docs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvRecord {
+    pub suite: Suite,
+    pub apps: Vec<App>,
+    pub windows_build: Option<String>,
+    pub driver: Option<String>,
+    pub comfyui: Comfy,
+    pub torch: Torch,
+    pub git: Option<String>,
+    pub git_lfs: Option<String>,
+    pub models: Vec<Model>,
+    pub settings: BTreeMap<String, String>,
+}
+
+/// The suite build.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Suite {
+    pub version: String,
+    pub commit: Option<String>,
+    /// The commit's committer time, in Unix seconds.
+    pub committed: Option<i64>,
+    /// The finding ids its commits' `Fixes:` trailers name, each with its number of commits
+    /// (`F-<id>@<commits>`), sorted; `None` with no git.
+    pub fixes: Option<Vec<String>>,
+}
+
+/// An app connected to the core, by its name, with its build's version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct App {
+    pub name: String,
+    pub version: Option<String>,
+    /// Not known yet: an app's `build_id` names no commit.
+    pub commit: Option<String>,
+}
+
+/// ComfyUI's part (the engine capture).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Comfy {
+    /// Its commit, else its `pyproject.toml` version.
+    pub version: Option<String>,
+    pub nodes: Vec<Node>,
+}
+
+/// A `custom_nodes` folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Node {
+    pub name: String,
+    /// Its `pyproject.toml` version, else its commit.
+    pub version: Option<String>,
+}
+
+/// ComfyUI's PyTorch build.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Torch {
+    /// As PyTorch names itself (`2.11.0+cu130`).
+    pub version: Option<String>,
+    /// PyTorch's own form (`13.0`); `None` for a build without CUDA.
+    pub cuda: Option<String>,
+}
+
+/// A model file, as the inventory hashed it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Model {
+    pub id: String,
+    pub sha256: String,
+}
+
+/// What a record is made of ([`EnvRecord::of`]); the core gathers it
+/// ([`Diagnostics::environment`]).
+#[derive(Debug, Clone, Default)]
+pub struct EnvInputs {
+    pub suite_version: String,
+    pub suite_commit: Option<String>,
+    pub suite_committed: Option<i64>,
+    /// The finding ids this build's `Fixes:` trailers name, each as `F-<id>@<commits>`;
+    /// `None` with no git.
+    pub suite_fixes: Option<Vec<String>>,
+    /// Each app that said hello, with its `build_id` (`<version>+<build>`).
+    pub apps: BTreeMap<String, String>,
+    pub windows_build: Option<String>,
+    /// The live GPU reading's driver; the capture's when there is none.
+    pub driver: Option<String>,
+    /// The newest engine capture (`EnvCapture` as JSON).
+    pub capture: Option<Value>,
+    pub git: Option<String>,
+    pub git_lfs: Option<String>,
+    /// `(id, sha256)` of the model files the run uses, from the inventory.
+    pub models: Vec<(String, String)>,
+    /// `suite.toml`'s text.
+    pub suite_toml: Option<String>,
+    /// This install's key for the settings' HMACs ([`super::Store::env_key`]).
+    pub hash_key: [u8; 32],
+}
+
+impl EnvInputs {
+    /// Inputs with this build's suite version, commit, commit time and fix claims.
+    pub fn this_build() -> EnvInputs {
+        let version = lil_protocol::BUILD_ID
+            .split_once('+')
+            .map_or(lil_protocol::BUILD_ID, |(v, _)| v);
+        let commit = Some(SUITE_COMMIT.to_string()).filter(|c| !c.is_empty());
+        // With no git the build knows neither its commit nor its trailers.
+        let fixes = commit.is_some().then(|| {
+            super::fixes::build_claims()
+                .into_iter()
+                .map(|(id, _, n)| format!("{id}@{n}"))
+                .collect()
+        });
+        EnvInputs {
+            suite_version: version.to_string(),
+            suite_commit: commit,
+            suite_committed: SUITE_COMMITTED.parse().ok(),
+            suite_fixes: fixes,
+            ..EnvInputs::default()
+        }
+    }
+}
+
+/// `text` with no path in it (module docs): trimmed, and only its last part when it holds a
+/// `\` or `/`; `None` when nothing is left.
+fn plain(text: &str) -> Option<String> {
+    let last = text
+        .trim()
+        .rsplit(['\\', '/'])
+        .find(|p| !p.trim().is_empty())?
+        .trim();
+    (!last.is_empty()).then(|| last.to_string())
+}
+
+/// The HMAC-SHA-256 of `text` under `key` (RFC 2104), lowercase hex.
+fn hmac(key: &[u8], text: &[u8]) -> String {
+    let mut block = [0u8; 64];
+    if key.len() > block.len() {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    inner.update(block.map(|b| b ^ 0x36));
+    inner.update(text);
+    let mut outer = Sha256::new();
+    outer.update(block.map(|b| b ^ 0x5c));
+    outer.update(inner.finalize());
+    hex(&outer.finalize())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// A `suite.toml` key part as a setting's key keeps it (module docs).
+fn key_part(key: &[u8; 32], part: &str) -> String {
+    if part.contains(['\\', '/', ':']) {
+        format!("#{}", &hmac(key, part.as_bytes())[..12])
+    } else {
+        part.to_string()
+    }
+}
+
+/// `suite.toml`'s values, each by its dotted key (`caps.monthly`, `workspaces[0].path`) with the
+/// HMAC-SHA-256 under `key` of its value (a string's text, any other value as TOML writes
+/// it); none when it isn't TOML.
+pub fn settings_of(suite_toml: &str, key: &[u8; 32]) -> BTreeMap<String, String> {
+    fn walk(key: &[u8; 32], prefix: &str, value: &toml::Value, out: &mut BTreeMap<String, String>) {
+        match value {
+            toml::Value::Table(table) => {
+                for (k, v) in table {
+                    let name = if prefix.is_empty() {
+                        key_part(key, k)
+                    } else {
+                        format!("{prefix}.{}", key_part(key, k))
+                    };
+                    walk(key, &name, v, out);
+                }
+            }
+            toml::Value::Array(items) => {
+                for (i, v) in items.iter().enumerate() {
+                    walk(key, &format!("{prefix}[{i}]"), v, out);
+                }
+            }
+            toml::Value::String(text) => {
+                out.insert(prefix.to_string(), hmac(key, text.as_bytes()));
+            }
+            other => {
+                let text = other.to_string();
+                out.insert(prefix.to_string(), hmac(key, text.as_bytes()));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    if let Ok(table) = suite_toml.parse::<toml::Table>() {
+        walk(key, "", &toml::Value::Table(table), &mut out);
+    }
+    out
+}
+
+impl EnvRecord {
+    /// The record `inputs` make (module docs).
+    pub fn of(inputs: &EnvInputs) -> EnvRecord {
+        let capture = inputs.capture.as_ref();
+        let text = |v: Option<&Value>| v.and_then(Value::as_str).and_then(plain);
+        let mut nodes: Vec<Node> = capture
+            .and_then(|c| c["nodes"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|n| {
+                Some(Node {
+                    name: text(n.get("name"))?,
+                    version: text(n.get("version")).or_else(|| text(n.get("git_rev"))),
+                })
+            })
+            .collect();
+        nodes.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
+        nodes.dedup();
+        let torch = match capture.map(|c| TorchBuild::of(&c["system_stats"])) {
+            Some(TorchBuild::Cuda {
+                version,
+                major,
+                minor,
+            }) => Torch {
+                version: plain(&version),
+                cuda: Some(format!("{major}.{minor}")),
+            },
+            Some(TorchBuild::Cpu { version } | TorchBuild::NoCuda { version }) => Torch {
+                version: plain(&version),
+                cuda: None,
+            },
+            Some(TorchBuild::Missing) | None => Torch::default(),
+        };
+        let mut models: Vec<Model> = inputs
+            .models
+            .iter()
+            .filter_map(|(id, sha256)| {
+                Some(Model {
+                    id: plain(id)?,
+                    sha256: sha256.clone(),
+                })
+            })
+            .collect();
+        models.sort();
+        models.dedup();
+        EnvRecord {
+            suite: Suite {
+                version: plain(&inputs.suite_version).unwrap_or_default(),
+                commit: inputs.suite_commit.as_deref().and_then(plain),
+                committed: inputs.suite_committed,
+                fixes: inputs.suite_fixes.as_ref().map(|ids| {
+                    let mut ids: Vec<String> = ids.iter().filter_map(|id| plain(id)).collect();
+                    ids.sort();
+                    ids.dedup();
+                    ids
+                }),
+            },
+            apps: inputs
+                .apps
+                .iter()
+                .filter_map(|(name, build_id)| {
+                    let version = build_id
+                        .split_once('+')
+                        .map_or(build_id.as_str(), |(v, _)| v);
+                    Some(App {
+                        name: plain(name)?,
+                        version: plain(version),
+                        commit: None,
+                    })
+                })
+                .collect(),
+            windows_build: inputs.windows_build.as_deref().and_then(plain),
+            driver: inputs
+                .driver
+                .as_deref()
+                .and_then(plain)
+                .or_else(|| text(capture.and_then(|c| c.get("driver")))),
+            comfyui: Comfy {
+                version: text(capture.and_then(|c| c.get("comfyui"))),
+                nodes,
+            },
+            torch,
+            git: inputs.git.as_deref().and_then(plain),
+            git_lfs: inputs.git_lfs.as_deref().and_then(plain),
+            models,
+            settings: inputs
+                .suite_toml
+                .as_deref()
+                .map(|toml| settings_of(toml, &inputs.hash_key))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Its JSON, as stored.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// Its hash: the SHA-256 of [`EnvRecord::to_json`], lowercase hex.
+    pub fn hash(&self) -> String {
+        hex(&Sha256::digest(self.to_json().as_bytes()))
+    }
+
+    /// Each field as a dotted path with its value as text, a list's entries by their name
+    /// ([`changed`]).
+    fn fields(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        let mut put = |k: String, v: Option<&str>| {
+            out.insert(k, v.unwrap_or("").to_string());
+        };
+        put("suite.version".into(), Some(&self.suite.version));
+        put("suite.commit".into(), self.suite.commit.as_deref());
+        put(
+            "suite.fixes".into(),
+            self.suite.fixes.as_ref().map(|f| f.join(",")).as_deref(),
+        );
+        for app in &self.apps {
+            put(format!("apps.{}.version", app.name), app.version.as_deref());
+            put(format!("apps.{}.commit", app.name), app.commit.as_deref());
+        }
+        put("windows_build".into(), self.windows_build.as_deref());
+        put("driver".into(), self.driver.as_deref());
+        put("comfyui.version".into(), self.comfyui.version.as_deref());
+        for node in &self.comfyui.nodes {
+            put(
+                format!("comfyui.nodes.{}", node.name),
+                node.version.as_deref(),
+            );
+        }
+        put("torch.version".into(), self.torch.version.as_deref());
+        put("torch.cuda".into(), self.torch.cuda.as_deref());
+        put("git".into(), self.git.as_deref());
+        put("git_lfs".into(), self.git_lfs.as_deref());
+        let mut models: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for m in &self.models {
+            models.entry(&m.id).or_default().push(&m.sha256);
+        }
+        for (id, hashes) in models {
+            put(format!("models.{id}"), Some(&hashes.join(",")));
+        }
+        for (key, hash) in &self.settings {
+            put(format!("settings.{key}"), Some(hash));
+        }
+        out
+    }
+}
+
+/// The fields that differ from `older` to `newer`, by their dotted paths, sorted (a list's
+/// entries by their name: `comfyui.nodes.<name>`, `models.<id>`, `apps.<name>.version`); a
+/// setting by its key (`settings.<key>`), never its value, which the record doesn't hold.
+pub fn changed(older: &EnvRecord, newer: &EnvRecord) -> Vec<String> {
+    let (a, b) = (older.fields(), newer.fields());
+    let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+    keys.into_iter()
+        .filter(|k| a.get(*k) != b.get(*k))
+        .cloned()
+        .collect()
+}
+
+/// A run that is open (module docs).
+struct OpenRun {
+    kind: String,
+    key: String,
+    /// The span it runs in.
+    span: Option<String>,
+    started_ms: i64,
+    env_hash: Option<String>,
+    /// The findings that occurred in its span.
+    findings: BTreeSet<String>,
+    /// Its record is being taken: an end waits for it ([`Diagnostics::run_closed`]).
+    recording: bool,
+    /// When and how it ended, while its record is still being taken.
+    ended: Option<(i64, bool)>,
+    /// The spans of the occurrences written in it before its record was taken.
+    unrecorded: BTreeSet<String>,
+}
+
+impl OpenRun {
+    fn row(&self, ended: Option<(i64, bool)>) -> RunRow {
+        let id_text = format!("{}\n{}\n{}", self.kind, self.key, self.started_ms);
+        let digest = Sha256::digest(id_text.as_bytes());
+        let mut id = [0u8; 8];
+        id.copy_from_slice(&digest[..8]);
+        RunRow {
+            id: i64::from_be_bytes(id) & i64::MAX,
+            kind: self.kind.clone(),
+            key: self.key.clone(),
+            started_ms: self.started_ms,
+            ended_ms: ended.map(|(at, _)| at),
+            env_hash: self.env_hash.clone(),
+            ok: ended.map(|(_, ok)| ok),
+            findings: ended.map(|_| {
+                serde_json::to_string(&self.findings).unwrap_or_else(|_| "[]".to_string())
+            }),
+        }
+    }
+}
+
+/// Where in `open` the run of an occurrence reported in span `span` is: the run open in that
+/// span, else in its parent.
+fn run_of(open: &[OpenRun], span: &Span) -> Option<usize> {
+    let exact = open
+        .iter()
+        .position(|r| r.span.as_deref() == Some(span.id()));
+    exact.or_else(|| {
+        let parent = span.fields().parent?;
+        open.iter()
+            .position(|r| r.span.as_deref() == Some(parent.as_str()))
+    })
+}
+
+/// The records and runs inside [`Diagnostics`].
+#[derive(Default)]
+pub(super) struct EnvBook {
+    /// The newest record's hash.
+    current: Mutex<Option<String>>,
+    /// The records written this core run.
+    stored: Mutex<HashSet<String>>,
+    /// The runs that are open.
+    open: Mutex<Vec<OpenRun>>,
+    /// Git's and Git LFS's versions, read once per core run (the `git_floor` check reads its
+    /// own each time it runs).
+    git: tokio::sync::OnceCell<(Option<String>, Option<String>)>,
+    /// This Windows' build, read once per core run.
+    windows_build: OnceLock<Option<String>>,
+}
+
+impl Diagnostics {
+    /// The environment now (module docs), gathered from this core's sources: the apps that
+    /// said hello, the GPU reading, the engine's capture, the model files `graph` names (none
+    /// without one) with the inventory's hashes, Git (as the checks read it; none before the
+    /// checks are set) and `suite.toml`.
+    pub async fn environment(&self, graph: Option<&Value>) -> EnvRecord {
+        let mut inputs = EnvInputs::this_build();
+        // The key may wait for the store's writer the first time.
+        let store = self.store.clone();
+        inputs.hash_key = match tokio::task::spawn_blocking(move || store.env_key()).await {
+            Ok(key) => key,
+            Err(_) => self.store.env_key(),
+        };
+        inputs.apps = self.apps();
+        inputs.windows_build = self
+            .envs
+            .windows_build
+            .get_or_init(lil_platform::desktop::windows_build)
+            .clone();
+        inputs.driver = self
+            .sources
+            .telemetry
+            .as_ref()
+            .and_then(|t| t.snapshot().gpu.map(|g| g.driver));
+        let engines = self
+            .sources
+            .engines
+            .as_ref()
+            .and_then(|slot| slot.get().cloned());
+        if let Some(engines) = engines {
+            let part = environment::record_part(&engines, graph).await;
+            inputs.capture = part.capture;
+            inputs.models = part.models;
+        }
+        let (git, git_lfs) = self
+            .envs
+            .git
+            .get_or_init(|| self.git_versions())
+            .await
+            .clone();
+        inputs.git = git;
+        inputs.git_lfs = git_lfs;
+        inputs.suite_toml = self.env.read_suite_toml().ok();
+        EnvRecord::of(&inputs)
+    }
+
+    /// Keeps `record` (module docs): written once per hash, and the newest record from now on;
+    /// its hash.
+    pub fn keep_record(&self, record: &EnvRecord) -> String {
+        let hash = record.hash();
+        if lock(&self.envs.stored).insert(hash.clone()) {
+            self.store.write(vec![Row::EnvRecord(EnvRecordRow {
+                hash: hash.clone(),
+                at_ms: ms(self.clock.utc_now()),
+                record: record.to_json(),
+            })]);
+        }
+        *lock(&self.envs.current) = Some(hash.clone());
+        hash
+    }
+
+    /// The record of hash `hash`, as committed (known issues match on it). It waits for the
+    /// store's writer: on the runtime, call it with `spawn_blocking`.
+    pub fn env_record(&self, hash: &str) -> Option<Value> {
+        if lock(&self.envs.stored).contains(hash) {
+            self.store.flush();
+        }
+        serde_json::from_str(&self.store.env_record(hash)?).ok()
+    }
+
+    /// Opens run `key` of `kind` now, in the current span (module docs). A run already open
+    /// with that kind and key is left as it is.
+    pub fn run_opened(&self, kind: &str, key: &str) {
+        let span = crate::events::span::current().map(|s| s.id().to_string());
+        let mut open = lock(&self.envs.open);
+        if open.iter().any(|r| r.kind == kind && r.key == key) {
+            return;
+        }
+        open.push(OpenRun {
+            kind: kind.to_string(),
+            key: key.to_string(),
+            span,
+            started_ms: ms(self.clock.utc_now()),
+            env_hash: None,
+            findings: BTreeSet::new(),
+            recording: false,
+            ended: None,
+            unrecorded: BTreeSet::new(),
+        });
+    }
+
+    /// Run `key` of `kind` will have its record taken ([`Diagnostics::run_recorded`]): its end
+    /// waits for it. Called before the record is taken in a task of its own, so an end that
+    /// comes first can't write the run without its record.
+    pub fn run_recording(&self, kind: &str, key: &str) {
+        if let Some(run) = lock(&self.envs.open)
+            .iter_mut()
+            .find(|r| r.kind == kind && r.key == key)
+        {
+            run.recording = true;
+        }
+    }
+
+    /// Takes the environment record now for run `key` of `kind` ([`Diagnostics::environment`]
+    /// with the graph it runs, [`Diagnostics::keep_record`]) and writes the run's row, ended
+    /// when its end came first; the occurrences written in it before get the record; its hash.
+    /// With no such run open, the record is only kept.
+    pub async fn run_recorded(&self, kind: &str, key: &str, graph: Option<&Value>) -> String {
+        self.run_recording(kind, key);
+        let record = self.environment(graph).await;
+        let hash = self.keep_record(&record);
+        let mut rows = Vec::new();
+        {
+            let mut open = lock(&self.envs.open);
+            if let Some(at) = open.iter().position(|r| r.kind == kind && r.key == key) {
+                let run = &mut open[at];
+                run.env_hash = Some(hash.clone());
+                run.recording = false;
+                if !run.unrecorded.is_empty() {
+                    rows.push(Row::EnvFill(EnvFillRow {
+                        hash: hash.clone(),
+                        spans: std::mem::take(&mut run.unrecorded).into_iter().collect(),
+                        since_ms: run.started_ms,
+                    }));
+                }
+                match run.ended {
+                    Some(ended) => rows.push(Row::Run(open.swap_remove(at).row(Some(ended)))),
+                    None => rows.push(Row::Run(run.row(None))),
+                }
+            }
+        }
+        if !rows.is_empty() {
+            self.store.write(rows);
+        }
+        hash
+    }
+
+    /// Run `key` of `kind` ended now, `ok` or not: its row is written with the findings that
+    /// occurred in it, once its record is taken when that is under way. A run that isn't open
+    /// is left alone.
+    pub fn run_closed(&self, kind: &str, key: &str, ok: bool) {
+        let now_ms = ms(self.clock.utc_now());
+        let run = {
+            let mut open = lock(&self.envs.open);
+            let Some(at) = open.iter().position(|r| r.kind == kind && r.key == key) else {
+                return;
+            };
+            if open[at].recording {
+                open[at].ended = Some((now_ms, ok));
+                return;
+            }
+            open.swap_remove(at)
+        };
+        self.store
+            .write(vec![Row::Run(run.row(Some((now_ms, ok))))]);
+    }
+
+    /// The hash of the record an occurrence reported in span `span` happened under (module
+    /// docs: the run open in that span, else in its parent), and its finding (`finding` gives
+    /// its id) joins that run. In a run whose record isn't taken yet it is `None`, and the
+    /// occurrence gets the record once it is taken ([`Diagnostics::unrecorded_written`]).
+    pub(super) fn occurred_in(
+        &self,
+        span: Option<&Span>,
+        finding: impl FnOnce() -> String,
+    ) -> Option<String> {
+        if let Some(span) = span {
+            let mut open = lock(&self.envs.open);
+            if let Some(at) = run_of(&open, span) {
+                let run = &mut open[at];
+                run.findings.insert(finding());
+                return run.env_hash.clone();
+            }
+        }
+        lock(&self.envs.current).clone()
+    }
+
+    /// An occurrence reported in span `span` with no record ([`Diagnostics::occurred_in`]) was
+    /// queued: when its run has no record yet, the run's record fills it once taken; when the
+    /// record was taken since, it fills it now. Called after the row is queued, so the fill
+    /// always comes after it. A run that has ended since leaves it without one.
+    pub(super) fn unrecorded_written(&self, span: &Span) {
+        let fill = {
+            let mut open = lock(&self.envs.open);
+            let Some(at) = run_of(&open, span) else {
+                return;
+            };
+            let run = &mut open[at];
+            match &run.env_hash {
+                None => {
+                    run.unrecorded.insert(span.id().to_string());
+                    return;
+                }
+                Some(hash) => EnvFillRow {
+                    hash: hash.clone(),
+                    spans: vec![span.id().to_string()],
+                    since_ms: run.started_ms,
+                },
+            }
+        };
+        self.store.write(vec![Row::EnvFill(fill)]);
+    }
+
+    /// The graph a job of kind `kind` with `args` runs, whose model files its record lists:
+    /// a `comfy.prompt` job's `graph`; none for every other kind (module docs).
+    pub fn job_graph<'a>(kind: &str, args: &'a Value) -> Option<&'a Value> {
+        (kind == PROMPT_KIND).then(|| args.get("graph")).flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test] // spec: QA-110
+    fn a_path_keeps_only_its_last_part() {
+        assert_eq!(
+            plain(r"C:\Users\Fake\models\a.safetensors").as_deref(),
+            Some("a.safetensors")
+        );
+        assert_eq!(
+            plain("loras/b.safetensors").as_deref(),
+            Some("b.safetensors")
+        );
+        assert_eq!(
+            plain("2.47.1.windows.1").as_deref(),
+            Some("2.47.1.windows.1")
+        );
+        assert_eq!(plain("  "), None);
+        let key = [7u8; 32];
+        assert_eq!(
+            key_part(&key, r"C:\Users\Fake"),
+            format!("#{}", &hmac(&key, br"C:\Users\Fake")[..12])
+        );
+        assert_eq!(key_part(&key, "monthly"), "monthly");
+    }
+
+    /// RFC 4231's test case 2.
+    #[test] // spec: QA-110
+    fn hmac_is_rfc_2104() {
+        assert_eq!(
+            hmac(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+
+    #[test] // spec: QA-110
+    fn torch_cuda_is_pytorchs_own_form() {
+        let with = |v: &str| {
+            let inputs = EnvInputs {
+                capture: Some(serde_json::json!({
+                    "system_stats": {"system": {"pytorch_version": v}},
+                })),
+                ..EnvInputs::default()
+            };
+            EnvRecord::of(&inputs).torch
+        };
+        assert_eq!(with("2.11.0+cu130").cuda.as_deref(), Some("13.0"));
+        assert_eq!(with("2.7.0+cu128").cuda.as_deref(), Some("12.8"));
+        assert_eq!(
+            with("2.11.0+cu130").version.as_deref(),
+            Some("2.11.0+cu130")
+        );
+        assert_eq!(with("2.11.0+cpu").cuda, None);
+        assert_eq!(with("2.11.0").cuda, None);
+    }
+}

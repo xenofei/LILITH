@@ -13,9 +13,19 @@
 //! the newest [`KEEP_CAPTURES`] per engine ([`store_capture`]); `engines.environment` ([`environment`]) shows the newest two and what
 //! changed between them ([`changes`]). The suite records environments and never restores one
 //! (CORE-130; CORE-166 is Later).
+//!
+//! **The environment record** (diagnostics, QA-110; Appendix M "The environment record and
+//! runs") shares this capture: [`record_part`] gives it the newest capture of this core run,
+//! or before this run has one the newest stored capture (read once per run), and for a graph
+//! the model files it names as ComfyUI runs it (its node replacements applied, as the prompt's
+//! checks apply them: [`super::supervisor::Comfy::graph_info_for_record`]; as submitted before
+//! this core run has read them) with the hashes of the newest inventory, or before this run
+//! has one those the suite `state.db` keeps (`model_hashes`, read once per run, when a graph
+//! first asks). No model file is read for it: the hashes are the inventory's (CORE-164).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use lil_protocol::{ErrorBody, codes};
 use rusqlite::params;
@@ -24,6 +34,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::engines::Engines;
+use crate::engines::comfyui::inventory;
 use crate::jobs::EngineKind;
 use crate::state::{StateDb, StateError};
 
@@ -294,6 +305,59 @@ pub async fn store_capture(
         run().map_err(|e| StateError::Io(e.to_string()))
     })
     .await
+}
+
+/// The engine's part of the environment record (module docs): the newest capture (an
+/// [`EnvCapture`] as JSON), and the id and SHA-256 of each model file a graph names, as the
+/// inventory hashed it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RecordPart {
+    pub capture: Option<Value>,
+    /// `(id, sha256)` ([`inventory::models_used`]); none without a graph.
+    pub models: Vec<(String, String)>,
+}
+
+/// The engine's part of the environment record now, with the model files `graph` names (none
+/// without one; module docs). Never hashes a file.
+pub async fn record_part(engines: &Engines, graph: Option<&Value>) -> RecordPart {
+    let comfy = engines.comfy();
+    let capture = match comfy.capture() {
+        Some(capture) => Some((*capture).clone()),
+        None => comfy
+            .stored_capture()
+            .get_or_init(|| async {
+                recent(&comfy.suite_state(), EngineKind::ComfyUi.wire(), 1)
+                    .await
+                    .ok()
+                    .and_then(|mut c| (!c.is_empty()).then(|| c.swap_remove(0)))
+            })
+            .await
+            .clone(),
+    };
+    let models = match graph {
+        None => Vec::new(),
+        Some(graph) => {
+            let refs = match comfy.graph_info_for_record().await {
+                Some(info) => super::graph::model_refs(&info.replaced(graph).0),
+                None => super::graph::model_refs(graph),
+            };
+            if refs.is_empty() {
+                Vec::new()
+            } else if let Some(inventory) = comfy.last_inventory() {
+                inventory::models_used(&inventory.files, &refs)
+            } else {
+                let stored = comfy
+                    .stored_files()
+                    .get_or_init(|| async {
+                        Arc::new(inventory::stored_files(&comfy.suite_state()).await)
+                    })
+                    .await
+                    .clone();
+                inventory::models_used(&stored, &refs)
+            }
+        }
+    };
+    RecordPart { capture, models }
 }
 
 /// The newest `limit` captures of `engine`, newest first. A capture that isn't JSON (the file

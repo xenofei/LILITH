@@ -195,6 +195,14 @@ pub(crate) struct Comfy {
     inventory: Mutex<Option<(u64, Arc<Inventory>)>>,
     /// The newest inventory of this core run, whatever its epoch (`models.report`).
     last_inventory: Mutex<Option<Arc<Inventory>>>,
+    /// The newest environment capture of this core run (the inventory job's), which the
+    /// environment record shares ([`super::environment::record_part`]).
+    capture: Mutex<Option<Arc<Value>>>,
+    /// The newest capture the suite `state.db` keeps, read once per core run, and the model
+    /// files and hashes it keeps, read once per core run when a graph first asks
+    /// ([`super::environment::record_part`]).
+    stored_capture: tokio::sync::OnceCell<Option<Value>>,
+    stored_files: tokio::sync::OnceCell<Arc<Vec<super::inventory::ModelFile>>>,
     /// The asset catalogue as probed in a readiness epoch (ARCH-065).
     catalogue: Mutex<Option<CatalogueProbe>>,
 }
@@ -250,6 +258,30 @@ struct CatalogueProbe {
 pub(crate) struct GraphInfo {
     pub object_info: Arc<Value>,
     pub replacements: Value,
+}
+
+impl GraphInfo {
+    /// A copy of `graph` as ComfyUI runs it: its node replacements applied for the classes
+    /// ComfyUI doesn't have, each only to a class it has (review M9), as ComfyUI applies them;
+    /// with each `(old, new)` class pair applied, in node order.
+    pub(crate) fn replaced(&self, graph: &Value) -> (Value, Vec<(String, String)>) {
+        let missing_classes: serde_json::Map<String, Value> = self
+            .replacements
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(class, _)| self.object_info.get(class.as_str()).is_none())
+            .filter(|(_, entry)| {
+                super::graph::replacement_class(entry)
+                    .is_some_and(|new| self.object_info.get(new).is_some())
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut replaced = graph.clone();
+        let applied =
+            super::graph::apply_node_replacements(&mut replaced, &Value::Object(missing_classes));
+        (replaced, applied)
+    }
 }
 
 impl Comfy {
@@ -311,6 +343,9 @@ impl Comfy {
             graph_info: tokio::sync::Mutex::new(None),
             inventory: Mutex::new(None),
             last_inventory: Mutex::new(None),
+            capture: Mutex::new(None),
+            stored_capture: tokio::sync::OnceCell::new(),
+            stored_files: tokio::sync::OnceCell::new(),
             catalogue: Mutex::new(None),
         })
     }
@@ -703,6 +738,29 @@ impl Comfy {
         lock(&self.last_inventory).clone()
     }
 
+    /// Keeps the environment capture the inventory job took (an [`super::EnvCapture`] as
+    /// JSON), whether or not it was stored: the environment record shares it.
+    pub(crate) fn set_capture(&self, capture: Value) {
+        *lock(&self.capture) = Some(Arc::new(capture));
+    }
+
+    /// The newest environment capture of this core run, if one was taken.
+    pub(crate) fn capture(&self) -> Option<Arc<Value>> {
+        lock(&self.capture).clone()
+    }
+
+    /// The newest capture the suite `state.db` keeps, read once per core run.
+    pub(crate) fn stored_capture(&self) -> &tokio::sync::OnceCell<Option<Value>> {
+        &self.stored_capture
+    }
+
+    /// The model files and hashes the suite `state.db` keeps, read once per core run.
+    pub(crate) fn stored_files(
+        &self,
+    ) -> &tokio::sync::OnceCell<Arc<Vec<super::inventory::ModelFile>>> {
+        &self.stored_files
+    }
+
     /// The inventory refreshed since the engine last became ready, if any.
     pub(crate) fn current_inventory(&self) -> Option<Arc<Inventory>> {
         let epoch = self.ready_epoch();
@@ -740,6 +798,25 @@ impl Comfy {
         });
         *cached = Some((epoch, info.clone()));
         Ok(info)
+    }
+
+    /// The [`GraphInfo`] a job's environment record applies to its graph (diagnostics,
+    /// QA-110): this readiness epoch's, read now when ComfyUI is ready and it hasn't been
+    /// (the prompt's checks then use the same), else the newest this core run read; `None`
+    /// before any.
+    pub(crate) async fn graph_info_for_record(&self) -> Option<Arc<GraphInfo>> {
+        let (_, ready) = *self.ready.borrow();
+        if ready
+            && let Some(client) = &self.client
+            && let Ok(info) = self.graph_info(client).await
+        {
+            return Some(info);
+        }
+        self.graph_info
+            .lock()
+            .await
+            .as_ref()
+            .map(|(_, info)| info.clone())
     }
 
     /// A new call id (`c_<16 hex>`) for a usage draft no tool call made.

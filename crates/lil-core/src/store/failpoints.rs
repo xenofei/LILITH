@@ -78,6 +78,9 @@ pub const NAMES: &[&str] = &[
     // After a rescan's check of the ComfyUI inbox's output folder, before it lists the folder
     // (plan 4b, Task 18; CORE-179).
     "inbox.before_scan",
+    // Plan DF, Task 19: before the core start's environment record is taken, in its own task
+    // (QA-110); a test holds it here to see that the pipe doesn't wait on it.
+    "diagnostics.before_env_record",
     // After `collection.save` put the entry whose `refs` or `rule` it replaces in the trash,
     // before the YAML edit; and the same in `trash.restore`'s swap of such an entry (plan 4c,
     // Task 5; CORE-155).

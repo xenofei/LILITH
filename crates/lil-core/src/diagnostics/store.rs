@@ -6,6 +6,14 @@
 //!   `fix_runs`, `heartbeats` and `meta`. A finding's `state` and `verified_fixed_at` are what
 //!   pinning reads; its state machine is in [`super::findings`]. An occurrence row counts the
 //!   repeats of its time ([`Row::Repeats`] raises its count).
+//! - **`env_records`** holds each distinct environment record once, by its hash
+//!   ([`Row::EnvRecord`]; writing it again only moves its `at` on); **`runs`** a row per core
+//!   start and per job run ([`Row::Run`], written whole when the run's record is taken and
+//!   again when it ends; [`super::envrecord`]); [`Row::EnvFill`] gives the occurrences written
+//!   in a run before its record was taken that record.
+//! - **`meta`** keeps `env_key`, this install's random key for the environment records'
+//!   HMACs ([`Store::env_key`]): made the first time a record is taken, never bundled and
+//!   never shown.
 //! - **`finding_keys`** holds, for each finding, the keys of the operations that met it in its
 //!   current episode (at most [`super::findings::MAX_KEYS`]; a key is a 64-bit hash of the
 //!   operation's whole subject, a path or an id, with its operation's id), and while it carries
@@ -38,8 +46,10 @@
 //!   left alone, as a store that can't open (below).
 //! - **Pruning** ([`Store::prune`]) runs when the writer starts and every [`PRUNE_EVERY`] of the
 //!   clock's monotonic time:
-//!   first the rows of `occurrences`, `errors` and `events` older than [`KEEP_FOR`], then the
-//!   oldest of them until the file's pages are under [`STORE_CAP`]. A pinned row is never
+//!   first the rows of `occurrences`, `errors`, `events` and `runs` older than [`KEEP_FOR`],
+//!   and the environment records stored that long ago that no occurrence or run names any more;
+//!   then the oldest of `occurrences`, `errors` and `events` until the file's pages are under
+//!   [`STORE_CAP`]. A pinned row is never
 //!   pruned by these: an occurrence of an open finding (any state but `verified_fixed` and
 //!   `dismissed`) or of one verified fixed less than [`PINNED_AFTER_FIX`] ago. When pinned
 //!   evidence passes [`PINNED_CAP`], the largest finding's middle occurrences go first (it
@@ -365,6 +375,47 @@ pub struct FixRunRow {
     pub undo: Option<String>,
 }
 
+/// An environment record (the `env_records` table), stored once per distinct hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvRecordRow {
+    /// The SHA-256 of `record`, as lowercase hex.
+    pub hash: String,
+    /// When it was first stored, in ms since the Unix epoch.
+    pub at_ms: i64,
+    /// The record, as JSON.
+    pub record: String,
+}
+
+/// A run (the `runs` table): a core start or a job's run, written whole (its `id` replaces
+/// the earlier row of the same run).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRow {
+    /// Made from its kind, key and start, so the run's later row replaces its first.
+    pub id: i64,
+    /// `core_start` or `job:<kind>`.
+    pub kind: String,
+    /// The core start's span id, or the job's id.
+    pub key: String,
+    pub started_ms: i64,
+    /// `None` while it runs.
+    pub ended_ms: Option<i64>,
+    /// The hash of the environment record it ran under.
+    pub env_hash: Option<String>,
+    /// `None` while it runs.
+    pub ok: Option<bool>,
+    /// The ids of the findings that occurred in it, as a JSON list; `None` while it runs.
+    pub findings: Option<String>,
+}
+
+/// The occurrences written in a run before its record was taken get it: each of `spans`'
+/// occurrence rows since `since_ms` with no record ([`super::envrecord`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvFillRow {
+    pub hash: String,
+    pub spans: Vec<String>,
+    pub since_ms: i64,
+}
+
 /// A row for [`Store::write`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
@@ -380,6 +431,10 @@ pub enum Row {
     Repeats(RepeatsRow),
     Heartbeat(HeartbeatRow),
     FixRun(FixRunRow),
+    /// Written once per hash (`INSERT OR IGNORE`).
+    EnvRecord(EnvRecordRow),
+    Run(RunRow),
+    EnvFill(EnvFillRow),
 }
 
 /// What the writer is asked to do, in order.
@@ -511,6 +566,9 @@ pub struct Store {
     path: PathBuf,
     /// The row id of the first event this run keeps ([`Store::run_from`]).
     run_from: i64,
+    /// This install's key for the environment records' HMACs, once asked for
+    /// ([`Store::env_key`]).
+    env_key: std::sync::OnceLock<[u8; 32]>,
 }
 
 impl std::fmt::Debug for Store {
@@ -627,7 +685,21 @@ impl Store {
             writer: Mutex::new(Some(writer)),
             path: path.to_path_buf(),
             run_from,
+            env_key: std::sync::OnceLock::new(),
         }
+    }
+
+    /// This install's key for the environment records' HMACs (module docs): read from `meta`
+    /// the first time it is asked for in a run, or made at random and kept there. A store that
+    /// can't keep it or read it (in memory, closed, or a failed read) has one for this run. It
+    /// may wait for the writer: on the runtime, ask it with `spawn_blocking`.
+    pub fn env_key(&self) -> [u8; 32] {
+        *self
+            .env_key
+            .get_or_init(|| match self.shared.conn().as_ref() {
+                Some(conn) => env_key_of(conn),
+                None => new_env_key().0,
+            })
     }
 
     /// Queues `batch` for the writer; never waits.
@@ -950,6 +1022,76 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<String>>>()
         })
         .unwrap_or_default()
+    }
+
+    /// The environment record committed with hash `hash`, as JSON.
+    pub(crate) fn env_record(&self, hash: &str) -> Option<String> {
+        let guard = self.shared.reads();
+        let conn = guard.as_ref()?;
+        conn.prepare_cached("SELECT record FROM env_records WHERE hash = ?1")
+            .and_then(|mut stmt| stmt.query_row([hash], |r| r.get(0)).optional())
+            .ok()
+            .flatten()
+    }
+
+    /// The committed occurrence rows of the finding whose key is `key`, grouped by the
+    /// environment record they happened under (`None`: no record): each with the newest row's
+    /// time (claims from commits, [`super::Diagnostics::claim_from_build`]).
+    pub(crate) fn occurrences_by_record(&self, key: &str) -> Vec<(Option<String>, i64)> {
+        let guard = self.shared.reads();
+        let Some(conn) = guard.as_ref() else {
+            return Vec::new();
+        };
+        conn.prepare_cached(
+            "SELECT env_record, MAX(at) FROM occurrences WHERE finding = ?1 GROUP BY env_record",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([key], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap_or_default()
+    }
+
+    /// Every run committed, oldest first.
+    pub fn runs(&self) -> Vec<RunRow> {
+        let guard = self.shared.reads();
+        let Some(conn) = guard.as_ref() else {
+            return Vec::new();
+        };
+        conn.prepare_cached(
+            "SELECT id, kind, key, started, ended, env_hash, ok, findings FROM runs \
+             ORDER BY started, id",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| {
+                Ok(RunRow {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    key: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    started_ms: r.get(3)?,
+                    ended_ms: r.get(4)?,
+                    env_hash: r.get(5)?,
+                    ok: r.get::<_, Option<i64>>(6)?.map(|v| v != 0),
+                    findings: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap_or_default()
+    }
+
+    /// How many environment records are committed.
+    pub fn env_record_count(&self) -> u64 {
+        let guard = self.shared.reads();
+        guard
+            .as_ref()
+            .and_then(|c| {
+                c.query_row("SELECT COUNT(*) FROM env_records", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .ok()
+            })
+            .map_or(0, |n| u64::try_from(n).unwrap_or(0))
     }
 
     /// Commits what is queued, closes the file and stops the writer (at the core's shutdown,
@@ -1456,9 +1598,105 @@ fn insert(conn: &mut Connection, rows: &[Row]) -> rusqlite::Result<()> {
                 )?
                 .execute(params![r.id, r.finding, r.fix, r.at_ms, r.result, r.undo])?;
             }
+            Row::EnvRecord(r) => {
+                tx.prepare_cached(
+                    "INSERT INTO env_records (hash, at, record) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(hash) DO UPDATE SET at = MAX(at, excluded.at)",
+                )?
+                .execute(params![r.hash, r.at_ms, r.record])?;
+            }
+            Row::EnvFill(r) => {
+                let mut fill = tx.prepare_cached(
+                    "UPDATE occurrences SET env_record = ?1 \
+                     WHERE span = ?2 AND at >= ?3 AND env_record IS NULL",
+                )?;
+                for span in &r.spans {
+                    fill.execute(params![r.hash, span, r.since_ms])?;
+                }
+            }
+            Row::Run(r) => {
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO runs (id, kind, key, started, ended, env_hash, ok, \
+                     findings) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )?
+                .execute(params![
+                    r.id,
+                    r.kind,
+                    r.key,
+                    r.started_ms,
+                    r.ended_ms,
+                    r.env_hash,
+                    r.ok.map(i64::from),
+                    r.findings
+                ])?;
+            }
         }
     }
     tx.commit()
+}
+
+/// The key `meta` keeps as `env_key` (64 hex digits). When it keeps none, a new random one is
+/// written (`INSERT OR IGNORE`), and when it keeps a value that isn't a key (not 64 hex digits,
+/// or not text), that value is replaced once (an `UPDATE` guarded on it); either way the key is
+/// read back, so a kept key is never replaced. When `meta` can't be read, or the key can't be
+/// read back, a key for this run only, and nothing is written.
+fn env_key_of(conn: &Connection) -> [u8; 32] {
+    use rusqlite::types::Value as Sql;
+    let kept = || {
+        conn.query_row("SELECT value FROM meta WHERE key = 'env_key'", [], |r| {
+            r.get::<_, Sql>(0)
+        })
+        .optional()
+    };
+    let key_in = |value: &Sql| match value {
+        Sql::Text(hex) => key_of_hex(hex),
+        _ => None,
+    };
+    let old = match kept() {
+        Err(_) => return new_env_key().0,
+        Ok(Some(value)) => match key_in(&value) {
+            Some(key) => return key,
+            None => Some(value),
+        },
+        Ok(None) => None,
+    };
+    let (_, hex) = new_env_key();
+    let _ = match &old {
+        None => conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('env_key', ?1)",
+            [&hex],
+        ),
+        Some(old) => conn.execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'env_key' AND value IS ?2",
+            params![hex, old],
+        ),
+    };
+    match kept() {
+        Ok(Some(value)) => key_in(&value).unwrap_or_else(|| new_env_key().0),
+        _ => new_env_key().0,
+    }
+}
+
+/// A new random key, with its 64 hex digits.
+fn new_env_key() -> ([u8; 32], String) {
+    let ids = lil_platform::RandomIds;
+    let hex: String = (0..4)
+        .map(|_| lil_platform::IdSource::id(&ids, "k")["k_".len()..].to_string())
+        .collect();
+    let key = key_of_hex(&hex).expect("four random ids make 64 hex digits");
+    (key, hex)
+}
+
+/// 64 hex digits as 32 bytes.
+fn key_of_hex(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !hex.is_ascii() {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(key)
 }
 
 /// Prunes as of `now_ms` (module docs).
@@ -1474,6 +1712,13 @@ fn prune(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<()> {
             pinned(2)
         ),
         params![old, fixed],
+    )?;
+    deleted += conn.execute("DELETE FROM runs WHERE started < ?1", [old])?;
+    deleted += conn.execute(
+        "DELETE FROM env_records WHERE at < ?1 \
+         AND hash NOT IN (SELECT env_record FROM occurrences WHERE env_record IS NOT NULL) \
+         AND hash NOT IN (SELECT env_hash FROM runs WHERE env_hash IS NOT NULL)",
+        [old],
     )?;
     // 2. Pinned evidence over its cap: the largest finding's middle first.
     deleted += trim_pinned(conn, fixed)?;
@@ -1602,6 +1847,46 @@ fn trim_to_cap(conn: &Connection, fixed: i64) -> rusqlite::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// QA-110: the install's key is kept once and never replaced: a store with none keeps a
+    /// new one and gives it again; a kept key is given as kept; a value that isn't a key (not
+    /// text, or not 64 hex digits) is replaced once, and the new key stays across later opens.
+    #[test] // spec: QA-110
+    fn the_env_key_is_kept_once_and_never_replaced() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        let made = env_key_of(&conn);
+        assert_eq!(env_key_of(&conn), made);
+        let (kept, hex) = new_env_key();
+        conn.execute("UPDATE meta SET value = ?1 WHERE key = 'env_key'", [&hex])
+            .unwrap();
+        assert_eq!(env_key_of(&conn), kept, "the kept key");
+        for corrupt in ["X'00ff'", "'not a key'"] {
+            conn.execute(
+                &format!("UPDATE meta SET value = {corrupt} WHERE key = 'env_key'"),
+                [],
+            )
+            .unwrap();
+            let replaced = env_key_of(&conn);
+            assert_ne!(replaced, kept, "{corrupt}");
+            assert_eq!(env_key_of(&conn), replaced, "{corrupt}: kept");
+            assert_eq!(env_key_of(&conn), replaced, "{corrupt}: kept again");
+        }
+    }
+
+    /// QA-110: a `meta` that can't be read gives a key for each run only, and nothing is
+    /// written.
+    #[test] // spec: QA-110
+    fn an_unreadable_env_key_is_this_runs_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        let first = env_key_of(&conn);
+        assert_ne!(env_key_of(&conn), first, "a key for that run only");
+        let tables: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tables, 0, "nothing written");
+    }
 
     #[test] // spec: QA-105, QA-117
     fn the_sink_takes_no_more_than_its_bound() {

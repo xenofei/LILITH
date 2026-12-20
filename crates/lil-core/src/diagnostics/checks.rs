@@ -383,6 +383,17 @@ impl Diagnostics {
         })
     }
 
+    /// Git's and Git LFS's versions as the checks read them ([`git_versions`]); none before the
+    /// checks are set (the environment record, QA-110).
+    pub(super) async fn git_versions(&self) -> (Option<String>, Option<String>) {
+        match self.checks.set.get() {
+            Some(set) => {
+                git_versions(set.sources.git_versions.as_deref(), &set.sources.git_env).await
+            }
+            None => (None, None),
+        }
+    }
+
     /// The doctor's named checks, once the checks are set with them (a fix runs an offer
     /// through them).
     pub(super) fn doctor(&self) -> Option<&DoctorChecks> {
@@ -677,6 +688,43 @@ fn major_minor(version: &str) -> Option<(u32, u32)> {
         .parse()
         .ok()?;
     Some((major, minor))
+}
+
+/// Git's and Git LFS's versions for the environment record (QA-110): as `git_floor` reads them
+/// (`fixed`, a test channel's `<git>|<lfs>`, else `git version` and `git lfs version` run now,
+/// without optional locks), each as printed (`2.47.1.windows.1`, `3.6.1`); `None` for one
+/// that is missing or can't be read. Nothing is installed or changed.
+async fn git_versions(
+    fixed: Option<&str>,
+    git_env: &[(OsString, OsString)],
+) -> (Option<String>, Option<String>) {
+    if let Some(fixed) = fixed {
+        let (git, lfs) = fixed.split_once('|').unwrap_or((fixed, "missing"));
+        let given = |v: &str| {
+            let v = v.trim();
+            (!v.is_empty() && v != "missing").then(|| v.to_string())
+        };
+        return (given(git), given(lfs));
+    }
+    let mut env = git_env.to_vec();
+    env.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));
+    let read = |said: GitSaid, prefix: &str| {
+        said.ok()?
+            .ok()
+            .and_then(|printed| version_after(&printed, prefix).map(str::to_string))
+    };
+    let git = read(
+        git_says(&["--no-optional-locks", "version"], &env).await,
+        "git version ",
+    );
+    let lfs = match git {
+        Some(_) => read(
+            git_says(&["--no-optional-locks", "lfs", "version"], &env).await,
+            "git-lfs/",
+        ),
+        None => None,
+    };
+    (git, lfs)
 }
 
 /// The version word after `prefix` on the first line of `printed`.

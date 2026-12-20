@@ -45,9 +45,17 @@
 //!   whatever the finding's state now (a claim another run or you made stays). A second undo
 //!   of a run while one is in flight is `params.invalid`.
 //! - **Claims from commits:** `build.rs` records the `Fixes: F-<id>` ids of the build's
-//!   commits, each with its newest commit's time, as `LIL_FIX_CLAIMS` ([`build_claims`]); at
-//!   start the server hands them to [`Diagnostics::claim_from_build`], which claims a finding
-//!   only when that commit is newer than its newest occurrence.
+//!   commits, each with its newest commit's time and the number of commits naming it, as
+//!   `LIL_FIX_CLAIMS` ([`build_claims`]); at start the server hands them to
+//!   [`Diagnostics::claim_from_build`], which claims a finding unless it happened again under
+//!   a build that already held the fix: an occurrence counts against the claim when the
+//!   environment record it happened under holds the finding's id among its build's fix claims
+//!   (`suite.fixes`, `F-<id>@<commits>`) with at least the claiming build's number of commits.
+//!   A rebased or cherry-picked copy of a fix keeps its number, so it is still the same fix;
+//!   a new fix commit for the id raises it, so a fix that failed doesn't block the next one.
+//!   A record without that set (a build with no git) counts by its commit time
+//!   (`suite.committed` at or after the commit's), and an occurrence with no record, or a
+//!   record with neither, when it happened at or after the commit.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -76,23 +84,27 @@ use crate::tools::{
 };
 
 /// The finding ids this build's commits claim, as `build.rs` records them (`LIL_FIX_CLAIMS`:
-/// `F-<id>@<unix seconds>`, the committer time of the newest commit naming it, comma-separated;
-/// empty with no git).
+/// `F-<id>@<unix seconds>@<commits>`, the committer time of the newest commit naming it and the
+/// number of commits naming it, comma-separated; empty with no git).
 pub const LIL_FIX_CLAIMS: &str = env!("LIL_FIX_CLAIMS");
 
 /// The claims of [`LIL_FIX_CLAIMS`].
-pub fn build_claims() -> Vec<(String, i64)> {
+pub fn build_claims() -> Vec<(String, i64, u32)> {
     claims_of(LIL_FIX_CLAIMS)
 }
 
-/// The claims of a list shaped as [`LIL_FIX_CLAIMS`]: each finding id with its commit's time in
-/// Unix ms; an entry that isn't `F-<id>@<seconds>` is skipped.
-pub fn claims_of(list: &str) -> Vec<(String, i64)> {
+/// The claims of a list shaped as [`LIL_FIX_CLAIMS`]: each finding id with its newest commit's
+/// time in Unix ms and its number of commits; an entry that isn't
+/// `F-<id>@<seconds>@<commits>` is skipped.
+pub fn claims_of(list: &str) -> Vec<(String, i64, u32)> {
     list.split(',')
         .filter_map(|entry| {
-            let (id, secs) = entry.trim().split_once('@')?;
+            let mut parts = entry.trim().split('@');
+            let (id, secs, n) = (parts.next()?, parts.next()?, parts.next()?);
             let secs: i64 = secs.parse().ok()?;
-            is_finding_id(id).then(|| (id.to_string(), secs.saturating_mul(1000)))
+            let n: u32 = n.parse().ok().filter(|n| *n > 0)?;
+            (parts.next().is_none() && is_finding_id(id))
+                .then(|| (id.to_string(), secs.saturating_mul(1000), n))
         })
         .collect()
 }
@@ -1198,13 +1210,85 @@ impl Diagnostics {
         })
     }
 
-    /// The claims of build `build` (Appendix M "Claims from commits"): `claims` pairs finding
-    /// ids with their newest commit's time (Unix ms); each open, unclaimed finding they name
-    /// whose newest occurrence is older is claimed by the build
-    /// ([`super::findings::Findings::claim_build`]). The server calls it at start with
-    /// [`build_claims`].
-    pub fn claim_from_build(&self, claims: &[(String, i64)], build: &str) -> Vec<Finding> {
-        self.change(|f, now_ms, fx| f.claim_build(claims, build, now_ms, fx))
+    /// The claims of build `build` (Appendix M "Claims from commits"): `claims` gives finding
+    /// ids with their newest commit's time (Unix ms) and their number of fix commits in this
+    /// build; each open, unclaimed finding they name is claimed by the build unless one of its
+    /// occurrences came back under a build that held the fix (module docs;
+    /// [`super::findings::Findings::claim_build`]). The server calls it at start with
+    /// [`build_claims`]. It waits for the store's writer: on the runtime, call it with
+    /// `spawn_blocking`.
+    pub fn claim_from_build(&self, claims: &[(String, i64, u32)], build: &str) -> Vec<Finding> {
+        let times: Vec<(String, i64)> = claims
+            .iter()
+            .map(|(id, commit_ms, _)| (id.clone(), *commit_ms))
+            .collect();
+        let candidates = self.change(|f, _, _| f.claimable(&times));
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        self.store.flush();
+        // Each finding's answer, with the newest occurrence time it was read for.
+        let decided: std::collections::HashMap<String, (i64, bool)> = candidates
+            .into_iter()
+            .map(|(key, id, last_at_ms, commit_ms)| {
+                let fixes = claims
+                    .iter()
+                    .filter(|(claimed, _, _)| *claimed == id)
+                    .map(|(_, _, n)| *n)
+                    .max()
+                    .unwrap_or(1);
+                let back = self.came_back_under(&key, &id, last_at_ms, commit_ms, fixes);
+                (key, (last_at_ms, back))
+            })
+            .collect();
+        self.change(|f, now_ms, fx| {
+            // One that occurred again while this was read is judged by time alone.
+            let came_back = |key: &str, last_at_ms: i64, commit_ms: i64| match decided.get(key) {
+                Some((read_at, back)) if *read_at == last_at_ms => *back,
+                _ => last_at_ms >= commit_ms,
+            };
+            f.claim_build(&times, came_back, build, now_ms, fx)
+        })
+    }
+
+    /// Whether finding `id` (store key `key`, its newest occurrence at `last_at_ms`) came back
+    /// under a build that held its fix, the claiming build's `fixes`-th fix commit for it,
+    /// committed at `commit_ms` (module docs): by the records of its occurrence rows, their
+    /// builds' fix claims first (holding at least `fixes` commits for the id), then their
+    /// commit times; by time for the rows with no record (the newest of them counting the
+    /// finding's newest occurrence, which may be a repeat on it).
+    fn came_back_under(
+        &self,
+        key: &str,
+        id: &str,
+        last_at_ms: i64,
+        commit_ms: i64,
+        fixes: u32,
+    ) -> bool {
+        let groups = self.store.occurrences_by_record(key);
+        let newest = groups.iter().map(|(_, at)| *at).max();
+        if groups.is_empty() {
+            return last_at_ms >= commit_ms;
+        }
+        groups.iter().any(|(hash, at)| {
+            let record = hash
+                .as_deref()
+                .and_then(|h| self.store.env_record(h))
+                .and_then(|r| serde_json::from_str::<Value>(&r).ok());
+            let suite = record.as_ref().map(|r| &r["suite"]);
+            if let Some(held) = suite.and_then(|s| s["fixes"].as_array()) {
+                return held
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(|f| f.strip_prefix(id)?.strip_prefix('@')?.parse::<u32>().ok())
+                    .any(|n| n >= fixes);
+            }
+            match suite.and_then(|s| s["committed"].as_i64()) {
+                Some(secs) => secs.saturating_mul(1000) >= commit_ms,
+                None if Some(*at) == newest => (*at).max(last_at_ms) >= commit_ms,
+                None => *at >= commit_ms,
+            }
+        })
     }
 
     /// Operation `op`, which reports `code` at `component`:`subject`, ran without failing: a
@@ -1426,10 +1510,12 @@ mod tests {
     #[test] // spec: QA-114
     fn a_claims_list_keeps_finding_ids_only() {
         assert_eq!(
-            claims_of("F-0a1b2c@5,nope, F-ABCDEF@1,F-123456@2,F-654321"),
+            claims_of(
+                "F-0a1b2c@5@1,nope, F-ABCDEF@1@1,F-123456@2@3,F-654321,F-111111@2,F-222222@2@0"
+            ),
             [
-                ("F-0a1b2c".to_string(), 5_000),
-                ("F-123456".to_string(), 2_000)
+                ("F-0a1b2c".to_string(), 5_000, 1),
+                ("F-123456".to_string(), 2_000, 3)
             ]
         );
         assert!(claims_of("").is_empty());

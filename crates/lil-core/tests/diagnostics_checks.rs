@@ -818,7 +818,8 @@ fn floor_check_never_installs() {
     let (_, detail) = git_floor_of(Ok("git version 2.30.0\n"), Some(Ok(LFS_PRINTS)));
     assert!(detail.contains("The check installs nothing"), "{detail}");
 
-    // Run by a real core: it only reads the two versions, whatever this PC has.
+    // Run by a real core: it only reads the two versions, whatever this PC has (the core's
+    // environment record reads the same two, once per core run).
     let env = TestEnv::new();
     let trace = env.root().join("git trace");
     std::fs::create_dir_all(&trace).unwrap();
@@ -847,13 +848,18 @@ fn floor_check_never_installs() {
         })
         .collect();
     commands.sort();
-    assert_eq!(
-        commands,
-        [
-            vec!["--no-optional-locks", "lfs", "version"],
-            vec!["--no-optional-locks", "version"],
-        ],
-        "{ran}"
+    let read = [
+        vec!["--no-optional-locks", "lfs", "version"],
+        vec!["--no-optional-locks", "version"],
+    ];
+    // The check's own read, and at most one more each for the start's record.
+    for command in &read {
+        let n = commands.iter().filter(|c| c == &command).count();
+        assert!((1..=2).contains(&n), "{command:?} ran {n} times: {ran}");
+    }
+    assert!(
+        commands.iter().all(|c| read.iter().any(|r| r == c)),
+        "{commands:?}: {ran}"
     );
 }
 

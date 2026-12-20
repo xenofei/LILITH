@@ -1242,6 +1242,13 @@ impl Reservations for NoReservations {
 /// Runs when a job ends (CORE-015 steps 8–9 for jobs): Tasks 15 and 16 implement it.
 /// `outcome` is the job's outcome; `done` is the handler's result when it worked.
 pub trait JobCompletion: Send + Sync {
+    /// Runs once when the job's first attempt in this core starts, in its span, before its
+    /// handler, in registration order (diagnostics opens the job's run here). Nothing by
+    /// default.
+    fn started<'a>(&'a self, _job: &'a JobCtx) -> JobFuture<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
     fn completed<'a>(
         &'a self,
         job: &'a JobCtx,

@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lil_core::diagnostics::store::{
-    ErrorRow, EventRow, FindingRow, MAX_QUEUED_EVENTS, OccurrenceRow, PINNED_CAP, PRUNE_EVERY, Row,
-    STORE_CAP, TABLES, USER_VERSION, migration_copy, ms,
+    EnvRecordRow, ErrorRow, EventRow, FindingRow, MAX_QUEUED_EVENTS, OccurrenceRow, PINNED_CAP,
+    PRUNE_EVERY, Row, RunRow, STORE_CAP, TABLES, USER_VERSION, migration_copy, ms,
 };
 use lil_core::diagnostics::{
     DIAGNOSTICS_TOPIC, Detail, Diagnostics, DiagnosticsSources, STORE_FILE, Store,
@@ -165,6 +165,67 @@ fn prunes_rows_older_than_90_days() {
             "{table}"
         );
     }
+}
+
+/// QA-105, QA-110: runs older than 90 days go; an environment record that old goes once no
+/// occurrence or run names it, and stays while one does (its `at` moves on when it is written
+/// again).
+#[test] // spec: QA-105, QA-110
+fn prunes_old_runs_and_unnamed_records() {
+    let env = TestEnv::new();
+    let store = open(&env);
+    let path = store_path(&env);
+    let (old, young) = (NOW_MS - 91 * DAY_MS, NOW_MS - 89 * DAY_MS);
+    let record = |hash: &str, at_ms: i64| {
+        Row::EnvRecord(EnvRecordRow {
+            hash: hash.into(),
+            at_ms,
+            record: "{}".into(),
+        })
+    };
+    let run = |id: i64, started_ms: i64, env_hash: &str| {
+        Row::Run(RunRow {
+            id,
+            kind: "job:test".into(),
+            key: format!("j{id}"),
+            started_ms,
+            ended_ms: Some(started_ms + 1),
+            env_hash: Some(env_hash.into()),
+            ok: Some(true),
+            findings: Some("[]".into()),
+        })
+    };
+    let mut occurrence = occurrences("aaaaaa01", 1, young, 10);
+    if let Some(Row::Occurrence(o)) = occurrence.first_mut() {
+        o.env_record = Some("by-occurrence".into());
+    }
+    let mut rows = vec![
+        finding("aaaaaa01", "dismissed", None),
+        record("by-occurrence", old),
+        record("by-young-run", old),
+        record("by-old-run", old),
+        record("unnamed", old),
+        record("moved-on", old),
+        record("moved-on", young),
+        record("young", young),
+        run(1, old, "by-old-run"),
+        run(2, young, "by-young-run"),
+    ];
+    rows.extend(occurrence);
+    store.write(rows);
+    store.prune(at(NOW_MS));
+    assert_eq!(query(&path, "SELECT COUNT(*) FROM runs"), 1);
+    assert_eq!(query(&path, "SELECT MIN(started) FROM runs"), young);
+    let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let mut kept: Vec<String> = conn
+        .prepare("SELECT hash FROM env_records ORDER BY hash")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    kept.sort();
+    assert_eq!(kept, ["by-occurrence", "by-young-run", "moved-on", "young"]);
 }
 
 #[test] // spec: QA-105

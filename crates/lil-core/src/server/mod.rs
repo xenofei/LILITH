@@ -86,7 +86,7 @@ use lil_platform::desktop::{Desktop, HandlerState, real_desktop};
 use lil_platform::desktop_fake::FakeDesktop;
 use lil_platform::session_end::{PowerEvent, SessionEnd, SessionEndSim, SessionEndWatcher};
 use lil_platform::{Env, process};
-use lil_protocol::{CallerKind, codes};
+use lil_protocol::{CallerKind, SpanKind, SpanStatus, codes};
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -97,6 +97,7 @@ use crate::desktop::{
     AutoPause, DesktopSettingsStore, DesktopWatch, KeepAwake, UiApps, start_autopause,
     start_keep_awake,
 };
+use crate::diagnostics::envrecord::CORE_START;
 use crate::diagnostics::fixes::build_claims;
 use crate::diagnostics::{
     CheckSources, CoreRestart, Diagnostics, DiagnosticsSources, Fixes, STORE_FILE, Store,
@@ -598,6 +599,40 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     // The bus first: its reporting route reaches Diagnostics once that is built, and holds
     // what the state databases report before then.
     let events = Arc::new(EventBus::new(cfg.clock.clone()));
+    // The core start runs in its own span (an `internal` one, QA-107), its run recorded with
+    // the environment it started in (QA-110).
+    let span = events.open_span(SpanKind::Internal, Vec::new());
+    let started = span
+        .clone()
+        .scope(start_serving(
+            cfg,
+            listener,
+            pipe,
+            lifecycle,
+            on_fatal,
+            events.clone(),
+        ))
+        .await;
+    span.set_status(if started.is_ok() {
+        SpanStatus::Ok
+    } else {
+        SpanStatus::Error
+    });
+    events.end_span(&span);
+    started
+}
+
+/// The rest of [`start_claimed`], in the core start's span.
+async fn start_serving(
+    cfg: CoreConfig,
+    listener: Listener,
+    pipe: String,
+    lifecycle: Arc<Lifecycle>,
+    on_fatal: OnFatal,
+    events: Arc<EventBus>,
+) -> Result<RunningCore, CoreExit> {
+    // The core start's run (QA-110), keyed by its span.
+    let core_run = crate::events::span::current().map_or_else(String::new, |s| s.id().to_string());
     let state = match open_suite_state(&cfg.env, on_fatal, events.diagnostics_sink()) {
         Ok(state) => Arc::new(state),
         Err(exit) => {
@@ -730,6 +765,7 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         },
         diagnostics_store,
     );
+    diagnostics.run_opened(CORE_START, &core_run);
     // The reporting route (QA-106): from here every module's report reaches Diagnostics, and
     // the ones made so far are handed over.
     events.set_reporter(&(diagnostics.clone() as Arc<dyn Reporter>));
@@ -919,7 +955,12 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
             jobs: Arc::downgrade(&jobs),
         }),
     ));
-    diagnostics.claim_from_build(&build_claims(), lil_protocol::BUILD_ID);
+    // It reads the store (the records the occurrences happened under).
+    let claiming = diagnostics.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        claiming.claim_from_build(&build_claims(), lil_protocol::BUILD_ID)
+    })
+    .await;
     // The orphans (CORE-038, PDF-R19): `orphan.put_back` and `orphan.trash` run as fix runs, and
     // what recovery puts back at a workspace's open is recorded as one you can undo.
     let _ = asset_services.orphan_fixes.set(diagnostics.clone());
@@ -989,6 +1030,21 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     );
     let _ = engine_slot.set(engines.clone());
     engines.startup().await;
+    // The environment the core started in (QA-110), taken in a task of its own in the core
+    // start's span: the pipe never waits on it, and the run's end waits for it.
+    diagnostics.run_recording(CORE_START, &core_run);
+    {
+        let recorder = diagnostics.clone();
+        let failpoints = cfg.failpoints.clone();
+        let key = core_run.clone();
+        tokio::spawn(crate::events::span::in_current(async move {
+            let held = tokio::task::spawn_blocking(move || {
+                failpoints.hit("diagnostics.before_env_record")
+            });
+            let _ = held.await;
+            recorder.run_recorded(CORE_START, &key, None).await;
+        }));
+    }
     // The inbox checks the output folder again when the engine becomes ready or stops.
     let mut ready = engines.comfy().ready_rx();
     let kicked = inbox.clone();
@@ -1309,6 +1365,7 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
             None
         }
     };
+    diagnostics.run_closed(CORE_START, &core_run, true);
     let shutdown = tokio::spawn(supervise(Supervised {
         lifecycle: lifecycle.clone(),
         state: state.clone(),

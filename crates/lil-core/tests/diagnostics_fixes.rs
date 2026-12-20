@@ -578,7 +578,8 @@ async fn claim_by_button_then_detector_pass_verifies() {
 }
 
 /// PDF-R12, QA-114: a `Fixes: F-<id>` line anywhere in a commit message is read as the bug-fix
-/// check reads it; the build's list pairs each id with its newest commit's time, and claims
+/// check reads it; the build's list gives each id its newest commit's time and its number of
+/// fix commits, and claims
 /// each open, unclaimed finding it names whose newest occurrence is older than that commit
 /// (`verifying`, by the build).
 #[test] // spec: QA-114
@@ -588,10 +589,13 @@ fn claim_by_trailer_from_build_claims() {
                    Fixes: F-ABCDEF\n\nCo-Authored-By: a helper\n";
     assert_eq!(fixes_in_message(message), ["F-0a1b2c"]);
     assert_eq!(
-        claims_of("F-0a1b2c@1700000000,F-222222,F-ABCDEF@1,F-333333@later,F-444444@1700000001"),
+        claims_of(
+            "F-0a1b2c@1700000000@1,F-222222,F-ABCDEF@1@1,F-333333@later@1,F-444444@1700000001@2,\
+             F-555555@1700000002"
+        ),
         [
-            ("F-0a1b2c".to_string(), 1_700_000_000_000),
-            ("F-444444".to_string(), 1_700_000_001_000)
+            ("F-0a1b2c".to_string(), 1_700_000_000_000, 1),
+            ("F-444444".to_string(), 1_700_000_001_000, 2)
         ],
         "LIL_FIX_CLAIMS"
     );
@@ -599,7 +603,7 @@ fn claim_by_trailer_from_build_claims() {
     assert!(
         build_claims()
             .iter()
-            .all(|(id, at)| id.starts_with("F-") && id.len() == 8 && *at > 0)
+            .all(|(id, at, n)| id.starts_with("F-") && id.len() == 8 && *at > 0 && *n > 0)
     );
 
     let env = TestEnv::new();
@@ -610,11 +614,11 @@ fn claim_by_trailer_from_build_claims() {
     let id = lil_core::diagnostics::finding_id(codes::USAGE_PENDING.code, &place);
     let happened = ms(clock.utc_now());
     // A commit from before the problem last happened fixes nothing it knew of.
-    let before = (id.clone(), happened - 1);
+    let before = (id.clone(), happened - 1, 1);
     assert!(d.claim_from_build(&[before], "0.1.0+local").is_empty());
-    let fix = (id.clone(), happened + 1);
+    let fix = (id.clone(), happened + 1, 1);
     let claimed = d.claim_from_build(
-        &[fix.clone(), ("F-ffffff".into(), happened + 1)],
+        &[fix.clone(), ("F-ffffff".into(), happened + 1, 1)],
         "0.1.0+local",
     );
     assert_eq!(claimed.len(), 1, "{claimed:?}");
@@ -647,7 +651,7 @@ fn claim_by_trailer_from_build_claims() {
         "a version bump with no new commit"
     );
     // A later commit naming it claims it.
-    let later = (id.clone(), ms(clock.utc_now()) + 1);
+    let later = (id.clone(), ms(clock.utc_now()) + 1, 2);
     assert_eq!(
         d.claim_from_build(&[later], "0.2.0+local").len(),
         1,
@@ -752,7 +756,7 @@ async fn nothing_verifies_by_time_alone() {
         &codes::CAP_RESERVATIONS_HELD,
         &Place::new(Component::Process, "lil-core"),
     );
-    let commit = (built.clone(), ms(fx.clock.utc_now()) + 1);
+    let commit = (built.clone(), ms(fx.clock.utc_now()) + 1, 1);
     assert_eq!(fx.d.claim_from_build(&[commit], "0.1.0+local").len(), 1);
     let ids = [yours, button, built];
     let states = |d: &Diagnostics| -> Vec<State> {

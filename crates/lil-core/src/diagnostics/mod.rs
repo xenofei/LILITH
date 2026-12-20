@@ -42,6 +42,12 @@
 //!   when they must; the claims of a fix ("Mark as fixed", a fix button, a build's
 //!   `Fixes: F-<id>` commits) that make a finding `verifying` until its detector or check
 //!   passes, or [`GOOD_RUNS`] good runs of what failed, verify it.
+//! - **The environment record and runs** ([`envrecord`], QA-110): a record of the environment
+//!   (the suite's build, the apps, Windows, the driver, ComfyUI and its PyTorch, Git, the
+//!   models' hashes and the settings' hashes) at each core start and each job's run, stored
+//!   once per distinct record; each occurrence names the record it happened under, and each
+//!   run is a `runs` row with the findings that occurred in it. Known issues match on the
+//!   records ([`known`]), and so do claims from commits ([`fixes`]).
 //! - **The checks** ([`checks`], QA-108, PDF-R10): the named diagnostics checks, run on request
 //!   (`diagnostics.check_run`) and by themselves at start and when the core is quiet; each
 //!   failing one opens its finding at `check:<id>`, and the same check passing verifies it.
@@ -80,6 +86,7 @@
 
 pub mod bundle;
 pub mod checks;
+pub mod envrecord;
 pub mod findings;
 pub mod fixes;
 pub mod known;
@@ -220,6 +227,8 @@ pub struct Diagnostics {
     checks: checks::CheckBook,
     /// The fixes, their runs and the confirmations they wait on ([`fixes`]).
     fixes: fixes::FixBook,
+    /// The environment records and the open runs ([`envrecord`]).
+    envs: envrecord::EnvBook,
 }
 
 impl Drop for Diagnostics {
@@ -330,6 +339,7 @@ impl Diagnostics {
             timer: Arc::new(Timer::default()),
             checks,
             fixes,
+            envs: envrecord::EnvBook::default(),
         });
         {
             let weak = Arc::downgrade(&diagnostics);
@@ -502,13 +512,17 @@ impl Diagnostics {
     ) {
         let now_ms = store::ms(self.clock.utc_now());
         let now = self.clock.monotonic();
+        let current = crate::events::span::current();
+        let env_record = self.occurred_in(current.as_deref(), || finding_id(code.code, place));
+        let span = current.as_ref().map(|s| s.id().to_string());
         // The redaction reads suite.toml and asks Windows for a short name: done before the
         // findings' lock is taken, and only when this report opens a row. Should another
         // report change the finding in between so that this one opens a row after all, it is
         // done under the lock instead.
         let opens = lock(&self.findings).opens_row(code.code, place, now);
-        let kept = opens.then(|| self.kept(message, data));
+        let kept = opens.then(|| self.kept(message, data, span.clone(), env_record.clone()));
         let limited = data.get("limited").and_then(Value::as_u64).unwrap_or(0);
+        let unrecorded = env_record.is_none();
         let mut findings = lock(&self.findings);
         let mut fx = Effects::default();
         findings.occur(
@@ -517,25 +531,36 @@ impl Diagnostics {
             op_key,
             now_ms,
             now,
-            || kept.unwrap_or_else(|| self.kept(message, data)),
+            || kept.unwrap_or_else(|| self.kept(message, data, span, env_record)),
             limited,
             &mut fx,
         );
         self.apply(fx);
+        // Its row is queued: a run's record taken since can't miss it.
+        if let Some(current) = current.filter(|_| unrecorded) {
+            self.unrecorded_written(&current);
+        }
     }
 
     /// `message` and `data` as an occurrence row keeps them: redacted, and cut; with the
-    /// current span's id.
-    fn kept(&self, message: &str, data: &Value) -> Kept {
+    /// id of the span it was reported in and the hash of the environment record it happened
+    /// under ([`envrecord`]).
+    fn kept(
+        &self,
+        message: &str,
+        data: &Value,
+        span: Option<String>,
+        env_record: Option<String>,
+    ) -> Kept {
         let suite_toml = self.env.read_suite_toml().ok();
         let redactor = crate::redact::redactor_for(&self.env, suite_toml.as_deref());
         let message = cut_message(&redactor.text(message).0, STORED_MESSAGE_CHARS);
         let data = (!data.is_null()).then(|| cut_data(redactor.text(&data.to_string()).0, data));
-        let span = crate::events::span::current().map(|s| s.id().to_string());
         Kept {
             message,
             data,
             span,
+            env_record,
         }
     }
 
@@ -637,7 +662,23 @@ impl Diagnostics {
     }
 }
 
+/// A job's run kind (`job:<kind>`, [`envrecord`]).
+fn job_run(job: &JobCtx) -> String {
+    format!("job:{}", job.spec.kind)
+}
+
 impl JobCompletion for Diagnostics {
+    /// A job's run starts ([`envrecord`]): opened in its span, with the record taken now,
+    /// its models those its graph names.
+    fn started<'a>(&'a self, job: &'a JobCtx) -> JobFuture<'a, ()> {
+        Box::pin(async move {
+            let kind = job_run(job);
+            self.run_opened(&kind, job.id.as_str());
+            let graph = Diagnostics::job_graph(job.spec.kind, &job.spec.args);
+            self.run_recorded(&kind, job.id.as_str(), graph).await;
+        })
+    }
+
     fn completed<'a>(
         &'a self,
         job: &'a JobCtx,
@@ -645,14 +686,19 @@ impl JobCompletion for Diagnostics {
         _done: Option<&'a JobDone>,
     ) -> JobFuture<'a, ()> {
         Box::pin(async move {
-            let Outcome::Error { error } = outcome else {
-                return;
-            };
             // Not failures: a cancel, a job that never started, an unknown one you resolved.
-            if is_cancelled(outcome) || never_started(outcome) || resolved_unknown(outcome) {
-                return;
+            if let Outcome::Error { error } = outcome
+                && !(is_cancelled(outcome) || never_started(outcome) || resolved_unknown(outcome))
+            {
+                self.record_job_error(job, error);
             }
-            self.record_job_error(job, error);
+            // Its run ends ([`envrecord`]), its error among its findings; a job that never
+            // started in this core has none.
+            self.run_closed(
+                &job_run(job),
+                job.id.as_str(),
+                matches!(outcome, Outcome::Ok(_)),
+            );
         })
     }
 }

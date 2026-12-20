@@ -33,8 +33,9 @@
 //!   text no version. So `2.47.1.windows.1` is `2.47.1`, `2.11.0+cu130` is `2.11.0`,
 //!   `12.10rc1` is `12.10`, and `12.10rc1.2` and `cu130` (no numeric first part) are no
 //!   version: they match no `below` or `at_least`.
-//! - **The environment record** is plan DF Task 19's; until it lands, [`env_record`] is the one
-//!   seam that finds it for an occurrence, and it returns `None`.
+//! - **The environment record** an occurrence happened under ([`super::envrecord`]) is read
+//!   from the store by its hash ([`env_record`]); its `torch.cuda` is PyTorch's own form
+//!   (`13.0`), which a condition compares as a version.
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -393,21 +394,17 @@ pub fn shipped() -> &'static KnownIssues {
     &SHIPPED
 }
 
-/// **The seam for plan DF Task 19** (the environment record and its store): the environment
-/// record whose hash is `hash` (an occurrence's `env_record`), as a [`Value`] in Appendix M's
-/// shape (`{suite: {version, commit}, apps, windows_build, driver, comfyui: {version, nodes},
-/// torch: {version, cuda}, git, git_lfs, models, settings}`), or `None` when the store holds
-/// none. Until Task 19 records them it returns `None`, so an issue with conditions matches
-/// nothing yet. Task 19 reads the `env_records` table here (through `diagnostics.store`) and
-/// changes nothing else; `torch.cuda` is matched as a version (`13.0`, as PyTorch writes its
-/// CUDA version), so a record that keeps it as `cu130` matches no condition on it.
+/// The environment record whose hash is `hash` (an occurrence's `env_record`), as a [`Value`]
+/// in Appendix M's shape ([`super::envrecord::EnvRecord`]), or `None` when the store holds
+/// none ([`Diagnostics::env_record`]). `torch.cuda` is matched as a version (`13.0`, as
+/// PyTorch writes its CUDA version).
 ///
 /// [`for_finding`] calls it with the distinct hashes of all the finding's occurrences, newest
 /// first (one store query, [`super::Store::env_record_hashes`]), one at a time, and stops at
 /// the first record that matches; neither the query nor this runs unless an issue that names
 /// the finding's code has conditions.
-pub(crate) fn env_record(_diagnostics: &Diagnostics, _hash: &str) -> Option<Value> {
-    None
+pub(crate) fn env_record(diagnostics: &Diagnostics, hash: &str) -> Option<Value> {
+    diagnostics.env_record(hash)
 }
 
 /// The shipped issue `finding` matches (`diagnostics.finding`; module docs). It waits for the

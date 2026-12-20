@@ -1464,23 +1464,9 @@ impl Attempt<'_> {
             .graph_info(&self.client)
             .await
             .map_err(|e| unreachable(&e, self.job))?;
-        let missing_classes: serde_json::Map<String, Value> = info
-            .replacements
-            .as_object()
-            .into_iter()
-            .flatten()
-            // As ComfyUI: only for a class it doesn't have, and only to one it has (review M9).
-            .filter(|(class, _)| info.object_info.get(class.as_str()).is_none())
-            .filter(|(_, entry)| {
-                graph::replacement_class(entry)
-                    .is_some_and(|new| info.object_info.get(new).is_some())
-            })
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let mut checked = graph.clone();
-        for (old, new) in
-            graph::apply_node_replacements(&mut checked, &Value::Object(missing_classes))
-        {
+        // As ComfyUI: only for a class it doesn't have, and only to one it has (review M9).
+        let (checked, applied) = info.replaced(graph);
+        for (old, new) in applied {
             tracing::info!(job_id = %self.job.id, old, new, "a node of the graph is replaced as ComfyUI will replace it");
         }
         let partners = graph::partner_nodes(&checked, &info.object_info);

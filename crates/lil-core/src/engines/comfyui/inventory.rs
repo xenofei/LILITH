@@ -39,7 +39,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::client::hex;
 use super::environment;
-use super::graph::is_model_file;
+use super::graph::{ModelRef, is_model_file};
 use crate::engines::{ENGINES_MODULE, Engines};
 use crate::jobs::{
     EngineKind, JobCtx, JobDone, JobFailure, JobFuture, JobHandler, JobSpec, Lane, Priority,
@@ -489,6 +489,60 @@ fn hash_open(
     }
     Ok(hex(&hash.finalize()))
 }
+/// The models of a job's environment record (diagnostics, QA-110): for each of `refs` (a
+/// graph's model references) the file of `files` it names (as [`super::graph::in_inventory`]
+/// matches, the first by path when several do), as `(id, sha256)`, its id the file's name
+/// (its folders below `models\` left out, as an unnamed entry of [`model_entries`] is
+/// named); sorted, each once. The hash is the inventory's: no file is read again; a file with
+/// none (a cloud placeholder) or no file is left out.
+pub fn models_used(files: &[ModelFile], refs: &[ModelRef]) -> Vec<(String, String)> {
+    let mut models: Vec<(String, String)> = refs
+        .iter()
+        .filter_map(|r| {
+            let want = r.file.replace('/', "\\").to_lowercase();
+            let tail = format!("\\{want}");
+            let file = files
+                .iter()
+                .filter(|f| {
+                    let p = f.path.to_lowercase();
+                    p == want || p.ends_with(&tail)
+                })
+                .min_by(|a, b| a.path.cmp(&b.path))?;
+            let sha = file.sha256.as_deref()?;
+            let name = file.path.rsplit(['\\', '/']).next().unwrap_or(&file.path);
+            Some((name.to_string(), sha.to_string()))
+        })
+        .collect();
+    models.sort();
+    models.dedup();
+    models
+}
+
+/// The files and hashes the suite `state.db` keeps (`model_hashes`, the newest inventory of
+/// an earlier run), for [`models_used`]; none when it can't be read. Nothing is hashed.
+pub(crate) async fn stored_files(db: &StateDb) -> Vec<ModelFile> {
+    let rows: Vec<(String, Option<String>)> = db
+        .call(|conn| {
+            let run = || -> rusqlite::Result<Vec<(String, Option<String>)>> {
+                let mut st = conn.prepare("SELECT path, sha256 FROM model_hashes")?;
+                let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                rows.collect()
+            };
+            run().map_err(|e| StateError::Io(e.to_string()))
+        })
+        .await
+        .unwrap_or_default();
+    rows.into_iter()
+        .map(|(path, sha256)| ModelFile {
+            path,
+            size: 0,
+            sha256,
+            family: None,
+            file_key: None,
+        })
+        .collect()
+}
+
 /// The `structured.models` entries of `files`, named from `registry` where the hash matches
 /// (module docs).
 pub fn model_entries(
@@ -637,6 +691,7 @@ impl InventoryHandler {
         // Kept for `engines.environment` and `lil doctor` when the environment changed; one that
         // can't be kept is logged, and the inventory goes on.
         let kept = serde_json::to_value(&environment).unwrap_or(Value::Null);
+        comfy.set_capture(kept.clone());
         match environment::store_capture(
             &comfy.suite_state(),
             EngineKind::ComfyUi.wire(),

@@ -24,8 +24,8 @@
 //! - **The fix lifecycle** (QA-114). A claim of its fix (`claim`: `{by, fix?, fix_run?, build?,
 //!   at, good_runs?}`) makes an open finding `verifying` ([`Findings::claim`]): by a fix button
 //!   that changed something (`button`, with the fix and its run), by you ("Mark as fixed", `you`) or by a
-//!   build whose commits say `Fixes: F-<id>`, committed after its newest occurrence (`build`,
-//!   with the build; [`Findings::claim_build`]).
+//!   build whose commits say `Fixes: F-<id>`, when no occurrence happened under a build that
+//!   already held that commit (`build`, with the build; [`Findings::claim_build`]).
 //!   Its detector or check passing again makes an open finding `verified_fixed`, with or without
 //!   a claim ([`Findings::pass`]), and sets `verified_fixed_at`; a claim it carries stays, so a
 //!   later occurrence says what it came back after. A finding no detector or check can test is
@@ -239,12 +239,13 @@ impl Occurrence {
     }
 }
 
-/// What a new occurrence row keeps: the report's message and data, redacted, and the span it
-/// was made in.
+/// What a new occurrence row keeps: the report's message and data, redacted, the span it was
+/// made in and the hash of the environment record it happened under.
 pub(crate) struct Kept {
     pub message: String,
     pub data: Option<String>,
     pub span: Option<String>,
+    pub env_record: Option<String>,
 }
 
 /// The rows to write and the events to publish for a change, in order, and the claims it
@@ -652,7 +653,7 @@ impl Findings {
                     seq,
                     message: kept.message,
                     data: kept.data.clone(),
-                    env_record: None,
+                    env_record: kept.env_record,
                     span: kept.span,
                     repeats: 1,
                 }));
@@ -796,16 +797,38 @@ impl Findings {
             .collect())
     }
 
+    /// The open findings with no claim that `claims` name (Appendix M "Claims from commits"):
+    /// each finding's store key, its id, its newest occurrence's time and the time (Unix ms) of
+    /// the newest commit naming it ([`Findings::claim_build`] decides).
+    pub fn claimable(&self, claims: &[(String, i64)]) -> Vec<(String, String, i64, i64)> {
+        self.by_key
+            .values()
+            .filter(|e| e.state.is_open() && e.claim.is_none())
+            .filter_map(|e| {
+                let commit_ms = claims
+                    .iter()
+                    .filter(|(id, _)| *id == e.id)
+                    .map(|(_, ms)| *ms)
+                    .max()?;
+                Some((e.key.clone(), e.id.clone(), e.last_at_ms, commit_ms))
+            })
+            .collect()
+    }
+
     /// The claims of build `build` at `now_ms` (Appendix M "Claims from commits"): `claims`
     /// pairs a finding id with the committer time (Unix ms) of the newest commit that names it.
     /// Each open finding with one of those ids (both, should two share it) that carries no claim
-    /// and whose newest occurrence is older than that commit is claimed by the build: a fix
-    /// committed after the problem last happened. One that happened again after the commit is
-    /// not claimed by it again; a later commit naming it claims it. An id no finding has is left
-    /// alone: the finding may never have happened on this PC. `build` is for display only.
+    /// is claimed by the build unless `came_back(key, last_at_ms, commit_ms)` says it happened
+    /// under a build that already held the fix (the server's: by the environment records of
+    /// its occurrences, [`super::Diagnostics::claim_from_build`]): a fix the problem hasn't met
+    /// since. One that happened again under a build with the fix is not claimed by it again; a
+    /// later commit naming it claims it. An id no
+    /// finding has is left alone: the finding may never have happened on this PC. `build` is
+    /// for display only.
     pub fn claim_build(
         &mut self,
         claims: &[(String, i64)],
+        came_back: impl Fn(&str, i64, i64) -> bool,
         build: &str,
         now_ms: i64,
         fx: &mut Effects,
@@ -819,7 +842,10 @@ impl Findings {
                     && e.claim.is_none()
                     && claims
                         .iter()
-                        .any(|(id, commit_ms)| *id == e.id && *commit_ms > e.last_at_ms)
+                        .filter(|(id, _)| *id == e.id)
+                        .map(|(_, ms)| *ms)
+                        .max()
+                        .is_some_and(|commit_ms| !came_back(&e.key, e.last_at_ms, commit_ms))
             })
             .collect();
         entries.sort_by(|a, b| a.key.cmp(&b.key));
@@ -1015,6 +1041,7 @@ mod tests {
             message: "held".into(),
             data: None,
             span: None,
+            env_record: None,
         };
         findings.occur(
             code,
@@ -1056,6 +1083,7 @@ mod tests {
             message: "full".into(),
             data: None,
             span: None,
+            env_record: None,
         };
         findings.occur(code, &place, None, 1_000, Duration::ZERO, keep, 0, &mut fx);
 
