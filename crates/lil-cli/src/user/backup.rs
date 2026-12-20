@@ -16,10 +16,9 @@
 //! (`backup.status`'s `files_unread`, the only paths it prints), or "<label>: <the error's
 //! message>". Ctrl+C asks the core to cancel the job that runs (`job.cancel`), and a second
 //! Ctrl+C ends `lil` at once. After a cancel, whether the job ended cancelled or kept the backup
-//! of its first pass, no further destination is started. Exit 0 when every destination's
-//! outcome is `ok`, 3 when one is partial and none failed, else 1 (a destination left out after
-//! a cancel counts as not backed up). With no destination, or an id that isn't one, the core's
-//! refusal goes to stderr: exit 1.
+//! of its first pass, no further destination is started, and the exit is 1. Otherwise exit 0
+//! when every destination's outcome is `ok`, 3 when one is partial and none failed, else 1.
+//! With no destination, or an id that isn't one, the core's refusal goes to stderr: exit 1.
 //!
 //! **`list <destination id>`** prints one line per backup, newest first, following every page:
 //! `<short id>  Backup of <date>, <time>  <workspace id>`. A refusal (an unknown id, the drive
@@ -412,6 +411,9 @@ pub(crate) fn run_backups(
             }
         };
         parts.push(part);
+    }
+    if interrupted() {
+        return Ok(EXIT_ERROR_RESULT);
     }
     Ok(exit_code(&parts, targets.len()))
 }
@@ -840,7 +842,8 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------------------------
-    // A scripted core: the outcomes a test core can't reach, since it sees no drive (OPS-090).
+    // A scripted core, for what the end-to-end tests (`tests/backup_cli.rs`) can't do: Ctrl+C,
+    // a job cancelled or refused at a chosen moment, and `list`'s pages and local times.
     // -----------------------------------------------------------------------------------------
 
     fn ok(structured: Value) -> Outcome<ToolOutput> {
@@ -1048,113 +1051,10 @@ mod tests {
     // run
     // -----------------------------------------------------------------------------------------
 
-    /// Every destination in `suite.toml`'s order, each with its phases and its size: exit 0.
+    /// A destination refused with no job (another run is out) says why on its line, as a failed
+    /// one does: exit 1. (A test core can't hold a run out while `lil` starts another.)
     #[test] // spec: OPS-078
-    fn run_backs_up_to_every_destination_in_order() {
-        let fake = Fake::with(
-            &[("dst_00000001", "BLUE"), ("dst_00000002", "RED")],
-            vec![
-                backed_up("dst_00000001", "ok", 3 << 29, 0),
-                backed_up("dst_00000002", "ok", 2048, 0),
-            ],
-        );
-        let (code, out, err) = run_with(&fake, None);
-        assert_eq!(code, 0, "{out}{err}");
-        assert_eq!(
-            out,
-            "BLUE: Getting ready\nBLUE: Backing up files\nBLUE: Catching files that changed\n\
-             BLUE: Removing old backups\nBacked up to BLUE: 1.5 GiB added.\n\
-             RED: Getting ready\nRED: Backing up files\nRED: Catching files that changed\n\
-             RED: Removing old backups\nBacked up to RED: 2 KiB added.\n"
-        );
-        assert!(err.is_empty(), "{err}");
-        assert_eq!(fake.started(), ["dst_00000001", "dst_00000002"]);
-    }
-
-    /// The one named, and no other.
-    #[test] // spec: OPS-078
-    fn run_with_a_destination_backs_up_to_that_one() {
-        let fake = Fake::with(
-            &[("dst_00000001", "BLUE"), ("dst_00000002", "RED")],
-            vec![backed_up("dst_00000002", "ok", 10, 0)],
-        );
-        let (code, out, _) = run_with(&fake, Some("dst_00000002"));
-        assert_eq!(code, 0, "{out}");
-        assert!(out.ends_with("Backed up to RED: 10 B added.\n"), "{out}");
-        assert!(!out.contains("BLUE"), "{out}");
-        assert_eq!(fake.started(), ["dst_00000002"]);
-    }
-
-    /// A partial backup lists its files: exit 3, unless another destination failed (1).
-    #[test] // spec: OPS-076, OPS-078
-    fn a_partial_backup_lists_its_files_and_exits_3() {
-        let fake = Fake::with(
-            &[("dst_00000001", "BLUE"), ("dst_00000002", "RED")],
-            vec![
-                backed_up("dst_00000001", "partial", 5, 2),
-                backed_up("dst_00000002", "ok", 5, 0),
-            ],
-        );
-        fake.status.borrow_mut()["destinations"][0]["last_run"] = json!({
-            "outcome": "partial", "partial_count": 2,
-            "files_unread": ["<workspace>/a.png", "<workspace>/Ünïcödé space.txt"]
-        });
-        let (code, out, _) = run_with(&fake, None);
-        assert_eq!(code, 3, "{out}");
-        assert!(
-            out.contains(
-                "Partial backup to BLUE: 2 files could not be read:\n<workspace>/a.png\n\
-                 <workspace>/Ünïcödé space.txt\n"
-            ),
-            "{out}"
-        );
-        assert!(out.ends_with("Backed up to RED: 5 B added.\n"), "{out}");
-
-        let fake = Fake::with(
-            &[("dst_00000001", "BLUE"), ("dst_00000002", "RED")],
-            vec![
-                backed_up("dst_00000001", "partial", 5, 1),
-                unfinished(
-                    "dst_00000002",
-                    "failed",
-                    "The backup drive RED isn't connected. Connect it, then back up again.",
-                ),
-            ],
-        );
-        let (code, out, _) = run_with(&fake, None);
-        assert_eq!(code, 1, "{out}");
-        assert!(
-            out.contains("Partial backup to BLUE: 1 file could not be read:\n"),
-            "{out}"
-        );
-        assert!(
-            out.ends_with(
-                "RED: The backup drive RED isn't connected. Connect it, then back up again.\n"
-            ),
-            "{out}"
-        );
-    }
-
-    /// A failed destination says why and the run goes on to the next: exit 1.
-    #[test] // spec: OPS-078
-    fn a_failed_destination_says_why_and_the_next_still_runs() {
-        let fake = Fake::with(
-            &[("dst_00000001", "BLUE"), ("dst_00000002", "RED")],
-            vec![
-                unfinished("dst_00000001", "failed", "BLUE's message."),
-                backed_up("dst_00000002", "ok", 1, 0),
-            ],
-        );
-        let (code, out, _) = run_with(&fake, None);
-        assert_eq!(code, 1, "{out}");
-        assert!(
-            out.starts_with("BLUE: Getting ready\nBLUE: BLUE's message.\n"),
-            "{out}"
-        );
-        assert!(out.ends_with("Backed up to RED: 1 B added.\n"), "{out}");
-        assert_eq!(fake.started(), ["dst_00000001", "dst_00000002"]);
-
-        // Refused with no job (another run is out): the same kind of line.
+    fn a_refused_destination_says_why_on_its_line() {
         let fake = Fake::with(&[("dst_00000001", "BLUE")], Vec::new());
         fake.refuse.borrow_mut().push((
             "dst_00000001".into(),
@@ -1184,7 +1084,8 @@ mod tests {
     }
 
     /// Ctrl+C asks the core to cancel the job, once; a job that keeps its backup anyway (its
-    /// second pass cancelled) ends ok, and no further destination starts.
+    /// second pass cancelled) ends ok, no further destination starts, and the exit is 1, with
+    /// one destination too.
     #[test] // spec: OPS-078
     fn ctrl_c_cancels_the_job_and_stops_before_the_next_destination() {
         let fake = Fake::with(
@@ -1200,39 +1101,14 @@ mod tests {
         assert_eq!(fake.cancels(), 1);
         assert!(out.ends_with("Backed up to BLUE: 7 B added.\n"), "{out}");
         assert_eq!(fake.started(), ["dst_00000001"]);
-    }
 
-    /// No destination, or an id that isn't one: the core's refusal on stderr, exit 1.
-    #[test] // spec: OPS-078
-    fn with_no_destination_the_cores_refusal_says_so() {
-        let fake = Fake::with(&[], Vec::new());
-        fake.refuse.borrow_mut().push((
-            String::new(),
-            error(
-                &codes::BACKUP_NO_DESTINATION,
-                "There is no backup drive yet. Add one in the Backups panel.",
-            ),
-        ));
-        let (code, out, err) = run_with(&fake, None);
-        assert_eq!(code, 1);
-        assert!(out.is_empty(), "{out}");
-        assert_eq!(
-            err,
-            "There is no backup drive yet. Add one in the Backups panel.\n"
+        let fake = Fake::with(
+            &[("dst_00000001", "BLUE")],
+            vec![backed_up("dst_00000001", "ok", 7, 0)],
         );
-
-        let fake = Fake::with(&[("dst_00000001", "BLUE")], Vec::new());
-        fake.refuse.borrow_mut().push((
-            "dst_0000000f".into(),
-            error(
-                &codes::PARAMS_INVALID,
-                "destination: no backup destination has this id.",
-            ),
-        ));
-        let (code, out, err) = run_with(&fake, Some("dst_0000000f"));
-        assert_eq!(code, 1);
-        assert!(out.is_empty(), "{out}");
-        assert_eq!(err, "destination: no backup destination has this id.\n");
+        fake.interrupt_after.set(Some(3));
+        let (code, out, _) = run_with(&fake, None);
+        assert_eq!((code, fake.cancels()), (1, 1), "{out}");
     }
 
     #[test] // spec: OPS-078
@@ -1246,7 +1122,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------------------------
-    // status and list
+    // list
     // -----------------------------------------------------------------------------------------
 
     /// 2026-12-19T12:00:00Z.
@@ -1257,36 +1133,6 @@ mod tests {
             now: NOW,
             offset: Box::new(offset),
         }
-    }
-
-    #[test] // spec: OPS-078, APP-134
-    fn status_prints_the_line_then_each_destination() {
-        let fake = Fake::default();
-        *fake.status.borrow_mut() = json!({
-            "state": "ok", "line": "Backed up 2 hours ago",
-            "destinations": [
-                { "id": "dst_00000001", "label": "BLUE", "seen": true,
-                  "last_ok": "2026-12-19T10:00:00Z" },
-                { "id": "dst_00000002", "label": "Ünïcödé space", "seen": false,
-                  "last_ok": null }
-            ],
-            "running": null
-        });
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = show_status(&fake, false, &times(|_| 0), &mut out, &mut err).unwrap();
-        assert_eq!(code, 0);
-        assert_eq!(
-            String::from_utf8(out).unwrap(),
-            "Backed up 2 hours ago\n\
-             BLUE: Last backup: Backup of 19 December, 10:00 (2 hours ago); connected\n\
-             Ünïcödé space: No backups yet; not connected\n"
-        );
-
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = show_status(&fake, true, &times(|_| 0), &mut out, &mut err).unwrap();
-        assert_eq!(code, 0);
-        let printed: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(printed, *fake.status.borrow());
     }
 
     #[test] // spec: OPS-078

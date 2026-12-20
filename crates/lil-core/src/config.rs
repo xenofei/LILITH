@@ -27,6 +27,12 @@ const DEFAULT_CONFIRM_LIFETIME: Duration = Duration::from_secs(30 * 60);
 /// Test channels only: the fake hardware script the sampler reads instead of the real sources
 /// (`lil_testkit::FakeHwScript`, QA-066).
 pub const ENV_TEST_FAKE_HW: &str = "LIL_TEST_FAKE_HW";
+/// Test channels only: the file of fake volumes the backup operations see instead of this PC's
+/// (`lil_platform::volume::fake_volumes`, OPS-090).
+pub const ENV_TEST_FAKE_VOLUMES: &str = "LIL_TEST_FAKE_VOLUMES";
+/// Test channels only: the program the backup operations run as restic instead of the pinned
+/// one (the test kit's stand-in, `lil-test-restic`, OPS-090).
+pub const ENV_TEST_RESTIC_EXE: &str = "LIL_TEST_RESTIC_EXE";
 /// Test channels only: a confirmation's lifetime in seconds instead of 30 minutes.
 pub const ENV_TEST_CONFIRM_LIFETIME_SECS: &str = "LIL_TEST_CONFIRM_LIFETIME_SECS";
 
@@ -61,6 +67,10 @@ struct TestKnobs {
     thumb_slow: Option<Duration>,
     /// `LIL_TEST_INBOX_STABLE_MS`; a value that does not parse, or 0, is `None`.
     inbox_stable: Option<Duration>,
+    /// `LIL_TEST_FAKE_VOLUMES`.
+    fake_volumes: Option<PathBuf>,
+    /// `LIL_TEST_RESTIC_EXE`.
+    restic_exe: Option<PathBuf>,
 }
 
 fn test_knobs(channel: &Channel, var: &dyn Fn(&str) -> Option<String>) -> TestKnobs {
@@ -89,6 +99,8 @@ fn test_knobs(channel: &Channel, var: &dyn Fn(&str) -> Option<String>) -> TestKn
             .and_then(|v| v.trim().parse().ok())
             .filter(|ms| *ms > 0)
             .map(Duration::from_millis),
+        fake_volumes: path(ENV_TEST_FAKE_VOLUMES),
+        restic_exe: path(ENV_TEST_RESTIC_EXE),
     }
 }
 
@@ -215,7 +227,9 @@ pub struct CoreConfig {
     pub backup: crate::backup::Shared,
     /// How the backup operations reach restic and this PC ([`crate::backup::run::Setup`]): this
     /// PC's volumes and the pinned restic, or on a test channel no volume at all, so no test
-    /// core reaches a real drive (OPS-090). An in-process test gives its own.
+    /// core reaches a real drive (OPS-090), unless `LIL_TEST_FAKE_VOLUMES` names fake ones (the
+    /// protected folders then on the fake disk `FAKE_PROTECTED_DISK`) and `LIL_TEST_RESTIC_EXE`
+    /// the restic to run. An in-process test gives its own.
     pub backup_setup: crate::backup::run::Setup,
     /// In-process tests only (`None` from [`CoreConfig::for_env`]): runs before each pipe
     /// instance after the claimed first one is created, and an `Err` is that instance's
@@ -239,7 +253,9 @@ impl CoreConfig {
     /// `env` (the running executable's folder on dev and test channels) and no engine tokens,
     /// with the `LIL_TEST_*` overrides from the process environment (read through
     /// `env.test_overrides`, so they apply on test channels only), `LIL_TEST_FAKE_HW`,
-    /// `LIL_TEST_CONFIRM_LIFETIME_SECS` and `LIL_TEST_FAKE_SOCKETS` (test channels only too),
+    /// `LIL_TEST_CONFIRM_LIFETIME_SECS`, `LIL_TEST_FAKE_SOCKETS`, `LIL_TEST_STALL_SECS`,
+    /// `LIL_TEST_DESKTOP_POLL_MS`, `LIL_TEST_THUMB_SLOW_MS`, `LIL_TEST_INBOX_STABLE_MS`,
+    /// `LIL_TEST_FAKE_VOLUMES` and `LIL_TEST_RESTIC_EXE` (test channels only too),
     /// the system socket table, the fail points of
     /// `LIL_TEST_FAILPOINTS` (`FailPoints::from_env`), and the real probe.
     pub fn for_env(env: Env) -> io::Result<CoreConfig> {
@@ -256,8 +272,21 @@ impl CoreConfig {
         let trusted = TrustedDirs::for_env(&env, &current_exe_dir()?);
         let failpoints = FailPoints::from_env(&env, &|name| std::env::var(name).ok());
         let backup = crate::backup::Shared::for_env(&env);
-        let backup_setup =
+        let mut backup_setup =
             crate::backup::run::Setup::for_env(&env, current_exe_dir()?.join("lil.exe"));
+        if let Some(file) = knobs.fake_volumes {
+            use lil_platform::volume::{FAKE_PROTECTED_DISK, fake_volumes};
+            backup_setup.facts.volumes = Arc::new(move || fake_volumes(&file));
+            backup_setup.facts.protected = Arc::new(|_: &std::path::Path| {
+                (
+                    crate::backup::drive::Location::Local,
+                    vec![FAKE_PROTECTED_DISK],
+                )
+            });
+        }
+        if let Some(exe) = knobs.restic_exe {
+            backup_setup.restic_exe = exe;
+        }
         Ok(CoreConfig {
             env,
             clock: Arc::new(SystemClock::new()),
@@ -371,10 +400,10 @@ mod tests {
     }
 
     /// `LIL_TEST_FAKE_HW`, `LIL_TEST_CONFIRM_LIFETIME_SECS`, `LIL_TEST_FAKE_SOCKETS`,
-    /// `LIL_TEST_STALL_SECS`, `LIL_TEST_DESKTOP_POLL_MS`, `LIL_TEST_THUMB_SLOW_MS` and
-    /// `LIL_TEST_INBOX_STABLE_MS` count on
+    /// `LIL_TEST_STALL_SECS`, `LIL_TEST_DESKTOP_POLL_MS`, `LIL_TEST_THUMB_SLOW_MS`,
+    /// `LIL_TEST_INBOX_STABLE_MS`, `LIL_TEST_FAKE_VOLUMES` and `LIL_TEST_RESTIC_EXE` count on
     /// test channels only; a lifetime that does not parse is ignored.
-    #[test] // spec: QA-066, CORE-115
+    #[test] // spec: QA-066, CORE-115, OPS-090
     fn test_knobs_are_read_on_test_channels_only() {
         let set = |name: &str| match name {
             ENV_TEST_FAKE_HW => Some(r"C:\t\hw.json".to_string()),
@@ -384,6 +413,8 @@ mod tests {
             ENV_TEST_DESKTOP_POLL_MS => Some("50".to_string()),
             ENV_TEST_THUMB_SLOW_MS => Some("2000".to_string()),
             ENV_TEST_INBOX_STABLE_MS => Some("300".to_string()),
+            ENV_TEST_FAKE_VOLUMES => Some(r"C:\t\volumes.json".to_string()),
+            ENV_TEST_RESTIC_EXE => Some(r"C:\t\lil-test-restic.exe".to_string()),
             _ => None,
         };
         let test = Channel::Test("ab12cd34".into());
@@ -397,6 +428,8 @@ mod tests {
                 desktop_poll: Some(Duration::from_millis(50)),
                 thumb_slow: Some(Duration::from_millis(2000)),
                 inbox_stable: Some(Duration::from_millis(300)),
+                fake_volumes: Some(PathBuf::from(r"C:\t\volumes.json")),
+                restic_exe: Some(PathBuf::from(r"C:\t\lil-test-restic.exe")),
             }
         );
         let unparsable =

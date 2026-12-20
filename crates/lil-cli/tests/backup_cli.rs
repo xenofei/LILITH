@@ -5,30 +5,42 @@
 //! no core it starts none, and with a core it is refused, since its parent is this test and not
 //! a restic the core started. Either way it prints nothing, on either stream, and exits 2.
 //!
-//! `status`, `run` and `list` run against a test core, which sees no drive at all (OPS-090):
-//! its destinations are records written into the test's `suite.toml`, never connected, so a
-//! run of each ends `backup.destination_missing` before any restic would start. The outcomes
-//! only a connected drive gives (a backup made, a partial one, a list of backups) are the unit
-//! tests' of `user::backup`, against a scripted core.
+//! `status`, `run` and `list` run end to end against a test core whose backup drives are fake
+//! volumes, folders under the test's own folder (`LIL_TEST_FAKE_VOLUMES`), and whose restic is
+//! the stand-in `lil-test-restic` (`LIL_TEST_RESTIC_EXE`) with a script per test. The drives
+//! are added as the Backups panel adds them, by the `ui:test` app with its confirmation
+//! approved, and the password is in the test core's in-memory store. No test reaches a real
+//! drive, restic or Credential Manager (OPS-090). Only Ctrl+C, which a test can't send to `lil`
+//! here, is left to the unit tests of `user::backup`, against a scripted core.
 
-use lil_testkit::{CoreFixture, TestEnv};
-use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+use lil_testkit::files::write_file;
+use lil_testkit::{CoreFixture, TestApp, TestEnv, ensure_built};
+use serde_json::{Value, json};
 
 const DST: &str = "dst_0123abcd";
 
-/// The first destination in `suite.toml`'s order, though its id sorts after the second's.
+/// Raw records: the first destination in `suite.toml`'s order, though its id sorts after the
+/// second's.
 const BLUE: &str = "dst_bbbb0002";
 const RED: &str = "dst_aaaa0001";
 
 const NO_DESTINATION: &str = "There is no backup drive yet. Add one in the Backups panel.";
+const UNKNOWN_ID: &str = "destination: no backup destination has this id.";
 
-fn missing(label: &str) -> String {
-    format!("{label}: The backup drive {label} isn't connected. Connect it, then back up again.")
-}
+/// The phases' words (Appendix L "Words").
+const PHASES: [&str; 5] = [
+    "Getting ready",
+    "Backing up files",
+    "Catching files that changed",
+    "Removing old backups",
+    "Checking the backups",
+];
 
 /// A registered default workspace, and the two drive records BLUE then RED appended to
-/// `suite.toml` as text, so the file's order is kept.
-fn with_two_drives(env: &TestEnv) {
+/// `suite.toml` as text, so the file's order is kept. No volume holds them.
+fn with_two_records(env: &TestEnv) {
     let ws = env.make_workspace("w");
     env.register_workspace(&ws, true);
     let file = env.env.suite_toml();
@@ -43,16 +55,167 @@ fn with_two_drives(env: &TestEnv) {
              volume_guid = \"{guid}\"\nmarker = \"{id}\"\npath = 'LILITH-Backups\\5f1e00aa'\n"
         ));
     }
-    lil_testkit::files::write_file(&file, text.as_bytes());
+    write_file(&file, text.as_bytes());
 }
 
-/// The lines of `stdout` that aren't a phase.
-fn outcome_lines(stdout: &str) -> Vec<&str> {
-    stdout
-        .lines()
-        .filter(|l| !l.ends_with(": Getting ready"))
-        .collect()
+/// Whether `line` is a phase line, `<label>: <a phase's words>`.
+fn is_phase(line: &str) -> bool {
+    line.split_once(": ")
+        .is_some_and(|(_, phase)| PHASES.contains(&phase))
 }
+
+/// The lines of `stdout` that aren't a phase. (A phase may go unprinted: `lil` prints the phase
+/// the job is in each time it hears of a change, and a short phase can pass between two.)
+fn outcome_lines(stdout: &str) -> Vec<&str> {
+    stdout.lines().filter(|l| !is_phase(l)).collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fake drives and the stand-in restic.
+// ---------------------------------------------------------------------------------------------
+
+fn row(args: &[&str], stdout: &[String], exit: i32) -> Value {
+    json!({"args_contain": args, "stdout": stdout, "exit": exit})
+}
+
+fn summary(id: &str, added: u64) -> String {
+    json!({"message_type": "summary", "snapshot_id": id, "data_added": added}).to_string()
+}
+
+/// `init` gives each drive its own repository id, once; then `front`; then every other call
+/// succeeds, a run's two passes adding 512 bytes and 1 KiB: 1.5 KiB in all.
+fn script(front: &[Value]) -> Value {
+    let init = |id: &str| {
+        let mut r = row(
+            &["init"],
+            &[json!({"message_type": "initialized", "id": id, "repository": "x"}).to_string()],
+            0,
+        );
+        r["times"] = json!(1);
+        r
+    };
+    let mut rows = vec![init("5f1e00aa"), init("5f1e00bb")];
+    rows.extend_from_slice(front);
+    rows.extend([
+        row(&["backup", "--parent"], &[summary("2222bbbb", 1024)], 0),
+        row(&["backup"], &[summary("1111aaaa", 512)], 0),
+        row(&["forget"], &[], 0),
+        row(&["prune"], &[], 0),
+        row(&["check"], &[], 0),
+        row(&["unlock"], &[], 0),
+        row(&["snapshots"], &["[]".to_string()], 0),
+    ]);
+    Value::Array(rows)
+}
+
+/// The fake volumes file's entry of drive `n` (from 1), labelled `label`, mounted at `root`.
+fn volume(n: usize, label: &str, root: &Path) -> Value {
+    json!({"guid": guid(n), "label": label, "root": root, "kind": "removable", "disk": 10 + n})
+}
+
+fn guid(n: usize) -> String {
+    format!("{{aaaaaaaa-0000-0000-0000-00000000000{n}}}")
+}
+
+/// A test core with fake drives plugged in and added as backup drives.
+struct Drives {
+    /// Dropped first: the core stops before its test's folder goes.
+    _core: CoreFixture,
+    env: TestEnv,
+    ws: PathBuf,
+    volumes: PathBuf,
+    script: PathBuf,
+    /// The destination ids, in the order of the labels.
+    ids: Vec<String>,
+}
+
+impl Drives {
+    /// Drives labelled `labels`, added in that order; the stand-in's script is `script(front)`.
+    fn new(labels: &[&str], front: &[Value]) -> Drives {
+        let env = TestEnv::new();
+        let ws = env.make_workspace("w");
+        env.register_workspace(&ws, true);
+        let (volumes, script_file, log) = (
+            env.root().join("volumes.json"),
+            env.root().join("restic-script.json"),
+            env.root().join("restic-calls.jsonl"),
+        );
+        let rows: Vec<Value> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| {
+                let root = env.root().join("drives").join(label);
+                std::fs::create_dir_all(&root).unwrap();
+                volume(i + 1, label, &root)
+            })
+            .collect();
+        write_file(&volumes, Value::Array(rows).to_string().as_bytes());
+        write_file(&script_file, script(front).to_string().as_bytes());
+        let core = CoreFixture::start_with_env(
+            &env,
+            &[
+                ("LIL_TEST_FAKE_VOLUMES", &volumes.display().to_string()),
+                (
+                    "LIL_TEST_RESTIC_EXE",
+                    &ensure_built().test_restic.display().to_string(),
+                ),
+                ("LIL_TEST_RESTIC_SCRIPT", &script_file.display().to_string()),
+                ("LIL_TEST_RESTIC_LOG", &log.display().to_string()),
+            ],
+        );
+        let mut app = TestApp::start(&env, Some(&ws), &[]);
+        let ids = (1..=labels.len())
+            .map(|n| {
+                let added = approved(
+                    &mut app,
+                    "backup.destination_add",
+                    json!({"kind": "drive", "volume_guid": guid(n)}),
+                    &format!("add-{n}"),
+                );
+                assert_eq!(added["status"], "ok", "{added}");
+                added["structured"]["destination"]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        Drives {
+            _core: core,
+            env,
+            ws,
+            volumes,
+            script: script_file,
+            ids,
+        }
+    }
+
+    /// The stand-in's script from now on: `script(front)`, the `init` rows used up already.
+    fn script(&self, front: &[Value]) {
+        write_file(&self.script, script(front).to_string().as_bytes());
+    }
+
+    /// Unplugs every drive.
+    fn unplug_all(&self) {
+        write_file(&self.volumes, b"[]");
+    }
+}
+
+/// `name` called by `app` with `args` under `key`, its confirmation approved: the answer.
+fn approved(app: &mut TestApp, name: &str, args: Value, key: &str) -> Value {
+    let first = app.tool(name, args.clone(), Some(key));
+    assert_eq!(first["status"], "pending_confirmation", "{first}");
+    let id = first["confirmation_id"].as_str().unwrap().to_string();
+    let answered = app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": id, "answer": "approve"}),
+    );
+    assert_eq!(answered["result"]["status"], "ok", "{answered}");
+    app.tool(name, args, Some(key))
+}
+
+// ---------------------------------------------------------------------------------------------
+// password-command
+// ---------------------------------------------------------------------------------------------
 
 #[test] // spec: OPS-050
 fn with_no_core_it_starts_none_and_prints_nothing() {
@@ -65,24 +228,30 @@ fn with_no_core_it_starts_none_and_prints_nothing() {
     assert_eq!(status.code, 3, "no core was started: {status:?}");
 }
 
-/// For a destination `suite.toml` holds: the core answers an id no record knows with
-/// `params.invalid` before it looks at who asks.
+/// For a destination `suite.toml` holds, and for a well-formed id that no destination has: the
+/// core refuses both alike, before it looks the destination up.
 #[test] // spec: OPS-050
 fn a_script_running_it_is_refused_and_it_prints_nothing() {
     let env = TestEnv::new();
-    with_two_drives(&env);
+    with_two_records(&env);
     let _core = CoreFixture::start(&env);
-    let out = env.lil(&["backup", "password-command", BLUE]);
-    assert_eq!(out.code, 2, "{out:?}");
-    assert!(out.stdout.is_empty(), "{out:?}");
-    assert!(out.stderr.is_empty(), "{out:?}");
+    for destination in [BLUE, "dst_ffff0000"] {
+        let out = env.lil(&["backup", "password-command", destination]);
+        assert_eq!(out.code, 2, "{destination}: {out:?}");
+        assert!(out.stdout.is_empty(), "{destination}: {out:?}");
+        assert!(out.stderr.is_empty(), "{destination}: {out:?}");
+    }
 }
+
+// ---------------------------------------------------------------------------------------------
+// run, status and list
+// ---------------------------------------------------------------------------------------------
 
 /// `run` needs a running core and starts none: it says so and exits 2.
 #[test] // spec: OPS-078
 fn run_with_no_core_says_so_and_starts_none() {
     let env = TestEnv::new();
-    with_two_drives(&env);
+    with_two_records(&env);
     for args in [
         &["backup", "run"][..],
         &["backup", "run", "--destination", BLUE],
@@ -120,7 +289,7 @@ fn with_no_destination_status_says_so_and_run_exits_1() {
     assert_eq!(out.code, 0, "{out:?}");
     let answer: Value = serde_json::from_str(&out.stdout).unwrap();
     assert_eq!(answer["state"], "none", "{answer}");
-    assert_eq!(answer["destinations"], serde_json::json!([]), "{answer}");
+    assert_eq!(answer["destinations"], json!([]), "{answer}");
     assert_eq!(answer["running"], Value::Null, "{answer}");
 
     let out = env.lil(&["backup", "run"]);
@@ -129,106 +298,208 @@ fn with_no_destination_status_says_so_and_run_exits_1() {
     assert_eq!(out.stderr.trim_end(), NO_DESTINATION, "{out:?}");
 }
 
-/// Each destination's line in `suite.toml`'s order, and the answer as JSON.
-#[test] // spec: OPS-078, APP-134
-fn status_lists_each_destination_and_json_is_the_answer() {
-    let env = TestEnv::new();
-    with_two_drives(&env);
-    let _core = CoreFixture::start(&env);
+/// The one drive named, then every drive in turn, each with its phases and the size its backup
+/// added; the status before and after, human and JSON, with the drives connected and then not;
+/// and an id that isn't a destination is the core's refusal.
+#[test] // spec: OPS-078, APP-134, OPS-084
+fn run_backs_up_to_the_drive_named_or_every_drive_and_status_shows_it() {
+    let d = Drives::new(&["BLUE", "RED"], &[]);
 
-    let out = env.lil(&["backup", "status"]);
+    let out = d.env.lil(&["backup", "status"]);
     assert_eq!(out.code, 0, "{out:?}");
+    let lines: Vec<&str> = out.stdout.lines().collect();
     assert_eq!(
-        out.stdout,
-        "No backups yet: your work exists only on this disk\n\
-         BLUE: No backups yet; not connected\n\
-         RED: No backups yet; not connected\n"
+        lines[1..],
+        [
+            "BLUE: No backups yet; connected",
+            "RED: No backups yet; connected"
+        ],
+        "{out:?}"
     );
 
-    let out = env.lil(&["backup", "status", "--json"]);
+    let out = d.env.lil(&["backup", "run", "--destination", &d.ids[1]]);
     assert_eq!(out.code, 0, "{out:?}");
-    let answer: Value = serde_json::from_str(&out.stdout).unwrap();
-    assert_eq!(answer["state"], "none", "{answer}");
-    assert_eq!(
-        answer["line"], "No backups yet: your work exists only on this disk",
-        "{answer}"
-    );
-    let ids: Vec<&str> = answer["destinations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|d| d["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(ids, [BLUE, RED], "{answer}");
-    let blue = &answer["destinations"][0];
-    assert_eq!(blue["kind"], "drive", "{answer}");
-    assert_eq!(blue["label"], "BLUE", "{answer}");
-    assert_eq!(blue["seen"], false, "{answer}");
-    assert_eq!(blue["last_ok"], Value::Null, "{answer}");
-    assert_eq!(blue["protection"], "this PC", "{answer}");
-}
-
-/// Every destination in order, or the one named; a destination that isn't connected says so,
-/// and the run exits 1. An id that isn't a destination is the core's refusal.
-#[test] // spec: OPS-078
-fn run_goes_through_every_destination_or_the_one_named() {
-    let env = TestEnv::new();
-    with_two_drives(&env);
-    let _core = CoreFixture::start(&env);
-
-    let out = env.lil(&["backup", "run"]);
-    assert_eq!(out.code, 1, "{out:?}");
     assert_eq!(
         outcome_lines(&out.stdout),
-        [missing("BLUE"), missing("RED")],
+        ["Backed up to RED: 1.5 KiB added."],
         "{out:?}"
     );
+    assert!(out.stdout.starts_with("RED: "), "{out:?}");
+
+    let out = d.env.lil(&["backup", "run"]);
+    assert_eq!(out.code, 0, "{out:?}");
     assert!(out.stderr.is_empty(), "{out:?}");
+    assert_eq!(
+        outcome_lines(&out.stdout),
+        [
+            "Backed up to BLUE: 1.5 KiB added.",
+            "Backed up to RED: 1.5 KiB added."
+        ],
+        "{out:?}"
+    );
+    // Each phase line names its drive: BLUE's come before BLUE's outcome, RED's after it.
+    let mut drive = "BLUE";
+    for line in out.stdout.lines() {
+        if line.starts_with("Backed up to BLUE") {
+            drive = "RED";
+        } else if is_phase(line) {
+            assert!(line.starts_with(&format!("{drive}: ")), "{out:?}");
+        }
+    }
+    assert!(out.stdout.starts_with("BLUE: "), "{out:?}");
 
-    let out = env.lil(&["backup", "run", "--destination", RED]);
-    assert_eq!(out.code, 1, "{out:?}");
-    assert_eq!(outcome_lines(&out.stdout), [missing("RED")], "{out:?}");
+    let out = d.env.lil(&["backup", "status"]);
+    assert_eq!(out.code, 0, "{out:?}");
+    let lines: Vec<&str> = out.stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{out:?}");
+    for (line, label) in lines[1..].iter().zip(["BLUE", "RED"]) {
+        assert!(
+            line.starts_with(&format!("{label}: Last backup: Backup of ")),
+            "{out:?}"
+        );
+        assert!(
+            line.ends_with(" ago); connected") || line.ends_with("(just now); connected"),
+            "{out:?}"
+        );
+    }
+    let out = d.env.lil(&["backup", "status", "--json"]);
+    assert_eq!(out.code, 0, "{out:?}");
+    let answer: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(answer["line"], lines[0], "{answer}");
+    let destinations = answer["destinations"].as_array().unwrap();
+    let ids: Vec<&str> = destinations
+        .iter()
+        .map(|x| x["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, d.ids, "{answer}");
+    for x in destinations {
+        assert_eq!(x["seen"], true, "{answer}");
+        assert_eq!(x["last_run"]["outcome"], "ok", "{answer}");
+        assert!(x["last_ok"].is_string(), "{answer}");
+    }
 
-    let out = env.lil(&["backup", "run", "--destination", "dst_ffff0000"]);
+    d.unplug_all();
+    let out = d.env.lil(&["backup", "status"]);
+    assert_eq!(out.code, 0, "{out:?}");
+    let lines: Vec<&str> = out.stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{out:?}");
+    assert!(
+        lines[1..].iter().all(|l| l.ends_with("; not connected")),
+        "{out:?}"
+    );
+
+    let out = d
+        .env
+        .lil(&["backup", "run", "--destination", "dst_ffff0000"]);
     assert_eq!(out.code, 1, "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
-    assert!(
-        out.stderr.contains("no backup destination has this id"),
-        "{out:?}"
-    );
+    assert_eq!(out.stderr.trim_end(), UNKNOWN_ID, "{out:?}");
+}
 
-    // The runs are the status's now.
-    let out = env.lil(&["backup", "status"]);
-    assert_eq!(out.code, 0, "{out:?}");
-    assert!(
-        out.stdout
-            .starts_with("Last backup failed: open the Backups panel to see why\n"),
+/// A pass that couldn't read two files keeps a partial backup: the files follow, as paths under
+/// the workspace's token, and the run exits 3.
+#[test] // spec: OPS-076, OPS-078
+fn a_partial_backup_lists_its_files_and_exits_3() {
+    let d = Drives::new(&["BLUE"], &[]);
+    // restic names a file it couldn't read by its full path; the core keeps it under the
+    // workspace's token.
+    let unread = [
+        d.ws.join("notes").join("held.psd"),
+        d.ws.join("Ünïcödé space.txt"),
+    ];
+    let errors: Vec<String> = unread
+        .iter()
+        .map(|p| {
+            json!({"message_type": "error", "error": {"message": "the process cannot access the file"},
+                   "during": "archival", "item": p.display().to_string()})
+            .to_string()
+        })
+        .chain([summary("2222bbbb", 1024)])
+        .collect();
+    d.script(&[row(&["backup", "--parent"], &errors, 3)]);
+
+    let out = d.env.lil(&["backup", "run"]);
+    assert_eq!(out.code, 3, "{out:?}");
+    assert_eq!(
+        outcome_lines(&out.stdout),
+        [
+            "Partial backup to BLUE: 2 files could not be read:",
+            "<workspace>/notes/held.psd",
+            "<workspace>/Ünïcödé space.txt",
+        ],
         "{out:?}"
     );
 }
 
-/// `list` of a destination that isn't connected, or of an id that isn't one: the core's
-/// refusal on stderr, exit 1.
+/// A drive whose backup fails says why, the line the status's last run holds, and the next
+/// drive is still backed up: exit 1.
 #[test] // spec: OPS-078
-fn list_says_why_it_cant_read_the_backups() {
-    let env = TestEnv::new();
-    with_two_drives(&env);
-    let _core = CoreFixture::start(&env);
+fn a_failed_backup_says_why_and_the_next_drive_still_runs() {
+    let mut failing = row(&["backup"], &[], 1);
+    failing["stderr"] = json!(["Fatal: unable to save snapshot"]);
+    failing["times"] = json!(1);
+    let d = Drives::new(&["BLUE", "RED"], &[failing]);
 
-    let out = env.lil(&["backup", "list", BLUE]);
+    let out = d.env.lil(&["backup", "run"]);
+    assert_eq!(out.code, 1, "{out:?}");
+    let lines = outcome_lines(&out.stdout);
+    assert_eq!(lines.len(), 2, "{out:?}");
+    assert_eq!(lines[1], "Backed up to RED: 1.5 KiB added.", "{out:?}");
+
+    let out = d.env.lil(&["backup", "status", "--json"]);
+    let answer: Value = serde_json::from_str(&out.stdout).unwrap();
+    let blue = &answer["destinations"][0];
+    assert_eq!(blue["last_run"]["outcome"], "failed", "{answer}");
+    let message = blue["last_run"]["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{answer}"));
+    assert_eq!(lines[0], format!("BLUE: {message}"), "{answer}");
+}
+
+/// `list` prints a drive's backups newest first, one line each; an id that isn't a destination,
+/// or a drive that isn't connected, is the core's refusal on stderr, exit 1.
+#[test] // spec: OPS-078
+fn list_prints_the_backups_newest_first_or_says_why_it_cant() {
+    let ws_id = "0123456789abcdef";
+    let snapshots = json!([
+        {"id": "aaaa1111ffffffff", "time": "2025-06-14T12:00:00Z",
+         "tags": ["manual", format!("ws-{ws_id}")]},
+        {"id": "bbbb2222ffffffff", "time": "2025-06-15T12:00:00Z", "tags": ["manual"]}
+    ]);
+    let d = Drives::new(
+        &["BLUE"],
+        &[row(&["snapshots"], &[snapshots.to_string()], 0)],
+    );
+
+    let out = d.env.lil(&["backup", "list", &d.ids[0]]);
+    assert_eq!(out.code, 0, "{out:?}");
+    let lines: Vec<&str> = out.stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{out:?}");
+    // Noon UTC falls on the same day in every time zone within 11 hours of it; the time shown
+    // is local.
+    assert!(
+        lines[0].starts_with("bbbb2222  Backup of 15 June 2025, "),
+        "{out:?}"
+    );
+    assert!(!lines[0].ends_with(ws_id), "no workspace tag: {out:?}");
+    assert!(
+        lines[1].starts_with("aaaa1111  Backup of 14 June 2025, ")
+            && lines[1].ends_with(&format!("  {ws_id}")),
+        "{out:?}"
+    );
+
+    let out = d.env.lil(&["backup", "list", "dst_ffff0000"]);
+    assert_eq!(out.code, 1, "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert_eq!(out.stderr.trim_end(), UNKNOWN_ID, "{out:?}");
+
+    d.unplug_all();
+    let out = d.env.lil(&["backup", "list", &d.ids[0]]);
     assert_eq!(out.code, 1, "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
     assert_eq!(
         out.stderr.trim_end(),
         "The backup drive BLUE isn't connected. Connect it, then back up again.",
-        "{out:?}"
-    );
-
-    let out = env.lil(&["backup", "list", "dst_ffff0000"]);
-    assert_eq!(out.code, 1, "{out:?}");
-    assert!(out.stdout.is_empty(), "{out:?}");
-    assert!(
-        out.stderr.contains("no backup destination has this id"),
         "{out:?}"
     );
 }

@@ -309,6 +309,46 @@ fn disks(volume_name: &str) -> Vec<u32> {
     }
 }
 
+/// The bytes free on every fake volume: room for any test's backups.
+const FAKE_FREE_BYTES: u64 = 1 << 40;
+
+/// Where fake volumes are in use, the physical disk of the folders a backup protects (the
+/// workspace and the settings folder): a fake volume on this disk shares their disk.
+pub const FAKE_PROTECTED_DISK: u32 = 0;
+
+/// Test channels only: the fake volumes of the file `LIL_TEST_FAKE_VOLUMES` names, read again on
+/// every call, so a test plugs a drive in or out by rewriting it (QA-066, OPS-090). The file is a
+/// JSON array of `{"guid", "label", "root", "kind", "disk"}`: the volume GUID with its braces,
+/// its label, its root (a folder under the test's own folder), `"removable"` or `"fixed"` (any
+/// other kind is a drive that can't hold backups, such as a network drive) and its physical disk
+/// number ([`FAKE_PROTECTED_DISK`] is the disk of the folders a backup protects). Each has
+/// [`FAKE_FREE_BYTES`] free. A missing or unreadable file, or one that isn't
+/// such an array, is no volume at all; an entry without a `guid` or a `root` is left out.
+pub fn fake_volumes(file: &Path) -> Vec<Volume> {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Array(rows)) = serde_json::from_str(&text) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            Some(Volume {
+                guid: row["guid"].as_str()?.to_string(),
+                root: PathBuf::from(row["root"].as_str()?),
+                label: row["label"].as_str().unwrap_or_default().to_string(),
+                disks: row["disk"]
+                    .as_u64()
+                    .and_then(|d| u32::try_from(d).ok())
+                    .into_iter()
+                    .collect(),
+                fixed: matches!(row["kind"].as_str(), Some("removable" | "fixed")),
+                free_bytes: FAKE_FREE_BYTES,
+            })
+        })
+        .collect()
+}
+
 fn query(path: &Path) -> io::Result<PathBuf> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // 32768 UTF-16 units is the maximum extended-length path size.
@@ -333,6 +373,50 @@ fn win32_code(e: &windows::core::Error) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fake volumes' file: each entry with its fields, an unusable kind and a missing disk
+    /// kept, an entry without a root left out, and no file or a file that isn't a list read as
+    /// no volume.
+    #[test] // spec: QA-066, OPS-090
+    fn fake_volumes_come_from_the_file_each_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("volumes.json");
+        assert_eq!(fake_volumes(&file), Vec::new(), "no file");
+        let rows = serde_json::json!([
+            {"guid": "{aaaaaaaa-0000-0000-0000-000000000001}", "label": "BLUE",
+             "root": dir.path().join("blue"), "kind": "removable", "disk": 7},
+            {"guid": "{aaaaaaaa-0000-0000-0000-000000000002}", "label": "NET",
+             "root": dir.path().join("net"), "kind": "network"},
+            {"guid": "{aaaaaaaa-0000-0000-0000-000000000003}", "label": "no root"}
+        ]);
+        std::fs::write(&file, rows.to_string()).unwrap();
+        assert_eq!(
+            fake_volumes(&file),
+            [
+                Volume {
+                    guid: "{aaaaaaaa-0000-0000-0000-000000000001}".into(),
+                    root: dir.path().join("blue"),
+                    label: "BLUE".into(),
+                    disks: vec![7],
+                    fixed: true,
+                    free_bytes: FAKE_FREE_BYTES,
+                },
+                Volume {
+                    guid: "{aaaaaaaa-0000-0000-0000-000000000002}".into(),
+                    root: dir.path().join("net"),
+                    label: "NET".into(),
+                    disks: Vec::new(),
+                    fixed: false,
+                    free_bytes: FAKE_FREE_BYTES,
+                },
+            ]
+        );
+        // Read again on each call: an empty list unplugs every drive.
+        std::fs::write(&file, "[]").unwrap();
+        assert_eq!(fake_volumes(&file), Vec::new());
+        std::fs::write(&file, "{}").unwrap();
+        assert_eq!(fake_volumes(&file), Vec::new(), "not a list");
+    }
 
     /// Read-only: asks Windows for the volume of the temp directory (does not write anything).
     #[test] // spec: ARCH-097
