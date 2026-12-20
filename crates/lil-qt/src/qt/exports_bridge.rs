@@ -31,6 +31,9 @@ use std::time::SystemTime;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QMap, QMapPair_QString_QVariant, QString, QVariant};
 
+use lil_protocol::codes::APP_UPKEEP_FAILED;
+
+use crate::diagnostics;
 use crate::exports::{self, Failure, Job, Offers, Prepared, WhyNot};
 
 #[cxx_qt::bridge]
@@ -216,12 +219,28 @@ impl qobject::Exports {
                 };
                 match exports::evict(&root, SystemTime::now(), &in_use) {
                     Ok(removed) => tracing::info!(removed, "the exports were cleaned"),
-                    Err(e) => tracing::warn!(kind = ?e.kind(), "the exports weren't all cleaned"),
+                    Err(e) => {
+                        tracing::warn!(kind = ?e.kind(), "the exports weren't all cleaned");
+                        diagnostics::report(
+                            &APP_UPKEEP_FAILED,
+                            &exports::evict_at(),
+                            "The exports folder couldn't be read to remove old copies.",
+                            diagnostics::io_data(&e),
+                        );
+                    }
                 }
             });
         match spawned {
             Ok(worker) => crate::csv::WRITES.add(worker),
-            Err(e) => tracing::warn!(kind = ?e.kind(), "the exports weren't cleaned: no thread"),
+            Err(e) => {
+                tracing::warn!(kind = ?e.kind(), "the exports weren't cleaned: no thread");
+                diagnostics::report(
+                    &APP_UPKEEP_FAILED,
+                    &exports::evict_at(),
+                    "The exports weren't cleaned: their task didn't start.",
+                    diagnostics::io_data(&e),
+                );
+            }
         }
     }
 }

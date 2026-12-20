@@ -130,3 +130,32 @@ code = "log.capped"
 place = "process:lil-image"
 fixture = "log_capped_today"
 detector = "log_capped"
+
+# An app's background failures (Appendix M "App reports"): the core's half, an app's report of
+# each; `lil_qt`'s test of each code forces the failure in the app and checks the report. The
+# test app sends the image app's reports, so their process is its own, `lil-test`.
+
+[[mode]]
+code = "app.state_unusable"
+place = "file:state.json"
+fixture = "app_state_unreadable"
+
+[[mode]]
+code = "app.upkeep_failed"
+place = "file:layout.json"
+fixture = "app_set_aside_copy_stuck"
+
+[[mode]]
+code = "app.worker_failed"
+place = "process:lil-test"
+fixture = "app_thread_unstarted"
+
+[[mode]]
+code = "app.core_call_failed"
+place = "process:lil-test"
+fixture = "app_subscribe_refused"
+
+[[mode]]
+code = "app.launch_failed"
+place = "process:lil-test"
+fixture = "app_launch_lost"

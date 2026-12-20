@@ -33,6 +33,26 @@ fn reported_on_an_error_sink(sink: &dyn ErrorSink) {
     ErrorSink::report(sink, code, place, message, data);
 }
 
+fn reported_through_an_app_s_reporting_path(e: &io::Error) {
+    tracing::warn!(error = %e, "the app state can't be read"); // reported
+    diagnostics::report(&APP_STATE_UNUSABLE, &at, "The app's state can't be read.", data);
+}
+
+fn reported_through_the_app_s_path_in_full() {
+    tracing::error!("a launch was lost"); // reported
+    crate::diagnostics::report(&APP_LAUNCH_FAILED, &at, "A launch was lost.", data);
+}
+
+fn a_pass_is_no_report() {
+    tracing::warn!("a failure"); // bare
+    diagnostics::passed(&APP_STATE_UNUSABLE, &at);
+}
+
+fn another_path_s_report_does_not_count() {
+    tracing::warn!("a failure"); // bare
+    jobs::report(code, place);
+}
+
 fn a_report_outside_the_block_does_not_count(x: bool) {
     if x {
         tracing::warn!("a failure"); // bare

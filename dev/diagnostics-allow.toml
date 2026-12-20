@@ -92,9 +92,9 @@ engine.claude_code.not_signed_in, quota.plan_limit
 # crates/lil-mcp/src that neither reports to Diagnostics at its block's own level nor carries
 # `answered = true` (logged beside an error the call returns: an `Err`, `ErrorBody` or
 # `Outcome::Error` after it at its block's level, outside any call's or macro's arguments). Each row's reason counts its file's sites by
-# who fixes them: plan DF Task 10 and Task 15 code the background failures of QA-106 and the
-# failures with no code yet; Tasks 17, 18, 26, 29 and 30 code their own; a later plan codes the
-# sites of the module it owns. Sites answered to the caller or the person another way (in the
+# who fixes them: plan DF Task 15 codes the background failures of QA-106 still without a
+# code; Tasks 17, 18, 26, 29 and 30 code their own; a later plan codes the sites of the module it
+# owns. Sites answered to the caller or the person another way (in the
 # app, in an ok result's warnings, through a helper or a non-`Err` value, in a job's own error,
 # by the process's exit code) are no background failure: they are counted as "not an event:
 # answered", and a row with only those has `plan = "none"`.
@@ -276,55 +276,6 @@ reason = "not an event: answered 2 (through a helper or a non-Err value 1, by th
 
 [[allow]]
 check = "background-warning"
-file = "crates/lil-mcp/src/launch.rs"
-count = 4
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 3 (3 without a code yet); not an event: answered 1 (in an ok result's warnings 1)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-qt/src/app_state.rs"
-count = 2
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 2 (2 without a code yet)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-qt/src/browser_state.rs"
-count = 2
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 2 (2 without a code yet)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-qt/src/csv.rs"
-count = 1
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 1 (1 without a code yet)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-qt/src/exports.rs"
-count = 1
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 1 (1 without a code yet)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-qt/src/jobs_state.rs"
-count = 2
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 2 (2 without a code yet)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-qt/src/layout_file.rs"
-count = 1
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 1 (1 without a code yet)"
-
-[[allow]]
-check = "background-warning"
 file = "crates/lil-qt/src/notes_capture.rs"
 count = 3
 plan = "none"
@@ -361,9 +312,9 @@ reason = "not an event: answered 3 (in the app 3)"
 [[allow]]
 check = "background-warning"
 file = "crates/lil-qt/src/qt/boot.rs"
-count = 7
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 7 (7 without a code yet)"
+count = 2
+plan = "none"
+reason = "not an event: answered 2 (by the process's exit code 2)"
 
 [[allow]]
 check = "background-warning"
@@ -371,13 +322,6 @@ file = "crates/lil-qt/src/qt/bundle_export.rs"
 count = 2
 plan = "none"
 reason = "not an event: answered 2 (in the app 2)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-qt/src/qt/confirm_input.rs"
-count = 1
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 1 (1 without a code yet)"
 
 [[allow]]
 check = "background-warning"
@@ -396,9 +340,9 @@ reason = "not an event: answered 2 (in the app 2)"
 [[allow]]
 check = "background-warning"
 file = "crates/lil-qt/src/qt/exports_bridge.rs"
-count = 4
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 2 (2 without a code yet); not an event: answered 2 (in the app 2)"
+count = 2
+plan = "none"
+reason = "not an event: answered 2 (in the app 2)"
 
 [[allow]]
 check = "background-warning"
@@ -410,44 +354,30 @@ reason = "not an event: answered 2 (in the app 2)"
 [[allow]]
 check = "background-warning"
 file = "crates/lil-qt/src/qt/layout.rs"
-count = 13
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 5 (5 without a code yet); not an event: answered 8 (in the app 8)"
+count = 8
+plan = "none"
+reason = "not an event: answered 8 (in the app 8)"
 
 [[allow]]
 check = "background-warning"
 file = "crates/lil-qt/src/qt/mod.rs"
-count = 5
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 3 (3 without a code yet); plan DF Task 17: 2"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-qt/src/qt/notes_bridge.rs"
-count = 1
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 1 (1 without a code yet)"
+count = 2
+plan = "plan DF Task 17"
+reason = "plan DF Task 17: 2"
 
 [[allow]]
 check = "background-warning"
 file = "crates/lil-qt/src/qt/runtime.rs"
-count = 4
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 3 (3 without a code yet); plan DF Task 30: 1"
+count = 2
+plan = "plan DF Task 30"
+reason = "plan DF Task 30: 1; not an event: answered 1 (in the app 1)"
 
 [[allow]]
 check = "background-warning"
 file = "crates/lil-qt/src/qt/setup_bridge.rs"
-count = 2
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 1 (1 without a code yet); not an event: answered 1 (in the app 1)"
-
-[[allow]]
-check = "background-warning"
-file = "crates/lil-qt/src/qt/thumb_client.rs"
-count = 3
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 3 (3 without a code yet)"
+count = 1
+plan = "none"
+reason = "not an event: answered 1 (in the app 1)"
 
 [[allow]]
 check = "background-warning"
@@ -458,14 +388,7 @@ reason = "not an event: answered 1 (in the app 1)"
 
 [[allow]]
 check = "background-warning"
-file = "crates/lil-qt/src/shared_state.rs"
-count = 1
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 1 (1 without a code yet)"
-
-[[allow]]
-check = "background-warning"
 file = "crates/lil-qt/src/single_instance.rs"
-count = 16
-plan = "plan DF Task 10"
-reason = "plan DF Task 10: 8 (8 without a code yet); not an event: answered 8 (in the app 7, through a helper or a non-Err value 1)"
+count = 9
+plan = "none"
+reason = "not an event: answered 9 (in the app 7, through a helper or a non-Err value 1, by the process's exit code 1)"

@@ -65,6 +65,9 @@ pub struct CodeMeta {
     pub fixes: &'static [FixId],
     /// A background failure (QA-106), never a call's outcome.
     pub background: bool,
+    /// An app may report it (`app/diagnostics.report`; Appendix M "App reports"): a problem an
+    /// app meets in itself. Every other code is the core's own.
+    pub app: bool,
 }
 
 /// Its findings don't need you: the suite retries or the problem passes by itself, it was a
@@ -77,6 +80,7 @@ const QUIET: CodeMeta = CodeMeta {
     imminent_loss: false,
     fixes: &[],
     background: false,
+    app: false,
 };
 /// Its findings need you: the problem stays until you change something (a setting, a file, a
 /// sign-in, an engine, a disk, a conflict to settle, something another program or you hold).
@@ -96,7 +100,8 @@ const BACKGROUND: CodeMeta = CodeMeta {
 /// a rescan failed (both last until the workspace is opened again), hardware readings kept in
 /// memory or reserved spending left unsettled (both until the core restarts), a change the core
 /// couldn't write down (settled at the next start, or lost), a file the suite can't use or a
-/// sealed file left unprotected (until it is mended), keep-awake refused.
+/// sealed file left unprotected (until it is mended), keep-awake refused, a file an app keeps its
+/// state in that it can't read or write.
 const BACKGROUND_NEEDS_YOU: CodeMeta = CodeMeta {
     needs_you: true,
     ..BACKGROUND
@@ -110,6 +115,11 @@ const IMMINENT_LOSS: CodeMeta = CodeMeta {
 impl CodeMeta {
     const fn with_fixes(self, fixes: &'static [FixId]) -> CodeMeta {
         CodeMeta { fixes, ..self }
+    }
+
+    /// This metadata, of a code an app reports.
+    const fn by_app(self) -> CodeMeta {
+        CodeMeta { app: true, ..self }
     }
 }
 
@@ -233,12 +243,18 @@ pub const META: &[(&CodeSpec, CodeMeta)] = &[
     (&c::ENGINE_EXITED, BACKGROUND_NEEDS_YOU),
     (&c::DISK_FILLING, IMMINENT_LOSS),
     (&c::JOB_HELD, NEEDS_YOU.with_fixes(&[FixId::ShowJob])),
-    (&c::UI_FROZEN, QUIET),
-    (&c::UI_QT_WARNING, QUIET),
+    (&c::UI_FROZEN, QUIET.by_app()),
+    (&c::UI_QT_WARNING, QUIET.by_app()),
     (
         &c::CORE_NOT_ANSWERING,
-        QUIET.with_fixes(&[FixId::RestartCore]),
+        QUIET.with_fixes(&[FixId::RestartCore]).by_app(),
     ),
+    // An app's background failures: the app reports them, and tries again itself.
+    (&c::APP_STATE_UNUSABLE, BACKGROUND_NEEDS_YOU.by_app()),
+    (&c::APP_UPKEEP_FAILED, BACKGROUND.by_app()),
+    (&c::APP_WORKER_FAILED, BACKGROUND.by_app()),
+    (&c::APP_CORE_CALL_FAILED, BACKGROUND.by_app()),
+    (&c::APP_LAUNCH_FAILED, BACKGROUND.by_app()),
     (
         &c::GIT_LOCK_STALE,
         NEEDS_YOU.with_fixes(&[FixId::RemoveStaleLock]),
@@ -353,4 +369,15 @@ pub const META: &[(&CodeSpec, CodeMeta)] = &[
 /// `code`'s metadata, or `None` for a code that has none.
 pub fn meta(code: &str) -> Option<&'static CodeMeta> {
     META.iter().find(|(s, _)| s.code == code).map(|(_, m)| m)
+}
+
+/// The codes an app may report (`app`), in [`codes::ALL`](crate::codes::ALL)'s order:
+/// `app/diagnostics.report` takes these and no other (Appendix M "App reports").
+pub fn app_codes() -> impl Iterator<Item = &'static CodeSpec> {
+    META.iter().filter(|(_, m)| m.app).map(|(s, _)| *s)
+}
+
+/// `code`, when an app may report it ([`app_codes`]).
+pub fn app_code(code: &str) -> Option<&'static CodeSpec> {
+    app_codes().find(|s| s.code == code)
 }

@@ -3,12 +3,18 @@
 //! of [`preview_feed`], and [`layout`], the shell's layout file and shortcut map), and the calls
 //! `apps/lil-image/main.cpp` makes: the boot plan and the single instance before Qt starts
 //! ([`boot`]), the app's log (ARCH-117, ARCH-119), the Qt log lines, the start times, the
-//! core session and the stall watchdog's frozen-interface report (`report_ui_frozen`).
+//! core session, the stall watchdog's frozen-interface report (`report_ui_frozen`), and the
+//! reports unsent at close (`save_unsent_reports`).
 
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use lil_client::ClientConfig;
 use lil_protocol::CallerKind;
+use lil_protocol::codes::{APP_STATE_UNUSABLE, APP_WORKER_FAILED};
+use serde_json::json;
+
+use crate::diagnostics::{self, At};
 
 pub mod asset_detail;
 pub mod asset_list_model;
@@ -68,15 +74,27 @@ pub mod ffi {
 
         /// The stall watchdog's reporter (`lilshim::setStallReporter`; Appendix M "App
         /// reports"): the GUI thread hasn't answered for `stalled_ms` ms. Called on the
-        /// watcher's thread, it queues `ui.frozen` on the core session's runtime and returns at
-        /// once (`runtime::queue_report`); with no session the report is dropped and counted.
+        /// watcher's thread, it queues `ui.frozen` on the app's reporting path and returns at
+        /// once (`runtime::queue_report`); with no session the report waits in the offline
+        /// queue.
         fn report_ui_frozen(stalled_ms: u64);
 
         /// The stall watchdog's heartbeat (`lilshim::setStallHeartbeat`; Appendix M "App
         /// reports"): queues `{heartbeat: "frozen_interface"}` as `report_ui_frozen` does.
         fn report_frozen_heartbeat();
+
+        /// The app is closing, after `wait_for_exports`, with its core session ended: the
+        /// reports still unsent go to the app's local data (`diagnostics::save_unsent`), which
+        /// the next start sends first and then removes. The session ends before the exports
+        /// are waited for, so an agent's `open_in` never goes to a window that's gone; it is
+        /// given a short flush of the reports first (`runtime::CLOSE_FLUSH`).
+        fn save_unsent_reports();
     }
 }
+
+/// Where this run keeps the reports unsent at close: `<app state dir>\unsent-reports.json`,
+/// known once [`serve_core`] has found the app's folders.
+static UNSENT: OnceLock<PathBuf> = OnceLock::new();
 
 /// How this process's `Core` reaches the core: none until [`serve`] (the QML tests have none).
 static SETUP: Mutex<Option<ClientConfig>> = Mutex::new(None);
@@ -100,18 +118,69 @@ fn serve_core() -> String {
         Ok(caller) => caller,
         Err(e) => return format!("ui:{} isn't a caller kind: {e}", crate::APP),
     };
+    // The reports the last run couldn't send go first (Appendix M "App reports").
+    let unsent =
+        UNSENT.get_or_init(|| env.app_state_dir(crate::APP).join(diagnostics::UNSENT_FILE));
+    diagnostics::load_unsent(unsent);
     let mut cfg = match ClientConfig::for_env(env, caller) {
         Ok(cfg) => cfg,
         Err(e) => return format!("Can't find this program's folder: {e}"),
     };
     // An app opens suite.toml's default workspace (ARCH-030: the session's choice, which
     // starts there), never a workspace file found above its data folder.
+    let at = At::process("workspace.open_default");
     match lil_client::resolve_default_workspace(&cfg.env) {
-        Ok(ws) => cfg.workspace = ws.id,
-        Err(e) => tracing::warn!(error = %e, "no default workspace: the app starts without one"),
+        Ok(ws) => {
+            cfg.workspace = ws.id;
+            diagnostics::passed(&APP_STATE_UNUSABLE, &at);
+        }
+        // suite.toml itself can't be read or isn't valid: the core reports the file
+        // (`store.file_unusable`), so the app doesn't report it again.
+        Err(e) if !names_a_default_workspace(&cfg.env) => tracing::info!(
+            error = %e,
+            "suite.toml can't be used, which the core reports: the app starts without a workspace"
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "the default workspace can't be opened: the app starts without one");
+            diagnostics::report(
+                &APP_STATE_UNUSABLE,
+                &at,
+                "The default workspace can't be opened, so the app starts without one.",
+                json!({}),
+            );
+        }
     }
     serve(cfg);
     String::new()
+}
+
+/// Whether `suite.toml` reads, is valid and names a default workspace: then a default workspace
+/// that can't be resolved is one whose folder can't be opened.
+fn names_a_default_workspace(env: &lil_platform::Env) -> bool {
+    env.read_suite_toml()
+        .ok()
+        .and_then(|text| lil_schema::SuiteToml::parse(&text).ok())
+        .and_then(|suite| suite.default_workspace)
+        .is_some_and(|default| !default.is_empty())
+}
+
+fn save_unsent_reports() {
+    let Some(path) = UNSENT.get() else {
+        return;
+    };
+    match diagnostics::save_unsent(path) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(
+            reports = n,
+            "reports unsent at close are kept for the next start"
+        ),
+        // As the reports dropped for want of a connection are (runtime::unlink_reports): with
+        // no link left, the log is all there is.
+        Err(e) => tracing::info!(
+            error = %e,
+            "the reports unsent at close couldn't be kept for the next start; they are lost"
+        ),
+    }
 }
 
 /// The app's log lasts for the process.
@@ -164,7 +233,17 @@ static START_TIMES: Mutex<Vec<(&'static str, f64)>> = Mutex::new(Vec::new());
 
 fn wait_for_exports() {
     let ended = crate::csv::WRITES.wait(crate::csv::CLOSE_WAIT, crate::csv::CLOSE_GRACE);
+    let at = At::process("close.wait_for_writes");
+    if !ended.stopped && ended.running == 0 {
+        diagnostics::passed(&APP_WORKER_FAILED, &at);
+    }
     if ended.stopped {
+        diagnostics::report(
+            &APP_WORKER_FAILED,
+            &at,
+            "Closing had to stop a write that took too long.",
+            json!({"still_running": ended.running}),
+        );
         tracing::warn!(
             still_running = ended.running,
             "closing told a write that took too long to stop: an export still writing leaves the \
@@ -173,6 +252,12 @@ fn wait_for_exports() {
         );
     }
     if ended.running > 0 {
+        diagnostics::report(
+            &APP_WORKER_FAILED,
+            &at,
+            "A write didn't stop as the app closed.",
+            json!({"still_running": ended.running}),
+        );
         tracing::error!(
             still_running = ended.running,
             "a write didn't stop as the app closed: an export may leave a .lil-tmp file beside the \

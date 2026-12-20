@@ -27,8 +27,10 @@
 //!
 //! **Reported** means that at the block's own level there is a call `Diagnostics::report(`, `ErrorSink::report(`, `.report_error(` (any receiver), or
 //! `.report(` on a receiver whose last name contains `diagnostics` or `sink` in any case
-//! (`diagnostics.report(`, `self.diagnostics.report(`, `error_sink.report(`). Plan DF Task 9
-//! adds `Diagnostics::report`; `ErrorSink::report_error` is the tools' error sink today.
+//! (`diagnostics.report(`, `self.diagnostics.report(`, `error_sink.report(`), or `report(`
+//! through a path whose last part contains `diagnostics` in any case (`diagnostics::report(`,
+//! `crate::diagnostics::report(`: an app's one reporting path, `lil_qt::diagnostics`). Plan DF
+//! Task 9 adds `Diagnostics::report`; `ErrorSink::report_error` is the tools' error sink today.
 //!
 //! **Answered** means the macro's arguments hold the field `answered = true`. Such a site must
 //! stand beside an error return: after the macro call, at the block's own level and not inside
@@ -520,7 +522,9 @@ fn reported(block: &str) -> bool {
             let owner = path.trim_end();
             let owner =
                 &owner[owner.len() - owner.bytes().rev().take_while(|c| is_ident(*c)).count()..];
-            return name == "report" && matches!(owner, "Diagnostics" | "ErrorSink");
+            return name == "report"
+                && (matches!(owner, "Diagnostics" | "ErrorSink")
+                    || owner.to_ascii_lowercase().contains("diagnostics"));
         }
         let Some(receiver) = before.strip_suffix('.') else {
             return false;

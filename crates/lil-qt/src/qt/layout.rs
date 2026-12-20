@@ -53,10 +53,12 @@ use core::pin::Pin;
 use std::path::{Path, PathBuf};
 
 use cxx_qt_lib::QString;
+use lil_protocol::codes::APP_STATE_UNUSABLE;
 use serde_json::json;
 
 use crate::app_state::AppState;
 use crate::away::away_items_json;
+use crate::diagnostics::{self, At};
 use crate::format::parse_utc_ms;
 use crate::layout_file::{LayoutError, LayoutFile, Margins, Rect, Screen, clamp_client, set_aside};
 use crate::shortcuts::ShortcutMap;
@@ -189,9 +191,16 @@ impl qobject::ShellState {
         let Some(path) = layout_path(dir) else {
             return qs(json!({"status": "missing"}));
         };
+        // Reported when a file that can't be used also can't be set aside; a load that leaves
+        // a usable file, or none, passes.
+        let at = At::file("layout.load", &path);
         match LayoutFile::load(&path) {
-            Ok(layout) => qs(json!({"status": "ok", "layout": layout})),
+            Ok(layout) => {
+                diagnostics::passed(&APP_STATE_UNUSABLE, &at);
+                qs(json!({"status": "ok", "layout": layout}))
+            }
             Err(LayoutError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                diagnostics::passed(&APP_STATE_UNUSABLE, &at);
                 qs(json!({"status": "missing"}))
             }
             Err(LayoutError::Io(e)) => {
@@ -203,12 +212,20 @@ impl qobject::ShellState {
                 tracing::warn!(error = %why, "the layout file can't be used: the Default layout opens");
                 let moved = set_aside(&path, &crate::app_state::utc_now());
                 let name = match moved {
-                    Ok(to) => to
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
+                    Ok(to) => {
+                        diagnostics::passed(&APP_STATE_UNUSABLE, &at);
+                        to.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    }
                     Err(e) => {
                         tracing::warn!(error = %e, "the layout file couldn't be set aside");
+                        diagnostics::report(
+                            &APP_STATE_UNUSABLE,
+                            &at,
+                            "The layout file can't be used and couldn't be set aside.",
+                            diagnostics::io_data(&e),
+                        );
                         String::new()
                     }
                 };
@@ -350,8 +367,20 @@ impl qobject::ShellState {
         if dir.is_empty() {
             return;
         }
-        if let Err(e) = crate::app_state::record_first_start(Path::new(&dir)) {
+        let dir = Path::new(&dir);
+        // It runs once for good: a failure is tried again at the next start, a success settles
+        // it (Appendix M "App reports").
+        let at = At::file("app_state.record_first_start", &dir.join("state.json"));
+        if let Err(e) = crate::app_state::record_first_start(dir) {
             tracing::warn!(kind = ?e.kind(), "the app's first start couldn't be recorded");
+            diagnostics::report(
+                &APP_STATE_UNUSABLE,
+                &at,
+                "The app's first start couldn't be recorded in its state.",
+                diagnostics::io_data(&e),
+            );
+        } else {
+            diagnostics::settled(&APP_STATE_UNUSABLE, &at);
         }
     }
 
@@ -442,39 +471,50 @@ impl qobject::ShellState {
     }
 }
 
+/// This process's LILITH folders; when it can't tell them, `lost` (what the app can't do without
+/// them) goes to the log and it is reported (`app.state_unusable` at the app's process, Appendix
+/// M "App reports"): the app keeps no state then. A read that tells them passes.
+fn lilith_env(lost: &str) -> Option<lil_platform::Env> {
+    let at = At::process("env.folders");
+    match lil_platform::Env::from_process() {
+        Ok(env) => {
+            diagnostics::passed(&APP_STATE_UNUSABLE, &at);
+            Some(env)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "no LILITH folders: {lost}");
+            diagnostics::report(
+                &APP_STATE_UNUSABLE,
+                &at,
+                "The app can't tell where its LILITH folders are, so it keeps no state.",
+                json!({}),
+            );
+            None
+        }
+    }
+}
+
 /// The personal resources folder: the core's `Personal` root, `<data dir>\resources`
 /// (lil-core's server and tool registry join `resources` to [`lil_platform::Env::data_dir`]);
 /// empty when this process can't tell its LILITH folders.
 fn personal_resources_dir() -> String {
-    match lil_platform::Env::from_process() {
-        Ok(env) => env.data_dir().join("resources").display().to_string(),
-        Err(e) => {
-            tracing::warn!(error = %e, "no LILITH folders: the personal resources can't be shown");
-            String::new()
-        }
-    }
+    lilith_env("the personal resources can't be shown")
+        .map(|env| env.data_dir().join("resources").display().to_string())
+        .unwrap_or_default()
 }
 
 fn app_state_dir() -> String {
-    match lil_platform::Env::from_process() {
-        Ok(env) => env.app_state_dir(crate::APP).display().to_string(),
-        Err(e) => {
-            tracing::warn!(error = %e, "no LILITH folders: the layout isn't kept");
-            String::new()
-        }
-    }
+    lilith_env("the layout isn't kept")
+        .map(|env| env.app_state_dir(crate::APP).display().to_string())
+        .unwrap_or_default()
 }
 
 fn shared_state_dir() -> String {
-    match lil_platform::Env::from_process() {
-        Ok(env) => {
+    lilith_env("the shared panels' state isn't kept")
+        .map(|env| {
             let shared = crate::shared_state::shared_state_dir(&env);
             crate::shared_state::adopt(&env.app_state_dir(crate::APP), &shared);
             shared.display().to_string()
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "no LILITH folders: the shared panels' state isn't kept");
-            String::new()
-        }
-    }
+        })
+        .unwrap_or_default()
 }

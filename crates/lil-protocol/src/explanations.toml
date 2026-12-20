@@ -520,6 +520,31 @@ happened = "The core is connected but hasn't answered the app for 15 seconds."
 matters = "Calls from the app wait while the core is silent."
 todo = "Wait a little longer. If it still doesn't answer, choose Restart the core, which ends the work it was doing."
 
+["app.state_unusable"]
+happened = "A LILITH app couldn't read or save a file it keeps its state in, couldn't find its folders, or couldn't reach your default workspace."
+matters = "The app opened without what that file kept or without your workspace, or a change you made isn't kept after closing."
+todo = "Read the details for what the app couldn't use. Make that file readable and writable again, or move it aside, or set another default workspace."
+
+["app.upkeep_failed"]
+happened = "A LILITH app couldn't finish tidying its own files, such as old copies or exports it no longer needs."
+matters = "Those files stay and take some space. Nothing you made is lost."
+todo = "Nothing to do: the suite recovers by itself."
+
+["app.worker_failed"]
+happened = "A part of a LILITH app that works on its own didn't start, or didn't end in time as the app was quitting."
+matters = "What that part does, such as noticing a second start or finishing a save at closing, may not have happened."
+todo = "Restart the app if something it should do on its own doesn't happen; the finding keeps the details needed to fix it."
+
+["app.core_call_failed"]
+happened = "A LILITH app asked the core for something on its own, such as a panel's updates or thumbnails, and didn't get it."
+matters = "A panel may show old content or missing thumbnails until the app asks again."
+todo = "Reopen the panel if it still looks out of date once the core is connected."
+
+["app.launch_failed"]
+happened = "A LILITH app couldn't pass on a start it was given, such as a second launch, a link or a notification's button."
+matters = "What you asked for didn't appear."
+todo = "Try again from where you started it. If it fails again, restart the app."
+
 ["git.lock_stale"]
 happened = "Git's lock on the workspace's repository is still there, but no Git program has worked on it for over a minute."
 matters = "The suite waits for Git while the lock is there, so your changes can't be saved."

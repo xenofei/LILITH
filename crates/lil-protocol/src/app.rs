@@ -114,12 +114,20 @@ pub const ASSETS_CAPABILITY: &str = "assets.v1";
 pub const DIAGNOSTICS_REPORT: &str = "app/diagnostics.report";
 /// The capability `app/diagnostics.report` needs.
 pub const DIAGNOSTICS_CAPABILITY: &str = "diagnostics.v1";
-/// The codes an app may report (Appendix M "App reports"); any other is `params.invalid`.
-pub const APP_REPORT_CODES: [&crate::CodeSpec; 3] = [
-    &crate::codes::UI_FROZEN,
-    &crate::codes::UI_QT_WARNING,
-    &crate::codes::CORE_NOT_ANSWERING,
-];
+// The codes an app may report are those `codes_meta` marks `app`
+// ([`crate::codes_meta::app_codes`]); any other is `params.invalid`.
+/// The longest operation id an app's report or pass names (`op`, [`is_app_op`]).
+pub const APP_OP_MAX: usize = 64;
+
+/// Whether `op` is an operation id an app's report or pass may name: 1 to [`APP_OP_MAX`] bytes of
+/// `a`-`z`, `0`-`9`, `_` and `.`, such as `app_state.load`. A fixed id, so it never holds a path.
+pub fn is_app_op(op: &str) -> bool {
+    !op.is_empty()
+        && op.len() <= APP_OP_MAX
+        && op
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.')
+}
 /// The frozen-interface detector's heartbeat (Appendix M "App reports"): the stall watcher's
 /// `{heartbeat: "frozen_interface"}` report.
 pub const FROZEN_INTERFACE_HEARTBEAT: &str = "frozen_interface";
@@ -688,24 +696,43 @@ pub struct AiEditResult {
 }
 
 /// `app/diagnostics.report` params (Appendix D, Appendix M "App reports"): a report
-/// `{code, place, message, data}`, or a detector's heartbeat `{heartbeat}`.
+/// `{code, place, op?, message, data}`, a detector's heartbeat `{heartbeat}`, or a pass
+/// `{pass, place, op}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum DiagnosticsReportParams {
     Report(AppReport),
     Heartbeat(AppHeartbeat),
+    Pass(AppPass),
 }
 
-/// A report: `code` one of [`APP_REPORT_CODES`], `place` `<component>:<subject>` (Appendix M
-/// "Places and finding ids"), `message` with its paths already redacted by the app, `data` an
-/// object (`limited` is the core's, never the app's).
+/// A report: `code` a code an app may report (`codes_meta`'s `app`), `place`
+/// `<component>:<subject>` (Appendix M "Places and finding ids"), `op` the operation that met it
+/// ([`is_app_op`]; a background code's report names one), `message` with its paths already
+/// redacted by the app, `data` an object (`limited` is the core's, never the app's).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AppReport {
     pub code: String,
     pub place: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
     pub message: String,
     pub data: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A pass: the app's operation `op` ([`is_app_op`]) ran without failing at `place`, where it
+/// reports `pass`, a background code an app may report: a good run of that operation (QA-114).
+/// `settled` when the operation runs once for good on its subject and this one success settles
+/// it: it counts as all the good runs its key needs (Appendix M, "settled"; QA-114).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppPass {
+    pub pass: String,
+    pub place: String,
+    pub op: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settled: bool,
 }
 
 /// A heartbeat: `heartbeat` one of [`APP_HEARTBEATS`]' names, with no code.

@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 use lil_platform::Env;
 use serde::{Deserialize, Serialize};
 
+use lil_protocol::codes::APP_STATE_UNUSABLE;
+
+use crate::diagnostics::{self, At};
 use crate::format::parse_utc_ms;
 use crate::layout_file::{retry_shared, set_aside, write_replacing};
 
@@ -54,7 +57,11 @@ impl AppState {
         AppState::load_from(&dir.join("state.json"))
     }
 
+    /// A file that can't be read, or doesn't parse and can't be set aside, is reported
+    /// (`app.state_unusable`, Appendix M "App reports"); a read that finds the file well, or no
+    /// file, passes.
     fn load_from(path: &Path) -> AppState {
+        let at = At::file("app_state.load", path);
         let mut unread = false;
         let mut set_aside_now = false;
         // A program holding the file for a moment is waited for (SHARE_WAIT), so a brief hold doesn't
@@ -66,20 +73,37 @@ impl AppState {
         };
         let workspaces = match read {
             Ok(text) => match serde_json::from_str::<StateFile>(&text) {
-                Ok(file) if file.state == STATE_VERSION => file.workspaces,
+                Ok(file) if file.state == STATE_VERSION => {
+                    diagnostics::passed(&APP_STATE_UNUSABLE, &at);
+                    file.workspaces
+                }
                 Ok(_) | Err(_) => {
                     set_aside_now = true;
                     if let Err(e) = set_aside(path, &utc_now()) {
                         tracing::warn!(error = %e, "the app state couldn't be set aside");
+                        diagnostics::report(
+                            &APP_STATE_UNUSABLE,
+                            &at,
+                            "The app's state doesn't parse and couldn't be set aside.",
+                            diagnostics::io_data(&e),
+                        );
                     }
                     BTreeMap::new()
                 }
             },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                diagnostics::passed(&APP_STATE_UNUSABLE, &at);
+                BTreeMap::new()
+            }
             Err(e) => {
-                if e.kind() != io::ErrorKind::NotFound {
-                    tracing::warn!(error = %e, "the app state can't be read");
-                    unread = true;
-                }
+                tracing::warn!(error = %e, "the app state can't be read");
+                diagnostics::report(
+                    &APP_STATE_UNUSABLE,
+                    &at,
+                    "The app's state can't be read.",
+                    diagnostics::io_data(&e),
+                );
+                unread = true;
                 BTreeMap::new()
             }
         };
@@ -554,5 +578,27 @@ mod tests {
             .collect();
         assert_eq!(names.len(), 1, "{names:?}");
         assert!(names[0].starts_with("state.json.bad-"), "{names:?}");
+    }
+
+    /// Appendix M "App reports" (QA-106): a state file that is there and can't be read is
+    /// reported once, `app.state_unusable` at `file:state.json` in the load's operation, and the
+    /// app goes on without it; a load that finds no file passes.
+    #[test] // spec: QA-106, QA-118
+    fn a_state_file_that_cant_be_read_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        // A folder where the file goes: there, and not readable as a file.
+        std::fs::create_dir(dir.path().join("state.json")).unwrap();
+        let (state, seen) =
+            crate::diagnostics::test_route::capture(|| AppState::load_in(dir.path()));
+        assert!(state.unread());
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let report = &seen[0];
+        crate::diagnostics::test_route::assert_is_report_of(report, "app_state_unreadable");
+        assert!(report["data"]["error_kind"].is_string(), "{report}");
+
+        std::fs::remove_dir(dir.path().join("state.json")).unwrap();
+        let (_, seen) = crate::diagnostics::test_route::capture(|| AppState::load_in(dir.path()));
+        let (_, pass) = crate::diagnostics::test_route::app_report("app_state_unreadable");
+        assert_eq!(seen, [pass]);
     }
 }

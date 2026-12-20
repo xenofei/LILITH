@@ -12,9 +12,11 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
+use lil_protocol::codes::APP_STATE_UNUSABLE;
 use serde::{Deserialize, Serialize};
 
 use crate::app_state::utc_now;
+use crate::diagnostics::{self, At};
 use crate::format::parse_utc_ms;
 use crate::layout_file::{retry_shared, set_aside, write_replacing};
 
@@ -31,9 +33,12 @@ struct JobsFile {
 }
 
 /// What the file holds: its times, or `None` when it is there and couldn't be read (another
-/// program holds it, say), so that a write doesn't drop the other workspaces' times.
+/// program holds it, say), so that a write doesn't drop the other workspaces' times. A file that
+/// can't be read, or doesn't parse and can't be set aside, is reported (`app.state_unusable`,
+/// Appendix M "App reports"); a read that finds the file well, or no file, passes.
 fn load(dir: &Path) -> Option<BTreeMap<String, String>> {
     let path = dir.join(JOBS_FILE);
+    let at = At::file("jobs_state.load", &path);
     // Text that isn't UTF-8 is a file that doesn't parse.
     let read = match retry_shared(|| std::fs::read_to_string(&path)) {
         Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(String::new()),
@@ -41,17 +46,35 @@ fn load(dir: &Path) -> Option<BTreeMap<String, String>> {
     };
     match read {
         Ok(text) => match serde_json::from_str::<JobsFile>(&text) {
-            Ok(file) if file.version == JOBS_VERSION => Some(file.cleared_before),
+            Ok(file) if file.version == JOBS_VERSION => {
+                diagnostics::passed(&APP_STATE_UNUSABLE, &at);
+                Some(file.cleared_before)
+            }
             Ok(_) | Err(_) => {
                 if let Err(e) = set_aside(&path, &utc_now()) {
                     tracing::warn!(error = %e, "the jobs state couldn't be set aside");
+                    diagnostics::report(
+                        &APP_STATE_UNUSABLE,
+                        &at,
+                        "The Jobs panel's state doesn't parse and couldn't be set aside.",
+                        diagnostics::io_data(&e),
+                    );
                 }
                 Some(BTreeMap::new())
             }
         },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(BTreeMap::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            diagnostics::passed(&APP_STATE_UNUSABLE, &at);
+            Some(BTreeMap::new())
+        }
         Err(e) => {
             tracing::warn!(error = %e, "the jobs state can't be read");
+            diagnostics::report(
+                &APP_STATE_UNUSABLE,
+                &at,
+                "The Jobs panel's state can't be read.",
+                diagnostics::io_data(&e),
+            );
             None
         }
     }

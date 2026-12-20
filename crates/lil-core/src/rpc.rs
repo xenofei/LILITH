@@ -47,7 +47,7 @@
 //!   `app/diagnostics.report` needs `diagnostics.v1` (else `caller.not_allowed`) and goes,
 //!   at most once per place per second ([`AppReports`]), through the core's reporting route to
 //!   Diagnostics (a code an app may not raise, or a place that isn't one, is `params.invalid`;
-//!   Appendix M "App reports", PDF-R15), and any other `app/*`
+//!   Appendix M "App reports", PDF-R15), and so do an app's passes, and any other `app/*`
 //!   method is -32601 for an app. `tools/list`
 //!   carries the per-connection `requiresUserInteraction` marker ([`Confirm::annotate`]).
 //!   `app/*` methods are admitted as `tools/call` is (APP-041): a draining core answers them
@@ -122,7 +122,7 @@ use lil_protocol::{
     ErrorBody, HelloParams, HelloResult, Id, NO_WORKSPACE, Negotiation, Outcome, PROTOCOL,
     ProtocolVersion, ProveParams, ProveResult, Request, Response, RpcError, SubscribeParams,
     SubscribeResult, ToolCallParams, ToolOutput, ToolsListParams, ToolsListResult,
-    UnsubscribeParams, UnsubscribeResult, WorkspaceInfo, codes, incompatible_refusal,
+    UnsubscribeParams, UnsubscribeResult, WorkspaceInfo, codes, codes_meta, incompatible_refusal,
     is_subscribable_topic, method, negotiate, peek_protocol, rpc_code, schema_hash,
     shared_capabilities,
 };
@@ -260,6 +260,8 @@ struct Pending {
     code: &'static CodeSpec,
     /// How many.
     limited: u64,
+    /// The `offline_dropped` counts of those held back before `held`, which `held` carries on.
+    dropped: u64,
     /// The last, which a flush sends.
     held: AppReportLine,
 }
@@ -269,19 +271,37 @@ struct AppReportLine {
     code: &'static CodeSpec,
     component: PlaceComponent,
     subject: String,
+    /// What the route keys it by when the app named its operation ([`app_op_subject`]).
+    key: Option<String>,
     message: String,
     data: Map<String, Value>,
 }
 
 impl AppReportLine {
-    /// This report with `limited` in its data, when there is a count to carry.
-    fn carrying(mut self, limited: u64) -> AppReportLine {
+    /// This report with `limited` in its data, when there is a count to carry, and with
+    /// `offline_dropped` (the reports the app dropped while it had no core link) raised by
+    /// `dropped`, the count reports held back before it carried, so the limit loses neither.
+    fn carrying(mut self, limited: u64, dropped: u64) -> AppReportLine {
         if limited > 0 {
             self.data
                 .insert("limited".to_string(), Value::from(limited));
         }
+        if dropped > 0 {
+            let had = offline_dropped(&self.data);
+            self.data.insert(
+                "offline_dropped".to_string(),
+                Value::from(had.saturating_add(dropped)),
+            );
+        }
         self
     }
+}
+
+/// The `offline_dropped` count an app report's `data` carries (Appendix M "App reports").
+fn offline_dropped(data: &Map<String, Value>) -> u64 {
+    data.get("offline_dropped")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
 }
 
 impl PlaceReports {
@@ -301,33 +321,46 @@ impl PlaceReports {
     fn flush(&mut self) -> Vec<AppReportLine> {
         self.pending
             .drain(..)
-            .map(|p| p.held.carrying(p.limited))
+            .map(|p| p.held.carrying(p.limited, p.dropped))
             .collect()
     }
 
-    /// Takes `code`'s held-back count, for a report of that code to carry.
-    fn take(&mut self, code: &CodeSpec) -> u64 {
+    /// Takes `code`'s held-back count, for a report of that code to carry: how many, and the
+    /// `offline_dropped` counts the held-back reports carried.
+    fn take(&mut self, code: &CodeSpec) -> (u64, u64) {
         match self.pending.iter().position(|p| p.code.code == code.code) {
-            Some(i) => self.pending.remove(i).limited,
-            None => 0,
+            Some(i) => {
+                let p = self.pending.remove(i);
+                (
+                    p.limited,
+                    p.dropped.saturating_add(offline_dropped(&p.held.data)),
+                )
+            }
+            None => (0, 0),
         }
     }
 
     /// Holds `report` back and counts it with its code's, with `carried` (a count of its code
-    /// it was to carry).
-    fn hold(&mut self, report: AppReportLine, carried: u64) {
+    /// it was to carry, and the `offline_dropped` counts that came with it).
+    fn hold(&mut self, report: AppReportLine, carried: (u64, u64)) {
+        let (limited, dropped) = carried;
         match self
             .pending
             .iter_mut()
             .find(|p| p.code.code == report.code.code)
         {
             Some(p) => {
-                p.limited += carried + 1;
-                p.held = report;
+                p.limited += limited + 1;
+                let was = std::mem::replace(&mut p.held, report);
+                p.dropped = p
+                    .dropped
+                    .saturating_add(dropped)
+                    .saturating_add(offline_dropped(&was.data));
             }
             None => self.pending.push(Pending {
                 code: report.code,
-                limited: carried + 1,
+                limited: limited + 1,
+                dropped,
                 held: report,
             }),
         }
@@ -389,15 +422,15 @@ impl AppReports {
             let mut held = false;
             if let Some(p) = state.places.get_mut(&key) {
                 if now.saturating_sub(p.last) < APP_REPORT_EVERY {
-                    p.hold(report, 0);
+                    p.hold(report, (0, 0));
                     held = true;
                 } else {
                     p.last = now;
-                    let limited = p.take(report.code);
+                    let (limited, dropped) = p.take(report.code);
                     if state.queue.len() < bound {
-                        state.queue.push_back(report.carrying(limited));
+                        state.queue.push_back(report.carrying(limited, dropped));
                     } else {
-                        p.hold(report, limited);
+                        p.hold(report, (limited, dropped));
                         held = true;
                     }
                 }
@@ -429,7 +462,7 @@ impl AppReports {
                 }
                 let mut place = PlaceReports::new(now);
                 if let Err(back) = state.queue(report, bound) {
-                    place.hold(back, 0);
+                    place.hold(back, (0, 0));
                     held = true;
                 }
                 state.places.insert(key, place);
@@ -506,10 +539,99 @@ impl AppReports {
             r.code,
             r.component,
             &r.subject,
-            Op::of("app.report"),
+            app_op(r.key.as_deref()),
             &r.message,
             Value::Object(r.data),
         );
+    }
+}
+
+/// The operation of an app's report or pass (Appendix M "App reports"): `app.report`, keyed by
+/// `key` ([`app_op_subject`]: the app, its own operation and the place's subject) when the app
+/// named its operation, else by the place's subject alone, as a detector's report is.
+fn app_op(key: Option<&str>) -> Op<'_> {
+    match key {
+        Some(key) => Op::new("app.report", key),
+        None => Op::of("app.report"),
+    }
+}
+
+/// The subject the app `caller`'s operation `op` at the place's `subject` is keyed by: all
+/// three, so a pass of one operation, or of another app, never counts toward another's failure
+/// at the same place.
+fn app_op_subject(caller: &CallerKind, op: &str, subject: &str) -> String {
+    format!("{caller}\n{op}\n{subject}")
+}
+
+/// `code` when an app may report it (`codes_meta`'s `app`), else why not.
+fn app_code(code: &str) -> Result<&'static CodeSpec, String> {
+    codes_meta::app_code(code).ok_or_else(|| {
+        let codes: Vec<&str> = codes_meta::app_codes().map(|c| c.code).collect();
+        format!(
+            "{code:?} is not a code an app may report; those are {}.",
+            codes.join(", ")
+        )
+    })
+}
+
+/// The place `caller`, an app, gives for `code`, else why not: `<component>:<subject>` with a
+/// component of Appendix M's Places and a subject that isn't blank; for a background code,
+/// `file:` or `process:` only; and a `process:` subject the caller's own process
+/// ([`own_process`]).
+fn app_place<'a>(
+    caller: &CallerKind,
+    code: &CodeSpec,
+    place: &'a str,
+) -> Result<(PlaceComponent, &'a str), String> {
+    let (component, subject) = place
+        .split_once(':')
+        .and_then(|(component, subject)| Some((PlaceComponent::parse(component)?, subject.trim())))
+        .filter(|(_, subject)| !subject.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "{place:?} is not a place: it is <component>:<subject>, the component one of \
+                 engine, volume, workspace, process, qml, qt, check or file."
+            )
+        })?;
+    if codes_meta::meta(code.code).is_some_and(|m| m.background)
+        && !matches!(component, PlaceComponent::File | PlaceComponent::Process)
+    {
+        return Err(format!(
+            "{} is a background failure of the app: its place is file:<file name> or \
+             process:<the app's process name>, not {place:?}.",
+            code.code
+        ));
+    }
+    if component == PlaceComponent::Process {
+        let own = own_process(caller);
+        if own.as_deref() != Some(subject) {
+            return Err(format!(
+                "{subject:?} is not the app's own process: an app reports at its own, lil-<app> \
+                 for ui:<app>{}.",
+                own.map(|own| format!(" ({own} here)")).unwrap_or_default()
+            ));
+        }
+    }
+    Ok((component, subject))
+}
+
+/// The process name of `caller`, an app (Appendix M "App reports"): `lil-<app>` for
+/// `ui:<app>`; none for a caller that isn't an app.
+fn own_process(caller: &CallerKind) -> Option<String> {
+    match caller {
+        CallerKind::Ui(app) => Some(format!("lil-{app}")),
+        _ => None,
+    }
+}
+
+/// An app's operation id, when it names one: [`app::is_app_op`], else why not.
+fn checked_app_op(op: Option<&str>) -> Result<(), String> {
+    match op {
+        Some(op) if !app::is_app_op(op) => Err(format!(
+            "{op:?} is not an operation id: 1 to {} of a-z, 0-9, _ and .",
+            app::APP_OP_MAX
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -1272,15 +1394,20 @@ impl RpcRouter {
         outcome(id, into_outcome(answered))
     }
 
-    /// `app/diagnostics.report` (Appendix D, Appendix M "App reports"; QA-117, QA-118, PDF-R15),
-    /// for a verified app whose session shares `diagnostics.v1`. A report
-    /// `{code, place, message, data}`: a code an app may raise ([`app::APP_REPORT_CODES`]) at a
-    /// place of a known component, with no `limited` of its own in `data`, else
+    /// `app/diagnostics.report` (Appendix D, Appendix M "App reports"; QA-106, QA-117, QA-118,
+    /// PDF-R15), for a verified app whose session shares `diagnostics.v1`. A report
+    /// `{code, place, op?, message, data}`: a code an app may raise (`codes_meta`'s `app`,
+    /// [`codes_meta::app_code`]) at a place of a known component, a background code's with its
+    /// operation ([`app::is_app_op`]), with no `limited` of its own in `data`, else
     /// `params.invalid`; [`AppReports`] sends it on through the core's one reporting route to
     /// Diagnostics, which makes it an occurrence of its finding, or holds it back and counts
-    /// it. A heartbeat `{heartbeat}`: one of [`app::APP_HEARTBEATS`], else `params.invalid`,
-    /// recorded for the caller in the bus's [`crate::events::AppHeartbeats`], which Diagnostics
-    /// reads to tell a late one. Each is answered `{}`.
+    /// it. A pass `{pass, place, op, settled?}`: a background code an app may raise, at such a
+    /// place, goes through the route's `passed` (`settled`: its `settled`) at once, never held
+    /// back, a good run of that operation toward a claimed finding there (QA-114). A background
+    /// code's place is `file:` or `process:`, and a `process:` place names the app's own process. A heartbeat `{heartbeat}`: one of
+    /// [`app::APP_HEARTBEATS`], else `params.invalid`, recorded for the caller in the bus's
+    /// [`crate::events::AppHeartbeats`], which Diagnostics reads to tell a late one. Each is
+    /// answered `{}`.
     fn app_report(
         &self,
         session: &Session,
@@ -1290,6 +1417,26 @@ impl RpcRouter {
             |message: String| ErrorBody::new(&codes::PARAMS_INVALID, message, self.ids.id("t"));
         let p = match p {
             app::DiagnosticsReportParams::Report(p) => p,
+            app::DiagnosticsReportParams::Pass(p) => {
+                let code = app_code(&p.pass).map_err(invalid)?;
+                if !codes_meta::meta(code.code).is_some_and(|m| m.background) {
+                    return Err(invalid(format!(
+                        "{:?} is no background failure, so there is no operation of it to pass.",
+                        p.pass
+                    )));
+                }
+                let (component, subject) =
+                    app_place(&session.caller, code, &p.place).map_err(invalid)?;
+                checked_app_op(Some(&p.op)).map_err(invalid)?;
+                let key = app_op_subject(&session.caller, &p.op, subject);
+                let sink = self.events.diagnostics_sink();
+                if p.settled {
+                    sink.settled(code, component, subject, app_op(Some(&key)));
+                } else {
+                    sink.passed(code, component, subject, app_op(Some(&key)));
+                }
+                return Ok(app::DiagnosticsReportResult {});
+            }
             app::DiagnosticsReportParams::Heartbeat(h) => {
                 let Some((name, every)) = app::APP_HEARTBEATS
                     .iter()
@@ -1313,32 +1460,15 @@ impl RpcRouter {
                 return Ok(app::DiagnosticsReportResult {});
             }
         };
-        let Some(code) = app::APP_REPORT_CODES
-            .iter()
-            .copied()
-            .find(|c| c.code == p.code)
-        else {
-            let codes: Vec<&str> = app::APP_REPORT_CODES.iter().map(|c| c.code).collect();
+        let code = app_code(&p.code).map_err(invalid)?;
+        let (component, subject) = app_place(&session.caller, code, &p.place).map_err(invalid)?;
+        if codes_meta::meta(code.code).is_some_and(|m| m.background) && p.op.is_none() {
             return Err(invalid(format!(
-                "{:?} is not a code an app may report; those are {}.",
-                p.code,
-                codes.join(", ")
+                "{} is a background failure: its report names the operation that met it, op.",
+                code.code
             )));
-        };
-        let place = p
-            .place
-            .split_once(':')
-            .and_then(|(component, subject)| {
-                Some((PlaceComponent::parse(component)?, subject.trim()))
-            })
-            .filter(|(_, subject)| !subject.is_empty());
-        let Some((component, subject)) = place else {
-            return Err(invalid(format!(
-                "{:?} is not a place: it is <component>:<subject>, the component one of engine, \
-                 volume, workspace, process, qml, qt or check.",
-                p.place
-            )));
-        };
+        }
+        checked_app_op(p.op.as_deref()).map_err(invalid)?;
         if p.data.contains_key("limited") {
             return Err(invalid(
                 "data.limited is the core's count of the reports its limit held back; a report \
@@ -1346,10 +1476,14 @@ impl RpcRouter {
                     .to_string(),
             ));
         }
+        let key =
+            p.op.as_deref()
+                .map(|op| app_op_subject(&session.caller, op, subject));
         self.app_reports.report(AppReportLine {
             code,
             component,
             subject: subject.to_string(),
+            key,
             message: p.message,
             data: p.data,
         });
@@ -2658,6 +2792,7 @@ mod app_report_tests {
             code: &codes::UI_FROZEN,
             component: PlaceComponent::Process,
             subject: subject.to_string(),
+            key: None,
             message: format!("report {n}"),
             data: json!({"n": n}).as_object().unwrap().clone(),
         }
@@ -2731,6 +2866,44 @@ mod app_report_tests {
         assert_eq!(heard[1].1, "report 3");
         assert_eq!(heard[1].2, json!({"n": 3, "limited": 3}));
         assert!(!lock(&reports.state).flushing);
+    }
+
+    /// Appendix M "App reports": the `offline_dropped` counts of the reports the limit holds
+    /// back aren't lost with them: the report that carries their `limited` carries their sum
+    /// too, and so does a flushed count.
+    #[test] // spec: QA-118
+    fn the_limit_keeps_the_offline_dropped_counts() {
+        let clock = lil_testkit::FakeClock::new();
+        let heard = Arc::new(Heard::default());
+        let (reports, _route) = app_reports(&clock, &heard);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _in = rt.enter();
+        let dropped = |subject: &str, n: u64, dropped: u64| {
+            let mut l = line(subject, n);
+            l.data.insert("offline_dropped".into(), json!(dropped));
+            l
+        };
+        reports.report(line("lil-image", 0));
+        reports.report(dropped("lil-image", 1, 5));
+        reports.report(dropped("lil-image", 2, 2));
+        reports.report(line("lil-image", 3));
+        clock.advance(APP_REPORT_EVERY);
+        reports.report(dropped("lil-image", 4, 1));
+        reports.report(dropped("lil-image", 5, 3));
+        clock.advance(APP_REPORT_EVERY);
+        assert_eq!(reports.flush_due(), None, "nothing left to flush");
+        let heard = lock(&heard.0).clone();
+        let data: Vec<Value> = heard.into_iter().map(|(_, _, data)| data).collect();
+        assert_eq!(
+            data,
+            [
+                json!({"n": 0}),
+                json!({"n": 4, "limited": 3, "offline_dropped": 8}),
+                json!({"n": 5, "limited": 1, "offline_dropped": 3}),
+            ]
+        );
     }
 
     /// The places kept never pass their bound: a new place past it forgets those with nothing

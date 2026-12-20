@@ -983,8 +983,17 @@ impl qobject::NotesBridge {
         };
         let answer: Value = serde_json::from_str(&result_json.to_string()).unwrap_or_default();
         let scrub = self.scrubber();
+        let at = crate::diagnostics::At::process("notes.add_diagnostics");
         if let Err(e) = notes_capture::add_diagnostics(&store, &mut note, &answer, &scrub) {
             tracing::warn!(error = %e, "a note's diagnostics couldn't be added");
+            crate::diagnostics::report(
+                &lil_protocol::codes::APP_WORKER_FAILED,
+                &at,
+                "The Diagnostics details of a note couldn't be added to it.",
+                serde_json::json!({}),
+            );
+        } else {
+            crate::diagnostics::passed(&lil_protocol::codes::APP_WORKER_FAILED, &at);
         }
         if let Some(held) = self.as_mut().rust_mut().drafts.get_mut(&note_id) {
             held.recent.diagnostics = note.recent.diagnostics;

@@ -465,7 +465,8 @@ fn every_code_has_meta() {
             .needs_you
     );
 
-    // Appendix M names the background failures and the imminent losses.
+    // Appendix M names the background failures, the codes an app reports and the imminent
+    // losses.
     let flagged = |f: fn(&codes_meta::CodeMeta) -> bool| -> BTreeSet<String> {
         codes_meta::META
             .iter()
@@ -474,6 +475,7 @@ fn every_code_has_meta() {
             .collect()
     };
     assert_eq!(flagged(|m| m.background), appendix_m_true_for("background"));
+    assert_eq!(flagged(|m| m.app), appendix_m_true_for("app"));
     assert_eq!(
         flagged(|m| m.imminent_loss),
         appendix_m_true_for("imminent_loss")

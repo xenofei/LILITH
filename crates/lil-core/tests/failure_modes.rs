@@ -208,6 +208,41 @@ const FIXTURES: &[Fixture] = &[
         fail_point: None,
         knobs: &[],
     },
+    Fixture {
+        name: "app_state_unreadable",
+        before_start: nothing_before_start,
+        after_fence: Some(app_state_unreadable),
+        fail_point: None,
+        knobs: &[],
+    },
+    Fixture {
+        name: "app_set_aside_copy_stuck",
+        before_start: nothing_before_start,
+        after_fence: Some(app_set_aside_copy_stuck),
+        fail_point: None,
+        knobs: &[],
+    },
+    Fixture {
+        name: "app_thread_unstarted",
+        before_start: nothing_before_start,
+        after_fence: Some(app_thread_unstarted),
+        fail_point: None,
+        knobs: &[],
+    },
+    Fixture {
+        name: "app_subscribe_refused",
+        before_start: nothing_before_start,
+        after_fence: Some(app_subscribe_refused),
+        fail_point: None,
+        knobs: &[],
+    },
+    Fixture {
+        name: "app_launch_lost",
+        before_start: nothing_before_start,
+        after_fence: Some(app_launch_lost),
+        fail_point: None,
+        knobs: &[],
+    },
 ];
 
 /// How long a fixture waits for the core to meet its fault.
@@ -387,6 +422,70 @@ fn request_a_preview(env: &TestEnv, ws: &Path, pipe: &mut RawPipe) {
     );
     assert!(asked.get("error").is_none(), "{asked}");
     until_a_finding(pipe, "a preview that can't be saved");
+}
+
+/// Each app background failure's report, and the pass of its operation, as `lil_qt` makes
+/// them (Appendix M "App reports"), by the fixture's name: `lil_qt`'s test of each code reads
+/// the same file and compares its code, place and operation, so a rename on either side fails.
+const APP_REPORTS: &str = include_str!("../../lil-protocol/tests/fixtures/app_reports.json");
+
+/// The report and pass of [`APP_REPORTS`] named `fixture`, as the test app sends them: it stands
+/// in for the image app, whose reports they are, and an app's `process:` place is its own
+/// process, so the image app's `process:lil-image` is the test app's `process:lil-test`.
+fn app_report(fixture: &str) -> (Value, Value) {
+    let all: Value = serde_json::from_str(APP_REPORTS).expect("app_reports.json is JSON");
+    let entry = &all[fixture];
+    assert!(entry.is_object(), "app_reports.json has no {fixture}");
+    let by_the_test_app = |mut sent: Value| {
+        if sent["place"] == "process:lil-image" {
+            sent["place"] = json!("process:lil-test");
+        }
+        sent
+    };
+    (
+        by_the_test_app(entry["report"].clone()),
+        by_the_test_app(entry["pass"].clone()),
+    )
+}
+
+/// An app's background failure (Appendix M "App reports"): the core's half of it. The core
+/// can't run an app's own code, so the fixture sends, as a verified app (`ui:test`, sharing
+/// `diagnostics.v1`), the very report `lil_qt` makes when it meets the failure
+/// ([`APP_REPORTS`]); `lil_qt`'s own test of each code forces the failure there and checks it
+/// makes that report.
+fn an_app_reports(env: &TestEnv, ws: &Path, pipe: &mut RawPipe, fixture: &str) {
+    let (report, _) = app_report(fixture);
+    let mut app = TestApp::start_with_capabilities(env, Some(ws), &[], lil_protocol::CAPABILITIES);
+    let answer = app.call("app/diagnostics.report", report);
+    assert_eq!(answer["result"], json!({"status": "ok"}), "{answer}");
+    until_a_finding(pipe, "an app's report");
+}
+
+/// The app's `state.json` can't be read (`lil_qt::app_state`'s load).
+fn app_state_unreadable(env: &TestEnv, ws: &Path, pipe: &mut RawPipe) {
+    an_app_reports(env, ws, pipe, "app_state_unreadable");
+}
+
+/// An old set-aside copy of the app's `layout.json` can't be removed
+/// (`lil_qt::layout_file`'s pruning).
+fn app_set_aside_copy_stuck(env: &TestEnv, ws: &Path, pipe: &mut RawPipe) {
+    an_app_reports(env, ws, pipe, "app_set_aside_copy_stuck");
+}
+
+/// The app can't tell who it runs as, so its pipe for second starts isn't claimed
+/// (`lil_qt::single_instance`).
+fn app_thread_unstarted(env: &TestEnv, ws: &Path, pipe: &mut RawPipe) {
+    an_app_reports(env, ws, pipe, "app_thread_unstarted");
+}
+
+/// The core refused a panel's subscribe (`lil_qt`'s runtime).
+fn app_subscribe_refused(env: &TestEnv, ws: &Path, pipe: &mut RawPipe) {
+    an_app_reports(env, ws, pipe, "app_subscribe_refused");
+}
+
+/// A launch the window never took couldn't start again (`lil_qt::single_instance`).
+fn app_launch_lost(env: &TestEnv, ws: &Path, pipe: &mut RawPipe) {
+    an_app_reports(env, ws, pipe, "app_launch_lost");
 }
 
 /// A folder where the suite's usage log without a workspace goes, so no line can be added.
@@ -891,6 +990,32 @@ fn each_mode_opens_exactly_one_finding_with_its_code() {
         "each forced fault opens exactly one finding with its code at its place:\n{}",
         wrong.join("\n")
     );
+}
+
+/// Appendix M "App reports": each app report of [`APP_REPORTS`] is a row's fault, at the row's
+/// code and place, and its pass names the same code, place and operation; so the report the
+/// core is sent, the one `lil_qt` makes and the table can't drift apart.
+#[test] // spec: QA-122, QA-106
+fn each_app_report_is_a_row_and_passes_where_it_reports() {
+    let all: Value = serde_json::from_str(APP_REPORTS).expect("app_reports.json is JSON");
+    let rows = table();
+    let all = all.as_object().expect("app_reports.json is an object");
+    assert!(!all.is_empty());
+    for (fixture, entry) in all {
+        let (report, pass) = app_report(fixture);
+        assert!(
+            rows.iter()
+                .any(|m| m.fault == Fault::Fixture(fixture.clone())
+                    && m.code == report["code"]
+                    && m.place == report["place"]),
+            "no row of {TABLE} forces {fixture} at {report}"
+        );
+        assert_eq!(
+            (&pass["pass"], &pass["place"], &pass["op"]),
+            (&report["code"], &report["place"], &report["op"]),
+            "{fixture}: {entry}"
+        );
+    }
 }
 
 #[test] // spec: QA-122

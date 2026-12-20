@@ -23,11 +23,13 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
+use lil_protocol::codes::APP_STATE_UNUSABLE;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::app_state::utc_now;
 use crate::asset_list::Source;
+use crate::diagnostics::{self, At};
 use crate::layout_file::{retry_shared, set_aside, write_replacing};
 
 /// The `version` this build reads and writes.
@@ -119,15 +121,28 @@ fn read(dir: &Path) -> Option<BrowserState> {
 /// The file in `dir` as its JSON object, when it is one of this version; `Some(None)` when there
 /// is none, or it doesn't parse, isn't an object or has another version (it is set aside first);
 /// `None` when it is there and couldn't be read.
+/// A file that can't be read, or doesn't parse and can't be set aside, is reported
+/// (`app.state_unusable`, Appendix M "App reports"); a read that finds the file well, or no file,
+/// passes.
 fn read_object(dir: &Path) -> Option<Option<Map<String, Value>>> {
     let path = dir.join(BROWSER_FILE);
+    let at = At::file("browser_state.load", &path);
     // Text that isn't UTF-8 is a file that doesn't parse.
     let text = match retry_shared(|| std::fs::read_to_string(&path)) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::InvalidData => String::new(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            diagnostics::passed(&APP_STATE_UNUSABLE, &at);
+            return Some(None);
+        }
         Err(e) => {
             tracing::warn!(error = %e, "the browser state can't be read");
+            diagnostics::report(
+                &APP_STATE_UNUSABLE,
+                &at,
+                "The Asset browser's state can't be read.",
+                diagnostics::io_data(&e),
+            );
             return None;
         }
     };
@@ -135,11 +150,18 @@ fn read_object(dir: &Path) -> Option<Option<Map<String, Value>>> {
         Ok(Value::Object(map))
             if map.get("version").and_then(Value::as_u64) == Some(BROWSER_VERSION) =>
         {
+            diagnostics::passed(&APP_STATE_UNUSABLE, &at);
             Some(Some(map))
         }
         Ok(_) | Err(_) => {
             if let Err(e) = set_aside(&path, &utc_now()) {
                 tracing::warn!(error = %e, "the browser state couldn't be set aside");
+                diagnostics::report(
+                    &APP_STATE_UNUSABLE,
+                    &at,
+                    "The Asset browser's state doesn't parse and couldn't be set aside.",
+                    diagnostics::io_data(&e),
+                );
             }
             Some(None)
         }

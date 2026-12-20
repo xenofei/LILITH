@@ -19,9 +19,13 @@
 //!
 //! The app is started detached and without focus (`SW_SHOWNOACTIVATE`), with `--no-activate`
 //! before the URL (the last argument), and the result text gains "Started <app> in the
-//! background." (or why it couldn't start). The core already posted the `agent_activity` toast
-//! for the call (APP-065), so `lil-mcp` posts none. The result's structured content is the
-//! core's, unchanged.
+//! background." (or why it couldn't start). When a check refuses the start ([`Refusal`]: the
+//! core's process can't be read, it runs from a folder this client doesn't trust, or its launch
+//! command isn't the registered one), the result text says so instead, "Did not start …": the
+//! refusal is part of the call's answer, not a background failure. A launch command for a
+//! program that isn't a suite app beside the core is not `lil-mcp`'s to start, and adds nothing.
+//! The core already posted the `agent_activity` toast for the call (APP-065), so `lil-mcp`
+//! posts none. The result's structured content is the core's, unchanged.
 
 use std::path::{Path, PathBuf};
 
@@ -45,6 +49,47 @@ struct Installed {
     app: String,
     exe: PathBuf,
     args: Vec<String>,
+}
+
+/// Why a launch command started nothing (module docs): said in the call's answer
+/// ([`Refusal::line`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// The core's process can't be read, so where it runs from can't be checked.
+    CoreUnreadable,
+    /// The core runs from a folder this client doesn't trust (ARCH-027).
+    CoreUntrusted,
+    /// The exe isn't a suite app registered beside the core: not `lil-mcp`'s to start.
+    NotSuiteApp,
+    /// The launch command isn't the registered app `app`'s own.
+    NotRegisteredCommand { app: String },
+    /// The checks passed, but Windows didn't start `app`: `error` says why.
+    NotStarted { app: String, error: String },
+}
+
+impl Refusal {
+    /// The line the call's answer gains; `None` for [`Refusal::NotSuiteApp`], which leaves the
+    /// launch command to the agent.
+    pub fn line(&self) -> Option<String> {
+        match self {
+            Refusal::CoreUnreadable => Some(
+                "Did not start the app: the core's process couldn't be checked, so where it runs \
+                 from is unknown."
+                    .to_string(),
+            ),
+            Refusal::CoreUntrusted => Some(
+                "Did not start the app: the core runs from a folder this client doesn't trust."
+                    .to_string(),
+            ),
+            Refusal::NotSuiteApp => None,
+            Refusal::NotRegisteredCommand { app } => Some(format!(
+                "Did not start {app}: the core's launch command isn't its registered one."
+            )),
+            Refusal::NotStarted { app, error } => {
+                Some(format!("Could not start {app} in the background: {error}."))
+            }
+        }
+    }
 }
 
 /// What to start, once checked.
@@ -74,23 +119,49 @@ pub async fn after_call(
     let pid = linked.hello().core.pid;
     let trusted = linked.server_dirs.clone();
     let scheme = linked.scheme.clone();
-    tokio::task::spawn_blocking(move || {
-        let core_dir = core_dir(pid, &trusted)?;
-        let launch = checked(&core_dir, &exe, &args, &scheme)?;
-        Some(match spawn_no_activate(&launch.exe, &launch.args) {
-            Ok(pid) => {
-                tracing::info!(app = %launch.app, pid, "started a suite app without focus for an agent");
-                format!("Started {} in the background.", launch.app)
-            }
-            Err(e) => {
-                tracing::warn!(app = %launch.app, error = %e, "a suite app could not be started");
-                format!("Could not start {} in the background: {e}.", launch.app)
-            }
-        })
-    })
-    .await
-    .ok()
-    .flatten()
+    tokio::task::spawn_blocking(move || launch_line(pid, &trusted, &exe, &args, &scheme))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// The checks and the start for the core process `pid`'s launch command `exe` and `args`, as
+/// the line the call's answer gains: the start, or why there was none ([`Refusal::line`]).
+fn launch_line(
+    pid: u32,
+    trusted: &[PathBuf],
+    exe: &Path,
+    args: &[String],
+    scheme: &str,
+) -> Option<String> {
+    match launch(pid, trusted, exe, args, scheme) {
+        Ok(app) => Some(format!("Started {app} in the background.")),
+        Err(refusal) => refusal.line(),
+    }
+}
+
+/// [`launch_line`]'s checks and start: the app started, or why none was.
+fn launch(
+    pid: u32,
+    trusted: &[PathBuf],
+    exe: &Path,
+    args: &[String],
+    scheme: &str,
+) -> Result<String, Refusal> {
+    let launch = core_dir(pid, trusted).and_then(|dir| checked(&dir, exe, args, scheme))?;
+    match spawn_no_activate(&launch.exe, &launch.args) {
+        Ok(pid) => {
+            tracing::info!(app = %launch.app, pid, "started a suite app without focus for an agent");
+            Ok(launch.app)
+        }
+        Err(e) => {
+            tracing::warn!(answered = true, app = %launch.app, error = %e, "a suite app could not be started");
+            Err(Refusal::NotStarted {
+                app: launch.app,
+                error: e.to_string(),
+            })
+        }
+    }
 }
 
 /// The `launch_command` of a result with `running: false`.
@@ -108,37 +179,48 @@ fn launch_command(structured: &serde_json::Value) -> Option<(PathBuf, Vec<String
     Some((exe, args))
 }
 
-/// The folder of the core process `pid`, when it is one of the folders this client trusts.
-fn core_dir(pid: u32, trusted: &[PathBuf]) -> Option<PathBuf> {
+/// The folder of the core process `pid`, when it is one of the folders this client trusts; else
+/// why not, which the call's answer says.
+fn core_dir(pid: u32, trusted: &[PathBuf]) -> Result<PathBuf, Refusal> {
     let image = match SystemInspector.inspect(pid) {
         Ok(info) => info.image,
         Err(e) => {
-            tracing::warn!(pid, error = %e, "the core's process can't be read; nothing is started");
-            return None;
+            tracing::warn!(answered = true, pid, error = %e, "the core's process can't be read; nothing is started");
+            return Err(Refusal::CoreUnreadable);
         }
     };
-    let dir = image.parent()?.to_path_buf();
+    let dir = image.parent().ok_or(Refusal::CoreUnreadable)?.to_path_buf();
     let key = folder_key(&dir);
     if trusted.iter().any(|t| folder_key(t) == key) {
-        Some(dir)
+        Ok(dir)
     } else {
-        tracing::warn!(dir = %dir.display(), "the core runs from a folder this client doesn't trust; nothing is started");
-        None
+        tracing::warn!(answered = true, dir = %dir.display(), "the core runs from a folder this client doesn't trust; nothing is started");
+        Err(Refusal::CoreUntrusted)
     }
 }
 
 /// What to start for the core's `exe` and `args`, when `exe` is an app registered in
 /// `<core_dir>\apps\` and `args` are its registered `args`, `--intent <intent>` and one
-/// `<scheme>:open/` URL (module docs). The launched arguments are built from the registration,
-/// never copied from `args`.
-pub fn checked(core_dir: &Path, exe: &Path, args: &[String], scheme: &str) -> Option<Launch> {
+/// `<scheme>:open/` URL (module docs); else why not. The launched arguments are built from the
+/// registration, never copied from `args`.
+pub fn checked(
+    core_dir: &Path,
+    exe: &Path,
+    args: &[String],
+    scheme: &str,
+) -> Result<Launch, Refusal> {
     let wanted = folder_key(exe);
     let installed = installed_apps(core_dir)
         .into_iter()
-        .find(|reg| folder_key(&reg.exe) == wanted)?;
-    let (registered, tail) = args.split_at(args.len().checked_sub(3)?);
+        .find(|reg| folder_key(&reg.exe) == wanted)
+        .ok_or(Refusal::NotSuiteApp)?;
+    let not_registered = || Refusal::NotRegisteredCommand {
+        app: installed.app.clone(),
+    };
+    let split = args.len().checked_sub(3).ok_or_else(not_registered)?;
+    let (registered, tail) = args.split_at(split);
     let [flag, intent, url] = tail else {
-        return None;
+        return Err(not_registered());
     };
     let intent = INTENTS.iter().find(|i| **i == intent.as_str());
     let (Some(intent), true, true, true) = (
@@ -148,8 +230,8 @@ pub fn checked(core_dir: &Path, exe: &Path, args: &[String], scheme: &str) -> Op
         open_url(url, scheme),
     ) else {
         // Only the shape: an argument can be a path or a ref (an `open/` payload).
-        tracing::warn!(app = %installed.app, args = args.len(), "the core's launch command is not the app's registered one; nothing is started");
-        return None;
+        tracing::warn!(answered = true, app = %installed.app, args = args.len(), "the core's launch command is not the app's registered one; nothing is started");
+        return Err(not_registered());
     };
     let mut launched = installed.args;
     launched.extend(
@@ -157,7 +239,7 @@ pub fn checked(core_dir: &Path, exe: &Path, args: &[String], scheme: &str) -> Op
             .into_iter()
             .map(str::to_string),
     );
-    Some(Launch {
+    Ok(Launch {
         app: installed.app,
         exe: installed.exe,
         args: launched,
@@ -240,9 +322,15 @@ mod tests {
             launch.args,
             ["--from-shell", "--intent", "open", "--no-activate", url]
         );
-        assert!(checked(&dir, &dir.join("other.exe"), &args, scheme).is_none());
+        assert_eq!(
+            checked(&dir, &dir.join("other.exe"), &args, scheme),
+            Err(Refusal::NotSuiteApp)
+        );
         let nowhere = dir.join("nowhere");
-        assert!(checked(&nowhere, &dir.join("lil-image.exe"), &args, scheme).is_none());
+        assert_eq!(
+            checked(&nowhere, &dir.join("lil-image.exe"), &args, scheme),
+            Err(Refusal::NotSuiteApp)
+        );
     }
 
     /// Ruling I1: only the registration's own `args`, `--intent <intent>` and one `open/` URL
@@ -276,12 +364,73 @@ mod tests {
             s(&["open", url]),
             Vec::new(),
         ] {
-            assert!(checked(&dir, &exe, &args, scheme).is_none(), "{args:?}");
+            let refused = checked(&dir, &exe, &args, scheme);
+            assert_eq!(
+                refused,
+                Err(Refusal::NotRegisteredCommand {
+                    app: "image".into()
+                }),
+                "{args:?}"
+            );
         }
         for intent in ["open", "edit", "use_as_input"] {
             let args = s(&["--intent", intent, "lil-test-x:open/YQ-_9"]);
-            assert!(checked(&dir, &exe, &args, scheme).is_some(), "{intent}");
+            assert!(checked(&dir, &exe, &args, scheme).is_ok(), "{intent}");
         }
+    }
+
+    /// Each refusal of a launch is part of the call's answer: the line the result text gains
+    /// says what happened, and never that something started in the background. A program that
+    /// isn't a suite app adds nothing.
+    #[test] // spec: ARCH-015, ARCH-027, QA-106
+    fn each_refusal_is_said_in_the_answer() {
+        let env = lil_testkit::TestEnv::new();
+        let dir = env.root().join("bin");
+        std::fs::create_dir_all(dir.join("apps")).unwrap();
+        std::fs::write(
+            dir.join("apps").join("image.toml"),
+            "app = \"image\"\nexe = 'lil-image.exe'\n",
+        )
+        .unwrap();
+        let exe = dir.join("lil-image.exe");
+        let args: Vec<String> = ["--intent", "open", "lil-test-x:open/YQ"]
+            .map(str::to_string)
+            .to_vec();
+        // This process stands for the core: readable, from a folder not trusted.
+        let me = std::process::id();
+        let untrusted = launch_line(me, &[], &exe, &args, "lil-test-x").expect("a line");
+        assert_eq!(
+            untrusted,
+            "Did not start the app: the core runs from a folder this client doesn't trust."
+        );
+        // A process that isn't there can't be read.
+        let gone = launch_line(u32::MAX - 1, &[], &exe, &args, "lil-test-x").expect("a line");
+        assert!(gone.starts_with("Did not start the app: "), "{gone}");
+        assert_eq!(
+            core_dir(u32::MAX - 1, &[]),
+            Err(Refusal::CoreUnreadable),
+            "{gone}"
+        );
+        // Not the registered command, and a program that isn't a suite app.
+        let wrong = checked(&dir, &exe, &args[1..], "lil-test-x").unwrap_err();
+        assert_eq!(
+            wrong.line().as_deref(),
+            Some("Did not start image: the core's launch command isn't its registered one.")
+        );
+        let other = checked(&dir, &dir.join("viewer.exe"), &args, "lil-test-x").unwrap_err();
+        assert_eq!(other.line(), None);
+        for line in [untrusted, gone, wrong.line().unwrap()] {
+            assert!(!line.contains("in the background"), "{line}");
+        }
+        // Checked, and Windows didn't start it.
+        let failed = Refusal::NotStarted {
+            app: "image".into(),
+            error: "access denied".into(),
+        };
+        assert_eq!(
+            failed.line().as_deref(),
+            Some("Could not start image in the background: access denied.")
+        );
     }
 
     #[test] // spec: ARCH-015

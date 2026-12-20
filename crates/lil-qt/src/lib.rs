@@ -62,6 +62,10 @@
 //! APP-068 to APP-070, P4c-R19, P4c-R35), served to QML by the bridge's `Exports` singleton and
 //! to the shim's clipboard by `export_file`.
 //!
+//! The app's one reporting path to Diagnostics: [`diagnostics`] (its reports and passes, and the
+//! offline queue that keeps reports while there is no core link; Appendix M "App reports"), sent
+//! by the bridge's runtime.
+//!
 //! Point and note's build stamp: [`build_stamp`] (the commit, dirty flag and plan branch the app
 //! was built from, QA-097), served to QML by `Core`; and its capture, [`notes_capture`] (a
 //! finished pick as a saved draft with its pictures, context and recent events, QA-093), served to
@@ -85,6 +89,7 @@ pub mod build_stamp;
 pub mod confirm_text;
 pub mod counts;
 pub mod csv;
+pub mod diagnostics;
 pub mod exports;
 pub mod format;
 pub mod inbox_count;

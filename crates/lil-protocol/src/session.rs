@@ -733,8 +733,11 @@ mod tests {
         // and `span` (`SpanFields`, `SpanKind`, `SpanStatus`), `534ae80f73ba1792` before. Also
         // within 1.5, before its release: `app/diagnostics.report`'s `DiagnosticsReportParams`
         // (a report `AppReport` or a heartbeat `AppHeartbeat`) and `DiagnosticsReportResult`
-        // (Appendix D, Appendix M "App reports"), `5d2dc9eed5c0162e` before.
-        assert_eq!(h, "6629dc72b789d3ab");
+        // (Appendix D, Appendix M "App reports"), `5d2dc9eed5c0162e` before. Also within 1.5,
+        // before its release: an app's report names its operation (`AppReport.op`) and an app
+        // passes its background codes, settled or not (`AppPass`; Appendix C's
+        // `app/diagnostics.report` row, Appendix M "App reports"), `6629dc72b789d3ab` before.
+        assert_eq!(h, "ac4016782e93ee62");
     }
 
     #[test] // spec: ARCH-029

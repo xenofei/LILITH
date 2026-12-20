@@ -428,6 +428,26 @@ pub const UI_FROZEN: CodeSpec = spec("ui.frozen", C::Bug, R::Never, false);
 pub const UI_QT_WARNING: CodeSpec = spec("ui.qt_warning", C::Bug, R::Never, false);
 /// The core is connected but doesn't answer (APP-034).
 pub const CORE_NOT_ANSWERING: CodeSpec = spec("core.not_answering", C::Transient, R::Never, false);
+/// Background failure (QA-106) of an app: a file the app keeps its own state in (its layout,
+/// its state, a shared panel's state) can't be read or written, the app can't tell where its
+/// folders are, or it can't open the default workspace, so it opens with what the file held, or
+/// its workspace, left out, or a change isn't kept.
+pub const APP_STATE_UNUSABLE: CodeSpec =
+    spec("app.state_unusable", C::UserFixable, R::Never, false);
+/// Background failure (QA-106) of an app: its own tidying (an old copy, a backup or an export
+/// copy it no longer needs) didn't finish; it tries again later.
+pub const APP_UPKEEP_FAILED: CodeSpec = spec("app.upkeep_failed", C::Transient, R::Never, false);
+/// Background failure (QA-106) of an app: a part of the app that works on its own (a thread, a
+/// hook, a write it waits for at closing) didn't start, or didn't stop in time.
+pub const APP_WORKER_FAILED: CodeSpec = spec("app.worker_failed", C::Transient, R::Never, false);
+/// Background failure (QA-106) of an app: a call the app makes to the core on its own (following
+/// a panel's events, asking for thumbnails) failed, so a panel may miss what it shows until the
+/// call is made again.
+pub const APP_CORE_CALL_FAILED: CodeSpec =
+    spec("app.core_call_failed", C::Transient, R::Never, false);
+/// Background failure (QA-106) of an app: a launch handed to it (a second start, a link, a
+/// notification's button) didn't reach its window or the core, or was lost.
+pub const APP_LAUNCH_FAILED: CodeSpec = spec("app.launch_failed", C::Transient, R::Never, false);
 /// A stale `index.lock` (ARCH-083).
 pub const GIT_LOCK_STALE: CodeSpec = spec("git.lock_stale", C::UserFixable, R::Never, false);
 /// An orphan to put back or move to the trash (CORE-038).
@@ -606,6 +626,11 @@ pub const ALL: &[&CodeSpec] = &[
     &UI_FROZEN,
     &UI_QT_WARNING,
     &CORE_NOT_ANSWERING,
+    &APP_STATE_UNUSABLE,
+    &APP_UPKEEP_FAILED,
+    &APP_WORKER_FAILED,
+    &APP_CORE_CALL_FAILED,
+    &APP_LAUNCH_FAILED,
     &GIT_LOCK_STALE,
     &STORE_ORPHAN,
     &CAP_ALERT,
@@ -901,6 +926,11 @@ mod tests {
         ("ui.frozen", C::Bug, R::Never, false),
         ("ui.qt_warning", C::Bug, R::Never, false),
         ("core.not_answering", C::Transient, R::Never, false),
+        ("app.state_unusable", C::UserFixable, R::Never, false),
+        ("app.upkeep_failed", C::Transient, R::Never, false),
+        ("app.worker_failed", C::Transient, R::Never, false),
+        ("app.core_call_failed", C::Transient, R::Never, false),
+        ("app.launch_failed", C::Transient, R::Never, false),
         ("git.lock_stale", C::UserFixable, R::Never, false),
         ("store.orphan", C::DataConflict, R::Never, false),
         ("cap.alert", C::UserFixable, R::Never, false),
@@ -962,7 +992,7 @@ mod tests {
 
     #[test] // spec: QA-003, QA-004, QA-005
     fn code_specs_follow_the_table() {
-        assert_eq!(TABLE.len(), 130);
+        assert_eq!(TABLE.len(), 135);
         assert_eq!(ALL.len(), TABLE.len());
         for (spec, (code, category, retry, provisional)) in ALL.iter().zip(TABLE) {
             assert_eq!(spec.code, *code);

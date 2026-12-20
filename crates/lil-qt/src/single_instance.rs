@@ -55,12 +55,14 @@ use lil_platform::process::{
     PeerInfo, current_user_sid, filetime_now, inspect_peer, own_integrity_rid,
 };
 use lil_protocol::Outcome;
+use lil_protocol::codes::{APP_LAUNCH_FAILED, APP_WORKER_FAILED};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::sync::Notify;
 
 use crate::args::{BootPlan, Mode, Opened};
+use crate::diagnostics::{self, At};
 
 /// The longest message line, its newline included.
 pub const MESSAGE_MAX: usize = 64 * 1024;
@@ -222,9 +224,19 @@ impl InstanceServer {
         identity: impl FnOnce() -> io::Result<Identity>,
     ) -> io::Result<Claim> {
         let me = match identity() {
-            Ok(me) => me,
+            Ok(me) => {
+                diagnostics::passed(&APP_WORKER_FAILED, &At::process("instance.claim"));
+                me
+            }
             Err(e) => {
                 tracing::error!(error = %e, "this process can't tell who it is: it claims no pipe");
+                // Sent once the app's core link is up (the claim comes before it).
+                diagnostics::report(
+                    &APP_WORKER_FAILED,
+                    &At::process("instance.claim"),
+                    "The app couldn't tell who it runs as, so a second start can't reach it.",
+                    diagnostics::io_data(&e),
+                );
                 return Ok(Claim::SelfUnknown);
             }
         };
@@ -342,6 +354,10 @@ async fn serve(
 ) {
     let mut server = first;
     let mut refusals = RefusalLog::default();
+    let at = At::process("instance.pipe");
+    // A run of failures to make the pipe's next instance is logged and reported once, at its
+    // first (Appendix M "App reports": a loop reports only its first failure after a success).
+    let mut failing = false;
     loop {
         let connected = tokio::select! {
             connected = server.connect() => connected,
@@ -350,9 +366,22 @@ async fn serve(
         // The next instance exists before this client is read, so the next launch can connect.
         let next = loop {
             match create_instance(&name, false) {
-                Ok(next) => break next,
+                Ok(next) => {
+                    failing = false;
+                    diagnostics::passed(&APP_WORKER_FAILED, &at);
+                    break next;
+                }
                 Err(e) => {
-                    tracing::warn!(error = %e, "the app's pipe has no new instance yet");
+                    if !failing {
+                        tracing::warn!(error = %e, "the app's pipe has no new instance yet");
+                        diagnostics::report(
+                            &APP_WORKER_FAILED,
+                            &at,
+                            "The app's pipe for second starts has no new instance yet.",
+                            json!({}),
+                        );
+                    }
+                    failing = true;
                     tokio::select! {
                         () = tokio::time::sleep(Duration::from_millis(100)) => {}
                         () = stop.notified() => return,
@@ -828,6 +857,7 @@ pub fn send_deny(cfg: &ClientConfig, id: &str, token: &str) -> DenyOutcome {
         }
     });
     let link = cut_deny(id);
+    let at = deny_at();
     match &outcome {
         DenyOutcome::Denied => tracing::info!(link, outcome = "denied", "a notification's deny"),
         DenyOutcome::Refused(code) => {
@@ -840,7 +870,16 @@ pub fn send_deny(cfg: &ClientConfig, id: &str, token: &str) -> DenyOutcome {
         ),
         DenyOutcome::Failed(why) => {
             tracing::warn!(link, outcome = "failed", why, "a notification's deny");
+            diagnostics::report(
+                &APP_LAUNCH_FAILED,
+                &at,
+                "A notification's deny didn't reach the core.",
+                json!({}),
+            );
         }
+    }
+    if !matches!(outcome, DenyOutcome::Failed(_)) {
+        diagnostics::passed(&APP_LAUNCH_FAILED, &at);
     }
     outcome
 }
@@ -865,11 +904,21 @@ fn forward_first(
     grant_foreground: bool,
 ) -> Option<u32> {
     for &confirm in pipes {
+        let at = At::process("launch.forward");
         match forward_granting(env, app, confirm, args, grant_foreground) {
-            Ok(pid) => return Some(pid),
+            Ok(pid) => {
+                diagnostics::passed(&APP_LAUNCH_FAILED, &at);
+                return Some(pid);
+            }
             Err(ForwardError::NotRunning) => {}
             Err(e) => {
                 tracing::warn!(confirm, error = %e, "a running instance didn't take the launch");
+                diagnostics::report(
+                    &APP_LAUNCH_FAILED,
+                    &at,
+                    "A running instance of the app didn't take a launch.",
+                    json!({"confirm": confirm}),
+                );
             }
         }
     }
@@ -1018,16 +1067,36 @@ pub fn restart_untaken(
     spawn: impl Fn(&Path, &[String]) -> io::Result<u32>,
 ) -> usize {
     let mut started = 0;
+    let at = restart_at();
     for args in open {
         match spawn(exe, &args) {
             Ok(_) => {
                 started += 1;
                 tracing::info!("a launch the window never took starts again on its own");
+                diagnostics::passed(&APP_LAUNCH_FAILED, &at);
             }
-            Err(e) => tracing::error!(error = %e, "a launch the window never took was lost"),
+            Err(e) => {
+                tracing::error!(error = %e, "a launch the window never took was lost");
+                diagnostics::report(
+                    &APP_LAUNCH_FAILED,
+                    &at,
+                    "A launch the window never took couldn't start again, so it was lost.",
+                    diagnostics::io_data(&e),
+                );
+            }
         }
     }
     started
+}
+
+/// Where a lost launch the window never took is reported ([`restart_untaken`]).
+pub fn restart_at() -> At {
+    At::process("launch.restart_untaken")
+}
+
+/// Where a notification's deny that didn't go is reported ([`send_deny`], [`route_then`]).
+pub fn deny_at() -> At {
+    At::process("launch.deny")
 }
 
 /// What the running instance does with one forwarded launch ([`route`]).
@@ -1076,15 +1145,29 @@ pub fn route_then(
                         on_denied(&id);
                     }
                 }
-                None => tracing::warn!(
-                    link = cut_deny(&id),
-                    "a notification's deny had no connection to go on"
-                ),
+                None => {
+                    tracing::warn!(
+                        link = cut_deny(&id),
+                        "a notification's deny had no connection to go on"
+                    );
+                    diagnostics::report(
+                        &APP_LAUNCH_FAILED,
+                        &deny_at(),
+                        "A notification's deny had no connection to go on.",
+                        json!({}),
+                    );
+                }
             });
     match spawned {
         Ok(handle) => Routed::Deny(handle),
         Err(e) => {
             tracing::error!(error = %e, "a notification's deny couldn't start");
+            diagnostics::report(
+                &APP_LAUNCH_FAILED,
+                &deny_at(),
+                "A notification's deny couldn't start.",
+                diagnostics::io_data(&e),
+            );
             Routed::Nothing
         }
     }
@@ -1468,5 +1551,42 @@ mod tests {
         ] {
             assert_eq!(ok.exit_code(), 0);
         }
+    }
+
+    /// Appendix M "App reports" (QA-106): an app that can't tell who it runs as claims no
+    /// pipe, so a second start can't reach it; that is reported once, `app.worker_failed` at the
+    /// app's process, and sent once the app's core link is up.
+    #[test] // spec: QA-106, QA-118
+    fn an_instance_that_cannot_tell_who_it_is_is_reported() {
+        let env = lil_testkit::TestEnv::new();
+        let (claim, seen) = crate::diagnostics::test_route::capture(|| {
+            InstanceServer::claim_with(&env.env, "image", false, || {
+                Err(io::Error::other("no token"))
+            })
+        });
+        assert!(matches!(claim.unwrap(), Claim::SelfUnknown));
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        crate::diagnostics::test_route::assert_is_report_of(&seen[0], "app_thread_unstarted");
+        assert_eq!(seen[0]["data"], json!({"error_kind": "Other"}));
+    }
+
+    /// Appendix M "App reports" (QA-106): a launch the window never took that can't start again
+    /// is lost, and reported once, `app.launch_failed` at the app's process; one that starts
+    /// passes.
+    #[test] // spec: QA-106, QA-118
+    fn a_lost_launch_is_reported() {
+        let exe = Path::new("lil-image.exe");
+        let open = vec![vec!["--no-activate".to_string()]];
+        let (started, seen) = crate::diagnostics::test_route::capture(|| {
+            restart_untaken(exe, open.clone(), |_, _| Err(io::Error::other("no")))
+        });
+        assert_eq!(started, 0);
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        crate::diagnostics::test_route::assert_is_report_of(&seen[0], "app_launch_lost");
+        let (started, seen) =
+            crate::diagnostics::test_route::capture(|| restart_untaken(exe, open, |_, _| Ok(7)));
+        assert_eq!(started, 1);
+        let (_, pass) = crate::diagnostics::test_route::app_report("app_launch_lost");
+        assert_eq!(seen, [pass]);
     }
 }

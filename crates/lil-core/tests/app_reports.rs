@@ -97,35 +97,35 @@ fn report_from_a_non_ui_caller_is_refused() {
     let mut cli = RawPipe::connect(&env);
     let hello = cli.hello(json!({"capabilities": lil_protocol::CAPABILITIES}));
     assert_eq!(hello["result"]["caller_kind"], "cli", "{hello}");
-    let answer = cli.call("app/diagnostics.report", frozen("process:lil-image"));
+    let answer = cli.call("app/diagnostics.report", frozen("process:lil-test"));
     assert_eq!(refused_with(&answer), "caller.not_allowed", "{answer}");
 
     // An app whose hello didn't offer `diagnostics.v1`.
     let mut older = TestApp::start(&env, None, &[]);
-    let answer = older.call("app/diagnostics.report", frozen("process:lil-image"));
+    let answer = older.call("app/diagnostics.report", frozen("process:lil-test"));
     assert_eq!(refused_with(&answer), "caller.not_allowed", "{answer}");
 
     // An app that shares it, with a code an app may not raise, or a place that isn't one.
     let mut app = app(&env);
-    let mut other = frozen("process:lil-image");
+    let mut other = frozen("process:lil-test");
     other["code"] = json!("core.bug");
     let answer = app.call("app/diagnostics.report", other);
     assert_eq!(refused_with(&answer), "params.invalid", "{answer}");
-    for place in ["lil-image", "window:main", "process:", "process:  "] {
+    for place in ["lil-test", "window:main", "process:", "process:  "] {
         let answer = app.call("app/diagnostics.report", frozen(place));
         assert_eq!(refused_with(&answer), "params.invalid", "{place}: {answer}");
     }
     // A count of the limit's own is the core's to make.
-    let mut limited = frozen("process:lil-image");
+    let mut limited = frozen("process:lil-test");
     limited["data"]["limited"] = json!(7);
     let answer = app.call("app/diagnostics.report", limited);
     assert_eq!(refused_with(&answer), "params.invalid", "{answer}");
     // An unknown field, or a heartbeat that is also a report, is a malformed request.
-    let mut extra = frozen("process:lil-image");
+    let mut extra = frozen("process:lil-test");
     extra["severity"] = json!("high");
     let answer = app.call("app/diagnostics.report", extra);
     assert_eq!(answer["error"]["code"], -32602, "{answer}");
-    let mut both = frozen("process:lil-image");
+    let mut both = frozen("process:lil-test");
     both["heartbeat"] = json!("frozen_interface");
     let answer = app.call("app/diagnostics.report", both);
     assert_eq!(answer["error"]["code"], -32602, "{answer}");
@@ -133,9 +133,9 @@ fn report_from_a_non_ui_caller_is_refused() {
     assert!(findings(&mut app).is_empty(), "{:?}", findings(&mut app));
 
     // The app's report goes on: a finding at its place, answered `{}`.
-    let answer = app.call("app/diagnostics.report", frozen("process:lil-image"));
+    let answer = app.call("app/diagnostics.report", frozen("process:lil-test"));
     assert_eq!(answer["result"], json!({"status": "ok"}), "{answer}");
-    let detail = finding_at(&mut app, "process:lil-image");
+    let detail = finding_at(&mut app, "process:lil-test");
     assert_eq!(detail["finding"]["code"], "ui.frozen", "{detail}");
     assert_eq!(detail["finding"]["occurrences"], 1, "{detail}");
     let row = &detail["occurrences"][0];
@@ -156,31 +156,23 @@ fn reports_are_rate_limited_per_place() {
     // Within one second: the first report at each place goes on, the rest are held back.
     // Another place has its own second.
     for _ in 0..5 {
-        report(&mut app, "process:lil-image");
+        report(&mut app, "process:lil-test");
     }
     clock.advance(Duration::from_millis(999));
-    report(&mut app, "process:lil-image");
-    report(&mut app, "process:lil-video");
-    let image = finding_at(&mut app, "process:lil-image");
-    assert_eq!(image["finding"]["occurrences"], 1, "{image}");
-    assert_eq!(
-        image["occurrences"][0]["data"],
-        json!({"ms": 6000}),
-        "{image}"
-    );
-    let video = finding_at(&mut app, "process:lil-video");
-    assert_eq!(video["finding"]["occurrences"], 1, "{video}");
+    report(&mut app, "process:lil-test");
+    report(&mut app, "qml:Main.qml");
+    let own = finding_at(&mut app, "process:lil-test");
+    assert_eq!(own["finding"]["occurrences"], 1, "{own}");
+    assert_eq!(own["occurrences"][0]["data"], json!({"ms": 6000}), "{own}");
+    let qml = finding_at(&mut app, "qml:Main.qml");
+    assert_eq!(qml["finding"]["occurrences"], 1, "{qml}");
 
     // The other place's second ends: its next report goes on, with nothing to carry.
     clock.advance(Duration::from_secs(1));
-    report(&mut app, "process:lil-video");
-    let video = finding_at(&mut app, "process:lil-video");
-    assert_eq!(video["finding"]["occurrences"], 2, "{video}");
-    assert_eq!(
-        video["occurrences"][1]["data"],
-        json!({"ms": 6000}),
-        "{video}"
-    );
+    report(&mut app, "qml:Main.qml");
+    let qml = finding_at(&mut app, "qml:Main.qml");
+    assert_eq!(qml["finding"]["occurrences"], 2, "{qml}");
+    assert_eq!(qml["occurrences"][1]["data"], json!({"ms": 6000}), "{qml}");
 }
 
 /// The count the limit held back is recorded once the place's second has passed on the core's
@@ -193,40 +185,36 @@ fn a_held_back_count_is_recorded_without_a_later_report() {
     let _core = core(&env, &clock);
     let mut app = app(&env);
     for _ in 0..4 {
-        report(&mut app, "process:lil-image");
+        report(&mut app, "process:lil-test");
     }
-    let image = finding_at(&mut app, "process:lil-image");
-    assert_eq!(image["finding"]["occurrences"], 1, "{image}");
+    let own = finding_at(&mut app, "process:lil-test");
+    assert_eq!(own["finding"]["occurrences"], 1, "{own}");
 
     clock.advance(Duration::from_secs(1));
     let deadline = Instant::now() + Duration::from_secs(10);
-    let image = loop {
-        let image = finding_at(&mut app, "process:lil-image");
-        if image["finding"]["occurrences"] == 2 {
-            break image;
+    let own = loop {
+        let own = finding_at(&mut app, "process:lil-test");
+        if own["finding"]["occurrences"] == 2 {
+            break own;
         }
         assert!(
             Instant::now() < deadline,
-            "the count wasn't recorded: {image}"
+            "the count wasn't recorded: {own}"
         );
         std::thread::sleep(Duration::from_millis(50));
     };
     assert_eq!(
-        image["occurrences"][1]["data"],
+        own["occurrences"][1]["data"],
         json!({"ms": 6000, "limited": 3}),
-        "{image}"
+        "{own}"
     );
 
     // Nothing is held back now: the next report goes on as it is.
     clock.advance(Duration::from_secs(1));
-    report(&mut app, "process:lil-image");
-    let image = finding_at(&mut app, "process:lil-image");
-    assert_eq!(image["finding"]["occurrences"], 3, "{image}");
-    assert_eq!(
-        image["occurrences"][2]["data"],
-        json!({"ms": 6000}),
-        "{image}"
-    );
+    report(&mut app, "process:lil-test");
+    let own = finding_at(&mut app, "process:lil-test");
+    assert_eq!(own["finding"]["occurrences"], 3, "{own}");
+    assert_eq!(own["occurrences"][2]["data"], json!({"ms": 6000}), "{own}");
 }
 
 /// A report that comes as the place's second passes with a count still held back races the
@@ -240,7 +228,7 @@ fn a_count_held_back_as_the_second_passes_is_recorded_once() {
     let _core = core(&env, &clock);
     let mut app = app(&env);
     for round in 0..5 {
-        let place = format!("process:lil-race-{round}");
+        let place = format!("qml:Race{}.qml", char::from(b'A' + round));
         for _ in 0..4 {
             report(&mut app, &place);
         }
@@ -310,4 +298,157 @@ fn a_heartbeat_is_recorded_for_its_caller() {
 fn report(app: &mut TestApp, place: &str) {
     let answer = app.call("app/diagnostics.report", frozen(place));
     assert_eq!(answer["result"], json!({"status": "ok"}), "{answer}");
+}
+
+/// An app's background failure at `place`, met in its operation `op`, as an app sends it.
+fn state_unusable(place: &str, op: Option<&str>) -> Value {
+    let mut report = json!({
+        "code": "app.state_unusable",
+        "place": place,
+        "message": "The app's state file couldn't be read.",
+        "data": {"error_kind": "permission denied"},
+    });
+    if let Some(op) = op {
+        report["op"] = json!(op);
+    }
+    report
+}
+
+/// An app's pass of `code` at `place` in its operation `op`, answered `{}`.
+fn pass(app: &mut TestApp, code: &str, place: &str, op: &str) {
+    let answer = app.call(
+        "app/diagnostics.report",
+        json!({"pass": code, "place": place, "op": op}),
+    );
+    assert_eq!(answer["result"], json!({"status": "ok"}), "{answer}");
+}
+
+/// An app's settled pass of `code` at `place` in its operation `op`: the operation ran once
+/// for good there. Answered `{}`.
+fn settled(app: &mut TestApp, code: &str, place: &str, op: &str) {
+    let answer = app.call(
+        "app/diagnostics.report",
+        json!({"pass": code, "place": place, "op": op, "settled": true}),
+    );
+    assert_eq!(answer["result"], json!({"status": "ok"}), "{answer}");
+}
+
+/// Appendix M "App reports" (QA-106, QA-114, QA-118): an app reports exactly the codes
+/// `codes_meta` marks `app`; the core's own background codes are refused. A background code's
+/// report names its operation, at a file it keeps or its own process, and the app's passes of
+/// that operation verify a claimed finding there; another operation's passes at the same place
+/// don't. A settled pass, of an operation that runs once for good, verifies at once. No app
+/// reports at a process that isn't an app's.
+#[test] // spec: QA-106, QA-114, QA-118
+fn an_app_background_failure_is_reported_and_its_passes_verify_it() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let _core = core(&env, &clock);
+    let mut app = app(&env);
+    let place = "file:state.json";
+
+    // A code that isn't an app's, though a background failure the core reports itself.
+    let mut core_own = state_unusable(place, Some("app_state.load"));
+    core_own["code"] = json!("store.file_unusable");
+    let answer = app.call("app/diagnostics.report", core_own);
+    assert_eq!(refused_with(&answer), "params.invalid", "{answer}");
+    // A background report without its operation, or with one that isn't an id.
+    for op in [None, Some(""), Some("App State"), Some("a/b")] {
+        let answer = app.call("app/diagnostics.report", state_unusable(place, op));
+        assert_eq!(refused_with(&answer), "params.invalid", "{op:?}: {answer}");
+    }
+    // A place an app's background failure isn't at: a component other than file and
+    // process, or a process that isn't the app's own (`lil-test` for `ui:test`).
+    for at in [
+        "cap:monthly",
+        "hardware:gpu_spill",
+        "qml:Main.qml:3",
+        "workspace:w_1",
+        "process:lil-core",
+        "process:lil-mcp",
+        "process:lil",
+        "process:explorer.exe",
+        "process:lil-Image",
+        "process:lil-image",
+        "process:lil-Test",
+    ] {
+        let answer = app.call(
+            "app/diagnostics.report",
+            state_unusable(at, Some("app_state.load")),
+        );
+        assert_eq!(refused_with(&answer), "params.invalid", "{at}: {answer}");
+        let answer = app.call(
+            "app/diagnostics.report",
+            json!({"pass": "app.state_unusable", "place": at, "op": "app_state.load"}),
+        );
+        assert_eq!(refused_with(&answer), "params.invalid", "{at}: {answer}");
+    }
+    // Nor is any app's report at the core's process, or at another app's.
+    for at in ["process:lil-core", "process:lil-image"] {
+        let answer = app.call("app/diagnostics.report", frozen(at));
+        assert_eq!(refused_with(&answer), "params.invalid", "{at}: {answer}");
+    }
+    // A pass of a code that is no background failure, or not an app's.
+    for code in ["ui.frozen", "store.file_unusable"] {
+        let answer = app.call(
+            "app/diagnostics.report",
+            json!({"pass": code, "place": place, "op": "app_state.load"}),
+        );
+        assert_eq!(refused_with(&answer), "params.invalid", "{code}: {answer}");
+    }
+    // A pass with no finding to verify does nothing.
+    pass(&mut app, "app.state_unusable", place, "app_state.load");
+    assert!(findings(&mut app).is_empty(), "{:?}", findings(&mut app));
+
+    // The report: a finding at the file's place.
+    let answer = app.call(
+        "app/diagnostics.report",
+        state_unusable(place, Some("app_state.load")),
+    );
+    assert_eq!(answer["result"], json!({"status": "ok"}), "{answer}");
+    let detail = finding_at(&mut app, place);
+    assert_eq!(detail["finding"]["code"], "app.state_unusable", "{detail}");
+    let id = detail["finding"]["id"].clone();
+
+    // Claimed: five passes of another operation at the place don't verify it; five of its own
+    // do.
+    let marked = app.tool(
+        "diagnostics.mark_fixed",
+        json!({"id": id}),
+        Some("k_mark_fixed"),
+    );
+    assert_eq!(marked["status"], "ok", "{marked}");
+    let state = |app: &mut TestApp| finding_at(app, place)["finding"]["state"].clone();
+    assert_eq!(state(&mut app), "verifying");
+    for _ in 0..5 {
+        pass(&mut app, "app.state_unusable", place, "layout.load");
+    }
+    assert_eq!(state(&mut app), "verifying");
+    for _ in 0..5 {
+        pass(&mut app, "app.state_unusable", place, "app_state.load");
+    }
+    assert_eq!(state(&mut app), "verified_fixed");
+
+    // An operation that runs once for good: its one settled pass verifies the claim.
+    let once = "file:layout.json";
+    let answer = app.call(
+        "app/diagnostics.report",
+        json!({"code": "app.upkeep_failed", "place": once, "op": "set_aside.prune",
+               "message": "An old set-aside copy of the file couldn't be removed.",
+               "data": {}}),
+    );
+    assert_eq!(answer["result"], json!({"status": "ok"}), "{answer}");
+    let id = finding_at(&mut app, once)["finding"]["id"].clone();
+    let marked = app.tool(
+        "diagnostics.mark_fixed",
+        json!({"id": id}),
+        Some("k_mark_fixed_once"),
+    );
+    assert_eq!(marked["status"], "ok", "{marked}");
+    assert_eq!(finding_at(&mut app, once)["finding"]["state"], "verifying");
+    settled(&mut app, "app.upkeep_failed", once, "set_aside.prune");
+    assert_eq!(
+        finding_at(&mut app, once)["finding"]["state"],
+        "verified_fixed"
+    );
 }

@@ -855,14 +855,17 @@ impl ConnObserver for Diagnostics {
 
 /// `text`, the redacted `data`, as an occurrence row keeps it: whole, or past
 /// [`MAX_DATA_BYTES`] cut to its size, with `data`'s `limited` (an app report's held-back count)
-/// kept, so a repeat's adds to it exactly (findings module docs).
+/// kept, so a repeat's adds to it exactly (findings module docs), and its `offline_dropped`
+/// (the reports the app dropped with no core link; Appendix M "App reports").
 fn cut_data(text: String, data: &Value) -> String {
     if text.len() <= MAX_DATA_BYTES {
         return text;
     }
     let mut cut = json!({"cut": true, "bytes": text.len()});
-    if let Some(limited) = data.get("limited").and_then(Value::as_u64) {
-        cut["limited"] = Value::from(limited);
+    for count in ["limited", "offline_dropped"] {
+        if let Some(n) = data.get(count).and_then(Value::as_u64) {
+            cut[count] = Value::from(n);
+        }
     }
     cut.to_string()
 }
@@ -881,7 +884,7 @@ mod tests {
     use super::*;
 
     /// Data past its bound is cut to its size, keeping an app report's held-back count, so the
-    /// count a repeat adds to stays exact.
+    /// count a repeat adds to stays exact, and the count of reports it dropped offline.
     #[test] // spec: QA-113, QA-118
     fn cut_data_keeps_its_limited_count() {
         let small = json!({"ms": 6000, "limited": 2});
@@ -892,6 +895,15 @@ mod tests {
         let bytes = text.len();
         let cut: Value = serde_json::from_str(&cut_data(text, &big)).unwrap();
         assert_eq!(cut, json!({"cut": true, "bytes": bytes, "limited": 2}));
+
+        let big = json!({"text": "x".repeat(MAX_DATA_BYTES), "offline_dropped": 4});
+        let text = big.to_string();
+        let bytes = text.len();
+        let cut: Value = serde_json::from_str(&cut_data(text, &big)).unwrap();
+        assert_eq!(
+            cut,
+            json!({"cut": true, "bytes": bytes, "offline_dropped": 4})
+        );
 
         let big = json!({"text": "x".repeat(MAX_DATA_BYTES)});
         let text = big.to_string();

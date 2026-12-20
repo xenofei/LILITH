@@ -1,0 +1,37 @@
+{
+  "app_state_unreadable": {
+    "report": {"code": "app.state_unusable", "place": "file:state.json", "op": "app_state.load",
+               "message": "The app's state can't be read.",
+               "data": {"error_kind": "PermissionDenied", "os_error": 5}},
+    "pass": {"pass": "app.state_unusable", "place": "file:state.json", "op": "app_state.load"}
+  },
+  "app_set_aside_copy_stuck": {
+    "report": {"code": "app.upkeep_failed", "place": "file:layout.json", "op": "set_aside.prune",
+               "message": "An old set-aside copy of the file couldn't be removed.",
+               "data": {"error_kind": "PermissionDenied", "os_error": 5}},
+    "pass": {"pass": "app.upkeep_failed", "place": "file:layout.json", "op": "set_aside.prune",
+             "settled": true}
+  },
+  "app_thread_unstarted": {
+    "report": {"code": "app.worker_failed", "place": "process:lil-image", "op": "instance.claim",
+               "message": "The app couldn't tell who it runs as, so a second start can't reach it.",
+               "data": {"error_kind": "Other"}},
+    "pass": {"pass": "app.worker_failed", "place": "process:lil-image", "op": "instance.claim"}
+  },
+  "app_subscribe_refused": {
+    "report": {"code": "app.core_call_failed", "place": "process:lil-image",
+               "op": "topics.subscribe",
+               "message": "A panel's subscribe to the core's events failed.",
+               "data": {"topic": "job", "error": "params.invalid"}},
+    "pass": {"pass": "app.core_call_failed", "place": "process:lil-image",
+             "op": "topics.subscribe"}
+  },
+  "app_launch_lost": {
+    "report": {"code": "app.launch_failed", "place": "process:lil-image",
+               "op": "launch.restart_untaken",
+               "message": "A launch the window never took couldn't start again, so it was lost.",
+               "data": {"error_kind": "Other"}},
+    "pass": {"pass": "app.launch_failed", "place": "process:lil-image",
+             "op": "launch.restart_untaken"}
+  }
+}

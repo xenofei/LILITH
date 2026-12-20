@@ -81,8 +81,17 @@ impl cxx_qt::Initialize for qobject::SetupBridge {
                     });
                 }
             });
+        let at = crate::diagnostics::At::process("setup.check");
         if let Err(e) = looked {
             tracing::warn!(kind = ?e.kind(), "the setup's check didn't start");
+            crate::diagnostics::report(
+                &lil_protocol::codes::APP_WORKER_FAILED,
+                &at,
+                "The setup's check of the app's install didn't start.",
+                crate::diagnostics::io_data(&e),
+            );
+        } else {
+            crate::diagnostics::passed(&lil_protocol::codes::APP_WORKER_FAILED, &at);
         }
     }
 }

@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use lil_protocol::codes::APP_UPKEEP_FAILED;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -619,8 +620,22 @@ fn temporary_shaped(file: &str) -> bool {
     })
 }
 
-fn skipped(e: &io::Error) {
+/// The eviction's operation, for its reports and passes (Appendix M "App reports").
+pub fn evict_at() -> crate::diagnostics::At {
+    crate::diagnostics::At::process("exports.evict")
+}
+
+/// What the eviction couldn't remove: logged and reported (`app.upkeep_failed`), and counted in
+/// `skips`.
+fn skipped(e: &io::Error, skips: &mut usize) {
     tracing::warn!(kind = ?e.kind(), "an export wasn't removed");
+    crate::diagnostics::report(
+        &APP_UPKEEP_FAILED,
+        &evict_at(),
+        "An export copy the app no longer needs wasn't removed.",
+        crate::diagnostics::io_data(e),
+    );
+    *skips += 1;
 }
 
 /// Removes each entry of `root` whose folder's modified time is more than [`MAX_AGE`] before
@@ -629,7 +644,9 @@ fn skipped(e: &io::Error) {
 /// a day old (a younger one may be a copy under way) that isn't itself in use or handed out (a
 /// sealed file may be named like one). Anything in `root` that isn't an entry's
 /// shape (a folder named by 64 hex digits) is left alone, and no link is followed. What can't be
-/// removed is logged and passed over. It returns how many entries and temporary files it removed.
+/// removed is logged, reported (`app.upkeep_failed`, Appendix M "App reports") and passed over;
+/// an eviction that removes all it should passes. It returns how many entries and temporary files
+/// it removed.
 pub fn evict(root: &Path, now: SystemTime, in_use: &[PathBuf]) -> io::Result<usize> {
     let cache = cache();
     // Each file in use and its entry's folder (an entry's folder is a name in `root`, its files a
@@ -651,11 +668,12 @@ pub fn evict(root: &Path, now: SystemTime, in_use: &[PathBuf]) -> io::Result<usi
             .is_some_and(|a| a > age)
     };
     let mut removed = 0;
+    let mut skips = 0;
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
-                skipped(&e);
+                skipped(&e, &mut skips);
                 continue;
             }
         };
@@ -673,14 +691,14 @@ pub fn evict(root: &Path, now: SystemTime, in_use: &[PathBuf]) -> io::Result<usi
         if older(meta.modified(), MAX_AGE) && !busy.contains(&same_key(&folder)) {
             match std::fs::remove_dir_all(&folder) {
                 Ok(()) => removed += 1,
-                Err(e) => skipped(&e),
+                Err(e) => skipped(&e, &mut skips),
             }
             continue;
         }
         let files = match std::fs::read_dir(&folder) {
             Ok(files) => files,
             Err(e) => {
-                skipped(&e);
+                skipped(&e, &mut skips);
                 continue;
             }
         };
@@ -697,10 +715,13 @@ pub fn evict(root: &Path, now: SystemTime, in_use: &[PathBuf]) -> io::Result<usi
             {
                 match std::fs::remove_file(f.path()) {
                     Ok(()) => removed += 1,
-                    Err(e) => skipped(&e),
+                    Err(e) => skipped(&e, &mut skips),
                 }
             }
         }
+    }
+    if skips == 0 {
+        crate::diagnostics::passed(&APP_UPKEEP_FAILED, &evict_at());
     }
     Ok(removed)
 }

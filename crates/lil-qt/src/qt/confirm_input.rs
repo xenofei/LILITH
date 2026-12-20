@@ -559,8 +559,17 @@ fn pointer_sent() {
 
 fn pointer_guard(ok: bool) {
     GATE.with(|g| g.borrow_mut().guard_set(ok));
-    if !ok {
+    let at = crate::diagnostics::At::process("confirm.pointer_hook");
+    if ok {
+        crate::diagnostics::passed(&lil_protocol::codes::APP_WORKER_FAILED, &at);
+    } else {
         tracing::error!("the hook that sees sent mouse messages couldn't be set: Approve is off");
+        crate::diagnostics::report(
+            &lil_protocol::codes::APP_WORKER_FAILED,
+            &at,
+            "The hook that tells a real click from a sent one couldn't be set, so Approve is off.",
+            serde_json::json!({}),
+        );
     }
 }
 

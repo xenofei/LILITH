@@ -359,11 +359,14 @@ int main(int, char **)
     lil_qt::release_instance();
     // The core session ends now, not with the engine: while the exports finish, the core no longer
     // counts this app as running, so an agent's open_in gets the launch command, not a window
-    // that's gone.
+    // that's gone. Its end first gives the app's queued reports a short flush.
     if (core && !QMetaObject::invokeMethod(core, "endSession", Qt::DirectConnection))
         lilshim::logEvent(QStringLiteral("error"), {{"what", "endSession not invoked"}});
     // An export under way finishes, or at the limit stops and cleans up, before the process ends.
     lil_qt::wait_for_exports();
+    // What the app couldn't report before its session ended (the exports' own reports among it)
+    // waits in its local data for the next start.
+    lil_qt::save_unsent_reports();
     lilshim::logEvent(QStringLiteral("exit"), {{"code", rc}});
     return rc;
 }

@@ -101,7 +101,8 @@ impl PlaceComponent {
     }
 
     /// The component a place writes as `name` ([`PlaceComponent::as_str`]); `None` for a name
-    /// that isn't one (an app's report names its place's component as text).
+    /// that isn't one (an app's report names its place's component as text). An app reports
+    /// at a file it keeps (`file`) too, never at a cap or a Hardware alert.
     pub fn parse(name: &str) -> Option<PlaceComponent> {
         [
             PlaceComponent::Engine,
@@ -111,6 +112,7 @@ impl PlaceComponent {
             PlaceComponent::Qml,
             PlaceComponent::Qt,
             PlaceComponent::Check,
+            PlaceComponent::File,
         ]
         .into_iter()
         .find(|c| c.as_str() == name)

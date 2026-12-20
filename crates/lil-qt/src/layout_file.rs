@@ -19,6 +19,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use lil_platform::fs::RetryClass;
+use lil_protocol::codes::APP_UPKEEP_FAILED;
 use serde::{Deserialize, Serialize};
 
 /// The `layout` version this build writes. It reads this one and version 1.
@@ -404,8 +405,14 @@ fn set_aside_order(rest: &str) -> Option<(&str, u32)> {
 
 /// Removes `<name>`'s set-aside copies beyond the newest [`KEEP_SET_ASIDE`], counting `made`, which
 /// stays whatever its time says (the clock can have been set back). Only files named exactly as
-/// [`set_aside`] names them count or go. A copy that can't be removed stays, and the log says so.
+/// [`set_aside`] names them count or go. A copy that can't be removed stays, and the log says so
+/// and it is reported (`app.upkeep_failed` at `file:<name>`, Appendix M "App reports"). A pruning
+/// that removes all it should settles (a settled pass): the copy that stayed is gone, so nothing
+/// it failed on is left to fail again, as a clean pruning of a state database's old copies
+/// settles in the core. Prunings run only when a file is set aside, which may never happen
+/// again, so a plain pass could leave a claim waiting for good runs that never come.
 fn prune_set_aside(dir: &Path, name: &str, made: &Path) {
+    let at = crate::diagnostics::At::file("set_aside.prune", Path::new(name));
     let prefix = format!("{name}.bad-");
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -422,10 +429,21 @@ fn prune_set_aside(dir: &Path, name: &str, made: &Path) {
         .collect();
     copies.sort();
     let old = copies.len().saturating_sub(KEEP_SET_ASIDE - 1);
+    let mut kept = false;
     for (_, _, path) in copies.drain(..old) {
         if let Err(e) = std::fs::remove_file(&path) {
             tracing::warn!(error = %e, "an old set-aside copy couldn't be removed");
+            crate::diagnostics::report(
+                &APP_UPKEEP_FAILED,
+                &at,
+                "An old set-aside copy of the file couldn't be removed.",
+                crate::diagnostics::io_data(&e),
+            );
+            kept = true;
         }
+    }
+    if !kept {
+        crate::diagnostics::settled(&APP_UPKEEP_FAILED, &at);
     }
 }
 
@@ -854,5 +872,47 @@ mod tests {
                 "state.json.bad-20260101T000000Z",
             ]
         );
+    }
+
+    /// Appendix M "App reports" (QA-106): an old set-aside copy that can't be removed stays and
+    /// is reported once, `app.upkeep_failed` at the file's place in the pruning's operation; a
+    /// pruning that removes all it should settles.
+    #[test] // spec: QA-106, QA-118
+    fn a_set_aside_copy_that_stays_is_reported() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("layout.json");
+        let old = |n: usize| {
+            dir.path()
+                .join(format!("layout.json.bad-2020010{n}T000000Z"))
+        };
+        for n in 1..=KEEP_SET_ASIDE {
+            std::fs::write(old(n), b"{}").unwrap();
+        }
+        let stuck = old(1);
+        // Held open by another program that shares nothing, so it can't be removed.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&stuck)
+            .unwrap();
+        std::fs::write(&file, b"not a layout").unwrap();
+        let (moved, seen) =
+            crate::diagnostics::test_route::capture(|| set_aside(&file, "20260101T000000Z"));
+        drop(held);
+        moved.unwrap();
+        assert!(stuck.exists(), "the copy that couldn't go stays");
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        crate::diagnostics::test_route::assert_is_report_of(&seen[0], "app_set_aside_copy_stuck");
+
+        // Removable again: the next pruning takes it and settles.
+        std::fs::write(&file, b"not a layout").unwrap();
+        let (moved, seen) =
+            crate::diagnostics::test_route::capture(|| set_aside(&file, "20260102T000000Z"));
+        moved.unwrap();
+        assert!(!stuck.exists());
+        let (_, pass) = crate::diagnostics::test_route::app_report("app_set_aside_copy_stuck");
+        assert_eq!(pass["settled"], true, "{pass}");
+        assert_eq!(seen, [pass]);
     }
 }
