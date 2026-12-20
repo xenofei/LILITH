@@ -1,4 +1,5 @@
-// The words and small formats the Diagnostics cards and the Backups panel share.
+// The words and small formats the Diagnostics cards share, also used by the Libraries and Settings
+// panels and the first-start card.
 .pragma library
 
 // What every card says of a version or a figure it can't read: never an empty line.

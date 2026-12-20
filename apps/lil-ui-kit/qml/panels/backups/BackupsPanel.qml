@@ -387,10 +387,9 @@ Rectangle {
                     width: parent.width
                     visible: text !== ""
                     text: root.status ? Words.shown(root.core, root.status.line, 400)
-                          : statusRead.error ? Words.shown(root.core, statusRead.error.message || "", 400) : ""
+                          : statusRead.error ? Words.statusProblem(root.core, statusRead.error) : ""
                     textFormat: Text.PlainText
-                    color: !root.status || root.status.state === "warning" || root.status.state === "failed"
-                           || root.status.state === "none" ? Theme.warning : Theme.text
+                    color: Words.statusWarns(root.status) ? Theme.warning : Theme.text
                     font.pixelSize: Theme.fontSize
                     wrapMode: Text.Wrap
                     Accessible.role: Accessible.StaticText

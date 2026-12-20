@@ -854,6 +854,8 @@ codes["backup.busy"] = ["transient", "same_idempotency_key"]
 codes["backup.wrong_password"] = ["user_fixable", "after_resolve"]
 codes["backup.tool"] = ["external_down", "after_resolve"]
 codes["store.disk_full"] = ["user_fixable", "after_resolve"]
+// What a core without `backups.v1` answers for a backup tool.
+codes["tool.unknown"] = ["user_fixable", "after_resolve"]
 
 // One destination of `backup.status` (status.rs DestinationStatus): a drive's `pending_copies` 0,
 // `monthly_cost` null, `protection` "this PC"; `last_run` null until a run, `last_seen`/`last_ok`

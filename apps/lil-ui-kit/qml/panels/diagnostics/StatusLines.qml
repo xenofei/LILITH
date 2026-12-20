@@ -5,15 +5,15 @@
 //
 // The backup line is read each time the panel is shown and follows the `backups` topic while it is
 // (ToolRead): each `backup_changed` reads it again, and so does every hour while shown
-// (`backupRefreshMs`), so "Backed up <when>" and the 7-day warning move on in a panel left open. A
-// `none`, `warning` or `failed` state, and a read that failed, are in the warning tone, as in the
-// Backups panel. A read that failed says its error's message, or "The core didn't answer."
-// with none, and a core with no backup tools (`tool.unknown`: it doesn't share `backups.v1`) says
-// it is too old; a later failure leaves the last line read.
+// (`backupRefreshMs`), so "Backed up <when>" and the 7-day warning move on in a panel left open,
+// and every 5 s while a backup runs (`backupRunningRefreshMs`), since the topic says only when a
+// run's phase moves, not its percent. Its tone and the words of a failed read are the Backups
+// panel's (BackupWords.statusWarns, statusProblem); a later failure leaves the last line read.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
 import "DiagnosticsText.js" as Words
+import "../backups/BackupWords.js" as BackupWords
 
 LCard {
     id: root
@@ -23,6 +23,8 @@ LCard {
     property bool active: true
     // How often the backup line is read again while shown.
     property int backupRefreshMs: 3600000
+    // How often it is read again while a backup runs, for its percent.
+    property int backupRunningRefreshMs: 5000
     // desktop.get's settings, null until they are read.
     property var settings: null
     // Whether the panel has a shell to open Backups in.
@@ -52,23 +54,17 @@ LCard {
         onTriggered: root.backupRead.request()
     }
 
-    readonly property string backupText: {
-        if (backupRead.result)
-            return Words.shown(core, backupRead.result.line, 400)
-        const error = backupRead.error
-        if (!error)
-            return ""
-        if (error.code === "tool.unknown")
-            return "This LILITH core is too old for backups. Update LILITH."
-        return error.message ? Words.shown(core, error.message, 400) : "The core didn't answer."
+    readonly property Timer backupRunningRefresh: Timer {
+        interval: root.backupRunningRefreshMs
+        repeat: true
+        running: root.active && !!root.backupRead.result && root.backupRead.result.state === "running"
+        onTriggered: root.backupRead.request()
     }
 
-    readonly property bool backupWarns: {
-        if (!backupRead.result)
-            return true
-        const state = backupRead.result.state
-        return state === "none" || state === "warning" || state === "failed"
-    }
+    readonly property string backupText: backupRead.result ? Words.shown(core, backupRead.result.line, 400)
+                                         : backupRead.error ? BackupWords.statusProblem(core, backupRead.error) : ""
+
+    readonly property bool backupWarns: BackupWords.statusWarns(backupRead.result)
 
     readonly property string keepAwakeText: {
         if (!settings)
