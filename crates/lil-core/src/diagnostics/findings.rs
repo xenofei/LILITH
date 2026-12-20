@@ -18,11 +18,21 @@
 //!   until the time picked, then it is `ongoing` (`verifying` when it carries a claim): Diagnostics' snooze timer ends it then
 //!   ([`Findings::next_wake`]), and a read or a report that comes first ends it too; it is
 //!   counted while snoozed. `dismissed` is yours. Each change publishes one `finding_changed`, the finding's
-//!   first (to `new`, `was` null) included. `verifying` comes from the fix lifecycle (plan DF
-//!   Task 23), which fills `claim`. Its detector or check passing again makes an open finding
-//!   `verified_fixed`, with or without a claim (QA-114; [`Findings::pass`]), and sets
-//!   `verified_fixed_at`; a claim it carries stays, so a later occurrence says what it came
-//!   back after.
+//!   first (to `new`, `was` null) included.
+//! - **The fix lifecycle** (QA-114). A claim of its fix (`claim`: `{by, fix?, fix_run?, build?,
+//!   at, good_runs?}`) makes an open finding `verifying` ([`Findings::claim`]): by a fix button
+//!   that changed something (`button`, with the fix and its run), by you ("Mark as fixed", `you`) or by a
+//!   build whose commits say `Fixes: F-<id>`, committed after its newest occurrence (`build`,
+//!   with the build; [`Findings::claim_build`]).
+//!   Its detector or check passing again makes an open finding `verified_fixed`, with or without
+//!   a claim ([`Findings::pass`]), and sets `verified_fixed_at`; a claim it carries stays, so a
+//!   later occurrence says what it came back after. A finding no detector or check can test is
+//!   verified by [`GOOD_RUNS`] good runs of the operation that failed, counted only while it
+//!   carries a claim, so only in builds that hold the fix ([`Findings::good_run`];
+//!   `good_runs` in the claim, so they count across core starts). Nothing is verified by time
+//!   alone. An occurrence while it carries a claim makes it `came_back` after that fix or
+//!   build. Undoing the fix run that claimed it takes the claim back, whatever its state
+//!   ([`Findings::withdraw`]).
 //! - **The list** (`diagnostics.findings`) holds the findings not yet aged out (every open one,
 //!   and a closed one whose last occurrence is within the store's 90 days), those that need you
 //!   first, then by code and place. It is cut at [`MAX_LISTED`], which keeps its answer far
@@ -53,6 +63,9 @@ pub const OCCURRENCE_WINDOW: Duration = Duration::from_millis(100);
 pub const MAX_LISTED: usize = 1000;
 /// The most occurrence rows `diagnostics.finding` shows: the newest.
 pub const MAX_SHOWN_OCCURRENCES: usize = 100;
+/// The good runs that verify a claimed finding no detector or check can test (Appendix M
+/// "Values").
+pub const GOOD_RUNS: u64 = 5;
 
 /// The whole SHA-256, in lower-case hex, of `code`, a line feed and `place`: the store's key.
 pub fn finding_key(code: &str, place: &Place) -> String {
@@ -174,8 +187,8 @@ pub struct Listed {
 }
 
 /// `diagnostics.finding`'s answer: the finding and its newest [`MAX_SHOWN_OCCURRENCES`]
-/// occurrence rows, oldest first. Its environment records, "what changed" and fix runs come
-/// with the tasks that record them.
+/// occurrence rows, oldest first, and its fix runs. Its environment records and "what changed"
+/// come with the tasks that record them.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct Detail {
     pub finding: Finding,
@@ -183,6 +196,9 @@ pub struct Detail {
     /// How many older occurrence rows were left out; none when not there.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub left_out: u64,
+    /// Its fix runs, oldest first; none when not there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fix_runs: Vec<super::fixes::FixRun>,
 }
 
 #[expect(
@@ -228,7 +244,7 @@ pub(crate) struct Effects {
 pub enum Refused {
     /// No finding has this id.
     Unknown(String),
-    /// The finding is closed: only an open one can be snoozed.
+    /// The finding is closed: only an open one can be snoozed or claimed.
     Closed(String),
     /// A snooze's end (Unix ms) that is not in the future.
     NotFuture(i64),
@@ -367,6 +383,29 @@ impl Entry {
         };
         due && self.set(to, fx)
     }
+
+    /// It carries `claim` now and is `verifying` (module docs).
+    fn claimed(&mut self, claim: Value, fx: &mut Effects) {
+        self.claim = Some(claim);
+        self.set(State::Verifying, fx);
+        fx.rows.push(self.row());
+    }
+
+    /// The good runs counted against its claim.
+    fn good_runs(&self) -> u64 {
+        self.claim
+            .as_ref()
+            .and_then(|c| c.get("good_runs"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    }
+
+    /// It is `verified_fixed` as of `now_ms`.
+    fn verified(&mut self, now_ms: i64, fx: &mut Effects) {
+        self.set(State::VerifiedFixed, fx);
+        self.verified_fixed_at_ms = Some(now_ms);
+        self.window = None;
+    }
 }
 
 /// A `finding_changed` event.
@@ -502,14 +541,138 @@ impl Findings {
         now_ms: i64,
         fx: &mut Effects,
     ) -> Option<Finding> {
-        let entry = self.by_key.get_mut(&finding_key(code, place))?;
+        self.pass_key(&finding_key(code, place), now_ms, fx)
+    }
+
+    /// [`Findings::pass`] of the finding of store key `key`.
+    pub fn pass_key(&mut self, key: &str, now_ms: i64, fx: &mut Effects) -> Option<Finding> {
+        let entry = self.by_key.get_mut(key)?;
         entry.wake(now_ms, fx);
         if !entry.state.is_open() {
             return None;
         }
-        entry.set(State::VerifiedFixed, fx);
-        entry.verified_fixed_at_ms = Some(now_ms);
-        entry.window = None;
+        entry.verified(now_ms, fx);
+        fx.rows.push(entry.row());
+        Some(entry.view())
+    }
+
+    /// The operation that failed as `code` at `place` ran at `now_ms` without failing (module
+    /// docs): a good run of a finding that carries a claim, which is `verified_fixed` at its
+    /// [`GOOD_RUNS`]th. `None`, with nothing changed, when it has no open finding there with a
+    /// claim: a run before a claim doesn't count.
+    pub fn good_run(
+        &mut self,
+        code: &str,
+        place: &Place,
+        now_ms: i64,
+        fx: &mut Effects,
+    ) -> Option<Finding> {
+        let entry = self.by_key.get_mut(&finding_key(code, place))?;
+        // No claim, no count: it is left as it is, nothing written or published.
+        entry.claim.as_ref()?;
+        entry.wake(now_ms, fx);
+        if !entry.state.is_open() {
+            return None;
+        }
+        let runs = entry.good_runs() + 1;
+        entry.claim.as_mut()?["good_runs"] = Value::from(runs);
+        if runs >= GOOD_RUNS {
+            entry.verified(now_ms, fx);
+        }
+        fx.rows.push(entry.row());
+        Some(entry.view())
+    }
+
+    /// The finding of store key `key`, if there is one.
+    pub fn by_key(&self, key: &str) -> Option<Finding> {
+        self.by_key.get(key).map(Entry::view)
+    }
+
+    /// A claim of the fix of the finding of store key `key` (module docs): open, it is
+    /// `verifying`, carrying `claim`. `None`, with nothing changed, when there is no such
+    /// finding or it is closed.
+    pub fn claim_key(&mut self, key: &str, claim: &Value, fx: &mut Effects) -> Option<Finding> {
+        let entry = self.by_key.get_mut(key)?;
+        if !entry.state.is_open() {
+            return None;
+        }
+        entry.claimed(claim.clone(), fx);
+        Some(entry.view())
+    }
+
+    /// `diagnostics.mark_fixed`, and any claim of `ids` (module docs): each becomes `verifying`,
+    /// carrying `claim`; refused, with nothing changed, when one is no finding's id or closed.
+    pub fn claim(
+        &mut self,
+        ids: &[String],
+        claim: &Value,
+        fx: &mut Effects,
+    ) -> Result<Vec<Finding>, Refused> {
+        let entries = self.with_ids(ids)?;
+        if let Some(closed) = entries.iter().find(|e| !e.state.is_open()) {
+            return Err(Refused::Closed(closed.id.clone()));
+        }
+        Ok(entries
+            .into_iter()
+            .map(|e| {
+                e.claimed(claim.clone(), fx);
+                e.view()
+            })
+            .collect())
+    }
+
+    /// The claims of build `build` at `now_ms` (Appendix M "Claims from commits"): `claims`
+    /// pairs a finding id with the committer time (Unix ms) of the newest commit that names it.
+    /// Each open finding with one of those ids (both, should two share it) that carries no claim
+    /// and whose newest occurrence is older than that commit is claimed by the build: a fix
+    /// committed after the problem last happened. One that happened again after the commit is
+    /// not claimed by it again; a later commit naming it claims it. An id no finding has is left
+    /// alone: the finding may never have happened on this PC. `build` is for display only.
+    pub fn claim_build(
+        &mut self,
+        claims: &[(String, i64)],
+        build: &str,
+        now_ms: i64,
+        fx: &mut Effects,
+    ) -> Vec<Finding> {
+        let claim = json!({"by": "build", "build": build, "at": format_ts(now_ms)});
+        let mut entries: Vec<&mut Entry> = self
+            .by_key
+            .values_mut()
+            .filter(|e| {
+                e.state.is_open()
+                    && e.claim.is_none()
+                    && claims
+                        .iter()
+                        .any(|(id, commit_ms)| *id == e.id && *commit_ms > e.last_at_ms)
+            })
+            .collect();
+        entries.sort_by(|a, b| a.key.cmp(&b.key));
+        entries
+            .into_iter()
+            .map(|e| {
+                e.claimed(claim.clone(), fx);
+                e.view()
+            })
+            .collect()
+    }
+
+    /// Fix run `run` was undone: the claim it made of the finding of store key `key` is taken
+    /// back, whatever the finding's state now; `verifying` on it, the finding is `ongoing`
+    /// again. A claim another run or you made stays.
+    pub fn withdraw(&mut self, key: &str, run: &str, fx: &mut Effects) -> Option<Finding> {
+        let entry = self.by_key.get_mut(key)?;
+        let its = entry
+            .claim
+            .as_ref()
+            .is_some_and(|c| c.get("fix_run").and_then(Value::as_str) == Some(run));
+        if !its {
+            return None;
+        }
+        entry.claim = None;
+        if entry.state == State::Verifying {
+            entry.set(State::Ongoing, fx);
+        }
         fx.rows.push(entry.row());
         Some(entry.view())
     }
@@ -662,6 +825,32 @@ mod tests {
             "571a9d9ccce880deed9a98406a40a0af55c83611e711d897b3378a59c5f80b20"
         );
         assert_eq!(finding_id("store.disk_full", &place), "F-571a9d");
+    }
+
+    /// QA-114: a good run counts only against a claim: a snoozed finding with none, its snooze
+    /// over, is left as it is, nothing written or published.
+    #[test] // spec: QA-114
+    fn a_good_run_without_a_claim_changes_nothing() {
+        let place = Place::new(Component::Process, "lil-core");
+        let code = "cap.reservations_held";
+        let mut findings = Findings::load(Vec::new());
+        let mut fx = Effects::default();
+        let keep = || Kept {
+            message: "held".into(),
+            data: None,
+            span: None,
+        };
+        findings.occur(code, &place, 1_000, Duration::ZERO, keep, &mut fx);
+        let id = finding_id(code, &place);
+        findings.snooze(&id, 2_000, 1_000, &mut fx).unwrap();
+        let mut fx = Effects::default();
+        assert!(findings.good_run(code, &place, 3_000, &mut fx).is_none());
+        assert!(
+            fx.rows.is_empty() && fx.events.is_empty(),
+            "{:?}",
+            fx.events
+        );
+        assert_eq!(findings.of(code, &place).unwrap().state, State::Snoozed);
     }
 
     /// QA-114: its detector or check passing verifies an open finding, with or without a claim;

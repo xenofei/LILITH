@@ -1,0 +1,1017 @@
+//! Fixes and the fix lifecycle (QA-003, QA-112, QA-114; PDF-R11, PDF-R12; Appendix M "Fixes",
+//! "Claims from commits").
+//!
+//! - **The registry** ([`Fixes`]): one [`Fix`] `{id, label, asks, undo, run}` for each
+//!   [`FixId`], in Appendix M's order. A code's diagnostics metadata (`codes_meta`) lists its
+//!   fixes, the first being the default button; `diagnostics.fix {finding, fix}` runs one of
+//!   the finding's own. What a fix does is its [`FixWork`]. A fix whose work is another plan
+//!   task's (`remove_stale_lock`, plan DF Task 28; `orphan_put_back` and `orphan_trash`, Task
+//!   29) is registered with [`NotBuilt`]: it refuses with `diagnostics.fix_failed`, saying so,
+//!   before anything is asked or changed. That task replaces its work in [`registry`].
+//! - **Asking** (QA-112): a fix that deletes, can't be undone, installs something or touches
+//!   the agents' rules has `asks`. `diagnostics.fix` then creates a confirmation through the
+//!   existing flow (`confirm`; `ConfirmWindow.qml`), as `core/drain` does: a suite-scope
+//!   confirmation of the tool `diagnostics.fix` whose arguments name the finding, the fix and
+//!   what it will do (`will`, with its cost: `restart_core` names what it interrupts), and
+//!   answers `{pending_confirmation}`. The fix runs on your approval itself, not on a retry;
+//!   a deny, an expiry or a cancel runs nothing. One confirmation per finding and fix is
+//!   pending at a time, with the text of its first ask (`will` is left out of its hash). A
+//!   non-interactive caller, or a core no one can answer, gets `confirm.unavailable`, checked
+//!   before who may run an offer. An agent's call of one of `workspace.doctor`'s four offers is
+//!   `caller.not_allowed`, as `workspace.doctor` refuses an agent's offers
+//!   ([`offers_allowed`]).
+//! - **A fix run** ([`FixRun`]) `{id, finding, fix, at, result, undo?}` is kept in the store's
+//!   `fix_runs` and published once as `fix_ran`, and again when undone. A fix that changed
+//!   something and is `done` claims its finding by the button (`{by: "button", fix, fix_run,
+//!   at}`),
+//!   which makes it `verifying` ([`super::findings`]); one that changes nothing
+//!   (`run_check_again`, `show_job`: [`Undo::Nothing`]) claims nothing. A fix whose own check
+//!   passed after it (an offer) then verifies the finding, so a later occurrence still says it
+//!   came back after that fix. A run that failed is `diagnostics.fix_failed` for its call.
+//!   While a fix runs for a finding, the same fix for it again is `params.invalid`.
+//! - **Undo** (`diagnostics.undo {fix_run}`): only a `done` run of an [`Undo::Undoable`] fix,
+//!   while its finding is kept; the run becomes `undone`, and the claim it made is taken back,
+//!   whatever the finding's state now (a claim another run or you made stays). A second undo
+//!   of a run while one is in flight is `params.invalid`.
+//! - **Claims from commits:** `build.rs` records the `Fixes: F-<id>` ids of the build's
+//!   commits, each with its newest commit's time, as `LIL_FIX_CLAIMS` ([`build_claims`]); at
+//!   start the server hands them to [`Diagnostics::claim_from_build`], which claims a finding
+//!   only when that commit is newer than its newest occurrence.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use futures_util::future::BoxFuture;
+use lil_platform::IdSource;
+use lil_protocol::codes_meta::{self, FixId};
+use lil_protocol::commit_trailers::is_finding_id;
+use lil_protocol::{
+    CallerKind, CodeSpec, Cover, ErrorBody, NO_WORKSPACE, PendingConfirmation, args_hash, codes,
+};
+use schemars::JsonSchema;
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::store::{FixRunRow, Row, ms};
+use super::{DIAGNOSTICS_TOPIC, Diagnostics, Finding, Place, Refused, lock};
+use crate::confirm::{ConfState, Confirm, ConfirmRequest};
+use crate::session::Session;
+use crate::telemetry::{format_ts, parse_ts};
+use crate::tools::{DoctorOffer, offers_allowed};
+
+/// The finding ids this build's commits claim, as `build.rs` records them (`LIL_FIX_CLAIMS`:
+/// `F-<id>@<unix seconds>`, the committer time of the newest commit naming it, comma-separated;
+/// empty with no git).
+pub const LIL_FIX_CLAIMS: &str = env!("LIL_FIX_CLAIMS");
+
+/// The claims of [`LIL_FIX_CLAIMS`].
+pub fn build_claims() -> Vec<(String, i64)> {
+    claims_of(LIL_FIX_CLAIMS)
+}
+
+/// The claims of a list shaped as [`LIL_FIX_CLAIMS`]: each finding id with its commit's time in
+/// Unix ms; an entry that isn't `F-<id>@<seconds>` is skipped.
+pub fn claims_of(list: &str) -> Vec<(String, i64)> {
+    list.split(',')
+        .filter_map(|entry| {
+            let (id, secs) = entry.trim().split_once('@')?;
+            let secs: i64 = secs.parse().ok()?;
+            is_finding_id(id).then(|| (id.to_string(), secs.saturating_mul(1000)))
+        })
+        .collect()
+}
+
+/// Whether a fix's run can be undone (Appendix M's "Undo" column).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Undo {
+    /// It can't be undone, so it asks first (QA-112).
+    None,
+    /// It changes nothing: there is nothing to undo, and it claims nothing.
+    Nothing,
+    /// `diagnostics.undo` undoes its run.
+    Undoable,
+}
+
+/// What a fix's work gives when it is done.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Ran {
+    /// What its undo needs (an [`Undo::Undoable`] fix's).
+    pub undo: Option<Value>,
+    /// Its own check passed after it: the finding is verified fixed.
+    pub verified: bool,
+}
+
+/// What a fix does (module docs).
+pub trait FixWork: Send + Sync {
+    /// The plan task that builds it, while it is not built yet: `diagnostics.fix` then refuses
+    /// it, saying so, and nothing is asked or changed.
+    fn not_built(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// What running it costs, which its confirmation names after its label.
+    fn cost(&self) -> Option<String> {
+        None
+    }
+
+    /// Does it for `finding`, as `caller`'s; `Err` says why it failed.
+    fn run<'a>(
+        &'a self,
+        d: &'a Diagnostics,
+        finding: &'a Finding,
+        caller: &'a CallerKind,
+    ) -> BoxFuture<'a, Result<Ran, String>>;
+
+    /// Undoes a run that gave `undo`; only an [`Undo::Undoable`] fix's is asked.
+    fn undo<'a>(&'a self, _undo: Option<&'a Value>) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Err("it can't be undone".to_string()) })
+    }
+}
+
+/// One fix of the registry (Appendix M "Fixes").
+#[derive(Clone)]
+pub struct Fix {
+    pub id: FixId,
+    /// Its button's label.
+    pub label: &'static str,
+    /// It asks you first (QA-112).
+    pub asks: bool,
+    pub undo: Undo,
+    pub run: Arc<dyn FixWork>,
+}
+
+impl std::fmt::Debug for Fix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fix")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("asks", &self.asks)
+            .field("undo", &self.undo)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Restarting the core (`restart_core`), which the server provides.
+pub trait CoreRestart: Send + Sync {
+    /// What a restart now would interrupt, in plain words (QA-009, APP-034).
+    fn interrupts(&self) -> String;
+    /// Restarts the core: it drains and stops, and the next app connection starts a new one.
+    fn restart(&self);
+}
+
+/// A fix another plan task builds (module docs).
+#[derive(Debug, Clone, Copy)]
+pub struct NotBuilt(pub &'static str);
+
+impl FixWork for NotBuilt {
+    fn not_built(&self) -> Option<&'static str> {
+        Some(self.0)
+    }
+
+    fn run<'a>(
+        &'a self,
+        _d: &'a Diagnostics,
+        _finding: &'a Finding,
+        _caller: &'a CallerKind,
+    ) -> BoxFuture<'a, Result<Ran, String>> {
+        Box::pin(async move { Err(format!("it is not built yet ({})", self.0)) })
+    }
+}
+
+/// `restart_core`: it names its cost first, then drains the core.
+struct RestartCore(Arc<dyn CoreRestart>);
+
+impl FixWork for RestartCore {
+    fn cost(&self) -> Option<String> {
+        Some(format!(
+            "What the core is running is interrupted and not run again: {}.",
+            self.0.interrupts()
+        ))
+    }
+
+    fn run<'a>(
+        &'a self,
+        _d: &'a Diagnostics,
+        _finding: &'a Finding,
+        _caller: &'a CallerKind,
+    ) -> BoxFuture<'a, Result<Ran, String>> {
+        Box::pin(async move {
+            self.0.restart();
+            Ok(Ran::default())
+        })
+    }
+}
+
+/// `run_check_again`: the finding's check (`check:<id>`) runs now; its result opens or
+/// verifies the finding as any run does.
+struct RunCheckAgain;
+
+impl FixWork for RunCheckAgain {
+    fn run<'a>(
+        &'a self,
+        d: &'a Diagnostics,
+        finding: &'a Finding,
+        _caller: &'a CallerKind,
+    ) -> BoxFuture<'a, Result<Ran, String>> {
+        Box::pin(async move {
+            let id = finding
+                .place
+                .strip_prefix("check:")
+                .ok_or_else(|| format!("{} is no diagnostics check's finding", finding.id))?;
+            d.run_check(id)
+                .await
+                .ok_or_else(|| format!("Diagnostics has no check {id}"))?;
+            Ok(Ran::default())
+        })
+    }
+}
+
+/// `show_job`: the app shows the job its finding names; the core does nothing.
+struct ShowJob;
+
+impl FixWork for ShowJob {
+    fn run<'a>(
+        &'a self,
+        _d: &'a Diagnostics,
+        _finding: &'a Finding,
+        _caller: &'a CallerKind,
+    ) -> BoxFuture<'a, Result<Ran, String>> {
+        Box::pin(async { Ok(Ran::default()) })
+    }
+}
+
+/// One of `workspace.doctor`'s offers, in the default workspace: done when the check it fixes
+/// is then `ok` or `fixed`.
+struct Offer(DoctorOffer);
+
+impl FixWork for Offer {
+    fn run<'a>(
+        &'a self,
+        d: &'a Diagnostics,
+        _finding: &'a Finding,
+        caller: &'a CallerKind,
+    ) -> BoxFuture<'a, Result<Ran, String>> {
+        Box::pin(async move {
+            let doctor = d
+                .doctor()
+                .ok_or("this core runs no workspace checks")?
+                .clone();
+            let check = doctor.offer(self.0, caller).await;
+            match check.state.as_str() {
+                "ok" | "fixed" => Ok(Ran {
+                    undo: None,
+                    verified: true,
+                }),
+                _ => Err(check.detail),
+            }
+        })
+    }
+}
+
+/// Whether `id` is one of `workspace.doctor`'s offers.
+const fn is_offer(id: FixId) -> bool {
+    matches!(
+        id,
+        FixId::LfsBaseline | FixId::PreCommit | FixId::LegacyNames | FixId::ClaudeRules
+    )
+}
+
+/// Every fix (Appendix M "Fixes"), in [`FixId::ALL`]'s order, restarting the core through
+/// `restart`. A later task that builds a fix changes its row here.
+pub fn registry(restart: Arc<dyn CoreRestart>) -> Vec<Fix> {
+    FixId::ALL
+        .iter()
+        .map(|&id| {
+            let (label, asks, undo, run): (_, _, _, Arc<dyn FixWork>) = match id {
+                FixId::RemoveStaleLock => (
+                    "Remove the stale lock",
+                    true,
+                    Undo::None,
+                    Arc::new(NotBuilt("plan DF Task 28")),
+                ),
+                FixId::OrphanPutBack => (
+                    "Put the orphan back",
+                    false,
+                    Undo::Undoable,
+                    Arc::new(NotBuilt("plan DF Task 29")),
+                ),
+                FixId::OrphanTrash => (
+                    "Move the orphan to the trash",
+                    true,
+                    Undo::Undoable,
+                    Arc::new(NotBuilt("plan DF Task 29")),
+                ),
+                FixId::RestartCore => (
+                    "Restart the core",
+                    true,
+                    Undo::None,
+                    Arc::new(RestartCore(restart.clone())),
+                ),
+                FixId::RunCheckAgain => (
+                    "Run the check again",
+                    false,
+                    Undo::Nothing,
+                    Arc::new(RunCheckAgain),
+                ),
+                FixId::ShowJob => ("Show the job", false, Undo::Nothing, Arc::new(ShowJob)),
+                FixId::LfsBaseline => (
+                    "Add the LFS baseline",
+                    true,
+                    Undo::None,
+                    Arc::new(Offer(DoctorOffer::LfsBaseline)),
+                ),
+                FixId::PreCommit => (
+                    "Install the pre-commit size guard",
+                    true,
+                    Undo::None,
+                    Arc::new(Offer(DoctorOffer::PreCommit)),
+                ),
+                FixId::LegacyNames => (
+                    "Rename the names from before the rename",
+                    true,
+                    Undo::None,
+                    Arc::new(Offer(DoctorOffer::LegacyNames)),
+                ),
+                FixId::ClaudeRules => (
+                    "Add the Claude Code rules",
+                    true,
+                    Undo::None,
+                    Arc::new(Offer(DoctorOffer::ClaudeRules)),
+                ),
+            };
+            Fix {
+                id,
+                label,
+                asks,
+                undo,
+                run,
+            }
+        })
+        .collect()
+}
+
+/// The fixes a [`Diagnostics`] runs, and what they ask through (module docs).
+pub struct Fixes {
+    list: Vec<Fix>,
+    confirm: Weak<Confirm>,
+    ids: Arc<dyn IdSource>,
+}
+
+impl Fixes {
+    /// The [`registry`], asking through `confirm` (held weakly: the confirmations outlive no
+    /// core), naming its runs with `ids` (`fr_<16 hex>`).
+    pub fn new(
+        confirm: &Arc<Confirm>,
+        ids: Arc<dyn IdSource>,
+        restart: Arc<dyn CoreRestart>,
+    ) -> Fixes {
+        Fixes {
+            list: registry(restart),
+            confirm: Arc::downgrade(confirm),
+            ids,
+        }
+    }
+
+    /// The same, with fix `id` doing `work`.
+    #[must_use]
+    pub fn with_work(mut self, id: FixId, work: Arc<dyn FixWork>) -> Fixes {
+        for fix in self.list.iter_mut().filter(|f| f.id == id) {
+            fix.run = work.clone();
+        }
+        self
+    }
+
+    /// Every fix, in Appendix M's order.
+    pub fn list(&self) -> &[Fix] {
+        &self.list
+    }
+
+    /// The fix whose id is `id`.
+    pub fn get(&self, id: &str) -> Option<&Fix> {
+        self.list.iter().find(|f| f.id.id() == id)
+    }
+}
+
+/// A fix run's result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FixResult {
+    Done,
+    Failed,
+    Undone,
+}
+
+impl FixResult {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            FixResult::Done => "done",
+            FixResult::Failed => "failed",
+            FixResult::Undone => "undone",
+        }
+    }
+
+    fn parse(s: &str) -> FixResult {
+        match s {
+            "done" => FixResult::Done,
+            "undone" => FixResult::Undone,
+            _ => FixResult::Failed,
+        }
+    }
+}
+
+/// A fix run (Appendix M "Fixes"), times RFC 3339 UTC.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct FixRun {
+    /// `fr_<16 hex>`.
+    pub id: String,
+    /// Its finding's id.
+    pub finding: String,
+    /// The fix's id.
+    pub fix: String,
+    pub at: String,
+    pub result: FixResult,
+    /// What its undo needs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<Value>,
+}
+
+/// `diagnostics.fix`'s answer: the fix run, or the confirmation a fix that asks waits for.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FixAnswer {
+    Ran(FixRun),
+    Asked {
+        pending_confirmation: PendingConfirmation,
+    },
+}
+
+/// A fix run with its finding's store key.
+#[derive(Debug, Clone)]
+struct Recorded {
+    key: String,
+    run: FixRun,
+}
+
+impl Recorded {
+    fn load(row: FixRunRow) -> Recorded {
+        Recorded {
+            run: FixRun {
+                id: row.id,
+                finding: format!("F-{}", row.finding.get(..6).unwrap_or_default()),
+                fix: row.fix,
+                at: format_ts(row.at_ms),
+                result: FixResult::parse(&row.result),
+                undo: row.undo.and_then(|u| serde_json::from_str(&u).ok()),
+            },
+            key: row.finding,
+        }
+    }
+
+    fn row(&self) -> Row {
+        Row::FixRun(FixRunRow {
+            id: self.run.id.clone(),
+            finding: self.key.clone(),
+            fix: self.run.fix.clone(),
+            at_ms: parse_ts(&self.run.at).unwrap_or(0),
+            result: self.run.result.as_str().to_string(),
+            undo: self.run.undo.as_ref().map(Value::to_string),
+        })
+    }
+}
+
+/// The fixes of a [`Diagnostics`]: set once by the server, the runs kept, the work in flight
+/// and the confirmations a fix waits on.
+pub(super) struct FixBook {
+    set: OnceLock<Fixes>,
+    runs: Mutex<Runs>,
+    waiting: Mutex<HashSet<String>>,
+}
+
+/// The fix runs kept, and the work in flight: `fix:<finding key>|<fix>` while a fix runs,
+/// `undo:<run id>` while a run is undone. Under one lock, so checking a run and marking it in
+/// flight are one step.
+struct Runs {
+    list: Vec<Recorded>,
+    in_flight: HashSet<String>,
+}
+
+impl FixBook {
+    /// The runs `rows` keep.
+    pub(super) fn new(rows: Vec<FixRunRow>) -> FixBook {
+        FixBook {
+            set: OnceLock::new(),
+            runs: Mutex::new(Runs {
+                list: rows.into_iter().map(Recorded::load).collect(),
+                in_flight: HashSet::new(),
+            }),
+            waiting: Mutex::new(HashSet::new()),
+        }
+    }
+}
+
+/// Work in flight, marked in [`Runs::in_flight`] until it is dropped.
+struct InFlight<'a> {
+    book: &'a FixBook,
+    key: String,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        lock(&self.book.runs).in_flight.remove(&self.key);
+    }
+}
+
+impl FixBook {
+    /// Marks `key` in flight; `None` when it is already.
+    fn begin(&self, key: String) -> Option<InFlight<'_>> {
+        lock(&self.runs)
+            .in_flight
+            .insert(key.clone())
+            .then_some(InFlight { book: self, key })
+    }
+}
+
+impl Diagnostics {
+    /// Sets the fixes it runs (the server's [`Fixes::new`]), once; a second call is ignored.
+    pub fn set_fixes(&self, fixes: Fixes) {
+        let set = self.fixes.set.set(fixes).is_ok();
+        debug_assert!(set, "Diagnostics::set_fixes called twice");
+    }
+
+    /// `diagnostics.fix`: runs fix `fix` of the finding `finding` for `session` (module docs).
+    ///
+    /// # Errors
+    /// `diagnostics.finding_unknown`; `params.invalid` for a fix that isn't the finding's or a
+    /// closed finding; `caller.not_allowed` for an agent's offer; `diagnostics.fix_failed` for a
+    /// fix not built yet or one that ran and failed; `confirm.unavailable` and
+    /// `state.unavailable` for a fix that asks.
+    pub async fn fix(
+        self: &Arc<Self>,
+        finding: &str,
+        fix: &str,
+        session: &Session,
+        trace_id: &str,
+    ) -> Result<FixAnswer, ErrorBody> {
+        let error = |code: &CodeSpec, message: String| ErrorBody::new(code, message, trace_id);
+        let (found, key) = self
+            .change(|f, _, _| f.get(finding))
+            .ok_or_else(|| unknown(finding, trace_id))?;
+        let fixes = self.fixes.set.get().ok_or_else(|| {
+            error(
+                &codes::DIAGNOSTICS_FIX_FAILED,
+                "This core runs no fixes; nothing was changed.".to_string(),
+            )
+        })?;
+        let its = codes_meta::meta(&found.code).map_or(&[][..], |m| m.fixes);
+        let Some(chosen) = fixes.get(fix).filter(|f| its.contains(&f.id)) else {
+            let names: Vec<&str> = its.iter().map(|f| f.id()).collect();
+            return Err(error(
+                &codes::PARAMS_INVALID,
+                format!(
+                    "{fix} is no fix of finding {} ({}); its fixes: {}",
+                    found.id,
+                    found.code,
+                    if names.is_empty() {
+                        "none".to_string()
+                    } else {
+                        names.join(", ")
+                    }
+                ),
+            ));
+        };
+        if let Some(task) = chosen.run.not_built() {
+            return Err(error(
+                &codes::DIAGNOSTICS_FIX_FAILED,
+                format!(
+                    "\"{}\" is not built yet ({task}); nothing was asked or changed. Follow the \
+                     steps on the finding's page instead.",
+                    chosen.label
+                ),
+            ));
+        }
+        if !found.state.is_open() {
+            return Err(error(
+                &codes::PARAMS_INVALID,
+                format!(
+                    "finding {} is closed (verified fixed or dismissed); only an open one is fixed",
+                    found.id
+                ),
+            ));
+        }
+        if chosen.asks && session.non_interactive {
+            return Err(unavailable(chosen, trace_id));
+        }
+        if is_offer(chosen.id) && !offers_allowed(session) {
+            return Err(error(
+                &codes::CALLER_NOT_ALLOWED,
+                format!(
+                    "\"{}\" runs only for you, from the app or lil in a terminal, as \
+                     workspace.doctor's offers do; this session can't run it. Nothing was changed.",
+                    chosen.label
+                ),
+            ));
+        }
+        if !chosen.asks {
+            let Some(_running) = self.fixes.begin(running(&key, chosen)) else {
+                return Err(error(
+                    &codes::PARAMS_INVALID,
+                    format!(
+                        "\"{}\" is already running for finding {}; wait for it to end",
+                        chosen.label, found.id
+                    ),
+                ));
+            };
+            return match self.run_fix(chosen, &key, &found, &session.caller).await {
+                Ok(run) => Ok(FixAnswer::Ran(run)),
+                Err((run, why)) => Err(failed(chosen, &run, &why, trace_id)),
+            };
+        }
+        self.ask(fixes, chosen, &key, &found, session, trace_id)
+            .await
+            .map(|pending_confirmation| FixAnswer::Asked {
+                pending_confirmation,
+            })
+    }
+
+    /// The confirmation fix `fix` of `finding` (store key `key`) waits for, and a waiter that
+    /// runs it on your approval (module docs).
+    async fn ask(
+        self: &Arc<Self>,
+        fixes: &Fixes,
+        fix: &Fix,
+        key: &str,
+        finding: &Finding,
+        session: &Session,
+        trace_id: &str,
+    ) -> Result<PendingConfirmation, ErrorBody> {
+        let unavailable = || unavailable(fix, trace_id);
+        let confirm = fixes.confirm.upgrade().ok_or_else(unavailable)?;
+        if session.non_interactive || !confirm.answerable().await {
+            return Err(unavailable());
+        }
+        let mut will = format!(
+            "{} for finding {} ({} at {}).",
+            fix.label, finding.id, finding.code, finding.place
+        );
+        if let Some(cost) = fix.run.cost() {
+            will = format!("{will} {cost}");
+        }
+        // The hash leaves `will` out: its cost is read live (what a restart interrupts), and
+        // the same finding and fix give the same confirmation while it waits, its first text.
+        let hashed = json!({"finding": finding.id, "fix": fix.id.id()});
+        let arguments = json!({"finding": finding.id, "fix": fix.id.id(), "will": will});
+        let request = ConfirmRequest {
+            scope: format!("{}|{NO_WORKSPACE}", session.caller),
+            idem_key: format!("diagnostics.fix|{key}|{}", fix.id.id()),
+            tool: "diagnostics.fix".to_string(),
+            args_hash: args_hash(&hashed),
+            arguments,
+            caller_kind: session.caller.to_string(),
+            session_id: session.id.clone(),
+            project: None,
+            covers: vec![Cover::Confirm],
+            cap: None,
+            files: None,
+            facts: None,
+            facts_sha256: None,
+        };
+        let pending = confirm.request(request).await.map_err(|e| {
+            ErrorBody::new(
+                &codes::STATE_UNAVAILABLE,
+                format!(
+                    "The core's state database is not available, so the fix can't be confirmed; \
+                     try again ({e})."
+                ),
+                trace_id,
+            )
+        })?;
+        let id = pending.confirmation_id.clone();
+        if lock(&self.fixes.waiting).insert(id.clone()) {
+            let (weak, key, fix_id) = (Arc::downgrade(self), key.to_string(), fix.id);
+            let caller = session.caller.clone();
+            tokio::spawn(async move {
+                let answer = confirm.wait_end(&id).await;
+                let Some(d) = weak.upgrade() else {
+                    return;
+                };
+                lock(&d.fixes.waiting).remove(&id);
+                if answer != Some(ConfState::Approved) {
+                    return;
+                }
+                let fix = d.fixes.set.get().and_then(|f| f.get(fix_id.id())).cloned();
+                let finding = d.change(|f, _, _| f.by_key(&key));
+                match (fix, finding) {
+                    (Some(fix), Some(finding)) if finding.state.is_open() => {
+                        match d.fixes.begin(running(&key, &fix)) {
+                            Some(_running) => {
+                                let _ = d.run_fix(&fix, &key, &finding, &caller).await;
+                            }
+                            None => tracing::info!(
+                                confirmation = %id,
+                                "an approved fix is already running; it didn't run twice"
+                            ),
+                        }
+                    }
+                    _ => tracing::info!(
+                        confirmation = %id,
+                        "an approved fix's finding is closed or gone; the fix didn't run"
+                    ),
+                }
+            });
+        }
+        Ok(pending)
+    }
+
+    /// Runs `fix` for `finding` (store key `key`) and records the run; a `done` run of a fix
+    /// that changes something claims the finding, and verifies it when its own check passed.
+    /// `Err` holds the failed run and why. The caller holds its [`running`] mark.
+    async fn run_fix(
+        &self,
+        fix: &Fix,
+        key: &str,
+        finding: &Finding,
+        caller: &CallerKind,
+    ) -> Result<FixRun, (FixRun, String)> {
+        let outcome = fix.run.run(self, finding, caller).await;
+        let at_ms = ms(self.clock.utc_now());
+        let id = match self.fixes.set.get() {
+            Some(fixes) => fixes.ids.id("fr"),
+            None => format!("fr_{at_ms:016x}"),
+        };
+        let mut run = FixRun {
+            id,
+            finding: finding.id.clone(),
+            fix: fix.id.id().to_string(),
+            at: format_ts(at_ms),
+            result: FixResult::Failed,
+            undo: None,
+        };
+        let ran = match outcome {
+            Ok(ran) => ran,
+            Err(why) => {
+                self.keep_run(key, &run);
+                return Err((run, why));
+            }
+        };
+        run.result = FixResult::Done;
+        run.undo = ran.undo;
+        self.keep_run(key, &run);
+        if fix.undo != Undo::Nothing {
+            let claim =
+                json!({"by": "button", "fix": fix.id.id(), "fix_run": run.id, "at": run.at});
+            self.change(|f, now_ms, fx| {
+                f.claim_key(key, &claim, fx);
+                if ran.verified {
+                    f.pass_key(key, now_ms, fx);
+                }
+            });
+        }
+        Ok(run)
+    }
+
+    /// Keeps `run` of the finding of store key `key` (a new one, or an undo of a kept one) and
+    /// publishes its `fix_ran`.
+    fn keep_run(&self, key: &str, run: &FixRun) {
+        let recorded = Recorded {
+            key: key.to_string(),
+            run: run.clone(),
+        };
+        {
+            let mut runs = lock(&self.fixes.runs);
+            match runs.list.iter_mut().find(|r| r.run.id == run.id) {
+                Some(kept) => *kept = recorded.clone(),
+                None => runs.list.push(recorded.clone()),
+            }
+        }
+        self.store.write(vec![recorded.row()]);
+        self.events.publish(
+            DIAGNOSTICS_TOPIC,
+            json!({
+                "kind": "fix_ran",
+                "fix_run": run.id,
+                "finding": run.finding,
+                "fix": run.fix,
+                "result": run.result.as_str(),
+            }),
+        );
+    }
+
+    /// `diagnostics.undo`: undoes fix run `id` (module docs).
+    ///
+    /// # Errors
+    /// `diagnostics.finding_unknown` for a run, or its finding, that Diagnostics doesn't hold;
+    /// `params.invalid` for a run that isn't `done` or a fix that can't be undone;
+    /// `diagnostics.fix_failed` when the undo failed.
+    pub async fn undo(&self, id: &str, trace_id: &str) -> Result<FixRun, ErrorBody> {
+        let error = |code: &CodeSpec, message: String| ErrorBody::new(code, message, trace_id);
+        let recorded = lock(&self.fixes.runs)
+            .list
+            .iter()
+            .find(|r| r.run.id == id)
+            .cloned()
+            .ok_or_else(|| {
+                error(
+                    &codes::DIAGNOSTICS_FINDING_UNKNOWN,
+                    format!("Diagnostics holds no fix run {id}"),
+                )
+            })?;
+        let fix = self
+            .fixes
+            .set
+            .get()
+            .and_then(|f| f.get(&recorded.run.fix))
+            .cloned()
+            .ok_or_else(|| {
+                error(
+                    &codes::DIAGNOSTICS_FIX_FAILED,
+                    format!(
+                        "This core runs no fix {}; nothing was changed.",
+                        recorded.run.fix
+                    ),
+                )
+            })?;
+        match fix.undo {
+            Undo::None => {
+                return Err(error(
+                    &codes::PARAMS_INVALID,
+                    format!("\"{}\" can't be undone", fix.label),
+                ));
+            }
+            Undo::Nothing => {
+                return Err(error(
+                    &codes::PARAMS_INVALID,
+                    format!(
+                        "\"{}\" changed nothing: there is nothing to undo",
+                        fix.label
+                    ),
+                ));
+            }
+            Undo::Undoable => {}
+        }
+        // One step under the runs' lock: the run is still done, and no undo of it is in flight.
+        let _undoing = {
+            let mut runs = lock(&self.fixes.runs);
+            let now = runs
+                .list
+                .iter()
+                .find(|r| r.run.id == id)
+                .map_or(FixResult::Failed, |r| r.run.result);
+            if now != FixResult::Done {
+                return Err(error(
+                    &codes::PARAMS_INVALID,
+                    format!(
+                        "fix run {id} is {}; only a done one can be undone",
+                        now.as_str()
+                    ),
+                ));
+            }
+            let mark = format!("undo:{id}");
+            if !runs.in_flight.insert(mark.clone()) {
+                return Err(error(
+                    &codes::PARAMS_INVALID,
+                    format!("fix run {id} is being undone already; wait for it to end"),
+                ));
+            }
+            InFlight {
+                book: &self.fixes,
+                key: mark,
+            }
+        };
+        if self.change(|f, _, _| f.by_key(&recorded.key)).is_none() {
+            return Err(unknown(&recorded.run.finding, trace_id));
+        }
+        fix.run
+            .undo(recorded.run.undo.as_ref())
+            .await
+            .map_err(|why| {
+                error(
+                    &codes::DIAGNOSTICS_FIX_FAILED,
+                    format!("Undoing fix run {id} (\"{}\") failed: {why}", fix.label),
+                )
+            })?;
+        let mut run = recorded.run;
+        run.result = FixResult::Undone;
+        self.keep_run(&recorded.key, &run);
+        self.change(|f, _, fx| f.withdraw(&recorded.key, &run.id, fx));
+        Ok(run)
+    }
+
+    /// `diagnostics.mark_fixed`: you claim the fix of finding `id` ("Mark as fixed"); it is
+    /// `verifying`. Refused when it is no finding's id or the finding is closed.
+    pub fn mark_fixed(&self, id: &str) -> Result<Vec<Finding>, Refused> {
+        self.change(|f, now_ms, fx| {
+            let claim = json!({"by": "you", "at": format_ts(now_ms)});
+            f.claim(&[id.to_string()], &claim, fx)
+        })
+    }
+
+    /// The claims of build `build` (Appendix M "Claims from commits"): `claims` pairs finding
+    /// ids with their newest commit's time (Unix ms); each open, unclaimed finding they name
+    /// whose newest occurrence is older is claimed by the build
+    /// ([`super::findings::Findings::claim_build`]). The server calls it at start with
+    /// [`build_claims`].
+    pub fn claim_from_build(&self, claims: &[(String, i64)], build: &str) -> Vec<Finding> {
+        self.change(|f, now_ms, fx| f.claim_build(claims, build, now_ms, fx))
+    }
+
+    /// The operation that failed as `code` at `place` ran without failing: a good run of a
+    /// claimed finding no detector or check can test, which [`super::GOOD_RUNS`] of verify
+    /// (QA-114). `None` when it has no open claimed finding there.
+    pub fn good_run(&self, code: &CodeSpec, place: &Place) -> Option<Finding> {
+        self.change(|f, now_ms, fx| f.good_run(code.code, place, now_ms, fx))
+    }
+
+    /// The fix runs of the finding of store key `key`, oldest first.
+    pub(super) fn fix_runs_of(&self, key: &str) -> Vec<FixRun> {
+        lock(&self.fixes.runs)
+            .list
+            .iter()
+            .filter(|r| r.key == key)
+            .map(|r| r.run.clone())
+            .collect()
+    }
+}
+
+/// `diagnostics.finding_unknown` for finding `id`.
+fn unknown(id: &str, trace_id: &str) -> ErrorBody {
+    ErrorBody::new(
+        &codes::DIAGNOSTICS_FINDING_UNKNOWN,
+        format!("Diagnostics holds no finding {id}"),
+        trace_id,
+    )
+}
+
+/// The mark of fix `fix` running for the finding of store key `key`.
+fn running(key: &str, fix: &Fix) -> String {
+    format!("fix:{key}|{}", fix.id.id())
+}
+
+/// `confirm.unavailable` for `fix`, which asks, when no one can be asked.
+fn unavailable(fix: &Fix, trace_id: &str) -> ErrorBody {
+    ErrorBody::new(
+        &codes::CONFIRM_UNAVAILABLE,
+        format!(
+            "\"{}\" needs your confirmation, and this session has no way to ask you. Run it \
+             from the LILITH app. Nothing was changed.",
+            fix.label
+        ),
+        trace_id,
+    )
+}
+
+/// `diagnostics.fix_failed` for `run` of `fix`, which failed because of `why`.
+fn failed(fix: &Fix, run: &FixRun, why: &str, trace_id: &str) -> ErrorBody {
+    ErrorBody::new(
+        &codes::DIAGNOSTICS_FIX_FAILED,
+        format!(
+            "\"{}\" failed (fix run {}): {why}. It changed nothing more; follow the steps on the \
+             finding's page.",
+            fix.label, run.id
+        ),
+        trace_id,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoRestart;
+    impl CoreRestart for NoRestart {
+        fn interrupts(&self) -> String {
+            String::new()
+        }
+        fn restart(&self) {}
+    }
+
+    /// QA-112: every fix that can't be undone, or deletes, asks first; a fix that changes
+    /// nothing never asks; the registry holds every fix id once, in Appendix M's order.
+    #[test] // spec: QA-112
+    fn the_registry_holds_every_fix_and_what_cant_be_undone_asks() {
+        let list = registry(Arc::new(NoRestart));
+        let ids: Vec<FixId> = list.iter().map(|f| f.id).collect();
+        assert_eq!(ids, FixId::ALL);
+        for fix in &list {
+            if fix.undo == Undo::None
+                || matches!(fix.id, FixId::RemoveStaleLock | FixId::OrphanTrash)
+            {
+                assert!(fix.asks, "{fix:?} asks first");
+            }
+            if fix.undo == Undo::Nothing {
+                assert!(!fix.asks, "{fix:?} changes nothing");
+            }
+        }
+    }
+
+    #[test] // spec: QA-114
+    fn a_claims_list_keeps_finding_ids_only() {
+        assert_eq!(
+            claims_of("F-0a1b2c@5,nope, F-ABCDEF@1,F-123456@2,F-654321"),
+            [
+                ("F-0a1b2c".to_string(), 5_000),
+                ("F-123456".to_string(), 2_000)
+            ]
+        );
+        assert!(claims_of("").is_empty());
+    }
+}

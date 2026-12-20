@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CheckInfo, DEFAULT_RECENT, DIAGNOSTICS_MODULE, Diagnostics, ErrorGroup, Finding,
+    CheckInfo, DEFAULT_RECENT, DIAGNOSTICS_MODULE, Diagnostics, ErrorGroup, Finding, FixAnswer,
     MAX_EVENT_PAGE, MAX_RECENT, Refused, State,
 };
 use crate::jobs::JobId;
@@ -91,9 +91,44 @@ const CHECK_RUN_DESCRIPTION: &str = "Runs one diagnostics check by its id now an
     check:<id>, as does an info of a check whose code doesn't need you; a pass verifies the \
     check's open finding. The finding it opened or verified is returned with it.";
 
+const FIX_DESCRIPTION: &str = "Runs one of a finding's fixes (its code's fixes, the first \
+    being the default button): `finding` is its id (F- and 6 hex digits), `fix` a fix id such as \
+    run_check_again, show_job or restart_core. A fix that changes nothing runs at once. A fix \
+    that deletes, can't be undone, installs something or touches the agents' rules asks you \
+    first: the answer is then {pending_confirmation}, and the fix runs once you approve it in the \
+    LILITH app. Otherwise it returns the fix run {id, finding, fix, at, result: done, failed or \
+    undone, undo?}. A fix that changed something and is done marks the finding verifying until \
+    its check passes again. workspace.doctor's offers (lfs_baseline, pre_commit, legacy_names, \
+    claude_rules) are refused for an agent. A fix that ran and failed is diagnostics.fix_failed.";
+
+const UNDO_DESCRIPTION: &str = "Undoes a fix run (fr_ and 16 hex digits) that is done, of a fix \
+    that can be undone, while its finding is kept. Returns the run, now undone; the finding is \
+    no longer claimed fixed by it.";
+
+const MARK_FIXED_DESCRIPTION: &str = "Marks a finding as fixed (Mark as fixed): its fix is \
+    claimed by you and it is verifying until its check passes again or, for a problem no check \
+    can test, what failed runs 5 times without it. It is never verified by time alone; if it \
+    happens again it comes back. Returns it. A closed finding is params.invalid.";
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NoArgs {}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct FixArgs {
+    /// A finding's id: `F-` and 6 hex digits.
+    finding: String,
+    /// One of the finding's fixes, by its id (`run_check_again`, `restart_core`, ...).
+    fix: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct UndoArgs {
+    /// A fix run's id: `fr_` and 16 hex digits.
+    fix_run: String,
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -172,7 +207,8 @@ fn refused(r: &Refused, trace_id: &str) -> ErrorBody {
         Refused::Closed(id) => ErrorBody::new(
             &codes::PARAMS_INVALID,
             format!(
-                "finding {id} is closed (verified fixed or dismissed); only an open one can be snoozed"
+                "finding {id} is closed (verified fixed or dismissed); only an open one can be \
+                 snoozed or marked as fixed"
             ),
             trace_id.to_string(),
         ),
@@ -216,6 +252,7 @@ struct BundleArgs {
 pub fn register_diagnostics_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
     register_findings_tools(reg, diagnostics);
     register_check_tools(reg, diagnostics);
+    register_fix_tools(reg, diagnostics);
     let d = diagnostics.clone();
     reg.register(typed_tool(
         "diagnostics.recent",
@@ -368,6 +405,69 @@ fn register_check_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
                 })?;
                 let summary = format!("{}: {}", ran.check.state.as_str(), ran.check.detail);
                 Ok((ran, summary))
+            })
+        },
+    ));
+}
+
+/// `diagnostics.fix`, `.undo` and `.mark_fixed` (the fix lifecycle, [`super::fixes`]).
+fn register_fix_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
+    let d = diagnostics.clone();
+    reg.register(typed_tool(
+        "diagnostics.fix",
+        FIX_DESCRIPTION,
+        EffectClass::Write,
+        DIAGNOSTICS_MODULE,
+        move |ctx, args: FixArgs| {
+            let d = d.clone();
+            Box::pin(async move {
+                let answer = d
+                    .fix(&args.finding, &args.fix, &ctx.session, &ctx.trace_id)
+                    .await?;
+                let summary = match &answer {
+                    FixAnswer::Ran(run) => {
+                        format!("{} {}: {}", run.fix, run.id, run.result.as_str())
+                    }
+                    FixAnswer::Asked {
+                        pending_confirmation,
+                    } => format!(
+                        "{} waits for your confirmation {}",
+                        args.fix, pending_confirmation.confirmation_id
+                    ),
+                };
+                Ok((answer, summary))
+            })
+        },
+    ));
+    let d = diagnostics.clone();
+    reg.register(typed_tool(
+        "diagnostics.undo",
+        UNDO_DESCRIPTION,
+        EffectClass::Write,
+        DIAGNOSTICS_MODULE,
+        move |ctx, args: UndoArgs| {
+            let d = d.clone();
+            Box::pin(async move {
+                let run = d.undo(&args.fix_run, &ctx.trace_id).await?;
+                let summary = format!("{} {}: undone", run.fix, run.id);
+                Ok((run, summary))
+            })
+        },
+    ));
+    let d = diagnostics.clone();
+    reg.register(typed_tool(
+        "diagnostics.mark_fixed",
+        MARK_FIXED_DESCRIPTION,
+        EffectClass::Write,
+        DIAGNOSTICS_MODULE,
+        move |ctx, args: IdArgs| {
+            let d = d.clone();
+            Box::pin(async move {
+                let findings = d
+                    .mark_fixed(&args.id)
+                    .map_err(|r| refused(&r, &ctx.trace_id))?;
+                let summary = changed_summary("marked as fixed", &findings);
+                Ok((Changed { findings }, summary))
             })
         },
     ));

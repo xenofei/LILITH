@@ -9,7 +9,8 @@
 //! line `Fixes: F-<6 lowercase hex digits>`. `Fixture ...` is not a fix. Merge commits (more
 //! than one parent) are skipped.
 //!
-//! **Trailer lines** ([`message_trailers`]): the four keys `Fixes`, `Regression-test`,
+//! **Trailer lines** ([`message_trailers`], `lil_protocol::commit_trailers`, the reading the
+//! build's claims share): the four keys `Fixes`, `Regression-test`,
 //! `Detector` and `No-detector` are read from every line of the commit message's body shaped
 //! `<Key>: <value>` (the key at the line's start, in any letter case), wherever it stands, not
 //! only from git's trailer block (the last paragraph): agents' commits end with a
@@ -43,6 +44,8 @@
 
 use super::guard::escape_controls;
 use anyhow::{Context, Result, bail};
+use lil_protocol::commit_trailers::is_finding_id;
+pub use lil_protocol::commit_trailers::message_trailers;
 use lil_protocol::diagnostics_ids::DETECTORS;
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -93,27 +96,6 @@ pub fn is_bug_fix(subject: &str, trailers: &[(String, String)]) -> bool {
     matches!(first, "fix" | "fixes" | "fixed")
         || conventional
         || values(trailers, "Fixes").any(is_finding_id)
-}
-
-/// `F-` and 6 lowercase hex digits (QA-113).
-fn is_finding_id(v: &str) -> bool {
-    v.strip_prefix("F-")
-        .is_some_and(|h| h.len() == 6 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-}
-
-/// The keys read from a commit message ([`message_trailers`]).
-const KEYS: [&str; 4] = ["Fixes", "Regression-test", "Detector", "No-detector"];
-
-/// Every line of `body` shaped `<Key>: <value>` for one of [`KEYS`] (the key at the line's
-/// start, in any letter case), anywhere in it: `(key as in KEYS, value trimmed)`.
-pub fn message_trailers(body: &str) -> Vec<(String, String)> {
-    body.lines()
-        .filter_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            let key = KEYS.iter().find(|k| k.eq_ignore_ascii_case(key))?;
-            Some((key.to_string(), value.trim().to_string()))
-        })
-        .collect()
 }
 
 /// The values of the trailers named `key` (in any letter case).

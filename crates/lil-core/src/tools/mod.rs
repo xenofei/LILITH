@@ -38,7 +38,8 @@ pub use collection_tools::register_collection_tools;
 pub use desktop_tools::register_desktop_tools;
 pub use dispatcher::{Dispatcher, ErrorSink, Redispatch};
 pub use doctor_tools::{
-    DoctorArgs, DoctorCheck, DoctorChecks, DoctorResults, DoctorResultsSlot, register_doctor_tools,
+    DoctorArgs, DoctorCheck, DoctorChecks, DoctorOffer, DoctorResults, DoctorResultsSlot,
+    offers_allowed, register_doctor_tools,
 };
 pub use job_tools::{JOB_RETRY, register_job_tools};
 pub use note_tools::register_note_tools;

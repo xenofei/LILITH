@@ -58,14 +58,14 @@ reason = "not an event: the kind of the alert object inside a telemetry alert ev
 #   (`crates/lil-core/tests/failure_modes.toml`) forces.
 # Every code has an explanation page, so `explanations.toml` has no row. Every code is defined in
 # `codes.rs`, and a file has one row per check, so its row names plan DF, whose Tasks 10 to 30
-# make 39 of its codes; the other 6 come with later plans. Its reason names every code it lets
+# make 36 of its codes; the other 6 come with later plans. Its reason names every code it lets
 # through with its task or plan, and the test holds the reason to exactly those codes: a task that
 # adds a test making a code lowers the count and takes the code out of the reason.
 
 [[allow]]
 check = "error-catalogue"
 file = "crates/lil-protocol/src/codes.rs"
-count = 45
+count = 42
 plan = "plan DF"
 reason = '''
 codes no test makes yet, each named by the task or plan that first returns it:
@@ -82,9 +82,6 @@ plan DF Task 15: telemetry.memory_only, log.capped, engine.exited, disk.filling,
 plan DF Task 16: ui.frozen;
 plan DF Task 17: ui.qt_warning;
 plan DF Task 18: diagnostics.heartbeat_missed;
-plan DF Task 23: diagnostics.fix_failed;
-plan DF Task 28: git.lock_stale;
-plan DF Task 29: store.orphan;
 plan DF Task 30: core.not_answering;
 plan 6a: model.missing;
 plan 6b: provider.spend_limit, provider.content_refused;

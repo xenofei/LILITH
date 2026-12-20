@@ -15,6 +15,9 @@
 //! | `diagnostics.checks` | read | `{}` | `{checks: [CheckInfo]}` |
 //! | `diagnostics.check_run` | write | `{id}` | [`CheckRan`] |
 //! | `diagnostics.events` | read | `{before?, topics?, limit}` (1–1,000) | [`EventHistory`] |
+//! | `diagnostics.fix` | write | `{finding, fix}` | [`FixAnswer`] |
+//! | `diagnostics.undo` | write | `{fix_run}` | [`FixRun`] |
+//! | `diagnostics.mark_fixed` | write | `{id}` | `{findings: [Finding]}` |
 //!
 //! [`tools`] registers them.
 //!
@@ -34,6 +37,11 @@
 //!   `suite.toml` (for the redaction) only when it opens an occurrence row, at most once per
 //!   100 ms per finding, and before it takes the findings' lock. A detector or check that
 //!   passes again verifies its open finding ([`findings::Findings::pass`], QA-114).
+//! - **Fixes** ([`fixes`], QA-003, QA-112, QA-114; PDF-R11, PDF-R12): a finding's fixes as
+//!   buttons (`diagnostics.fix`, `diagnostics.undo`), asking first through the confirmations
+//!   when they must; the claims of a fix ("Mark as fixed", a fix button, a build's
+//!   `Fixes: F-<id>` commits) that make a finding `verifying` until its detector or check
+//!   passes, or [`GOOD_RUNS`] good runs of what failed, verify it.
 //! - **The checks** ([`checks`], QA-108, PDF-R10): the named diagnostics checks, run on request
 //!   (`diagnostics.check_run`) and by themselves at start and when the core is quiet; each
 //!   failing one opens its finding at `check:<id>`, and the same check passing verifies it.
@@ -73,6 +81,7 @@
 pub mod bundle;
 pub mod checks;
 pub mod findings;
+pub mod fixes;
 pub mod place;
 pub mod recent;
 pub mod store;
@@ -95,10 +104,13 @@ pub use checks::{
     Check, CheckInfo, CheckRan, CheckResult, CheckRun, CheckSources, CheckState, Runs, Severity,
 };
 pub use findings::{
-    Detail, Finding, Listed, MAX_LISTED, MAX_SHOWN_OCCURRENCES, OCCURRENCE_WINDOW, Occurrence,
-    Refused, State, finding_id, finding_key,
+    Detail, Finding, GOOD_RUNS, Listed, MAX_LISTED, MAX_SHOWN_OCCURRENCES, OCCURRENCE_WINDOW,
+    Occurrence, Refused, State, finding_id, finding_key,
 };
 use findings::{Effects, Findings, Kept};
+pub use fixes::{
+    CoreRestart, Fix, FixAnswer, FixResult, FixRun, FixWork, Fixes, NotBuilt, Ran, Undo,
+};
 pub use place::{Component, Place};
 use recent::STORED_MESSAGE_CHARS;
 pub use recent::{
@@ -197,6 +209,8 @@ pub struct Diagnostics {
     timer: Arc<Timer>,
     /// The checks, their last runs and their one-at-a-time lock ([`checks`]).
     checks: checks::CheckBook,
+    /// The fixes, their runs and the confirmations they wait on ([`fixes`]).
+    fixes: fixes::FixBook,
 }
 
 impl Drop for Diagnostics {
@@ -291,6 +305,7 @@ impl Diagnostics {
     ) -> Arc<Diagnostics> {
         let findings = Mutex::new(Findings::load(store.findings()));
         let checks = checks::CheckBook::new(store.heartbeats());
+        let fixes = fixes::FixBook::new(store.fix_runs());
         let diagnostics = Arc::new(Diagnostics {
             env,
             clock,
@@ -302,6 +317,7 @@ impl Diagnostics {
             findings,
             timer: Arc::new(Timer::default()),
             checks,
+            fixes,
         });
         {
             let weak = Arc::downgrade(&diagnostics);
@@ -528,7 +544,8 @@ impl Diagnostics {
         self.change(|f, now_ms, _| f.list(state, needs_you, now_ms))
     }
 
-    /// `diagnostics.finding`: the finding `id` with its newest occurrence rows; `None` for no
+    /// `diagnostics.finding`: the finding `id` with its newest occurrence rows and its fix
+    /// runs; `None` for no
     /// such finding. It waits for the store's writer: on the runtime, call it with
     /// `spawn_blocking`.
     pub fn finding(&self, id: &str) -> Option<Detail> {
@@ -540,6 +557,7 @@ impl Diagnostics {
             finding,
             occurrences: rows.into_iter().map(Occurrence::of).collect(),
             left_out: all.saturating_sub(shown),
+            fix_runs: self.fix_runs_of(&key),
         })
     }
 

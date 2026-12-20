@@ -115,6 +115,7 @@ use super::workspace_tools::{
 use crate::events::PlacedSink;
 use crate::index::FileState;
 use crate::projects::active::STATE_JSON;
+use crate::session::Session;
 use crate::store::versions::SNAPSHOT;
 use crate::store::write::Expect;
 use crate::store::{
@@ -344,25 +345,74 @@ impl DoctorChecks {
     /// false}` does: it changes nothing. `skipped` when there is no default workspace, it
     /// can't be opened, or `id` is no doctor check.
     pub async fn run(&self, id: &str) -> DoctorCheck {
-        let Some(ws) = self.hub.default_ref() else {
-            return DoctorCheck::new(id, SKIPPED, "no default workspace; skipped");
-        };
-        let open = match self.hub.open(&ws).await {
+        let open = match self.default_open(id).await {
             Ok(open) => open,
-            Err(e) => {
-                return DoctorCheck::new(
-                    id,
-                    SKIPPED,
-                    format!(
-                        "the default workspace can't be opened: {}; skipped",
-                        e.message
-                    ),
-                );
-            }
+            Err(skipped) => return skipped,
         };
         named_check(&self.doctor, &open, id)
             .await
             .unwrap_or_else(|| DoctorCheck::new(id, SKIPPED, "no such doctor check; skipped"))
+    }
+
+    /// Runs `offer` in the default workspace, written as `caller`'s, as `workspace.doctor {fix:
+    /// false, offers: [offer]}` does (a Diagnostics fix, QA-112): the result of the check it
+    /// fixes ([`DoctorOffer::check`]). `skipped` when there is no default workspace or it can't
+    /// be opened. Who may run an offer is the caller's to check ([`offers_allowed`]).
+    pub async fn offer(&self, offer: DoctorOffer, caller: &CallerKind) -> DoctorCheck {
+        let id = offer.check();
+        let open = match self.default_open(id).await {
+            Ok(open) => open,
+            Err(skipped) => return skipped,
+        };
+        let (d, store) = (&self.doctor, &open.store);
+        match offer {
+            DoctorOffer::LfsBaseline => lfs_check(store, true).await,
+            DoctorOffer::PreCommit => pre_commit_check(d, store, true).await,
+            DoctorOffer::ClaudeRules => {
+                let tools = d.tools.get().map_or(&[][..], Vec::as_slice);
+                claude_rules_check(store, tools, true).await
+            }
+            DoctorOffer::LegacyNames => match legacy_group(&open, true, Writer::of(caller)).await {
+                Err(names) => names,
+                Ok(checks) => checks
+                    .into_iter()
+                    .find(|c| c.id == id)
+                    .unwrap_or_else(|| DoctorCheck::new(id, OK, "nothing to rename")),
+            },
+        }
+    }
+
+    /// The default workspace, open; else check `id`'s `skipped` result saying why.
+    async fn default_open(&self, id: &str) -> Result<Arc<OpenWorkspace>, DoctorCheck> {
+        let Some(ws) = self.hub.default_ref() else {
+            return Err(DoctorCheck::new(
+                id,
+                SKIPPED,
+                "no default workspace; skipped",
+            ));
+        };
+        self.hub.open(&ws).await.map_err(|e| {
+            DoctorCheck::new(
+                id,
+                SKIPPED,
+                format!(
+                    "the default workspace can't be opened: {}; skipped",
+                    e.message
+                ),
+            )
+        })
+    }
+}
+
+impl DoctorOffer {
+    /// The check the offer fixes.
+    pub const fn check(self) -> &'static str {
+        match self {
+            DoctorOffer::LegacyNames => "legacy.names",
+            DoctorOffer::ClaudeRules => "claude.rules",
+            DoctorOffer::LfsBaseline => "lfs.baseline",
+            DoctorOffer::PreCommit => "git.pre_commit",
+        }
     }
 }
 
@@ -510,13 +560,18 @@ async fn file_entries(store: &Store, id: &str, pass: &Pass) -> DoctorCheck {
     lines_check(store, file, id, lines, pass.fix, pass.who).await
 }
 
-/// An offer runs only for the person: from `lil` (whose `lil doctor` asks first) or the app, in
-/// an interactive session. An agent's call (`mcp`, `assistant`) or a non-interactive session
-/// is `caller.not_allowed`, and nothing runs.
-fn refuse_offers(ctx: &CallCtx) -> Result<(), ErrorBody> {
-    let session = &ctx.session;
+/// Whether `session` may run an offer: only the person's, from `lil` (whose `lil doctor` asks
+/// first) or the app, in an interactive session; never an agent's (`mcp`, `assistant`). A
+/// Diagnostics fix that is an offer follows the same rule (QA-112).
+pub fn offers_allowed(session: &Session) -> bool {
     let person = matches!(session.caller, CallerKind::Cli | CallerKind::Ui(_));
-    if person && !session.non_interactive {
+    person && !session.non_interactive
+}
+
+/// An offer runs only for the person ([`offers_allowed`]). An agent's call or a
+/// non-interactive session is `caller.not_allowed`, and nothing runs.
+fn refuse_offers(ctx: &CallCtx) -> Result<(), ErrorBody> {
+    if offers_allowed(&ctx.session) {
         return Ok(());
     }
     Err(ErrorBody::new(

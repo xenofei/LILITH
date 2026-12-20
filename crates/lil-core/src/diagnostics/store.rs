@@ -305,6 +305,23 @@ pub struct HeartbeatRow {
     pub interval_s: u64,
 }
 
+/// A fix run (the `fix_runs` table, QA-112), written whole: an undo replaces its row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixRunRow {
+    /// `fr_<16 hex>`.
+    pub id: String,
+    /// Its finding's `key`.
+    pub finding: String,
+    /// The fix's id.
+    pub fix: String,
+    /// When it ran, in ms since the Unix epoch.
+    pub at_ms: i64,
+    /// `done`, `failed` or `undone`.
+    pub result: String,
+    /// What its undo needs, as JSON.
+    pub undo: Option<String>,
+}
+
 /// A row for [`Store::write`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
@@ -314,6 +331,7 @@ pub enum Row {
     Occurrence(OccurrenceRow),
     Repeats(RepeatsRow),
     Heartbeat(HeartbeatRow),
+    FixRun(FixRunRow),
 }
 
 /// What the writer is asked to do, in order.
@@ -779,6 +797,31 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<_>>>()
             })
             .unwrap_or_default()
+    }
+
+    /// Every fix run committed, oldest first.
+    pub(crate) fn fix_runs(&self) -> Vec<FixRunRow> {
+        let guard = self.shared.conn();
+        let Some(conn) = guard.as_ref() else {
+            return Vec::new();
+        };
+        conn.prepare_cached(
+            "SELECT id, finding, fix, at, result, undo FROM fix_runs ORDER BY at, id",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| {
+                Ok(FixRunRow {
+                    id: r.get(0)?,
+                    finding: r.get(1)?,
+                    fix: r.get(2)?,
+                    at_ms: r.get(3)?,
+                    result: r.get(4)?,
+                    undo: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap_or_default()
     }
 
     /// The newest `n` occurrence rows committed of the finding whose key is `key`, oldest
@@ -1280,6 +1323,13 @@ fn insert(conn: &mut Connection, rows: &[Row]) -> rusqlite::Result<()> {
                     r.last_run_ms,
                     i64::try_from(r.interval_s).unwrap_or(i64::MAX)
                 ])?;
+            }
+            Row::FixRun(r) => {
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO fix_runs (id, finding, fix, at, result, undo) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?
+                .execute(params![r.id, r.finding, r.fix, r.at_ms, r.result, r.undo])?;
             }
         }
     }

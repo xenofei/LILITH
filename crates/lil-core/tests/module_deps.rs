@@ -538,6 +538,9 @@ fn module_dependencies_are_acyclic_and_store_depends_on_no_consumer() {
         .collect();
     assert_eq!(users, ["server"], "{users:?} use diagnostics");
     assert!(graph["diagnostics"].contains("tools"), "{graph:?}");
+    // A fix that asks (QA-112) asks through the confirmations (`confirm`), as `core/drain`
+    // does, and runs on your answer; `confirm` names no `diagnostics` item, so this is no cycle.
+    assert!(graph["diagnostics"].contains("confirm"), "{graph:?}");
     // The reporting route (QA-106) lives on the event bus, which names no other module of the
     // crate, so the store, the state databases and the transport, which sit below most
     // modules, may report through it without a cycle and without naming `diagnostics`.

@@ -383,6 +383,12 @@ impl Diagnostics {
         })
     }
 
+    /// The doctor's named checks, once the checks are set with them (a fix runs an offer
+    /// through them).
+    pub(super) fn doctor(&self) -> Option<&DoctorChecks> {
+        self.checks.set.get()?.sources.doctor.as_ref()
+    }
+
     /// `diagnostics.checks`: every check, with its last run.
     pub fn checks(&self) -> Vec<CheckInfo> {
         let last = lock(&self.checks.last);

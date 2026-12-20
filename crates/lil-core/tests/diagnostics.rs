@@ -273,7 +273,7 @@ fn diagnostics(env: &TestEnv, events: &Arc<EventBus>) -> Arc<Diagnostics> {
 
 /// The diagnostics tools' rows (CORE-146, P4a-R24; Appendix M "Tools"): `diagnostics.recent`,
 /// `.health`, `.events`, `.findings`, `.finding` and `.checks` read, and `diagnostics.bundle`,
-/// `.seen`, `.snooze`, `.dismiss` and `.check_run` write, all in the always-available module `diagnostics`. Pinned here, not in the `tools` unit tests, so `tools` names no
+/// `.seen`, `.snooze`, `.dismiss`, `.check_run`, `.fix`, `.undo` and `.mark_fixed` write, all in the always-available module `diagnostics`. Pinned here, not in the `tools` unit tests, so `tools` names no
 /// `diagnostics` type.
 #[test] // spec: ARCH-121, CORE-058, QA-117, QA-113, QA-108
 fn the_diagnostics_tools_are_pinned() {
@@ -299,10 +299,13 @@ fn the_diagnostics_tools_are_pinned() {
             row("diagnostics.events", EffectClass::Read),
             row("diagnostics.finding", EffectClass::Read),
             row("diagnostics.findings", EffectClass::Read),
+            row("diagnostics.fix", EffectClass::Write),
             row("diagnostics.health", EffectClass::Read),
+            row("diagnostics.mark_fixed", EffectClass::Write),
             row("diagnostics.recent", EffectClass::Read),
             row("diagnostics.seen", EffectClass::Write),
             row("diagnostics.snooze", EffectClass::Write),
+            row("diagnostics.undo", EffectClass::Write),
         ]
     );
 }

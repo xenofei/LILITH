@@ -97,8 +97,10 @@ use crate::desktop::{
     AutoPause, DesktopSettingsStore, DesktopWatch, KeepAwake, UiApps, start_autopause,
     start_keep_awake,
 };
+use crate::diagnostics::fixes::build_claims;
 use crate::diagnostics::{
-    CheckSources, Diagnostics, DiagnosticsSources, STORE_FILE, Store, register_diagnostics_tools,
+    CheckSources, CoreRestart, Diagnostics, DiagnosticsSources, Fixes, STORE_FILE, Store,
+    register_diagnostics_tools,
 };
 use crate::docs::{Holds, TestHolds, register_doc_tools, register_test_hold};
 use crate::engines::tools::{EnginesSlot, register_engine_test_tools, register_engine_tools};
@@ -893,6 +895,18 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     dispatcher.set_error_sink(diagnostics.clone());
     let active_projects = dispatcher.active_projects().clone();
     let jobs = dispatcher.jobs().clone();
+    // The fixes (QA-112): asking through the confirmations, restarting the core by draining
+    // it; then this build's claims (PDF-R12) make the open findings its commits fixed
+    // `verifying`.
+    diagnostics.set_fixes(Fixes::new(
+        &confirm,
+        cfg.ids.clone(),
+        Arc::new(RestartByDrain {
+            lifecycle: Arc::downgrade(&lifecycle),
+            jobs: Arc::downgrade(&jobs),
+        }),
+    ));
+    diagnostics.claim_from_build(&build_claims(), lil_protocol::BUILD_ID);
     // `asset.trash`'s in-use check (P4b-R32), right after the jobs exist: until now its slot was
     // empty, and an empty slot refuses (fail closed).
     let _ = asset_services.asset_use.set(Arc::new(ServerAssetUse {
@@ -1257,6 +1271,30 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         dispatcher: tools_dispatcher,
         shutdown,
     })
+}
+
+/// `restart_core` (QA-112, APP-034): a requested drain, after which the next app connection
+/// starts a new core. Held weakly: the jobs hold Diagnostics, which holds the fixes.
+struct RestartByDrain {
+    lifecycle: std::sync::Weak<Lifecycle>,
+    jobs: std::sync::Weak<crate::jobs::Jobs>,
+}
+
+impl CoreRestart for RestartByDrain {
+    fn interrupts(&self) -> String {
+        if self.jobs.upgrade().is_some_and(|j| j.has_work()) {
+            "the queued and running jobs".to_string()
+        } else {
+            "nothing, since no job is queued or running".to_string()
+        }
+    }
+
+    fn restart(&self) {
+        if let Some(lifecycle) = self.lifecycle.upgrade() {
+            tracing::info!("a fix restarts the core");
+            lifecycle.begin_drain(DrainReason::Requested);
+        }
+    }
 }
 
 /// Tracks each verified `ui:*` connection's process in the telemetry with role `app` while it

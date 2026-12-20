@@ -10,6 +10,7 @@ pub mod app;
 pub mod canonical;
 pub mod codes;
 pub mod codes_meta;
+pub mod commit_trailers;
 pub mod diagnostics_ids;
 pub mod estimate;
 pub mod events;
