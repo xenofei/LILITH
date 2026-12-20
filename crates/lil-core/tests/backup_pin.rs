@@ -83,8 +83,36 @@ fn a_junction_above_the_tools_root_is_allowed() {
     );
 }
 
+/// While restic.exe is held, neither its tools folder nor the folder above can be renamed, so
+/// the canonical path restic is started by can't change; once it is let go both can.
+#[test] // spec: OPS-049
+#[allow(clippy::disallowed_methods)] // the test's own renames
+fn a_held_restic_exe_keeps_its_folders_from_being_renamed() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("current");
+    let tools = parent.join("tools");
+    let exe = tools.join("restic.exe");
+    write_file(&exe, b"pinned");
+    let pin = Pin::for_tests_of_file(&exe);
+    let held = pin::hold(&exe, &pin).expect("the pinned file");
+    let moved_tools = parent.join("tools-moved");
+    let moved_parent = dir.path().join("current-moved");
+    assert!(
+        std::fs::rename(&tools, &moved_tools).is_err(),
+        "the tools folder was renamed while restic.exe was held"
+    );
+    assert!(
+        std::fs::rename(&parent, &moved_parent).is_err(),
+        "the folder above was renamed while restic.exe was held"
+    );
+    drop(held);
+    std::fs::rename(&tools, &moved_tools).unwrap();
+    std::fs::rename(&parent, &moved_parent).unwrap();
+}
+
 /// restic.exe that is itself a symbolic link is refused. Making one needs the symbolic-link
-/// privilege (or Developer Mode); without it the case is skipped and says so.
+/// privilege (or Developer Mode): without it (error 1314) the case is skipped and says so, but
+/// never under `CI`, where the runner must allow it; any other error fails.
 #[test] // spec: OPS-049
 fn a_restic_exe_that_is_a_symbolic_link_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -94,12 +122,20 @@ fn a_restic_exe_that_is_a_symbolic_link_is_refused() {
     let tools = dir.path().join("tools");
     lil_core::store::fsops::ensure_dir(&tools).unwrap();
     let link = tools.join("restic.exe");
-    if let Err(e) = std::os::windows::fs::symlink_file(&real, &link) {
-        eprintln!(
-            "skipped: a symbolic link can't be made without the symbolic-link privilege or \
-             Developer Mode ({e})"
-        );
-        return;
+    match std::os::windows::fs::symlink_file(&real, &link) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(1314) && std::env::var_os("CI").is_none() => {
+            eprintln!(
+                "skipped: a symbolic link can't be made without the symbolic-link privilege or \
+                 Developer Mode ({e})"
+            );
+            return;
+        }
+        Err(e) if e.raw_os_error() == Some(1314) => panic!(
+            "CI must run this case: give the runner the symbolic-link privilege or Developer \
+             Mode ({e})"
+        ),
+        Err(e) => panic!("cannot create a symbolic link: {e}"),
     }
     assert_eq!(pin::check(&link, &pin), ExeState::Linked);
 }

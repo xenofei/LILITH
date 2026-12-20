@@ -2,7 +2,8 @@
 //! core from `tools/pins/restic.toml`, and the check every restic start makes against it.
 //!
 //! Before each restic start, [`hold`]:
-//! - refuses a reparse point (a link, a junction) at restic.exe itself and at every folder from
+//! - refuses a symbolic link or a junction (a name-surrogate reparse point; other reparse
+//!   points, a cloud or deduplicated file, are not links) at restic.exe itself and at every folder from
 //!   the tools root down to it: the nearest folder above it named `tools` (`<install>\tools\`,
 //!   `build\tools\`), or with none its own folder. Folders above the tools root may be links
 //!   (a checkout under a junction);
@@ -95,8 +96,8 @@ pub enum ExeState {
     Missing,
     /// A file is there whose SHA-256 isn't the pin's.
     Mismatch,
-    /// It, or a folder from the tools root down to it, is a reparse point (a link, a
-    /// junction), or its handle's final path isn't its canonical path.
+    /// It, or a folder from the tools root down to it, is a symbolic link or a junction, or
+    /// its handle's final path isn't its canonical path.
     Linked,
     /// Something is there that can't be opened or read: another program may hold the file, or
     /// it is a folder.
@@ -159,7 +160,10 @@ pub fn hold(exe: &Path, pin: &Pin) -> Result<Held, ExeState> {
     for path in std::iter::once(exe.as_path()).chain(tools_folders(&exe)) {
         match lil_platform::fs::reparse_tag(path) {
             Ok(None) => {}
-            Ok(Some(_)) => return Err(ExeState::Linked),
+            Ok(Some(tag)) if is_link(tag) => {
+                return Err(ExeState::Linked);
+            }
+            Ok(Some(_)) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(ExeState::Missing);
             }
@@ -190,6 +194,12 @@ pub fn hold(exe: &Path, pin: &Pin) -> Result<Held, ExeState> {
         _file: file,
         path: lil_platform::paths::strip_verbatim(&canonical),
     })
+}
+
+/// Whether a reparse point with `tag` is a link: a name surrogate (a symbolic link, a junction
+/// or mount point), as everywhere else in the suite. A cloud or deduplicated file isn't.
+fn is_link(tag: u32) -> bool {
+    lil_platform::fs::is_name_surrogate(tag)
 }
 
 /// The folders from the tools root down to the absolute path `exe`, its own folder last: up to
@@ -304,6 +314,21 @@ mod tests {
         let meta = std::fs::metadata(&exe).unwrap();
         assert_eq!((meta.len(), meta.modified().unwrap()), (6, modified));
         assert_eq!(check(&exe, &pin), ExeState::Mismatch);
+    }
+
+    /// Only a symbolic link or a junction is a link; a cloud, deduplicated or WCI reparse
+    /// point isn't refused.
+    #[test] // spec: OPS-049
+    fn only_symbolic_links_and_junctions_are_links() {
+        /// `IO_REPARSE_TAG_SYMLINK`.
+        const SYMLINK: u32 = 0xA000_000C;
+        /// `IO_REPARSE_TAG_DEDUP`, `IO_REPARSE_TAG_CLOUD_6`, `IO_REPARSE_TAG_WCI_1`.
+        const NOT_LINKS: [u32; 3] = [0x8000_0013, 0x9000_601A, 0x9000_1018];
+        assert!(is_link(SYMLINK));
+        assert!(is_link(lil_platform::fs::IO_REPARSE_TAG_MOUNT_POINT));
+        for tag in NOT_LINKS {
+            assert!(!is_link(tag), "{tag:#x}");
+        }
     }
 
     /// The tools root is the nearest folder named `tools` above restic.exe, else its own
