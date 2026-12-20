@@ -1,9 +1,9 @@
 //! The guard hooks in `Env` itself (QA-038, QA-040): each name method must call the guard.
 //!
-//! A Stable `Env` is built before the guard is armed (it is impossible afterwards), then the
-//! guard is armed with matching fake real locations. Each test asserts one method panics, so
-//! deleting a single `guard::check_*` call in `env.rs` fails exactly one test here. This is its
-//! own test binary, so arming cannot leak into other suites under plain `cargo test`.
+//! A Stable `Env` is built, then the guard is armed with matching fake real locations. Each test
+//! asserts one method panics, so deleting a single `guard::check_*` call in `env.rs` fails
+//! exactly one test here. This is its own test binary, so arming cannot leak into other suites
+//! under plain `cargo test`.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;

@@ -589,7 +589,8 @@ fn classify(arg: &str, env: &Env) -> Result<Opened, String> {
         return lilref(arg);
     }
     if has_scheme(arg) {
-        return match parse_lil_url(arg, &env.activation_scheme()) {
+        // Read against the scheme alone: parsing a received link registers and opens nothing.
+        return match parse_lil_url(arg, &env.channel().scheme_to_parse()) {
             Ok(LilUrl::Confirm(id)) => Ok(Opened::Confirm(id)),
             Ok(LilUrl::Deny { id, token }) => Ok(Opened::Deny { id, token }),
             Ok(LilUrl::Task(job)) => Ok(Opened::Task(job)),
@@ -762,6 +763,19 @@ mod tests {
             local: PathBuf::from(r"C:\L"),
             user_profile: PathBuf::from(r"C:\P"),
         };
+        armed_env(channel, roots)
+    }
+
+    /// An `Env` on `roots`, built after the harness guard is armed with the real locations
+    /// (QA-040). Every test here arms it first, as a `TestEnv` elsewhere in this test binary
+    /// would, so none of them passes or fails by which test ran first.
+    fn armed_env(channel: Channel, roots: Roots) -> Env {
+        static ARMED: std::sync::Once = std::sync::Once::new();
+        ARMED.call_once(|| {
+            lil_platform::arm_test_guard(
+                lil_platform::RealLocations::from_system().expect("the known folders"),
+            );
+        });
         Env::with_roots(channel, roots, "S-1-5-21-1-2-3-1001".to_string())
     }
 
@@ -780,6 +794,22 @@ mod tests {
 
     fn b64(text: &str) -> String {
         lil_parse::lil_url::open_url("lil-dev", text)
+    }
+
+    /// A dev link is parsed against the dev scheme with the guard armed, as every test here
+    /// runs, while the dev scheme itself, the one registered and opened, still trips (QA-040).
+    #[test] // spec: APP-001, QA-040
+    fn a_dev_link_parses_with_the_guard_armed_and_the_dev_scheme_still_trips() {
+        let env = env(Channel::Dev);
+        let p = plan_boot(&format!("{EXE} lil-dev:confirm/{CF}"), &env);
+        assert_eq!(p.opened, Some(Opened::Confirm(CF.into())));
+        assert_eq!(p.link_refused, None);
+        let scheme =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| env.activation_scheme()));
+        assert!(
+            scheme.is_err(),
+            "the dev scheme trips once the guard is armed"
+        );
     }
 
     #[test] // spec: APP-001
@@ -1418,7 +1448,7 @@ mod tests {
             local: dir.path().join("local"),
             user_profile: dir.path().join("profile"),
         };
-        let env = Env::with_roots(Channel::Dev, roots, "S-1-5-21-1-2-3-1001".to_string());
+        let env = armed_env(Channel::Dev, roots);
         let file = env.suite_toml();
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, toml).unwrap();
@@ -1754,7 +1784,7 @@ mod tests {
             local: dir.path().join("local"),
             user_profile: dir.path().join("profile"),
         };
-        let env = Env::with_roots(Channel::Dev, roots, "S-1-5-21-1-2-3-1001".to_string());
+        let env = armed_env(Channel::Dev, roots);
         // No file, and a file that isn't TOML: nothing is registered.
         assert_eq!(registered_workspaces(&env), Vec::<PathBuf>::new());
         let file = env.suite_toml();

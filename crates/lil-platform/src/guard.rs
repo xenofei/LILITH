@@ -1,5 +1,14 @@
 //! The harness guard (QA-038, QA-040): once armed, no `Env` method may return the owner's real
-//! `<App>` locations (either app name, see below) and no stable or dev `Env` may be built.
+//! `<App>` locations (either app name, see below) and no stable or dev `Env` may be resolved
+//! from the real system (`Env::from_system`, and through it `Env::from_process` and
+//! `Env::from_vars`).
+//!
+//! An `Env` built from explicit roots (`Env::with_roots`) may be built for any channel while the
+//! guard is armed: it reads no real location itself, and every path and name it returns still
+//! goes through the checks here. So one given the real roots trips at its first path read, and a
+//! stable or dev channel's channel-only names (pipe, AUMID, scheme, CLSID) always trip. The one
+//! unchecked name is `Channel::scheme_to_parse`, the scheme alone, to parse a received link
+//! against; it registers and opens nothing.
 //!
 //! `lil-testkit` arms the guard from `TestEnv::new()`. The guard is process-global and never
 //! disarms. Production code never arms it, so the checks are a single `OnceLock` read.
@@ -286,10 +295,16 @@ fn is_real_name(value: &str, real_root: &str, seps: &[char]) -> bool {
 }
 
 /// Arms the process-global guard. Idempotent: the first call wins, later calls do nothing.
-/// Once armed, every `Env` method that returns a path or a name checks it, and building a
-/// stable or dev `Env` panics.
+/// Once armed, every `Env` method that returns a path or a name checks it, and resolving a
+/// stable or dev `Env` from the real system (`Env::from_system`) panics; an `Env` built from
+/// explicit roots is checked only at use.
 pub fn arm_test_guard(real: RealLocations) {
     let _ = ARMED.set(real);
+}
+
+/// Whether the guard is armed (only ever in a test process).
+pub(crate) fn is_armed() -> bool {
+    ARMED.get().is_some()
 }
 
 fn trip(value: &str) -> ! {

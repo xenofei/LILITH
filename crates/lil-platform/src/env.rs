@@ -73,6 +73,30 @@ impl Channel {
         Channel::named(names::LEGACY_APP_NAME, self)
     }
 
+    /// The channel's activation scheme (P4a-R2), unchecked, only to parse a link this channel
+    /// received: `lil` for stable, `lil-dev` for dev, `lil-test-<id>` for a test channel. It is a
+    /// name to compare an incoming link against, never one to register, open or hand on: that
+    /// is [`Env::activation_scheme`], which the armed test guard refuses on stable and dev
+    /// (QA-040). So a test on fake roots parses dev links the same whether or not a `TestEnv`
+    /// armed the guard first.
+    ///
+    /// # Panics
+    /// On a test channel whose id holds `_`: a URL scheme is letters, digits, `+`, `-` and `.`
+    /// only (RFC 3986 §3.1), and the test kit's and the desktop group's ids are hex.
+    pub fn scheme_to_parse(&self) -> String {
+        match self {
+            Channel::Stable => "lil".to_string(),
+            Channel::Dev => "lil-dev".to_string(),
+            Channel::Test(id) => {
+                assert!(
+                    id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                    "test channel `{id}` can't make a URL scheme (letters, digits and `-` only)"
+                );
+                format!("lil-test-{id}")
+            }
+        }
+    }
+
     /// `app` for stable, `app-<channel>` otherwise.
     fn named(app: &str, channel: &Channel) -> String {
         match channel {
@@ -192,10 +216,15 @@ pub struct Env {
 
 impl Env {
     /// Resolves the roots and the user SID from the running system.
+    ///
+    /// # Panics
+    /// If the test guard is armed and `channel` is `Stable` or `Dev` (QA-040): these are the
+    /// real roots, so it panics before it reads them.
     pub fn from_system(channel: Channel) -> Result<Env, EnvError> {
         if !channel.is_valid() {
             return Err(EnvError::InvalidChannel(channel.to_string()));
         }
+        guard::check_channel_constructible(&channel);
         let roots = Roots {
             roaming: known_folders::roaming_app_data()?,
             local: known_folders::local_app_data()?,
@@ -277,12 +306,16 @@ impl Env {
     /// system known folders. Volume lookups use the real resolver unless replaced with
     /// [`Env::with_volume_resolver`].
     ///
+    /// It may be built for any channel while the test guard is armed, stable and dev included:
+    /// it resolves no real location itself, and every path and name it returns is still checked
+    /// against the real locations (QA-040). So one given the real roots trips at its first path
+    /// read, and a stable or dev channel's channel-only names (pipe, AUMID, scheme, CLSID) always
+    /// trip. Only [`Env::from_system`], which reads the real roots, refuses stable and dev.
+    ///
     /// # Panics
-    /// - If `channel` fails [`Channel::is_valid`] (a programming error in the caller).
-    /// - If the test guard is armed and `channel` is `Stable` or `Dev` (QA-040).
+    /// If `channel` fails [`Channel::is_valid`] (a programming error in the caller).
     pub fn with_roots(channel: Channel, roots: Roots, user_sid: String) -> Env {
         assert!(channel.is_valid(), "invalid channel `{channel}`");
-        guard::check_channel_constructible(&channel);
         let programs = roots.user_profile.join("Programs");
         Env {
             channel,
@@ -546,24 +579,14 @@ impl Env {
     }
 
     /// The channel's activation scheme (P4a-R2): `lil` for stable, `lil-dev` for dev,
-    /// `lil-test-<id>` for a test channel.
+    /// `lil-test-<id>` for a test channel ([`Channel::scheme_to_parse`]), checked by the test
+    /// guard. Everything that registers, opens or hands on the scheme uses this.
     ///
     /// # Panics
     /// On a test channel whose id holds `_`: a URL scheme is letters, digits, `+`, `-` and `.`
     /// only (RFC 3986 §3.1), and the test kit's and the desktop group's ids are hex.
     pub fn activation_scheme(&self) -> String {
-        let scheme = match self.channel {
-            Channel::Stable => "lil".to_string(),
-            Channel::Dev => "lil-dev".to_string(),
-            Channel::Test(ref id) => {
-                assert!(
-                    id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-                    "test channel `{id}` can't make a URL scheme (letters, digits and `-` only)"
-                );
-                format!("lil-test-{id}")
-            }
-        };
-        guard::check_channel_name(&self.channel, scheme)
+        guard::check_channel_name(&self.channel, self.channel.scheme_to_parse())
     }
 
     /// The per-user classes root the handlers and the toast CLSID are registered under
@@ -654,10 +677,13 @@ impl Env {
     }
 
     /// The `<machine>` of append-log names (ARCH-081): [`TEST_MACHINE_ID`] on test channels,
-    /// else [`machine_id_from`] of the computer name (`COMPUTERNAME`; `unknown` when unset).
+    /// and on a stable or dev `Env` built from explicit roots while the test guard is armed (so
+    /// a test's log names never carry this PC's name); else [`machine_id_from`] of the computer
+    /// name (`COMPUTERNAME`; `unknown` when unset).
     pub fn machine_id(&self) -> String {
         match self.channel {
             Channel::Test(_) => TEST_MACHINE_ID.to_string(),
+            Channel::Stable | Channel::Dev if guard::is_armed() => TEST_MACHINE_ID.to_string(),
             Channel::Stable | Channel::Dev => match std::env::var("COMPUTERNAME") {
                 Ok(name) if !name.is_empty() => machine_id_from(&name),
                 _ => "unknown".to_string(),

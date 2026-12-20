@@ -5,7 +5,8 @@
 //! any `Env` method in the process that would return the owner's real `<App>` location, under
 //! the new or the legacy app name (roaming or local `<App>*` folders, a per-volume local-data
 //! folder, the real registry root or credential prefix), panics with
-//! `test resolved a real LILITH location: ...`, and building a stable or dev `Env` panics too.
+//! `test resolved a real LILITH location: ...`, and resolving a stable or dev `Env` from the
+//! real system panics too (one built from explicit roots is checked at use).
 //!
 //! A `TestEnv` also runs the real `lil` with the child environment of its test channel
 //! ([`TestEnv::lil`]), lays out workspaces and state databases, and on drop drains any core
@@ -1179,7 +1180,9 @@ mod tests {
             local: t.root().join("l"),
             user_profile: t.root().join("u"),
         };
-        let _ = Env::with_roots(Channel::Stable, roots, "S-1".into());
+        // Built from explicit roots it builds, and trips at its first real name: the stable
+        // registry root is the same whatever the roots.
+        let _ = Env::with_roots(Channel::Stable, roots, "S-1".into()).registry_root();
     }
 
     #[test] // spec: QA-040
