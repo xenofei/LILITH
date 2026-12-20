@@ -1004,6 +1004,10 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         router = router.with_observer(test_holds);
     }
     let router: Arc<dyn Router> = Arc::new(router);
+    // A new backup drive whose recovery sheet an earlier core never knew to reach the app that
+    // asked is undone before any call can list it or back up to it (Appendix L "The recovery
+    // sheet").
+    backups.undo_unseen(&hub).await;
     let stats = Arc::new(ServerStats::default());
     let stop = CancellationToken::new();
     let serving = tokio::spawn(serve_with(

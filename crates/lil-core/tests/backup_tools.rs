@@ -26,7 +26,7 @@ use lil_core::confirm::{
 use lil_core::identity::TrustedDirs;
 use lil_core::lifecycle::Lifecycle;
 use lil_core::session::Session;
-use lil_core::state::StateRegistry;
+use lil_core::state::{StateDb, StateRegistry, StateScope};
 use lil_core::store::FailPoints;
 use lil_core::tools::backup_tools::{BackupParts, Backups, NOT_ALLOWED, register_backup_tools};
 use lil_core::tools::{Dispatcher, PipelineHooks, Registry};
@@ -410,22 +410,8 @@ impl Fx {
                 }
             }),
         );
-        let core = start_in_thread(CoreConfig {
-            backup: shared.clone(),
-            failpoints: fp.clone(),
-            clock: clock.clone(),
-            ids: Arc::new(SeqIds::new()),
-            test_parent_pid: None,
-            trusted: TrustedDirs {
-                app_dirs: vec![ensure_built().dir.clone()],
-                test_app: true,
-                ..base.trusted.clone()
-            },
-            backup_setup: drive.setup(&env),
-            ..base
-        });
-        Fx {
-            core: Some(core),
+        let mut fx = Fx {
+            core: None,
             clock,
             shared,
             store,
@@ -435,7 +421,30 @@ impl Fx {
             ws,
             env,
             _turn: turn,
-        }
+        };
+        fx.start();
+        fx
+    }
+
+    /// Starts a core (another one after [`Fx::stop`]) on the same secret store, fail points,
+    /// clock and drives.
+    fn start(&mut self) {
+        assert!(self.core.is_none());
+        let base = CoreConfig::for_env(self.env.env.clone()).expect("core config");
+        self.core = Some(start_in_thread(CoreConfig {
+            backup: self.shared.clone(),
+            failpoints: self.fp.clone(),
+            clock: self.clock.clone(),
+            ids: Arc::new(SeqIds::new()),
+            test_parent_pid: None,
+            trusted: TrustedDirs {
+                app_dirs: vec![ensure_built().dir.clone()],
+                test_app: true,
+                ..base.trusted.clone()
+            },
+            backup_setup: self.drive.setup(&self.env),
+            ..base
+        }));
     }
 
     fn app(&self) -> TestApp {
@@ -2196,6 +2205,187 @@ fn an_add_that_took_the_password_is_kept_when_its_caller_left() {
         second.as_str(),
         "{replayed}"
     );
+    drop(app);
+    fx.stop();
+}
+
+/// The new drives the suite database holds as unseen, read while no core runs.
+fn unseen_marks(env: &TestEnv) -> Vec<String> {
+    let db = StateDb::open_read_only(
+        &env.env.local_dir().join("state.db"),
+        StateScope::Suite,
+        Arc::new(|what: &str| panic!("fatal: {what}")),
+    )
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let marks = rt.block_on(lil_core::backup::records::unseen(&db)).unwrap();
+    db.close();
+    marks.into_iter().map(|m| m.id).collect()
+}
+
+/// Adds the drive from a caller that leaves before its answer, with the fail point
+/// `backup.before_unseen_undo` standing in for a core that stops before it undoes the add: the
+/// record, its entry and its folder stay, and so does its mark once the core is stopped. The
+/// destination's id and the add's key.
+fn leave_unseen(fx: &mut Fx) -> (String, String) {
+    let skipped = Arc::new(AtomicBool::new(false));
+    {
+        let skipped = skipped.clone();
+        fx.fp.on(
+            "backup.before_unseen_undo",
+            Box::new(move || {
+                skipped.store(true, Ordering::SeqCst);
+                Err(std::io::Error::other("the test stops the core first"))
+            }),
+        );
+    }
+    let release = fx.env.root().join("release-init");
+    fx.drive.script(&[held_init(&release)]);
+    let mut app = fx.app();
+    let mut gone = fx.cli();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    approve_from(&mut app, &mut gone, &args, &key);
+    send_add(&mut gone, &args, &key);
+    wait_until("the add is in restic init", || {
+        restic_calls(&fx.drive, "init") == 1
+    });
+    drop(gone);
+    write_file(&release, b"");
+    wait_until("the undo is skipped", || skipped.load(Ordering::SeqCst));
+    let listed = app.tool("backup.destinations", json!({}), None);
+    let id = listed["structured"]["destinations"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the add stands till the core stops: {listed}"))
+        .to_string();
+    assert!(fx.store.get(&entry(&id)).unwrap().is_some());
+    assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
+    drop(app);
+    fx.stop();
+    assert_eq!(unseen_marks(&fx.env), std::slice::from_ref(&id));
+    (id, key)
+}
+
+/// An add whose sheet didn't reach the app that asked, with the core stopped before it undid
+/// the add: the next start undoes it before anything is served (no record, entry or folder
+/// left), and its key is released, so the same key adds the drive again as a new call.
+#[test] // spec: OPS-050
+fn an_add_a_stopped_core_left_unseen_is_undone_at_its_next_start() {
+    let mut fx = Fx::new();
+    let (id, key) = leave_unseen(&mut fx);
+    fx.start();
+    let mut app = fx.app();
+    let listed = app.tool("backup.destinations", json!({}), None);
+    assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
+    assert!(fx.store.get(&entry(&id)).unwrap().is_none());
+    assert!(!fx.drive.root.join(BACKUPS_FOLDER).exists());
+
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let mut cli = fx.cli();
+    approve_from(&mut app, &mut cli, &args, &key);
+    let added = cli.tool("backup.destination_add", args, Some(&key));
+    assert_eq!(added["status"], "ok", "{added}");
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    drop(cli);
+    drop(app);
+    fx.stop();
+}
+
+/// An add left unseen whose drive isn't connected at the next start: its record and entry go
+/// then (so it is listed nowhere, and a run refuses it), its mark stays for its folders, and a
+/// later start with the drive back removes them and the mark.
+#[test] // spec: OPS-050
+fn an_unseen_add_whose_drive_is_away_is_undone_once_it_is_back() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    fx.drive.mounted.store(false, Ordering::SeqCst);
+    fx.start();
+    let mut app = fx.app();
+    let listed = app.tool("backup.destinations", json!({}), None);
+    assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
+    assert_eq!(status(&mut app)["destinations"], json!([]));
+    assert!(fx.store.get(&entry(&id)).unwrap().is_none());
+    for args in [json!({"destination": id}), json!({})] {
+        let run = app.tool("backup.run", args, Some(&next_key()));
+        assert_eq!(run["error"]["code"], "backup.no_destination", "{run}");
+    }
+    assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
+    drop(app);
+    fx.stop();
+    assert_eq!(
+        unseen_marks(&fx.env),
+        std::slice::from_ref(&id),
+        "still marked"
+    );
+
+    fx.drive.mounted.store(true, Ordering::SeqCst);
+    fx.start();
+    fx.stop();
+    assert!(unseen_marks(&fx.env).is_empty());
+    assert!(!fx.drive.root.join(BACKUPS_FOLDER).exists());
+}
+
+/// An add left unseen whose record the next start can't remove (`suite.toml` can't be
+/// written): the record and its entry stay till a later start, and meanwhile it is listed
+/// nowhere and a run refuses it.
+#[test] // spec: OPS-050
+fn an_unseen_add_whose_record_stays_is_listed_nowhere() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    fx.toml_fails.store(true, Ordering::SeqCst);
+    fx.start();
+    let mut app = fx.app();
+    let listed = app.tool("backup.destinations", json!({}), None);
+    assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
+    assert_eq!(status(&mut app)["destinations"], json!([]));
+    let run = app.tool("backup.run", json!({"destination": id}), Some(&next_key()));
+    assert_eq!(run["error"]["code"], "backup.no_destination", "{run}");
+    assert!(fx.store.get(&entry(&id)).unwrap().is_some());
+    drop(app);
+    fx.stop();
+    assert_eq!(
+        unseen_marks(&fx.env),
+        std::slice::from_ref(&id),
+        "still marked"
+    );
+
+    fx.toml_fails.store(false, Ordering::SeqCst);
+    fx.start();
+    fx.stop();
+    assert!(unseen_marks(&fx.env).is_empty());
+    assert!(fx.store.get(&entry(&id)).unwrap().is_none());
+    assert!(!fx.drive.root.join(BACKUPS_FOLDER).exists());
+}
+
+/// An add whose sheet reached the app that asked leaves no mark: the next start keeps it.
+#[test] // spec: OPS-050
+fn a_delivered_add_leaves_no_mark() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let id = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // A second add waits for the lock the first holds till its delivery is settled.
+    let (also, _) = approved(
+        &mut app,
+        "backup.destination_add",
+        json!({"kind": "drive", "volume_guid": GUID2}),
+    );
+    assert_eq!(also["status"], "ok", "{also}");
+    drop(app);
+    fx.stop();
+    assert!(unseen_marks(&fx.env).is_empty());
+    fx.start();
+    let mut app = fx.app();
+    let listed = app.tool("backup.destinations", json!({}), None);
+    assert_eq!(
+        listed["structured"]["destinations"][0]["id"], id,
+        "{listed}"
+    );
+    assert!(fx.store.get(&entry(&id)).unwrap().is_some());
     drop(app);
     fx.stop();
 }

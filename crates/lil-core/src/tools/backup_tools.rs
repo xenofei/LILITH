@@ -61,7 +61,10 @@
 //! ([`CallHold`](crate::tools::CallHold)), and its key is released too. A stored answer that
 //! doesn't reach its caller (its connection closed first, or the write failed: the connection
 //! tells, [`FinishedCall::delivery`]) showed the sheet to nobody: once that is known its key is
-//! released and the add undone the same way, the lock held till then. Bytes written to the pipe
+//! released and the add undone the same way, the lock held till then. An add that makes the
+//! password is marked in the suite `state.db` before its record is saved, and the mark goes once
+//! its answer was written or the add is undone: a core that stopped in between undoes the add at
+//! its next start, before anything is served ([`Backups::undo_unseen`]). Bytes written to the pipe
 //! that the app never shows (it dies right after) are beyond the core; the app's quit guard
 //! covers a normal quit there. An add that took the existing password made no sheet: it is
 //! kept, and an answer that couldn't be stored is the dispatcher's usual `state.unavailable`
@@ -130,6 +133,7 @@ use crate::jobs::{
 };
 use crate::state::{StateError, StateRegistry, WorkspaceRef};
 use crate::store::{FailPoints, fsops};
+use crate::workspace::WorkspaceHub;
 
 /// The module every backup tool declares.
 pub const BACKUP_MODULE: &str = "backup";
@@ -267,6 +271,10 @@ pub struct Backups {
     needed: Mutex<Vec<(CallKey, u64)>>,
     /// The restore out, from its call to its job (module docs, "Restore").
     restoring: Mutex<Option<RestoreSlot>>,
+    /// The destinations whose sheet nobody saw and whose record this start's undo couldn't
+    /// remove ([`Backups::undo_unseen`]): listed nowhere and never backed up to, till a later
+    /// start removes them.
+    unseen_kept: Mutex<Vec<String>>,
 }
 
 impl fmt::Debug for Backups {
@@ -557,6 +565,7 @@ impl Backups {
             changes: OnceLock::new(),
             needed: Mutex::new(Vec::new()),
             restoring: Mutex::new(None),
+            unseen_kept: Mutex::new(Vec::new()),
         })
     }
 
@@ -571,8 +580,15 @@ impl Backups {
         self.slot.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The destinations, but for those a start's undo left ([`Backups::undo_unseen`]).
     fn records(&self, trace_id: &str) -> Result<Vec<Record>, ErrorBody> {
-        records::load(&self.env).map_err(|e| e.to_error(trace_id))
+        let mut records = records::load(&self.env).map_err(|e| e.to_error(trace_id))?;
+        let kept = self
+            .unseen_kept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        records.retain(|r| !kept.contains(&r.id));
+        Ok(records)
     }
 
     async fn volumes(&self) -> Vec<Volume> {
@@ -1408,9 +1424,33 @@ impl Backups {
         let record = self
             .make_repository(&plan, &id, &password, existed, trace)
             .await?;
+        // A new password: marked before the record is saved, so a core that stops before its
+        // sheet is known to have reached the app that asked undoes the add at its next start
+        // ([`Backups::undo_unseen`]).
+        let fresh = plan.first.is_none();
+        if fresh {
+            let unseen = records::Unseen {
+                id: id.clone(),
+                volume_guid: plan.volume.guid.clone(),
+                repo_id: record.repo_id.clone(),
+                existed,
+                workspace: ctx.session.workspace_id().to_string(),
+                scope: call.0.clone(),
+                key: call.1.clone(),
+                key_released: false,
+            };
+            if let Err(e) = records::mark_unseen(self.states.suite(), &unseen, self.now()).await {
+                self.undo(&plan.volume.root, Some(&record.repo_id), &id, existed)
+                    .await;
+                return Err(state_error(&e, trace));
+            }
+        }
         if let Err(e) = records::add(&self.env, &record, &self.fp).await {
             self.undo(&plan.volume.root, Some(&record.repo_id), &id, existed)
                 .await;
+            if fresh {
+                self.forget_unseen(&id).await;
+            }
             return Err(e.to_error(trace));
         }
         if let Err(e) = self.shared.secrets.set(&entry(&id), &password) {
@@ -1419,6 +1459,9 @@ impl Backups {
             }
             self.undo(&plan.volume.root, Some(&record.repo_id), &id, existed)
                 .await;
+            if fresh {
+                self.forget_unseen(&id).await;
+            }
             return Err(ErrorBody::new(
                 &codes::STORE_IO,
                 format!(
@@ -1475,7 +1518,8 @@ impl Backups {
     /// caller ([`FinishedCall::delivery`]) the add stands and the lock goes. An answer that
     /// didn't reach its caller (the connection had closed, or the write failed) showed the
     /// sheet to nobody: its key is released and the add undone, in a task of its own that
-    /// holds the lock till then. Else (the row couldn't be finished, or the answer was cut)
+    /// holds the lock till then (an answer that did reach it clears the add's mark, module
+    /// docs). Else (the row couldn't be finished, or the answer was cut)
     /// nobody would see the sheet either, and every later drive would inherit a password
     /// nobody has: the add is undone as a failed add is (its record, its entry, its folders),
     /// and the caller is told to add the drive again. `None`: the answer stands.
@@ -1494,12 +1538,20 @@ impl Backups {
             let (delivery, release) = (call.delivery, call.release);
             tokio::spawn(async move {
                 if delivery.delivered().await {
+                    backups.forget_unseen(&undo.id).await;
                     return;
                 }
                 tracing::warn!(destination = %undo.id, "a new backup drive's recovery sheet never reached the app that asked: the add is undone");
+                if backups.fp.hit("backup.before_unseen_undo").is_err() {
+                    // As if the core stopped here: its next start undoes the add.
+                    return;
+                }
                 // The key first: a retry that finds the add undone finds its key free (it
                 // waits for the lock, held till the undo is done).
                 release.release().await;
+                if let Err(e) = records::set_key_released(backups.states.suite(), &undo.id).await {
+                    tracing::warn!(destination = %undo.id, error = %e, "an undone add's released key can't be recorded");
+                }
                 backups.undo_add(&undo).await;
             });
             return None;
@@ -1533,8 +1585,154 @@ impl Backups {
         }
         self.undo(&undo.root, Some(&undo.repo_id), id, undo.existed)
             .await;
+        self.forget_unseen(id).await;
         self.changed(Some(id), None, None).await;
         true
+    }
+
+    /// Forgets the mark of the new drive `id` ([`records::clear_unseen`]): its sheet reached the
+    /// app that asked, or its add is undone. A mark that stays is undone at the next start.
+    async fn forget_unseen(&self, id: &str) {
+        if let Err(e) = records::clear_unseen(self.states.suite(), id).await {
+            tracing::error!(destination = id, error = %e, "a new backup drive's mark can't be cleared; the next start undoes the add");
+        }
+    }
+
+    /// At the core's start, before anything is served: undoes each new drive whose add made the
+    /// password and whose sheet a stopped core never knew to reach the app that asked
+    /// ([`records::Unseen`]), as a failed add is undone. For each: the add's idempotency key is
+    /// released, once; its record goes if it is still the add's (the same repository), then its
+    /// password's entry; then the folders it made, if its drive is here. The mark goes once all
+    /// that is done, else it stays for the next start; a record it keeps till then is listed
+    /// nowhere and never backed up to. Its log lines name the destination only.
+    pub async fn undo_unseen(&self, hub: &WorkspaceHub) {
+        let db = self.states.suite();
+        let marks = match records::unseen(db).await {
+            Ok(marks) => marks,
+            Err(_) => {
+                tracing::error!(
+                    "the new backup drives whose sheet nobody saw can't be read; the next start tries again"
+                );
+                return;
+            }
+        };
+        if marks.is_empty() {
+            return;
+        }
+        let volumes = self.volumes().await;
+        let mut kept = Vec::new();
+        for mark in marks {
+            let id = mark.id.as_str();
+            tracing::warn!(
+                destination = id,
+                "a new backup drive whose recovery sheet nobody saw is undone"
+            );
+            let mut done = true;
+            if !mark.key_released {
+                if self.release_key(hub, &mark).await {
+                    if records::set_key_released(db, id).await.is_err() {
+                        tracing::warn!(
+                            destination = id,
+                            "an undone add's released key can't be recorded"
+                        );
+                    }
+                } else {
+                    done = false;
+                }
+            }
+            // A record of another repository took the id since: neither it nor its entry is
+            // the add's.
+            let ours = match records::find(&self.env, id) {
+                Ok(Some(record)) if record.repo_id != mark.repo_id => false,
+                Ok(Some(_)) => match records::remove(&self.env, id, &self.fp).await {
+                    Ok(_) => true,
+                    Err(_) => {
+                        // Its entry stays with it.
+                        tracing::error!(
+                            destination = id,
+                            "an add whose sheet nobody saw keeps its record till the next start"
+                        );
+                        kept.push(mark.id.clone());
+                        continue;
+                    }
+                },
+                Ok(None) => true,
+                Err(_) => {
+                    tracing::error!(
+                        destination = id,
+                        "an add whose sheet nobody saw can't be undone till the destinations can be read"
+                    );
+                    kept.push(mark.id.clone());
+                    continue;
+                }
+            };
+            if ours && self.shared.secrets.remove(&entry(id)).is_err() {
+                tracing::error!(
+                    destination = id,
+                    "an undone add's password entry can't be removed; the next start tries again"
+                );
+                done = false;
+            }
+            match volumes
+                .iter()
+                .find(|v| v.guid.eq_ignore_ascii_case(&mark.volume_guid))
+            {
+                Some(volume) => {
+                    let (root, owned, repo_id) =
+                        (volume.root.clone(), mark.id.clone(), mark.repo_id.clone());
+                    let existed = mark.existed;
+                    if !blocking(move || adding::undo(&root, &owned, Some(&repo_id), existed)).await
+                    {
+                        tracing::warn!(
+                            destination = id,
+                            "an undone add's folders can't all be removed; the next start tries again"
+                        );
+                        done = false;
+                    }
+                }
+                None => {
+                    tracing::warn!(
+                        destination = id,
+                        "an undone add's drive isn't here; its folders go at a later start"
+                    );
+                    done = false;
+                }
+            }
+            if done {
+                self.forget_unseen(id).await;
+            }
+        }
+        *self
+            .unseen_kept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = kept;
+    }
+
+    /// Releases the idempotency key of the add `mark` names: in the suite's database, or the
+    /// default workspace's (opened for it). A workspace that is no longer the default has none
+    /// to release: no call reaches it there, and the key expires. Whether it is released.
+    async fn release_key(&self, hub: &WorkspaceHub, mark: &records::Unseen) -> bool {
+        let forgot = if mark.workspace == lil_protocol::NO_WORKSPACE {
+            self.states
+                .suite()
+                .idem_forget(&mark.scope, &mark.key)
+                .await
+        } else {
+            let Some(ws) = hub.default_ref().filter(|ws| ws.id == mark.workspace) else {
+                return true;
+            };
+            match hub.open(&ws).await {
+                Ok(open) => open.state.idem_forget(&mark.scope, &mark.key).await,
+                Err(_) => {
+                    tracing::warn!(destination = %mark.id, "an undone add's key can't be released till its workspace opens; the next start tries again");
+                    return false;
+                }
+            }
+        };
+        if forgot.is_err() {
+            tracing::warn!(destination = %mark.id, "an undone add's key can't be released; the next start tries again");
+        }
+        forgot.is_ok()
     }
 
     /// "19 December 2026": today's local date.

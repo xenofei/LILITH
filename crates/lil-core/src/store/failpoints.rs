@@ -67,6 +67,10 @@ pub const NAMES: &[&str] = &[
     // the call waits while it errs, a minute at most (a test holds it here until the job has
     // ended).
     "backup.run_submitted",
+    // Plan 6c: when a new backup drive's sheet didn't reach the app that asked, before the
+    // core undoes the add: an error skips that undo, as if the core had stopped there (its
+    // next start undoes the add).
+    "backup.before_unseen_undo",
     // Plan 6c: after a restored workspace's local data was copied into its temporary folder,
     // before that folder is renamed into place (a test fails the fill here; Appendix L
     // "Bringing work back").

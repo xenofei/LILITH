@@ -373,6 +373,26 @@ const BACKUP_DESTINATIONS: &str = "CREATE TABLE backup_destinations (
     check_message TEXT
 );";
 
+/// Suite migration 16: the new backup drives whose password nobody is known to have seen
+/// (plan 6c; Appendix L "The recovery sheet"). A row is made before an add that made the
+/// password saves the destination's record, and goes once its answer with the recovery sheet
+/// was written to the app that asked, or once the add is undone; a row a stopped core left is
+/// undone at the next start. It holds what that undo needs: the drive's volume GUID, the
+/// repository folder's id, whether `LILITH-Backups` was there before (`existed`), and the
+/// add's idempotency key (`scope`, `key`, in the suite's database when `workspace` is `none`,
+/// else in that workspace's), with `key_released` 1 once that key is released.
+const BACKUP_UNSEEN_SHEETS: &str = "CREATE TABLE backup_unseen_sheets (
+    id TEXT PRIMARY KEY,
+    volume_guid TEXT NOT NULL,
+    repo_id TEXT NOT NULL,
+    existed INTEGER NOT NULL,
+    workspace TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    key TEXT NOT NULL,
+    key_released INTEGER NOT NULL DEFAULT 0,
+    marked_utc INTEGER NOT NULL
+);";
+
 /// The suite `state.db` (`Env::local_dir()\state.db`).
 pub const SUITE_MIGRATIONS: &[&str] = &[
     IDEMPOTENCY_V1,
@@ -390,6 +410,7 @@ pub const SUITE_MIGRATIONS: &[&str] = &[
     CAPS_SET,
     IDEMPOTENCY_FINISHED,
     BACKUP_DESTINATIONS,
+    BACKUP_UNSEEN_SHEETS,
 ];
 
 /// A workspace's `state.db` (`Env::workspace_local_dir(ws)\state.db`).
@@ -479,7 +500,11 @@ mod tests {
             columns("generated_pending"),
             ["key", "path", "old_sha256", "new_sha256", "started_utc"]
         );
-        assert_eq!(SUITE_MIGRATIONS.len(), 15);
+        assert_eq!(SUITE_MIGRATIONS.len(), 16);
+        assert_eq!(
+            SUITE_MIGRATIONS[15], BACKUP_UNSEEN_SHEETS,
+            "appended, never inserted"
+        );
         assert_eq!(
             SUITE_MIGRATIONS[14], BACKUP_DESTINATIONS,
             "appended, never inserted"

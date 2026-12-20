@@ -15,6 +15,11 @@
 //! saved, the last run ([`LastRun`]), the repository's size, and the monthly check's state
 //! (when the last passing check ended, whether the newest one failed and its message, which
 //! twelfth of the packs it read). Never in `suite.toml`.
+//!
+//! **A sheet nobody saw yet** ([`Unseen`]) is the suite `state.db` table
+//! `backup_unseen_sheets` (suite migration 16): a new drive whose add made the password, from
+//! before its record is saved until its answer with the recovery sheet was written to the app
+//! that asked, or the add is undone. A row a stopped core left is undone at the next start.
 
 use std::path::Path;
 
@@ -492,6 +497,118 @@ pub async fn set_check_failed(db: &StateDb, id: &str, message: &str) -> Result<(
         "UPDATE backup_destinations SET check_failed = 1, check_message = ?2 WHERE id = ?1",
         message.to_string().into(),
     )
+    .await
+}
+
+/// A new drive whose add made the password and whose recovery sheet nobody is known to have
+/// seen yet (module docs): what undoing that add at a later start needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unseen {
+    pub id: String,
+    pub volume_guid: String,
+    pub repo_id: String,
+    /// `LILITH-Backups` was there before the add.
+    pub existed: bool,
+    /// The add's session workspace id, `none` without one: where its idempotency row is.
+    pub workspace: String,
+    pub scope: String,
+    pub key: String,
+    /// The add's idempotency key was released.
+    pub key_released: bool,
+}
+
+/// Records `unseen`, made at `utc` (a row for its id already there is replaced).
+///
+/// # Errors
+/// The database's errors.
+pub async fn mark_unseen(db: &StateDb, unseen: &Unseen, utc: i64) -> Result<(), StateError> {
+    let u = unseen.clone();
+    db.call(move |conn| {
+        conn.execute(
+            "INSERT OR REPLACE INTO backup_unseen_sheets
+                 (id, volume_guid, repo_id, existed, workspace, scope, key, key_released,
+                  marked_utc)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                u.id,
+                u.volume_guid,
+                u.repo_id,
+                i64::from(u.existed),
+                u.workspace,
+                u.scope,
+                u.key,
+                i64::from(u.key_released),
+                utc
+            ],
+        )
+        .map(drop)
+        .map_err(|e| sql(&e))
+    })
+    .await
+}
+
+/// Every new drive whose recovery sheet nobody is known to have seen, oldest first.
+///
+/// # Errors
+/// The database's errors.
+pub async fn unseen(db: &StateDb) -> Result<Vec<Unseen>, StateError> {
+    db.call(move |conn| {
+        let mut statement = conn
+            .prepare(
+                "SELECT id, volume_guid, repo_id, existed, workspace, scope, key, key_released
+                 FROM backup_unseen_sheets ORDER BY marked_utc, id",
+            )
+            .map_err(|e| sql(&e))?;
+        let rows = statement
+            .query_map([], |r| {
+                Ok(Unseen {
+                    id: r.get(0)?,
+                    volume_guid: r.get(1)?,
+                    repo_id: r.get(2)?,
+                    existed: r.get::<_, i64>(3)? != 0,
+                    workspace: r.get(4)?,
+                    scope: r.get(5)?,
+                    key: r.get(6)?,
+                    key_released: r.get::<_, i64>(7)? != 0,
+                })
+            })
+            .map_err(|e| sql(&e))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| sql(&e))
+    })
+    .await
+}
+
+/// Records that the add of `id`'s idempotency key was released.
+///
+/// # Errors
+/// The database's errors.
+pub async fn set_key_released(db: &StateDb, id: &str) -> Result<(), StateError> {
+    let id = id.to_string();
+    db.call(move |conn| {
+        conn.execute(
+            "UPDATE backup_unseen_sheets SET key_released = 1 WHERE id = ?1",
+            params![id],
+        )
+        .map(drop)
+        .map_err(|e| sql(&e))
+    })
+    .await
+}
+
+/// Forgets the mark of `id`: its sheet reached the app that asked, or its add is undone.
+///
+/// # Errors
+/// The database's errors.
+pub async fn clear_unseen(db: &StateDb, id: &str) -> Result<(), StateError> {
+    let id = id.to_string();
+    db.call(move |conn| {
+        conn.execute(
+            "DELETE FROM backup_unseen_sheets WHERE id = ?1",
+            params![id],
+        )
+        .map(drop)
+        .map_err(|e| sql(&e))
+    })
     .await
 }
 
