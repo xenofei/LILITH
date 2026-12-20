@@ -1229,7 +1229,7 @@ TestCase {
         load(core)
         tryVerify(() => shows(panel.status, line), 5000, texts(panel.status).join(" | "))
         verify(!shows(panel.status, "later version of LILITH"), "plan 4a's placeholder is gone")
-        compare(backupLine(panel).tone, "")
+        compare(backupLine(panel).tone, "warning")
         const open = button(panel.status, "Open Backups")
         verify(open, "the status line's button")
         open.click()
@@ -1243,8 +1243,8 @@ TestCase {
         compare(walk.report(host.panel), [])
     }
 
-    // Each state's line as the core words it, read again on each `backup_changed`; `warning` and
-    // `failed` in the warning tone.
+    // Each state's line as the core words it, read again on each `backup_changed`; `none`,
+    // `warning` and `failed` in the warning tone.
     function test_the_backup_status_line_follows_each_state() { // spec: APP-134, OPS-085
         const core = makeCore()
         const panel = makePanel(core)
@@ -1258,7 +1258,7 @@ TestCase {
                  ["warning", "Backup drive not seen for 7 days", true],
                  ["failed", "Last backup failed: open the Backups panel to see why", true],
                  ["ok", "Backed up just now", false],
-                 ["none", "No backups yet: your work exists only on this disk", false]]) {
+                 ["none", "No backups yet: your work exists only on this disk", true]]) {
             const reads = callsOf(core, "backup.status").length
             core.emit("backups", "event", Shapes.backupChanged(state, line, state === "none" ? null : "dst_aaaaaaaa"))
             tryVerify(() => callsOf(core, "backup.status").length === reads + 1, 5000, "an event reads again: " + line)
@@ -1276,8 +1276,8 @@ TestCase {
         compare(callsOf(core, "backup.status").length, reads)
     }
 
-    // A read that fails says so in a short plain line: the core's message, "The core didn't
-    // answer." with none, and an old core with no backup tools that it is too old.
+    // A read that fails says so in a short line in the warning tone: the core's message,
+    // "The core didn't answer." with none, and an old core with no backup tools that it is too old.
     function test_the_backup_status_line_when_the_read_fails() { // spec: APP-134
         const cases = [
             [Shapes.refusal("backup.tool", "The backup tool failed: it stopped."), "The backup tool failed: it stopped."],
@@ -1290,7 +1290,7 @@ TestCase {
             const failing = makePanel(makeCore())
             load(failing.core, {"backup.status": error})
             tryCompare(backupLine(failing), "text", line, 5000)
-            compare(backupLine(failing).tone, "", line)
+            compare(backupLine(failing).tone, "warning", line)
             verify(button(failing.status, "Open Backups"), "the button stays")
         }
         // A later failure leaves the last line read.
@@ -1303,6 +1303,27 @@ TestCase {
         answer(core, isTool("backup.status"), failed({code: "core.unreachable", message: "Not connected."}))
         wait(100)
         compare(backupLine(panel).text, "Backed up 2 hours ago")
+        compare(backupLine(panel).tone, "", "the tone of the last line read")
+    }
+
+    // While shown, the line is read again on the hour (here shortened), so its age moves on; hidden,
+    // nothing is read.
+    function test_the_backup_status_line_is_read_again_while_shown() { // spec: APP-134, OPS-085
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core, {"backup.status": Shapes.backupStatus("ok", "Backed up 6 days ago")})
+        tryCompare(backupLine(panel), "text", "Backed up 6 days ago", 5000)
+        compare(panel.status.backupRefreshMs, 3600000, "every hour")
+        panel.status.backupRefreshMs = 300
+        answer(core, isTool("backup.status"), Shapes.backupStatus("warning", "Not backed up for 7 days"))
+        tryCompare(backupLine(panel), "text", "Not backed up for 7 days", 5000)
+        compare(backupLine(panel).tone, "warning")
+        panel.visible = false
+        tryVerify(() => !panel.shown, 5000)
+        verify(!panel.status.backupRefresh.running, "the timer stops while hidden")
+        const reads = callsOf(core, "backup.status").length
+        wait(700)
+        compare(callsOf(core, "backup.status").length, reads, "nothing is read while hidden")
     }
 
     function test_open_backups_opens_the_closed_panel_in_the_shell() { // spec: APP-008, APP-133
