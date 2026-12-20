@@ -2285,6 +2285,22 @@ fn leave_unseen(fx: &mut Fx) -> (String, String) {
     (id, key)
 }
 
+/// Each new drive the suite database holds as unseen, with whether its add's key is released.
+fn unseen_released(env: &TestEnv) -> Vec<(String, bool)> {
+    let db = StateDb::open_read_only(
+        &env.env.local_dir().join("state.db"),
+        StateScope::Suite,
+        Arc::new(|what: &str| panic!("fatal: {what}")),
+    )
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let marks = rt.block_on(lil_core::backup::records::unseen(&db)).unwrap();
+    db.close();
+    marks.into_iter().map(|m| (m.id, m.key_released)).collect()
+}
+
 /// Waits until the suite database holds no new drive as unseen.
 fn wait_unmarked(env: &TestEnv) {
     wait_until("no mark is left", || unseen_marks(env).is_empty());
@@ -2977,8 +2993,9 @@ fn marks_that_cant_be_read_hold_every_add_back() {
 }
 
 /// An add left unseen in a workspace that is no longer the default: its key is released in
-/// that workspace's own database, without opening the workspace, so once it is the default
-/// again the same key adds the drive as a new call.
+/// that workspace's own database before the core serves, without opening the workspace, and
+/// no lock of it is held once the core serves: another opener straight after the start takes
+/// them. Once it is the default again the same key adds the drive as a new call.
 #[test] // spec: OPS-050
 fn an_unseen_add_of_another_workspace_releases_its_key_there() {
     let logs = captured();
@@ -2988,15 +3005,28 @@ fn an_unseen_add_of_another_workspace_releases_its_key_there() {
     fx.env.register_workspace(&other, true);
     let before = logs.0.lock().unwrap().len();
     fx.start();
-    wait_unmarked(&fx.env);
-    fx.stop();
+    let served = logs.0.lock().unwrap().len();
+    assert_eq!(
+        unseen_released(&fx.env),
+        [(id.clone(), true)],
+        "released before the core serves"
+    );
     let path = fx.ws.display().to_string();
     assert!(
-        !logs.0.lock().unwrap()[before..]
+        !logs.0.lock().unwrap()[before..served]
             .iter()
             .any(|l| l.contains("workspace open") && l.contains(&path)),
         "the workspace isn't opened"
     );
+    let locks =
+        lil_core::workspace::take_core_locks(&fx.ws, &lil_platform::fs::SystemProbe).unwrap();
+    assert!(
+        locks.is_some(),
+        "no lock of it is held once the core serves"
+    );
+    drop(locks);
+    wait_unmarked(&fx.env);
+    fx.stop();
     assert!(fx.store.get(&entry(&id)).unwrap().is_none());
     fx.env.register_workspace(&fx.ws, true);
     fx.start();

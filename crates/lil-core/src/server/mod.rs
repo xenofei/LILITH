@@ -1005,10 +1005,12 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     }
     let router: Arc<dyn Router> = Arc::new(router);
     // A new backup drive whose recovery sheet an earlier core never knew to reach the app that
-    // asked is hidden before any call can back up to it, list or restore from it; once the core
-    // serves, its add's key is released and it is checked, as restic's password command asks
-    // the core (Appendix L "The recovery sheet").
-    let unseen = backups.hide_unseen().await;
+    // asked is hidden before any call can back up to it, list or restore from it, and its add's
+    // key released here when the add was made outside the default workspace (that workspace's
+    // state.db alone, its locks let go of before any call can open it). Once the core serves,
+    // a default workspace's key is released through its usual open and the drive is checked,
+    // as restic's password command asks the core (Appendix L "The recovery sheet").
+    let unseen = backups.hide_unseen(&hub).await;
     let stats = Arc::new(ServerStats::default());
     let stop = CancellationToken::new();
     let serving = tokio::spawn(serve_with(

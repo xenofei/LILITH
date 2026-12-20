@@ -1832,10 +1832,13 @@ impl Backups {
     /// At the core's start, before anything is served: hides each new drive whose add made the
     /// password and whose sheet a stopped core never knew to reach the app that asked
     /// ([`records::Unseen`]), so nothing backs up to it, lists or restores from it (it is shown
-    /// as `checking`); one removed since is left alone. Marks that can't be read refuse every
-    /// add till the next start. What it returns is for [`Backups::undo_unseen`], once the core
-    /// serves. Its log lines name the destination only.
-    pub async fn hide_unseen(&self) -> Vec<records::Unseen> {
+    /// as `checking`); one removed since is left alone. Then releases, once, the idempotency
+    /// keys of the adds made with no workspace or in one that isn't the default
+    /// ([`Backups::release_keys`]): such a workspace's `state.db` is opened alone and closed
+    /// again, its locks let go of before any call can open it. Marks that can't be read refuse
+    /// every add till the next start. What it returns is for [`Backups::undo_unseen`], once the
+    /// core serves. Its log lines name the destination only.
+    pub async fn hide_unseen(&self, hub: &WorkspaceHub) -> Vec<records::Unseen> {
         let db = self.states.suite();
         let read = match self.fp.hit("backup.unseen_read") {
             Ok(()) => records::unseen(db).await.ok(),
@@ -1864,27 +1867,41 @@ impl Backups {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push((mark.id.clone(), Left::Checking));
         }
+        self.release_keys(hub, &mut marks, false).await;
         marks
     }
 
+    /// Releases the idempotency key of each add in `marks` not released yet
+    /// ([`Backups::release_key`]) whose workspace is the default (`default`), or isn't; each
+    /// released one is recorded so, here and in the database.
+    async fn release_keys(&self, hub: &WorkspaceHub, marks: &mut [records::Unseen], default: bool) {
+        let default_id = hub.default_ref().map(|ws| ws.id);
+        for mark in marks.iter_mut().filter(|m| {
+            !m.key_released && (default_id.as_deref() == Some(m.workspace.as_str())) == default
+        }) {
+            if self.release_key(hub, mark).await {
+                mark.key_released = true;
+                if records::set_key_released(self.states.suite(), &mark.id)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(destination = %mark.id, "an undone add's released key can't be recorded");
+                }
+            }
+        }
+    }
+
     /// Once the core serves (restic's password command asks it), with the marks
-    /// [`Backups::hide_unseen`] read: first each add's idempotency key is released, once
-    /// ([`Backups::release_key`]); then, under the destinations' lock, a mark whose destination
+    /// [`Backups::hide_unseen`] read: first the idempotency keys of the adds made in the default
+    /// workspace are released, once, through its usual open ([`Backups::release_keys`]); then, under the destinations' lock, a mark whose destination
     /// was removed is cleared without touching its drive, and each other is checked in turn
     /// ([`Backups::undo_left`]): kept, undone as a failed add is, or left marked for the next
     /// start. One kept or undone is announced and unhidden, and its mark cleared.
-    pub async fn undo_unseen(&self, hub: &WorkspaceHub, marks: Vec<records::Unseen>) {
+    pub async fn undo_unseen(&self, hub: &WorkspaceHub, mut marks: Vec<records::Unseen>) {
         if marks.is_empty() {
             return;
         }
-        let db = self.states.suite();
-        for mark in marks.iter().filter(|m| !m.key_released) {
-            if self.release_key(hub, mark).await
-                && records::set_key_released(db, &mark.id).await.is_err()
-            {
-                tracing::warn!(destination = %mark.id, "an undone add's released key can't be recorded");
-            }
-        }
+        self.release_keys(hub, &mut marks, true).await;
         // A test may hold the pass here, before it starts: it waits while the fail point errs,
         // a minute at most.
         let _ = tokio::time::timeout(SUBMITTED_HOLD, async {
@@ -2071,9 +2088,9 @@ impl Backups {
     }
 
     /// Releases the idempotency key of the add `mark` names, in the database it is in: the
-    /// suite's, the default workspace's (opened for it, as its first call opens it), or another
-    /// registered workspace's, through its `state.db` alone
-    /// ([`WorkspaceHub::forget_key_unopened`]). A workspace no longer registered can't be
+    /// suite's, the default workspace's (opened for it, as its first call opens it, once the
+    /// core serves), or another registered workspace's, through its `state.db` alone
+    /// ([`WorkspaceHub::forget_key_unopened`], before the core serves). A workspace no longer registered can't be
     /// reached by a call: its key is left to expire. Whether it is released (else the next
     /// start tries again).
     async fn release_key(&self, hub: &WorkspaceHub, mark: &records::Unseen) -> bool {
