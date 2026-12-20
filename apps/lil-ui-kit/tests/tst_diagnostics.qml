@@ -1242,12 +1242,17 @@ TestCase {
         const dock = shell.docks.diagnostics
         tryVerify(() => shell.docks.home.content && shell.docks.home.content.width > 0, 5000, "the docks are laid out")
         tryVerify(() => dock.content && dock.content.core === core, 5000)
+        // The Default layout closes every open dock as it is applied: open Backups after it.
+        tryVerify(() => shell.layoutSettled, 5000, "the layout is settled")
         verify(dock.content.Accessible.name === "Diagnostics")
         compare(dock.content.shell, shell, "the shell reaches the panel")
         verify(!shell.docks.backups.isOpen, "Backups stays closed in the Default layout")
         verify(shell.docks.backups.content.Accessible.name === "Backups")
         dock.content.status.openBackups()
         tryVerify(() => shell.docks.backups.isOpen, 5000)
+        // Shown, it reads the backup status through the shell's core.
+        tryVerify(() => shell.docks.backups.content.shown, 5000, shell.docks.backups.onScreenTerms())
+        tryVerify(() => core.calls.some(c => c.name === "backup.status"), 5000, "it reads the status")
         tryVerify(() => shows(shell.docks.backups.content, "Add a backup drive"), 5000, "its buttons")
     }
 
