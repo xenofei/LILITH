@@ -6,7 +6,9 @@
 //! and returns the [`DesktopSettings`] `desktop.get` returns too, and `app/set_context`
 //! (Appendix G "Session and listing tools"), which needs `context.v1` and sets the session's
 //! project; and of protocol 1.4 (Appendix H), `app/thumbs.request`, `app/asset.trust` and
-//! `app/asset.ai_edit`, which need `assets.v1`, and a confirmation's `files` and `facts`.
+//! `app/asset.ai_edit`, which need `assets.v1`, and a confirmation's `files` and `facts`; and
+//! of protocol 1.5 (Appendix M "App reports"), `app/diagnostics.report`, which needs
+//! `diagnostics.v1`.
 //!
 //! The confirmation list is bounded in bytes (Appendix D "Framing", "bounded in bytes"): a
 //! row's `arguments` longer than [`JSON_LISTED_BYTES`] of JSON are cut, with
@@ -106,6 +108,28 @@ pub const ASSET_TRUST: &str = "app/asset.trust";
 pub const ASSET_AI_EDIT: &str = "app/asset.ai_edit";
 /// The capability the three `app/*` methods of protocol 1.4 need.
 pub const ASSETS_CAPABILITY: &str = "assets.v1";
+
+/// `app/diagnostics.report` (protocol 1.5; Appendix M "App reports"): an app's report of a
+/// problem in itself, which the core turns into an occurrence of a finding.
+pub const DIAGNOSTICS_REPORT: &str = "app/diagnostics.report";
+/// The capability `app/diagnostics.report` needs.
+pub const DIAGNOSTICS_CAPABILITY: &str = "diagnostics.v1";
+/// The codes an app may report (Appendix M "App reports"); any other is `params.invalid`.
+pub const APP_REPORT_CODES: [&crate::CodeSpec; 3] = [
+    &crate::codes::UI_FROZEN,
+    &crate::codes::UI_QT_WARNING,
+    &crate::codes::CORE_NOT_ANSWERING,
+];
+/// The frozen-interface detector's heartbeat (Appendix M "App reports"): the stall watcher's
+/// `{heartbeat: "frozen_interface"}` report.
+pub const FROZEN_INTERFACE_HEARTBEAT: &str = "frozen_interface";
+/// The heartbeats an app may report, each with its interval (Appendix M "Values": the
+/// frozen-interface detector's, every 10 minutes while the stall watcher runs); any other name
+/// is `params.invalid`.
+pub const APP_HEARTBEATS: [(&str, std::time::Duration); 1] = [(
+    FROZEN_INTERFACE_HEARTBEAT,
+    std::time::Duration::from_secs(600),
+)];
 
 /// The most confirmations one `app/confirmations.list` returns, and its default.
 pub const LIST_LIMIT_MAX: u32 = 500;
@@ -662,6 +686,38 @@ pub struct AiEditParams {
 pub struct AiEditResult {
     pub human_edit: serde_json::Value,
 }
+
+/// `app/diagnostics.report` params (Appendix D, Appendix M "App reports"): a report
+/// `{code, place, message, data}`, or a detector's heartbeat `{heartbeat}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum DiagnosticsReportParams {
+    Report(AppReport),
+    Heartbeat(AppHeartbeat),
+}
+
+/// A report: `code` one of [`APP_REPORT_CODES`], `place` `<component>:<subject>` (Appendix M
+/// "Places and finding ids"), `message` with its paths already redacted by the app, `data` an
+/// object (`limited` is the core's, never the app's).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppReport {
+    pub code: String,
+    pub place: String,
+    pub message: String,
+    pub data: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A heartbeat: `heartbeat` one of [`APP_HEARTBEATS`]' names, with no code.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppHeartbeat {
+    pub heartbeat: String,
+}
+
+/// `app/diagnostics.report` result: `{}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DiagnosticsReportResult {}
 
 #[cfg(test)]
 mod tests {

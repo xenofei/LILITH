@@ -556,6 +556,67 @@ fn ten_thousand_reports_in_a_second_are_one_finding() {
     assert_eq!(events(&d, &path, "failure").len(), stored.len());
 }
 
+/// Appendix M "An occurrence", "App reports": a repeat's `data.limited` (an app report's
+/// held-back count) adds to its row's, a missing one counting 0, so a count that falls in a
+/// row as a repeat isn't lost; the row's other data stays its first report's.
+#[test] // spec: QA-113, QA-118
+fn a_repeat_adds_its_limited_count_to_its_row() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let d = diagnostics(&env, &clock);
+    let at = Place::new(Component::Process, "lil-image");
+    d.report(
+        &codes::UI_FROZEN,
+        at.clone(),
+        "first",
+        json!({"ms": 6000, "limited": 2}),
+    );
+    clock.advance(Duration::from_millis(40));
+    d.report(
+        &codes::UI_FROZEN,
+        at.clone(),
+        "second",
+        json!({"ms": 7000, "limited": 3}),
+    );
+    clock.advance(Duration::from_millis(40));
+    d.report(&codes::UI_FROZEN, at.clone(), "third", json!({"ms": 8000}));
+
+    let path = store_path(&env);
+    let stored = rows(&d, &path, "SELECT message, data, repeats FROM occurrences");
+    let data: Value = serde_json::from_str(stored[0][1].as_str().unwrap()).unwrap();
+    assert_eq!(
+        (stored.len(), &stored[0][0], data, &stored[0][2]),
+        (
+            1,
+            &json!("first"),
+            json!({"ms": 6000, "limited": 5}),
+            &json!(3)
+        )
+    );
+    // A row whose first report had no data takes a repeat's count as its `limited`.
+    let other = Place::new(Component::Process, "lil-video");
+    d.report(&codes::UI_FROZEN, other.clone(), "first", Value::Null);
+    d.report(
+        &codes::UI_FROZEN,
+        other.clone(),
+        "second",
+        json!({"limited": 4}),
+    );
+    let listed = d.findings(None, None);
+    let f = listed
+        .findings
+        .iter()
+        .find(|f| f.place == "process:lil-video")
+        .unwrap();
+    let detail = d.finding(&f.id).unwrap();
+    let shown: Vec<(u64, Option<&Value>)> = detail
+        .occurrences
+        .iter()
+        .map(|o| (o.repeats, o.data.as_ref()))
+        .collect();
+    assert_eq!(shown, [(2, Some(&json!({"limited": 4})))]);
+}
+
 // ---------------------------------------------------------------------------------------------
 // The tools, through a core.
 // ---------------------------------------------------------------------------------------------

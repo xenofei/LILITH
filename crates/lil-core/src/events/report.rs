@@ -65,6 +65,22 @@ impl PlaceComponent {
             PlaceComponent::Check => "check",
         }
     }
+
+    /// The component a place writes as `name` ([`PlaceComponent::as_str`]); `None` for a name
+    /// that isn't one (an app's report names its place's component as text).
+    pub fn parse(name: &str) -> Option<PlaceComponent> {
+        [
+            PlaceComponent::Engine,
+            PlaceComponent::Volume,
+            PlaceComponent::Workspace,
+            PlaceComponent::Process,
+            PlaceComponent::Qml,
+            PlaceComponent::Qt,
+            PlaceComponent::Check,
+        ]
+        .into_iter()
+        .find(|c| c.as_str() == name)
+    }
 }
 
 /// What the route hands each report to: Diagnostics, which the server installs.

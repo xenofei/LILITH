@@ -285,13 +285,14 @@ pub struct OccurrenceRow {
 }
 
 /// A repeat within an occurrence row's time: the row of `finding` at `at_ms` and `seq` now
-/// counts `repeats`.
+/// counts `repeats`, and holds `data` when the repeat changed it (its `limited`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepeatsRow {
     pub finding: String,
     pub at_ms: i64,
     pub seq: u64,
     pub repeats: u64,
+    pub data: Option<String>,
 }
 
 /// A detector's or check's last run (the `heartbeats` table), written whole: a diagnostics
@@ -1322,13 +1323,15 @@ fn insert(conn: &mut Connection, rows: &[Row]) -> rusqlite::Result<()> {
             }
             Row::Repeats(r) => {
                 tx.prepare_cached(
-                    "UPDATE occurrences SET repeats = ?4 WHERE finding = ?1 AND at = ?2 AND seq = ?3",
+                    "UPDATE occurrences SET repeats = ?4, data = COALESCE(?5, data) \
+                     WHERE finding = ?1 AND at = ?2 AND seq = ?3",
                 )?
                 .execute(params![
                     r.finding,
                     r.at_ms,
                     i64::try_from(r.seq).unwrap_or(i64::MAX),
-                    i64::try_from(r.repeats).unwrap_or(i64::MAX)
+                    i64::try_from(r.repeats).unwrap_or(i64::MAX),
+                    r.data
                 ])?;
             }
             Row::Heartbeat(r) => {

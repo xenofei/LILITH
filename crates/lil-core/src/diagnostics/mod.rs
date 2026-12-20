@@ -485,6 +485,7 @@ impl Diagnostics {
         // done under the lock instead.
         let opens = lock(&self.findings).opens_row(code.code, &place, now);
         let kept = opens.then(|| self.kept(message, &data));
+        let limited = data.get("limited").and_then(Value::as_u64).unwrap_or(0);
         let mut findings = lock(&self.findings);
         let mut fx = Effects::default();
         findings.occur(
@@ -493,6 +494,7 @@ impl Diagnostics {
             now_ms,
             now,
             || kept.unwrap_or_else(|| self.kept(message, &data)),
+            limited,
             &mut fx,
         );
         self.apply(fx);
@@ -504,14 +506,7 @@ impl Diagnostics {
         let suite_toml = self.env.read_suite_toml().ok();
         let redactor = crate::redact::redactor_for(&self.env, suite_toml.as_deref());
         let message = cut_message(&redactor.text(message).0, STORED_MESSAGE_CHARS);
-        let data = (!data.is_null()).then(|| {
-            let text = redactor.text(&data.to_string()).0;
-            if text.len() > MAX_DATA_BYTES {
-                json!({"cut": true, "bytes": text.len()}).to_string()
-            } else {
-                text
-            }
-        });
+        let data = (!data.is_null()).then(|| cut_data(redactor.text(&data.to_string()).0, data));
         let span = crate::events::span::current().map(|s| s.id().to_string());
         Kept {
             message,
@@ -657,6 +652,20 @@ impl ConnObserver for Diagnostics {
     fn closed(&self, _conn_id: u64) {}
 }
 
+/// `text`, the redacted `data`, as an occurrence row keeps it: whole, or past
+/// [`MAX_DATA_BYTES`] cut to its size, with `data`'s `limited` (an app report's held-back count)
+/// kept, so a repeat's adds to it exactly (findings module docs).
+fn cut_data(text: String, data: &Value) -> String {
+    if text.len() <= MAX_DATA_BYTES {
+        return text;
+    }
+    let mut cut = json!({"cut": true, "bytes": text.len()});
+    if let Some(limited) = data.get("limited").and_then(Value::as_u64) {
+        cut["limited"] = Value::from(limited);
+    }
+    cut.to_string()
+}
+
 /// [`Diagnostics::recent`] with each `last_message` as kept, for the bundle to redact before
 /// it cuts. It waits for the store's writer to commit every error queued before it, so it reads
 /// them all (a just-recorded error too); it blocks, so the tool and the bundle run it with
@@ -664,4 +673,29 @@ impl ConnObserver for Diagnostics {
 pub(crate) fn recent_uncut(store: &Store, limit: u32) -> Vec<ErrorGroup> {
     store.flush();
     recent::groups(&store.recent_errors(RECENT_CAPACITY), limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Data past its bound is cut to its size, keeping an app report's held-back count, so the
+    /// count a repeat adds to stays exact.
+    #[test] // spec: QA-113, QA-118
+    fn cut_data_keeps_its_limited_count() {
+        let small = json!({"ms": 6000, "limited": 2});
+        assert_eq!(cut_data(small.to_string(), &small), small.to_string());
+
+        let big = json!({"text": "x".repeat(MAX_DATA_BYTES), "limited": 2});
+        let text = big.to_string();
+        let bytes = text.len();
+        let cut: Value = serde_json::from_str(&cut_data(text, &big)).unwrap();
+        assert_eq!(cut, json!({"cut": true, "bytes": bytes, "limited": 2}));
+
+        let big = json!({"text": "x".repeat(MAX_DATA_BYTES)});
+        let text = big.to_string();
+        let bytes = text.len();
+        let cut: Value = serde_json::from_str(&cut_data(text, &big)).unwrap();
+        assert_eq!(cut, json!({"cut": true, "bytes": bytes}));
+    }
 }

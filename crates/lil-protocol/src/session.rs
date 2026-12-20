@@ -55,7 +55,8 @@ pub fn takes_all_topics(protocol: &str) -> bool {
 /// (`app/desktop.set` needs it) and `context.v1` (`app/set_context` needs it), and plan 4a's
 /// later capabilities follow them; 1.3 adds `proof.v1`, which says the core answers `core/prove`
 /// (no call needs it: `core/prove` comes before a hello can share anything); 1.4 adds
-/// `assets.v1` (`app/thumbs.request`, `app/asset.trust` and `app/asset.ai_edit` need it).
+/// `assets.v1` (`app/thumbs.request`, `app/asset.trust` and `app/asset.ai_edit` need it); 1.5
+/// adds `diagnostics.v1` (`app/diagnostics.report` needs it).
 pub const CAPABILITIES: &[&str] = &[
     "events.v1",
     "tools.v1",
@@ -67,6 +68,7 @@ pub const CAPABILITIES: &[&str] = &[
     "context.v1",
     "proof.v1",
     "assets.v1",
+    "diagnostics.v1",
 ];
 
 /// `<CARGO_PKG_VERSION>+<LIL_BUILD_ID or "local">`; the suffix is fixed at compile time by
@@ -206,6 +208,9 @@ pub fn schema_hash() -> String {
             // Unreleased within 1.4: the confirmation list bounded in bytes (ARCH-025).
             schemars::schema_for!(crate::app::ConfirmationGetParams),
             schemars::schema_for!(crate::app::ConfirmationGetResult),
+            // Protocol 1.5 (`EventParams` gained `v` and `span` above).
+            schemars::schema_for!(crate::app::DiagnosticsReportParams),
+            schemars::schema_for!(crate::app::DiagnosticsReportResult),
         ];
         let all = serde_json::Value::Array(
             schemas
@@ -524,9 +529,9 @@ mod tests {
 
     /// Protocol 1.4 (Appendix D, P4b-R7): 1.3's list, then `assets.v1`, by content and in
     /// order; a 1.3 client keeps working and never shares `assets.v1`. Protocol 1.5 (plan DF,
-    /// PDF-R5) adds the optional `v` and `span` on events; its `diagnostics.v1` comes with
-    /// `core/ping` (PDF-R16).
-    #[test] // spec: ARCH-029, APP-039, APP-043, QA-107
+    /// PDF-R5, PDF-R15) adds the optional `v` and `span` on events and `diagnostics.v1` after
+    /// `assets.v1` (`app/diagnostics.report` needs it); a 1.4 client never shares it.
+    #[test] // spec: ARCH-029, APP-039, APP-043, QA-107, QA-118
     fn protocol_is_1_5_and_offers_assets_v1() {
         assert_eq!(PROTOCOL.to_string(), "1.5");
         assert_eq!(
@@ -542,7 +547,16 @@ mod tests {
                 "context.v1",
                 "proof.v1",
                 "assets.v1",
+                "diagnostics.v1",
             ]
+        );
+        let of_1_4: Vec<String> = CAPABILITIES[..10].iter().map(|s| s.to_string()).collect();
+        let shared = shared_capabilities(&of_1_4, CAPABILITIES);
+        assert_eq!(shared, of_1_4, "a 1.4 client shares what it offers");
+        assert!(!shared.iter().any(|c| c == "diagnostics.v1"));
+        assert_eq!(
+            negotiate(v(1, 4), PROTOCOL),
+            Negotiation::Compatible { minor: 4 }
         );
         let of_1_3: Vec<String> = CAPABILITIES[..9].iter().map(|s| s.to_string()).collect();
         let shared = shared_capabilities(&of_1_3, CAPABILITIES);
@@ -716,8 +730,11 @@ mod tests {
         // 1.4: `app/confirmation.get` pages within the line cap (ARCH-025), with
         // `ConfirmationGetParams.cursor` and `ConfirmationGetResult.next_cursor`,
         // `870d94c6b94750e9` before. 1.5 (plan DF, PDF-R5) added `EventParams`' optional `v`
-        // and `span` (`SpanFields`, `SpanKind`, `SpanStatus`), `534ae80f73ba1792` before.
-        assert_eq!(h, "5d2dc9eed5c0162e");
+        // and `span` (`SpanFields`, `SpanKind`, `SpanStatus`), `534ae80f73ba1792` before. Also
+        // within 1.5, before its release: `app/diagnostics.report`'s `DiagnosticsReportParams`
+        // (a report `AppReport` or a heartbeat `AppHeartbeat`) and `DiagnosticsReportResult`
+        // (Appendix D, Appendix M "App reports"), `5d2dc9eed5c0162e` before.
+        assert_eq!(h, "6629dc72b789d3ab");
     }
 
     #[test] // spec: ARCH-029

@@ -10,8 +10,10 @@
 //!   clock's monotonic time) are that one occurrence row, which counts them (`repeats`), so a
 //!   fault that repeats a thousand times a second fills neither the store nor the panel. Each
 //!   occurrence row publishes one `failure` event; a repeat publishes none. The message and data
-//!   of a row are those of its first report, redacted as a bundle's entries are; its `span` is
-//!   the span that report ran in (QA-107), which its `failure` event carries too.
+//!   of a row are those of its first report, redacted as a bundle's entries are, but for
+//!   `data.limited` (an app report's held-back count, Appendix M "App reports"): a repeat's adds
+//!   to its row's, a missing one counting 0, so no count is lost. Its `span` is the span that
+//!   report ran in (QA-107), which its `failure` event carries too.
 //! - **States.** A finding is `new` until it is seen (`diagnostics.seen`), then `ongoing`. One
 //!   that occurs after it was closed (`verified_fixed` or `dismissed`), or while it carries a
 //!   claim of a fix (`verifying`, QA-114, or snoozed since: a snooze keeps the claim), `came_back`, with `came_back_after` the claim's fix and build; seen, it is `ongoing` too (`came_back_after` stays, as history). `snoozed` lasts
@@ -258,6 +260,8 @@ struct Window {
     at_ms: i64,
     seq: u64,
     repeats: u64,
+    /// The row's data as stored.
+    data: Option<String>,
 }
 
 /// One finding in memory.
@@ -408,6 +412,23 @@ impl Entry {
     }
 }
 
+/// Adds a repeat's `limited` to its row's `data` (module docs); whether `data` changed. Data
+/// that isn't an object (it always is) stays as it is.
+fn add_limited(data: &mut Option<String>, limited: u64) -> bool {
+    if limited == 0 {
+        return false;
+    }
+    let mut row = match data.as_deref().map(serde_json::from_str::<Value>) {
+        None => Map::new(),
+        Some(Ok(Value::Object(row))) => row,
+        Some(_) => return false,
+    };
+    let was = row.get("limited").and_then(Value::as_u64).unwrap_or(0);
+    row.insert("limited".into(), Value::from(was.saturating_add(limited)));
+    *data = Some(Value::Object(row).to_string());
+    true
+}
+
 /// A `finding_changed` event.
 fn changed(id: &str, state: State, was: Option<State>) -> Value {
     json!({
@@ -437,7 +458,9 @@ impl Findings {
 
     /// One occurrence of `code` at `place`, at `now_ms` (Unix ms) and `now` (the clock's
     /// monotonic time). `keep` gives the message and data, and is called only when the
-    /// occurrence opens a row.
+    /// occurrence opens a row; `limited` is its `data.limited` (0 for none), which a repeat adds
+    /// to its row's (module docs).
+    #[expect(clippy::too_many_arguments, reason = "one occurrence's parts")]
     pub fn occur(
         &mut self,
         code: &str,
@@ -445,6 +468,7 @@ impl Findings {
         now_ms: i64,
         now: Duration,
         keep: impl FnOnce() -> Kept,
+        limited: u64,
         fx: &mut Effects,
     ) {
         let key = finding_key(code, place);
@@ -485,11 +509,15 @@ impl Findings {
         match &mut entry.window {
             Some(w) if !opens => {
                 w.repeats += 1;
+                let data = add_limited(&mut w.data, limited)
+                    .then(|| w.data.clone())
+                    .flatten();
                 fx.rows.push(Row::Repeats(RepeatsRow {
                     finding: entry.key.clone(),
                     at_ms: w.at_ms,
                     seq: w.seq,
                     repeats: w.repeats,
+                    data,
                 }));
             }
             _ => {
@@ -507,7 +535,7 @@ impl Findings {
                     at_ms: now_ms,
                     seq,
                     message: kept.message,
-                    data: kept.data,
+                    data: kept.data.clone(),
                     env_record: None,
                     span: kept.span,
                     repeats: 1,
@@ -517,6 +545,7 @@ impl Findings {
                     at_ms: now_ms,
                     seq,
                     repeats: 1,
+                    data: kept.data,
                 });
             }
         }
@@ -840,7 +869,7 @@ mod tests {
             data: None,
             span: None,
         };
-        findings.occur(code, &place, 1_000, Duration::ZERO, keep, &mut fx);
+        findings.occur(code, &place, 1_000, Duration::ZERO, keep, 0, &mut fx);
         let id = finding_id(code, &place);
         findings.snooze(&id, 2_000, 1_000, &mut fx).unwrap();
         let mut fx = Effects::default();
@@ -868,7 +897,7 @@ mod tests {
             data: None,
             span: None,
         };
-        findings.occur(code, &place, 1_000, Duration::ZERO, keep, &mut fx);
+        findings.occur(code, &place, 1_000, Duration::ZERO, keep, 0, &mut fx);
 
         let mut fx = Effects::default();
         let passed = findings.pass(code, &place, 2_000, &mut fx).unwrap();
@@ -890,7 +919,15 @@ mod tests {
             "a closed one stays"
         );
         // It happening again brings it back.
-        findings.occur(code, &place, 4_000, Duration::from_secs(4), keep, &mut fx);
+        findings.occur(
+            code,
+            &place,
+            4_000,
+            Duration::from_secs(4),
+            keep,
+            0,
+            &mut fx,
+        );
         assert_eq!(findings.of(code, &place).unwrap().state, State::CameBack);
     }
 

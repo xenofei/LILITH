@@ -113,6 +113,9 @@
 //!   problem to Diagnostics through the bus's [`DiagnosticsSink`]
 //!   ([`EventBus::diagnostics_sink`]), which the server routes to Diagnostics once it is
 //!   built ([`EventBus::set_reporter`]), so no module but the server names `diagnostics`.
+//! - **Apps' heartbeats** (QA-117; [`heartbeats`]). The last `{heartbeat}` report of each
+//!   app's detector ([`EventBus::app_heartbeats`]), which the router records and Diagnostics
+//!   reads.
 //!
 //! **Locks.** One `std` mutex guards the topics and the clients; each client's queue has its
 //! own, taken after the bus lock when both are needed. Nothing is awaited while either is
@@ -137,8 +140,11 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
+pub mod heartbeats;
 pub mod report;
 pub mod span;
+
+pub use heartbeats::{AppHeartbeat, AppHeartbeats};
 
 pub use report::{
     CORE_PROCESS, DiagnosticsSink, FailureLatch, PlaceComponent, PlacedSink, Reporter,
@@ -240,6 +246,8 @@ pub struct EventBus {
     budgeted: span::Budgeted,
     /// The core's reporting route ([`report`]).
     diagnostics: DiagnosticsSink,
+    /// Apps' heartbeats ([`heartbeats`]).
+    app_heartbeats: AppHeartbeats,
 }
 
 #[derive(Default)]
@@ -496,7 +504,13 @@ impl EventBus {
             }),
             budgeted: span::Budgeted::default(),
             diagnostics: DiagnosticsSink::default(),
+            app_heartbeats: AppHeartbeats::default(),
         }
+    }
+
+    /// Apps' heartbeats ([`heartbeats`]): the router records them, Diagnostics reads them.
+    pub fn app_heartbeats(&self) -> &AppHeartbeats {
+        &self.app_heartbeats
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {

@@ -72,12 +72,12 @@ fn hello_returns_session_and_shared_capabilities() {
     assert_eq!(second["result"]["instance_id"], instance, "{second}");
     assert_ne!(second["result"]["session_id"], session, "{second}");
     // The session runs at the lower minor, 1.5, and shares the core's list: protocol 1.1's
-    // five capabilities, then `queue.v1`, `desktop.v1` and `context.v1` (later capabilities
-    // follow them).
+    // five capabilities, then `queue.v1`, `desktop.v1` and `context.v1`, `proof.v1`,
+    // `assets.v1` and 1.5's `diagnostics.v1`.
     assert_eq!(second["result"]["protocol"], "1.5", "{second}");
     let shared = second["result"]["capabilities"].as_array().unwrap();
     assert_eq!(
-        shared[..8],
+        shared[..],
         [
             "events.v1",
             "tools.v1",
@@ -86,9 +86,31 @@ fn hello_returns_session_and_shared_capabilities() {
             "caps.v1",
             "queue.v1",
             "desktop.v1",
-            "context.v1"
+            "context.v1",
+            "proof.v1",
+            "assets.v1",
+            "diagnostics.v1"
         ],
         "{second}"
+    );
+    // A 1.4 client keeps working: it shares what it offers, never `diagnostics.v1`.
+    let mut of_1_4 = RawPipe::connect(&env);
+    let fifth = of_1_4.hello(json!({
+        "protocol": "1.4",
+        "capabilities": lil_protocol::CAPABILITIES[..10],
+    }));
+    assert_eq!(fifth["result"]["protocol"], "1.4", "{fifth}");
+    assert_eq!(
+        fifth["result"]["capabilities"],
+        json!(lil_protocol::CAPABILITIES[..10]),
+        "{fifth}"
+    );
+    assert!(
+        !fifth["result"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("diagnostics.v1")),
+        "{fifth}"
     );
     // A 1.1 client keeps working: it shares its five, never `queue.v1`.
     let mut older = RawPipe::connect(&env);

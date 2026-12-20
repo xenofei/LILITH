@@ -2,8 +2,8 @@
 //! background [`runtime`], with the list models of [`json_list_model`], the live-preview feed
 //! of [`preview_feed`], and [`layout`], the shell's layout file and shortcut map), and the calls
 //! `apps/lil-image/main.cpp` makes: the boot plan and the single instance before Qt starts
-//! ([`boot`]), the app's log (ARCH-117, ARCH-119), the Qt log lines, the start times and the
-//! core session.
+//! ([`boot`]), the app's log (ARCH-117, ARCH-119), the Qt log lines, the start times, the
+//! core session and the stall watchdog's frozen-interface report (`report_ui_frozen`).
 
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -65,6 +65,16 @@ pub mod ffi {
         /// Call it before the QML engine makes `Core`. Empty, or why it can't (then `Core` is
         /// `unavailable`).
         fn serve_core() -> String;
+
+        /// The stall watchdog's reporter (`lilshim::setStallReporter`; Appendix M "App
+        /// reports"): the GUI thread hasn't answered for `stalled_ms` ms. Called on the
+        /// watcher's thread, it queues `ui.frozen` on the core session's runtime and returns at
+        /// once (`runtime::queue_report`); with no session the report is dropped and counted.
+        fn report_ui_frozen(stalled_ms: u64);
+
+        /// The stall watchdog's heartbeat (`lilshim::setStallHeartbeat`; Appendix M "App
+        /// reports"): queues `{heartbeat: "frozen_interface"}` as `report_ui_frozen` does.
+        fn report_frozen_heartbeat();
     }
 }
 
@@ -174,6 +184,14 @@ fn wait_for_exports() {
 
 fn export_file(token: &str) -> String {
     crate::exports::export_file(token)
+}
+
+fn report_ui_frozen(stalled_ms: u64) {
+    runtime::queue_report(runtime::frozen_report(stalled_ms));
+}
+
+fn report_frozen_heartbeat() {
+    runtime::queue_report(runtime::frozen_heartbeat());
 }
 
 fn note_start_time(what: &str, ms: f64) {

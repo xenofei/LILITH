@@ -49,6 +49,17 @@
 //!   QML only when QML subscribed to it. Before the throttle, each event goes through the
 //!   live-preview feed ([`super::preview_feed`]), which takes a preview's frame out of it for the
 //!   image provider.
+//! - **App reports** (Appendix M "App reports"; QA-118, PDF-R15). The newest runtime with a
+//!   session is the one an app's reports go out on ([`queue_report`]): from any thread, the
+//!   stall watchdog's included, a report is queued on this runtime and the caller returns at
+//!   once, never waiting on the session, the core or the GUI thread. The task sends it as
+//!   `app/diagnostics.report` when the connection is ready and shares `diagnostics.v1`; with no
+//!   such connection, or no runtime, the report is dropped and counted
+//!   ([`app_reports_dropped`]; the count goes to the app's log when the runtime reports went
+//!   out on ends, at the app's shutdown), and nothing waits. A frozen interface's report
+//!   ([`frozen_report`]) is `ui.frozen` at the app's process, `process:lil-image`; the
+//!   frozen-interface detector's heartbeat ([`frozen_heartbeat`]) goes the same way, except
+//!   that one queued before the connection is ready is sent once it is (one at most waits).
 //! - **Shutdown.** Dropping the runtime gives its tasks 100 ms to end; the session is dropped
 //!   with the last of them, which closes its connection.
 
@@ -56,12 +67,14 @@
 #![allow(clippy::result_large_err)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::Duration;
 
 use lil_client::session::{Session, SessionState, UnavailableCause};
 use lil_client::{ClientConfig, ClientError};
-use lil_protocol::codes::{CONFIRM_EXPIRED, PARAMS_INVALID};
+use lil_protocol::app::{DIAGNOSTICS_CAPABILITY, DIAGNOSTICS_REPORT, FROZEN_INTERFACE_HEARTBEAT};
+use lil_protocol::codes::{CONFIRM_EXPIRED, PARAMS_INVALID, UI_FROZEN};
 use lil_protocol::{
     ALL_TOPICS, CLIENT_QUEUE, ErrorBody, EventKind, EventParams, HelloResult, NO_WORKSPACE,
     Outcome, ToolOutput,
@@ -403,6 +416,7 @@ impl Runtime {
                 rt.spawn(watch_state(shared.clone(), session.state()));
                 rt.spawn(pump(shared.clone(), session.events(), forgotten_rx));
                 rt.spawn(edit_topics(shared.clone(), edits_rx));
+                link_reports(rt.handle().clone(), &shared);
             }
             None => shared.gui.push(Delivery::State(StateView {
                 connection: "unavailable",
@@ -612,6 +626,7 @@ impl Drop for Runtime {
             // Dropped inside the runtime's context: the tasks hold the rest of `Shared`.
             let _entered = rt.enter();
             if let Some(shared) = self.shared.take() {
+                unlink_reports(&shared);
                 lock(&shared.gui.state).gone = true;
                 drop(shared);
             }
@@ -619,6 +634,183 @@ impl Drop for Runtime {
         // The tasks end, and the last one drops the session, closing its connection, within a
         // short bound: the GUI thread never waits on the core itself (APP-024).
         rt.shutdown_timeout(SHUTDOWN_WAIT);
+    }
+}
+
+/// The runtime an app's reports go out on (module docs, "App reports"): its handle, and its
+/// shared state held weakly, so a report never keeps the session alive.
+struct ReportLink {
+    handle: tokio::runtime::Handle,
+    shared: Weak<Shared>,
+}
+
+/// The newest runtime with a session; `None` before one starts and after it is dropped.
+static REPORT_LINK: Mutex<Option<ReportLink>> = Mutex::new(None);
+/// The reports dropped for want of a connection that takes them.
+static REPORTS_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Makes the runtime of `handle` and `shared` the one reports go out on.
+fn link_reports(handle: tokio::runtime::Handle, shared: &Arc<Shared>) {
+    *lock(&REPORT_LINK) = Some(ReportLink {
+        handle,
+        shared: Arc::downgrade(shared),
+    });
+}
+
+/// Reports no longer go out on `shared`'s runtime, if they did.
+/// The app's log is told how many reports were dropped, when there were any (Appendix M "App
+/// reports": "counted in the app"): at the end of the runtime reports went out on, which is the
+/// app's shutdown.
+fn unlink_reports(shared: &Arc<Shared>) {
+    let mut link = lock(&REPORT_LINK);
+    if link
+        .as_ref()
+        .is_some_and(|l| std::ptr::eq(l.shared.as_ptr(), Arc::as_ptr(shared)))
+    {
+        *link = None;
+        let dropped = app_reports_dropped();
+        if dropped > 0 {
+            tracing::info!(
+                dropped,
+                "app reports dropped for want of a connection that takes them"
+            );
+        }
+    }
+}
+
+/// The frozen interface's report (Appendix M "App reports"): `ui.frozen` at the app's process,
+/// `process:lil-image`, the GUI thread having not answered for `stalled_ms` ms. Its message
+/// names no path, so there is nothing in it for the app to redact.
+pub fn frozen_report(stalled_ms: u64) -> Value {
+    json!({
+        "code": UI_FROZEN.code,
+        "place": format!("process:{}", crate::QT_ARGV0),
+        "message": format!("The interface didn't answer for {} s.", stalled_ms / 1000),
+        "data": {"ms": stalled_ms},
+    })
+}
+
+/// The frozen-interface detector's heartbeat (Appendix M "App reports"):
+/// `{heartbeat: "frozen_interface"}`, with no code.
+pub fn frozen_heartbeat() -> Value {
+    json!({"heartbeat": FROZEN_INTERFACE_HEARTBEAT})
+}
+
+/// Queues `params`, an `app/diagnostics.report`, on the newest runtime with a session and
+/// returns at once, from any thread (module docs, "App reports"): `true` once it is queued.
+/// `false` when there is no such runtime (or it is being linked or unlinked just then): the
+/// report is dropped and counted. It takes no lock it would wait on and never touches the
+/// session itself.
+pub fn queue_report(params: Value) -> bool {
+    let link = match REPORT_LINK.try_lock() {
+        Ok(link) => link.as_ref().map(|l| (l.handle.clone(), l.shared.clone())),
+        Err(TryLockError::Poisoned(link)) => link
+            .into_inner()
+            .as_ref()
+            .map(|l| (l.handle.clone(), l.shared.clone())),
+        Err(TryLockError::WouldBlock) => None,
+    };
+    let Some((handle, shared)) = link else {
+        REPORTS_DROPPED.fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
+    // A runtime that has shut down drops the task unrun.
+    handle.spawn(send_report(shared, params));
+    true
+}
+
+/// How many app reports were dropped for want of a connection that takes them.
+pub fn app_reports_dropped() -> u64 {
+    REPORTS_DROPPED.load(Ordering::Relaxed)
+}
+
+/// A heartbeat waits for the session to be ready ([`heartbeat_when_ready`]): at most one at a
+/// time.
+static HEARTBEAT_WAITING: AtomicBool = AtomicBool::new(false);
+
+/// Holds [`HEARTBEAT_WAITING`] while a heartbeat waits, even if its task is dropped.
+struct HeartbeatWaiting;
+
+impl Drop for HeartbeatWaiting {
+    fn drop(&mut self) {
+        HEARTBEAT_WAITING.store(false, Ordering::Release);
+    }
+}
+
+/// Whether a heartbeat goes on now: at once when the session is ready, or once it is when it
+/// isn't yet (the watcher's first pass comes before the connection is), so the core hears the
+/// detector from its connection on rather than ten minutes later. `false` when another
+/// heartbeat already waits, which this one would only repeat. Waits on the session's own
+/// state, on this runtime, holding no lock and nothing of the GUI's.
+async fn heartbeat_when_ready(shared: &Weak<Shared>) -> bool {
+    let state = shared
+        .upgrade()
+        .and_then(|s| s.session().ok().map(Session::state));
+    let Some(mut state) = state else {
+        // No session: the report is dropped and counted as any other.
+        return true;
+    };
+    if matches!(*state.borrow(), SessionState::Ready(_)) {
+        return true;
+    }
+    if HEARTBEAT_WAITING.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let _waiting = HeartbeatWaiting;
+    // A session that ends first leaves the heartbeat to be dropped and counted.
+    let _ = state
+        .wait_for(|s| matches!(s, SessionState::Ready(_)))
+        .await;
+    true
+}
+
+/// Sends a queued report: only on a ready connection whose core shares `diagnostics.v1`, never
+/// again after a failure; with no such connection it is dropped and counted. A heartbeat queued
+/// before the connection is ready waits for it ([`heartbeat_when_ready`]).
+async fn send_report(shared: Weak<Shared>, params: Value) {
+    if params.get("heartbeat").is_some() && !heartbeat_when_ready(&shared).await {
+        return;
+    }
+    // A report's code, or a heartbeat's name.
+    let what = params
+        .get("code")
+        .or_else(|| params.get("heartbeat"))
+        .cloned()
+        .unwrap_or_default();
+    let dropped = |why: &str| {
+        REPORTS_DROPPED.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(report = %what, "an app report was dropped: {why}");
+    };
+    let Some(shared) = shared.upgrade() else {
+        return dropped("the app's core session has ended");
+    };
+    let Ok(session) = shared.session() else {
+        return dropped("the app has no core session");
+    };
+    let shares = matches!(
+        &*session.state().borrow(),
+        SessionState::Ready(hello) if hello.capabilities.iter().any(|c| c == DIAGNOSTICS_CAPABILITY)
+    );
+    if !shares {
+        return dropped("no connection to a core that takes app reports");
+    }
+    match session.app_call(DIAGNOSTICS_REPORT, params.clone()).await {
+        Ok(Outcome::Ok(_)) => {}
+        Ok(Outcome::Error { error }) => tracing::info!(
+            report = %what,
+            refused = %error.code,
+            "the core refused an app report: {}",
+            error.message
+        ),
+        Ok(Outcome::PendingConfirmation(_)) => tracing::info!(
+            report = %what,
+            "the core asked to confirm an app report, which nothing answers"
+        ),
+        Err(ClientError::NotConnected) => dropped("the connection was lost"),
+        Err(e) => tracing::info!(
+            report = %what,
+            "an app report may not have reached the core: {e}"
+        ),
     }
 }
 
@@ -1652,7 +1844,8 @@ mod tests {
             protocol: lil_protocol::PROTOCOL.to_string(),
             build_id: "fake".into(),
             schema_hash: lil_protocol::schema_hash(),
-            capabilities: vec!["events.v1".into()],
+            // `diagnostics.v1`: the app reports' test sends one.
+            capabilities: vec!["events.v1".into(), "diagnostics.v1".into()],
             caller_kind: "cli".into(),
             workspace: Some(lil_protocol::WorkspaceInfo {
                 id: workspace.into(),
@@ -1680,15 +1873,7 @@ mod tests {
         env: &lil_testkit::TestEnv,
         workspace: &str,
     ) -> (Arc<Shared>, FakeCore, Arc<Mutex<Vec<Delivery>>>) {
-        let mut cfg = ClientConfig::for_env(env.env.clone(), lil_protocol::CallerKind::Cli)
-            .expect("a client configuration");
-        cfg.start = lil_client::StartPolicy::NoStart;
-        // The fake core is this process.
-        cfg.server_dirs = vec![lil_platform::process::current_exe_dir().unwrap()];
-        cfg.workspace = workspace.to_string();
-        let server =
-            lil_platform::pipe::create_instance(&env.env.pipe_name(), true).expect("the pipe");
-        let session = Session::start(cfg, vec![CONFIRMATIONS.to_string()]);
+        let (server, session) = unready_session(env, workspace);
         let mut state = session.state();
         let ready = async {
             tokio::time::timeout(
@@ -1701,6 +1886,27 @@ mod tests {
             .expect("the session ended");
         };
         let (fake, ()) = tokio::join!(FakeCore::accept(server, workspace), ready);
+        let (shared, posted) = shared_for(session);
+        (shared, fake, posted)
+    }
+
+    /// A session to the fake core's pipe, which nothing has accepted yet, so not ready; and the
+    /// pipe.
+    fn unready_session(env: &lil_testkit::TestEnv, workspace: &str) -> (NamedPipeServer, Session) {
+        let mut cfg = ClientConfig::for_env(env.env.clone(), lil_protocol::CallerKind::Cli)
+            .expect("a client configuration");
+        cfg.start = lil_client::StartPolicy::NoStart;
+        // The fake core is this process.
+        cfg.server_dirs = vec![lil_platform::process::current_exe_dir().unwrap()];
+        cfg.workspace = workspace.to_string();
+        let server =
+            lil_platform::pipe::create_instance(&env.env.pipe_name(), true).expect("the pipe");
+        let session = Session::start(cfg, vec![CONFIRMATIONS.to_string()]);
+        (server, session)
+    }
+
+    /// The runtime's shared state around `session`, and what it posts to the GUI.
+    fn shared_for(session: Session) -> (Arc<Shared>, Arc<Mutex<Vec<Delivery>>>) {
         let posted: Arc<Mutex<Vec<Delivery>>> = Arc::default();
         let sink = posted.clone();
         let (edits, _) = mpsc::unbounded_channel();
@@ -1721,7 +1927,7 @@ mod tests {
             forgotten,
             confirmations,
         });
-        (shared, fake, posted)
+        (shared, posted)
     }
 
     /// Everything delivered to the GUI so far, the waiting batch included.
@@ -1750,6 +1956,99 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    /// Appendix M "App reports" (QA-118, PDF-R15): the stall watchdog's frozen-interface report,
+    /// made on another thread, is queued and the caller returns at once, before the runtime has
+    /// even run: the runtime's own thread is held while it is made. The report then goes out as
+    /// `app/diagnostics.report`, `ui.frozen` at `process:lil-image`, and the detector's heartbeat
+    /// after it; a heartbeat queued before the session is ready goes once it is. With no runtime
+    /// linked
+    /// (before one starts, after it is dropped) the report is dropped and counted, at once too.
+    #[test] // spec: QA-118, APP-034
+    fn a_frozen_report_is_queued_without_waiting_and_sent() {
+        let env = lil_testkit::TestEnv::new();
+        let from_another_thread = |stalled_ms: u64| {
+            std::thread::spawn(move || queue_report(frozen_report(stalled_ms)))
+                .join()
+                .expect("the reporter returned")
+        };
+        let dropped = app_reports_dropped();
+        assert!(!from_another_thread(6000), "queued with no runtime linked");
+        assert_eq!(app_reports_dropped(), dropped + 1);
+
+        current_thread().block_on(async {
+            let (shared, mut fake, _posted) = on_fake_core(&env, WS_NEW).await;
+            link_reports(tokio::runtime::Handle::current(), &shared);
+            // This thread, the runtime's only one, waits on the reporter's: the report can only
+            // be queued, not sent, while it is made.
+            assert!(from_another_thread(6042), "not queued");
+            let request = fake.request("app/diagnostics.report").await;
+            assert_eq!(
+                request["params"],
+                json!({
+                    "code": "ui.frozen",
+                    "place": "process:lil-image",
+                    "message": "The interface didn't answer for 6 s.",
+                    "data": {"ms": 6042},
+                }),
+                "{request}"
+            );
+            fake.reply(&request, &Outcome::Ok(json!({}))).await;
+            // The detector's heartbeat goes the same way.
+            let queued = std::thread::spawn(|| queue_report(frozen_heartbeat()))
+                .join()
+                .expect("the heartbeat returned");
+            assert!(queued, "heartbeat not queued");
+            let request = fake.request("app/diagnostics.report").await;
+            assert_eq!(
+                request["params"],
+                json!({"heartbeat": "frozen_interface"}),
+                "{request}"
+            );
+            fake.reply(&request, &Outcome::Ok(json!({}))).await;
+            unlink_reports(&shared);
+        });
+        assert!(!from_another_thread(6000), "queued after the runtime went");
+        assert_eq!(app_reports_dropped(), dropped + 2);
+
+        // A heartbeat queued before the session is ready (the watcher's first pass comes before
+        // the connection) waits for it and goes once it is, not dropped; a second queued
+        // meanwhile adds nothing.
+        let env = lil_testkit::TestEnv::new();
+        current_thread().block_on(async {
+            let (server, session) = unready_session(&env, WS_NEW);
+            let (shared, _posted) = shared_for(session);
+            link_reports(tokio::runtime::Handle::current(), &shared);
+            let heartbeat = || {
+                std::thread::spawn(|| queue_report(frozen_heartbeat()))
+                    .join()
+                    .expect("the heartbeat returned")
+            };
+            assert!(heartbeat(), "first heartbeat not queued");
+            assert!(heartbeat(), "second heartbeat not queued");
+            // Both run until they wait (or find one waiting).
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(app_reports_dropped(), dropped + 2, "none was dropped");
+            let mut fake = FakeCore::accept(server, WS_NEW).await;
+            let request = fake.request("app/diagnostics.report").await;
+            assert_eq!(
+                request["params"],
+                json!({"heartbeat": "frozen_interface"}),
+                "{request}"
+            );
+            fake.reply(&request, &Outcome::Ok(json!({}))).await;
+            assert!(
+                fake.quiet_for(Duration::from_millis(300)).await,
+                "one heartbeat only"
+            );
+            assert!(
+                !HEARTBEAT_WAITING.load(Ordering::Acquire),
+                "nothing waits any more"
+            );
+            unlink_reports(&shared);
+        });
+        assert_eq!(app_reports_dropped(), dropped + 2);
     }
 
     /// The workspace `Core` captured reaches the session's send: a tool call or an app call made

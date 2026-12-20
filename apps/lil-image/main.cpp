@@ -39,8 +39,10 @@
 // (lil_qt::app_state_dir), where it restores and saves its layout, and the shared panels' state
 // folder (lil_qt::shared_state_dir, Appendix J "Shared panels keep one state"), where the Asset
 // browser's and the Jobs panel's state live for every app. The GUI-thread stall watchdog
-// logs stalls once the window is interactive (lilshim/StallWatchdog.h), and the font database is
-// filled off the GUI thread.
+// logs stalls once the window is interactive (lilshim/StallWatchdog.h), and reports a frozen
+// interface, and the detector's heartbeat, to the core through lil_qt's session, from its own
+// thread (lil_qt::report_ui_frozen, lil_qt::report_frozen_heartbeat; Appendix M "App reports");
+// the font database is filled off the GUI thread.
 //
 // Launches (P4a-R21): this start's own and each forwarded one reach ShellWindow.handleLaunchJson
 // through lil_qt::deliverLaunchesTo once the window is loaded. Once the event loop has ended,
@@ -151,6 +153,19 @@ QString toExport(const QString &token)
     return fromRust(lil_qt::export_file(rust::Str(utf8.constData(), size_t(utf8.size()))));
 }
 
+// The stall watchdog's reporter, on its watcher thread: the frozen interface's report, queued on
+// lil_qt's session (lil_qt::report_ui_frozen), which returns at once.
+void toFrozenReport(qint64 stalledMs)
+{
+    lil_qt::report_ui_frozen(std::uint64_t(stalledMs));
+}
+
+// The stall watchdog's heartbeat, on its watcher thread, queued the same way.
+void toFrozenHeartbeat()
+{
+    lil_qt::report_frozen_heartbeat();
+}
+
 QString graphicsApiName(QQuickWindow *window)
 {
     const QSGRendererInterface *ri = window->rendererInterface();
@@ -248,6 +263,9 @@ int main(int, char **)
     lil_qt::setPreviewSink(&lilshim::putPreviewFrame, &lilshim::dropPreviewFrame);
     // Copy and drag-out (APP-070): the lazy file URL's copy is made by lil_qt.
     lilshim::setExportSink(&toExport);
+    // A frozen interface (Appendix M "App reports"): the stall watchdog's report goes to the core.
+    lilshim::setStallReporter(&toFrozenReport);
+    lilshim::setStallHeartbeat(&toFrozenHeartbeat);
 
     QQmlApplicationEngine engine;
     engine.addImageProvider(QStringLiteral("lilpreview"), new lilshim::PreviewProvider);
