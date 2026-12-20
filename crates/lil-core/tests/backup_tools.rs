@@ -2329,6 +2329,24 @@ fn an_unseen_add_whose_drive_is_away_is_undone_once_it_is_back() {
     }
     assert!(fx.store.get(&entry(&id)).unwrap().is_some());
     assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
+    // No other drive is added meanwhile: refused at once, with no restic call.
+    let calls = std::fs::read_to_string(&fx.drive.log).unwrap_or_default();
+    let other = json!({"kind": "drive", "volume_guid": GUID2});
+    let refused = app.tool("backup.destination_add", other.clone(), Some(&next_key()));
+    assert_eq!(
+        refused["error"]["code"], "backup.destination_missing",
+        "{refused}"
+    );
+    assert_eq!(
+        refused["error"]["message"],
+        "LILITH is still checking the backup drive BLUE. Connect it, then start LILITH again, \
+         before adding another drive.",
+        "{refused}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fx.drive.log).unwrap_or_default(),
+        calls
+    );
     drop(app);
     fx.stop();
     assert_eq!(
@@ -2340,9 +2358,15 @@ fn an_unseen_add_whose_drive_is_away_is_undone_once_it_is_back() {
     fx.drive.mounted.store(true, Ordering::SeqCst);
     fx.start();
     wait_unmarked(&fx.env);
-    fx.stop();
     assert!(fx.store.get(&entry(&id)).unwrap().is_none());
     assert!(!fx.drive.root.join(BACKUPS_FOLDER).exists());
+    // Resolved: an add goes through.
+    let mut app = fx.app();
+    let (added, _) = approved(&mut app, "backup.destination_add", other);
+    assert_eq!(added["status"], "ok", "{added}");
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    drop(app);
+    fx.stop();
 }
 
 /// An add left unseen whose record the next start can't remove (`suite.toml` can't be
@@ -2420,18 +2444,14 @@ fn an_unseen_add_whose_backups_cant_be_read_stays_hidden() {
     assert_eq!(status(&mut app)["destinations"], json!([]));
     let run = app.tool("backup.run", json!({"destination": id}), Some(&next_key()));
     assert_eq!(run["error"]["code"], "backup.no_destination", "{run}");
-    // Hidden, its drive is still taken: a second destination there is refused.
+    // Unresolved, it holds every add back, on its own drive too.
     let again = app.tool(
         "backup.destination_add",
         json!({"kind": "drive", "volume_guid": GUID}),
         Some(&next_key()),
     );
-    assert_eq!(again["error"]["code"], "params.invalid", "{again}");
-    assert!(
-        again["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("holds a backup destination already"),
+    assert_eq!(
+        again["error"]["code"], "backup.destination_missing",
         "{again}"
     );
     drop(app);
@@ -2488,6 +2508,20 @@ fn a_drive_being_added_is_hidden_till_its_sheet_is_delivered() {
     }
     let list = app.tool("backup.list", json!({"destination": id}), None);
     assert_eq!(list["error"]["code"], "params.invalid", "{list}");
+    // Hidden, its drive is still taken: another add there is refused when it asks.
+    let again = app.tool(
+        "backup.destination_add",
+        json!({"kind": "drive", "volume_guid": GUID}),
+        Some(&next_key()),
+    );
+    assert_eq!(again["error"]["code"], "params.invalid", "{again}");
+    assert!(
+        again["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("holds a backup destination already"),
+        "{again}"
+    );
     assert_eq!(status(&mut app)["destinations"], json!([]));
     assert_eq!(restic_calls(&fx.drive, "backup"), 0);
     assert_eq!(restic_calls(&fx.drive, "snapshots"), 0);

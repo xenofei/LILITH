@@ -277,6 +277,9 @@ pub struct Backups {
     /// till each is undone or kept ([`Backups::hide_unseen`]). Listed nowhere and never backed up
     /// to ([`Backups::records`]).
     unseen_hidden: Mutex<Vec<String>>,
+    /// Those of `unseen_hidden` a stopped core left, till this start's pass undoes or keeps
+    /// each: while any is left, `backup.destination_add` is refused ([`Backups::plan_add`]).
+    unseen_left: Mutex<Vec<String>>,
 }
 
 impl fmt::Debug for Backups {
@@ -333,6 +336,15 @@ fn add_call(ctx: &CallCtx) -> Result<CallKey, ErrorBody> {
             &ctx.trace_id,
         )),
     }
+}
+
+/// `backup.destination_add`'s refusal while a new drive a stopped core left marked is unresolved
+/// (Appendix L "The recovery sheet").
+fn still_checking_message(label: &str) -> String {
+    format!(
+        "LILITH is still checking the backup drive {label}. Connect it, then start LILITH \
+         again, before adding another drive."
+    )
 }
 
 fn invalid(message: impl Into<String>, trace_id: &str) -> ErrorBody {
@@ -568,6 +580,7 @@ impl Backups {
             needed: Mutex::new(Vec::new()),
             restoring: Mutex::new(None),
             unseen_hidden: Mutex::new(Vec::new()),
+            unseen_left: Mutex::new(Vec::new()),
         })
     }
 
@@ -1313,6 +1326,17 @@ impl Backups {
         trace_id: &str,
     ) -> Result<AddPlan, ErrorBody> {
         owner_only(caller, trace_id)?;
+        // A new drive a stopped core left marked, still unresolved after this start's pass (its
+        // drive away, or its backups unreadable): no other drive is added till it is, so no add
+        // takes or makes a password beside it. An add's own mark needs no check here: it is
+        // held only while that add runs, and adds run one at a time under `changing`.
+        if let Some(label) = self.left_unresolved() {
+            return Err(ErrorBody::new(
+                &codes::BACKUP_DESTINATION_MISSING,
+                still_checking_message(&label),
+                trace_id,
+            ));
+        }
         if args.kind != KIND_DRIVE {
             return Err(invalid("kind: only drive can be given.", trace_id));
         }
@@ -1679,6 +1703,10 @@ impl Backups {
         }
         for mark in &marks {
             self.hide(&mark.id);
+            self.unseen_left
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(mark.id.clone());
         }
         marks
     }
@@ -1814,6 +1842,26 @@ impl Backups {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|h| h != id);
+        self.unseen_left
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|h| h != id);
+    }
+
+    /// The label of a new drive a stopped core left marked that this start hasn't undone or
+    /// kept yet, if any (its record's, else the default label).
+    fn left_unresolved(&self) -> Option<String> {
+        let id = self
+            .unseen_left
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .first()
+            .cloned()?;
+        let label = records::find(&self.env, &id)
+            .ok()
+            .flatten()
+            .map_or_else(|| DEFAULT_LABEL.to_string(), |r| r.label);
+        Some(label)
     }
 
     /// Releases the idempotency key of the add `mark` names: in the suite's database, or the
