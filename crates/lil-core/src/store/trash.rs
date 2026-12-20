@@ -613,6 +613,10 @@ pub(super) fn finish_purge(
     Ok(())
 }
 
+/// The operation that purges one entry, keyed on its entry id: an entry purged is gone for
+/// good, so that one success settles it.
+pub(super) const PURGE: &str = "trash.purge";
+
 /// The operation that lists the trash for husks, whole.
 const LIST_HUSKS: &str = "trash.list_husks";
 
@@ -1775,8 +1779,10 @@ impl Store {
             };
             match purged {
                 Ok(()) => {
-                    self.diagnostics()
-                        .passed(&codes::CORE_UPKEEP_FAILED, Op::of("trash.purge"));
+                    self.diagnostics().settled(
+                        &codes::CORE_UPKEEP_FAILED,
+                        Op::new(PURGE, &entry.record.entry_id),
+                    );
                     tracing::info!(entry = %entry.record.entry_id, "trash entry purged");
                     report.purged.push(entry.record.entry_id.clone());
                     report.purged_assets.extend(PurgedAsset::of(&entry.record));
@@ -1786,7 +1792,7 @@ impl Store {
                     let diagnostics = self.diagnostics();
                     diagnostics.report(
                         &codes::CORE_UPKEEP_FAILED,
-                        Op::of("trash.purge"),
+                        Op::new(PURGE, &entry.record.entry_id),
                         &format!("A trash entry past its date couldn't be removed; the next upkeep tries again: {e}"),
                         json!({"entry": entry.record.entry_id}),
                     );

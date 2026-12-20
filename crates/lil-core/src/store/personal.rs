@@ -24,9 +24,10 @@ use super::fsops;
 use super::order::list_with;
 use super::paths::{WsPath, path_key};
 use super::trash::{
-    DAY, PAYLOAD, RECORD, RestoreRewrite, TRASH_DIR, TRASH_KEEP_DAYS, TrashRecord, claimed_payload,
-    clear_husks, drop_empty_entry, drop_rewritten_entry, entries, is_entry_id, parse_rfc3339,
-    purge_entry, refuse_link_at, refuse_linked_trash, remove_if_empty, report_husks, restore_name,
+    DAY, PAYLOAD, PURGE, RECORD, RestoreRewrite, TRASH_DIR, TRASH_KEEP_DAYS, TrashRecord,
+    claimed_payload, clear_husks, drop_empty_entry, drop_rewritten_entry, entries, is_entry_id,
+    parse_rfc3339, purge_entry, refuse_link_at, refuse_linked_trash, remove_if_empty, report_husks,
+    restore_name,
 };
 use super::write::{Seen, StoreError, blocking, link_refused, read_all, see};
 use crate::events::{Op, PlacedSink};
@@ -529,8 +530,10 @@ impl Personal {
             let (root, probe) = (self.root.clone(), self.probe.clone());
             match blocking(move || purge_entry(&root, probe.as_ref(), &dir, &day)).await {
                 Ok(()) => {
-                    self.diagnostics
-                        .passed(&codes::CORE_UPKEEP_FAILED, Op::of("trash.purge"));
+                    self.diagnostics.settled(
+                        &codes::CORE_UPKEEP_FAILED,
+                        Op::new(PURGE, &entry.record.entry_id),
+                    );
                     tracing::info!(entry = %entry.record.entry_id, "personal trash entry purged");
                     purged.push(entry.record.entry_id.clone());
                 }
@@ -539,7 +542,7 @@ impl Personal {
                     let diagnostics = &self.diagnostics;
                     diagnostics.report(
                         &codes::CORE_UPKEEP_FAILED,
-                        Op::of("trash.purge"),
+                        Op::new(PURGE, &entry.record.entry_id),
                         &format!("A personal trash entry past its date couldn't be removed; the next upkeep tries again: {e}"),
                         json!({"entry": entry.record.entry_id}),
                     );
