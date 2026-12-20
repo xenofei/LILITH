@@ -82,6 +82,7 @@ pub mod bundle;
 pub mod checks;
 pub mod findings;
 pub mod fixes;
+pub mod known;
 pub mod place;
 pub mod recent;
 pub mod store;

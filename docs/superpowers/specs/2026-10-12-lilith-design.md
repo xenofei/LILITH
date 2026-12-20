@@ -5037,7 +5037,7 @@ This appendix records the names, shapes and values that plan DF implements for t
   | Tool | Effect | Arguments | Result |
   |---|---|---|---|
   | `diagnostics.findings` | read | `{state?, needs_you?}` | `{findings: [Finding], left_out?}`: at most 1,000 of the findings not yet aged out, in that state or with that `needs_you` when given, those that need you first; `left_out`, how many more there were |
-  | `diagnostics.finding` | read | `{id}` | `{finding, occurrences, left_out?, fix_runs?}`: the finding, its newest 100 occurrences (`left_out`, how many older) and its fix runs, oldest first; its environment records and "what changed" difference are added by the tasks that record them |
+  | `diagnostics.finding` | read | `{id}` | `{finding, occurrences, left_out?, fix_runs?, known_issue?}`: the finding, its newest 100 occurrences (`left_out`, how many older) and its fix runs, oldest first; for a finding that matches a known issue, the finding's `known_issue` is its id and `known_issue` beside it is `{id, title, fix, state, resolved_in?}`; its environment records and "what changed" difference are added by the tasks that record them |
   | `diagnostics.seen` | write | `{ids}` | `{findings: [Finding]}`: each `new` or `came_back` one becomes `ongoing` |
   | `diagnostics.snooze` | write | `{id, until}` | `{findings: [Finding]}`: `snoozed` until `until` (RFC 3339 UTC), then `ongoing` (`verifying` with a claim); a closed finding, or an `until` not in the future, is `params.invalid` |
   | `diagnostics.dismiss` | write | `{id}` | `{findings: [Finding]}`: `dismissed` |

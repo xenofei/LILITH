@@ -863,6 +863,24 @@ impl Store {
         (rows, u64::try_from(all).unwrap_or(0))
     }
 
+    /// The distinct environment-record hashes of the committed occurrence rows of the finding
+    /// whose key is `key`, the one last used newest first (known issues, [`super::known`]).
+    pub(crate) fn env_record_hashes(&self, key: &str) -> Vec<String> {
+        let guard = self.shared.reads();
+        let Some(conn) = guard.as_ref() else {
+            return Vec::new();
+        };
+        conn.prepare_cached(
+            "SELECT env_record FROM occurrences WHERE finding = ?1 AND env_record IS NOT NULL \
+             GROUP BY env_record ORDER BY MAX(at) DESC, MAX(seq) DESC",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([key], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()
+        })
+        .unwrap_or_default()
+    }
+
     /// Commits what is queued, closes the file and stops the writer (at the core's shutdown,
     /// and on drop). Rows queued later are dropped.
     pub fn close(&self) {
@@ -1538,6 +1556,42 @@ mod tests {
             assert!(plan.contains(index), "{sql}: {plan}");
             assert!(!plan.contains("TEMP B-TREE"), "{sql}: {plan}");
         }
+    }
+
+    /// Known issues read each distinct record hash of a finding once, the one last used first.
+    #[test] // spec: QA-119
+    fn a_findings_record_hashes_are_distinct_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            &dir.path().join(STORE_FILE),
+            Arc::new(lil_platform::SystemClock::new()),
+        );
+        // Recent times, so no prune by age takes the rows.
+        let now = ms(SystemTime::now());
+        let row = |finding: &str, at_ms: i64, seq: u64, env: Option<&str>| {
+            Row::Occurrence(OccurrenceRow {
+                finding: finding.into(),
+                at_ms: now - 10_000 + at_ms,
+                seq,
+                message: "m".into(),
+                data: None,
+                env_record: env.map(String::from),
+                span: None,
+                repeats: 1,
+            })
+        };
+        store.write(vec![
+            row("k", 1_000, 1, Some("a")),
+            row("k", 2_000, 2, Some("b")),
+            row("k", 3_000, 3, None),
+            row("k", 4_000, 4, Some("a")),
+            row("k", 4_000, 5, Some("c")),
+            row("other", 9_000, 1, Some("d")),
+        ]);
+        store.flush();
+        assert_eq!(store.env_record_hashes("k"), ["c", "a", "b"]);
+        assert!(store.env_record_hashes("none").is_empty());
+        store.close();
     }
 
     #[test] // spec: QA-105

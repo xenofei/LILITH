@@ -8,9 +8,11 @@ use lil_protocol::{EffectClass, ErrorBody, codes, is_valid_topic};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::findings::is_zero;
+use super::known::{self, KnownIssue};
 use super::{
-    CheckInfo, DEFAULT_RECENT, DIAGNOSTICS_MODULE, Diagnostics, ErrorGroup, Finding, FixAnswer,
-    MAX_EVENT_PAGE, MAX_RECENT, Refused, State,
+    CheckInfo, DEFAULT_RECENT, DIAGNOSTICS_MODULE, Detail, Diagnostics, ErrorGroup, Finding,
+    FixAnswer, FixRun, MAX_EVENT_PAGE, MAX_RECENT, Occurrence, Refused, State,
 };
 use crate::jobs::JobId;
 use crate::telemetry::{format_ts, parse_ts};
@@ -57,7 +59,11 @@ const FINDINGS_DESCRIPTION: &str = "Lists Diagnostics' findings, one per problem
 const FINDING_DESCRIPTION: &str = "Returns one finding by its id (F- and 6 hex digits) with its \
     newest 100 occurrence rows, oldest first: each with its time, message (redacted as a \
     diagnostics bundle is), data, and how many times it happened in the row's 100 ms \
-    (`repeats`); `left_out` says how many older rows there are.";
+    (`repeats`); `left_out` says how many older rows there are. When the finding matches one of \
+    the suite's known issues, the finding's `known_issue` is its id (KI- and a number) and \
+    `known_issue` beside the finding gives its title, its fix, its state (confirmed: no \
+    workaround yet; mitigated: the fix works around it; resolved: fixed in the suite version \
+    `resolved_in`).";
 
 const SEEN_DESCRIPTION: &str = "Marks findings as seen: each of `ids` that is new or came \
     back becomes ongoing (a finding that came back still says what it came back after). \
@@ -188,6 +194,49 @@ struct EventsArgs {
     /// 1–1000.
     #[schemars(range(min = 1, max = 1000))]
     limit: u32,
+}
+
+/// `diagnostics.finding`'s answer: [`Detail`] (its fix runs included), its finding with the id
+/// of the known issue it matches, and that issue beside it ([`known`]).
+#[derive(Debug, Serialize, JsonSchema)]
+struct FindingAnswer {
+    finding: FindingRow,
+    occurrences: Vec<Occurrence>,
+    /// How many older occurrence rows were left out; none when not there.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    left_out: u64,
+    /// Its fix runs, oldest first; none when not there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fix_runs: Vec<FixRun>,
+    /// The known issue the finding matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    known_issue: Option<&'static KnownIssue>,
+}
+
+/// A finding with its `known_issue` (Appendix M "A finding"). It stands in for that field until
+/// [`Finding`] has it; then [`FindingAnswer`] holds the `Finding` itself and this goes.
+#[derive(Debug, Serialize, JsonSchema)]
+struct FindingRow {
+    #[serde(flatten)]
+    finding: Finding,
+    /// `KI-<n>`, when it matches a known issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    known_issue: Option<String>,
+}
+
+impl FindingAnswer {
+    fn of(detail: Detail, known_issue: Option<&'static KnownIssue>) -> FindingAnswer {
+        FindingAnswer {
+            finding: FindingRow {
+                finding: detail.finding,
+                known_issue: known_issue.map(|k| k.id.clone()),
+            },
+            occurrences: detail.occurrences,
+            left_out: detail.left_out,
+            fix_runs: detail.fix_runs,
+            known_issue,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -501,22 +550,23 @@ fn register_findings_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
             Box::pin(async move {
                 let id = args.id.clone();
                 // The read waits for the store's writer: off the runtime's workers.
-                let detail = tokio::task::spawn_blocking(move || d.finding(&id))
-                    .await
-                    .map_err(|e| {
-                        ErrorBody::new(
-                            &codes::CORE_BUG,
-                            format!("diagnostics.finding stopped: {e}. This is a bug in LILITH."),
-                            ctx.trace_id.clone(),
-                        )
-                    })?
-                    .ok_or_else(|| refused(&Refused::Unknown(args.id), &ctx.trace_id))?;
-                let summary = format!(
-                    "{} ({}, {})",
-                    detail.finding.id,
-                    detail.finding.code,
-                    detail.finding.state.as_str()
-                );
+                let detail = tokio::task::spawn_blocking(move || {
+                    d.finding(&id).map(|detail| {
+                        let known = known::for_finding(&d, &detail.finding);
+                        FindingAnswer::of(detail, known)
+                    })
+                })
+                .await
+                .map_err(|e| {
+                    ErrorBody::new(
+                        &codes::CORE_BUG,
+                        format!("diagnostics.finding stopped: {e}. This is a bug in LILITH."),
+                        ctx.trace_id.clone(),
+                    )
+                })?
+                .ok_or_else(|| refused(&Refused::Unknown(args.id), &ctx.trace_id))?;
+                let f = &detail.finding.finding;
+                let summary = format!("{} ({}, {})", f.id, f.code, f.state.as_str());
                 Ok((detail, summary))
             })
         },
@@ -577,4 +627,89 @@ fn register_findings_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
             })
         },
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::diagnostics::known::KnownIssues;
+    use crate::tools::registry::schema_2020_12;
+
+    /// Every name any `required` list in `schema` holds.
+    fn required(schema: &Value, out: &mut Vec<String>) {
+        match schema {
+            Value::Object(map) => {
+                if let Some(Value::Array(names)) = map.get("required") {
+                    out.extend(names.iter().filter_map(Value::as_str).map(String::from));
+                }
+                map.values().for_each(|v| required(v, out));
+            }
+            Value::Array(items) => items.iter().for_each(|v| required(v, out)),
+            _ => {}
+        }
+    }
+
+    #[test] // spec: QA-119
+    fn the_finding_answers_schema_requires_only_what_is_always_there() {
+        let schema = schema_2020_12::<FindingAnswer>();
+        let mut names = Vec::new();
+        required(&schema, &mut names);
+        for optional in ["left_out", "fix_runs", "known_issue", "resolved_in"] {
+            assert!(
+                !names.iter().any(|n| n == optional),
+                "{optional}: {schema:#}"
+            );
+        }
+        for always in ["finding", "occurrences", "id", "code", "fix", "state"] {
+            assert!(names.iter().any(|n| n == always), "{always}: {schema:#}");
+        }
+    }
+
+    #[test] // spec: QA-119
+    fn a_finding_that_matches_a_known_issue_shows_its_id_fix_and_state() {
+        let list = KnownIssues::parse(
+            "last = 1\nretired = []\n[[issue]]\nid = \"KI-1\"\ntitle = \"A problem.\"\n\
+             fix = \"Do this.\"\nstate = \"resolved\"\nresolved_in = \"0.3.0\"\n\
+             [issue.matches]\ncodes = [\"comfyui.unreachable\"]\n",
+        )
+        .expect("the fixture");
+        let issue: &'static KnownIssue = Box::leak(Box::new(list.issues[0].clone()));
+        let detail = || Detail {
+            finding: Finding {
+                id: "F-000001".into(),
+                code: "comfyui.unreachable".into(),
+                place: "engine:comfyui".into(),
+                state: State::New,
+                needs_you: true,
+                first_at: "2026-12-19T00:00:00.000Z".into(),
+                last_at: "2026-12-19T00:00:00.000Z".into(),
+                occurrences: 1,
+                snoozed_until: None,
+                claim: None,
+                came_back_after: None,
+                causes: Vec::new(),
+                explanation: "comfyui.unreachable".into(),
+            },
+            occurrences: Vec::new(),
+            left_out: 0,
+            fix_runs: Vec::new(),
+        };
+
+        let shown = serde_json::to_value(FindingAnswer::of(detail(), Some(issue))).unwrap();
+        assert_eq!(shown["finding"]["known_issue"], "KI-1", "{shown}");
+        assert_eq!(shown["finding"]["id"], "F-000001", "{shown}");
+        assert_eq!(
+            shown["known_issue"],
+            json!({"id": "KI-1", "title": "A problem.", "fix": "Do this.",
+                   "state": "resolved", "resolved_in": "0.3.0"})
+        );
+        assert!(shown.get("left_out").is_none(), "{shown}");
+        assert!(shown.get("fix_runs").is_none(), "{shown}");
+
+        let plain = serde_json::to_value(FindingAnswer::of(detail(), None)).unwrap();
+        assert!(plain.get("known_issue").is_none(), "{plain}");
+        assert!(plain["finding"].get("known_issue").is_none(), "{plain}");
+    }
 }
