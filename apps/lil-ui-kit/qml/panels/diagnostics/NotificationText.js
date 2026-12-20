@@ -152,7 +152,8 @@ const categories = [
     {key: "cap_alert", label: "Spending alerts"},
     {key: "director_decision", label: "Director-task decisions", held: true,
      note: "Director tasks arrive in a later version of LILITH, so this isn't used yet."},
-    {key: "agent_activity", label: "Claude Code and agent activity"}
+    {key: "agent_activity", label: "Claude Code and agent activity"},
+    {key: "diagnostics", label: "Diagnostics"}
 ]
 
 // The rows for `desktop.get`'s `notifications`: the categories above that it lists, then any other it

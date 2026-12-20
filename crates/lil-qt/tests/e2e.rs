@@ -1180,6 +1180,7 @@ fn desktop_settings_answer_as_the_settings_panel_reads_them() {
                 "cap_alert",
                 "director_decision",
                 "agent_activity",
+                "diagnostics",
             ];
             let mut listed: Vec<&str> = first["notifications"]
                 .as_object()
@@ -1190,7 +1191,7 @@ fn desktop_settings_answer_as_the_settings_panel_reads_them() {
             listed.sort_unstable();
             let mut known = categories;
             known.sort_unstable();
-            assert_eq!(listed, known, "exactly the panel's six");
+            assert_eq!(listed, known, "exactly the suite's seven");
             for category in categories {
                 assert_eq!(first["notifications"][category], true, "{category}");
             }

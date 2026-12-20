@@ -48,6 +48,10 @@
 //!   once per distinct record; each occurrence names the record it happened under, and each
 //!   run is a `runs` row with the findings that occurred in it. Known issues match on the
 //!   records ([`known`]), and so do claims from commits ([`fixes`]).
+//! - **Notifications** ([`notify`], QA-115): a finding whose code needs you notifies when it
+//!   becomes `new` or `came_back`, unless an open finding caused it, at most one in
+//!   [`notify::RATE_CAP`] but for work about to be lost, through the notifier the server hands
+//!   over ([`Diagnostics::set_toasts`]), whose rules hold for these toasts as for every other.
 //! - **The checks** ([`checks`], QA-108, PDF-R10): the named diagnostics checks, run on request
 //!   (`diagnostics.check_run`) and by themselves at start and when the core is quiet; each
 //!   failing one opens its finding at `check:<id>`, and the same check passing verifies it.
@@ -90,6 +94,7 @@ pub mod envrecord;
 pub mod findings;
 pub mod fixes;
 pub mod known;
+pub mod notify;
 pub mod place;
 pub mod recent;
 pub mod store;
@@ -121,6 +126,7 @@ use findings::{Effects, Findings, Kept, claimed_entry};
 pub use fixes::{
     CoreRestart, Fix, FixAnswer, FixResult, FixRun, FixWork, Fixes, NotBuilt, Ran, Undo,
 };
+pub use notify::{DiagnosticsToast, PostToast};
 pub use place::{Component, Place};
 use recent::STORED_MESSAGE_CHARS;
 pub use recent::{
@@ -229,6 +235,9 @@ pub struct Diagnostics {
     fixes: fixes::FixBook,
     /// The environment records and the open runs ([`envrecord`]).
     envs: envrecord::EnvBook,
+    /// The findings that may notify, in order, until the notifications' task takes them
+    /// ([`notify`]).
+    toasts: notify::Toasts,
 }
 
 impl Drop for Diagnostics {
@@ -340,6 +349,7 @@ impl Diagnostics {
             checks,
             fixes,
             envs: envrecord::EnvBook::default(),
+            toasts: notify::Toasts::default(),
         });
         {
             let weak = Arc::downgrade(&diagnostics);
@@ -498,10 +508,23 @@ impl Diagnostics {
     /// for none), both redacted as a bundle's entries are before they are kept. It never
     /// waits on the store.
     pub fn report(&self, code: &CodeSpec, place: Place, message: &str, data: Value) {
-        self.occur(code, &place, None, message, &data);
+        self.occur(code, &place, None, message, &data, true);
     }
 
-    /// [`Diagnostics::report`], met by the operation of key `op_key` (the route's reports).
+    /// [`Diagnostics::report`] of a finding that is claimed at once, by what reports it: the
+    /// change it makes never needed you, so it doesn't notify ([`notify`]).
+    pub(crate) fn report_claimed_at_once(
+        &self,
+        code: &CodeSpec,
+        place: Place,
+        message: &str,
+        data: Value,
+    ) {
+        self.occur(code, &place, None, message, &data, false);
+    }
+
+    /// [`Diagnostics::report`], met by the operation of key `op_key` (the route's reports);
+    /// `notify`: the change it makes may notify.
     fn occur(
         &self,
         code: &CodeSpec,
@@ -509,6 +532,7 @@ impl Diagnostics {
         op_key: Option<&str>,
         message: &str,
         data: &Value,
+        notify: bool,
     ) {
         let now_ms = store::ms(self.clock.utc_now());
         let now = self.clock.monotonic();
@@ -535,7 +559,10 @@ impl Diagnostics {
             limited,
             &mut fx,
         );
-        self.apply(fx);
+        if !notify {
+            fx.toasts.clear();
+        }
+        self.apply(&findings, fx);
         // Its row is queued: a run's record taken since can't miss it.
         if let Some(current) = current.filter(|_| unrecorded) {
             self.unrecorded_written(&current);
@@ -564,8 +591,10 @@ impl Diagnostics {
         }
     }
 
-    /// Writes `fx`'s rows and publishes its events, in order; called under the findings' lock.
-    fn apply(&self, fx: Effects) {
+    /// Writes `fx`'s rows and publishes its events, in order, and queues its notifications with
+    /// those a closed cause released ([`Findings::release`]); called under the findings' lock.
+    fn apply(&self, findings: &Findings, mut fx: Effects) {
+        findings.release(&mut fx);
         if !fx.claims.is_empty() {
             let mut claimed = lock(&self.claimed);
             for (entry, keys) in fx.claims {
@@ -583,6 +612,7 @@ impl Diagnostics {
         for event in fx.events {
             self.events.publish(DIAGNOSTICS_TOPIC, event);
         }
+        self.toasts.queue(fx.toasts);
     }
 
     /// Runs `change` on the findings after the snoozes whose time has come end, and applies
@@ -593,13 +623,19 @@ impl Diagnostics {
         let mut fx = Effects::default();
         findings.wake(now_ms, &mut fx);
         let out = change(&mut findings, now_ms, &mut fx);
-        self.apply(fx);
+        self.apply(&findings, fx);
         out
     }
 
     /// `diagnostics.findings` (module docs of [`findings`]).
     pub fn findings(&self, state: Option<State>, needs_you: Option<bool>) -> Listed {
         self.change(|f, now_ms, _| f.list(state, needs_you, now_ms))
+    }
+
+    /// How many things need you (QA-116's count; [`findings`] module docs, "Inhibition"): a
+    /// finding an open one caused counts with its cause, so one problem counts once.
+    pub fn needs_you(&self) -> u64 {
+        self.change(|f, _, _| f.needs_you())
     }
 
     /// `diagnostics.finding`: the finding `id` with its newest occurrence rows and its fix
@@ -722,7 +758,7 @@ impl Reporter for Diagnostics {
         data: Value,
     ) {
         let place = Place::new(component, subject);
-        self.occur(code, &place, Some(&op.key(subject)), message, &data);
+        self.occur(code, &place, Some(&op.key(subject)), message, &data, true);
     }
 
     /// A module's `passed` (QA-114). Which it is comes from the code's diagnostics metadata

@@ -866,6 +866,7 @@ async fn desktop_get_reports_the_notification_path() {
             "agent_activity",
             "cap_alert",
             "confirmation_waiting",
+            "diagnostics",
             "director_decision",
             "job_failed",
             "job_finished"

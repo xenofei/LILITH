@@ -50,6 +50,13 @@
 //!   first, then by code and place. It is cut at [`MAX_LISTED`], which keeps its answer far
 //!   under the line cap (a finding is well under 1 KB): those that need you, then the open,
 //!   then the newest are kept, and the answer says how many were left out.
+//! - **Inhibition** (QA-115; Appendix M "Notifications"): an open finding whose code needs you
+//!   and lists another code in `causes` (`codes_meta`) is the cause of the open findings of that
+//!   code: of each, the one at its own place, else the one that happened first. A caused
+//!   finding names its cause (`caused_by`) and the cause lists it (`causes`), only while both
+//!   are open; it is held back from notifying ([`Findings::toast_due`]) and doesn't count apart
+//!   among those that need you ([`Findings::needs_you`]), so one problem counts once. When the
+//!   cause closes, the findings it held back may notify ([`Findings::release`]).
 //!
 //! [`Findings`] holds every finding in memory, loaded from the store at start; each change is
 //! written whole to the store, so the store's rows follow the memory's.
@@ -84,6 +91,11 @@ pub const MAX_KEYS: usize = 256;
 
 /// The whole SHA-256, in lower-case hex, of `code`, a line feed and `place`: the store's key.
 pub fn finding_key(code: &str, place: &Place) -> String {
+    key_of(code, &place.to_string())
+}
+
+/// [`finding_key`] of a place as text.
+fn key_of(code: &str, place: &str) -> String {
     let digest = Sha256::digest(format!("{code}\n{place}").as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -144,7 +156,7 @@ impl State {
 }
 
 /// A finding, as `diagnostics.findings` lists it (Appendix M "A finding"). Times are RFC 3339
-/// UTC. `caused_by` and `known_issue` come with the tasks that fill them.
+/// UTC. `known_issue` comes with the task that fills it.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct Finding {
     /// `F-` and 6 lower-case hex digits.
@@ -166,7 +178,11 @@ pub struct Finding {
     /// `{fix?, build?}`: the fix or build it came back after.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub came_back_after: Option<Value>,
-    /// The ids of the findings it caused.
+    /// The id of the open finding that caused it, while both are open (module docs,
+    /// "Inhibition").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caused_by: Option<String>,
+    /// The ids of the open findings it caused, while it is open.
     pub causes: Vec<String>,
     /// The code whose explanation page it links to.
     pub explanation: String,
@@ -248,12 +264,18 @@ pub(crate) struct Kept {
     pub env_record: Option<String>,
 }
 
-/// The rows to write and the events to publish for a change, in order, and the claims it
-/// changed.
+/// The rows to write and the events to publish for a change, in order, the claims it
+/// changed, and the findings that may notify.
 #[derive(Debug, Default)]
 pub(crate) struct Effects {
     pub rows: Vec<Row>,
     pub events: Vec<Value>,
+    /// The store keys of the findings whose code needs you that became `new` or `came_back`,
+    /// in order: each may notify (Diagnostics' notifications).
+    pub toasts: Vec<String>,
+    /// The codes whose findings a finding that closed caused: each of their open findings may
+    /// notify now ([`Findings::release`]).
+    pub released: Vec<&'static str>,
     /// Each finding written, as its code, a line feed and its place, with the operation keys
     /// its claim counts good runs for: `None` unless it is open and carries a claim.
     pub claims: Vec<(String, Option<HashSet<String>>)>,
@@ -309,6 +331,11 @@ struct Entry {
     /// While it carries a claim and is open, the good runs since the claim of each key the
     /// claim holds.
     runs: BTreeMap<String, u64>,
+    /// Its notification for its current change into `new` or `came_back` is settled (posted,
+    /// refused by the notifier, or in a summary): no other is due until it changes again. In
+    /// memory only; a finding loaded at start was settled by the run of the core that changed
+    /// it.
+    toasted: bool,
 }
 
 impl Entry {
@@ -350,6 +377,7 @@ impl Entry {
             window: None,
             keys: keys.into_iter().map(|k| k.op_key).collect(),
             runs,
+            toasted: true,
         }
     }
 
@@ -423,6 +451,7 @@ impl Entry {
             snoozed_until: self.snoozed_until_ms.map(format_ts),
             claim: self.claim.clone(),
             came_back_after: self.came_back_after.clone(),
+            caused_by: None,
             causes: Vec::new(),
             explanation: self.code.clone(),
         }
@@ -439,7 +468,21 @@ impl Entry {
             self.snoozed_until_ms = None;
         }
         fx.events.push(changed(&self.id, state, Some(was)));
+        self.toasted = false;
+        self.may_notify(fx);
+        if was.is_open() && !state.is_open() {
+            fx.released
+                .extend(codes_meta::meta(&self.code).map_or(&[][..], |m| m.causes));
+        }
         true
+    }
+
+    /// It became `state` (its `toasted` cleared), or a cause that held it back closed: when it
+    /// is `new` or `came_back` and its code needs you, it may notify.
+    fn may_notify(&self, fx: &mut Effects) {
+        if matches!(self.state, State::New | State::CameBack) && self.needs_you() {
+            fx.toasts.push(self.key.clone());
+        }
     }
 
     /// Whether an occurrence now makes it `came_back`: it is closed, or carries a claim
@@ -584,8 +627,10 @@ impl Findings {
         fx: &mut Effects,
     ) {
         let key = finding_key(code, place);
+        let mut opened = false;
         let entry = self.by_key.entry(key.clone()).or_insert_with(|| {
             fx.events.push(changed(&short_id(&key), State::New, None));
+            opened = true;
             Entry {
                 id: short_id(&key),
                 key,
@@ -602,8 +647,12 @@ impl Findings {
                 window: None,
                 keys: BTreeSet::new(),
                 runs: BTreeMap::new(),
+                toasted: false,
             }
         });
+        if opened {
+            entry.may_notify(fx);
+        }
         entry.wake(now_ms, fx);
         if entry.comes_back() {
             entry.came_back_after = entry.unclaimed().map(|claim| {
@@ -761,7 +810,7 @@ impl Findings {
 
     /// The finding of store key `key`, if there is one.
     pub fn by_key(&self, key: &str) -> Option<Finding> {
-        self.by_key.get(key).map(Entry::view)
+        self.by_key.get(key).map(|e| self.link(e.view()))
     }
 
     /// A claim of the fix of the finding of store key `key` (module docs): open, it is
@@ -788,13 +837,14 @@ impl Findings {
         if let Some(closed) = entries.iter().find(|e| !e.state.is_open()) {
             return Err(Refused::Closed(closed.id.clone()));
         }
-        Ok(entries
+        let views = entries
             .into_iter()
             .map(|e| {
                 e.claimed(claim.clone(), fx);
                 e.view()
             })
-            .collect())
+            .collect();
+        Ok(self.linked(views))
     }
 
     /// The open findings with no claim that `claims` name (Appendix M "Claims from commits"):
@@ -880,7 +930,9 @@ impl Findings {
 
     /// The finding of `code` at `place`, if there is one.
     pub fn of(&self, code: &str, place: &Place) -> Option<Finding> {
-        self.by_key.get(&finding_key(code, place)).map(Entry::view)
+        self.by_key
+            .get(&finding_key(code, place))
+            .map(|e| self.link(e.view()))
     }
 
     /// Ends every snooze whose time has come, as of `now_ms`.
@@ -923,8 +975,9 @@ impl Findings {
         let left_out = kept.len().saturating_sub(MAX_LISTED);
         kept.truncate(MAX_LISTED);
         kept.sort_by_key(|e| (Reverse(e.needs_you()), e.code.as_str(), e.place.as_str()));
+        let views = kept.into_iter().map(Entry::view).collect();
         Listed {
-            findings: kept.into_iter().map(Entry::view).collect(),
+            findings: self.linked(views),
             left_out: u64::try_from(left_out).unwrap_or(u64::MAX),
         }
     }
@@ -935,7 +988,7 @@ impl Findings {
             .values()
             .filter(|e| e.id == id)
             .max_by_key(|e| (e.last_at_ms, e.key.as_str()))
-            .map(|e| (e.view(), e.key.clone()))
+            .map(|e| (self.link(e.view()), e.key.clone()))
     }
 
     /// The findings with each of `ids`; refused, with nothing changed, when one has none.
@@ -958,7 +1011,7 @@ impl Findings {
     /// `diagnostics.seen`: each `new` or `came_back` one of `ids` becomes `ongoing`.
     pub fn seen(&mut self, ids: &[String], fx: &mut Effects) -> Result<Vec<Finding>, Refused> {
         let entries = self.with_ids(ids)?;
-        Ok(entries
+        let views = entries
             .into_iter()
             .map(|e| {
                 if matches!(e.state, State::New | State::CameBack) && e.set(State::Ongoing, fx) {
@@ -966,7 +1019,8 @@ impl Findings {
                 }
                 e.view()
             })
-            .collect())
+            .collect();
+        Ok(self.linked(views))
     }
 
     /// `diagnostics.snooze`: `snoozed` until `until_ms`, which is after `now_ms`; only an open
@@ -985,7 +1039,7 @@ impl Findings {
         if until_ms <= now_ms {
             return Err(Refused::NotFuture(until_ms));
         }
-        Ok(entries
+        let views = entries
             .into_iter()
             .map(|e| {
                 e.set(State::Snoozed, fx);
@@ -993,13 +1047,14 @@ impl Findings {
                 e.write(fx);
                 e.view()
             })
-            .collect())
+            .collect();
+        Ok(self.linked(views))
     }
 
     /// `diagnostics.dismiss`: `dismissed`, its keys cleared.
     pub fn dismiss(&mut self, id: &str, fx: &mut Effects) -> Result<Vec<Finding>, Refused> {
         let entries = self.with_ids(&[id.to_string()])?;
-        Ok(entries
+        let views = entries
             .into_iter()
             .map(|e| {
                 if e.set(State::Dismissed, fx) {
@@ -1008,7 +1063,147 @@ impl Findings {
                 }
                 e.view()
             })
-            .collect())
+            .collect();
+        Ok(self.linked(views))
+    }
+
+    /// The open findings that cause others (module docs, "Inhibition"), by the code of the
+    /// findings they cause, each list oldest first. Only a finding whose code needs you holds
+    /// others back.
+    fn causes(&self) -> HashMap<&'static str, Vec<&Entry>> {
+        let mut by: HashMap<&'static str, Vec<&Entry>> = HashMap::new();
+        for e in self
+            .by_key
+            .values()
+            .filter(|e| e.state.is_open() && e.needs_you())
+        {
+            for caused in codes_meta::meta(&e.code).map_or(&[][..], |m| m.causes) {
+                by.entry(*caused).or_default().push(e);
+            }
+        }
+        for open in by.values_mut() {
+            open.sort_by_key(|e| (e.first_at_ms, e.key.as_str()));
+        }
+        by
+    }
+
+    /// The open finding that caused `entry` (module docs, "Inhibition"): of the open findings
+    /// in `causes` ([`Findings::causes`]) that cause its code, the one at its own place, else
+    /// the one that happened first; `None` when `entry` is closed or none is open.
+    fn cause_of<'a>(
+        causes: &HashMap<&'static str, Vec<&'a Entry>>,
+        entry: &Entry,
+    ) -> Option<&'a Entry> {
+        if !entry.state.is_open() {
+            return None;
+        }
+        let open: Vec<&Entry> = causes
+            .get(entry.code.as_str())?
+            .iter()
+            .copied()
+            .filter(|c| c.key != entry.key)
+            .collect();
+        open.iter()
+            .find(|c| c.place == entry.place)
+            .or_else(|| open.first())
+            .copied()
+    }
+
+    /// `view` with its `caused_by` and `causes` (module docs, "Inhibition").
+    fn link(&self, view: Finding) -> Finding {
+        self.linked(vec![view]).remove(0)
+    }
+
+    /// `views` with their `caused_by` and `causes` (module docs, "Inhibition").
+    fn linked(&self, mut views: Vec<Finding>) -> Vec<Finding> {
+        let causes = self.causes();
+        if causes.is_empty() {
+            return views;
+        }
+        // Each open cause's key, with the ids of the open findings it caused, sorted.
+        let mut caused: HashMap<&str, Vec<String>> = HashMap::new();
+        for e in self.by_key.values() {
+            if let Some(cause) = Findings::cause_of(&causes, e) {
+                caused
+                    .entry(cause.key.as_str())
+                    .or_default()
+                    .push(e.id.clone());
+            }
+        }
+        for ids in caused.values_mut() {
+            ids.sort();
+        }
+        for view in &mut views {
+            let Some(entry) = self.by_key.get(&key_of(&view.code, &view.place)) else {
+                continue;
+            };
+            view.caused_by = Findings::cause_of(&causes, entry).map(|c| c.id.clone());
+            view.causes = caused.get(entry.key.as_str()).cloned().unwrap_or_default();
+        }
+        views
+    }
+
+    /// The finding of store key `key` as its notification shows it, and whether its code
+    /// warns of work about to be lost (`imminent_loss`), when it is due one now: it is `new`
+    /// or `came_back`, its code needs you, and no open finding caused it (module docs,
+    /// "Inhibition"), and its notification for this change isn't settled yet
+    /// ([`Findings::settle`]). `None` otherwise: seen, claimed, verified or dismissed since, held
+    /// back by its cause, or notified already.
+    pub fn toast_due(&self, key: &str) -> Option<(Finding, bool)> {
+        let entry = self.by_key.get(key)?;
+        if entry.toasted
+            || !matches!(entry.state, State::New | State::CameBack)
+            || !entry.needs_you()
+        {
+            return None;
+        }
+        if Findings::cause_of(&self.causes(), entry).is_some() {
+            return None;
+        }
+        let imminent = codes_meta::meta(&entry.code).is_some_and(|m| m.imminent_loss);
+        Some((self.link(entry.view()), imminent))
+    }
+
+    /// The notification of the finding of store key `key` for its current change is settled:
+    /// posted, refused by the notifier, or in a summary; [`Findings::toast_due`] says `None` until
+    /// it changes again.
+    pub fn settle(&mut self, key: &str) {
+        if let Some(entry) = self.by_key.get_mut(key) {
+            entry.toasted = true;
+        }
+    }
+
+    /// A finding that caused others closed (`fx.released`): the open findings of the codes it
+    /// caused may notify now, since it held them back; [`Findings::toast_due`] decides, as
+    /// another open cause may still hold one back.
+    pub(crate) fn release(&self, fx: &mut Effects) {
+        let codes = std::mem::take(&mut fx.released);
+        if codes.is_empty() {
+            return;
+        }
+        let mut open: Vec<&Entry> = self
+            .by_key
+            .values()
+            .filter(|e| e.state.is_open() && codes.contains(&e.code.as_str()))
+            .collect();
+        open.sort_by_key(|e| (e.first_at_ms, e.key.as_str()));
+        for e in open {
+            e.may_notify(fx);
+        }
+    }
+
+    /// How many things need you (QA-116's count): the open findings whose code needs you but
+    /// those `verifying` (you have acted: a claimed fix or recovery's put-back), less those an
+    /// open finding caused, which count with their cause (module docs, "Inhibition").
+    pub fn needs_you(&self) -> u64 {
+        let causes = self.causes();
+        let n = self
+            .by_key
+            .values()
+            .filter(|e| e.state.is_open() && e.state != State::Verifying && e.needs_you())
+            .filter(|e| Findings::cause_of(&causes, e).is_none())
+            .count();
+        u64::try_from(n).unwrap_or(u64::MAX)
     }
 }
 

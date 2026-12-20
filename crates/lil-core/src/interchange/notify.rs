@@ -14,6 +14,9 @@
 //!     ([`Notifier::agent_opened`]) and each recovery that held jobs not counted in a
 //!     restart-hold toast yet ([`Notifier::restart_held`]; once per held batch, kept in the suite
 //!     `state.db`, owner decision 2026-10-26).
+//!   - `diagnostics` for each finding Diagnostics hands over ([`Notifier::diagnostics`];
+//!     QA-115, Appendix M "Notifications"): Diagnostics chooses which findings and when, and
+//!     the rules below hold for them as for every toast.
 //!   - No toast is ever a progress toast or updated in place (P4a-R36).
 //! - **As posted** (Checkpoint A walkthrough): every toast's title and body are redacted as a
 //!   diagnostics bundle's entries are (BUG-1), and while the handlers aren't this channel's, a
@@ -113,6 +116,8 @@ pub const JOB_FAILED: &str = "job_failed";
 pub const CONFIRMATION_WAITING: &str = "confirmation_waiting";
 pub const CAP_ALERT: &str = "cap_alert";
 pub const AGENT_ACTIVITY: &str = "agent_activity";
+/// Diagnostics' findings that need you (Appendix M "Notifications").
+pub const DIAGNOSTICS: &str = "diagnostics";
 
 /// `url` as a toast's launch, unless it passes the longest `lil:` argument. A valid target
 /// (4,096 bytes at most) never makes one that long; this is the bound should that change.
@@ -570,6 +575,20 @@ impl Notifier {
             actions: ToastActions::None,
         };
         self.post(AGENT_ACTIVITY, &self.ids.id("n"), &text).await
+    }
+
+    /// A finding that needs you (QA-115; Appendix M "Notifications"): `title` over `body`, with
+    /// no launch target, tagged with the finding's id, so its next toast replaces this one.
+    pub async fn diagnostics(&self, finding: &str, title: &str, body: &str) -> NotifyOutcome {
+        let text = ToastText {
+            title: title.to_string(),
+            body: body.to_string(),
+            launch: None,
+            actions: ToastActions::None,
+        };
+        let outcome = self.post(DIAGNOSTICS, finding, &text).await;
+        tracing::info!(finding, outcome = ?outcome, "a diagnostics toast");
+        outcome
     }
 
     /// The restart hold (P4a-R41): one `job_failed` toast for a recovery that held `held` (in

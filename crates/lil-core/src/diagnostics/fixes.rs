@@ -1312,6 +1312,7 @@ impl Diagnostics {
     /// Records what recovery put back at the open of workspace `ws_id` (PDF-R19) as a `done`
     /// `orphan_put_back` run of its `store.orphan` finding, opened when it has none, which you
     /// can undo; the finding is then `verifying`, and `workspace.orphans` passing verifies it.
+    /// Opened (or brought back) and claimed at once, it never needed you: it doesn't notify.
     pub fn put_back_at_recovery(&self, ws_id: &str, put_back: &[PutBack]) {
         if put_back.is_empty() {
             return;
@@ -1337,6 +1338,7 @@ impl Diagnostics {
                 names.len()
             ),
             json!({ "put_back": names }),
+            true,
         );
         let ran = Ran {
             undo: Some(recovery_undo(ws_id, put_back)),
@@ -1346,8 +1348,15 @@ impl Diagnostics {
     }
 
     /// The `store.orphan` finding of workspace `ws_id` and its store key, reported with
-    /// `message` and `data` first when there is no open one.
-    fn orphan_finding(&self, ws_id: &str, message: &str, data: Value) -> (Finding, String) {
+    /// `message` and `data` first when there is no open one; `claimed_at_once`: the caller
+    /// claims it at once, so that report doesn't notify.
+    fn orphan_finding(
+        &self,
+        ws_id: &str,
+        message: &str,
+        data: Value,
+        claimed_at_once: bool,
+    ) -> (Finding, String) {
         let place = Place::new(Component::Workspace, ws_id);
         let open = self
             .change(|f, _, _| f.of(codes::STORE_ORPHAN.code, &place))
@@ -1355,7 +1364,11 @@ impl Diagnostics {
         let finding = match open {
             Some(finding) => finding,
             None => {
-                self.report(&codes::STORE_ORPHAN, place.clone(), message, data);
+                if claimed_at_once {
+                    self.report_claimed_at_once(&codes::STORE_ORPHAN, place.clone(), message, data);
+                } else {
+                    self.report(&codes::STORE_ORPHAN, place.clone(), message, data);
+                }
                 self.change(|f, _, _| f.of(codes::STORE_ORPHAN.code, &place))
                     .expect("the finding was just reported")
             }
@@ -1406,6 +1419,7 @@ impl OrphanFixRuns for Diagnostics {
                 ws_id,
                 &format!("{orphan} is listed for review"),
                 json!({ "orphans": [orphan] }),
+                false,
             );
             let Some(_running) = self.fixes.begin(running(&key, &chosen)) else {
                 return Err(ErrorBody::new(

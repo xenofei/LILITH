@@ -100,8 +100,8 @@ use crate::desktop::{
 use crate::diagnostics::envrecord::CORE_START;
 use crate::diagnostics::fixes::build_claims;
 use crate::diagnostics::{
-    CheckSources, CoreRestart, Diagnostics, DiagnosticsSources, Fixes, STORE_FILE, Store,
-    register_diagnostics_tools,
+    CheckSources, CoreRestart, Diagnostics, DiagnosticsSources, DiagnosticsToast, Fixes,
+    STORE_FILE, Store, register_diagnostics_tools,
 };
 use crate::docs::{Holds, TestHolds, register_doc_tools, register_test_hold};
 use crate::engines::tools::{EnginesSlot, register_engine_test_tools, register_engine_tools};
@@ -111,7 +111,9 @@ use crate::events::{
 };
 use crate::inbox::{EngineOutput, Inbox, InboxOptions, STABLE_WAIT, register_inbox_tools};
 use crate::interchange::thumbs::{ThumbOptions, ThumbService, register_thumbs_tools};
-use crate::interchange::{Interchange, Notifier, NotifierParts, register_interchange_tools};
+use crate::interchange::{
+    Interchange, Notifier, NotifierParts, NotifyOutcome, register_interchange_tools,
+};
 use crate::jobs::Estimator;
 use crate::jobs::scheduler::GpuScheduler;
 use crate::lifecycle::{DrainReason, IDLE_TICK, Lifecycle, ShutdownReport};
@@ -860,6 +862,23 @@ async fn start_serving(
     })
     .await;
     interchange.set_notifier(notifier.clone());
+    // Diagnostics' notifications (QA-115): the findings that need you, through the notifier's
+    // rules; those queued since Diagnostics started go first.
+    {
+        let notifier = Arc::downgrade(&notifier);
+        diagnostics.set_toasts(Arc::new(move |toast: DiagnosticsToast| {
+            let notifier = notifier.clone();
+            Box::pin(async move {
+                let Some(notifier) = notifier.upgrade() else {
+                    return false;
+                };
+                let outcome = notifier
+                    .diagnostics(&toast.finding, &toast.title, &toast.body)
+                    .await;
+                outcome == NotifyOutcome::Posted
+            })
+        }));
+    }
     // The confirmations (ARCH-052–055): stage 5's confirm half, answered by the apps, or
     // waiting for you through the notifier's toasts.
     let path: Arc<dyn NotificationPath> = notifier.clone();

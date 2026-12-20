@@ -689,6 +689,7 @@ mod tests {
                 snoozed_until: None,
                 claim: None,
                 came_back_after: None,
+                caused_by: None,
                 causes: Vec::new(),
                 explanation: "comfyui.unreachable".into(),
             },
