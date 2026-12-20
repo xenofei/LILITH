@@ -1,0 +1,647 @@
+//! Findings, their occurrences and their states (QA-113, QA-114; PDF-R7; Appendix M "A
+//! finding", "An occurrence", "The `diagnostics` topic").
+//!
+//! - **A finding** is one problem at one place: its code and its [`Place`]. Its id is `F-` and
+//!   the first 6 hex digits of the SHA-256 of the code, a line feed and the place
+//!   ([`finding_id`]); the store's key is the whole hash ([`finding_key`]). Two findings whose
+//!   short ids collide keep the same short id: a tool given that id acts on both.
+//! - **A repeat is an occurrence, never a finding.** Every report of a finding counts in its
+//!   `occurrences`. The repeats within [`OCCURRENCE_WINDOW`] of the row they fall in (by the
+//!   clock's monotonic time) are that one occurrence row, which counts them (`repeats`), so a
+//!   fault that repeats a thousand times a second fills neither the store nor the panel. Each
+//!   occurrence row publishes one `failure` event; a repeat publishes none. The message and data
+//!   of a row are those of its first report, redacted as a bundle's entries are; its `span` is
+//!   the span that report ran in (QA-107), which its `failure` event carries too.
+//! - **States.** A finding is `new` until it is seen (`diagnostics.seen`), then `ongoing`. One
+//!   that occurs after it was closed (`verified_fixed` or `dismissed`), or while it carries a
+//!   claim of a fix (`verifying`, QA-114, or snoozed since: a snooze keeps the claim), `came_back`, with `came_back_after` the claim's fix and build; seen, it is `ongoing` too (`came_back_after` stays, as history). `snoozed` lasts
+//!   until the time picked, then it is `ongoing` (`verifying` when it carries a claim): Diagnostics' snooze timer ends it then
+//!   ([`Findings::next_wake`]), and a read or a report that comes first ends it too; it is
+//!   counted while snoozed. `dismissed` is yours. Each change publishes one `finding_changed`, the finding's
+//!   first (to `new`, `was` null) included. `verifying` and `verified_fixed` come from the fix
+//!   lifecycle (plan DF Task 23), which fills `claim` and `verified_fixed_at`.
+//! - **The list** (`diagnostics.findings`) holds the findings not yet aged out (every open one,
+//!   and a closed one whose last occurrence is within the store's 90 days), those that need you
+//!   first, then by code and place. It is cut at [`MAX_LISTED`], which keeps its answer far
+//!   under the line cap (a finding is well under 1 KB): those that need you, then the open,
+//!   then the newest are kept, and the answer says how many were left out.
+//!
+//! [`Findings`] holds every finding in memory, loaded from the store at start; each change is
+//! written whole to the store, so the store's rows follow the memory's.
+
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::time::Duration;
+
+use lil_protocol::codes_meta;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
+
+use super::place::Place;
+use super::recent::{MAX_MESSAGE_CHARS, cut_message};
+use super::store::{FindingRow, KEEP_FOR, OccurrenceRow, RepeatsRow, Row};
+use crate::telemetry::format_ts;
+
+/// The repeats of one finding within this time are one occurrence row (Appendix M "Values").
+pub const OCCURRENCE_WINDOW: Duration = Duration::from_millis(100);
+/// The most findings `diagnostics.findings` lists (module docs).
+pub const MAX_LISTED: usize = 1000;
+/// The most occurrence rows `diagnostics.finding` shows: the newest.
+pub const MAX_SHOWN_OCCURRENCES: usize = 100;
+
+/// The whole SHA-256, in lower-case hex, of `code`, a line feed and `place`: the store's key.
+pub fn finding_key(code: &str, place: &Place) -> String {
+    let digest = Sha256::digest(format!("{code}\n{place}").as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `F-` and the first 6 hex digits of [`finding_key`].
+pub fn finding_id(code: &str, place: &Place) -> String {
+    short_id(&finding_key(code, place))
+}
+
+fn short_id(key: &str) -> String {
+    format!("F-{}", &key[..6])
+}
+
+/// A finding's state (module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    New,
+    Ongoing,
+    CameBack,
+    Snoozed,
+    Verifying,
+    VerifiedFixed,
+    Dismissed,
+}
+
+impl State {
+    const ALL: [State; 7] = [
+        State::New,
+        State::Ongoing,
+        State::CameBack,
+        State::Snoozed,
+        State::Verifying,
+        State::VerifiedFixed,
+        State::Dismissed,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            State::New => "new",
+            State::Ongoing => "ongoing",
+            State::CameBack => "came_back",
+            State::Snoozed => "snoozed",
+            State::Verifying => "verifying",
+            State::VerifiedFixed => "verified_fixed",
+            State::Dismissed => "dismissed",
+        }
+    }
+
+    fn parse(s: &str) -> Option<State> {
+        State::ALL.into_iter().find(|st| st.as_str() == s)
+    }
+
+    /// Open until it is `verified_fixed` or `dismissed` (Appendix M).
+    pub const fn is_open(self) -> bool {
+        !matches!(self, State::VerifiedFixed | State::Dismissed)
+    }
+}
+
+/// A finding, as `diagnostics.findings` lists it (Appendix M "A finding"). Times are RFC 3339
+/// UTC. `caused_by` and `known_issue` come with the tasks that fill them.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct Finding {
+    /// `F-` and 6 lower-case hex digits.
+    pub id: String,
+    pub code: String,
+    pub place: String,
+    pub state: State,
+    /// Its code's `needs_you`.
+    pub needs_you: bool,
+    pub first_at: String,
+    pub last_at: String,
+    /// How many times it happened, repeats included.
+    pub occurrences: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<String>,
+    /// `{by, fix?, build?, at}`: who claimed its fix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<Value>,
+    /// `{fix?, build?}`: the fix or build it came back after.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub came_back_after: Option<Value>,
+    /// The ids of the findings it caused.
+    pub causes: Vec<String>,
+    /// The code whose explanation page it links to.
+    pub explanation: String,
+}
+
+/// One occurrence row of a finding (Appendix M "An occurrence"), as `diagnostics.finding`
+/// shows it; its message cut at [`MAX_MESSAGE_CHARS`].
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct Occurrence {
+    /// The finding's id.
+    pub finding: String,
+    pub at: String,
+    /// Which of the finding's occurrences, counted from 1, the row's first is.
+    pub seq: u64,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_record: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<String>,
+    /// How many times it happened in the row's time.
+    pub repeats: u64,
+}
+
+/// `diagnostics.findings`' answer (Appendix M "Tools").
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct Listed {
+    pub findings: Vec<Finding>,
+    /// How many findings past [`MAX_LISTED`] were left out; none when not there.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub left_out: u64,
+}
+
+/// `diagnostics.finding`'s answer: the finding and its newest [`MAX_SHOWN_OCCURRENCES`]
+/// occurrence rows, oldest first. Its environment records, "what changed" and fix runs come
+/// with the tasks that record them.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct Detail {
+    pub finding: Finding,
+    pub occurrences: Vec<Occurrence>,
+    /// How many older occurrence rows were left out; none when not there.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub left_out: u64,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+impl Occurrence {
+    pub(crate) fn of(row: OccurrenceRow) -> Occurrence {
+        Occurrence {
+            finding: short_id(&row.finding),
+            at: format_ts(row.at_ms),
+            seq: row.seq,
+            message: cut_message(&row.message, MAX_MESSAGE_CHARS),
+            data: row.data.and_then(|d| serde_json::from_str(&d).ok()),
+            env_record: row.env_record,
+            span: row.span,
+            repeats: row.repeats,
+        }
+    }
+}
+
+/// What a new occurrence row keeps: the report's message and data, redacted, and the span it
+/// was made in.
+pub(crate) struct Kept {
+    pub message: String,
+    pub data: Option<String>,
+    pub span: Option<String>,
+}
+
+/// The rows to write and the events to publish for a change, in order.
+#[derive(Debug, Default)]
+pub(crate) struct Effects {
+    pub rows: Vec<Row>,
+    pub events: Vec<Value>,
+}
+
+/// Why a change was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// No finding has this id.
+    Unknown(String),
+    /// The finding is closed: only an open one can be snoozed.
+    Closed(String),
+    /// A snooze's end (Unix ms) that is not in the future.
+    NotFuture(i64),
+}
+
+/// The occurrence row a finding's repeats fall in.
+#[derive(Debug, Clone)]
+struct Window {
+    /// When it opened, by the clock's monotonic time.
+    opened: Duration,
+    at_ms: i64,
+    seq: u64,
+    repeats: u64,
+}
+
+/// One finding in memory.
+#[derive(Debug, Clone)]
+struct Entry {
+    key: String,
+    id: String,
+    code: String,
+    place: String,
+    state: State,
+    first_at_ms: i64,
+    last_at_ms: i64,
+    occurrences: u64,
+    verified_fixed_at_ms: Option<i64>,
+    snoozed_until_ms: Option<i64>,
+    claim: Option<Value>,
+    came_back_after: Option<Value>,
+    window: Option<Window>,
+}
+
+impl Entry {
+    fn load(row: FindingRow) -> Entry {
+        let json = |s: Option<String>| s.and_then(|s| serde_json::from_str(&s).ok());
+        Entry {
+            // Only this module writes the state: a row it can't read is still an open finding.
+            state: State::parse(&row.state).unwrap_or(State::Ongoing),
+            key: row.key,
+            id: row.id,
+            code: row.code,
+            place: row.place,
+            first_at_ms: row.first_at_ms,
+            last_at_ms: row.last_at_ms,
+            occurrences: row.occurrences,
+            verified_fixed_at_ms: row.verified_fixed_at_ms,
+            snoozed_until_ms: row.snoozed_until_ms,
+            claim: json(row.claim),
+            came_back_after: json(row.came_back_after),
+            window: None,
+        }
+    }
+
+    fn row(&self) -> Row {
+        Row::Finding(FindingRow {
+            key: self.key.clone(),
+            id: self.id.clone(),
+            code: self.code.clone(),
+            place: self.place.clone(),
+            state: self.state.as_str().to_string(),
+            first_at_ms: self.first_at_ms,
+            last_at_ms: self.last_at_ms,
+            occurrences: self.occurrences,
+            verified_fixed_at_ms: self.verified_fixed_at_ms,
+            snoozed_until_ms: self.snoozed_until_ms,
+            claim: self.claim.as_ref().map(Value::to_string),
+            came_back_after: self.came_back_after.as_ref().map(Value::to_string),
+        })
+    }
+
+    fn needs_you(&self) -> bool {
+        codes_meta::meta(&self.code).is_some_and(|m| m.needs_you)
+    }
+
+    fn view(&self) -> Finding {
+        Finding {
+            id: self.id.clone(),
+            code: self.code.clone(),
+            place: self.place.clone(),
+            state: self.state,
+            needs_you: self.needs_you(),
+            first_at: format_ts(self.first_at_ms),
+            last_at: format_ts(self.last_at_ms),
+            occurrences: self.occurrences,
+            snoozed_until: self.snoozed_until_ms.map(format_ts),
+            claim: self.claim.clone(),
+            came_back_after: self.came_back_after.clone(),
+            causes: Vec::new(),
+            explanation: self.code.clone(),
+        }
+    }
+
+    /// Moves it to `state`, with its `finding_changed` event; nothing if it is there already.
+    fn set(&mut self, state: State, fx: &mut Effects) -> bool {
+        if self.state == state {
+            return false;
+        }
+        let was = self.state;
+        self.state = state;
+        if state != State::Snoozed {
+            self.snoozed_until_ms = None;
+        }
+        fx.events.push(changed(&self.id, state, Some(was)));
+        true
+    }
+
+    /// Whether an occurrence now makes it `came_back`: it is closed, or carries a claim
+    /// (`verifying`, or snoozed since; QA-114).
+    fn comes_back(&self) -> bool {
+        self.claim.is_some()
+            || matches!(
+                self.state,
+                State::Verifying | State::VerifiedFixed | State::Dismissed
+            )
+    }
+
+    /// Whether an occurrence at `now` (monotonic) opens an occurrence row, rather than
+    /// counting in the open one.
+    fn opens_row(&self, now: Duration) -> bool {
+        self.comes_back()
+            || self
+                .window
+                .as_ref()
+                .is_none_or(|w| now.saturating_sub(w.opened) >= OCCURRENCE_WINDOW)
+    }
+
+    /// A snooze whose time has come ends: it is `ongoing`, or `verifying` when it carries a
+    /// claim (QA-114).
+    fn wake(&mut self, now_ms: i64, fx: &mut Effects) -> bool {
+        let due = self.state == State::Snoozed && self.snoozed_until_ms.is_none_or(|u| now_ms >= u);
+        let to = if self.claim.is_some() {
+            State::Verifying
+        } else {
+            State::Ongoing
+        };
+        due && self.set(to, fx)
+    }
+}
+
+/// A `finding_changed` event.
+fn changed(id: &str, state: State, was: Option<State>) -> Value {
+    json!({
+        "kind": "finding_changed",
+        "finding": id,
+        "state": state.as_str(),
+        "was": was.map(State::as_str),
+    })
+}
+
+/// Every finding, in memory (module docs).
+#[derive(Debug, Default)]
+pub(crate) struct Findings {
+    by_key: HashMap<String, Entry>,
+}
+
+impl Findings {
+    /// The findings the store holds.
+    pub fn load(rows: Vec<FindingRow>) -> Findings {
+        Findings {
+            by_key: rows
+                .into_iter()
+                .map(|row| (row.key.clone(), Entry::load(row)))
+                .collect(),
+        }
+    }
+
+    /// One occurrence of `code` at `place`, at `now_ms` (Unix ms) and `now` (the clock's
+    /// monotonic time). `keep` gives the message and data, and is called only when the
+    /// occurrence opens a row.
+    pub fn occur(
+        &mut self,
+        code: &str,
+        place: &Place,
+        now_ms: i64,
+        now: Duration,
+        keep: impl FnOnce() -> Kept,
+        fx: &mut Effects,
+    ) {
+        let key = finding_key(code, place);
+        let entry = self.by_key.entry(key.clone()).or_insert_with(|| {
+            fx.events.push(changed(&short_id(&key), State::New, None));
+            Entry {
+                id: short_id(&key),
+                key,
+                code: code.to_string(),
+                place: place.to_string(),
+                state: State::New,
+                first_at_ms: now_ms,
+                last_at_ms: now_ms,
+                occurrences: 0,
+                verified_fixed_at_ms: None,
+                snoozed_until_ms: None,
+                claim: None,
+                came_back_after: None,
+                window: None,
+            }
+        });
+        entry.wake(now_ms, fx);
+        if entry.comes_back() {
+            entry.came_back_after = entry.claim.take().map(|claim| {
+                let after: Map<String, Value> = ["fix", "build"]
+                    .into_iter()
+                    .filter_map(|k| Some((k.to_string(), claim.get(k)?.clone())))
+                    .collect();
+                Value::Object(after)
+            });
+            entry.verified_fixed_at_ms = None;
+            entry.window = None;
+            entry.set(State::CameBack, fx);
+        }
+        entry.occurrences += 1;
+        entry.last_at_ms = entry.last_at_ms.max(now_ms);
+        let opens = entry.opens_row(now);
+        match &mut entry.window {
+            Some(w) if !opens => {
+                w.repeats += 1;
+                fx.rows.push(Row::Repeats(RepeatsRow {
+                    finding: entry.key.clone(),
+                    at_ms: w.at_ms,
+                    seq: w.seq,
+                    repeats: w.repeats,
+                }));
+            }
+            _ => {
+                let kept = keep();
+                let seq = entry.occurrences;
+                fx.events.push(json!({
+                    "kind": "failure",
+                    "code": entry.code,
+                    "place": entry.place,
+                    "finding": entry.id,
+                    "message": cut_message(&kept.message, MAX_MESSAGE_CHARS),
+                }));
+                fx.rows.push(Row::Occurrence(OccurrenceRow {
+                    finding: entry.key.clone(),
+                    at_ms: now_ms,
+                    seq,
+                    message: kept.message,
+                    data: kept.data,
+                    env_record: None,
+                    span: kept.span,
+                    repeats: 1,
+                }));
+                entry.window = Some(Window {
+                    opened: now,
+                    at_ms: now_ms,
+                    seq,
+                    repeats: 1,
+                });
+            }
+        }
+        fx.rows.push(entry.row());
+    }
+
+    /// Whether an occurrence of `code` at `place` at `now` (monotonic) would open an occurrence
+    /// row, so its message and data are to be kept (module docs).
+    pub fn opens_row(&self, code: &str, place: &Place, now: Duration) -> bool {
+        self.by_key
+            .get(&finding_key(code, place))
+            .is_none_or(|e| e.opens_row(now))
+    }
+
+    /// Ends every snooze whose time has come, as of `now_ms`.
+    pub fn wake(&mut self, now_ms: i64, fx: &mut Effects) {
+        for entry in self.by_key.values_mut() {
+            if entry.wake(now_ms, fx) {
+                fx.rows.push(entry.row());
+            }
+        }
+    }
+
+    /// The earliest time (Unix ms) a snooze ends, if one is snoozed.
+    pub fn next_wake(&self) -> Option<i64> {
+        self.by_key
+            .values()
+            .filter(|e| e.state == State::Snoozed)
+            .filter_map(|e| e.snoozed_until_ms)
+            .min()
+    }
+
+    /// The findings not yet aged out as of `now_ms`, in `state` and with `needs_you` when
+    /// given, and how many were left out past [`MAX_LISTED`] (module docs).
+    pub fn list(&self, state: Option<State>, needs_you: Option<bool>, now_ms: i64) -> Listed {
+        let aged = now_ms.saturating_sub(i64::try_from(KEEP_FOR.as_millis()).unwrap_or(i64::MAX));
+        let mut kept: Vec<&Entry> = self
+            .by_key
+            .values()
+            .filter(|e| e.state.is_open() || e.last_at_ms >= aged)
+            .filter(|e| state.is_none_or(|s| e.state == s))
+            .filter(|e| needs_you.is_none_or(|n| e.needs_you() == n))
+            .collect();
+        kept.sort_by_key(|e| {
+            (
+                Reverse(e.needs_you()),
+                Reverse(e.state.is_open()),
+                Reverse(e.last_at_ms),
+                e.key.as_str(),
+            )
+        });
+        let left_out = kept.len().saturating_sub(MAX_LISTED);
+        kept.truncate(MAX_LISTED);
+        kept.sort_by_key(|e| (Reverse(e.needs_you()), e.code.as_str(), e.place.as_str()));
+        Listed {
+            findings: kept.into_iter().map(Entry::view).collect(),
+            left_out: u64::try_from(left_out).unwrap_or(u64::MAX),
+        }
+    }
+
+    /// The finding `id` (the one last seen, should two share it) and its store key.
+    pub fn get(&self, id: &str) -> Option<(Finding, String)> {
+        self.by_key
+            .values()
+            .filter(|e| e.id == id)
+            .max_by_key(|e| (e.last_at_ms, e.key.as_str()))
+            .map(|e| (e.view(), e.key.clone()))
+    }
+
+    /// The findings with each of `ids`; refused, with nothing changed, when one has none.
+    fn with_ids(&mut self, ids: &[String]) -> Result<Vec<&mut Entry>, Refused> {
+        if let Some(unknown) = ids
+            .iter()
+            .find(|id| !self.by_key.values().any(|e| &e.id == *id))
+        {
+            return Err(Refused::Unknown(unknown.clone()));
+        }
+        let mut entries: Vec<&mut Entry> = self
+            .by_key
+            .values_mut()
+            .filter(|e| ids.contains(&e.id))
+            .collect();
+        entries.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(entries)
+    }
+
+    /// `diagnostics.seen`: each `new` or `came_back` one of `ids` becomes `ongoing`.
+    pub fn seen(&mut self, ids: &[String], fx: &mut Effects) -> Result<Vec<Finding>, Refused> {
+        let entries = self.with_ids(ids)?;
+        Ok(entries
+            .into_iter()
+            .map(|e| {
+                if matches!(e.state, State::New | State::CameBack) && e.set(State::Ongoing, fx) {
+                    fx.rows.push(e.row());
+                }
+                e.view()
+            })
+            .collect())
+    }
+
+    /// `diagnostics.snooze`: `snoozed` until `until_ms`, which is after `now_ms`; only an open
+    /// finding. A claim it carries stays.
+    pub fn snooze(
+        &mut self,
+        id: &str,
+        until_ms: i64,
+        now_ms: i64,
+        fx: &mut Effects,
+    ) -> Result<Vec<Finding>, Refused> {
+        let entries = self.with_ids(&[id.to_string()])?;
+        if entries.iter().any(|e| !e.state.is_open()) {
+            return Err(Refused::Closed(id.to_string()));
+        }
+        if until_ms <= now_ms {
+            return Err(Refused::NotFuture(until_ms));
+        }
+        Ok(entries
+            .into_iter()
+            .map(|e| {
+                e.set(State::Snoozed, fx);
+                e.snoozed_until_ms = Some(until_ms);
+                fx.rows.push(e.row());
+                e.view()
+            })
+            .collect())
+    }
+
+    /// `diagnostics.dismiss`: `dismissed`.
+    pub fn dismiss(&mut self, id: &str, fx: &mut Effects) -> Result<Vec<Finding>, Refused> {
+        let entries = self.with_ids(&[id.to_string()])?;
+        Ok(entries
+            .into_iter()
+            .map(|e| {
+                if e.set(State::Dismissed, fx) {
+                    fx.rows.push(e.row());
+                }
+                e.view()
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diagnostics::place::Component;
+
+    #[test] // spec: QA-113
+    fn finding_id_is_f_and_6_hex_of_code_and_place() {
+        // SHA-256 of "store.disk_full\nworkspace:0123456789abcdef", worked out outside the
+        // suite: 571a9d9ccce880deed9a98406a40a0af55c83611e711d897b3378a59c5f80b20.
+        let place = Place::new(Component::Workspace, "0123456789abcdef");
+        assert_eq!(
+            finding_key("store.disk_full", &place),
+            "571a9d9ccce880deed9a98406a40a0af55c83611e711d897b3378a59c5f80b20"
+        );
+        assert_eq!(finding_id("store.disk_full", &place), "F-571a9d");
+    }
+
+    #[test] // spec: QA-113
+    fn states_read_as_they_are_written() {
+        for state in State::ALL {
+            assert_eq!(State::parse(state.as_str()), Some(state));
+            assert_eq!(
+                serde_json::to_value(state).unwrap(),
+                Value::from(state.as_str())
+            );
+        }
+    }
+}

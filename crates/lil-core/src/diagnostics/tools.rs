@@ -8,8 +8,12 @@ use lil_protocol::{EffectClass, ErrorBody, codes};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{DEFAULT_RECENT, DIAGNOSTICS_MODULE, Diagnostics, ErrorGroup, MAX_RECENT};
+use super::{
+    DEFAULT_RECENT, DIAGNOSTICS_MODULE, Diagnostics, ErrorGroup, Finding, MAX_RECENT, Refused,
+    State,
+};
 use crate::jobs::JobId;
+use crate::telemetry::{format_ts, parse_ts};
 use crate::tools::{Registry, typed_tool};
 
 const RECENT_DESCRIPTION: &str = "Returns the core's recent errors grouped by code, the code \
@@ -41,9 +45,102 @@ const HEALTH_DESCRIPTION: &str = "Returns Diagnostics' own health: how many even
     store's queue didn't take), and how many events it published of a kind the event registry \
     doesn't declare.";
 
+const FINDINGS_DESCRIPTION: &str = "Lists Diagnostics' findings, one per problem (an error \
+    code) at one place (`<component>:<subject>`, such as engine:comfyui): those that need you \
+    first, then by code and place. Each has its id (F- and 6 hex digits), state (new, ongoing, \
+    came_back, snoozed, verifying, verified_fixed or dismissed), whether it needs you, its first \
+    and last occurrence (RFC 3339 UTC) and how many times it happened. Every open finding is \
+    listed, and a closed one until 90 days after it last happened; `state` and `needs_you` \
+    narrow the list. At most 1,000 are listed (those that need you, then the open, then the \
+    newest); `left_out` says how many more there were.";
+
+const FINDING_DESCRIPTION: &str = "Returns one finding by its id (F- and 6 hex digits) with its \
+    newest 100 occurrence rows, oldest first: each with its time, message (redacted as a \
+    diagnostics bundle is), data, and how many times it happened in the row's 100 ms \
+    (`repeats`); `left_out` says how many older rows there are.";
+
+const SEEN_DESCRIPTION: &str = "Marks findings as seen: each of `ids` that is new or came \
+    back becomes ongoing (a finding that came back still says what it came back after). \
+    Returns those findings.";
+
+const SNOOZE_DESCRIPTION: &str = "Snoozes an open finding until `until` (RFC 3339 UTC, in the \
+    future): it is snoozed until then, then ongoing (verifying if a fix was claimed). Returns it.";
+
+const DISMISS_DESCRIPTION: &str = "Dismisses a finding. If it happens again it comes back \
+    (came_back). Returns it.";
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NoArgs {}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct FindingsArgs {
+    /// Only the findings in this state.
+    #[serde(default)]
+    state: Option<State>,
+    /// Only the findings that need you (true) or don't (false).
+    #[serde(default)]
+    needs_you: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct IdArgs {
+    /// A finding's id: `F-` and 6 hex digits.
+    id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SeenArgs {
+    /// Findings' ids.
+    ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SnoozeArgs {
+    /// A finding's id.
+    id: String,
+    /// RFC 3339 UTC, in the future.
+    until: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct Changed {
+    findings: Vec<Finding>,
+}
+
+/// A refused change as the call's error: an id no finding has is
+/// `diagnostics.finding_unknown`; a closed finding can't be snoozed (`params.invalid`).
+fn refused(r: &Refused, trace_id: &str) -> ErrorBody {
+    match r {
+        Refused::Unknown(id) => ErrorBody::new(
+            &codes::DIAGNOSTICS_FINDING_UNKNOWN,
+            format!("Diagnostics holds no finding {id}"),
+            trace_id.to_string(),
+        ),
+        Refused::Closed(id) => ErrorBody::new(
+            &codes::PARAMS_INVALID,
+            format!(
+                "finding {id} is closed (verified fixed or dismissed); only an open one can be snoozed"
+            ),
+            trace_id.to_string(),
+        ),
+        Refused::NotFuture(until_ms) => ErrorBody::new(
+            &codes::PARAMS_INVALID,
+            format!("until ({}) is not in the future", format_ts(*until_ms)),
+            trace_id.to_string(),
+        ),
+    }
+}
+
+/// The summary of a change.
+fn changed_summary(verb: &str, findings: &[Finding]) -> String {
+    let ids: Vec<&str> = findings.iter().map(|f| f.id.as_str()).collect();
+    format!("{verb} {}", ids.join(", "))
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -67,8 +164,9 @@ struct BundleArgs {
     job_id: Option<String>,
 }
 
-/// Registers `diagnostics.recent`, `diagnostics.bundle` and `diagnostics.health` on `reg`.
+/// Registers the `diagnostics.*` tools (the table in the module docs of [`super`]) on `reg`.
 pub fn register_diagnostics_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
+    register_findings_tools(reg, diagnostics);
     let d = diagnostics.clone();
     reg.register(typed_tool(
         "diagnostics.recent",
@@ -138,6 +236,112 @@ pub fn register_diagnostics_tools(reg: &mut Registry, diagnostics: &Arc<Diagnost
                     health.unknown_kinds
                 );
                 Ok((health, summary))
+            })
+        },
+    ));
+}
+
+/// `diagnostics.findings`, `.finding`, `.seen`, `.snooze` and `.dismiss`.
+fn register_findings_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
+    let d = diagnostics.clone();
+    reg.register(typed_tool(
+        "diagnostics.findings",
+        FINDINGS_DESCRIPTION,
+        EffectClass::Read,
+        DIAGNOSTICS_MODULE,
+        move |_ctx, args: FindingsArgs| {
+            let d = d.clone();
+            Box::pin(async move {
+                let listed = d.findings(args.state, args.needs_you);
+                let summary = format!("{} finding(s)", listed.findings.len());
+                Ok((listed, summary))
+            })
+        },
+    ));
+    let d = diagnostics.clone();
+    reg.register(typed_tool(
+        "diagnostics.finding",
+        FINDING_DESCRIPTION,
+        EffectClass::Read,
+        DIAGNOSTICS_MODULE,
+        move |ctx, args: IdArgs| {
+            let d = d.clone();
+            Box::pin(async move {
+                let id = args.id.clone();
+                // The read waits for the store's writer: off the runtime's workers.
+                let detail = tokio::task::spawn_blocking(move || d.finding(&id))
+                    .await
+                    .map_err(|e| {
+                        ErrorBody::new(
+                            &codes::CORE_BUG,
+                            format!("diagnostics.finding stopped: {e}. This is a bug in LILITH."),
+                            ctx.trace_id.clone(),
+                        )
+                    })?
+                    .ok_or_else(|| refused(&Refused::Unknown(args.id), &ctx.trace_id))?;
+                let summary = format!(
+                    "{} ({}, {})",
+                    detail.finding.id,
+                    detail.finding.code,
+                    detail.finding.state.as_str()
+                );
+                Ok((detail, summary))
+            })
+        },
+    ));
+    let d = diagnostics.clone();
+    reg.register(typed_tool(
+        "diagnostics.seen",
+        SEEN_DESCRIPTION,
+        EffectClass::Write,
+        DIAGNOSTICS_MODULE,
+        move |ctx, args: SeenArgs| {
+            let d = d.clone();
+            Box::pin(async move {
+                let findings = d.seen(&args.ids).map_err(|r| refused(&r, &ctx.trace_id))?;
+                let summary = changed_summary("seen", &findings);
+                Ok((Changed { findings }, summary))
+            })
+        },
+    ));
+    let d = diagnostics.clone();
+    reg.register(typed_tool(
+        "diagnostics.snooze",
+        SNOOZE_DESCRIPTION,
+        EffectClass::Write,
+        DIAGNOSTICS_MODULE,
+        move |ctx, args: SnoozeArgs| {
+            let d = d.clone();
+            Box::pin(async move {
+                let until_ms = parse_ts(&args.until).ok_or_else(|| {
+                    ErrorBody::new(
+                        &codes::PARAMS_INVALID,
+                        format!("until is an RFC 3339 UTC time, not {:?}", args.until),
+                        ctx.trace_id.clone(),
+                    )
+                })?;
+                let findings = d
+                    .snooze(&args.id, until_ms)
+                    .map_err(|r| refused(&r, &ctx.trace_id))?;
+                let summary = changed_summary("snoozed", &findings);
+                Ok((Changed { findings }, summary))
+            })
+        },
+    ));
+    let d = diagnostics.clone();
+    reg.register(typed_tool(
+        "diagnostics.dismiss",
+        DISMISS_DESCRIPTION,
+        EffectClass::Write,
+        DIAGNOSTICS_MODULE,
+        move |ctx, args: IdArgs| {
+            let d = d.clone();
+            Box::pin(async move {
+                let findings = d
+                    .dismiss(&args.id)
+                    .map_err(|r| refused(&r, &ctx.trace_id))?;
+                let summary = changed_summary("dismissed", &findings);
+                Ok((Changed { findings }, summary))
             })
         },
     ));

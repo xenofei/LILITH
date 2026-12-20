@@ -25,5 +25,6 @@
 #   the findings are read.
 #
 # Every background code (`codes_meta`'s `background`) has a row, or is named in the
-# `failure-mode` row of `dev/diagnostics-allow.toml` with the task that adds its row. The first
-# rows come with plan DF Task 10, once Task 9 lets the harness read findings.
+# `failure-mode` row of `dev/diagnostics-allow.toml` with the task that adds its row. The
+# harness reads the findings with `diagnostics.findings`; the first rows come with plan DF
+# Task 10.

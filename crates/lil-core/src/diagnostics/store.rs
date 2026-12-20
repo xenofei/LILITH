@@ -4,7 +4,8 @@
 //! - **Tables:** `findings`, `occurrences`, `errors` (the error outcomes `diagnostics.recent`
 //!   reports), `events` (the event log's events), `env_records`, `runs`, `fix_runs`,
 //!   `heartbeats` and `meta`. A finding's `state` and `verified_fixed_at` are what pinning
-//!   reads; its state machine is plan DF Task 9's.
+//!   reads; its state machine is in [`super::findings`]. An occurrence row counts the repeats of
+//!   its time ([`Row::Repeats`] raises its count).
 //! - **One writer.** A thread of its own owns every write. [`Store::write`] only queues rows on
 //!   an unbounded channel, and the bus's [`EventSink`] only pushes each event's line onto a
 //!   buffer (waking the writer at a batch's first event and at its [`BATCH_ROWS`]th), so
@@ -99,7 +100,10 @@ CREATE TABLE findings (
     first_at INTEGER NOT NULL,
     last_at INTEGER NOT NULL,
     occurrences INTEGER NOT NULL,
-    verified_fixed_at INTEGER
+    verified_fixed_at INTEGER,
+    snoozed_until INTEGER,
+    claim TEXT,
+    came_back_after TEXT
 );
 CREATE INDEX findings_id ON findings (id);
 CREATE TABLE occurrences (
@@ -237,6 +241,12 @@ pub struct FindingRow {
     pub occurrences: u64,
     /// When it became `verified_fixed`.
     pub verified_fixed_at_ms: Option<i64>,
+    /// Until when it is `snoozed`.
+    pub snoozed_until_ms: Option<i64>,
+    /// Who claimed its fix (`{by, fix?, build?, at}`), as JSON.
+    pub claim: Option<String>,
+    /// The fix or build it came back after (`{fix?, build?}`), as JSON.
+    pub came_back_after: Option<String>,
 }
 
 /// One occurrence row of a finding (Appendix M "An occurrence").
@@ -253,6 +263,16 @@ pub struct OccurrenceRow {
     pub repeats: u64,
 }
 
+/// A repeat within an occurrence row's time: the row of `finding` at `at_ms` and `seq` now
+/// counts `repeats`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepeatsRow {
+    pub finding: String,
+    pub at_ms: i64,
+    pub seq: u64,
+    pub repeats: u64,
+}
+
 /// A row for [`Store::write`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
@@ -260,6 +280,7 @@ pub enum Row {
     Event(EventRow),
     Finding(FindingRow),
     Occurrence(OccurrenceRow),
+    Repeats(RepeatsRow),
 }
 
 /// What the writer is asked to do, in order.
@@ -527,6 +548,77 @@ impl Store {
         let mut rows = rows.unwrap_or_default();
         rows.reverse();
         rows
+    }
+
+    /// Every finding committed.
+    pub(crate) fn findings(&self) -> Vec<FindingRow> {
+        let guard = self.shared.conn();
+        let Some(conn) = guard.as_ref() else {
+            return Vec::new();
+        };
+        conn.prepare_cached(
+            "SELECT key, id, code, place, state, first_at, last_at, occurrences, \
+             verified_fixed_at, snoozed_until, claim, came_back_after FROM findings",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| {
+                Ok(FindingRow {
+                    key: r.get(0)?,
+                    id: r.get(1)?,
+                    code: r.get(2)?,
+                    place: r.get(3)?,
+                    state: r.get(4)?,
+                    first_at_ms: r.get(5)?,
+                    last_at_ms: r.get(6)?,
+                    occurrences: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
+                    verified_fixed_at_ms: r.get(8)?,
+                    snoozed_until_ms: r.get(9)?,
+                    claim: r.get(10)?,
+                    came_back_after: r.get(11)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap_or_default()
+    }
+
+    /// The newest `n` occurrence rows committed of the finding whose key is `key`, oldest
+    /// first, and how many it has in all.
+    pub(crate) fn occurrences(&self, key: &str, n: usize) -> (Vec<OccurrenceRow>, u64) {
+        let guard = self.shared.conn();
+        let Some(conn) = guard.as_ref() else {
+            return (Vec::new(), 0);
+        };
+        let all: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM occurrences WHERE finding = ?1",
+                [key],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let rows = conn
+            .prepare_cached(
+                "SELECT finding, at, seq, message, data, env_record, span, repeats \
+                 FROM occurrences WHERE finding = ?1 ORDER BY at DESC, seq DESC LIMIT ?2",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map(params![key, i64::try_from(n).unwrap_or(i64::MAX)], |r| {
+                    Ok(OccurrenceRow {
+                        finding: r.get(0)?,
+                        at_ms: r.get(1)?,
+                        seq: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                        message: r.get(3)?,
+                        data: r.get(4)?,
+                        env_record: r.get(5)?,
+                        span: r.get(6)?,
+                        repeats: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            });
+        let mut rows = rows.unwrap_or_default();
+        rows.reverse();
+        (rows, u64::try_from(all).unwrap_or(0))
     }
 
     /// Commits what is queued, closes the file and stops the writer (at the core's shutdown,
@@ -911,8 +1003,9 @@ fn insert(conn: &mut Connection, rows: &[Row]) -> rusqlite::Result<()> {
             Row::Finding(r) => {
                 tx.prepare_cached(
                     "INSERT OR REPLACE INTO findings (key, id, code, place, state, first_at, \
-                     last_at, occurrences, verified_fixed_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                     last_at, occurrences, verified_fixed_at, snoozed_until, claim, \
+                     came_back_after) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 )?
                 .execute(params![
                     r.key,
@@ -923,7 +1016,10 @@ fn insert(conn: &mut Connection, rows: &[Row]) -> rusqlite::Result<()> {
                     r.first_at_ms,
                     r.last_at_ms,
                     i64::try_from(r.occurrences).unwrap_or(i64::MAX),
-                    r.verified_fixed_at_ms
+                    r.verified_fixed_at_ms,
+                    r.snoozed_until_ms,
+                    r.claim,
+                    r.came_back_after
                 ])?;
             }
             Row::Occurrence(r) => {
@@ -939,6 +1035,17 @@ fn insert(conn: &mut Connection, rows: &[Row]) -> rusqlite::Result<()> {
                     r.data,
                     r.env_record,
                     r.span,
+                    i64::try_from(r.repeats).unwrap_or(i64::MAX)
+                ])?;
+            }
+            Row::Repeats(r) => {
+                tx.prepare_cached(
+                    "UPDATE occurrences SET repeats = ?4 WHERE finding = ?1 AND at = ?2 AND seq = ?3",
+                )?
+                .execute(params![
+                    r.finding,
+                    r.at_ms,
+                    i64::try_from(r.seq).unwrap_or(i64::MAX),
                     i64::try_from(r.repeats).unwrap_or(i64::MAX)
                 ])?;
             }

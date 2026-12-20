@@ -21,6 +21,7 @@ use lil_core::projects::Redirect;
 use lil_core::session::Session;
 use lil_core::state::StateRegistry;
 use lil_core::store::{FailPoints, append_local_line, fsops};
+use lil_core::tools::dispatcher::PlaceComponent;
 use lil_core::tools::pick_log::{Decision, PICKS_FILE, PickLine, forget_asset_copies};
 use lil_core::tools::{
     AssetServices, Dispatcher, ErrorSink, PipelineHooks, TestGates, Thumbnails, core_registry,
@@ -28,7 +29,9 @@ use lil_core::tools::{
 use lil_core::workspace::{WorkspaceHub, WorkspaceRef};
 use lil_platform::fs::{Probe, SystemProbe};
 use lil_platform::{Clock, IdSource};
-use lil_protocol::{CallerKind, EffectClass, ErrorBody, Outcome, ToolCallParams, ToolOutput};
+use lil_protocol::{
+    CallerKind, CodeSpec, EffectClass, ErrorBody, Outcome, ToolCallParams, ToolOutput,
+};
 use lil_testkit::files::write_file;
 use lil_testkit::{FakeClock, SeqIds, TestEnv, png, sha256_bytes};
 use serde_json::{Value, json};
@@ -165,6 +168,16 @@ impl ErrorSink for Errors {
             tool.map(str::to_string),
             message.to_string(),
         ));
+    }
+
+    fn report(
+        &self,
+        _code: &CodeSpec,
+        _component: PlaceComponent,
+        _subject: &str,
+        _message: &str,
+        _data: Value,
+    ) {
     }
 }
 

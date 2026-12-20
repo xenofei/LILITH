@@ -293,14 +293,19 @@ impl Finding {
     }
 }
 
-/// The findings the core on `pipe` has open.
-///
-/// Until plan DF Task 9 adds the `diagnostics.findings` tool, no finding exists, so this is
-/// empty; Task 9 switches it to the tool's `findings` list, read with [`Finding::from_json`].
+/// The findings the core on `pipe` holds: `diagnostics.findings`' whole list, every state.
 fn findings(pipe: &mut RawPipe) -> Vec<Finding> {
-    let _ = pipe;
-    let listed: Vec<Value> = Vec::new();
-    listed.iter().map(Finding::from_json).collect()
+    let listed = pipe.tool_ok("diagnostics.findings", json!({}), None);
+    assert!(
+        listed.get("left_out").is_none(),
+        "the list left findings out: {listed}"
+    );
+    listed["findings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("diagnostics.findings without a `findings` list: {listed}"))
+        .iter()
+        .map(Finding::from_json)
+        .collect()
 }
 
 /// What one run of a core read.

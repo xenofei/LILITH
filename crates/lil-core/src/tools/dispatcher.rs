@@ -126,10 +126,51 @@ use crate::store::StoreError;
 use crate::workspace::{Access, OpenWorkspace, WorkspaceHub};
 
 /// Hears of every error outcome of a `tools/call`: the diagnostics' recent errors (ARCH-121;
-/// Appendix G "Diagnostics"). `tools` defines it so that it names no `diagnostics` type.
+/// Appendix G "Diagnostics"), and of each background failure a tool meets: a finding
+/// (QA-106, QA-113). `tools` defines it so that it names no `diagnostics` type.
 pub trait ErrorSink: Send + Sync + 'static {
     /// The call of `tool` ended with error `code` and `message` at `at_ms` (Unix ms).
     fn record_error(&self, code: &str, tool: Option<&str>, message: &str, at_ms: i64);
+
+    /// `code` happened at the place `component`:`subject`, as `Diagnostics::report`: one
+    /// occurrence of its finding, with `message` and `data` (`null` for none).
+    fn report(
+        &self,
+        code: &CodeSpec,
+        component: PlaceComponent,
+        subject: &str,
+        message: &str,
+        data: Value,
+    );
+}
+
+/// A finding's place's component (QA-113; Appendix M "Places and finding ids"): `diagnostics`
+/// builds the place from it and a subject. `tools` defines it so that [`ErrorSink::report`]
+/// names no `diagnostics` type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlaceComponent {
+    Engine,
+    Volume,
+    Workspace,
+    Process,
+    Qml,
+    Qt,
+    Check,
+}
+
+impl PlaceComponent {
+    /// The component as a place writes it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            PlaceComponent::Engine => "engine",
+            PlaceComponent::Volume => "volume",
+            PlaceComponent::Workspace => "workspace",
+            PlaceComponent::Process => "process",
+            PlaceComponent::Qml => "qml",
+            PlaceComponent::Qt => "qt",
+            PlaceComponent::Check => "check",
+        }
+    }
 }
 
 /// Runs `tools/call` (module docs).

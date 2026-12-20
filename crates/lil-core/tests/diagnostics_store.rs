@@ -14,7 +14,7 @@ use lil_core::diagnostics::store::{
     USER_VERSION, migration_copy, ms,
 };
 use lil_core::diagnostics::{
-    DIAGNOSTICS_TOPIC, Diagnostics, DiagnosticsSources, STORE_FILE, Store,
+    DIAGNOSTICS_TOPIC, Detail, Diagnostics, DiagnosticsSources, STORE_FILE, Store,
 };
 use lil_core::events::EventBus;
 use lil_platform::{Clock, SystemClock};
@@ -95,6 +95,9 @@ fn finding(key: &str, state: &str, verified_fixed_at_ms: Option<i64>) -> Row {
         last_at_ms: NOW_MS,
         occurrences: 1,
         verified_fixed_at_ms,
+        snoozed_until_ms: None,
+        claim: None,
+        came_back_after: None,
     })
 }
 
@@ -427,6 +430,25 @@ fn recent_by_code(pipe: &mut RawPipe) -> Vec<(String, u64, Value)> {
         .collect()
 }
 
+/// `d`'s one finding, `diagnostics.store_unavailable` at the core's place, with its one
+/// occurrence.
+fn unavailable(d: &Diagnostics) -> Detail {
+    let listed = d.findings(None, None);
+    let found: Vec<(&str, &str, u64)> = listed
+        .findings
+        .iter()
+        .map(|f| (f.code.as_str(), f.place.as_str(), f.occurrences))
+        .collect();
+    assert_eq!(
+        found,
+        [("diagnostics.store_unavailable", "process:lil-core", 1)],
+        "{listed:?}"
+    );
+    let detail = d.finding(&listed.findings[0].id).unwrap();
+    assert_eq!(detail.occurrences.len(), 1, "{detail:?}");
+    detail
+}
+
 #[test] // spec: QA-105, QA-116
 fn store_failure_keeps_core_running_in_memory() {
     let env = TestEnv::new();
@@ -448,26 +470,18 @@ fn store_failure_keeps_core_running_in_memory() {
     for i in 0..3 {
         d.record_error("store.io", Some("x.tool"), "kept in memory", NOW_MS + i);
     }
-    let mut groups: Vec<(String, u32)> = d
+    let groups: Vec<(String, u32)> = d
         .recent(50)
         .into_iter()
         .map(|g| (g.code, g.count))
         .collect();
-    groups.sort();
-    assert_eq!(
-        groups,
-        [
-            ("diagnostics.store_unavailable".to_string(), 1),
-            ("store.io".to_string(), 3),
-        ]
+    assert_eq!(groups, [("store.io".to_string(), 3)]);
+    // The store's own problem is a finding, reported once.
+    let raised = unavailable(&d);
+    assert!(
+        raised.occurrences[0].message.contains("read-only"),
+        "{raised:?}"
     );
-    let raised = d
-        .recent(50)
-        .into_iter()
-        .find(|g| g.code == "diagnostics.store_unavailable")
-        .unwrap();
-    assert!(raised.last_message.contains("read-only"), "{raised:?}");
-    assert_eq!(raised.last_tool, None);
     drop(d);
 
     // A core on the same folder answers, and raises it once.
@@ -481,10 +495,25 @@ fn store_failure_keeps_core_running_in_memory() {
         let groups = recent_by_code(&mut pipe);
         assert_eq!(
             groups,
-            [
-                ("params.invalid".to_string(), 2, json!("diagnostics.recent")),
-                ("diagnostics.store_unavailable".to_string(), 1, Value::Null),
-            ]
+            [("params.invalid".to_string(), 2, json!("diagnostics.recent"))]
+        );
+        let listed = pipe.tool_ok("diagnostics.findings", json!({}), None);
+        let found: Vec<(&str, &str, u64)> = listed["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["code"].as_str().unwrap(),
+                    f["place"].as_str().unwrap(),
+                    f["occurrences"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [("diagnostics.store_unavailable", "process:lil-core", 1)],
+            "{listed}"
         );
     }
     // The file was never written.
@@ -558,25 +587,17 @@ fn a_write_that_fails_mid_run_keeps_what_the_file_held() {
         .map(|g| (g.code, g.count))
         .collect();
     groups.sort();
-    // The three errors from before the switch are still there, with the one that failed and
-    // the store's own, raised once.
+    // The three errors from before the switch are still there, with the one that failed.
     assert_eq!(
         groups,
-        [
-            ("diagnostics.store_unavailable".to_string(), 1),
-            ("job.failed".to_string(), 1),
-            ("store.io".to_string(), 3),
-        ]
+        [("job.failed".to_string(), 1), ("store.io".to_string(), 3)]
     );
     assert!(d.store().is_memory_only());
-    let raised = d
-        .recent(50)
-        .into_iter()
-        .find(|g| g.code == "diagnostics.store_unavailable")
-        .unwrap();
+    // The store's own problem is a finding, reported once.
+    let raised = unavailable(&d);
     assert!(
-        raised
-            .last_message
+        raised.occurrences[0]
+            .message
             .contains("a write to diagnostics.db failed"),
         "{raised:?}"
     );

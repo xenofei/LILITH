@@ -7,14 +7,28 @@
 //! | `diagnostics.recent` | read | `{limit?}` (1–200, default 50) | `{errors: [ErrorGroup]}` |
 //! | `diagnostics.bundle` | write | `{job_id?}` | [`BundleResult`] |
 //! | `diagnostics.health` | read | `{}` | [`Health`] |
+//! | `diagnostics.findings` | read | `{state?, needs_you?}` | [`Listed`] |
+//! | `diagnostics.finding` | read | `{id}` | [`Detail`] |
+//! | `diagnostics.seen` | write | `{ids}` | `{findings: [Finding]}` |
+//! | `diagnostics.snooze` | write | `{id, until}` | `{findings: [Finding]}` |
+//! | `diagnostics.dismiss` | write | `{id}` | `{findings: [Finding]}` |
 //!
 //! [`tools`] registers them.
 //!
 //! - **The store** ([`store`], QA-105, PDF-R6): `diagnostics.db` in the local folder, opened by
 //!   the server at start and handed to [`Diagnostics::new`], closed at the end of its shutdown.
 //!   When it can't be opened or written it keeps the run's rows in memory, and the first
-//!   failure is raised once as `diagnostics.store_unavailable`, a recent error with no tool
-//!   (plan DF Task 9 makes it a finding).
+//!   failure is reported once as `diagnostics.store_unavailable`, a finding at
+//!   `process:lil-core`.
+//! - **Findings** ([`findings`], [`place`]; QA-113, QA-114, PDF-R7): every coded problem is
+//!   reported through one call, [`Diagnostics::report`] (code, [`Place`], message, data), or
+//!   from `tools` through its error sink's `report`. Each report is one occurrence of the
+//!   finding of its code and place; the findings are held in memory and written to the store,
+//!   and each occurrence row and change of state is published on the `diagnostics` topic
+//!   (`failure`, `finding_changed`). A thread of its own, the snooze timer, ends each snooze
+//!   at the time picked ([`Diagnostics::snooze`]). A report never waits on the store; it reads
+//!   `suite.toml` (for the redaction) only when it opens an occurrence row, at most once per
+//!   100 ms per finding, and before it takes the findings' lock.
 //! - **Recent errors** ([`recent`]): the dispatcher tells [`Diagnostics::record_error`] of
 //!   every error outcome of a `tools/call` (through `tools`' `ErrorSink`, so `tools` names no
 //!   type of this module); each is written to the store's `errors` table, `diagnostics.recent`
@@ -40,22 +54,31 @@
 //! names it.
 
 pub mod bundle;
+pub mod findings;
+pub mod place;
 pub mod recent;
 pub mod store;
 pub mod tools;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
 
 use lil_platform::{Clock, Env};
-use lil_protocol::{CallerKind, ErrorBody, Outcome, ToolOutput, codes};
+use lil_protocol::{CallerKind, CodeSpec, ErrorBody, Outcome, ToolOutput, codes};
 use schemars::JsonSchema;
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 pub use crate::redact::Redactor;
 pub use bundle::{BundleResult, LOG_TAIL_BYTES};
+pub use findings::{
+    Detail, Finding, Listed, MAX_LISTED, MAX_SHOWN_OCCURRENCES, OCCURRENCE_WINDOW, Occurrence,
+    Refused, State, finding_id, finding_key,
+};
+use findings::{Effects, Findings, Kept};
+pub use place::{Component, Place};
 use recent::STORED_MESSAGE_CHARS;
 pub use recent::{
     DEFAULT_RECENT, ErrorGroup, MAX_MESSAGE_CHARS, MAX_RECENT, RECENT_CAPACITY, cut_message,
@@ -72,12 +95,21 @@ use crate::jobs::{
 use crate::session::Session;
 use crate::telemetry::{Telemetry, format_ts};
 use crate::tools::ErrorSink;
+use crate::tools::dispatcher::PlaceComponent;
 use crate::transport::ConnObserver;
 
 /// The module of the diagnostics tools (always available, P4a-R24); `tools` defines it.
 pub use crate::tools::DIAGNOSTICS_MODULE;
-/// The topic each recorded error is published on.
+/// The topic each recorded error, and each finding's occurrence and change, is published on.
 pub const DIAGNOSTICS_TOPIC: &str = "diagnostics";
+/// The process at whose place `diagnostics.store_unavailable` is a finding: the core.
+pub const STORE_PROCESS: &str = "lil-core";
+/// The longest the snooze timer waits while a snooze is pending before it reads the clock
+/// again, so a wall clock that jumped (the PC slept) is caught up with.
+pub const SNOOZE_RECHECK: Duration = Duration::from_secs(60);
+/// The most bytes of an occurrence's data kept (as JSON, redacted); larger data is kept as
+/// `{cut: true, bytes}`.
+pub const MAX_DATA_BYTES: usize = 8 * 1024;
 
 /// Diagnostics' own health (QA-117), as `diagnostics.health` returns it: the fields plan DF
 /// Task 6 fills. Appendix M's other fields (the store, the heartbeats, the clock jumps) come
@@ -110,6 +142,79 @@ pub struct Diagnostics {
     apps: Mutex<BTreeMap<String, String>>,
     /// Every bundle path handed out (lower-cased): never handed out again.
     handed: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Every finding (module docs). Its rows are written, and its events published, under
+    /// this lock, so the store and the topic see its changes in order.
+    findings: Mutex<Findings>,
+    /// The snooze timer's wake-ups ([`snooze_timer`]).
+    timer: Arc<Timer>,
+}
+
+impl Drop for Diagnostics {
+    fn drop(&mut self) {
+        self.timer.stop();
+    }
+}
+
+/// What the snooze timer's thread waits on: a change of the snoozes, the clock moving, or the
+/// end of its `Diagnostics`.
+#[derive(Default)]
+struct Timer {
+    state: Mutex<TimerState>,
+    woken: Condvar,
+}
+
+#[derive(Default)]
+struct TimerState {
+    kicked: bool,
+    stopped: bool,
+}
+
+impl Timer {
+    fn kick(&self) {
+        lock(&self.state).kicked = true;
+        self.woken.notify_all();
+    }
+
+    fn stop(&self) {
+        lock(&self.state).stopped = true;
+        self.woken.notify_all();
+    }
+}
+
+/// The snooze timer: it ends every snooze whose time has come, then waits until the earliest
+/// pending one ends (at most [`SNOOZE_RECHECK`]), or until it is kicked; it stops with its
+/// `Diagnostics`, holding it only while it works.
+fn snooze_timer(diagnostics: &Weak<Diagnostics>, timer: &Timer) {
+    loop {
+        let Some(d) = diagnostics.upgrade() else {
+            return;
+        };
+        let next = d.change(|f, _, _| f.next_wake());
+        let wait = next.map(|until| {
+            let left = until.saturating_sub(store::ms(d.clock.utc_now()));
+            Duration::from_millis(u64::try_from(left).unwrap_or(0)).min(SNOOZE_RECHECK)
+        });
+        drop(d);
+        let state = lock(&timer.state);
+        let idle = |s: &mut TimerState| !s.kicked && !s.stopped;
+        let mut state = match wait {
+            Some(wait) => {
+                timer
+                    .woken
+                    .wait_timeout_while(state, wait, idle)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            }
+            None => timer
+                .woken
+                .wait_while(state, idle)
+                .unwrap_or_else(PoisonError::into_inner),
+        };
+        if state.stopped {
+            return;
+        }
+        state.kicked = false;
+    }
 }
 
 impl std::fmt::Debug for Diagnostics {
@@ -124,8 +229,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Diagnostics {
-    /// Diagnostics over `store` (module docs); a store that is already in memory raises
-    /// `diagnostics.store_unavailable` at once, one that goes to memory later when it does.
+    /// Diagnostics over `store` (module docs), with the findings it holds; a store that is
+    /// already in memory reports `diagnostics.store_unavailable` at once, one that goes to
+    /// memory later when it does.
     pub fn new(
         env: Env,
         clock: Arc<dyn Clock>,
@@ -133,6 +239,7 @@ impl Diagnostics {
         sources: DiagnosticsSources,
         store: Store,
     ) -> Arc<Diagnostics> {
+        let findings = Mutex::new(Findings::load(store.findings()));
         let diagnostics = Arc::new(Diagnostics {
             env,
             clock,
@@ -141,14 +248,29 @@ impl Diagnostics {
             store: Arc::new(store),
             apps: Mutex::new(BTreeMap::new()),
             handed: Arc::new(Mutex::new(HashSet::new())),
+            findings,
+            timer: Arc::new(Timer::default()),
         });
+        {
+            let weak = Arc::downgrade(&diagnostics);
+            let timer = diagnostics.timer.clone();
+            std::thread::Builder::new()
+                .name("diagnostics-snooze".into())
+                .spawn(move || snooze_timer(&weak, &timer))
+                .expect("the diagnostics snooze timer starts");
+        }
         let weak = Arc::downgrade(&diagnostics);
         diagnostics
             .store
             .set_unavailable_hook(Box::new(move |why: &str| {
                 if let Some(d) = weak.upgrade() {
-                    let at_ms = store::ms(d.clock.utc_now());
-                    d.record_error(codes::DIAGNOSTICS_STORE_UNAVAILABLE.code, None, why, at_ms);
+                    let place = Place::new(Component::Process, STORE_PROCESS);
+                    d.report(
+                        &codes::DIAGNOSTICS_STORE_UNAVAILABLE,
+                        place,
+                        why,
+                        Value::Null,
+                    );
                 }
             }));
         diagnostics
@@ -223,6 +345,118 @@ impl Diagnostics {
         groups
     }
 
+    /// One occurrence of `code` at `place` (module docs), with `message` and `data` (`null`
+    /// for none), both redacted as a bundle's entries are before they are kept. It never
+    /// waits on the store.
+    pub fn report(&self, code: &CodeSpec, place: Place, message: &str, data: Value) {
+        let now_ms = store::ms(self.clock.utc_now());
+        let now = self.clock.monotonic();
+        // The redaction reads suite.toml and asks Windows for a short name: done before the
+        // findings' lock is taken, and only when this report opens a row. Should another
+        // report change the finding in between so that this one opens a row after all, it is
+        // done under the lock instead.
+        let opens = lock(&self.findings).opens_row(code.code, &place, now);
+        let kept = opens.then(|| self.kept(message, &data));
+        let mut findings = lock(&self.findings);
+        let mut fx = Effects::default();
+        findings.occur(
+            code.code,
+            &place,
+            now_ms,
+            now,
+            || kept.unwrap_or_else(|| self.kept(message, &data)),
+            &mut fx,
+        );
+        self.apply(fx);
+    }
+
+    /// `message` and `data` as an occurrence row keeps them: redacted, and cut; with the
+    /// current span's id.
+    fn kept(&self, message: &str, data: &Value) -> Kept {
+        let suite_toml = self.env.read_suite_toml().ok();
+        let redactor = crate::redact::redactor_for(&self.env, suite_toml.as_deref());
+        let message = cut_message(&redactor.text(message).0, STORED_MESSAGE_CHARS);
+        let data = (!data.is_null()).then(|| {
+            let text = redactor.text(&data.to_string()).0;
+            if text.len() > MAX_DATA_BYTES {
+                json!({"cut": true, "bytes": text.len()}).to_string()
+            } else {
+                text
+            }
+        });
+        let span = crate::events::span::current().map(|s| s.id().to_string());
+        Kept {
+            message,
+            data,
+            span,
+        }
+    }
+
+    /// Writes `fx`'s rows and publishes its events, in order; called under the findings' lock.
+    fn apply(&self, fx: Effects) {
+        self.store.write(fx.rows);
+        for event in fx.events {
+            self.events.publish(DIAGNOSTICS_TOPIC, event);
+        }
+    }
+
+    /// Runs `change` on the findings after the snoozes whose time has come end, and applies
+    /// what it did.
+    fn change<T>(&self, change: impl FnOnce(&mut Findings, i64, &mut Effects) -> T) -> T {
+        let now_ms = store::ms(self.clock.utc_now());
+        let mut findings = lock(&self.findings);
+        let mut fx = Effects::default();
+        findings.wake(now_ms, &mut fx);
+        let out = change(&mut findings, now_ms, &mut fx);
+        self.apply(fx);
+        out
+    }
+
+    /// `diagnostics.findings` (module docs of [`findings`]).
+    pub fn findings(&self, state: Option<State>, needs_you: Option<bool>) -> Listed {
+        self.change(|f, now_ms, _| f.list(state, needs_you, now_ms))
+    }
+
+    /// `diagnostics.finding`: the finding `id` with its newest occurrence rows; `None` for no
+    /// such finding. It waits for the store's writer: on the runtime, call it with
+    /// `spawn_blocking`.
+    pub fn finding(&self, id: &str) -> Option<Detail> {
+        let (finding, key) = self.change(|f, _, _| f.get(id))?;
+        self.store.flush();
+        let (rows, all) = self.store.occurrences(&key, MAX_SHOWN_OCCURRENCES);
+        let shown = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+        Some(Detail {
+            finding,
+            occurrences: rows.into_iter().map(Occurrence::of).collect(),
+            left_out: all.saturating_sub(shown),
+        })
+    }
+
+    /// `diagnostics.seen`: each `new` or `came_back` one of `ids` becomes `ongoing`; refused,
+    /// with nothing changed, when one of them is no finding's id.
+    pub fn seen(&self, ids: &[String]) -> Result<Vec<Finding>, Refused> {
+        self.change(|f, _, fx| f.seen(ids, fx))
+    }
+
+    /// `diagnostics.snooze`: `snoozed` until `until_ms` (Unix ms), when the snooze timer makes
+    /// it `ongoing` (`verifying` when it carries a claim); refused when `until_ms` is not in the future, or the finding is closed.
+    pub fn snooze(&self, id: &str, until_ms: i64) -> Result<Vec<Finding>, Refused> {
+        let snoozed = self.change(|f, now_ms, fx| f.snooze(id, until_ms, now_ms, fx));
+        self.timer.kick();
+        snoozed
+    }
+
+    /// Tells the snooze timer the clock moved: it reads it again now. For a jump of the wall
+    /// clock, and for a test's fake clock, which moves without time passing.
+    pub fn clock_moved(&self) {
+        self.timer.kick();
+    }
+
+    /// `diagnostics.dismiss`: `dismissed`.
+    pub fn dismiss(&self, id: &str) -> Result<Vec<Finding>, Refused> {
+        self.change(|f, _, fx| f.dismiss(id, fx))
+    }
+
     /// The apps that said hello, by app, with their `build_id`.
     pub(crate) fn apps(&self) -> BTreeMap<String, String> {
         lock(&self.apps).clone()
@@ -264,6 +498,17 @@ impl JobCompletion for Diagnostics {
 impl ErrorSink for Diagnostics {
     fn record_error(&self, code: &str, tool: Option<&str>, message: &str, at_ms: i64) {
         Diagnostics::record_error(self, code, tool, message, at_ms);
+    }
+
+    fn report(
+        &self,
+        code: &CodeSpec,
+        component: PlaceComponent,
+        subject: &str,
+        message: &str,
+        data: Value,
+    ) {
+        Diagnostics::report(self, code, Place::new(component, subject), message, data);
     }
 }
 

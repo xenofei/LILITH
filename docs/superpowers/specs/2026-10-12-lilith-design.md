@@ -4891,7 +4891,7 @@ This appendix records the names, shapes and values that plan DF implements for t
   - Tables: `findings`, `occurrences`, `errors` (the error outcomes `diagnostics.recent` reports), `events` (the event log's events), `env_records`, `runs`, `fix_runs`, `heartbeats` and `meta`.
   - **Migration:** forward only. Before a migration the writer makes a copy, `diagnostics.db.v<old version>`, with `VACUUM INTO`.
   - **Pruning** runs at start and every hour: first the rows older than 90 days, then the oldest rows until the file's pages are under 100 MB. A pinned row is never pruned by these: an open finding's rows and evidence, and those of a finding verified fixed less than 14 days ago. When pinned evidence passes 50 MB, the largest finding's middle occurrences go first: each finding keeps its first 20 and its last 20 occurrences.
-  - **A store that can't open or write:** `Diagnostics` keeps the same tables in memory (SQLite `:memory:`) for that run, counts the failed writes and raises `diagnostics.store_unavailable`. The core goes on, and the status line says "Diagnostics itself has a problem" (QA-116).
+  - **A store that can't open or write:** `Diagnostics` keeps the same tables in memory (SQLite `:memory:`) for that run, counts the failed writes and raises `diagnostics.store_unavailable`, a finding at `process:lil-core`. The core goes on, and the status line says "Diagnostics itself has a problem" (QA-116).
   - Every other module reports through one call, `Diagnostics::report`, and never names the store.
 - **Places and finding ids** (QA-113; PDF-R7).
   - A place is `<component>:<subject>`: `engine:comfyui`, `volume:<volume GUID>`, `workspace:<workspace id>`, `process:<process name>` (such as `process:lil-image`), `qml:<file>:<line>` (a QML warning), `qt:<category>` (a Qt message with no file) and `check:<check id>`. `<file>` is repo-relative as Appendix K's source paths make it, else the file name alone.
@@ -4916,7 +4916,7 @@ This appendix records the names, shapes and values that plan DF implements for t
   | `known_issue` | string, optional | `KI-<n>`, when it matches a known issue (below). |
   | `explanation` | string | The code whose explanation page it links to (QA-111). |
 
-  - **States.** `new` until you have seen it in Diagnostics (`diagnostics.seen`), then `ongoing` while it stays open; `came_back` when it occurs after it was closed; `snoozed` until the time you picked. These four are QA-113's. `verifying` and `verified_fixed` are the fix lifecycle's (QA-114): a claim makes it `verifying`, and its detector or check passing again, or the 5 runs of Values, makes it `verified_fixed`; a passing detector or check verifies it with or without a claim. `dismissed` is yours. A finding is open until it is `verified_fixed` or `dismissed`; nothing is verified fixed by time alone.
+  - **States.** `new` until you have seen it in Diagnostics (`diagnostics.seen`), then `ongoing` while it stays open; `came_back` when it occurs after it was closed or while it carries a claim (QA-114; a snooze keeps the claim), until you have seen it, then `ongoing` (its `came_back_after` kept); `snoozed` until the time you picked, then `ongoing`, or `verifying` if it carries a claim. These four are QA-113's. `verifying` and `verified_fixed` are the fix lifecycle's (QA-114): a claim makes it `verifying`, and its detector or check passing again, or the 5 runs of Values, makes it `verified_fixed`; a passing detector or check verifies it with or without a claim. `dismissed` is yours. A finding is open until it is `verified_fixed` or `dismissed`; nothing is verified fixed by time alone.
   - Diagnostics lists findings grouped by code and place, those that need you first.
 - **An occurrence** (QA-105, QA-113): `{finding, at, seq, message, data, env_record, span, repeats}`, where `env_record` is the hash of the environment record it happened under, `span` its span id and `repeats` how many times it happened in the row's time. The repeats of one finding within 100 ms are stored as one occurrence row that counts them, so a fault that repeats a thousand times a second fills neither the store nor the panel, and the finding's `occurrences` still counts every one. A message is redacted as a bundle's entries are before it is kept.
 - **The environment record and runs** (QA-110).
@@ -4927,8 +4927,8 @@ This appendix records the names, shapes and values that plan DF implements for t
 
   | Kind | Fields | When |
   |---|---|---|
-  | `failure` | `code`, `place`, `finding`, `message` | once per occurrence, background failures (QA-106) included |
-  | `finding_changed` | `finding`, `state`, `was` | once per change of a finding's state |
+  | `failure` | `code`, `place`, `finding`, `message` | once per occurrence row (the repeats within 100 ms of it publish none), background failures (QA-106) included |
+  | `finding_changed` | `finding`, `state`, `was` | once per change of a finding's state; a new finding's `was` is null |
   | `check_ran` | `check`, `state`, `finding?` | once per diagnostics check run |
   | `fix_ran` | `fix_run`, `finding`, `fix`, `result` | once per fix run and undo |
   | `slow_operation` | `span`, `span_kind`, `budget_ms`, `took_ms` | the first time a span runs past its budget |
@@ -5022,11 +5022,11 @@ This appendix records the names, shapes and values that plan DF implements for t
 
   | Tool | Effect | Arguments | Result |
   |---|---|---|---|
-  | `diagnostics.findings` | read | `{state?, needs_you?}` | `{findings: [Finding]}`: the findings not yet aged out, in that state or with that `needs_you` when given, those that need you first |
-  | `diagnostics.finding` | read | `{id}` | the finding with its occurrences, its environment records, its "what changed" difference and its fix runs |
-  | `diagnostics.seen` | write | `{ids}` | each `new` one becomes `ongoing` |
-  | `diagnostics.snooze` | write | `{id, until}` | `snoozed` until `until` (RFC 3339) |
-  | `diagnostics.dismiss` | write | `{id}` | `dismissed` |
+  | `diagnostics.findings` | read | `{state?, needs_you?}` | `{findings: [Finding], left_out?}`: at most 1,000 of the findings not yet aged out, in that state or with that `needs_you` when given, those that need you first; `left_out`, how many more there were |
+  | `diagnostics.finding` | read | `{id}` | `{finding, occurrences, left_out?}`: the finding and its newest 100 occurrences (`left_out`, how many older); its environment records, "what changed" difference and fix runs are added by the tasks that record them |
+  | `diagnostics.seen` | write | `{ids}` | `{findings: [Finding]}`: each `new` or `came_back` one becomes `ongoing` |
+  | `diagnostics.snooze` | write | `{id, until}` | `{findings: [Finding]}`: `snoozed` until `until` (RFC 3339 UTC), then `ongoing` (`verifying` with a claim); a closed finding, or an `until` not in the future, is `params.invalid` |
+  | `diagnostics.dismiss` | write | `{id}` | `{findings: [Finding]}`: `dismissed` |
   | `diagnostics.mark_fixed` | write | `{id}` | claimed by you ("Mark as fixed"); `verifying` |
   | `diagnostics.events` | read | `{before?, topics?, limit}` | the event log's history from the store: at most `limit` events, those before `before` when given, of `topics` when given |
   | `diagnostics.health` | read | `{}` | Diagnostics' own health (above) |
