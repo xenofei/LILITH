@@ -17,7 +17,7 @@ use std::time::Duration;
 use lil_core::backup::Shared;
 use lil_core::backup::drive::{BACKUPS_FOLDER, Location, MARKER_FILE};
 use lil_core::backup::run::{Facts, Setup};
-use lil_core::backup::secret::{Secret, SecretEnv, entry};
+use lil_core::backup::secret::{MemoryStore, Secret, SecretEnv, Store, StoreError, entry};
 use lil_core::confirm::{
     AgentConfirm, Confirm, ListState, McpConfirmation, NoNotificationPath, UiPresence,
 };
@@ -25,6 +25,7 @@ use lil_core::identity::TrustedDirs;
 use lil_core::lifecycle::Lifecycle;
 use lil_core::session::Session;
 use lil_core::state::StateRegistry;
+use lil_core::store::FailPoints;
 use lil_core::tools::backup_tools::{BackupParts, Backups, NOT_ALLOWED, register_backup_tools};
 use lil_core::tools::{Dispatcher, PipelineHooks, Registry};
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
@@ -36,6 +37,8 @@ use lil_testkit::{FakeClock, RawPipe, SeqIds, TestApp, TestEnv, ensure_built};
 use serde_json::{Value, json};
 
 const GUID: &str = "{aaaaaaaa-0000-0000-0000-000000000001}";
+/// A second drive, always plugged in.
+const GUID2: &str = "{aaaaaaaa-0000-0000-0000-000000000002}";
 const REPO_ID: &str = "5f1e00aa";
 const FIRST: &str = "1111aaaa";
 const SECOND: &str = "2222bbbb";
@@ -47,9 +50,17 @@ const DAY: Duration = Duration::from_secs(24 * 3600);
 // Log capture.
 // ---------------------------------------------------------------------------------------------
 
-/// Every log line of this test binary, its message and fields as text.
+/// Every log line of this test binary, and every span's fields, as text.
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<String>>>);
+
+struct Fields(String);
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!(" {}={value:?}", field.name()));
+    }
+}
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Captured {
     fn on_event(
@@ -57,14 +68,30 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Captured {
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        struct Fields(String);
-        impl tracing::field::Visit for Fields {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                self.0.push_str(&format!(" {}={value:?}", field.name()));
-            }
-        }
         let mut fields = Fields(String::new());
         event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        _id: &tracing::span::Id,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut fields = Fields(format!("span {}:", attrs.metadata().name()));
+        attrs.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+
+    fn on_record(
+        &self,
+        _id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut fields = Fields("span record:".to_string());
+        values.record(&mut fields);
         self.0.lock().unwrap().push(fields.0);
     }
 }
@@ -118,6 +145,8 @@ fn ok_rows() -> Vec<Value> {
 #[derive(Clone)]
 struct Drive {
     root: PathBuf,
+    /// The second drive's ([`GUID2`]).
+    root2: PathBuf,
     script: PathBuf,
     log: PathBuf,
     mounted: Arc<AtomicBool>,
@@ -126,9 +155,12 @@ struct Drive {
 impl Drive {
     fn new(env: &TestEnv) -> Drive {
         let root = env.root().join("drive");
+        let root2 = env.root().join("drive2");
         lil_core::store::fsops::ensure_dir(&root).unwrap();
+        lil_core::store::fsops::ensure_dir(&root2).unwrap();
         let d = Drive {
             root,
+            root2,
             script: env.root().join("script.json"),
             log: env.root().join("calls.jsonl"),
             mounted: Arc::new(AtomicBool::new(true)),
@@ -149,22 +181,27 @@ impl Drive {
     }
 
     fn setup(&self, env: &TestEnv) -> Setup {
-        let (root, mounted) = (self.root.clone(), self.mounted.clone());
+        let (root, root2, mounted) = (self.root.clone(), self.root2.clone(), self.mounted.clone());
         Setup {
             facts: Facts {
                 volumes: Arc::new(move || {
-                    mounted
-                        .load(Ordering::SeqCst)
-                        .then(|| Volume {
-                            guid: GUID.into(),
-                            root: root.clone(),
-                            label: "BLUE".into(),
-                            disks: vec![9],
-                            fixed: true,
-                            free_bytes: 1 << 40,
-                        })
-                        .into_iter()
-                        .collect()
+                    let first = mounted.load(Ordering::SeqCst).then(|| Volume {
+                        guid: GUID.into(),
+                        root: root.clone(),
+                        label: "BLUE".into(),
+                        disks: vec![9],
+                        fixed: true,
+                        free_bytes: 1 << 40,
+                    });
+                    let second = Volume {
+                        guid: GUID2.into(),
+                        root: root2.clone(),
+                        label: "RED".into(),
+                        disks: vec![8],
+                        fixed: true,
+                        free_bytes: 1 << 40,
+                    };
+                    first.into_iter().chain([second]).collect()
                 }),
                 synced_by: Arc::new(|_: &Path| None),
                 protected: Arc::new(|_: &Path| (Location::Local, vec![1])),
@@ -191,24 +228,51 @@ impl Drive {
 // ---------------------------------------------------------------------------------------------
 
 /// The core's write gate is one per process, and a run's stage waits for every write under it:
-/// the tests with a core take turns.
-static ONE: Mutex<()> = Mutex::new(());
+/// every test here takes its turn, the one without a core too (its state writes go under it).
+static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The in-memory secret store, which can refuse to save and records what it saved.
+#[derive(Debug)]
+struct Flaky {
+    inner: MemoryStore,
+    refuse_set: AtomicBool,
+    saved: Mutex<Vec<String>>,
+}
+
+impl Store for Flaky {
+    fn get(&self, name: &str) -> Result<Option<Secret>, StoreError> {
+        self.inner.get(name)
+    }
+
+    fn set(&self, name: &str, value: &Secret) -> Result<(), StoreError> {
+        if self.refuse_set.load(Ordering::SeqCst) {
+            return Err(StoreError("the test store refuses".into()));
+        }
+        self.saved.lock().unwrap().push(name.to_string());
+        self.inner.set(name, value)
+    }
+
+    fn remove(&self, name: &str) -> Result<bool, StoreError> {
+        self.inner.remove(name)
+    }
+}
 
 struct Fx {
     core: Option<CoreThread>,
     clock: Arc<FakeClock>,
     shared: Shared,
+    store: Arc<Flaky>,
+    /// Set: every `suite.toml` write fails.
+    toml_fails: Arc<AtomicBool>,
     drive: Drive,
     ws: PathBuf,
     env: TestEnv,
-    _turn: std::sync::MutexGuard<'static, ()>,
+    _turn: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl Fx {
     fn new() -> Fx {
-        let turn = ONE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let turn = ONE.blocking_lock();
         let env = TestEnv::new();
         let ws = env.make_workspace("w");
         env.register_workspace(&ws, true);
@@ -216,8 +280,31 @@ impl Fx {
         let drive = Drive::new(&env);
         let clock = FakeClock::new();
         let base = CoreConfig::for_env(env.env.clone()).expect("core config");
-        let shared = base.backup.clone();
+        let store = Arc::new(Flaky {
+            inner: MemoryStore::for_env(&env.env),
+            refuse_set: AtomicBool::new(false),
+            saved: Mutex::new(Vec::new()),
+        });
+        let shared = Shared {
+            secrets: store.clone(),
+            ..base.backup.clone()
+        };
+        let toml_fails = Arc::new(AtomicBool::new(false));
+        let fp = FailPoints::none();
+        let fails = toml_fails.clone();
+        fp.on(
+            "store.suite_toml",
+            Box::new(move || {
+                if fails.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test fails suite.toml writes"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
         let core = start_in_thread(CoreConfig {
+            backup: shared.clone(),
+            failpoints: fp,
             clock: clock.clone(),
             ids: Arc::new(SeqIds::new()),
             test_parent_pid: None,
@@ -233,6 +320,8 @@ impl Fx {
             core: Some(core),
             clock,
             shared,
+            store,
+            toml_fails,
             drive,
             ws,
             env,
@@ -459,7 +548,14 @@ fn the_first_drive_gives_the_sheet_once_and_nothing_keeps_the_password() {
     let jobs = app.tool("jobs.list", json!({}), None);
     drop(app);
     fx.stop();
-    for line in logs.0.lock().unwrap().iter() {
+    let lines = logs.0.lock().unwrap().clone();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("a backup drive was added") && l.contains(dst.as_str())),
+        "the capture holds the add's own log line"
+    );
+    for line in &lines {
         for w in &words {
             assert!(
                 !line.contains(w.as_str()),
@@ -505,13 +601,7 @@ fn a_failed_add_is_undone() {
     assert!(!fx.drive.root.join(BACKUPS_FOLDER).exists());
     let listed = app.tool("backup.destinations", json!({}), None);
     assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
-    assert!(
-        fx.shared
-            .secrets
-            .get(&entry("dst_00000001"))
-            .unwrap()
-            .is_none()
-    );
+    assert!(fx.store.saved.lock().unwrap().is_empty(), "no entry saved");
 
     // A folder that was there stays, empty or not, with what it holds.
     lil_core::store::fsops::ensure_dir(&fx.drive.root.join(BACKUPS_FOLDER)).unwrap();
@@ -539,6 +629,155 @@ fn a_failed_add_is_undone() {
         .collect();
     assert_eq!(left, vec![std::ffi::OsString::from("other")]);
     drop(app);
+    fx.stop();
+}
+
+/// The names in `folder`.
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The later failures undo the earlier steps: a `suite.toml` that can't be written removes the
+/// new repository folder and saves no entry; an entry that can't be saved removes the record
+/// and the folder; a folder already named for the new repository id is never touched.
+#[test] // spec: OPS-078
+fn each_later_failure_of_an_add_undoes_the_earlier_steps() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let backups = fx.drive.root.join(BACKUPS_FOLDER);
+
+    // The record can't be saved.
+    fx.toml_fails.store(true, Ordering::SeqCst);
+    let (failed, _) = approved(&mut app, "backup.destination_add", args.clone());
+    assert_eq!(failed["status"], "error", "{failed}");
+    fx.toml_fails.store(false, Ordering::SeqCst);
+    assert!(!backups.exists(), "the repository folder went");
+    assert!(fx.store.saved.lock().unwrap().is_empty(), "no entry saved");
+
+    // The entry can't be saved.
+    fx.store.refuse_set.store(true, Ordering::SeqCst);
+    let (failed, _) = approved(&mut app, "backup.destination_add", args.clone());
+    assert_eq!(failed["error"]["code"], "store.io", "{failed}");
+    fx.store.refuse_set.store(false, Ordering::SeqCst);
+    assert!(!backups.exists(), "the repository folder went");
+    let listed = app.tool("backup.destinations", json!({}), None);
+    assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
+
+    // A folder with the repository id's name is there already: the rename fails, and that
+    // folder keeps what it holds.
+    write_file(&backups.join(REPO_ID).join("config"), b"another repository");
+    let (failed, _) = approved(&mut app, "backup.destination_add", args);
+    assert_eq!(failed["status"], "error", "{failed}");
+    assert_eq!(names_in(&backups), vec![REPO_ID.to_string()]);
+    assert_eq!(names_in(&backups.join(REPO_ID)), vec!["config".to_string()]);
+    assert_eq!(
+        std::fs::read(backups.join(REPO_ID).join("config")).unwrap(),
+        b"another repository"
+    );
+    let listed = app.tool("backup.destinations", json!({}), None);
+    assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
+    assert!(fx.store.saved.lock().unwrap().is_empty(), "no entry saved");
+    drop(app);
+    fx.stop();
+}
+
+/// Two adds at once, from the app and from `lil`, while `restic init` takes a while: one
+/// password covers both destinations, and only one add gives a recovery sheet (Appendix L "The
+/// password").
+#[test] // spec: OPS-050
+fn two_adds_at_once_make_one_password() {
+    let mut fx = Fx::new();
+    let mut slow = row(
+        &["init"],
+        &[json!({"message_type": "initialized", "id": REPO_ID, "repository": "x"}).to_string()],
+        0,
+    );
+    slow["line_ms"] = json!(1_500);
+    fx.drive.script(&[slow]);
+    let mut app = fx.app();
+    let mut cli = fx.cli();
+    // Both asked and approved before either runs: each was told it makes the password.
+    let first_args = json!({"kind": "drive", "volume_guid": GUID});
+    let second_args = json!({"kind": "drive", "volume_guid": GUID2});
+    let (app_key, cli_key) = (next_key(), next_key());
+    for (pending, key) in [
+        (
+            app.tool("backup.destination_add", first_args.clone(), Some(&app_key)),
+            &app_key,
+        ),
+        (
+            cli.tool(
+                "backup.destination_add",
+                second_args.clone(),
+                Some(&cli_key),
+            ),
+            &cli_key,
+        ),
+    ] {
+        assert_eq!(
+            pending["status"], "pending_confirmation",
+            "{key}: {pending}"
+        );
+        let id = pending["confirmation_id"].as_str().unwrap();
+        let listed = app.call("app/confirmations.list", json!({"state": "pending"}));
+        let facts = listed["result"]["confirmations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .map(|c| c["facts"].clone())
+            .unwrap();
+        assert_eq!(facts["new_password"], true, "{facts}");
+        let answered = app.call(
+            "app/confirmation.answer",
+            json!({"confirmation_id": id, "answer": "approve"}),
+        );
+        assert_eq!(answered["result"]["status"], "ok", "{answered}");
+    }
+    let (by_app, by_cli) = std::thread::scope(|scope| {
+        let from_cli =
+            scope.spawn(|| cli.tool("backup.destination_add", second_args, Some(&cli_key)));
+        let from_app = app.tool("backup.destination_add", first_args, Some(&app_key));
+        (from_app, from_cli.join().unwrap())
+    });
+    assert_eq!(by_app["status"], "ok", "{by_app}");
+    assert_eq!(by_cli["status"], "ok", "{by_cli}");
+    let sheets: Vec<&Value> = [&by_app, &by_cli]
+        .into_iter()
+        .filter(|a| !a["structured"]["recovery_sheet"].is_null())
+        .collect();
+    assert_eq!(sheets.len(), 1, "one sheet: {by_app} {by_cli}");
+    let shown = sheets[0]["structured"]["recovery_sheet"]["password"]
+        .as_str()
+        .unwrap()
+        .replace(' ', "");
+    for added in [&by_app, &by_cli] {
+        let id = added["structured"]["destination"]["id"].as_str().unwrap();
+        let password = fx
+            .shared
+            .secrets
+            .get(&entry(id))
+            .unwrap()
+            .expect("the entry");
+        assert_eq!(password.expose(), shown, "{id} has the one password");
+    }
+    let listed = app.tool("backup.destinations", json!({}), None);
+    assert_eq!(
+        listed["structured"]["destinations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "{listed}"
+    );
+    drop((app, cli));
     fx.stop();
 }
 
@@ -728,6 +967,7 @@ fn session(caller: CallerKind) -> Arc<Session> {
 /// `caller.not_allowed` with Appendix L's words, before anything runs or is asked.
 #[tokio::test] // spec: CORE-108, OPS-078
 async fn agents_read_but_never_start_or_change_backups() {
+    let _turn = ONE.lock().await;
     let env = TestEnv::new();
     let drive = Drive::new(&env);
     let states = Arc::new(

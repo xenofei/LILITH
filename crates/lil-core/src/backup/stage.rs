@@ -248,10 +248,11 @@ pub fn remove(env: &Env) -> io::Result<()> {
 }
 
 /// The bytes a backup would read now (Appendix L `no_room`): the settings folder whole, the
-/// suite's local data items, and, for `workspace` (its folder and its local data folder), the
-/// workspace folder whole and its local data items. A file or folder that isn't there, or
-/// can't be read, counts as nothing. It blocks: run it off the async threads.
-pub fn backed_up_bytes(env: &Env, workspace: Option<(&Path, &Path)>) -> u64 {
+/// suite's local data items, and, for `workspace` (its folder and its local data folder, when
+/// that can be worked out), the workspace folder whole and its local data items. A file or
+/// folder that isn't there, or can't be read, counts as nothing. It blocks: run it off the
+/// async threads.
+pub fn backed_up_bytes(env: &Env, workspace: Option<(&Path, Option<&Path>)>) -> u64 {
     let folder = |p: &Path| super::run::folder_size(p).unwrap_or(0);
     let file = |p: &Path| {
         std::fs::symlink_metadata(lil_platform::fs::long_path(p))
@@ -264,12 +265,14 @@ pub fn backed_up_bytes(env: &Env, workspace: Option<(&Path, &Path)>) -> u64 {
         .saturating_add(file(&local.join("state.db")))
         .saturating_add(file(&local.join("usage-loose.jsonl")));
     if let Some((root, workspace_local)) = workspace {
-        total = total
-            .saturating_add(folder(root))
-            .saturating_add(file(&workspace_local.join("state.db")))
-            .saturating_add(file(&workspace_local.join("picks.jsonl")));
-        for live in LIVE_FOLDERS {
-            total = total.saturating_add(folder(&workspace_local.join(live)));
+        total = total.saturating_add(folder(root));
+        if let Some(workspace_local) = workspace_local {
+            total = total
+                .saturating_add(file(&workspace_local.join("state.db")))
+                .saturating_add(file(&workspace_local.join("picks.jsonl")));
+            for live in LIVE_FOLDERS {
+                total = total.saturating_add(folder(&workspace_local.join(live)));
+            }
         }
     }
     total

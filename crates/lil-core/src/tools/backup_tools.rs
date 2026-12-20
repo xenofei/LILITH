@@ -27,7 +27,17 @@
 //! through the operation that answers its password command, and saved to the new destination's
 //! entry. The recovery sheet goes once, in the answer to the `ui:*` or `cli` caller that made
 //! the password: the stored outcome of the call's idempotency key holds `recovery_sheet: null`
-//! ([`ToolMeta::stored`]). No log line, event, job or confirmation record holds either.
+//! ([`ToolMeta::stored`]). No log line, event, job or confirmation record holds either. If that
+//! row can't be finished (the suite `state.db` fails just then), the dispatcher answers
+//! `state.unavailable` with `data.ran: true` instead, and the sheet is never shown, though the
+//! destination and its password's entry were made. Appendix L names no way forward for that
+//! case.
+//!
+//! **One change of the destinations at a time.** `backup.destination_add` runs from its checks
+//! to its password's entry under one lock, which `backup.destination_remove` takes too, and
+//! makes its checks again under it: of two adds at once, the second finds the first's
+//! destination and takes its password, so one password still covers every repository, and
+//! only the first gives a recovery sheet. A `backup.list` while a run is out is `backup.busy`.
 //!
 //! **Events** on `backups`: `backup_changed {kind, state, line}` after a destination is added or
 //! removed, and when a run starts, changes phase or destination, and ends. Its snapshot is the
@@ -35,7 +45,6 @@
 
 use std::fmt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use lil_platform::volume::Volume;
@@ -85,6 +94,17 @@ pub const NO_DESTINATION: &str = "There is no backup drive yet. Add one in the B
 /// The temp name the marker file is written under, beside it.
 const MARKER_TEMP: &str = ".lilith-destination.json.tmp";
 
+/// The most measurements [`Backups::needed`] keeps.
+const NEEDED_KEPT: usize = 16;
+
+/// A run slot's token: random, so a job an earlier core left never matches a new slot.
+fn new_token() -> u64 {
+    let mut bytes = [0u8; 8];
+    lil_platform::ids::random_bytes(&mut bytes)
+        .expect("the operating system random generator failed");
+    u64::from_le_bytes(bytes)
+}
+
 /// What the run slot holds while a run is out (module docs).
 struct RunSlot {
     token: u64,
@@ -104,7 +124,13 @@ pub struct Backups {
     events: Arc<EventBus>,
     fp: Arc<FailPoints>,
     slot: Mutex<Option<RunSlot>>,
-    tokens: AtomicU64,
+    /// Held from the checks of a `backup.destination_add` to its password's entry, and by a
+    /// `backup.destination_remove`: one change of the destinations at a time, so two adds
+    /// never both make a password (Appendix L "The password").
+    changing: tokio::sync::Mutex<()>,
+    /// What a backup would read now, by the idempotency key of the add that measured it, so an
+    /// add walks the workspace once: when it asks, not again for its retry or its body.
+    needed: Mutex<Vec<(String, u64)>>,
 }
 
 impl fmt::Debug for Backups {
@@ -277,14 +303,21 @@ impl From<&RunResult> for RunRow {
     }
 }
 
-/// The recovery sheet (Appendix L).
-#[derive(Debug, Serialize, JsonSchema)]
+/// The recovery sheet (Appendix L). `Debug` never shows it.
+#[derive(Serialize, JsonSchema)]
 struct RecoverySheet {
     /// The 52 characters in 13 groups of 4.
     password: String,
     text: String,
 }
 
+impl fmt::Debug for RecoverySheet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RecoverySheet(<redacted>)")
+    }
+}
+
+/// `Debug` shows the record and never the sheet ([`RecoverySheet`]'s own `Debug`).
 #[derive(Debug, Serialize, JsonSchema)]
 struct AddResult {
     destination: RecordView,
@@ -366,7 +399,8 @@ impl Backups {
             events: parts.events,
             fp: parts.fp,
             slot: Mutex::new(None),
-            tokens: AtomicU64::new(1),
+            changing: tokio::sync::Mutex::new(()),
+            needed: Mutex::new(Vec::new()),
         })
     }
 
@@ -447,8 +481,10 @@ impl Backups {
     // -----------------------------------------------------------------------------------------
 
     /// What a destination must not share, and must have room for: `workspace` (its folder and
-    /// local data folder), or with none the local data folder.
-    async fn protected(&self, workspace: Option<&WorkspaceRef>) -> Protected {
+    /// local data folder), or with none the local data folder. `needed` is the bytes a backup
+    /// would read, when they were measured already; else they are measured (a walk of the
+    /// workspace) and given back as well.
+    async fn protected(&self, workspace: Option<&WorkspaceRef>, needed: Option<u64>) -> Protected {
         let env = self.env.clone();
         let facts = self.setup.facts.clone();
         let workspace = workspace.map(|ws| {
@@ -460,11 +496,14 @@ impl Backups {
                 .as_ref()
                 .map_or_else(|| env.local_dir(), |(root, _)| root.clone());
             let (location, disks) = (facts.protected)(&folder);
-            let needed_bytes = match &workspace {
-                Some((root, Some(local))) => stage::backed_up_bytes(&env, Some((root, local))),
-                Some((root, None)) => stage::backed_up_bytes(&env, Some((root, root))),
-                None => stage::backed_up_bytes(&env, None),
-            };
+            let needed_bytes = needed.unwrap_or_else(|| {
+                stage::backed_up_bytes(
+                    &env,
+                    workspace
+                        .as_ref()
+                        .map(|(root, local)| (root.as_path(), local.as_deref())),
+                )
+            });
             Protected {
                 location,
                 disks,
@@ -474,6 +513,28 @@ impl Backups {
         .await
     }
 
+    /// The bytes measured for the add with the idempotency key `key`, if any.
+    fn needed_for(&self, key: Option<&str>, take: bool) -> Option<u64> {
+        let key = key?;
+        let mut kept = self.needed.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = kept.iter().position(|(k, _)| k == key)?;
+        let bytes = kept[at].1;
+        if take {
+            kept.remove(at);
+        }
+        Some(bytes)
+    }
+
+    fn keep_needed(&self, key: Option<&str>, bytes: u64) {
+        let Some(key) = key else { return };
+        let mut kept = self.needed.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.retain(|(k, _)| k != key);
+        if kept.len() >= NEEDED_KEPT {
+            kept.remove(0);
+        }
+        kept.push((key.to_string(), bytes));
+    }
+
     async fn destinations(
         &self,
         workspace: Option<&WorkspaceRef>,
@@ -481,7 +542,7 @@ impl Backups {
     ) -> Result<DestinationsResult, ErrorBody> {
         let records = self.records(trace_id)?;
         let volumes = self.volumes().await;
-        let protected = self.protected(workspace).await;
+        let protected = self.protected(workspace, None).await;
         let taken: Vec<_> = records.iter().map(Record::drive).collect();
         let synced_by = self.setup.facts.synced_by.clone();
         let candidates = blocking(move || {
@@ -523,6 +584,11 @@ impl Backups {
                 trace_id,
             ));
         };
+        // A run holds the lock through its retention, prune and check, whose restic lock a list
+        // would meet (exit code 11), unlock and meet again: it waits for the run instead.
+        if self.busy_now() {
+            return Err(busy(trace_id));
+        }
         let volumes = self.volumes().await;
         let Found::Here(repo) = drive::find(&record.drive(), &volumes) else {
             return Err(ErrorBody::new(
@@ -610,7 +676,7 @@ impl Backups {
             return Err(busy(trace_id));
         }
         let guard = self.shared.lock.try_take().ok_or_else(|| busy(trace_id))?;
-        let token = self.tokens.fetch_add(1, Ordering::Relaxed);
+        let token = new_token();
         *slot = Some(RunSlot {
             token,
             guard: Some(guard),
@@ -871,11 +937,15 @@ impl Backups {
     // -----------------------------------------------------------------------------------------
 
     /// Every refusal of `backup.destination_add`, before anything is written (Appendix L).
+    /// `key` is the call's idempotency key: the bytes a backup would read are measured once for
+    /// it, when it asks, and taken (`last`) by its body.
     async fn plan_add(
         &self,
         caller: &CallerKind,
         workspace: Option<&WorkspaceRef>,
         args: &AddArgs,
+        key: Option<&str>,
+        last: bool,
         trace_id: &str,
     ) -> Result<AddPlan, ErrorBody> {
         owner_only(caller, trace_id)?;
@@ -910,7 +980,10 @@ impl Backups {
                 trace_id,
             ));
         };
-        let protected = self.protected(workspace).await;
+        let protected = self.protected(workspace, self.needed_for(key, last)).await;
+        if !last {
+            self.keep_needed(key, protected.needed_bytes);
+        }
         let synced_by = self.setup.facts.synced_by.clone();
         let checked = volume.clone();
         let why_not = blocking(move || {
@@ -940,11 +1013,14 @@ impl Backups {
         caller: &CallerKind,
         workspace: Option<&WorkspaceRef>,
         args: &Value,
+        key: Option<&str>,
         trace_id: &str,
     ) -> Result<Option<ConfirmFacts>, ErrorBody> {
         let args: AddArgs = serde_json::from_value(args.clone())
             .map_err(|e| invalid(format!("invalid arguments: {e}"), trace_id))?;
-        let plan = self.plan_add(caller, workspace, &args, trace_id).await?;
+        let plan = self
+            .plan_add(caller, workspace, &args, key, false, trace_id)
+            .await?;
         Ok(Some(ConfirmFacts::BackupAdd(BackupAddFacts {
             volume_guid: plan.volume.guid.clone(),
             root: plan.volume.root.display().to_string(),
@@ -963,8 +1039,18 @@ impl Backups {
     async fn add(&self, ctx: &CallCtx, args: AddArgs) -> Result<(AddResult, String), ErrorBody> {
         let trace = ctx.trace_id.as_str();
         let workspace = ctx.workspace.as_ref().map(|w| w.ws.clone());
+        // One change of the destinations at a time, and the checks made again under it: an add
+        // that waited for another finds that one's destination, and takes its password.
+        let _changing = self.changing.lock().await;
         let plan = self
-            .plan_add(&ctx.session.caller, workspace.as_ref(), &args, trace)
+            .plan_add(
+                &ctx.session.caller,
+                workspace.as_ref(),
+                &args,
+                ctx.idem_key.as_deref(),
+                true,
+                trace,
+            )
             .await?;
         let password = match &plan.first {
             None => secret::new_password(),
@@ -1136,15 +1222,29 @@ impl Backups {
             created: created.clone(),
         })
         .expect("a marker serialises");
-        let placed = {
-            let (temp, repo, fp) = (temp.clone(), backups.join(&repo_id), self.fp.clone());
+        let repo = backups.join(&repo_id);
+        // The rename first, on its own: until it has worked, a folder named `repo_id` isn't this
+        // add's (one already there makes it fail), so the undo leaves it alone.
+        let moved = {
+            let (temp, repo) = (temp.clone(), repo.clone());
+            blocking(move || fsops::move_new(&temp, &repo)).await
+        };
+        if let Err(e) = moved {
+            self.undo(&root, None, id, existed).await;
+            return Err(io_error(
+                "The new backups' folder can't be set up on the drive",
+                &e,
+                trace,
+            ));
+        }
+        let marked = {
+            let fp = self.fp.clone();
             blocking(move || {
-                fsops::move_new(&temp, &repo)?;
                 fsops::write_new_file(&repo.join(MARKER_FILE), MARKER_TEMP, &marker, &fp)
             })
             .await
         };
-        if let Err(e) = placed {
+        if let Err(e) = marked {
             self.undo(&root, Some(&repo_id), id, existed).await;
             return Err(io_error(
                 "The new backups' folder can't be set up on the drive",
@@ -1208,6 +1308,7 @@ impl Backups {
     ) -> Result<(RemoveResult, String), ErrorBody> {
         let trace = ctx.trace_id.as_str();
         let record = self.plan_remove(&ctx.session.caller, &args.id, trace)?;
+        let _changing = self.changing.lock().await;
         // Held while the record goes, so no run starts meanwhile.
         let guard = {
             let slot = self.slot();
@@ -1469,8 +1570,15 @@ pub fn register_backup_tools(reg: &mut Registry, backups: &Arc<Backups>) {
                 let b = facts_b.clone();
                 Box::pin(async move {
                     let workspace = input.session.workspace.clone();
-                    b.add_facts(&input.session.caller, workspace.as_ref(), input.args, "")
-                        .await
+                    let key = input.idem.map(|i| i.key);
+                    b.add_facts(
+                        &input.session.caller,
+                        workspace.as_ref(),
+                        input.args,
+                        key,
+                        "",
+                    )
+                    .await
                 })
             })),
             stored: Some(without_sheet),
@@ -1527,6 +1635,32 @@ mod tests {
         assert_eq!(lines[2], format!("Password: {}", ["AAAA"; 13].join(" ")));
         assert!(lines[3].starts_with("This password opens every backup LILITH made on this PC."));
         assert!(lines[5].ends_with("run lil backup reconnect and type this password."));
+    }
+
+    /// `{:?}` of the sheet, or of an answer holding it, never shows the password or the words.
+    #[test] // spec: OPS-050
+    fn debug_never_shows_the_sheet() {
+        let grouped = Secret::new("B".repeat(52)).grouped().to_string();
+        let added = AddResult {
+            destination: RecordView {
+                id: "dst_0123abcd".into(),
+                kind: KIND_DRIVE.into(),
+                label: "Blue".into(),
+                created: "2026-12-19T10:00:00Z".into(),
+                repo_id: "5f1e".into(),
+                volume_guid: "{g}".into(),
+                marker: "dst_0123abcd".into(),
+                path: records::repository_path("5f1e"),
+            },
+            recovery_sheet: Some(RecoverySheet {
+                text: sheet_text("19 December 2026", &grouped),
+                password: grouped.clone(),
+            }),
+        };
+        let shown = format!("{added:?}");
+        assert!(shown.contains("dst_0123abcd"), "{shown}");
+        assert!(!shown.contains("BBBB"), "{shown}");
+        assert!(!shown.contains("recovery sheet"), "{shown}");
     }
 
     /// The stored outcome keeps everything but the sheet, which is `null`.
