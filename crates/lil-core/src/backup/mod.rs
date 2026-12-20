@@ -30,8 +30,9 @@
 //! **One run at a time** ([`BackupLock`]): the core holds one lock for a run, whichever caller
 //! started it, so a run from `lil` and one from the app exclude each other, and Sync (OPS-037)
 //! takes the same lock when it is built. A restore takes it too ([`BackupLock::try_take_for_restore`]),
-//! so a run and a restore exclude each other. A run or restore that finds it held is refused at
-//! once with `backup.busy`, in words that say which holds it (Appendix L).
+//! and so does `lil backup reconnect` ([`BackupLock::try_take_for_reconnect`]), so a run, a
+//! restore and a reconnect exclude each other. A run, restore or reconnect that finds it held is
+//! refused at once with `backup.busy`, in words that say which holds it (Appendix L).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,6 +60,8 @@ pub struct BackupLock {
     held: Arc<Mutex<()>>,
     /// Whether a restore holds it.
     restoring: Arc<AtomicBool>,
+    /// Whether a reconnect holds it.
+    reconnecting: Arc<AtomicBool>,
 }
 
 impl BackupLock {
@@ -83,6 +86,14 @@ impl BackupLock {
         Some(BackupGuard::new(guard, Some(self.restoring.clone())))
     }
 
+    /// The lock for a reconnect (`backup/reconnect`), when nothing holds it: while it is held,
+    /// [`BackupLock::reconnecting`] says so.
+    pub fn try_take_for_reconnect(&self) -> Option<BackupGuard> {
+        let guard = self.held.clone().try_lock_owned().ok()?;
+        self.reconnecting.store(true, Ordering::SeqCst);
+        Some(BackupGuard::new(guard, Some(self.reconnecting.clone())))
+    }
+
     /// The lock, once whatever holds it lets it go.
     pub async fn take(&self) -> BackupGuard {
         BackupGuard::new(self.held.clone().lock_owned().await, None)
@@ -98,10 +109,18 @@ impl BackupLock {
         self.restoring.load(Ordering::SeqCst)
     }
 
+    /// Whether a reconnect holds it now.
+    pub fn reconnecting(&self) -> bool {
+        self.reconnecting.load(Ordering::SeqCst)
+    }
+
     /// `backup.busy`'s message for a run (or another call that waits for the lock) that finds
-    /// it held: a restore's words while a restore holds it, else a run's (Appendix L).
+    /// it held: a reconnect's words while a reconnect holds it, a restore's while a restore
+    /// does, else a run's (Appendix L).
     pub fn busy_message(&self) -> &'static str {
-        if self.restoring() {
+        if self.reconnecting() {
+            run::RECONNECT_BUSY_MESSAGE
+        } else if self.restoring() {
             run::RESTORE_BUSY_MESSAGE
         } else {
             run::BUSY_MESSAGE
@@ -115,25 +134,25 @@ impl BackupLock {
 pub struct BackupGuard(#[allow(dead_code)] Arc<Held>);
 
 impl BackupGuard {
-    fn new(guard: OwnedMutexGuard<()>, restoring: Option<Arc<AtomicBool>>) -> BackupGuard {
+    fn new(guard: OwnedMutexGuard<()>, holder: Option<Arc<AtomicBool>>) -> BackupGuard {
         BackupGuard(Arc::new(Held {
-            restoring,
+            holder,
             _guard: guard,
         }))
     }
 }
 
-/// What a [`BackupGuard`] holds: the lock, and for a restore the flag it clears as it lets the
-/// lock go (before the lock itself, a field dropped after `drop`).
+/// What a [`BackupGuard`] holds: the lock, and for a restore or a reconnect the flag it clears
+/// as it lets the lock go (before the lock itself, a field dropped after `drop`).
 #[derive(Debug)]
 struct Held {
-    restoring: Option<Arc<AtomicBool>>,
+    holder: Option<Arc<AtomicBool>>,
     _guard: OwnedMutexGuard<()>,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        if let Some(flag) = &self.restoring {
+        if let Some(flag) = &self.holder {
             flag.store(false, Ordering::SeqCst);
         }
     }
@@ -199,6 +218,20 @@ mod tests {
         assert!(lock.restoring(), "a clone still holds it");
         drop(clone);
         assert!(!lock.restoring());
+        assert!(!lock.is_held());
+    }
+
+    #[test] // spec: OPS-103
+    fn a_reconnect_holding_the_lock_is_told_apart() {
+        let lock = BackupLock::new();
+        let reconnect = lock.try_take_for_reconnect().expect("free");
+        assert!(lock.try_take().is_none());
+        assert!(lock.try_take_for_restore().is_none());
+        assert!(lock.try_take_for_reconnect().is_none());
+        assert!(lock.reconnecting() && !lock.restoring());
+        assert_eq!(lock.busy_message(), run::RECONNECT_BUSY_MESSAGE);
+        drop(reconnect);
+        assert!(!lock.reconnecting());
         assert!(!lock.is_held());
     }
 }

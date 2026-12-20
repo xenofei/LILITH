@@ -3770,10 +3770,12 @@ fn reconnect_meets_a_stale_lock_unlocks_and_tries_once_more() {
     fx.stop();
 }
 
-/// A reconnect holds the backup lock to its end, as a restore does: a run asked for while its
-/// restic runs is `backup.busy`. A core that drains meanwhile refuses a new reconnect call
-/// with `core.draining`, and the reconnect in flight still ends.
-#[test] // spec: OPS-103, ARCH-023
+/// A reconnect holds the backup lock to its end, as a restore does: a run, a restore and
+/// another reconnect asked for while its restic runs are `backup.busy` in a reconnect's words,
+/// and the doctor's drive line says a reconnect leaves the drive's backups unopened. A core
+/// that drains meanwhile refuses a new reconnect call with `core.draining`, and the reconnect
+/// in flight still ends.
+#[test] // spec: OPS-103, OPS-075, ARCH-023
 fn reconnect_holds_the_backup_lock_and_a_draining_core_refuses_new_ones() {
     let mut fx = Fx::new();
     let mut app = fx.app();
@@ -3796,8 +3798,43 @@ fn reconnect_holds_the_backup_lock_and_a_draining_core_refuses_new_ones() {
     wait_until("the reconnect's restic runs", || {
         restic_calls(&fx.drive, "snapshots") == 1
     });
+    let busy_words = "LILITH is reconnecting a backup drive. Wait for it to finish.";
     let run = app.tool("backup.run", json!({}), Some(&next_key()));
     assert_eq!(run["error"]["code"], "backup.busy", "{run}");
+    assert_eq!(run["error"]["message"], busy_words, "{run}");
+    let restore = other.tool(
+        "backup.restore",
+        json!({
+            "destination": blue,
+            "backup_id": FIRST,
+            "what": {"kind": "file", "path": "notes/a.txt"},
+            "to": fx.env.root().join("restored").display().to_string(),
+        }),
+        Some(&next_key()),
+    );
+    assert_eq!(restore["error"]["code"], "backup.busy", "{restore}");
+    assert_eq!(restore["error"]["message"], busy_words, "{restore}");
+    for refused in [
+        reconnectable(&mut other),
+        reconnect(&mut other, GUID2, "cccc3333", SHEET),
+    ] {
+        assert_eq!(refused["error"]["code"], "backup.busy", "{refused}");
+        assert_eq!(refused["error"]["message"], busy_words, "{refused}");
+    }
+    assert_eq!(
+        drive_line(&fx, &blue),
+        line(
+            &format!("backup.drive.{blue}"),
+            "ok",
+            "backup drive BLUE: connected; its backups aren't opened while LILITH reconnects \
+             a backup drive"
+        )
+    );
+    assert_eq!(
+        restic_calls(&fx.drive, "snapshots"),
+        1,
+        "a probe ran meanwhile"
+    );
     let drain = app.call("core/drain", json!({}));
     assert_eq!(drain["result"]["draining"], true, "{drain}");
     let refused = other.call("backup/reconnectable", json!({}));

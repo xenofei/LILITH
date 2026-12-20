@@ -310,6 +310,10 @@ pub const RESTORE_BUSY_MESSAGE: &str = "A restore is running. Wait for it to fin
 /// `backup.busy`'s message for a restore while a run is out (Appendix L).
 pub const RUN_BUSY_FOR_RESTORE_MESSAGE: &str =
     "A backup is running. Wait for it to finish, then restore.";
+/// `backup.busy`'s message when a reconnect (`lil backup reconnect`) holds the lock: for a
+/// run, a restore or another reconnect (Appendix L).
+pub const RECONNECT_BUSY_MESSAGE: &str =
+    "LILITH is reconnecting a backup drive. Wait for it to finish.";
 
 /// Backs up the session's workspace to `destination` with the tag `tag` (module docs).
 ///
