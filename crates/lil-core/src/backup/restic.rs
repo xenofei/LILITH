@@ -119,6 +119,58 @@ pub enum Message {
     Status(Status),
     Summary(Summary),
     Error(ErrorMessage),
+    /// `init`'s: the new repository's id.
+    Initialized {
+        id: String,
+    },
+    /// `snapshots`' answer, a JSON array on one line.
+    Snapshots(Vec<Snapshot>),
+}
+
+/// One backup in `restic snapshots --json` (restic calls it a snapshot). Its paths and host
+/// are not read: no path leaves the core this way.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default)]
+pub struct Snapshot {
+    pub id: String,
+    /// When it was made, RFC 3339 with restic's fraction and the PC's offset.
+    pub time: String,
+    pub tags: Vec<String>,
+    /// What it holds (restic 0.17 and later).
+    pub summary: Option<SnapshotSummary>,
+}
+
+/// A snapshot's `summary`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default)]
+pub struct SnapshotSummary {
+    pub total_files_processed: u64,
+    pub total_bytes_processed: u64,
+}
+
+impl Snapshot {
+    /// [`Snapshot::time`] as Unix seconds (the fraction dropped); `None` for a time of another
+    /// shape.
+    pub fn time_utc(&self) -> Option<i64> {
+        let t = self.time.as_str();
+        let base = crate::store::parse_rfc3339(&format!("{}Z", t.get(..19)?))?;
+        let rest = t.get(19..)?;
+        let rest = match rest.strip_prefix('.') {
+            Some(fraction) => fraction.trim_start_matches(|c: char| c.is_ascii_digit()),
+            None => rest,
+        };
+        let offset = match rest.as_bytes() {
+            [b'Z'] => 0,
+            [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+                let digit = |b: &u8| b.is_ascii_digit().then(|| i64::from(b - b'0'));
+                let secs =
+                    (digit(h1)? * 10 + digit(h2)?) * 3600 + (digit(m1)? * 10 + digit(m2)?) * 60;
+                if *sign == b'+' { secs } else { -secs }
+            }
+            _ => return None,
+        };
+        Some(base - offset)
+    }
 }
 
 /// A `status` message: a running command's progress.
@@ -168,6 +220,9 @@ fn error_text(v: &Value) -> Option<String> {
 /// The message one line of restic's stdout holds, if it is one the suite reads.
 fn parse_line(line: &str) -> Option<Message> {
     let v: Value = serde_json::from_str(line.trim()).ok()?;
+    if v.is_array() {
+        return serde_json::from_value(v).ok().map(Message::Snapshots);
+    }
     match v.get("message_type")?.as_str()? {
         "status" => serde_json::from_value(v).ok().map(Message::Status),
         "summary" => serde_json::from_value(v).ok().map(Message::Summary),
@@ -176,6 +231,9 @@ fn parse_line(line: &str) -> Option<Message> {
             during: v.get("during").and_then(Value::as_str).map(str::to_string),
             item: v.get("item").and_then(Value::as_str).map(str::to_string),
         })),
+        "initialized" => Some(Message::Initialized {
+            id: v.get("id")?.as_str()?.to_string(),
+        }),
         _ => None,
     }
 }
@@ -1001,5 +1059,47 @@ mod tests {
         );
         assert_eq!(quoted(&["a\"b".to_string()]), None);
         assert_eq!(quoted(&[]), None);
+    }
+
+    /// `init`'s message gives the repository id, and `snapshots`' one-line array its backups
+    /// with their times in UTC (restic writes the PC's offset and a fraction); nothing else of
+    /// a snapshot (its paths, its host) is read.
+    #[test] // spec: OPS-078
+    fn init_and_snapshots_are_read() {
+        assert_eq!(
+            parse_line(r#"{"message_type":"initialized","id":"5f1e00","repository":"X:\\r"}"#),
+            Some(Message::Initialized {
+                id: "5f1e00".into()
+            })
+        );
+        let line = r#"[{"time":"2026-12-19T11:30:00.1234567+01:00","tree":"t","paths":["X:\\ws"],"hostname":"h","tags":["manual","ws-ab"],"id":"2222bbbb","short_id":"2222bb","summary":{"total_files_processed":8,"total_bytes_processed":800}},{"time":"2026-12-18T10:00:00Z","id":"1111aaaa"}]"#;
+        let Some(Message::Snapshots(found)) = parse_line(line) else {
+            panic!("not read: {line}");
+        };
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].id, "2222bbbb");
+        assert_eq!(found[0].tags, ["manual", "ws-ab"]);
+        assert_eq!(
+            found[0].summary,
+            Some(SnapshotSummary {
+                total_files_processed: 8,
+                total_bytes_processed: 800
+            })
+        );
+        let utc = |s: &Snapshot| s.time_utc().map(lil_schema::time::rfc3339);
+        assert_eq!(utc(&found[0]).as_deref(), Some("2026-12-19T10:30:00Z"));
+        assert_eq!(utc(&found[1]).as_deref(), Some("2026-12-18T10:00:00Z"));
+        assert_eq!((found[1].tags.len(), found[1].summary.clone()), (0, None));
+        for odd in [
+            "2026-12-19",
+            "2026-12-19T11:30:00+0100",
+            "2026-12-19T11:30:00.5",
+        ] {
+            let s = Snapshot {
+                time: odd.into(),
+                ..Snapshot::default()
+            };
+            assert_eq!(s.time_utc(), None, "{odd}");
+        }
     }
 }

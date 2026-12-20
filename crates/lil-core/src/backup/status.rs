@@ -1,0 +1,550 @@
+//! The backup state that every status line is built from (Appendix L `backup.status`, "Words";
+//! APP-134, OPS-084, OPS-085): [`status`] derives the answer from each destination's record,
+//! what runs learned about it and whether its drive is here now, and the run that is out.
+//!
+//! **`state`**, the first that applies: `running` while a run is out; `failed` when the newest
+//! run of any destination ended `failed`; `none` when no destination holds a backup yet (or
+//! there is none); `warning` when a line of [`warning`] applies; else `ok`.
+//!
+//! **A failed check** is read from what runs learned ([`Learned::check_failed`] and its
+//! message), not only from the newest run's `failed_step`: a later run whose second pass, or
+//! retention, failed first records that step instead, and the warning stays until a check
+//! passes (Appendix L).
+//!
+//! **Paths** (Appendix L "Paths"): a partial run's `files_unread` is in the answer only when
+//! the caller may see paths (`ui:*` and `cli`).
+//!
+//! A drive destination is never off-site: `pending_copies` 0, `monthly_cost` `null`,
+//! `protection` "this PC". No line here ever says there is no off-site copy.
+
+use schemars::JsonSchema;
+use serde::Serialize;
+
+use super::records::{KIND_DRIVE, Learned, Record, RunOutcome, Step};
+use super::run::{Phase, partial_message, tool_message};
+
+/// Seven days: a drive not seen, or no backup, for this long is a warning.
+pub const WARN_AFTER_SECS: i64 = 7 * 86_400;
+
+/// A drive destination's `protection`.
+pub const PROTECTION_THIS_PC: &str = "this PC";
+
+/// `backup.status`'s `state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    None,
+    Ok,
+    Running,
+    Warning,
+    Failed,
+}
+
+/// The run that is out: the destination it backs up now, its phase and restic's percent in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Running {
+    pub destination: String,
+    pub phase: Phase,
+    pub percent: Option<u8>,
+}
+
+/// `backup.status`'s `running`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct RunningStatus {
+    pub destination: String,
+    /// `staging`, `backup`, `second pass`, `retention` or `check`.
+    pub phase: String,
+    pub percent: Option<u8>,
+}
+
+/// `monthly_cost`: *reserved* for the off-site part, always `null` for a drive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct MonthlyCost {
+    pub amount: String,
+    pub currency: String,
+}
+
+/// A destination's `last_run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct LastRunStatus {
+    pub at: String,
+    pub outcome: RunOutcome,
+    pub code: Option<String>,
+    pub message: Option<String>,
+    pub failed_step: Option<Step>,
+    pub partial_count: u64,
+    /// The files restic couldn't read (at most 100), as token paths: `ui:*` and `cli` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files_unread: Option<Vec<String>>,
+    /// `true` when there were more than are listed: `ui:*` and `cli` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files_unread_cut: Option<bool>,
+}
+
+/// One destination in `backup.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct DestinationStatus {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub seen: bool,
+    pub last_seen: Option<String>,
+    pub last_ok: Option<String>,
+    pub last_run: Option<LastRunStatus>,
+    pub size_bytes: Option<u64>,
+    pub pending_copies: u64,
+    pub monthly_cost: Option<MonthlyCost>,
+    pub protection: String,
+}
+
+/// The `backup.status` answer (Appendix L).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Status {
+    pub state: State,
+    pub line: String,
+    pub destinations: Vec<DestinationStatus>,
+    pub running: Option<RunningStatus>,
+}
+
+/// What [`status`] knows of one destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Known {
+    pub record: Record,
+    pub learned: Learned,
+    /// Its drive is here now (`drive::find`).
+    pub seen: bool,
+}
+
+/// `<when>` (Appendix L "Words"): `secs` ago, in whole units rounded down.
+pub fn when(secs: i64) -> String {
+    let secs = secs.max(0);
+    let (n, unit) = match secs {
+        0..60 => return "just now".to_string(),
+        60..3_600 => (secs / 60, "minute"),
+        3_600..86_400 => (secs / 3_600, "hour"),
+        _ => (secs / 86_400, "day"),
+    };
+    if n == 1 {
+        format!("1 {unit} ago")
+    } else {
+        format!("{n} {unit}s ago")
+    }
+}
+
+/// The status answer for `known` (in `suite.toml`'s order) at `now` (Unix seconds), with the
+/// run `running` that is out, if one is; `paths`: the caller may see paths (module docs).
+pub fn status(known: &[Known], running: Option<&Running>, now: i64, paths: bool) -> Status {
+    let newest_ok = known.iter().filter_map(|k| k.learned.last_ok).max();
+    let (state, line) = if let Some(r) = running {
+        let line = match r.percent {
+            Some(n) => format!("Backing up… {n}%"),
+            None => "Backing up…".to_string(),
+        };
+        (State::Running, line)
+    } else if known.iter().any(|k| outcome(k) == Some(RunOutcome::Failed)) {
+        (
+            State::Failed,
+            "Last backup failed: open the Backups panel to see why".to_string(),
+        )
+    } else if let Some(newest_ok) = newest_ok {
+        match warning(known, newest_ok, now) {
+            Some(line) => (State::Warning, line),
+            None => (State::Ok, format!("Backed up {}", when(now - newest_ok))),
+        }
+    } else {
+        (
+            State::None,
+            "No backups yet: your work exists only on this disk".to_string(),
+        )
+    };
+    Status {
+        state,
+        line,
+        destinations: known.iter().map(|k| destination(k, paths)).collect(),
+        running: running.map(|r| RunningStatus {
+            destination: r.destination.clone(),
+            phase: r.phase.as_str().to_string(),
+            percent: r.percent,
+        }),
+    }
+}
+
+fn outcome(k: &Known) -> Option<RunOutcome> {
+    k.learned.last_run.as_ref().map(|r| r.outcome)
+}
+
+fn failed_step(k: &Known) -> Option<Step> {
+    k.learned.last_run.as_ref().and_then(|r| r.failed_step)
+}
+
+/// The newest run's message (its failed step's, when it has one).
+fn run_message(k: &Known) -> String {
+    k.learned
+        .last_run
+        .as_ref()
+        .and_then(|r| r.message.clone())
+        .unwrap_or_default()
+}
+
+/// The warning line, the first that applies (Appendix L "Words"), when one does. Every
+/// destination holds a backup or none, and none's newest run failed.
+fn warning(known: &[Known], newest_ok: i64, now: i64) -> Option<String> {
+    for k in known {
+        let check_failed = k.learned.check_failed || failed_step(k) == Some(Step::Check);
+        if check_failed {
+            let message = k
+                .learned
+                .check_message
+                .clone()
+                .or_else(|| (failed_step(k) == Some(Step::Check)).then(|| run_message(k)))
+                .unwrap_or_else(|| tool_message("the check failed"));
+            return Some(format!(
+                "The last check of {} found a problem: {message}",
+                k.record.label
+            ));
+        }
+    }
+    let unseen = |k: &Known| {
+        k.learned.last_ok.is_some()
+            && !k.seen
+            && k.learned
+                .last_seen
+                .is_none_or(|t| now - t >= WARN_AFTER_SECS)
+    };
+    if known.iter().any(unseen) {
+        return Some("Backup drive not seen for 7 days".to_string());
+    }
+    if now - newest_ok >= WARN_AFTER_SECS {
+        return Some(format!(
+            "Not backed up for {} days",
+            (now - newest_ok) / 86_400
+        ));
+    }
+    if let Some(k) = known
+        .iter()
+        .find(|k| failed_step(k) == Some(Step::SecondPass))
+    {
+        let ok = k.learned.last_ok.unwrap_or(newest_ok);
+        return Some(format!(
+            "Backed up {}, but the second pass didn't finish: {}",
+            when(now - ok),
+            run_message(k)
+        ));
+    }
+    if let Some(run) = known
+        .iter()
+        .filter_map(|k| k.learned.last_run.as_ref())
+        .find(|r| r.outcome == RunOutcome::Partial)
+    {
+        return Some(partial_message(run.partial_count));
+    }
+    if let Some(k) = known
+        .iter()
+        .find(|k| matches!(failed_step(k), Some(Step::Retention | Step::Prune)))
+    {
+        return Some(format!(
+            "Old backups on {} couldn't be removed: {}",
+            k.record.label,
+            run_message(k)
+        ));
+    }
+    None
+}
+
+fn destination(k: &Known, paths: bool) -> DestinationStatus {
+    let rfc3339 = |t: Option<i64>| t.map(lil_schema::time::rfc3339);
+    DestinationStatus {
+        id: k.record.id.clone(),
+        kind: KIND_DRIVE.to_string(),
+        label: k.record.label.clone(),
+        seen: k.seen,
+        last_seen: rfc3339(k.learned.last_seen),
+        last_ok: rfc3339(k.learned.last_ok),
+        last_run: k.learned.last_run.as_ref().map(|r| {
+            let cut = r.partial_count > r.files_unread.len() as u64;
+            LastRunStatus {
+                at: r.at.clone(),
+                outcome: r.outcome,
+                code: r.code.clone(),
+                message: r.message.clone(),
+                failed_step: r.failed_step,
+                partial_count: r.partial_count,
+                files_unread: paths.then(|| r.files_unread.clone()),
+                files_unread_cut: (paths && cut).then_some(true),
+            }
+        }),
+        size_bytes: k.learned.size_bytes,
+        pending_copies: 0,
+        monthly_cost: None,
+        protection: PROTECTION_THIS_PC.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::backup::records::LastRun;
+
+    const NOW: i64 = 1_900_000_000;
+    const DAY: i64 = 86_400;
+
+    fn known(id: &str, label: &str) -> Known {
+        Known {
+            record: Record {
+                id: id.into(),
+                label: label.into(),
+                created: "2026-12-19T10:00:00Z".into(),
+                repo_id: "5f1e".into(),
+                volume_guid: "{aaaaaaaa-0000-0000-0000-000000000001}".into(),
+                marker: id.into(),
+                path: "LILITH-Backups\\5f1e".into(),
+            },
+            learned: Learned::default(),
+            seen: true,
+        }
+    }
+
+    fn run(outcome: RunOutcome) -> LastRun {
+        LastRun {
+            at: "2026-12-19T10:00:00Z".into(),
+            outcome,
+            code: None,
+            message: None,
+            failed_step: None,
+            partial_count: 0,
+            files_unread: Vec::new(),
+        }
+    }
+
+    /// A destination backed up `ago` seconds before [`NOW`], seen now, its run `ok`.
+    fn backed_up(id: &str, label: &str, ago: i64) -> Known {
+        let mut k = known(id, label);
+        k.learned.last_ok = Some(NOW - ago);
+        k.learned.last_seen = Some(NOW - ago);
+        k.learned.last_run = Some(run(RunOutcome::Ok));
+        k
+    }
+
+    fn line(known: &[Known]) -> (State, String) {
+        let s = status(known, None, NOW, true);
+        (s.state, s.line)
+    }
+
+    #[test] // spec: APP-134
+    fn when_is_in_whole_units_rounded_down() {
+        for (secs, words) in [
+            (0, "just now"),
+            (59, "just now"),
+            (60, "1 minute ago"),
+            (119, "1 minute ago"),
+            (120, "2 minutes ago"),
+            (3_599, "59 minutes ago"),
+            (3_600, "1 hour ago"),
+            (7_200, "2 hours ago"),
+            (86_399, "23 hours ago"),
+            (86_400, "1 day ago"),
+            (9 * 86_400 + 5, "9 days ago"),
+            (-5, "just now"),
+        ] {
+            assert_eq!(when(secs), words, "{secs}");
+        }
+    }
+
+    /// `none` with no destination and with no backup yet; `ok` with the newest backup's age.
+    #[test] // spec: APP-134, OPS-084
+    fn none_then_ok_with_the_age() {
+        let none = (
+            State::None,
+            "No backups yet: your work exists only on this disk".to_string(),
+        );
+        assert_eq!(line(&[]), none);
+        assert_eq!(line(&[known("dst_aaaaaaaa", "Blue")]), none);
+        let older = backed_up("dst_aaaaaaaa", "Blue", 3 * DAY);
+        let newer = backed_up("dst_bbbbbbbb", "Red", 2 * 3_600 + 10);
+        assert_eq!(
+            line(&[older, newer]),
+            (State::Ok, "Backed up 2 hours ago".to_string())
+        );
+    }
+
+    /// `running` comes first, with restic's percent when there is one.
+    #[test] // spec: APP-134
+    fn a_run_that_is_out_is_running() {
+        let mut failed = backed_up("dst_aaaaaaaa", "Blue", DAY);
+        failed.learned.last_run = Some(run(RunOutcome::Failed));
+        let mut r = Running {
+            destination: "dst_aaaaaaaa".into(),
+            phase: Phase::SecondPass,
+            percent: Some(42),
+        };
+        let s = status(std::slice::from_ref(&failed), Some(&r), NOW, false);
+        assert_eq!(
+            (s.state, s.line.as_str()),
+            (State::Running, "Backing up… 42%")
+        );
+        assert_eq!(
+            serde_json::to_value(&s.running).unwrap(),
+            json!({"destination": "dst_aaaaaaaa", "phase": "second pass", "percent": 42})
+        );
+        r.percent = None;
+        let s = status(&[failed], Some(&r), NOW, false);
+        assert_eq!(s.line, "Backing up…");
+    }
+
+    /// `failed` when any destination's newest run failed, before every warning.
+    #[test] // spec: APP-134
+    fn a_failed_newest_run_is_failed() {
+        let ok = backed_up("dst_aaaaaaaa", "Blue", 20 * DAY);
+        let mut failed = backed_up("dst_bbbbbbbb", "Red", DAY);
+        failed.learned.last_run = Some(LastRun {
+            code: Some("backup.tool".into()),
+            ..run(RunOutcome::Failed)
+        });
+        assert_eq!(
+            line(&[ok, failed]),
+            (
+                State::Failed,
+                "Last backup failed: open the Backups panel to see why".to_string()
+            )
+        );
+    }
+
+    /// Seven days without a backup, and a drive that holds backups not seen for seven days, are
+    /// warnings; six days are not.
+    #[test] // spec: OPS-085, APP-134
+    fn seven_days_without_a_backup_or_the_drive_is_a_warning() {
+        assert_eq!(
+            line(&[backed_up("dst_aaaaaaaa", "Blue", 6 * DAY)]).0,
+            State::Ok
+        );
+        assert_eq!(
+            line(&[backed_up("dst_aaaaaaaa", "Blue", 7 * DAY)]),
+            (State::Warning, "Not backed up for 7 days".to_string())
+        );
+        let mut unseen = backed_up("dst_aaaaaaaa", "Blue", DAY);
+        unseen.seen = false;
+        unseen.learned.last_seen = Some(NOW - 7 * DAY);
+        let other = backed_up("dst_bbbbbbbb", "Red", DAY);
+        assert_eq!(
+            line(&[other.clone(), unseen.clone()]),
+            (
+                State::Warning,
+                "Backup drive not seen for 7 days".to_string()
+            )
+        );
+        // Seen six days ago, or here now: no warning.
+        unseen.learned.last_seen = Some(NOW - 6 * DAY);
+        assert_eq!(line(&[other.clone(), unseen.clone()]).0, State::Ok);
+        // A drive that holds no backup isn't warned about.
+        let mut empty = known("dst_cccccccc", "Green");
+        empty.seen = false;
+        assert_eq!(line(&[other, empty]).0, State::Ok);
+    }
+
+    /// A failed check warns first, with its own message, even when a later run's earlier
+    /// failed step took `failed_step` (first-step-wins masks it).
+    #[test] // spec: OPS-080, OPS-081, APP-134
+    fn a_failed_check_warns_even_when_masked() {
+        let mut k = backed_up("dst_aaaaaaaa", "Blue", 8 * DAY);
+        k.learned.last_run = Some(LastRun {
+            code: Some("backup.tool".into()),
+            message: Some("The backup tool failed: the second pass broke".into()),
+            failed_step: Some(Step::SecondPass),
+            ..run(RunOutcome::Ok)
+        });
+        k.learned.check_failed = true;
+        k.learned.check_message = Some("The backup tool failed: a pack is damaged".into());
+        assert_eq!(
+            line(std::slice::from_ref(&k)),
+            (
+                State::Warning,
+                "The last check of Blue found a problem: The backup tool failed: a pack is damaged"
+                    .to_string()
+            )
+        );
+        // Unmasked, the run's own message.
+        k.learned.check_failed = false;
+        k.learned.check_message = None;
+        k.learned.last_run = Some(LastRun {
+            code: Some("backup.tool".into()),
+            message: Some("The backup tool failed: x".into()),
+            failed_step: Some(Step::Check),
+            ..run(RunOutcome::Ok)
+        });
+        assert_eq!(
+            line(&[k]).1,
+            "The last check of Blue found a problem: The backup tool failed: x"
+        );
+    }
+
+    /// The rest of the warnings, in their order: the second pass, a partial run, retention.
+    #[test] // spec: OPS-076, OPS-080, APP-134
+    fn the_other_warnings_in_their_order() {
+        let mut second = backed_up("dst_aaaaaaaa", "Blue", 3 * 3_600);
+        second.learned.last_run = Some(LastRun {
+            message: Some(crate::backup::run::SECOND_PASS_CANCELLED.into()),
+            failed_step: Some(Step::SecondPass),
+            ..run(RunOutcome::Ok)
+        });
+        let mut partial = backed_up("dst_bbbbbbbb", "Red", DAY);
+        partial.learned.last_run = Some(LastRun {
+            code: Some("backup.partial".into()),
+            partial_count: 1,
+            files_unread: vec!["<workspace>/a.png".into()],
+            ..run(RunOutcome::Partial)
+        });
+        let mut pruned = backed_up("dst_cccccccc", "Green", DAY);
+        pruned.learned.last_run = Some(LastRun {
+            message: Some("The backup tool failed: no room".into()),
+            failed_step: Some(Step::Prune),
+            ..run(RunOutcome::Ok)
+        });
+        assert_eq!(
+            line(&[pruned.clone(), partial.clone(), second]).1,
+            "Backed up 3 hours ago, but the second pass didn't finish: The second pass was \
+             cancelled; the backup from the first pass is kept."
+        );
+        assert_eq!(
+            line(&[pruned.clone(), partial]).1,
+            "Partial backup: 1 file could not be read"
+        );
+        assert_eq!(
+            line(&[pruned]).1,
+            "Old backups on Green couldn't be removed: The backup tool failed: no room"
+        );
+    }
+
+    /// The answer's shape: a drive is "this PC", with no copies or cost; the unread files go
+    /// only to a caller that may see paths, cut when there were more.
+    #[test] // spec: OPS-084, OPS-090
+    fn the_answer_and_its_paths() {
+        let mut k = backed_up("dst_aaaaaaaa", "Blue", DAY);
+        k.learned.size_bytes = Some(4096);
+        k.learned.last_run = Some(LastRun {
+            code: Some("backup.partial".into()),
+            message: Some(partial_message(150)),
+            partial_count: 150,
+            files_unread: (0..100).map(|i| format!("<workspace>/f{i}.png")).collect(),
+            ..run(RunOutcome::Partial)
+        });
+        let with = serde_json::to_value(status(std::slice::from_ref(&k), None, NOW, true)).unwrap();
+        let d = &with["destinations"][0];
+        assert_eq!(d["kind"], "drive");
+        assert_eq!(d["seen"], true);
+        assert_eq!(d["last_ok"], lil_schema::time::rfc3339(NOW - DAY));
+        assert_eq!(d["size_bytes"], 4096);
+        assert_eq!(d["pending_copies"], 0);
+        assert_eq!(d["monthly_cost"], json!(null));
+        assert_eq!(d["protection"], "this PC");
+        assert_eq!(d["last_run"]["outcome"], "partial");
+        assert_eq!(d["last_run"]["files_unread"].as_array().unwrap().len(), 100);
+        assert_eq!(d["last_run"]["files_unread_cut"], true);
+        assert_eq!(with["running"], json!(null));
+        let without = serde_json::to_value(status(&[k], None, NOW, false)).unwrap();
+        let run = without["destinations"][0]["last_run"].as_object().unwrap();
+        assert!(!run.contains_key("files_unread") && !run.contains_key("files_unread_cut"));
+        assert_eq!(run["partial_count"], 150);
+    }
+}

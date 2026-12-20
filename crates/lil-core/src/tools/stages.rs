@@ -235,7 +235,7 @@ pub fn seal_facts(facts: Option<ConfirmFacts>) -> SealedFacts {
             if let ConfirmFacts::BackupAdd(_) = other
                 && let Some(map) = hashed.as_object_mut()
             {
-                map.remove("free_bytes");
+                lil_schema::remove_key(map, "free_bytes");
             }
             return SealedFacts {
                 sha256: lil_protocol::args_hash(&hashed),

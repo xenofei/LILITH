@@ -5,6 +5,7 @@
 
 pub mod asset_read_tools;
 pub mod asset_tools;
+pub mod backup_tools;
 pub mod collection_tools;
 pub mod desktop_tools;
 pub mod dispatcher;
@@ -65,7 +66,9 @@ pub use test_tools::{
     TEST_JOB_KIND, TEST_MODULE, TestGates, TestJobHandler, register_hw_tick, register_test_desktop,
     register_test_tools,
 };
-pub use topics::{AssetSnapshots, ProjectSnapshots, register_snapshots};
+pub use topics::{
+    AssetSnapshots, BackupSnapshots, ProjectSnapshots, register_backup_snapshot, register_snapshots,
+};
 pub use trash_tools::register_trash_tools;
 pub use watch_tools::register_watch_tools;
 pub use workspace_tools::{WORKSPACE_MODULE, register_workspace_tools};

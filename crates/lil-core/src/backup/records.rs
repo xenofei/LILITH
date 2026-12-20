@@ -13,8 +13,8 @@
 //! **What runs learn** ([`Learned`]) is the suite `state.db` table `backup_destinations` (suite
 //! migration 15), by destination id: when the drive was last seen, when its last backup was
 //! saved, the last run ([`LastRun`]), the repository's size, and the monthly check's state
-//! (when the last passing check ended, whether the newest one failed, which twelfth of the
-//! packs it read). Never in `suite.toml`.
+//! (when the last passing check ended, whether the newest one failed and its message, which
+//! twelfth of the packs it read). Never in `suite.toml`.
 
 use std::path::Path;
 
@@ -261,7 +261,7 @@ pub async fn remove(env: &Env, id: &str, fp: &FailPoints) -> Result<bool, StoreE
 // ---------------------------------------------------------------------------------------------
 
 /// How a run ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum RunOutcome {
     Ok,
@@ -272,7 +272,7 @@ pub enum RunOutcome {
 /// The step that failed, though a backup was kept (Appendix L "The stage folder and the two
 /// phases", "Retention and the monthly check"): the second pass (the first pass's backup is
 /// kept), or a step after the backup. A run records only the first that failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Step {
     #[serde(rename = "second pass")]
@@ -316,6 +316,10 @@ pub struct Learned {
     pub check_failed: bool,
     /// The twelfth of the packs the last passing check read: 1 to 12, 0 before any.
     pub check_round: u32,
+    /// The failed check's message, while [`Learned::check_failed`]: kept apart from
+    /// [`LastRun`], whose step an earlier failed step of a later run takes (Appendix L: the
+    /// warning about a failed check stays until a check passes).
+    pub check_message: Option<String>,
 }
 
 fn sql(e: &rusqlite::Error) -> StateError {
@@ -337,7 +341,7 @@ pub async fn learned(db: &StateDb, id: &str) -> Result<Learned, StateError> {
     db.call(move |conn| {
         conn.query_row(
             "SELECT last_seen_utc, last_ok_utc, last_run, size_bytes, check_ok_utc, check_failed,
-                    check_round
+                    check_round, check_message
              FROM backup_destinations WHERE id = ?1",
             params![id],
             |r| {
@@ -353,6 +357,7 @@ pub async fn learned(db: &StateDb, id: &str) -> Result<Learned, StateError> {
                     check_ok: r.get(4)?,
                     check_failed: r.get::<_, i64>(5)? != 0,
                     check_round: u32::try_from(round).unwrap_or(0),
+                    check_message: r.get(7)?,
                 })
             },
         )
@@ -465,7 +470,8 @@ pub async fn set_check_passed(
         )
         .map_err(|e| sql(&e))?;
         tx.execute(
-            "UPDATE backup_destinations SET check_ok_utc = ?2, check_failed = 0, check_round = ?3
+            "UPDATE backup_destinations SET check_ok_utc = ?2, check_failed = 0, check_round = ?3,
+                 check_message = NULL
              WHERE id = ?1",
             params![id, utc, round],
         )
@@ -475,16 +481,16 @@ pub async fn set_check_passed(
     .await
 }
 
-/// Records that the newest check failed: it is due again at the next run.
+/// Records that the newest check failed with `message`: it is due again at the next run.
 ///
 /// # Errors
 /// The database's errors.
-pub async fn set_check_failed(db: &StateDb, id: &str) -> Result<(), StateError> {
+pub async fn set_check_failed(db: &StateDb, id: &str, message: &str) -> Result<(), StateError> {
     update(
         db,
         id,
-        "UPDATE backup_destinations SET check_failed = ?2 WHERE id = ?1",
-        1_i64.into(),
+        "UPDATE backup_destinations SET check_failed = 1, check_message = ?2 WHERE id = ?1",
+        message.to_string().into(),
     )
     .await
 }
@@ -651,7 +657,9 @@ mod tests {
         set_run(db, id, &failed, None).await.unwrap();
         set_size(db, id, 4096).await.unwrap();
         set_check_passed(db, id, 30, 3).await.unwrap();
-        set_check_failed(db, id).await.unwrap();
+        set_check_failed(db, id, "The backup tool failed: a pack is damaged")
+            .await
+            .unwrap();
         let got = learned(db, id).await.unwrap();
         assert_eq!(
             got,
@@ -663,8 +671,13 @@ mod tests {
                 check_ok: Some(30),
                 check_failed: true,
                 check_round: 3,
+                check_message: Some("The backup tool failed: a pack is damaged".into()),
             }
         );
+        // A check that passes clears the failure and its message.
+        set_check_passed(db, id, 40, 4).await.unwrap();
+        let got = learned(db, id).await.unwrap();
+        assert!(!got.check_failed && got.check_message.is_none(), "{got:?}");
         assert_eq!(
             learned(db, "dst_ffffffff").await.unwrap(),
             Learned::default()

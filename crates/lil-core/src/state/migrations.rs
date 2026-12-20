@@ -369,7 +369,8 @@ const BACKUP_DESTINATIONS: &str = "CREATE TABLE backup_destinations (
     size_bytes INTEGER,
     check_ok_utc INTEGER,
     check_failed INTEGER NOT NULL DEFAULT 0,
-    check_round INTEGER NOT NULL DEFAULT 0
+    check_round INTEGER NOT NULL DEFAULT 0,
+    check_message TEXT
 );";
 
 /// The suite `state.db` (`Env::local_dir()\state.db`).

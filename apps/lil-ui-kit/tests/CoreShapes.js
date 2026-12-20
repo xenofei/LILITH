@@ -677,7 +677,7 @@ function repairInvalid() {
     return {kind: "invalid"}
 }
 
-// `asset.trash`'s confirmation facts (lil_protocol::app::ConfirmFacts: `{dependents (at most 50),
+// `asset.trash`'s confirmation facts (lil_protocol::app::TrashFacts: `{dependents (at most 50),
 // dependents_total, versions, locked?, locked_total?}`, `locked` and `locked_total` left out when
 // there are none).
 function trashFacts(dependents, total, versions, locked, lockedTotal) {
@@ -840,4 +840,103 @@ function versionFile(version, inside, sha256, primary) {
     const ext = inside.split(".").pop().toLowerCase()
     const kind = ["png", "jpg", "jpeg", "webp", "psd"].indexOf(ext) >= 0 ? "image" : ext === "glb" ? "model_3d" : "other"
     return {path: "v" + version + "/" + inside, sha256: sha256, media_kind: kind, primary: primary}
+}
+
+// --- Plan 6c: the backup tools (crates/lil-core/src/tools/backup_tools.rs, backup/status.rs) ---
+
+// The codes the backup tools refuse with that the list above lacks (lil_protocol::codes).
+codes["backup.no_destination"] = ["user_fixable", "after_resolve"]
+codes["backup.destination_missing"] = ["user_fixable", "after_resolve"]
+codes["backup.synced_folder"] = ["user_fixable", "after_resolve"]
+codes["backup.same_disk"] = ["user_fixable", "never"]
+codes["backup.busy"] = ["transient", "same_idempotency_key"]
+codes["backup.wrong_password"] = ["user_fixable", "after_resolve"]
+codes["backup.tool"] = ["external_down", "after_resolve"]
+codes["store.disk_full"] = ["user_fixable", "after_resolve"]
+
+// One destination of `backup.status` (status.rs DestinationStatus): a drive's `pending_copies` 0,
+// `monthly_cost` null, `protection` "this PC"; `last_run` null until a run, `last_seen`/`last_ok`
+// RFC 3339 UTC or null.
+function backupDestination(id, label, over) {
+    return Object.assign({id: id, kind: "drive", label: label, seen: true, last_seen: null, last_ok: null,
+                          last_run: null, size_bytes: null, pending_copies: 0, monthly_cost: null,
+                          protection: "this PC"}, over || {})
+}
+
+// A destination's `last_run` (status.rs LastRunStatus); `files_unread`/`files_unread_cut` only for
+// `ui:*` and `cli`, and only for a partial run.
+function backupLastRun(at, outcome, over) {
+    return Object.assign({at: at, outcome: outcome, code: null, message: null, failed_step: null,
+                          partial_count: 0}, over || {})
+}
+
+// `backup.status`'s answer (status.rs Status): `running` {destination, phase, percent} or null.
+function backupStatus(state, line, destinations, running) {
+    return tool({state: state, line: line, destinations: destinations || [], running: running || null})
+}
+
+// The `backups` topic's `backup_changed` (backup_tools.rs Backups::changed).
+function backupChanged(state, line) {
+    return {kind: "backup_changed", state: state, line: line}
+}
+
+// A destination's record as `backup.destinations` and `backup.destination_add` give it
+// (backup_tools.rs RecordView).
+function backupRecord(id, label, repoId, guid) {
+    return {id: id, kind: "drive", label: label, created: "2026-12-19T10:00:00Z", repo_id: repoId,
+            volume_guid: guid, marker: id, path: "LILITH-Backups\\" + repoId}
+}
+
+// A drive that could be a destination (backup_tools.rs CandidateView): `why_not` null or
+// "same_disk" | "synced" | "no_room" | "not_fixed_or_removable", `provider` only with "synced".
+function backupCandidate(guid, root, label, freeBytes, whyNot, provider) {
+    const c = {volume_guid: guid, root: root, label: label, free_bytes: freeBytes, why_not: whyNot || null}
+    if (provider)
+        c.provider = provider
+    return c
+}
+
+function backupDestinations(records, candidates) {
+    return tool({destinations: records, candidates: candidates})
+}
+
+// `backup.destination_add`'s answer: the sheet (password in 13 groups of 4, and its text) only to
+// the call that made the password; null otherwise and in a retry's stored answer.
+function backupAdded(record, sheet) {
+    return tool({destination: record, recovery_sheet: sheet || null})
+}
+
+function backupRemoved(id) {
+    return tool({id: id})
+}
+
+// The confirmations' facts (lil_protocol::app::BackupAddFacts, BackupRemoveFacts).
+function backupAddFacts(guid, root, volumeLabel, label, freeBytes, newPassword, sheetTo) {
+    return {volume_guid: guid, root: root, volume_label: volumeLabel, label: label, free_bytes: freeBytes,
+            new_password: newPassword, sheet_to: sheetTo}
+}
+
+function backupRemoveFacts(id, label) {
+    return {id: id, label: label}
+}
+
+// `backup.run`'s job result (backup_tools.rs RunRow), one row per destination.
+function backupRunRow(destination, outcome, over) {
+    return Object.assign({destination: destination, outcome: outcome, code: null, backup_id: null,
+                          bytes_added: null, partial_count: 0, ms: 0}, over || {})
+}
+
+// The refusals with the core's own words (backup_tools.rs NOT_ALLOWED, NO_DESTINATION;
+// backup/run.rs BUSY_MESSAGE).
+function backupNotAllowed() {
+    return refusal("caller.not_allowed", "Backups are started by you, in the Backups panel or with lil backup; an "
+                   + "agent can only read their state.")
+}
+
+function backupNoDestination() {
+    return refusal("backup.no_destination", "There is no backup drive yet. Add one in the Backups panel.")
+}
+
+function backupBusy() {
+    return refusal("backup.busy", "A backup is already running. Wait for it to finish.")
 }

@@ -213,6 +213,10 @@ pub struct CoreConfig {
     /// store `backup/password` reads and the one `BackupLock` (Appendix L). [`CoreConfig::for_env`]
     /// makes new ones; an in-process test may give its core ones it holds too.
     pub backup: crate::backup::Shared,
+    /// How the backup operations reach restic and this PC ([`crate::backup::run::Setup`]): this
+    /// PC's volumes and the pinned restic, or on a test channel no volume at all, so no test
+    /// core reaches a real drive (OPS-090). An in-process test gives its own.
+    pub backup_setup: crate::backup::run::Setup,
     /// In-process tests only (`None` from [`CoreConfig::for_env`]): runs before each pipe
     /// instance after the claimed first one is created, and an `Err` is that instance's
     /// creation error. The core then stops as after a fatal error (exit 4).
@@ -252,6 +256,8 @@ impl CoreConfig {
         let trusted = TrustedDirs::for_env(&env, &current_exe_dir()?);
         let failpoints = FailPoints::from_env(&env, &|name| std::env::var(name).ok());
         let backup = crate::backup::Shared::for_env(&env);
+        let backup_setup =
+            crate::backup::run::Setup::for_env(&env, current_exe_dir()?.join("lil.exe"));
         Ok(CoreConfig {
             env,
             clock: Arc::new(SystemClock::new()),
@@ -279,6 +285,7 @@ impl CoreConfig {
             watch: WatchConfig::default(),
             git_env: Vec::new(),
             backup,
+            backup_setup,
             pipe_instance_fault: None,
             parent_watch_fault: None,
             #[cfg(test)]

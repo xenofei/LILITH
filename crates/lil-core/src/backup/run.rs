@@ -143,6 +143,46 @@ impl std::fmt::Debug for Facts {
     }
 }
 
+/// How the core's backup operations reach restic and this PC: [`Setup::for_env`]'s, or an
+/// in-process test's own volumes, stand-in restic and its variables (OPS-090).
+#[derive(Debug, Clone)]
+pub struct Setup {
+    pub facts: Facts,
+    /// restic (`Env::tool_path("restic")`).
+    pub restic_exe: PathBuf,
+    /// The `lil.exe` restic runs as its password command.
+    pub lil_exe: PathBuf,
+    /// Variables for restic's environment only.
+    pub restic_env: SecretEnv,
+    /// How long the stage waits for running writes.
+    pub drain_within: Duration,
+    /// The longest one restic call may run.
+    pub restic_within: Duration,
+}
+
+impl Setup {
+    /// `env`'s restic and `lil_exe`, with this PC's facts; a test channel sees no volume at
+    /// all, so no test core reaches a real drive (OPS-090) unless its test gives it volumes.
+    pub fn for_env(env: &Env, lil_exe: PathBuf) -> Setup {
+        let facts = match env.channel() {
+            lil_platform::Channel::Test(_) => Facts {
+                volumes: Arc::new(Vec::new),
+                synced_by: Arc::new(|_: &Path| None),
+                protected: Arc::new(|_: &Path| (Location::Local, Vec::new())),
+            },
+            _ => Facts::system(),
+        };
+        Setup {
+            facts,
+            restic_exe: env.tool_path("restic").unwrap_or_default(),
+            lil_exe,
+            restic_env: SecretEnv::none(),
+            drain_within: crate::write_gate::DRAIN_WITHIN,
+            restic_within: restic::RUN_LIMIT,
+        }
+    }
+}
+
 /// What a run needs.
 #[derive(Clone)]
 pub struct RunCtx {
@@ -230,7 +270,8 @@ pub fn partial_message(count: u64) -> String {
     format!("Partial backup: {files} could not be read")
 }
 
-const BUSY_MESSAGE: &str = "A backup is already running. Wait for it to finish.";
+/// `backup.busy`'s message when a run holds the lock.
+pub const BUSY_MESSAGE: &str = "A backup is already running. Wait for it to finish.";
 
 /// Backs up the session's workspace to `destination` with the tag `tag` (module docs).
 ///
@@ -882,7 +923,7 @@ async fn pass(
                 }
             }
             Message::Summary(s) => summary = Some(s),
-            Message::Error(_) => {}
+            Message::Error(_) | Message::Initialized { .. } | Message::Snapshots(_) => {}
         });
         (outcome, summary)
     })
@@ -1020,7 +1061,7 @@ fn native(path: &Path) -> PathBuf {
 }
 
 /// The bytes of the files in `folder` and below; links aren't followed.
-fn folder_size(folder: &Path) -> std::io::Result<u64> {
+pub(crate) fn folder_size(folder: &Path) -> std::io::Result<u64> {
     let mut total = 0u64;
     let mut stack = vec![folder.to_path_buf()];
     while let Some(dir) = stack.pop() {

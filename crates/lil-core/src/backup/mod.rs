@@ -20,6 +20,8 @@
 //!   OPS-076).
 //! - [`retention`]: what follows a run in the drive's repository: retention, prune and the
 //!   monthly check (OPS-080, OPS-081).
+//! - [`status`]: the state every status line is built from (`backup.status`, APP-134).
+//! - [`adding`]: what a `backup.destination_add` that failed part way removes from the drive.
 //!
 //! **One run at a time** ([`BackupLock`]): the core holds one lock for a run, whichever caller
 //! started it, so a run from `lil` and one from the app exclude each other, and Sync (OPS-037)
@@ -31,6 +33,7 @@ use std::sync::Arc;
 use lil_platform::Env;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
+pub mod adding;
 pub mod drive;
 pub mod exclude;
 pub mod records;
@@ -39,6 +42,7 @@ pub mod retention;
 pub mod run;
 pub mod secret;
 pub mod stage;
+pub mod status;
 
 /// The core's one lock for a backup run (module docs): what a run holds from its first check
 /// to its record, and what Sync will hold, so the two never overlap.

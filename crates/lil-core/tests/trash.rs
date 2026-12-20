@@ -1445,7 +1445,8 @@ fn hard_deletes_happen_only_in_purge_temp_cleanup_and_index_rebuild() {
     // Whole-file and whole-tree deletes: the purge, temps, settled backups, recovery, empty
     // staging handles, the index rebuild, the 90-day prune of the core's own copies of a
     // `state.db` made before a migration (OPS-083), and a backup run's stage folder, the
-    // core's own copies, emptied when a run starts and removed when it fails or ends (OPS-074).
+    // core's own copies, emptied when a run starts and removed when it fails or ends (OPS-074),
+    // and the new folders of a backup drive add that failed part way (Appendix L).
     let deletes = |rel: &str| {
         matches!(
             rel,
@@ -1455,6 +1456,7 @@ fn hard_deletes_happen_only_in_purge_temp_cleanup_and_index_rebuild() {
                 | "store/staging.rs"
                 | "state/mod.rs"
                 | "backup/stage.rs"
+                | "backup/adding.rs"
         ) || rel.starts_with("index/")
     };
     // Hash-checked deletes of the core's own bytes through one unshared handle: settled

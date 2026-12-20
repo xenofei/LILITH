@@ -155,7 +155,9 @@ pub async fn run(ctx: &RetentionCtx<'_>, destination: &str) -> Retained {
     );
     let recorded = match &result {
         Ok(()) => records::set_check_passed(ctx.db, destination, ctx.now, round).await,
-        Err(Retained::Failed(_)) => records::set_check_failed(ctx.db, destination).await,
+        Err(Retained::Failed(failed)) => {
+            records::set_check_failed(ctx.db, destination, &failed.message).await
+        }
         Err(_) => Ok(()),
     };
     if let Err(e) = recorded {
