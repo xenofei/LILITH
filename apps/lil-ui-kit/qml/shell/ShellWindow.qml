@@ -513,6 +513,33 @@ Window {
         notes: root.notes
     }
 
+    // The main window's close, held while the Backups panel's recovery sheet is open and "I have
+    // stored this" isn't checked (OPS-050; Appendix L "The recovery sheet"): DockLayout asks
+    // holdsClose() before anything closes a dock or saves, and on closeHeld the ask below shows.
+    // "Back to the recovery sheet" (and Escape) brings the sheet to the front; "Quit anyway" closes
+    // the window for real. A logoff, a shutdown, a crash or a forced end sends no close event and
+    // isn't held.
+    property bool _quitAnyway: false
+    readonly property alias quitAsk: quitAsk
+
+    function holdsClose() {
+        if (_quitAnyway)
+            return false
+        const dock = docks.backups
+        return !!dock && !!dock.content && dock.content.sheetPending === true
+    }
+
+    QuitAsk {
+        id: quitAsk
+        onBack: root.openPanelOn("backups", "showSheet", "", true)
+        onQuit: {
+            root._quitAnyway = true
+            root.close()
+            // Closed for real, or kept by something else: either way the next close asks again.
+            Qt.callLater(() => root._quitAnyway = false)
+        }
+    }
+
     Component {
         id: dockComponent
         DockedPanel {}
@@ -563,6 +590,16 @@ Window {
         }
         function onSaveRequested() {
             root.saveLayout()
+        }
+        function onCloseHeld(name) {
+            // After the close event's delivery. The main window takes the keys for the ask (the
+            // sheet may be in a floating window, which had them).
+            if (name === dockingArea.uniqueName)
+                Qt.callLater(() => {
+                    root.requestActivate()
+                    if (!quitAsk.opened)
+                        quitAsk.ask()
+                })
         }
     }
 

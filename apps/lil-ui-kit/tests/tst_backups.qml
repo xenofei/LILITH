@@ -90,6 +90,25 @@ TestCase {
         }
     }
 
+    // The panel as the shell makes it: no sheetOut given, so it takes Lilith.Shim's SheetOut.
+    Component {
+        id: realOutComponent
+        Window {
+            id: realHost
+            required property var core
+            readonly property alias panel: realPanel
+            width: 800
+            height: 600
+            visible: true
+            BackupsPanel {
+                id: realPanel
+                anchors.fill: parent
+                core: realHost.core
+                title: "Backups"
+            }
+        }
+    }
+
     A11yWalk { id: walk }
 
     property var answered: ({})
@@ -613,21 +632,40 @@ TestCase {
         compare(walk.report(panel), [])
     }
 
-    // The real SheetOut's write (print can't run offscreen: its dialog is the system's).
+    // The panel's own SheetOut is the real one, and the window it hands print() converts to a window
+    // handle. Print itself stops here: past the handle it opens the system's dialog, which offscreen
+    // has no window to own.
+    function test_the_panel_takes_the_real_sheet_out() { // spec: OPS-050
+        const host = createTemporaryObject(realOutComponent, tc, {core: makeCore()})
+        const panel = host.panel
+        verify(panel.sheetOut === SheetOut, "the panel's default is Lilith.Shim's SheetOut")
+        compare(typeof SheetOut.print, "function")
+        compare(typeof SheetOut.writeTo, "function")
+        compare(Number(SheetOut.ownerOf(null)), 0, "no window, no owner")
+        verify(!SheetOut.print("LILITH backup recovery sheet", null), "no window prints nothing, with no dialog")
+        verify(panel.Window.window === host)
+        verify(Number(SheetOut.ownerOf(panel.Window.window)) !== 0, "the panel's window gives a handle")
+    }
+
+    // The real SheetOut's write (print can't run offscreen: its dialog is the system's). The folder's
+    // name holds "#" and "%", so the URLs are made as the dialog makes them (QUrl::fromLocalFile).
     function test_sheet_out_writes_the_exact_bytes_and_leaves_no_temporary_file() { // spec: OPS-050
-        const dir = TestFiles.newDir("sheet")
+        const dir = TestFiles.newDir("sheet") + "/a #1 %41"
+        verify(TestFiles.mkpath(dir))
         const target = dir + "/sheet.txt"
         verify(TestFiles.write(target, "an older file"))
         const text = "LILITH backup recovery sheet\nPassword: ABCD EFGH\r\nLast line \u00e9"
-        verify(SheetOut.writeTo("file:///" + target, text))
+        const url = TestFiles.fileUrl(target)
+        verify(String(url).indexOf("%23") > 0 && String(url).indexOf("%25") > 0, "the '#' and the '%' are escaped")
+        verify(SheetOut.writeTo(url, text))
         const expected = "LILITH backup recovery sheet\r\nPassword: ABCD EFGH\r\nLast line \u00e9"
         compare(TestFiles.read(target), expected, "UTF-8 with CRLF line ends, no BOM, replacing the older file")
         compare(TestFiles.size(target), expected.length + 1, "the bytes: one character takes two")
         compare(TestFiles.list(dir), ["sheet.txt"], "no temporary file is left")
         // A folder that isn't there, a folder in the target's place, and no local file: false.
-        verify(!SheetOut.writeTo("file:///" + dir + "/missing/sheet.txt", text))
+        verify(!SheetOut.writeTo(TestFiles.fileUrl(dir + "/missing/sheet.txt"), text))
         verify(TestFiles.mkpath(dir + "/taken.txt"))
-        verify(!SheetOut.writeTo("file:///" + dir + "/taken.txt", text))
+        verify(!SheetOut.writeTo(TestFiles.fileUrl(dir + "/taken.txt"), text))
         verify(!SheetOut.writeTo("https://example.invalid/sheet.txt", text))
         compare(TestFiles.list(dir), ["sheet.txt"], "a failed write leaves nothing")
         compare(TestFiles.read(target), expected, "and changes nothing")
@@ -906,6 +944,23 @@ TestCase {
         s.storedBox.click()
         compare(walk.report(panel), [], "the sheet, checked")
         reaches(host, panel.scroller, [s.storedBox, s.closeButton])
+    }
+
+    function test_print_and_save_are_reached_and_named() { // spec: APP-156, OPS-050
+        const core = makeCore()
+        const shell = fakeShellComponent.createObject(tc)
+        const host = loaded(core, [], {shell: shell, sheetOut: makeSheetOut()})
+        const panel = host.panel
+        const s = addWithSheet(core, panel, shell, sheet)
+        verify(s.printButton.enabled && s.saveButton.enabled)
+        tryVerify(() => s.printButton.activeFocus, 2000, "the sheet takes the keyboard, on Print")
+        compare(walk.report(panel), [], "the sheet, with Print and Save")
+        reaches(host, panel.scroller, [s.printButton, s.saveButton, s.storedBox])
+        compare([s.printButton.Accessible.name, s.saveButton.Accessible.name, s.storedBox.Accessible.name],
+                ["Print", "Save as a file", "I have stored this"])
+        s.storedBox.click()
+        s.closeButton.click()
+        tryVerify(() => panel.sheetLoader.item === null, 2000)
     }
 
     // --- Labels from outside --------------------------------------------------------------------

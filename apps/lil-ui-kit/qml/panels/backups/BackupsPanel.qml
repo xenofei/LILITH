@@ -54,6 +54,10 @@ Rectangle {
     property var runPercent: null
     property var _runSubscription: null
     property var _runCall: null
+    // A recovery sheet is open and "I have stored this" isn't checked: the shell holds the main
+    // window's close and asks first (ShellWindow.holdsClose). It carries no secret.
+    readonly property bool sheetPending: !!sheetLoader.item && !sheetLoader.item.stored
+
     // The destination whose remove is out, "" for none.
     property string removingId: ""
 
@@ -257,6 +261,12 @@ Rectangle {
         if (shell && typeof shell.openPanelOn === "function")
             shell.openPanelOn("backups", "", "", true)
         showView("sheet")
+    }
+
+    // Brings the open recovery sheet back to view, with the keyboard (the shell's quit ask).
+    function showSheet() {
+        if (sheetLoader.item)
+            showView("sheet")
     }
 
     function sheetClosed() {

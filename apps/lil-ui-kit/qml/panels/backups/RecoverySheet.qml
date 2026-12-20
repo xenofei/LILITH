@@ -30,6 +30,8 @@ Column {
 
     signal closed()
 
+    // "I have stored this" is checked: the shell lets the app quit without asking.
+    readonly property bool stored: storedBox.checked
     readonly property bool canPrint: !!sheetOut && typeof sheetOut.print === "function"
     readonly property bool canSave: !!sheetOut && typeof sheetOut.writeTo === "function"
     readonly property alias sheetText: sheetText

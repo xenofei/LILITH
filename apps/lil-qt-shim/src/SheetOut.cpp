@@ -45,11 +45,17 @@ bool SheetOut::writeTo(const QUrl &url, const QString &text) const
     return ok;
 }
 
+quintptr SheetOut::ownerOf(QWindow *window) const
+{
+    return window ? quintptr(window->winId()) : 0;
+}
+
 bool SheetOut::print(const QString &text, QWindow *window) const
 {
-    if (!window)
+    const quintptr owner = ownerOf(window);
+    if (!owner)
         return false;
-    const SheetPrintResult result = printSheet(withCrlf(text), window->winId());
+    const SheetPrintResult result = printSheet(withCrlf(text), owner);
     if (result == SheetPrintResult::Failed)
         lilshim::logEvent(QStringLiteral("sheet_print_failed"));
     return result == SheetPrintResult::Printed;

@@ -405,6 +405,98 @@ TestCase {
         compare(panel.objectName, "kept")
     }
 
+    // --- The recovery sheet holds the close ------------------------------------------------------
+
+    // A recovery sheet open in the shell's Backups panel, printed and saved by a fake: no test
+    // prints.
+    function openSheet(shell) {
+        const panel = shell.docks.backups.content
+        panel.sheetOut = {print: (text, window) => true, writeTo: (url, text) => true}
+        panel.added("LILITH backup recovery sheet\nPassword: TEST TEST TEST")
+        tryVerify(() => shell.docks.backups.isOpen && panel.view === "sheet" && panel.sheetLoader.item, 5000,
+                  "the sheet is open")
+        tryVerify(() => panel.shown, 5000, shell.docks.backups.onScreenTerms())
+        return panel
+    }
+
+    // The main window's close asked for as its title bar's button does: the window is active (the
+    // floating window the sheet is in had the keys).
+    function askedToClose(shell) {
+        shell.requestActivate()
+        tryVerify(() => shell.activeFocusItem !== null, 2000, "the main window has the keys")
+        shell.close()
+        verify(shell.visible, "the close is held")
+        tryVerify(() => shell.quitAsk.opened, 2000, "the ask shows")
+        tryVerify(() => shell.quitAsk.backButton.activeFocus, 2000, "Back has the keyboard")
+    }
+
+    function sheetInFront(shell, panel) {
+        verify(shell.visible, "the window stays open")
+        verify(!shell.quitAsk.visible, "the ask is gone")
+        verify(shell.docks.backups.isOpen)
+        compare(panel.view, "sheet")
+        tryVerify(() => panel.sheetLoader.item && panel.sheetLoader.item.printButton.activeFocus, 2000,
+                  "the sheet has the keyboard")
+        verify(panel.sheetPending, "still unstored")
+    }
+
+    function test_an_unstored_recovery_sheet_holds_the_close() { // spec: OPS-050, APP-156
+        const shell = makeShell()
+        showShell(shell)
+        const panel = openSheet(shell)
+        verify(panel.sheetPending)
+        askedToClose(shell)
+        const ask = shell.quitAsk
+        verify(shell.docks.backups.isOpen && shell.docks.home.isOpen, "the docks stay as they are")
+        compare(ask.title, "Your recovery sheet isn't stored yet.")
+        compare(ask.message, "LILITH shows the backup password only once. If you quit now, you can't see it again, "
+                             + "and these backups can't be restored on another PC.")
+        compare(ask.backButton.text, "Back to the recovery sheet")
+        compare(ask.quitButton.text, "Quit anyway")
+        compare(walk.report(ask.contentItem), [], "the ask passes the walk")
+        compare([ask.backButton.Accessible.name, ask.quitButton.Accessible.name],
+                ["Back to the recovery sheet", "Quit anyway"])
+        keyClick(Qt.Key_Tab)
+        verify(ask.quitButton.activeFocus, "Tab reaches Quit anyway")
+        keyClick(Qt.Key_Tab, Qt.ShiftModifier)
+        verify(ask.backButton.activeFocus, "and back")
+        // Escape is Back.
+        keyClick(Qt.Key_Escape)
+        sheetInFront(shell, panel)
+        // So is the button, with the panel closed meanwhile.
+        shell.docks.backups.close()
+        tryVerify(() => !shell.docks.backups.isOpen, 2000)
+        askedToClose(shell)
+        ask.backButton.click()
+        tryVerify(() => shell.docks.backups.isOpen, 2000, "Back opens the panel again")
+        sheetInFront(shell, panel)
+        // Quit anyway closes.
+        askedToClose(shell)
+        ask.quitButton.click()
+        tryVerify(() => !shell.visible, 2000, "Quit anyway lets the close through")
+        verify(!ask.visible)
+        dropShell(shell)
+    }
+
+    function test_a_stored_sheet_or_none_closes_without_asking() { // spec: OPS-050
+        let shell = makeShell()
+        showShell(shell)
+        const panel = openSheet(shell)
+        panel.sheetLoader.item.storedBox.click()
+        verify(!panel.sheetPending, "stored")
+        shell.close()
+        verify(!shell.visible, "it closes")
+        verify(!shell.quitAsk.visible, "with no ask")
+        dropShell(shell)
+        shell = makeShell()
+        showShell(shell)
+        verify(!shell.docks.backups.content.sheetPending)
+        shell.close()
+        verify(!shell.visible, "no sheet: it closes")
+        verify(!shell.quitAsk.visible)
+        dropShell(shell)
+    }
+
     function test_window_title_names_the_project() { // spec: APP-164
         // The title follows the bar's project, and with no workspace there is no project (APP-016).
         const shell = makeShell("")

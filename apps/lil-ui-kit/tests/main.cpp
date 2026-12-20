@@ -496,6 +496,9 @@ public:
         return child.exitCode();
     }
 
+    // The file: URL of a local path (QUrl::fromLocalFile), so a path holding "#" or "%" stays a path.
+    Q_INVOKABLE QUrl fileUrl(const QString &path) const { return QUrl::fromLocalFile(path); }
+
     Q_INVOKABLE QStringList list(const QString &dir) const
     {
         const QString of = allowedPath(dir, false, "TestFiles.list");

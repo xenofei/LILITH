@@ -6,7 +6,13 @@
 //                                 window's close emits mainWindowClosing(name) first, from an
 //                                 application event filter, before KDDockWidgets closes its
 //                                 docks, so the shell can save; saveRequested() comes at a
-//                                 logoff, a shutdown and the application's quit);
+//                                 logoff, a shutdown and the application's quit). A main window
+//                                 whose QML function holdsClose() returns true keeps its close:
+//                                 the close event is ignored before KDDockWidgets or the shell
+//                                 sees it (its docks stay as they are, nothing is saved), and
+//                                 closeHeld(name) asks the window what to do. The Backups panel's
+//                                 unconfirmed recovery sheet holds it so (the shell's holdsClose);
+//                                 a logoff or shutdown sends no close event and isn't held;
 //   2. registerDockFactory(fn)    KDDockWidgets' dock factory: fn(name) makes the dock of a panel
 //                                 a layout names that doesn't exist yet (or returns null);
 //   3. restore(kddwJson)          LayoutSaver's restore; false when it refuses the blob;
@@ -66,6 +72,8 @@ public:
 signals:
     // Main window `name` is about to close: its docks are still where they are.
     void mainWindowClosing(const QString &name);
+    // Main window `name` was asked to close and its holdsClose() kept it open.
+    void closeHeld(const QString &name);
     // A press, a touch or a pen reached this window (a floating dock's is another window: a popup's own
     // close-on-press-outside never hears of it, and it may not change which window is active).
     void windowPressed(QWindow *window);

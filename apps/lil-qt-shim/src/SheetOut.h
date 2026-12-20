@@ -11,7 +11,12 @@
 //   print(text, window)  opens the print dialog owned by `window` (the panel's QQuickWindow) and,
 //                        once you print, prints `text` on one page in a monospace font, long lines
 //                        wrapped at the printable width. True when the page went to the printer;
-//                        false when you cancel (no error) or printing failed.
+//                        false when you cancel (no error), when the wrapped text is taller than
+//                        the page (nothing is printed) or printing failed. False at once, with no
+//                        dialog, for no window.
+//   ownerOf(window)      the window handle print() gives the dialog as its owner, 0 for none: the
+//                        tests' check of the window print() is handed, which stops before the
+//                        dialog (offscreen has no system window to own one).
 //
 // Secrecy: the sheet holds the backup password. Neither call keeps `text` in any member after it
 // returns, and neither logs it, the path or the file name: a failure logs one fixed event
@@ -35,4 +40,5 @@ public:
 
     Q_INVOKABLE bool writeTo(const QUrl &url, const QString &text) const;
     Q_INVOKABLE bool print(const QString &text, QWindow *window) const;
+    Q_INVOKABLE quintptr ownerOf(QWindow *window) const;
 };

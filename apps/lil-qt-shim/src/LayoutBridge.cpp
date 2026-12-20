@@ -108,8 +108,18 @@ bool LayoutBridge::eventFilter(QObject *watched, QEvent *event)
     if (it == m_watched.constEnd())
         return false;
     auto *w = static_cast<QWindow *>(watched);
-    if (type == QEvent::Close)
+    if (type == QEvent::Close) {
+        // A window that holds its close keeps it, before anything closes a dock or saves. A window
+        // with no holdsClose() function holds nothing.
+        QVariant holds;
+        if (w->metaObject()->indexOfMethod("holdsClose()") >= 0
+            && QMetaObject::invokeMethod(w, "holdsClose", Q_RETURN_ARG(QVariant, holds)) && holds.toBool()) {
+            event->ignore();
+            emit closeHeld(it.value());
+            return true;
+        }
         emit mainWindowClosing(it.value());
+    }
     else if (w->windowStates() == Qt::WindowNoState)
         m_normal.insert(w, w->geometry());
     return false;
