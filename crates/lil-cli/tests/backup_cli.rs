@@ -70,6 +70,27 @@ fn outcome_lines(stdout: &str) -> Vec<&str> {
     stdout.lines().filter(|l| !is_phase(l)).collect()
 }
 
+/// `stdout`'s phase lines are those of `drives`, in turn, each drive's ending with its outcome
+/// line, and each drive's phases in [`PHASES`]' order: no phase after a later one. A phase may
+/// be missing (see [`outcome_lines`]).
+fn assert_phases_in_order(stdout: &str, drives: &[&str]) {
+    let mut drives = drives.iter();
+    let mut drive = drives.next().copied();
+    let mut last = 0;
+    for line in stdout.lines() {
+        if !is_phase(line) {
+            drive = drives.next().copied();
+            last = 0;
+            continue;
+        }
+        let (label, phase) = line.split_once(": ").unwrap();
+        assert_eq!(Some(label), drive, "{stdout}");
+        let at = PHASES.iter().position(|p| *p == phase).unwrap();
+        assert!(at >= last, "{phase} after a later phase: {stdout}");
+        last = at;
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Fake drives and the stand-in restic.
 // ---------------------------------------------------------------------------------------------
@@ -325,6 +346,7 @@ fn run_backs_up_to_the_drive_named_or_every_drive_and_status_shows_it() {
         "{out:?}"
     );
     assert!(out.stdout.starts_with("RED: "), "{out:?}");
+    assert_phases_in_order(&out.stdout, &["RED"]);
 
     let out = d.env.lil(&["backup", "run"]);
     assert_eq!(out.code, 0, "{out:?}");
@@ -337,15 +359,9 @@ fn run_backs_up_to_the_drive_named_or_every_drive_and_status_shows_it() {
         ],
         "{out:?}"
     );
-    // Each phase line names its drive: BLUE's come before BLUE's outcome, RED's after it.
-    let mut drive = "BLUE";
-    for line in out.stdout.lines() {
-        if line.starts_with("Backed up to BLUE") {
-            drive = "RED";
-        } else if is_phase(line) {
-            assert!(line.starts_with(&format!("{drive}: ")), "{out:?}");
-        }
-    }
+    // Each phase line names its drive, BLUE's before BLUE's outcome and RED's after it, and each
+    // drive's phases come in Appendix L's order.
+    assert_phases_in_order(&out.stdout, &["BLUE", "RED"]);
     assert!(out.stdout.starts_with("BLUE: "), "{out:?}");
 
     let out = d.env.lil(&["backup", "status"]);

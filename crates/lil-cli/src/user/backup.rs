@@ -14,7 +14,9 @@
 //! on `job:<id>`; "Getting ready" while it runs with none yet), then "Backed up to <label>:
 //! <size> added.", "Partial backup to <label>: <n> files could not be read:" and the files
 //! (`backup.status`'s `files_unread`, the only paths it prints), or "<label>: <the error's
-//! message>". Ctrl+C asks the core to cancel the job that runs (`job.cancel`), and a second
+//! message>" ("The backup was cancelled." for a cancelled job with none: Appendix L has no word
+//! for it). Ctrl+C asks the core to cancel the job that runs (`job.cancel`; a refusal is said on
+//! stderr, and the job is followed to its end), and a second
 //! Ctrl+C ends `lil` at once. After a cancel, whether the job ended cancelled or kept the backup
 //! of its first pass, no further destination is started, and the exit is 1. Otherwise exit 0
 //! when every destination's outcome is `ok`, 3 when one is partial and none failed, else 1.
@@ -62,6 +64,9 @@ pub const EXIT_PARTIAL: i32 = 3;
 /// `lil backup run` with no core running (Appendix L).
 pub const NO_CORE: &str =
     "No LILITH core is running, and lil backup run starts none. Open LILITH, then run it again.";
+
+/// A cancelled job's line when the core gives no message (Appendix L has no word for it).
+const CANCELLED: &str = "The backup was cancelled.";
 
 /// How long `run` waits for the job's next event before it looks at Ctrl+C again.
 const TICK: Duration = Duration::from_millis(200);
@@ -392,9 +397,13 @@ pub(crate) fn run_backups(
             say(err, &refusal(&started));
             return Ok(EXIT_ERROR_RESULT);
         };
-        // A destination added since the status was read: its run is out, and is followed.
-        let id = destination.unwrap_or_default();
-        let part = follow(core, &job_id, id, id, interrupted, out)?;
+        // A destination added since the status was read: its run is out, and is followed under
+        // its label, read again (the one named, else the first listed; its id when unlisted).
+        let (id, label) = named_or_first(core, destination)?;
+        let part = follow(core, &job_id, &id, &label, interrupted, out, err)?;
+        if interrupted() {
+            return Ok(EXIT_ERROR_RESULT);
+        }
         return Ok(exit_code(&[part], 1));
     }
     let mut parts = Vec::new();
@@ -404,7 +413,7 @@ pub(crate) fn run_backups(
         }
         let started = core.call("backup.run", json!({ "destination": id }))?;
         let part = match job_of(&started) {
-            Some(job_id) => follow(core, &job_id, id, label, interrupted, out)?,
+            Some(job_id) => follow(core, &job_id, id, label, interrupted, out, err)?,
             None => {
                 say(out, &format!("{label}: {}", refusal(&started)));
                 Part::Failed
@@ -416,6 +425,22 @@ pub(crate) fn run_backups(
         return Ok(EXIT_ERROR_RESULT);
     }
     Ok(exit_code(&parts, targets.len()))
+}
+
+/// The id and label of the destination `named`, else of the first one `backup.status` lists;
+/// the id (`named`, else "backup") for both when the status doesn't list it.
+fn named_or_first(core: &dyn Core, named: Option<&str>) -> Result<(String, String), Exit> {
+    let listed = match core.call("backup.status", json!({}))? {
+        Outcome::Ok(output) => output.structured["destinations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|d| named.is_none_or(|n| d["id"] == n))
+            .map(|d| (text(&d["id"]).to_string(), text(&d["label"]).to_string())),
+        _ => None,
+    };
+    let fallback = named.unwrap_or("backup").to_string();
+    Ok(listed.unwrap_or_else(|| (fallback.clone(), fallback)))
 }
 
 /// 0 when all `wanted` destinations were backed up whole, 3 when one is partial and none failed
@@ -452,13 +477,18 @@ fn follow(
     label: &str,
     interrupted: &dyn Fn() -> bool,
     out: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> Result<Part, Exit> {
     let mut cancel_asked = false;
     let mut cancel_on_ctrl_c = |core: &dyn Core| -> Result<(), Exit> {
         if !cancel_asked && interrupted() {
             cancel_asked = true;
-            // It ends cancelled, or, past its first pass, keeps that pass's backup.
-            core.call("job.cancel", json!({ "job_id": job_id }))?;
+            // It ends cancelled, or, past its first pass, keeps that pass's backup. A refused
+            // cancel (the job already ended, say) is said, and the job is followed to its end.
+            let asked = core.call("job.cancel", json!({ "job_id": job_id }))?;
+            if !matches!(asked, Outcome::Ok(_)) {
+                say(err, &refusal(&asked));
+            }
         }
         Ok(())
     };
@@ -546,6 +576,7 @@ fn ended(
     match job["status"].as_str() {
         Some("succeeded") => {}
         Some("cancelled") => {
+            let error = if error.is_empty() { CANCELLED } else { error };
             say(out, &format!("{label}: {error}"));
             return Ok(Part::Cancelled);
         }
@@ -927,6 +958,10 @@ mod tests {
         heard: Cell<usize>,
         /// The pages of `backup.list`, by cursor (`""` for the first).
         pages: RefCell<BTreeMap<String, Outcome<ToolOutput>>>,
+        /// `job.cancel`'s refusal, when it refuses.
+        refuse_cancel: RefCell<Option<Outcome<ToolOutput>>>,
+        /// The status once `backup.run` started a job (a destination added meanwhile).
+        status_after_run: RefCell<Option<Value>>,
     }
 
     struct FakeWatch<'a> {
@@ -965,13 +1000,20 @@ mod tests {
                         .borrow_mut()
                         .insert(id.clone(), script.end.clone());
                     *self.started.borrow_mut() = Some(script);
+                    if let Some(after) = self.status_after_run.borrow_mut().take() {
+                        *self.status.borrow_mut() = after;
+                    }
                     ok(json!({ "job": { "job_id": id, "status": "queued" } }))
                 }
                 "job.wait" => {
                     let id = text(&args["job_id"]);
                     ok(json!({ "job": self.ended.borrow()[id].clone(), "done": true }))
                 }
-                "job.cancel" => ok(json!({})),
+                "job.cancel" => self
+                    .refuse_cancel
+                    .borrow_mut()
+                    .take()
+                    .unwrap_or_else(|| ok(json!({}))),
                 "backup.list" => {
                     let cursor = text(&args["cursor"]).to_string();
                     self.pages
@@ -1081,6 +1123,55 @@ mod tests {
         assert_eq!(code, 1, "{out}");
         assert!(out.ends_with("BLUE: The job was cancelled.\n"), "{out}");
         assert_eq!(fake.started(), ["dst_00000001"]);
+    }
+
+    /// A cancelled job whose error has no message still says it was cancelled.
+    #[test] // spec: OPS-078
+    fn a_cancelled_job_with_no_message_says_so() {
+        let fake = Fake::with(
+            &[("dst_00000001", "BLUE")],
+            vec![unfinished("dst_00000001", "cancelled", "")],
+        );
+        let (code, out, _) = run_with(&fake, None);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.ends_with("BLUE: The backup was cancelled.\n"), "{out}");
+    }
+
+    /// A cancel the core refuses is said on stderr, and the job is followed to its end.
+    #[test] // spec: OPS-078
+    fn a_refused_cancel_is_said() {
+        let fake = Fake::with(
+            &[("dst_00000001", "BLUE")],
+            vec![backed_up("dst_00000001", "ok", 7, 0)],
+        );
+        *fake.refuse_cancel.borrow_mut() = Some(error(
+            &codes::PARAMS_INVALID,
+            "job_id: the job has already ended.",
+        ));
+        fake.interrupt_after.set(Some(3));
+        let (code, out, err) = run_with(&fake, None);
+        assert_eq!(code, 1, "{out}");
+        assert_eq!(err, "job_id: the job has already ended.\n");
+        assert!(out.ends_with("Backed up to BLUE: 7 B added.\n"), "{out}");
+    }
+
+    /// A destination added between the status and the run: its job is followed under its label,
+    /// read again, and a Ctrl+C during it exits 1.
+    #[test] // spec: OPS-078
+    fn a_destination_added_meanwhile_is_followed_under_its_label() {
+        for ctrl_c in [false, true] {
+            let fake = Fake::with(&[], vec![backed_up("dst_00000003", "ok", 1, 0)]);
+            let mut after = fake.status.borrow().clone();
+            after["destinations"] = json!([{ "id": "dst_00000003", "label": "GREEN" }]);
+            *fake.status_after_run.borrow_mut() = Some(after);
+            if ctrl_c {
+                fake.interrupt_after.set(Some(3));
+            }
+            let (code, out, _) = run_with(&fake, None);
+            assert!(out.starts_with("GREEN: Getting ready\n"), "{out}");
+            assert!(out.ends_with("Backed up to GREEN: 1 B added.\n"), "{out}");
+            assert_eq!((code, fake.cancels()), if ctrl_c { (1, 1) } else { (0, 0) });
+        }
     }
 
     /// Ctrl+C asks the core to cancel the job, once; a job that keeps its backup anyway (its
