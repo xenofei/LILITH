@@ -72,6 +72,22 @@ function runPhase(key) {
     }
 }
 
+// The status line's tone (Appendix L "The status line"): `none`, `warning` and `failed`, and no
+// good answer (a read that failed), are warnings. `status` is the last good `backup.status` answer,
+// or null.
+function statusWarns(status) {
+    return !status || status.state === "none" || status.state === "warning" || status.state === "failed"
+}
+
+// The status line when its read failed (Appendix L "The status line"): the error's message, "The
+// core didn't answer." with none, and for a core with no backup tools (`tool.unknown`: it doesn't
+// share `backups.v1`) that it is too old.
+function statusProblem(core, error) {
+    if (error && error.code === "tool.unknown")
+        return "This LILITH core is too old for backups. Update LILITH."
+    return error && error.message ? shown(core, error.message, 400) : "The core didn't answer."
+}
+
 // A whole percent, or "" for none.
 function percent(n) {
     return n === null || n === undefined ? "" : " " + Math.round(n) + "%"

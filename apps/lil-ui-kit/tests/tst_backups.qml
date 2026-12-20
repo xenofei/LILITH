@@ -345,6 +345,23 @@ TestCase {
         }
     }
 
+    // A status read that fails says so, in the warning tone: "The core didn't answer." with no
+    // message, and a core with no backup tools that it is too old (Appendix L "The status line").
+    function test_a_status_read_that_fails_is_said() { // spec: APP-133, APP-134
+        for (const [error, line] of [
+                 [Shapes.refusal("core.unreachable", ""), "The core didn't answer."],
+                 [Shapes.refusal("tool.unknown", "There is no tool called \"backup.status\"."),
+                  "This LILITH core is too old for backups. Update LILITH."]]) {
+            // A new core numbers its calls from the start again.
+            answered = {}
+            const core = makeCore()
+            const panel = makeHost(core).panel
+            answer(core, isTool("backup.status"), error)
+            tryCompare(panel.statusText, "text", line, 5000)
+            verify(Qt.colorEqual(panel.statusText.color, Theme.warning), line)
+        }
+    }
+
     function test_a_destinations_lines() { // spec: OPS-084, OPS-085, APP-133
         const old = "2025-03-02T08:00:00Z"
         const second = "The second pass was cancelled; the backup from the first pass is kept."

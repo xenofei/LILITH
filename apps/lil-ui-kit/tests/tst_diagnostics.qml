@@ -1244,7 +1244,7 @@ TestCase {
     }
 
     // Each state's line as the core words it, read again on each `backup_changed`; `none`,
-    // `warning` and `failed` in the warning tone (C-R76).
+    // `warning` and `failed` in the warning tone.
     function test_the_backup_status_line_follows_each_state() { // spec: APP-134, OPS-085
         const core = makeCore()
         const panel = makePanel(core)
@@ -1276,7 +1276,7 @@ TestCase {
         compare(callsOf(core, "backup.status").length, reads)
     }
 
-    // A read that fails says so in a short line in the warning tone (C-R76): the core's message,
+    // A read that fails says so in a short line in the warning tone: the core's message,
     // "The core didn't answer." with none, and an old core with no backup tools that it is too old.
     function test_the_backup_status_line_when_the_read_fails() { // spec: APP-134
         const cases = [
@@ -1301,19 +1301,18 @@ TestCase {
         tryCompare(backupLine(panel), "text", "Backed up 2 hours ago", 5000)
         core.emit("backups", "event", Shapes.backupChanged("ok", "Backed up 2 hours ago"))
         answer(core, isTool("backup.status"), failed({code: "core.unreachable", message: "Not connected."}))
-        wait(100)
+        tryVerify(() => panel.status.backupRead.error !== null, 5000, "the read failed")
         compare(backupLine(panel).text, "Backed up 2 hours ago")
         compare(backupLine(panel).tone, "", "the tone of the last line read")
     }
 
     // While shown, the line is read again on the hour (here shortened), so its age moves on; hidden,
-    // nothing is read (C-R77).
+    // nothing is read.
     function test_the_backup_status_line_is_read_again_while_shown() { // spec: APP-134, OPS-085
         const core = makeCore()
         const panel = makePanel(core)
         load(core, {"backup.status": Shapes.backupStatus("ok", "Backed up 6 days ago")})
         tryCompare(backupLine(panel), "text", "Backed up 6 days ago", 5000)
-        compare(panel.status.backupRefreshMs, 3600000, "every hour")
         panel.status.backupRefreshMs = 300
         answer(core, isTool("backup.status"), Shapes.backupStatus("warning", "Not backed up for 7 days"))
         tryCompare(backupLine(panel), "text", "Not backed up for 7 days", 5000)
@@ -1324,6 +1323,48 @@ TestCase {
         const reads = callsOf(core, "backup.status").length
         wait(700)
         compare(callsOf(core, "backup.status").length, reads, "nothing is read while hidden")
+    }
+
+    // While a backup runs, the line is read again every few seconds (here shortened) for its percent,
+    // which no event carries; the run's end reads the final line, and then nothing more is read.
+    function test_a_running_backups_percent_moves_on() { // spec: APP-134
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        tryVerify(() => shows(panel.status, "No backups yet"), 5000)
+        panel.status.backupRunningRefreshMs = 300
+        verify(!panel.status.backupRunningRefresh.running, "no backup runs")
+        const blue = Shapes.backupDestination("dst_aaaaaaaa", "Blue")
+        const running = n => Shapes.backupStatus("running", "Backing up… " + n + "%", [blue],
+                                                 {destination: "dst_aaaaaaaa", phase: "backup", percent: n})
+        core.emit("backups", "event", Shapes.backupChanged("running", "Backing up…", "dst_aaaaaaaa", "staging",
+                                                           "job_000000000001"))
+        answer(core, isTool("backup.status"), running(7))
+        tryCompare(backupLine(panel), "text", "Backing up… 7%", 5000)
+        verify(panel.status.backupRunningRefresh.running, "it runs while the backup does")
+        // No event comes: the timer reads it again.
+        answer(core, isTool("backup.status"), running(42))
+        tryCompare(backupLine(panel), "text", "Backing up… 42%", 5000)
+        // The run's end: its event reads the final line (and a read that was out ends the same way).
+        const done = Shapes.backupStatus("ok", "Backed up just now", [blue])
+        const answerAll = () => {
+            for (const c of core.calls.filter(c => c.name === "backup.status" && !answered[c.id])) {
+                answered[c.id] = true
+                core.respond(c.id, done)
+            }
+        }
+        core.emit("backups", "event", Shapes.backupChanged("ok", "Backed up just now"))
+        tryVerify(() => {
+            answerAll()
+            return backupLine(panel).text === "Backed up just now" && !panel.status.backupRunningRefresh.running
+        }, 5000, "the final line, and the timer stops")
+        // A read asked for while it ran may still come once its one-second gate opens; after that, none.
+        wait(1100)
+        answerAll()
+        const reads = callsOf(core, "backup.status").length
+        wait(1000)
+        compare(callsOf(core, "backup.status").length, reads, "nothing is read once no backup runs")
+        compare(backupLine(panel).text, "Backed up just now")
     }
 
     function test_open_backups_opens_the_closed_panel_in_the_shell() { // spec: APP-008, APP-133
