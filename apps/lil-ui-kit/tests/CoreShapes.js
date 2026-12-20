@@ -394,6 +394,19 @@ function desktopSettings(over) {
                           notification_path: {toasts: "ready", shortcut: "ok", handlers: "ok"}}, over || {})
 }
 
+// lil_core::diagnostics::Health: what `diagnostics.health` answers (and a `diagnostics` `health`
+// event's fields), on the file and with nothing wrong, with `over` merged in.
+function diagnosticsHealth(over) {
+    const beat = (id, interval) => ({id: id, last_run: "2026-12-20T10:00:00.000Z", interval_s: interval, late: false})
+    return Object.assign({dropped: {client_queue_full: 0, payload_too_large: 0, store_queue_full: 0},
+                          unknown_kinds: 0, store_write_failures: 0,
+                          store_bytes: 12300000, store_cap: 100000000,
+                          pinned_bytes: 1500000, pinned_cap: 50000000,
+                          heartbeats: [beat("disk_filling", 60), beat("git_floor", 21600),
+                                       beat("ui:image/frozen_interface", 600)],
+                          clock_jumps: 0, store: "ok"}, over || {})
+}
+
 // The `desktop` topic's `{kind: "settings", settings}` (lil_core::desktop).
 function settingsChanged(settings) {
     return {kind: "settings", settings: settings}

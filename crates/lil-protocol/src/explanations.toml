@@ -406,9 +406,9 @@ matters = "Findings and their details from now on are lost when the core exits."
 todo = "Save a bundle from the Diagnostics panel to keep them. If the disk is full, free space on it, then choose Restart the core."
 
 ["diagnostics.heartbeat_missed"]
-happened = "One of the detectors or diagnostics checks has been silent for twice its usual interval."
+happened = "One of the detectors or diagnostics checks, in the core or in an app, has been silent for twice its usual interval."
 matters = "Problems it watches for may go unnoticed meanwhile. This is a fault in the suite, not in your setup."
-todo = "Choose Restart the core if it continues, which ends the work it was doing; the finding keeps the details needed to fix the fault."
+todo = "Choose Restart the core if it is in the core, which ends the work it was doing. Close and reopen the app if it is in an app. Save a shareable bundle from the Diagnostics panel if it comes back, so the fault can be fixed."
 
 ["diagnostics.finding_unknown"]
 happened = "Diagnostics doesn't have the finding, fix, diagnostics check or bundle preview that was asked for."

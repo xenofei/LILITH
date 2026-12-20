@@ -519,6 +519,35 @@ async fn a_fix_that_cant_be_undone_asks_first() {
     assert!(refused.message.contains("can't be undone"), "{refused:?}");
 }
 
+/// A late heartbeat at an app's place (`process:lil-<app>`) offers no fix: restarting the core
+/// can't restart the app's detector and would end the core's work, so `restart_core` is no fix
+/// of it there; at the core's place it is, and asks first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-112, QA-117
+async fn a_late_app_heartbeat_offers_no_core_restart() {
+    let fx = fixture(false);
+    let at_app = fx.open(
+        &codes::DIAGNOSTICS_HEARTBEAT_MISSED,
+        &Place::new(Component::Process, "lil-image"),
+    );
+    let refused = fx.fix(&app(), &at_app, "restart_core").await.unwrap_err();
+    assert_eq!(refused.code, "params.invalid", "{refused:?}");
+    assert!(refused.message.ends_with("its fixes: none"), "{refused:?}");
+    assert_eq!(fx.did.asked_cost.load(Ordering::SeqCst), 0);
+    assert!(
+        fx.confirm
+            .list(ListState::Pending, 50)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let at_core = fx.open(
+        &codes::DIAGNOSTICS_HEARTBEAT_MISSED,
+        &Place::new(Component::Process, "lil-core"),
+    );
+    fx.asked(&app(), &at_core, "restart_core").await;
+}
+
 /// QA-114: a fix button that changed something claims the finding (`verifying`); its check
 /// passing again verifies it, the claim kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-114

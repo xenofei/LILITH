@@ -45,8 +45,15 @@ const BUNDLE_DESCRIPTION: &str = "Writes a diagnostics bundle, one zip in the su
 const HEALTH_DESCRIPTION: &str = "Returns Diagnostics' own health: how many events the core \
     dropped since it started, by reason (client_queue_full: a subscriber's event queue was full; \
     payload_too_large: an event too large to send; store_queue_full: an event the diagnostics \
-    store's queue didn't take), and how many events it published of a kind the event registry \
-    doesn't declare.";
+    store's queue didn't take); how many events it published of a kind the event registry \
+    doesn't declare; how many of the diagnostics store's writes didn't reach its file this run; \
+    the store's size and its cap, and its pinned evidence (the open and recently fixed findings') \
+    and that cap, in bytes; whether the store is on its file (ok) or keeps this run in memory \
+    (memory_only); each detector's and diagnostics check's heartbeat, then each app detector's \
+    (<caller>/<name>), with its last run (RFC 3339 UTC, or null), its interval in seconds and \
+    whether it is late (no run for twice its interval, as the last watch judged it, which \
+    raises diagnostics.heartbeat_missed); and how many clock jumps (the wall clock and the \
+    monotonic clock moving more than 2 s apart) it saw.";
 
 const FINDINGS_DESCRIPTION: &str = "Lists Diagnostics' findings, one per problem (an error \
     code) at one place (`<component>:<subject>`, such as engine:comfyui): those that need you \
@@ -109,8 +116,9 @@ const CHECK_RUN_DESCRIPTION: &str = "Runs one diagnostics check by its id now an
     check:<id>, as does an info of a check whose code doesn't need you; a pass verifies the \
     check's open finding. The finding it opened or verified is returned with it.";
 
-const FIX_DESCRIPTION: &str = "Runs one of a finding's fixes (its code's fixes, the first \
-    being the default button): `finding` is its id (F- and 6 hex digits), `fix` a fix id such as \
+const FIX_DESCRIPTION: &str = "Runs one of a finding's fixes (its code's fixes that its place \
+    allows, the first being the default button; a late heartbeat at an app's place has none): \
+    `finding` is its id (F- and 6 hex digits), `fix` a fix id such as \
     run_check_again, show_job or restart_core. A fix that changes nothing runs at once. A fix \
     that deletes, can't be undone, installs something or touches the agents' rules asks you \
     first: the answer is then {pending_confirmation}, and the fix runs once you approve it in the \
@@ -415,14 +423,25 @@ pub fn register_diagnostics_tools(reg: &mut Registry, diagnostics: &Arc<Diagnost
         HEALTH_DESCRIPTION,
         EffectClass::Read,
         DIAGNOSTICS_MODULE,
-        move |_ctx, _args: NoArgs| {
+        move |ctx, _args: NoArgs| {
             let d = d.clone();
             Box::pin(async move {
-                let health = d.health();
+                // It reads the store's size: off the runtime's workers.
+                let health = tokio::task::spawn_blocking(move || d.health())
+                    .await
+                    .map_err(|e| {
+                        ErrorBody::new(
+                            &codes::CORE_BUG,
+                            format!("diagnostics.health stopped: {e}. This is a bug in LILITH."),
+                            ctx.trace_id.clone(),
+                        )
+                    })?;
                 let dropped: u64 = health.dropped.values().sum();
+                let late = health.heartbeats.iter().filter(|h| h.late).count();
                 let summary = format!(
-                    "{dropped} event(s) dropped, {} of an unknown kind",
-                    health.unknown_kinds
+                    "{dropped} event(s) dropped, {} of an unknown kind, {} failed store \
+                     write(s), {late} late heartbeat(s)",
+                    health.unknown_kinds, health.store_write_failures
                 );
                 Ok((health, summary))
             })

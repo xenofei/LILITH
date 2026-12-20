@@ -28,11 +28,14 @@
 //!   - an **unread** subject, one the run couldn't read (or whose read settles nothing), changes
 //!     nothing: a fault the last run saw goes on, so its next fault is no new occurrence.
 //! - **The heartbeat** (QA-117): each run writes the detector's (`heartbeats`: its id, its last
-//!   run and its interval), kept across restarts, which Diagnostics' own health reads.
+//!   run and its interval), kept across restarts, which Diagnostics' own health reads; once the
+//!   detectors run by themselves, one with no run for twice its interval is late
+//!   ([`super::health`]).
 //! - **By themselves** ([`run_by_themselves`]): every detector at the core's start, then every
 //!   [`DETECTOR_INTERVAL`] (a test channel's `LIL_TEST_DETECTORS_EVERY_MS`), each in turn. A
 //!   run starts no call and holds no blocker, so the detectors never keep the core running
-//!   (ARCH-020).
+//!   (ARCH-020). Without them (a test channel without `LIL_TEST_DETECTORS_EVERY_MS`) no
+//!   detector's heartbeat is watched.
 
 mod disk;
 mod engine;
@@ -346,6 +349,7 @@ impl Diagnostics {
         let seen = (detector.run)(self).await;
         self.judge(detector, seen);
         lock(&self.detectors.last).insert(detector.id.to_string(), at_ms);
+        self.detector_ran(detector.id);
         self.store.write(vec![Row::Heartbeat(HeartbeatRow {
             id: detector.id.to_string(),
             last_run_ms: at_ms,
@@ -397,18 +401,21 @@ impl Diagnostics {
     }
 
     /// Whether the open finding of `code` at `place` carries a claim.
-    fn claimed_at(&self, code: &CodeSpec, place: &Place) -> bool {
+    pub(super) fn claimed_at(&self, code: &CodeSpec, place: &Place) -> bool {
         lock(&self.claimed).contains_key(&claimed_entry(code.code, place.as_str()))
     }
 }
 
 /// Runs the detectors by themselves (module docs) until `stop`: every one now, then every
-/// `every`.
+/// `every`. From now their heartbeats are watched ([`Diagnostics::watch_detectors`]).
 pub async fn run_by_themselves(
     diagnostics: Weak<Diagnostics>,
     every: Duration,
     stop: CancellationToken,
 ) {
+    if let Some(d) = diagnostics.upgrade() {
+        d.watch_detectors();
+    }
     loop {
         let Some(d) = diagnostics.upgrade() else {
             return;

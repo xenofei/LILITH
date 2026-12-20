@@ -24,7 +24,10 @@
 //!   check that needs the engine while it is stopped) does neither. Each run publishes one
 //!   `check_ran {check, state, finding?}` on the `diagnostics` topic; a run that isn't
 //!   `skipped` writes the check's heartbeat (`heartbeats`: its last counted run, kept across
-//!   restarts). The span ends when the run does, also when a drain drops it mid-run.
+//!   restarts). The span ends when the run does, also when a drain drops it mid-run. Once the
+//!   checks run by themselves, one not tried (`skipped` counts as tried) for twice its interval
+//!   of quiet time (quiet for [`IDLE_AFTER`] with an app connected) is late
+//!   ([`super::health`]).
 //! - **`workspace.doctor`'s results** (and so `lil doctor`'s): each check it reports that
 //!   passes verifies that check's open finding, through `tools`' [`DoctorResults`] slot; it
 //!   opens none.
@@ -323,6 +326,15 @@ pub struct CheckRan {
     pub finding: Option<Finding>,
 }
 
+/// A check's heartbeat, as Diagnostics' own health reads it ([`super::health`]).
+pub(super) struct CheckBeat {
+    pub(super) id: &'static str,
+    pub(super) runs: Runs,
+    pub(super) interval: Duration,
+    /// Its last run that wasn't `skipped` (Unix ms), also by an earlier core.
+    pub(super) last_run_ms: Option<i64>,
+}
+
 /// The checks' state inside [`Diagnostics`].
 pub(super) struct CheckBook {
     pub(super) set: std::sync::OnceLock<Checks>,
@@ -421,6 +433,23 @@ impl Diagnostics {
             .collect()
     }
 
+    /// Each check set, with its heartbeat; none before the checks are set.
+    pub(super) fn check_beats(&self) -> Vec<CheckBeat> {
+        let Some(set) = self.checks.set.get() else {
+            return Vec::new();
+        };
+        let last = lock(&self.checks.last);
+        set.list
+            .iter()
+            .map(|c| CheckBeat {
+                id: c.id,
+                runs: c.runs,
+                interval: c.interval,
+                last_run_ms: last.get(c.id).and_then(|r| r.counted_ms),
+            })
+            .collect()
+    }
+
     /// An app said hello: the start checks that are due run (module docs).
     pub fn app_started(&self) {
         self.checks.app_started.notify_one();
@@ -506,6 +535,7 @@ impl Diagnostics {
                 },
             );
         }
+        self.check_tried(check.id);
         if counted {
             self.store.write(vec![Row::Heartbeat(HeartbeatRow {
                 id: check.id.to_string(),
@@ -886,7 +916,8 @@ pub type Quiet = Arc<dyn Fn() -> Option<Duration> + Send + Sync>;
 
 /// Runs the checks by themselves (module docs) until `stop`: the due start checks now and at
 /// each app's hello, and every `every` while `quiet` says [`IDLE_AFTER`] or longer, the due
-/// start and idle checks, looking at `quiet` again before each.
+/// start and idle checks, looking at `quiet` again before each. From now their heartbeats are
+/// watched ([`Diagnostics::watch_checks`]).
 pub async fn run_by_themselves(
     diagnostics: Weak<Diagnostics>,
     quiet: Quiet,
@@ -895,6 +926,9 @@ pub async fn run_by_themselves(
 ) {
     const START: &[Runs] = &[Runs::Start];
     const IDLE: &[Runs] = &[Runs::Start, Runs::Idle];
+    if let Some(d) = diagnostics.upgrade() {
+        d.watch_checks(quiet.clone());
+    }
     let is_idle = || quiet().is_some_and(|q| q >= IDLE_AFTER);
     let mut runs = START;
     loop {

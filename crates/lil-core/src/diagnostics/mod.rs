@@ -82,10 +82,12 @@
 //!   when you hand it on.
 //! - **Versions**: the apps whose `core/hello` this core answered, by app, with the
 //!   `build_id` each gave (a [`ConnObserver`]).
-//! - **Its own health** (QA-117; Appendix M "Diagnostics watches itself"): the events the bus
-//!   dropped, by reason, and those of a kind the event registry doesn't declare
-//!   ([`Diagnostics::health`]). The test kit reads it at the end of every core test (build
-//!   check 5). The rest of Appendix M's health comes with plan DF Task 18.
+//! - **Its own health** ([`health`], QA-117; Appendix M "Diagnostics watches itself"): the
+//!   events the bus dropped, by reason, and those of a kind the event registry doesn't declare,
+//!   the store's failed writes, size and state, each detector's and check's heartbeat and
+//!   whether it is late (a late one raises `diagnostics.heartbeat_missed`), and the clock jumps,
+//!   each a marker in the event log ([`Diagnostics::health`], [`Diagnostics::watch_itself`]).
+//!   The test kit reads it at the end of every core test (build check 5).
 //!
 //! The server builds it with the telemetry and the engines' slot, registers its tools, sets
 //! it as the dispatcher's error sink and adds it to the router's observers. No other module
@@ -97,6 +99,7 @@ pub mod detectors;
 pub mod envrecord;
 pub mod findings;
 pub mod fixes;
+pub mod health;
 pub mod known;
 pub mod notify;
 pub mod place;
@@ -129,8 +132,9 @@ pub use findings::{
 };
 use findings::{Effects, Findings, Kept, claimed_entry};
 pub use fixes::{
-    CoreRestart, Fix, FixAnswer, FixResult, FixRun, FixWork, Fixes, NotBuilt, Ran, Undo,
+    CoreRestart, Fix, FixAnswer, FixResult, FixRun, FixWork, Fixes, NotBuilt, Ran, Undo, fixes_at,
 };
+pub use health::{CLOCK_JUMP, Health, Heartbeat, LATE_AFTER, StoreState, watch_by_itself};
 pub use notify::{DiagnosticsToast, PostToast};
 pub use place::{Component, Place};
 use recent::STORED_MESSAGE_CHARS;
@@ -166,18 +170,6 @@ pub const SNOOZE_RECHECK: Duration = Duration::from_secs(60);
 /// The most bytes of an occurrence's data kept (as JSON, redacted); larger data is kept as
 /// `{cut: true, bytes}`.
 pub const MAX_DATA_BYTES: usize = 8 * 1024;
-
-/// Diagnostics' own health (QA-117), as `diagnostics.health` returns it: the fields plan DF
-/// Task 6 fills. Appendix M's other fields (the store, the heartbeats, the clock jumps) come
-/// with Task 18.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct Health {
-    /// The events the core dropped since it started, by reason: `client_queue_full`,
-    /// `payload_too_large` and `store_queue_full`, each listed.
-    pub dropped: BTreeMap<String, u64>,
-    /// The events the core published of a kind the event registry doesn't declare.
-    pub unknown_kinds: u64,
-}
 
 /// The event log's history (`diagnostics.events`; module docs).
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
@@ -245,6 +237,9 @@ pub struct Diagnostics {
     /// The findings that may notify, in order, until the notifications' task takes them
     /// ([`notify`]).
     toasts: notify::Toasts,
+    /// Its watch of itself: the heartbeats' lateness, the apps connected, the clock jumps
+    /// ([`health`]).
+    watch: health::Watch,
 }
 
 impl Drop for Diagnostics {
@@ -344,6 +339,7 @@ impl Diagnostics {
         let detectors = detectors::DetectorBook::new(heartbeats.clone());
         let checks = checks::CheckBook::new(heartbeats);
         let fixes = fixes::FixBook::new(store.fix_runs());
+        let watch = health::Watch::new(&*clock);
         let diagnostics = Arc::new(Diagnostics {
             env,
             clock,
@@ -360,6 +356,7 @@ impl Diagnostics {
             fixes,
             envs: envrecord::EnvBook::default(),
             toasts: notify::Toasts::default(),
+            watch,
         });
         {
             let weak = Arc::downgrade(&diagnostics);
@@ -699,18 +696,6 @@ impl Diagnostics {
     pub(crate) fn apps(&self) -> BTreeMap<String, String> {
         lock(&self.apps).clone()
     }
-
-    /// Diagnostics' own health now (module docs).
-    pub fn health(&self) -> Health {
-        let dropped = self.events.dropped().by_reason();
-        Health {
-            dropped: dropped
-                .into_iter()
-                .map(|(reason, n)| (reason.to_string(), n))
-                .collect(),
-            unknown_kinds: self.events.unknown_count(),
-        }
-    }
 }
 
 /// A job's run kind (`job:<kind>`, [`envrecord`]).
@@ -848,14 +833,18 @@ impl Diagnostics {
 }
 
 impl ConnObserver for Diagnostics {
-    fn said_hello(&self, _conn_id: u64, session: &Session, build_id: &str) {
+    fn said_hello(&self, conn_id: u64, session: &Session, build_id: &str) {
         if let CallerKind::Ui(app) = &session.caller {
             lock(&self.apps).insert(app.clone(), build_id.to_string());
+            self.app_connected(conn_id, session.caller.to_string());
             self.app_started();
         }
     }
 
-    fn closed(&self, _conn_id: u64) {}
+    /// An app's connection ends: its heartbeats are no longer watched ([`health`]).
+    fn closed(&self, conn_id: u64) {
+        self.connection_closed(conn_id);
+    }
 }
 
 /// `text`, the redacted `data`, as an occurrence row keeps it: whole, or past

@@ -1424,6 +1424,13 @@ async fn start_serving(
                 lifecycle.drain_token(),
             ),
         ));
+        // Diagnostics watches itself (QA-117): the heartbeats' lateness, the clock jumps and
+        // its health's changes, as often as the detectors run.
+        helpers.push(tokio::spawn(crate::diagnostics::watch_by_itself(
+            Arc::downgrade(&diagnostics),
+            every,
+            lifecycle.drain_token(),
+        )));
     }
     if let Some(pid) = cfg.test_parent_pid.filter(|_| cfg.test_tools) {
         helpers.push(tokio::spawn(watch_test_parent(

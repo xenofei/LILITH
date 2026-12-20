@@ -322,6 +322,8 @@ const EVER_DECLARED: &[(&str, &str)] = &[
     ("diagnostics", "finding_changed"),
     ("diagnostics", "check_ran"),
     ("diagnostics", "fix_ran"),
+    ("diagnostics", "clock_jump"),
+    ("diagnostics", "health"),
     ("test:*", ANY_KIND),
 ];
 

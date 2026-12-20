@@ -793,6 +793,28 @@ impl Store {
             .map_or(0, |b| u64::try_from(b).unwrap_or(0))
     }
 
+    /// The pinned evidence committed as of `now` (module docs), in bytes as [`PINNED_CAP`]
+    /// counts them; 0 when it can't be read.
+    pub fn pinned_bytes(&self, now: SystemTime) -> u64 {
+        let fixed = ms(now).saturating_sub(ms_of(PINNED_AFTER_FIX));
+        let guard = self.shared.reads();
+        guard
+            .as_ref()
+            .and_then(|c| {
+                c.query_row(
+                    &format!(
+                        "SELECT COALESCE(SUM({OCCURRENCE_BYTES}), 0) FROM occurrences \
+                         WHERE finding IN ({})",
+                        pinned(1)
+                    ),
+                    [fixed],
+                    |r| r.get::<_, i64>(0),
+                )
+                .ok()
+            })
+            .map_or(0, |b| u64::try_from(b).unwrap_or(0))
+    }
+
     /// Whether the store keeps this run's rows in memory only (module docs).
     pub fn is_memory_only(&self) -> bool {
         self.shared.memory_only.load(Ordering::SeqCst)

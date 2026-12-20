@@ -3,11 +3,12 @@
 //!
 //! - **The registry** ([`Fixes`]): one [`Fix`] `{id, label, asks, undo, run}` for each
 //!   [`FixId`], in Appendix M's order. A code's diagnostics metadata (`codes_meta`) lists its
-//!   fixes, the first being the default button; `diagnostics.fix {finding, fix}` runs one of
-//!   the finding's own. What a fix does is its [`FixWork`]. A fix whose work is another plan
-//!   task's (`remove_stale_lock`, plan DF Task 28) is registered with [`NotBuilt`]: it refuses
-//!   with `diagnostics.fix_failed`, saying so, before anything is asked or changed. That task
-//!   replaces its work in [`registry`].
+//!   fixes, the first being the default button, and a finding's own are those its place allows
+//!   ([`fixes_at`]: a late heartbeat at an app's place has none); `diagnostics.fix {finding,
+//!   fix}` runs one of the finding's own. What a fix does is its [`FixWork`]. A fix whose work
+//!   is another plan task's (`remove_stale_lock`, plan DF Task 28) is registered with
+//!   [`NotBuilt`]: it refuses with `diagnostics.fix_failed`, saying so, before anything is
+//!   asked or changed. That task replaces its work in [`registry`].
 //! - **The orphans** (CORE-038, PDF-R19; Appendix M "Orphans"): `orphan_put_back` and
 //!   `orphan_trash` act on the orphans the finding's workspace lists now, through
 //!   `tools::OrphanWork`, the same functions `orphan.put_back` and `orphan.trash` run. Put-back
@@ -82,6 +83,18 @@ use crate::telemetry::{format_ts, parse_ts};
 use crate::tools::{
     DoctorOffer, OrphanFix, OrphanFixRuns, OrphanRun, OrphanWork, offers_allowed, recovery_undo,
 };
+
+/// The fixes of a finding of `code` at `place`: its code's (`codes_meta`), except that a late
+/// heartbeat (`diagnostics.heartbeat_missed`) at an app's place (`process:lil-<app>`) has none.
+/// Restarting the core can't restart an app's detector and ends the core's work, and no fix
+/// restarts an app, so its page's steps say what to do (Appendix M "The finding").
+pub fn fixes_at(code: &str, place: &str) -> &'static [FixId] {
+    let core = Place::new(Component::Process, super::STORE_PROCESS);
+    if code == codes::DIAGNOSTICS_HEARTBEAT_MISSED.code && place != core.as_str() {
+        return &[];
+    }
+    codes_meta::meta(code).map_or(&[][..], |m| m.fixes)
+}
 
 /// The finding ids this build's commits claim, as `build.rs` records them (`LIL_FIX_CLAIMS`:
 /// `F-<id>@<unix seconds>@<commits>`, the committer time of the newest commit naming it and the
@@ -802,7 +815,7 @@ impl Diagnostics {
                 "This core runs no fixes; nothing was changed.".to_string(),
             )
         })?;
-        let its = codes_meta::meta(&found.code).map_or(&[][..], |m| m.fixes);
+        let its = fixes_at(&found.code, &found.place);
         let Some(chosen) = fixes.get(fix).filter(|f| its.contains(&f.id)) else {
             let names: Vec<&str> = its.iter().map(|f| f.id()).collect();
             return Err(error(
