@@ -41,10 +41,14 @@
 //!   deletes in `lil-core` (CORE-110), with stale temps and settled backups, empty staging
 //!   handles, a failed seal's own copies and the index rebuild. `fsops::remove_dir_all` clears
 //!   the read-only attribute first, so a sealed payload is purged too. An entry's `payload`
-//!   goes first, retried while a file in it is held (`Store::fs_retry`), and its
-//!   `restore.json` only once the payload is gone: the record is the entry's commit marker, so a
-//!   purge stopped part-way leaves an entry that is still listed, and the next pass purges the
-//!   rest. An entry whose record can't be read, or is a cloud-only placeholder (never
+//!   is first renamed to `payload.purging` in one step, retried while a file in it is held
+//!   (`Store::fs_retry_move`); until it is, the entry stays whole and restorable. From then on
+//!   the entry is being purged: not listed, not restorable (so no restore brings back part of
+//!   it), and finished by the next pass if this one stops. The renamed folder goes, then any
+//!   stray file in the entry folder, and `restore.json` last, only once the rest is gone: the
+//!   record is the entry's commit marker, so a purge stopped part-way leaves an entry that the
+//!   next pass still finds. A folder an older purge left with neither record nor payload is
+//!   removed once its day is 30 days past. An entry whose record can't be read, or is a cloud-only placeholder (never
 //!   downloaded), is kept;
 //! - moves the folders of `rejected` runs to the trash 90 days after their version's sign-off
 //!   date, unless `pinned` (CORE-032), and records `trashed_utc` on the run with
@@ -98,6 +102,10 @@ pub type RestoreRewrite = std::sync::Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, String
 /// The record beside each entry's payload.
 pub(super) const RECORD: &str = "restore.json";
 pub(super) const PAYLOAD: &str = "payload";
+/// The name a purge renames an entry's `payload` folder to before it deletes it: an entry
+/// holding it is being purged, so it is neither listed nor restorable, and the next pass
+/// finishes it.
+pub(super) const PURGING: &str = "payload.purging";
 pub(super) const DAY: i64 = 86_400;
 
 /// A trash entry's `restore.json` (Appendix E "Workspace areas").
@@ -163,6 +171,9 @@ pub(super) struct Entry {
     pub(super) dir: PathBuf,
     pub(super) day: PathBuf,
     pub(super) record: TrashRecord,
+    /// Its payload was renamed to [`PURGING`]: a purge began and stopped before the end. It
+    /// isn't listed or restorable; the next maintenance pass finishes it.
+    pub(super) purging: bool,
 }
 
 /// Unix seconds of a `YYYY-MM-DD` date (the first ten characters of `s`), at 00:00 UTC.
@@ -298,6 +309,7 @@ pub(super) fn entries(
                 Some(record) => {
                     diagnostics.passed(&codes::STORE_FILE_UNUSABLE, Op::of("trash.read_record"));
                     found.push(Entry {
+                        purging: lil_platform::fs::attributes(&entry.path.join(PURGING)).is_ok(),
                         dir: entry.path,
                         day: day.path.clone(),
                         record,
@@ -516,25 +528,34 @@ pub(super) fn purge_entry(
     finish_purge(root, probe, dir, day)
 }
 
-/// A purge's first step: the entry's `payload` folder (one already gone is fine). A file held
-/// in it fails the step part-way; the record stays, so the entry is still listed and the next
-/// pass purges what is left.
+/// A purge's first step: the entry's `payload` folder is renamed to [`PURGING`] in one step,
+/// then that folder is deleted (either already gone is fine). A file held in the payload makes
+/// the rename fail, and the entry stays whole: listed and restorable. Once renamed, the entry
+/// is being purged: no longer listed or restorable, so a restore can never bring back part of
+/// it, and a delete that stops part-way is finished by the next pass. The record stays either
+/// way.
 ///
 /// The trash path is checked for links again right before the delete (`.trash`, the day, the
-/// entry folder and its `payload`), so a link made since the entries were listed is never
-/// followed.
+/// entry folder, its `payload` and the renamed folder), so a link made since the entries were
+/// listed is never followed.
 pub(super) fn purge_payload(
     root: &Path,
     probe: &dyn Probe,
     dir: &Path,
     day: &Path,
 ) -> io::Result<()> {
-    let payload = dir.join(PAYLOAD);
+    let (payload, purging) = (dir.join(PAYLOAD), dir.join(PURGING));
     refuse_linked_trash(root, probe)?;
     refuse_link_at(day, probe)?;
     refuse_link_at(dir, probe)?;
     refuse_link_at(&payload, probe)?;
-    match fsops::remove_dir_all(&payload) {
+    refuse_link_at(&purging, probe)?;
+    match lil_platform::fs::attributes(&payload) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        Ok(_) => fsops::move_new(&payload, &purging)?,
+    }
+    match fsops::remove_dir_all(&purging) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         done => done,
     }
@@ -556,14 +577,16 @@ pub(super) fn finish_purge(
     refuse_linked_trash(root, probe)?;
     refuse_link_at(day, probe)?;
     refuse_link_at(dir, probe)?;
-    match lil_platform::fs::attributes(&dir.join(PAYLOAD)) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-        Ok(_) => {
-            return Err(io::Error::other(format!(
-                "the payload of {} is still there, so its {RECORD} stays",
-                dir.display()
-            )));
+    for payload in [PAYLOAD, PURGING] {
+        match lil_platform::fs::attributes(&dir.join(payload)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(_) => {
+                return Err(io::Error::other(format!(
+                    "the payload of {} is still there, so its {RECORD} stays",
+                    dir.display()
+                )));
+            }
         }
     }
     for left in list(dir)? {
@@ -667,7 +690,8 @@ pub(super) fn clear_husks(
             if !is_entry_id(&entry.name) || !husk(&entry.path) {
                 continue;
             }
-            let cleared = finish_purge(root, probe, &entry.path, &day.path);
+            let cleared = purge_payload(root, probe, &entry.path, &day.path)
+                .and_then(|()| finish_purge(root, probe, &entry.path, &day.path));
             if cleared.is_ok() {
                 tracing::info!(entry = %entry.name, "a trash entry left without its record removed");
             }
@@ -1291,7 +1315,8 @@ impl Store {
     }
 
     /// The trash entries, oldest first. Entries whose record can't be read aren't listed (and
-    /// are never purged).
+    /// are never purged), nor are entries being purged (module docs), which can't be restored
+    /// either (`trash.unknown`).
     ///
     /// # Errors
     /// `store.io` when the trash can't be listed.
@@ -1302,7 +1327,11 @@ impl Store {
         let found = blocking(move || entries(&root, probe.as_ref(), &sink))
             .await
             .map_err(|e| StoreError::io(&WsPath::from_disk(TRASH_DIR.to_string()), &e))?;
-        Ok(found.into_iter().map(|e| e.record).collect())
+        Ok(found
+            .into_iter()
+            .filter(|e| !e.purging)
+            .map(|e| e.record)
+            .collect())
     }
 
     /// A rewritten restore's write (module docs): the claimed payload `claimed` read, rewritten
@@ -1362,6 +1391,7 @@ impl Store {
             .map_err(|e| StoreError::io(&WsPath::from_disk(TRASH_DIR.to_string()), &e))?;
         found
             .into_iter()
+            .filter(|e| !e.purging)
             .find(|e| {
                 e.dir
                     .file_name()
@@ -1716,7 +1746,7 @@ impl Store {
                 continue;
             };
             record.passed(&codes::STORE_FILE_UNUSABLE, Op::of("trash.read_purge_date"));
-            if now_utc < due {
+            if now_utc < due && !entry.purging {
                 continue;
             }
             let (dir, day) = (entry.dir.clone(), entry.day.clone());
@@ -1724,9 +1754,10 @@ impl Store {
             // The payload first, retried while a file in it is held (a scanner, the indexer);
             // the record last, only once the payload is gone (module docs).
             let payload = {
+                let from = dir.join(PAYLOAD);
                 let (root, probe, dir, day) =
                     (root.clone(), probe.clone(), dir.clone(), day.clone());
-                self.fs_retry(None, move || {
+                self.fs_retry_move(None, &from, move || {
                     purge_payload(&root, probe.as_ref(), &dir, &day)
                 })
                 .await
@@ -2103,6 +2134,10 @@ mod tests {
         // A held payload file stops the first step part-way; the record stays.
         let held = HandleHolder::hold(&payload.join("pile").join("z.txt"), Share::None);
         assert!(purge_payload(root, &probe, &dir, &day).is_err());
+        assert!(
+            payload.join("pile").join("a.txt").exists(),
+            "the entry isn't whole"
+        );
         assert!(
             record.exists(),
             "the record went with a part of the payload"

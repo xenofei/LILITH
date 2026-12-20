@@ -300,12 +300,18 @@ impl Personal {
     }
 
     /// The personal trash entries, oldest first (entries whose record can't be read aren't
-    /// listed, and are never purged).
+    /// listed, and are never purged; nor are entries being purged, which can't be restored).
     ///
     /// # Errors
     /// `store.io` when the trash can't be listed.
     pub async fn trash_list(&self) -> Result<Vec<TrashRecord>, StoreError> {
-        Ok(self.found().await?.into_iter().map(|e| e.record).collect())
+        Ok(self
+            .found()
+            .await?
+            .into_iter()
+            .filter(|e| !e.purging)
+            .map(|e| e.record)
+            .collect())
     }
 
     async fn found(&self) -> Result<Vec<super::trash::Entry>, StoreError> {
@@ -341,6 +347,7 @@ impl Personal {
         self.found()
             .await?
             .into_iter()
+            .filter(|e| !e.purging)
             .find(|e| {
                 e.dir
                     .file_name()
@@ -515,7 +522,7 @@ impl Personal {
                 continue;
             };
             record.passed(&codes::STORE_FILE_UNUSABLE, Op::of("trash.read_purge_date"));
-            if now_utc < due {
+            if now_utc < due && !entry.purging {
                 continue;
             }
             let (dir, day) = (entry.dir.clone(), entry.day.clone());

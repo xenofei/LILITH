@@ -516,9 +516,10 @@ fn entries_without_record(ws: &Ws) -> Vec<PathBuf> {
     out
 }
 
-/// CORE-110: a payload file held past the retries makes the purge fail part-way; the entry's
-/// record survives (it is removed last, as the commit marker), so the entry is still listed and
-/// the next pass purges what is left. No entry is ever left without its record.
+/// CORE-110: a payload file held past the retries makes the purge fail before anything goes
+/// (the payload can't be renamed for the purge); the entry's record survives (it is removed
+/// last, as the commit marker), so the entry is still listed and the next pass purges it. No
+/// entry is ever left without its record.
 #[tokio::test(start_paused = true)] // spec: CORE-110, ARCH-058
 async fn a_held_payload_file_keeps_the_record_until_a_later_purge() {
     let ws = workspace();
@@ -598,6 +599,44 @@ async fn maintenance_clears_entry_folders_left_without_record_or_payload() {
         "its empty day folder stays"
     );
     assert!(new.exists(), "today's folder went");
+}
+
+/// Leaves the entry folder `dir` as a purge that stopped part-way would: its payload renamed to
+/// `payload.purging`, and `gone` (a file in it) already deleted.
+#[allow(clippy::disallowed_methods)]
+fn stopped_purge(dir: &Path, gone: &str) {
+    let purging = dir.join("payload.purging");
+    std::fs::rename(dir.join("payload"), &purging).unwrap();
+    std::fs::remove_file(gone.split('/').fold(purging, |p, c| p.join(c))).unwrap();
+}
+
+/// CORE-110, CORE-037: an entry whose payload a purge renamed to `payload.purging` before it
+/// stopped is being purged: it isn't listed, a restore is refused (`trash.unknown`) and
+/// brings back none of its files, and the next pass finishes it.
+#[tokio::test(start_paused = true)] // spec: CORE-110, CORE-037, ARCH-058
+async fn an_entry_being_purged_is_not_restored_and_the_next_pass_finishes_it() {
+    let ws = workspace();
+    write_file(&ws.file("notes/pile/a.txt"), b"a");
+    write_file(&ws.file("notes/pile/z.txt"), b"z");
+    let store = ws.store();
+    let record = store.trash(&p("notes/pile"), "test").await.unwrap();
+    let dir = entry_dir(&ws, &record);
+    stopped_purge(&dir, "pile/a.txt");
+
+    assert!(store.trash_list().await.unwrap().is_empty());
+    let refused = store
+        .trash_restore_to(&record.entry_id, None, None, Writer::Other)
+        .await;
+    assert_eq!(
+        refused,
+        Err(StoreError::TrashUnknown(record.entry_id.clone()))
+    );
+    assert!(!ws.exists("notes/pile"), "a part of the folder came back");
+
+    let purged = store.maintenance(ws.now()).await.unwrap();
+    assert_eq!(purged.purged, std::slice::from_ref(&record.entry_id));
+    assert!(!dir.exists());
+    assert_eq!(entries_without_record(&ws), Vec::<PathBuf>::new());
 }
 
 /// Clears the read-only bit as an outside program would.
