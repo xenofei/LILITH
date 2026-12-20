@@ -27,21 +27,26 @@
 //! through the operation that answers its password command, and saved to the new destination's
 //! entry. The recovery sheet goes once, in the answer to the `ui:*` or `cli` caller that made
 //! the password: the stored outcome of the call's idempotency key holds `recovery_sheet: null`
-//! ([`ToolMeta::stored`]). No log line, event, job or confirmation record holds either. If that
-//! row can't be finished (the `state.db` fails just then), the sheet would never be seen, and
-//! every later drive would inherit a password nobody has: the add that made the password is
-//! undone as a failed add is (its record, its password's entry, the folders it made), the
-//! answer is `state.unavailable` "Nothing was added. Add <label> as a backup drive again.", and
-//! the dispatcher releases the key, so a retry with it adds the drive as a new call
-//! ([`ToolMeta::finished`]). An add that took the existing password made no sheet: it is kept,
-//! and the answer is the dispatcher's usual `state.unavailable` with `data.ran: true`.
+//! ([`ToolMeta::stored`]). No log line, event, job or confirmation record holds either. When
+//! the sheet doesn't reach its caller in a stored answer (the row can't be finished because the
+//! `state.db` fails just then, or the answer was cut), nobody would see it, and every later
+//! drive would inherit a password nobody has: the add that made the password is undone as a
+//! failed add is (its record, its password's entry, the folders it made), the answer is
+//! `state.unavailable` "Nothing was added. Add <label> as a backup drive again.", and the
+//! dispatcher releases the key, so a retry with it adds the drive as a new call
+//! ([`ToolMeta::finished`]). A call that ends before that hook (a panic, a dropped future) is
+//! undone the same way, by the drop of what the add left in its call's hold
+//! ([`CallHold`](crate::tools::CallHold)), and its key is released too. An add that took the
+//! existing password made no sheet: it is kept, and an answer that couldn't be stored is the
+//! dispatcher's usual `state.unavailable` with `data.ran: true`.
 //!
 //! **One change of the destinations at a time.** `backup.destination_add` runs from its checks
-//! to its password's entry under one lock (an add that made the password, until its answer is
-//! stored or the add undone), which `backup.destination_remove` takes too, and
-//! makes its checks again under it: of two adds at once, the second finds the first's
-//! destination and takes its password, so one password still covers every repository, and
-//! only the first gives a recovery sheet. A `backup.list` while a run is out is `backup.busy`.
+//! to its password's entry under one lock (an add that made the password, until its call's
+//! answer is settled: the guard is in the call's hold, so every end of the call lets it go),
+//! which `backup.destination_remove` takes too, and makes its checks again under it: of two
+//! adds at once, the second finds the first's destination and takes its password, so one
+//! password still covers every repository, and only the first gives a recovery sheet. A
+//! `backup.list` while a run is out is `backup.busy`.
 //!
 //! **Events** on `backups`: `backup_changed {kind, state, line, destination, phase, job}` after a
 //! destination is added or removed, and when a run starts, changes phase or destination, and
@@ -49,12 +54,21 @@
 //! of several), `phase` the phase the run is in for it (staging as a run starts; null after an
 //! add or remove and as a run ends), `job` the id of the run's job (null after an add or
 //! remove, and for a run whose job couldn't be submitted). A run's first change, its
-//! announcement, comes once its job is submitted, before its other changes. Its snapshot is the status as an agent gets it (no paths). No event
-//! holds a path, a label, the password or the sheet.
+//! announcement, comes once its job is submitted, before its other changes: from the call that
+//! submitted the job or from the job once it has the lock, whichever is first. Its snapshot is
+//! the status as an agent gets it (no paths). No event holds a path, the password or the sheet;
+//! `line` can name a destination by its label (a drive unseen, a failed run).
+//!
+//! **Sending the changes.** They are queued, in the order made, and one task sends them one at
+//! a time, each with the status as it is when sent. That status reads the suite `state.db`,
+//! which a run's stage parks for its pause: only that task waits on it for a change, never a
+//! run (which queues its phases and goes on) nor `backup.run` (which queues its announcement).
+//! An add, a remove and a run's end wait until their change is sent, so it comes before their
+//! answer or the job's end.
 
 use std::fmt;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use lil_platform::volume::Volume;
 use lil_platform::{Clock, Env};
@@ -120,10 +134,17 @@ fn new_token() -> u64 {
 /// tells calls apart.
 type CallKey = (String, String);
 
-/// An add that made the password, between its body and the storing of its answer.
+/// An add that made the password, from its body to its [`Backups::finish_add`], in its call's
+/// hold ([`CallHold`](crate::tools::CallHold)). Dropped unsettled (the call ended before its
+/// hook: a panic, a dropped future), it undoes the add, and lets `changing` go only once that
+/// is done.
 struct UnsavedAdd {
-    /// The add's call: only its own [`Backups::finish_add`] takes the slot.
-    call: Option<CallKey>,
+    backups: Arc<Backups>,
+    undo: Option<AddUndo>,
+}
+
+/// What undoes an add that made the password, and the lock it holds till then.
+struct AddUndo {
     id: String,
     label: String,
     root: std::path::PathBuf,
@@ -131,6 +152,43 @@ struct UnsavedAdd {
     /// `LILITH-Backups` was there before the add.
     existed: bool,
     _changing: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl UnsavedAdd {
+    /// The hook has it: what it does now is the hook's.
+    fn settle(mut self) -> Option<AddUndo> {
+        self.undo.take()
+    }
+}
+
+impl Drop for UnsavedAdd {
+    fn drop(&mut self) {
+        let Some(undo) = self.undo.take() else {
+            return;
+        };
+        tracing::error!(destination = %undo.id, "a new backup drive's call ended before its answer was settled; the add is undone");
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                let backups = self.backups.clone();
+                rt.spawn(async move {
+                    backups.undo_add(&undo).await;
+                    drop(undo);
+                });
+            }
+            Err(_) => {
+                tracing::error!(destination = %undo.id, "no runtime is left to undo the unsettled add; it stays");
+            }
+        }
+    }
+}
+
+/// One `backup_changed`, queued (module docs, "Sending the changes").
+struct Change {
+    destination: Option<String>,
+    phase: Option<Phase>,
+    job: Option<String>,
+    /// Told once it is sent.
+    sent: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// What the run slot holds while a run is out (module docs).
@@ -148,6 +206,7 @@ struct RunSlot {
 /// The backup tools' services: the core's backup operations, how they reach restic and this
 /// PC, and the run that is out.
 pub struct Backups {
+    me: Weak<Backups>,
     env: Env,
     shared: Shared,
     setup: Setup,
@@ -160,12 +219,8 @@ pub struct Backups {
     /// `backup.destination_remove`: one change of the destinations at a time, so two adds
     /// never both make a password (Appendix L "The password").
     changing: Arc<tokio::sync::Mutex<()>>,
-    /// Held while a `backup_changed` is made and sent, so they go out in the order made.
-    sending: tokio::sync::Mutex<()>,
-    /// The add that made the password, until its answer is stored: it keeps holding
-    /// `changing`, so no other add takes that password before its sheet is sure to be seen
-    /// ([`Backups::finish_add`]).
-    unsaved: Mutex<Option<UnsavedAdd>>,
+    /// Where `backup_changed`s are queued, for the task that sends them (module docs).
+    changes: OnceLock<tokio::sync::mpsc::UnboundedSender<Change>>,
     /// What a backup would read now, by the call (scope and key) of the add that measured it,
     /// so an add walks the workspace once: when it asks, not again for its retry or its body.
     needed: Mutex<Vec<(CallKey, u64)>>,
@@ -211,6 +266,19 @@ fn owner_only(caller: &CallerKind, trace_id: &str) -> Result<(), ErrorBody> {
             NOT_ALLOWED,
             trace_id,
         ))
+    }
+}
+
+/// The call of a `backup.destination_add`: its idempotency scope and key.
+/// `idempotency.key_required` without a key.
+fn add_call(ctx: &CallCtx) -> Result<CallKey, ErrorBody> {
+    match &ctx.idem_key {
+        Some(key) if !key.is_empty() => Ok((ctx.session.idem_scope(), key.clone())),
+        _ => Err(ErrorBody::new(
+            &codes::IDEMPOTENCY_KEY_REQUIRED,
+            "backup.destination_add changes things, so the call needs an idempotency key.",
+            &ctx.trace_id,
+        )),
     }
 }
 
@@ -436,7 +504,8 @@ struct AddPlan {
 
 impl Backups {
     pub fn new(parts: BackupParts) -> Arc<Backups> {
-        Arc::new(Backups {
+        Arc::new_cyclic(|me| Backups {
+            me: me.clone(),
             env: parts.env,
             shared: parts.shared,
             setup: parts.setup,
@@ -446,8 +515,7 @@ impl Backups {
             fp: parts.fp,
             slot: Mutex::new(None),
             changing: Arc::new(tokio::sync::Mutex::new(())),
-            sending: tokio::sync::Mutex::new(()),
-            unsaved: Mutex::new(None),
+            changes: OnceLock::new(),
             needed: Mutex::new(Vec::new()),
         })
     }
@@ -507,37 +575,74 @@ impl Backups {
     /// `backup_changed` on `backups`, with the status as an agent gets it: about `destination`
     /// (an id, never a label or path), in `phase` when a run reports one for it, of the run of
     /// `job`.
+    /// Sent before this returns, after every change queued before it.
     async fn changed(&self, destination: Option<&str>, phase: Option<Phase>, job: Option<&str>) {
-        let _sending = self.sending.lock().await;
-        self.send_changed(destination, phase, job).await;
+        let (sent, heard) = tokio::sync::oneshot::channel();
+        self.queue_change(destination, phase, job, Some(sent));
+        // A sender gone (the core stopping) tells nothing more: nothing to wait for.
+        let _ = heard.await;
+    }
+
+    /// Queues a `backup_changed` for the task that sends them, in the order queued (module
+    /// docs, "Sending the changes"). Never waits.
+    fn queue_change(
+        &self,
+        destination: Option<&str>,
+        phase: Option<Phase>,
+        job: Option<&str>,
+        sent: Option<tokio::sync::oneshot::Sender<()>>,
+    ) {
+        let queue = self.changes.get_or_init(|| {
+            let (queue, mut queued) = tokio::sync::mpsc::unbounded_channel::<Change>();
+            let me = self.me.clone();
+            tokio::spawn(async move {
+                while let Some(c) = queued.recv().await {
+                    let Some(backups) = me.upgrade() else {
+                        break;
+                    };
+                    backups
+                        .send_changed(c.destination.as_deref(), c.phase, c.job.as_deref())
+                        .await;
+                    drop(backups);
+                    if let Some(sent) = c.sent {
+                        let _ = sent.send(());
+                    }
+                }
+            });
+            queue
+        });
+        let _ = queue.send(Change {
+            destination: destination.map(str::to_string),
+            phase,
+            job: job.map(str::to_string),
+            sent,
+        });
     }
 
     /// The run of `token` is the job `job`: `backup_changed` about its first destination
     /// getting ready, once, from whichever comes first, the call that submitted the job or the
-    /// job's first change. So a run's first change names its job, and comes before its others.
-    async fn announce(&self, token: u64, job: &str) {
-        let _sending = self.sending.lock().await;
-        self.announce_held(token, job).await;
+    /// job once it has the lock. So a run's first change names its job, and comes before its
+    /// others.
+    fn announce(&self, token: u64, job: &str) {
+        let mut slot = self.slot();
+        self.announce_in(&mut slot, token, job);
     }
 
-    /// [`Backups::announce`], `sending` held.
-    async fn announce_held(&self, token: u64, job: &str) {
-        let first = {
-            let mut slot = self.slot();
-            let Some(s) = slot
-                .as_mut()
-                .filter(|s| s.token == token && s.job.is_none())
-            else {
-                return;
-            };
-            s.job = Some(job.to_string());
-            s.first.clone()
+    /// [`Backups::announce`], with the slot held: a run's changes are queued under it, so in
+    /// the order its slot saw them.
+    fn announce_in(&self, slot: &mut Option<RunSlot>, token: u64, job: &str) {
+        let Some(s) = slot
+            .as_mut()
+            .filter(|s| s.token == token && s.job.is_none())
+        else {
+            return;
         };
-        self.send_changed(Some(&first), Some(Phase::Staging), Some(job))
-            .await;
+        s.job = Some(job.to_string());
+        let first = s.first.clone();
+        self.queue_change(Some(&first), Some(Phase::Staging), Some(job), None);
     }
 
-    /// [`Backups::changed`], `sending` held.
+    /// Makes and publishes one `backup_changed`: the sending task's.
     async fn send_changed(
         &self,
         destination: Option<&str>,
@@ -823,8 +928,13 @@ impl Backups {
 
     /// The slot of `token` is at `phase` of `destination` now; whether that is a new phase or
     /// destination.
-    fn moved(&self, token: u64, destination: &str, phase: Phase, percent: Option<u8>) -> bool {
-        let mut slot = self.slot();
+    fn moved_in(
+        slot: &mut Option<RunSlot>,
+        token: u64,
+        destination: &str,
+        phase: Phase,
+        percent: Option<u8>,
+    ) -> bool {
         let Some(s) = slot.as_mut().filter(|s| s.token == token) else {
             return false;
         };
@@ -892,7 +1002,12 @@ impl Backups {
         };
         match ctx.jobs.submit(&ctx.job_caller(), spec).await {
             Ok(job) => {
-                self.announce(token, &job.job_id).await;
+                // A test may hold the call here, after its job started: it waits while the
+                // fail point errs.
+                while self.fp.hit("backup.run_submitted").is_err() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                self.announce(token, &job.job_id);
                 let summary = format!("backup job {} is {}", job.job_id, job.status.wire());
                 Ok((RunSubmitted { job }, summary))
             }
@@ -928,6 +1043,9 @@ impl Backups {
         let Some(guard) = self.claim(args.token, &first) else {
             return Err(JobFailure::Final(busy(trace)));
         };
+        // Announced here too, so a job whose call's announcement comes late (it ended first)
+        // still gives its first change before its others and its end.
+        self.announce(args.token, job.id.as_str());
         let ended = self.each_destination(job, &args, &workspace, &guard).await;
         drop(guard);
         self.release(args.token);
@@ -973,8 +1091,7 @@ impl Backups {
             }
             // What the last destination's run said after it ended is about that one.
             while rx.try_recv().is_ok() {}
-            self.progress(job, args.token, destination, Phase::Staging, None)
-                .await;
+            self.progress(job, args.token, destination, Phase::Staging, None);
             let heard = tx.clone();
             let ctx = RunCtx {
                 env: self.env.clone(),
@@ -992,6 +1109,7 @@ impl Backups {
                 cancel: cancel.clone(),
                 drain_within: self.setup.drain_within,
                 restic_within: self.setup.restic_within,
+                while_paused: self.setup.while_paused.clone(),
             };
             let run = run::backup_holding(ctx, guard.clone(), destination, &args.tag);
             tokio::pin!(run);
@@ -999,7 +1117,7 @@ impl Backups {
                 tokio::select! {
                     ended = &mut run => break ended,
                     Some((phase, percent)) = rx.recv() => {
-                        self.progress(job, args.token, destination, phase, percent).await;
+                        self.progress(job, args.token, destination, phase, percent);
                     }
                     changed = watch.changed(), if !cancel.is_cancelled() => {
                         if changed.is_err() || *watch.borrow() {
@@ -1014,8 +1132,9 @@ impl Backups {
     }
 
     /// A phase or percent the run heard: the job's phase and progress, and `backup_changed`
-    /// when the phase or destination changed.
-    async fn progress(
+    /// when the phase or destination changed, queued: the run never waits for it (module docs,
+    /// "Sending the changes").
+    fn progress(
         &self,
         job: &JobCtx,
         token: u64,
@@ -1023,12 +1142,17 @@ impl Backups {
         phase: Phase,
         percent: Option<u8>,
     ) {
-        if self.moved(token, destination, phase, percent) {
+        let moved = {
+            let mut slot = self.slot();
+            let moved = Self::moved_in(&mut slot, token, destination, phase, percent);
+            if moved {
+                self.announce_in(&mut slot, token, job.id.as_str());
+                self.queue_change(Some(destination), Some(phase), Some(job.id.as_str()), None);
+            }
+            moved
+        };
+        if moved {
             job.set_phase(phase.as_str());
-            let _sending = self.sending.lock().await;
-            self.announce_held(token, job.id.as_str()).await;
-            self.send_changed(Some(destination), Some(phase), Some(job.id.as_str()))
-                .await;
         }
         if let Some(p) = percent {
             job.progress(u64::from(p), 100, None);
@@ -1141,20 +1265,19 @@ impl Backups {
 
     async fn add(&self, ctx: &CallCtx, args: AddArgs) -> Result<(AddResult, String), ErrorBody> {
         let trace = ctx.trace_id.as_str();
+        // Before anything: the undo of an add that made the password lives with its call, which
+        // only a key tells apart (the dispatcher refuses a write without one first).
+        let call = add_call(ctx)?;
         let workspace = ctx.workspace.as_ref().map(|w| w.ws.clone());
         // One change of the destinations at a time, and the checks made again under it: an add
         // that waited for another finds that one's destination, and takes its password.
         let changing = self.changing.clone().lock_owned().await;
-        let call = ctx
-            .idem_key
-            .clone()
-            .map(|key| (ctx.session.idem_scope(), key));
         let plan = self
             .plan_add(
                 &ctx.session.caller,
                 workspace.as_ref(),
                 &args,
-                call.as_ref(),
+                Some(&call),
                 true,
                 trace,
             )
@@ -1222,15 +1345,21 @@ impl Backups {
         });
         drop(password);
         if recovery_sheet.is_some() {
-            // Held until the answer is stored, or the add undone ([`Backups::finish_add`]).
-            *self.unsaved.lock().unwrap_or_else(PoisonError::into_inner) = Some(UnsavedAdd {
-                call,
-                id: id.clone(),
-                label: record.label.clone(),
-                root: plan.volume.root.clone(),
-                repo_id: record.repo_id.clone(),
-                existed,
-                _changing: changing,
+            // Held until the call's answer is settled ([`Backups::finish_add`]), and undone by
+            // its drop if the call ends first.
+            ctx.hold.put(UnsavedAdd {
+                backups: self
+                    .me
+                    .upgrade()
+                    .expect("the backup tools outlive their calls"),
+                undo: Some(AddUndo {
+                    id: id.clone(),
+                    label: record.label.clone(),
+                    root: plan.volume.root.clone(),
+                    repo_id: record.repo_id.clone(),
+                    existed,
+                    _changing: changing,
+                }),
             });
         } else {
             drop(changing);
@@ -1247,23 +1376,15 @@ impl Backups {
     }
 
     /// At the end of every `backup.destination_add` call that reached the dispatcher's stages
-    /// ([`ToolMeta::finished`]). Only the add that made the password and holds the slot acts,
-    /// so another call's ask or refusal meanwhile neither lets the slot go nor undoes the add.
-    /// Its answer reached its caller with the sheet and was stored: the add stands and the lock
-    /// goes. Else (the row couldn't be finished, or the answer was cut) nobody would see the
-    /// sheet, and every later drive would inherit a password nobody has: the add is undone as
-    /// a failed add is (its record, its entry, its folders), and the caller is told to add the
-    /// drive again. An add that took an existing password made no sheet and never fills the
-    /// slot. `None`: the answer stands.
+    /// ([`ToolMeta::finished`]), with what that call's own add left in its hold: none for
+    /// another call's ask or refusal, nor for an add that took an existing password. Its answer
+    /// reached its caller with the sheet and was stored: the add stands and the lock goes.
+    /// Else (the row couldn't be finished, or the answer was cut) nobody would see the sheet,
+    /// and every later drive would inherit a password nobody has: the add is undone as a
+    /// failed add is (its record, its entry, its folders), and the caller is told to add the
+    /// drive again. `None`: the answer stands.
     async fn finish_add(&self, call: FinishedCall) -> Option<Outcome<ToolOutput>> {
-        let unsaved = {
-            let mut slot = self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
-            let mine = call.key.clone().map(|key| (call.scope.clone(), key));
-            match slot.as_ref() {
-                Some(u) if u.call.is_some() && u.call == mine => slot.take(),
-                _ => None,
-            }
-        }?;
+        let undo = call.hold.take::<UnsavedAdd>()?.settle()?;
         let sheet_sent = call.output.as_ref().is_some_and(|o| {
             o.structured
                 .get("recovery_sheet")
@@ -1272,29 +1393,37 @@ impl Backups {
         if call.saved && sheet_sent {
             return None;
         }
-        let trace = call.trace_id.as_str();
-        let id = unsaved.id.as_str();
-        tracing::warn!(destination = %id, "a new backup drive's recovery sheet would never be seen: the add is undone");
-        if let Err(e) = records::remove(&self.env, id, &self.fp).await {
-            tracing::error!(destination = %id, error = %e, "the add whose answer couldn't be stored couldn't be undone: its record stays");
+        tracing::warn!(destination = %undo.id, "a new backup drive's recovery sheet would never be seen: the add is undone");
+        if !self.undo_add(&undo).await {
             return None;
+        }
+        Some(Outcome::Error {
+            error: ErrorBody::new(
+                &codes::STATE_UNAVAILABLE,
+                format!(
+                    "Nothing was added. Add {} as a backup drive again.",
+                    undo.label
+                ),
+                call.trace_id.as_str(),
+            ),
+        })
+    }
+
+    /// Undoes an add that made the password: its record, then its entry and folders (a record
+    /// that can't be removed keeps its entry too); whether it was undone.
+    async fn undo_add(&self, undo: &AddUndo) -> bool {
+        let id = undo.id.as_str();
+        if let Err(e) = records::remove(&self.env, id, &self.fp).await {
+            tracing::error!(destination = %id, error = %e, "the add whose sheet would never be seen couldn't be undone: its record stays");
+            return false;
         }
         if let Err(e) = self.shared.secrets.remove(&entry(id)) {
             tracing::error!(destination = %id, error = %e.0, "an undone add's password entry couldn't be removed");
         }
-        self.undo(&unsaved.root, Some(&unsaved.repo_id), id, unsaved.existed)
+        self.undo(&undo.root, Some(&undo.repo_id), id, undo.existed)
             .await;
-        let label = unsaved.label.clone();
-        let id = id.to_string();
-        drop(unsaved);
-        self.changed(Some(&id), None, None).await;
-        Some(Outcome::Error {
-            error: ErrorBody::new(
-                &codes::STATE_UNAVAILABLE,
-                format!("Nothing was added. Add {label} as a backup drive again."),
-                trace,
-            ),
-        })
+        self.changed(Some(id), None, None).await;
+        true
     }
 
     /// "19 December 2026": today's local date.

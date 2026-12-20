@@ -5,10 +5,11 @@
 //! checks its arguments and runs. [`typed_tool`] builds one from a typed async function: its
 //! schemas come from `schemars`, and its arguments are checked by deserialising them.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use lil_protocol::app::{ConfirmFacts, Touch, TouchAccess};
 use lil_protocol::{
@@ -70,6 +71,8 @@ pub struct CallCtx {
     pub retry_of: Option<JobId>,
     /// The dispatcher, for `job.retry`; `None` outside one.
     pub redispatch: Option<Redispatch>,
+    /// What the tool leaves for its own [`ToolMeta::finished`] hook ([`CallHold`]).
+    pub hold: CallHold,
 }
 
 impl CallCtx {
@@ -409,6 +412,8 @@ pub type StoredFn = fn(&ToolOutput) -> ToolOutput;
 /// What a tool's [`ToolMeta::finished`] hook is told about one call.
 #[derive(Debug, Clone)]
 pub struct FinishedCall {
+    /// What the tool left in its call's hold, for the hook to take.
+    pub hold: CallHold,
     /// The call's `ok` answer, as sent; `None` for any other outcome.
     pub output: Option<ToolOutput>,
     /// `false` only when the tool ran and its idempotency row couldn't be finished (the answer
@@ -419,6 +424,56 @@ pub struct FinishedCall {
     pub scope: String,
     pub key: Option<String>,
     pub trace_id: String,
+}
+
+/// What a tool leaves for its own [`ToolMeta::finished`] hook: one value, which the dispatcher
+/// keeps for the whole call, so whatever ends the call drops it, the hook taking it, an error,
+/// a panic or a dropped future. A value whose work must not outlast an unsettled call undoes
+/// that work in its `Drop`; once a tool has put one, a call that ends before its hook has run
+/// also has its idempotency row released, before that value is dropped, so no stored answer
+/// names work that was undone.
+#[derive(Clone, Default)]
+pub struct CallHold {
+    held: Arc<Mutex<Option<Box<dyn Any + Send>>>>,
+    used: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl std::fmt::Debug for CallHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallHold")
+            .field("used", &self.used())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CallHold {
+    /// Holds `value` for the rest of the call, in place of anything held before.
+    pub fn put<T: Any + Send>(&self, value: T) {
+        self.used.store(true, std::sync::atomic::Ordering::SeqCst);
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(value));
+    }
+
+    /// The value held, when it is a `T`.
+    pub fn take<T: Any>(&self) -> Option<T> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if !held.as_ref().is_some_and(|v| v.is::<T>()) {
+            return None;
+        }
+        held.take().and_then(|v| v.downcast::<T>().ok()).map(|v| *v)
+    }
+
+    /// The value held, whatever it is.
+    pub fn take_any(&self) -> Option<Box<dyn Any + Send>> {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// Whether the tool has put a value during the call.
+    pub fn used(&self) -> bool {
+        self.used.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// A tool's [`ToolMeta::finished`] hook. `Some` replaces what the caller gets.

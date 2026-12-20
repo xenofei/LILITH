@@ -9,6 +9,8 @@
 //! secret store is in memory and no test reads this PC's volumes (OPS-090). Wall-clock
 //! durations are failure deadlines only (QA-031).
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -16,7 +18,7 @@ use std::time::Duration;
 
 use lil_core::backup::Shared;
 use lil_core::backup::drive::{BACKUPS_FOLDER, Location, MARKER_FILE};
-use lil_core::backup::run::{Facts, Setup};
+use lil_core::backup::run::{Facts, PauseHook, Phase, Setup};
 use lil_core::backup::secret::{MemoryStore, Secret, SecretEnv, Store, StoreError, entry};
 use lil_core::confirm::{
     AgentConfirm, Confirm, ListState, McpConfirmation, NoNotificationPath, UiPresence,
@@ -154,6 +156,41 @@ struct Drive {
     /// How many times the core has listed the volumes.
     volume_calls: Arc<AtomicUsize>,
     hold: Arc<Hold>,
+    /// Holds a run's stage in its pause, when armed.
+    pause: Arc<Pause>,
+}
+
+/// Holds the next stage's pause (the state databases parked) until released, after the run
+/// reports a phase it moved to from inside it.
+#[derive(Default)]
+struct Pause {
+    armed: AtomicBool,
+    paused: AtomicBool,
+    released: AtomicBool,
+}
+
+impl Pause {
+    fn hook(self: &Arc<Pause>) -> PauseHook {
+        let pause = self.clone();
+        PauseHook(Arc::new(move |on_progress| {
+            let pause = pause.clone();
+            Box::pin(async move {
+                if !pause.armed.swap(false, Ordering::SeqCst) {
+                    return;
+                }
+                on_progress(Phase::Backup, None);
+                pause.paused.store(true, Ordering::SeqCst);
+                let until = std::time::Instant::now() + DEADLINE;
+                while !pause.released.load(Ordering::SeqCst) {
+                    assert!(
+                        std::time::Instant::now() < until,
+                        "the pause was never released"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        }))
+    }
 }
 
 /// Holds one listing of the volumes, when armed, until released: a test's way to stop a call
@@ -227,6 +264,7 @@ impl Drive {
             mounted: Arc::new(AtomicBool::new(true)),
             volume_calls: Arc::new(AtomicUsize::new(0)),
             hold: Arc::new(Hold::default()),
+            pause: Arc::new(Pause::default()),
         };
         d.script(&[]);
         d
@@ -285,6 +323,7 @@ impl Drive {
                 ),
             drain_within: Duration::from_secs(30),
             restic_within: DEADLINE,
+            while_paused: Some(self.pause.hook()),
         }
     }
 }
@@ -330,6 +369,8 @@ struct Fx {
     store: Arc<Flaky>,
     /// Set: every `suite.toml` write fails.
     toml_fails: Arc<AtomicBool>,
+    /// The core's fail points, for a test's own hooks.
+    fp: Arc<FailPoints>,
     drive: Drive,
     ws: PathBuf,
     env: TestEnv,
@@ -370,7 +411,7 @@ impl Fx {
         );
         let core = start_in_thread(CoreConfig {
             backup: shared.clone(),
-            failpoints: fp,
+            failpoints: fp.clone(),
             clock: clock.clone(),
             ids: Arc::new(SeqIds::new()),
             test_parent_pid: None,
@@ -388,6 +429,7 @@ impl Fx {
             shared,
             store,
             toml_fails,
+            fp,
             drive,
             ws,
             env,
@@ -433,7 +475,7 @@ fn restic_calls(drive: &Drive, arg: &str) -> usize {
 }
 
 /// Waits until `done`, failing at the deadline.
-fn wait_until(what: &str, done: impl Fn() -> bool) {
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let until = std::time::Instant::now() + DEADLINE;
     while !done() {
         assert!(std::time::Instant::now() < until, "never: {what}");
@@ -1166,6 +1208,8 @@ struct Bare {
     dispatcher: Dispatcher,
     confirm: Arc<Confirm>,
     store: Arc<Flaky>,
+    backups: Arc<Backups>,
+    events: Arc<lil_core::events::EventBus>,
 }
 
 impl Bare {
@@ -1223,12 +1267,22 @@ impl Bare {
             ..PipelineHooks::plan2()
         };
         let lifecycle = Lifecycle::new(dyn_clock.clone(), lil_core::lifecycle::IDLE_EXIT_AFTER);
-        let dispatcher =
-            Dispatcher::new(reg, hooks, states, events, hub, ids, dyn_clock, lifecycle);
+        let dispatcher = Dispatcher::new(
+            reg,
+            hooks,
+            states,
+            events.clone(),
+            hub,
+            ids,
+            dyn_clock,
+            lifecycle,
+        );
         Bare {
             dispatcher,
             confirm,
             store,
+            backups,
+            events,
         }
     }
 
@@ -1615,4 +1669,344 @@ async fn other_adds_meanwhile_leave_an_unsaved_add_alone() {
         bare.store.get(&saved[0]).unwrap().is_none(),
         "no entry left"
     );
+}
+
+/// An add with no idempotency key (the dispatcher refuses a write without one first; the tool
+/// is reached here directly) is refused before it takes the lock or writes anything: an add
+/// with a key runs right after it.
+#[tokio::test(flavor = "multi_thread")] // spec: OPS-050
+async fn an_add_without_a_key_is_refused_before_it_starts() {
+    let _turn = ONE.lock().await;
+    let env = TestEnv::new();
+    let drive = Drive::new(&env);
+    let bare = Bare::new(&env, &drive);
+    let mut reg = Registry::new();
+    register_backup_tools(&mut reg, &bare.backups);
+    reg.seal();
+    let ctx = common::ctx(&env, CallerKind::Ui("test".into()), &bare.events);
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let refused = common::call(&reg, &ctx, "backup.destination_add", args.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "idempotency.key_required", "{refused:?}");
+    assert!(!drive.root.join(BACKUPS_FOLDER).exists());
+    assert_eq!(restic_calls(&drive, "init"), 0);
+    let you = session(CallerKind::Ui("test".into()));
+    let key = next_key();
+    let asked = bare
+        .call(&you, "backup.destination_add", args.clone(), Some(&key))
+        .await;
+    bare.approve(&you, &asked).await;
+    let added = tokio::time::timeout(
+        DEADLINE,
+        bare.call(&you, "backup.destination_add", args, Some(&key)),
+    )
+    .await
+    .expect("the add isn't kept waiting");
+    let Outcome::Ok(added) = added else {
+        panic!("{added:?}")
+    };
+    assert!(added.structured["recovery_sheet"].is_object());
+}
+
+/// An add whose answer was cut (too large to send whole) lost its sheet: it is undone, and its
+/// stored answer goes with it, so its key runs again as a new call rather than replaying an
+/// `ok` for a drive that is no destination.
+#[test] // spec: OPS-050
+fn an_add_whose_answer_was_cut_is_undone_and_its_key_runs_again() {
+    let mut fx = Fx::new();
+    let cut = Arc::new(AtomicBool::new(false));
+    {
+        let cut = cut.clone();
+        fx.fp.on(
+            "tools.result_too_large",
+            Box::new(move || {
+                if cut.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test cuts the answer"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    let mut app = fx.app();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    let pending = app.tool("backup.destination_add", args.clone(), Some(&key));
+    let id = pending["confirmation_id"].as_str().unwrap().to_string();
+    app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": id, "answer": "approve"}),
+    );
+    cut.store(true, Ordering::SeqCst);
+    let out = app.tool("backup.destination_add", args.clone(), Some(&key));
+    cut.store(false, Ordering::SeqCst);
+    assert_eq!(out["error"]["code"], "state.unavailable", "{out}");
+    assert_eq!(
+        out["error"]["message"],
+        "Nothing was added. Add BLUE as a backup drive again."
+    );
+    let listed = app.tool("backup.destinations", json!({}), None);
+    assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
+    assert!(
+        !fx.drive.root.join(BACKUPS_FOLDER).exists(),
+        "no folder left"
+    );
+    let again = app.tool("backup.destination_add", args.clone(), Some(&key));
+    assert_eq!(again["status"], "pending_confirmation", "{again}");
+    let id = again["confirmation_id"].as_str().unwrap().to_string();
+    app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": id, "answer": "approve"}),
+    );
+    let added = app.tool("backup.destination_add", args, Some(&key));
+    assert_eq!(added["status"], "ok", "{added}");
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    drop(app);
+    fx.stop();
+}
+
+/// A call that panics after its add made the password, before the dispatcher's hook: the add
+/// is undone by the drop of what it held, its key is released, and the lock goes once that is
+/// done, so the same drive is added again within the deadline.
+#[test] // spec: OPS-050
+fn a_call_that_ends_before_its_hook_still_undoes_its_add() {
+    let mut fx = Fx::new();
+    let panics = Arc::new(AtomicBool::new(false));
+    {
+        let panics = panics.clone();
+        fx.fp.on(
+            "tools.before_finished",
+            Box::new(move || {
+                assert!(
+                    !panics.swap(false, Ordering::SeqCst),
+                    "the test panics before the finished hook"
+                );
+                Ok(())
+            }),
+        );
+    }
+    let mut app = fx.app();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    let pending = app.tool("backup.destination_add", args.clone(), Some(&key));
+    let id = pending["confirmation_id"].as_str().unwrap().to_string();
+    app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": id, "answer": "approve"}),
+    );
+    panics.store(true, Ordering::SeqCst);
+    let out = app.call(
+        "tools/call",
+        json!({"name": "backup.destination_add", "arguments": args, "idempotency_key": key}),
+    );
+    assert_eq!(out["result"]["error"]["code"], "core.bug", "{out}");
+    assert!(!out.to_string().contains("recovery"), "{out}");
+    let (done, heard) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        wait_until("the add is undone", || {
+            app.tool("backup.destinations", json!({}), None)["structured"]["destinations"]
+                == json!([])
+        });
+        let again = app.tool("backup.destination_add", args.clone(), Some(&key));
+        assert_eq!(again["status"], "pending_confirmation", "{again}");
+        let id = again["confirmation_id"].as_str().unwrap().to_string();
+        app.call(
+            "app/confirmation.answer",
+            json!({"confirmation_id": id, "answer": "approve"}),
+        );
+        let added = app.tool("backup.destination_add", args, Some(&key));
+        let _ = done.send((added, app));
+    });
+    let (added, app) = heard
+        .recv_timeout(DEADLINE)
+        .expect("the add after the panic isn't kept waiting");
+    assert_eq!(added["status"], "ok", "{added}");
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    drop(app);
+    fx.stop();
+}
+
+/// A run of one destination that fails its checks at once (its drive is gone) still sends its
+/// announcement, (destination, staging, job), before its end.
+#[test] // spec: OPS-078, ARCH-032
+fn a_run_that_fails_at_once_is_announced_before_its_end() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let mut seen = Vec::new();
+    let dst = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    next_change(&mut app, &mut seen);
+    fx.drive.mounted.store(false, Ordering::SeqCst);
+    // The call waits, after it submitted the job, until the job has listed the volumes and
+    // sent its end (which lists them again for the status): its own announcement comes late.
+    let base = fx.drive.volume_calls.load(Ordering::SeqCst);
+    let calls = fx.drive.volume_calls.clone();
+    let (asked, ended) = (std::time::Instant::now(), Mutex::new(None));
+    fx.fp.on(
+        "backup.run_submitted",
+        Box::new(move || {
+            let now = std::time::Instant::now();
+            let mut ended = ended.lock().unwrap();
+            if ended.is_none() && calls.load(Ordering::SeqCst) >= base + 2 {
+                *ended = Some(now);
+            }
+            match *ended {
+                _ if now > asked + DEADLINE => Ok(()),
+                Some(at) if now > at + Duration::from_millis(300) => Ok(()),
+                _ => Err(std::io::Error::other("the test holds the call")),
+            }
+        }),
+    );
+    let job = run_backup(&mut app);
+    assert_eq!(job["status"], "failed", "{job}");
+    let job_id = job["job_id"].as_str().unwrap().to_string();
+    let mut changes = vec![next_change(&mut app, &mut seen)];
+    while changes.last().unwrap()["phase"] != Value::Null {
+        changes.push(next_change(&mut app, &mut seen));
+    }
+    let about: Vec<(Value, Value, Value)> = changes
+        .iter()
+        .map(|c| {
+            (
+                c["destination"].clone(),
+                c["phase"].clone(),
+                c["job"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        about.first().unwrap(),
+        &(json!(dst), json!("staging"), json!(job_id)),
+        "{about:?}"
+    );
+    assert_eq!(
+        about.last().unwrap(),
+        &(json!(dst), Value::Null, json!(job_id)),
+        "{about:?}"
+    );
+    drop(app);
+    fx.stop();
+}
+
+/// A run that reports a phase it moved to while its stage holds the state databases parked:
+/// the change is queued and sent once the pause ends, the job ends, and its changes come in
+/// order, from its announcement to its end.
+#[test] // spec: OPS-078
+fn a_phase_reported_in_the_pause_is_sent_in_order() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let mut seen = Vec::new();
+    let dst = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    next_change(&mut app, &mut seen);
+    fx.drive.pause.armed.store(true, Ordering::SeqCst);
+    let submitted = app.tool("backup.run", json!({}), Some(&next_key()));
+    assert_eq!(submitted["status"], "ok", "{submitted}");
+    let job_id = submitted["structured"]["job"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_until("the stage is in its pause", || {
+        fx.drive.pause.paused.load(Ordering::SeqCst)
+    });
+    fx.drive.pause.released.store(true, Ordering::SeqCst);
+    let waited = app.tool("job.wait", json!({"job_id": job_id, "timeout_s": 60}), None);
+    assert_eq!(
+        waited["structured"]["job"]["status"], "succeeded",
+        "{waited}"
+    );
+    let mut changes = vec![next_change(&mut app, &mut seen)];
+    while changes.last().unwrap()["phase"] != Value::Null {
+        changes.push(next_change(&mut app, &mut seen));
+    }
+    let phases: Vec<Value> = changes.iter().map(|c| c["phase"].clone()).collect();
+    assert_eq!(phases.first().unwrap(), "staging", "{phases:?}");
+    assert!(phases.contains(&json!("backup")), "{phases:?}");
+    assert!(
+        changes
+            .iter()
+            .all(|c| c["destination"] == dst.as_str() && c["job"] == job_id.as_str()),
+        "{changes:?}"
+    );
+    drop(app);
+    fx.stop();
+}
+
+/// `backup.run` queues its announcement and answers: it never waits for the changes before it
+/// to be sent. Here the sending task is held in the status of an add's change (as a stage's
+/// pause would hold it in the state database), and the run is answered meanwhile.
+#[test] // spec: OPS-078
+fn a_run_is_answered_while_an_earlier_change_waits_to_be_sent() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let mut cli = fx.cli();
+    let mut seen = Vec::new();
+    let first = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    next_change(&mut app, &mut seen);
+    let release = fx.env.root().join("release-init");
+    fx.drive.script(&[held_init(&release)]);
+    let args = json!({"kind": "drive", "volume_guid": GUID2});
+    let key = next_key();
+    let pending = cli.tool("backup.destination_add", args.clone(), Some(&key));
+    let id = pending["confirmation_id"].as_str().unwrap().to_string();
+    app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": id, "answer": "approve"}),
+    );
+    // The run's drive is gone, so its job ends at its checks, before any pause.
+    fx.drive.mounted.store(false, Ordering::SeqCst);
+    let drive = fx.drive.clone();
+    let added = std::thread::spawn(move || {
+        let added = cli.tool("backup.destination_add", args, Some(&key));
+        (added, cli)
+    });
+    wait_until("the add is in restic init", || {
+        restic_calls(&drive, "init") == 2
+    });
+    // The add's next listing of the volumes is its `backup_changed`'s status, after its body.
+    drive.hold.arm();
+    write_file(&release, b"");
+    drive.hold.wait_holding();
+    let (answered, heard) = std::sync::mpsc::channel();
+    let run_args = json!({"destination": first});
+    let running = std::thread::spawn(move || {
+        let submitted = app.tool("backup.run", run_args, Some(&next_key()));
+        let _ = answered.send(submitted);
+        app
+    });
+    let submitted = heard.recv_timeout(DEADLINE);
+    drive.hold.release();
+    let submitted = submitted.expect("backup.run answers while a change waits to be sent");
+    assert_eq!(submitted["status"], "ok", "{submitted}");
+    let mut app = running.join().unwrap();
+    let (added, _cli) = added.join().unwrap();
+    assert_eq!(added["status"], "ok", "{added}");
+    let job_id = submitted["structured"]["job"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let waited = app.tool("job.wait", json!({"job_id": job_id, "timeout_s": 60}), None);
+    assert_eq!(waited["structured"]["job"]["status"], "failed", "{waited}");
+    let mut changes = vec![next_change(&mut app, &mut seen)];
+    while changes.last().unwrap()["job"] != job_id.as_str()
+        || changes.last().unwrap()["phase"] != Value::Null
+    {
+        changes.push(next_change(&mut app, &mut seen));
+    }
+    let of_run: Vec<Value> = changes
+        .iter()
+        .filter(|c| c["job"] == job_id.as_str())
+        .map(|c| c["phase"].clone())
+        .collect();
+    assert_eq!(of_run.first().unwrap(), "staging", "{changes:?}");
+    drop(app);
+    fx.stop();
 }

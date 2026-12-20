@@ -108,7 +108,7 @@ use serde_json::{Value, json};
 use tokio::task::JoinError;
 use tracing::Instrument as _;
 
-use super::registry::{CallCtx, FinishedCall, Registry, Tool};
+use super::registry::{CallCtx, CallHold, FinishedCall, Registry, Tool};
 use super::stages::{
     Approval, ConfirmDecision, ConfirmInput, IdemRef, PipelineHooks, ReplayDecision, ReserveInput,
     ReserveOutcome, SettingsInput, SettleInput,
@@ -680,9 +680,18 @@ impl Inner {
             key,
             args_hash: &hash,
         });
+        let hold = CallHold::default();
         let (outcome, _) = self
             .run(
-                session, workspace, &tool, args, idem, trace_id, None, approved,
+                session,
+                workspace,
+                &tool,
+                args,
+                idem,
+                trace_id,
+                None,
+                approved,
+                hold.clone(),
             )
             .await;
 
@@ -694,7 +703,9 @@ impl Inner {
         let encoded = serde_json::to_string(&outcome).expect("an Outcome serialises");
         let cut = match &outcome {
             Outcome::Ok(output)
-                if effect != EffectClass::Read && !fits_response_result(&encoded) =>
+                if effect != EffectClass::Read
+                    && (!fits_response_result(&encoded)
+                        || self.hub.failpoints().hit("tools.result_too_large").is_err()) =>
             {
                 truncated(output)
             }
@@ -742,6 +753,16 @@ impl Inner {
             _ => None,
         };
         let db = claim.as_ref().map(|c| c.db.clone());
+        // Until the hook has run: a call that ends some other way (a panic, a dropped future)
+        // after its tool held something releases its row, as the held value's drop undoes the
+        // tool's work ([`CallHold`]).
+        let unsettled = Unsettled {
+            hold: hold.clone(),
+            row: db
+                .clone()
+                .zip(key.clone())
+                .map(|(db, key)| (db, scope.clone(), key)),
+        };
         let (answer, saved) = match claim {
             None => (outcome, true),
             Some(claim) => match claim.finish(keep.then(|| (encoded, self.now_secs()))).await {
@@ -750,25 +771,30 @@ impl Inner {
                 Err(e) => (state_unavailable(&e, trace_id), true),
             },
         };
+        // A test's panic between the tool and its hook (the hook must not be what releases).
+        let _ = self.hub.failpoints().hit("tools.before_finished");
         // The tool's own last word ([`ToolMeta::finished`]).
         let Some(finished) = finished else {
+            unsettled.settled();
             return answer;
         };
         let call = FinishedCall {
+            hold,
             output: ran_ok,
             saved,
             scope: scope.clone(),
             key: key.clone(),
             trace_id: trace_id.to_string(),
         };
-        let Some(replaced) = finished(call).await else {
+        let replaced = finished(call).await;
+        unsettled.settled();
+        let Some(replaced) = replaced else {
             return answer;
         };
-        // The tool undid what it did: the row left `running` is released, so a retry with the
-        // same key runs as a new call.
-        if !saved
-            && let (Some(db), Some(key)) = (db, &key)
-            && let Err(e) = db.get().idem_finish(&scope, key, None).await
+        // The tool undid what it did: its row goes, stored or left `running`, so no replay
+        // answers with what was undone and a retry with the same key runs as a new call.
+        if let (Some(db), Some(key)) = (db, &key)
+            && let Err(e) = db.get().idem_forget(&scope, key).await
         {
             tracing::warn!(tool = %p.name, trace_id, error = %e, "an undone call's idempotency row couldn't be released; a retry with its key waits for the core to restart");
         }
@@ -984,6 +1010,7 @@ impl Inner {
         trace_id: &str,
         retry: Option<Retrying>,
         approved: Option<Approval>,
+        hold: CallHold,
     ) -> (Outcome<ToolOutput>, Option<JobId>) {
         let hooks = &self.hooks;
         let d = tool.descriptor();
@@ -1134,6 +1161,7 @@ impl Inner {
                     args_hash: i.args_hash.to_string(),
                 }),
             }),
+            hold,
         };
         let running = tool.clone();
         let run_ctx = ctx.clone();
@@ -1244,6 +1272,7 @@ impl Inner {
                 always_confirm: interrupted_with_side_effects,
             }),
             approved,
+            CallHold::default(),
         ))
         .await;
         match outcome {
@@ -1521,6 +1550,47 @@ impl DbHandle {
 /// A `running` idempotency row this call owns. [`Claim::finish`] ends it; a claim dropped
 /// without finishing releases the row in a task of its own, which stays in flight until the
 /// release is done.
+/// A call between its row's finish and its tool's `finished` hook ([`CallHold`]): dropped
+/// unsettled after the tool held something, it releases the call's idempotency row.
+struct Unsettled {
+    hold: CallHold,
+    row: Option<(DbHandle, String, String)>,
+}
+
+impl Unsettled {
+    /// The hook ran (or the tool has none): nothing to release.
+    fn settled(mut self) {
+        self.row = None;
+    }
+}
+
+impl Drop for Unsettled {
+    fn drop(&mut self) {
+        let Some((db, scope, key)) = self.row.take() else {
+            return;
+        };
+        if !self.hold.used() {
+            return;
+        }
+        tracing::warn!(
+            scope,
+            key,
+            "a call ended before its tool's finished hook; its idempotency row is released"
+        );
+        // The row first, then what the tool held (whose drop undoes its work): a retry that
+        // finds the work undone also finds its key free.
+        let held = self.hold.take_any();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                if let Err(e) = db.get().idem_forget(&scope, &key).await {
+                    tracing::warn!(scope, key, error = %e, "the idempotency row of an unsettled call couldn't be released");
+                }
+                drop(held);
+            });
+        }
+    }
+}
+
 struct Claim {
     db: DbHandle,
     scope: String,

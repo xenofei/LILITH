@@ -149,7 +149,11 @@ impl Tokens {
 
 /// Run while the writes are paused, after the databases are parked: a test's hook.
 #[doc(hidden)]
-pub type WhilePaused = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
+pub type WhilePaused = Box<dyn FnOnce() -> PausedFuture + Send>;
+
+/// What a [`WhilePaused`] hook returns.
+#[doc(hidden)]
+pub type PausedFuture = BoxFuture<'static, ()>;
 
 /// What [`make`] stages.
 pub struct StageCtx {

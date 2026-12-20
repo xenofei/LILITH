@@ -158,6 +158,21 @@ pub struct Setup {
     pub drain_within: Duration,
     /// The longest one restic call may run.
     pub restic_within: Duration,
+    /// A test's hook, run in each stage's pause; `None` outside the tests.
+    #[doc(hidden)]
+    pub while_paused: Option<PauseHook>,
+}
+
+/// A test's hook run while a stage's pause holds the state databases parked
+/// ([`stage::WhilePaused`]), for every run, given the run's [`OnProgress`].
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct PauseHook(pub Arc<dyn Fn(OnProgress) -> stage::PausedFuture + Send + Sync>);
+
+impl std::fmt::Debug for PauseHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PauseHook")
+    }
 }
 
 impl Setup {
@@ -179,6 +194,7 @@ impl Setup {
             restic_env: SecretEnv::none(),
             drain_within: crate::write_gate::DRAIN_WITHIN,
             restic_within: restic::RUN_LIMIT,
+            while_paused: None,
         }
     }
 }
@@ -208,6 +224,9 @@ pub struct RunCtx {
     pub drain_within: Duration,
     /// The longest one restic call may run (`restic::RUN_LIMIT`).
     pub restic_within: Duration,
+    /// [`Setup::while_paused`].
+    #[doc(hidden)]
+    pub while_paused: Option<PauseHook>,
 }
 
 impl std::fmt::Debug for RunCtx {
@@ -557,7 +576,11 @@ async fn attempt(
         workspace_db,
         clock: ctx.clock.clone(),
         drain_within: ctx.drain_within,
-        while_paused: None,
+        while_paused: ctx.while_paused.clone().map(|h| {
+            let on_progress = ctx.on_progress.clone();
+            let hook: stage::WhilePaused = Box::new(move || (h.0)(on_progress));
+            hook
+        }),
     })
     .await
     {

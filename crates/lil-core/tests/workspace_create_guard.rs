@@ -118,6 +118,7 @@ fn rig(env: &TestEnv, failpoints: Arc<FailPoints>) -> Rig {
         arguments: serde_json::Value::Null,
         retry_of: None,
         redispatch: None,
+        hold: Default::default(),
     };
     Rig { states, reg, ctx }
 }

@@ -247,6 +247,7 @@ impl Fixture {
             cancel: CancellationToken::new(),
             drain_within: DRAIN_WITHIN,
             restic_within: DEADLINE,
+            while_paused: None,
         }
     }
 

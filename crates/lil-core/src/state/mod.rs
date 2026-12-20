@@ -603,6 +603,22 @@ impl StateDb {
         .await
     }
 
+    /// Removes the row `(scope_key, key)`, `running` or `done`: its call's tool undid what it
+    /// did, so no replay may answer with it, and a retry with the key runs as a new call. No
+    /// such row is no error.
+    pub async fn idem_forget(&self, scope_key: &str, key: &str) -> Result<(), StateError> {
+        let (scope_key, key) = (scope_key.to_string(), key.to_string());
+        self.call(move |conn| {
+            conn.execute(
+                "DELETE FROM idempotency WHERE scope = ?1 AND key = ?2",
+                params![scope_key, key],
+            )
+            .map(|_| ())
+            .map_err(|e| sql_error(&e))
+        })
+        .await
+    }
+
     /// Takes the `done` row `(scope_key, key)` back for another run (CORE-091, Appendix F: a
     /// retry with the token of an answered confirmation): when its arguments hash is
     /// `args_hash` and its stored outcome is a `pending_confirmation`, the row becomes

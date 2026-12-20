@@ -58,6 +58,14 @@ pub const NAMES: &[&str] = &[
     // After `asset.trash` moved the whole asset folder to the trash, before the index hears
     // of it (plan 4b, Task 11; CORE-157).
     "store.after_asset_trash",
+    // Plan 6c: in the dispatcher, after a call's idempotency row is finished and before its
+    // tool's `finished` hook (a test's hook panics here; an error is ignored); and an error
+    // at the line cap makes a mutating tool's `ok` count as too large to send.
+    "tools.before_finished",
+    "tools.result_too_large",
+    // Plan 6c: in `backup.run`, after its job was submitted and before the call announces it:
+    // the call waits while it errs (a test holds it here until the job has ended).
+    "backup.run_submitted",
     // After `collection.delete` put the deleted entry in the trash, before the YAML edit takes
     // it out of `registry/collections.yaml` (plan 4b, Task 9; CORE-155).
     "collections.after_payload",
