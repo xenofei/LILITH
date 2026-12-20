@@ -97,7 +97,7 @@ use crate::desktop::{
     start_keep_awake,
 };
 use crate::diagnostics::{
-    Diagnostics, DiagnosticsSources, STORE_FILE, Store, register_diagnostics_tools,
+    CheckSources, Diagnostics, DiagnosticsSources, STORE_FILE, Store, register_diagnostics_tools,
 };
 use crate::docs::{Holds, TestHolds, register_doc_tools, register_test_hold};
 use crate::engines::tools::{EnginesSlot, register_engine_test_tools, register_engine_tools};
@@ -118,9 +118,9 @@ use crate::state::{OnFatal, StateError, StateRegistry};
 use crate::store::Personal;
 use crate::telemetry::{self, HwSources, PowerSettings, Telemetry, TickMode};
 use crate::tools::{
-    AssetServices, Dispatcher, PipelineHooks, Registry, TestGates, TestJobHandler, ToolEstimates,
-    core_registry, register_desktop_tools, register_hw_tick, register_telemetry_tools,
-    register_test_desktop,
+    AssetServices, Dispatcher, DoctorChecks, PipelineHooks, Registry, TestGates, TestJobHandler,
+    ToolEstimates, core_registry, register_desktop_tools, register_hw_tick,
+    register_telemetry_tools, register_test_desktop,
 };
 use crate::transport::serve_with;
 pub use crate::transport::{
@@ -692,6 +692,27 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         Store::open(&cfg.env.local_dir().join(STORE_FILE), cfg.clock.clone()),
     );
     register_diagnostics_tools(&mut registry, &diagnostics);
+    // `workspace.doctor`'s passing checks verify their findings (QA-114).
+    let _ = asset_services.doctor_results.set(diagnostics.clone());
+    // The diagnostics checks (QA-108): the doctor's, in the default workspace; a check that
+    // needs the engine reads whether it is ready.
+    let ready_slot = engine_slot.clone();
+    diagnostics.set_checks(
+        crate::diagnostics::checks::registry(),
+        CheckSources {
+            doctor: Some(DoctorChecks::new(
+                hub.clone(),
+                cfg.probe.clone(),
+                &cfg.git_env,
+                registry.all_tools(),
+            )),
+            engine_ready: Arc::new(move || {
+                ready_slot
+                    .get()
+                    .is_some_and(|e| e.comfy().ready_rx().borrow().1)
+            }),
+        },
+    );
     register_thumbs_tools(&mut registry, &thumbs);
     // The desktop (P4a-R24): the real one on stable and dev, the fake on test channels, so no
     // test reads the real desktop or holds a real power request (QA-038).
@@ -1039,6 +1060,17 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         // Slow operations: one watchdog over the open spans with a budget (QA-107, PDF-R5).
         tokio::spawn(crate::events::span::watch_span_budgets(events.clone())),
     ];
+    // The diagnostics checks by themselves (QA-108): they read the lifecycle's quiet signal
+    // and are never activity (ARCH-020).
+    if let Some(every) = cfg.checks_every {
+        let quiet = lifecycle.clone();
+        helpers.push(tokio::spawn(crate::diagnostics::checks::run_by_themselves(
+            Arc::downgrade(&diagnostics),
+            Arc::new(move || quiet.quiet_for()),
+            every,
+            lifecycle.drain_token(),
+        )));
+    }
     if let Some(pid) = cfg.test_parent_pid.filter(|_| cfg.test_tools) {
         helpers.push(tokio::spawn(watch_test_parent(
             pid,

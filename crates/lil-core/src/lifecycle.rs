@@ -31,6 +31,15 @@
 //! The core's idle exit is [`Lifecycle::drain_if_idle`]: the idle check and the drain under
 //! one lock, so a client that connects meanwhile never meets an idle exit.
 //!
+//! **Quiet** (QA-108; Appendix M "Values", idle). [`Lifecycle::quiet_for`] is the signal the
+//! diagnostics checks read: how long no call has been in flight and no blocker has had work
+//! ([`IdleBlocker::has_work`]: a job, an outside ComfyUI job) while an app is connected. Only
+//! an app's connection counts ([`Lifecycle::app_opened`], a `ui:*` session; not an agent's or
+//! `lil`'s), and quiet is counted from the moment the first app connected at the earliest. The
+//! core has no backup of its own yet; one would count as a blocker with work. It only reads;
+//! the checks never start a call or add a blocker, so they never count as activity and the
+//! idle exit above is unchanged (ARCH-020).
+//!
 //! Then the [`ShutdownStep`]s run grouped by [`ShutdownPhase`], in the ARCH-021 order whatever
 //! the order they were registered in (registration order within a phase). The core then
 //! closes its state databases and its pipe, and exits with [`ShutdownReport::exit_code`].
@@ -180,6 +189,7 @@ impl FollowUp {
             let mut inner = self.shared.lock();
             inner.in_flight += 1;
             inner.idle_since = None;
+            inner.quiet_since = None;
         }
         CallGuard {
             shared: self.shared,
@@ -193,6 +203,9 @@ impl Drop for CallGuard {
             let mut inner = self.shared.lock();
             inner.in_flight -= 1;
             self.shared.restart_idle(&mut inner);
+            if inner.in_flight == 0 {
+                inner.quiet_since = Some(self.shared.clock.monotonic());
+            }
         }
         self.shared.changed.notify_waiters();
     }
@@ -220,6 +233,11 @@ struct Inner {
     steps: Vec<Arc<dyn ShutdownStep>>,
     /// Monotonic time the current idle period began; `None` while busy.
     idle_since: Option<Duration>,
+    /// Monotonic time the current quiet period began ([`Lifecycle::quiet_for`]); `None` while
+    /// a call is in flight or a blocker has work.
+    quiet_since: Option<Duration>,
+    /// Connected apps (`ui:*` sessions; [`Lifecycle::app_opened`]).
+    apps: usize,
     reason: Option<DrainReason>,
     /// When the wait for running work ends; `None` with a reason: no limit. An escalation
     /// can only bring it closer (`DrainReason::budget` from the escalation, or the old one).
@@ -265,6 +283,8 @@ impl Lifecycle {
                     blockers: Vec::new(),
                     steps: Vec::new(),
                     idle_since: Some(now),
+                    quiet_since: Some(now),
+                    apps: 0,
                     reason: None,
                     deadline: None,
                 }),
@@ -279,6 +299,22 @@ impl Lifecycle {
         let mut inner = self.shared.lock();
         inner.connections += 1;
         self.shared.restart_idle(&mut inner);
+    }
+
+    /// An app's (`ui:*`) session is ready: with no app connected before, the quiet period
+    /// ([`Lifecycle::quiet_for`]) starts now.
+    pub fn app_opened(&self) {
+        let mut inner = self.shared.lock();
+        if inner.apps == 0 {
+            inner.quiet_since = Some(self.shared.clock.monotonic());
+        }
+        inner.apps += 1;
+    }
+
+    /// An app's session's connection closed.
+    pub fn app_closed(&self) {
+        let mut inner = self.shared.lock();
+        inner.apps = inner.apps.saturating_sub(1);
     }
 
     /// A counted connection closed (or stopped counting: a refused one, ruling P23).
@@ -298,6 +334,7 @@ impl Lifecycle {
         let mut inner = self.shared.lock();
         inner.in_flight += 1;
         inner.idle_since = None;
+        inner.quiet_since = None;
         CallGuard {
             shared: self.shared.clone(),
         }
@@ -313,6 +350,7 @@ impl Lifecycle {
         }
         inner.in_flight += 1;
         inner.idle_since = None;
+        inner.quiet_since = None;
         Some(CallGuard {
             shared: self.shared.clone(),
         })
@@ -367,6 +405,22 @@ impl Lifecycle {
     pub fn has_work(&self) -> bool {
         let blockers = self.shared.lock().blockers.clone();
         blockers.iter().any(|b| b.has_work())
+    }
+
+    /// How long the core has been quiet (module docs): no call in flight and no blocker with
+    /// work, while an app is connected. `None` while a call runs, a blocker has work, no app is
+    /// connected, or the core drains. A blocker's work restarts the quiet period at
+    /// the first look that sees it done. It changes nothing the idle exit reads.
+    pub fn quiet_for(&self) -> Option<Duration> {
+        let working = self.has_work();
+        let mut inner = self.shared.lock();
+        if working || inner.in_flight > 0 || inner.reason.is_some() {
+            inner.quiet_since = None;
+            return None;
+        }
+        let now = self.shared.clock.monotonic();
+        let since = *inner.quiet_since.get_or_insert(now);
+        (inner.apps > 0).then(|| now.saturating_sub(since))
     }
 
     /// The idle decision, under the lock (module docs).
@@ -683,6 +737,50 @@ mod tests {
         clock.advance(Duration::from_secs(599));
         assert_eq!(lc.tick(), None);
         clock.advance(Duration::from_secs(1));
+        assert_eq!(lc.tick(), Some(DrainReason::Idle));
+    }
+
+    /// The checks' quiet signal (QA-108): counted from the last call or job, or from the
+    /// first app's connection, while an app is connected; reading it is not activity.
+    #[test] // spec: QA-108, ARCH-020
+    fn quiet_counts_from_the_last_call_or_job_while_an_app_is_connected() {
+        let clock = FakeClock::new();
+        let lc = lifecycle(&clock);
+        let minutes = |m: u64| Duration::from_secs(60 * m);
+        assert_eq!(lc.quiet_for(), None, "no app is connected");
+        clock.advance(minutes(30));
+        lc.connection_opened();
+        assert_eq!(lc.quiet_for(), None, "a client that isn't an app");
+        lc.app_opened();
+        clock.advance(minutes(3));
+        assert_eq!(
+            lc.quiet_for(),
+            Some(minutes(3)),
+            "from the app's connection, not before"
+        );
+        let call = lc.try_call_started().unwrap();
+        assert_eq!(lc.quiet_for(), None, "a call is in flight");
+        clock.advance(minutes(1));
+        drop(call);
+        clock.advance(minutes(2));
+        assert_eq!(lc.quiet_for(), Some(minutes(2)), "from the call's end");
+        let job = Flag::new(true);
+        lc.add_blocker(job.clone());
+        assert_eq!(lc.quiet_for(), None, "a job runs");
+        job.set(false);
+        assert_eq!(
+            lc.quiet_for(),
+            Some(Duration::ZERO),
+            "from the first look without it"
+        );
+        clock.advance(minutes(5));
+        assert_eq!(lc.quiet_for(), Some(minutes(5)));
+        // Reading it never holds the idle exit: 10 minutes after the last client, it drains.
+        lc.app_closed();
+        lc.connection_closed();
+        assert_eq!(lc.quiet_for(), None);
+        clock.advance(minutes(10));
+        assert_eq!(lc.quiet_for(), None);
         assert_eq!(lc.tick(), Some(DrainReason::Idle));
     }
 

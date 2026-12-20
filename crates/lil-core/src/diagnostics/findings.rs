@@ -18,8 +18,11 @@
 //!   until the time picked, then it is `ongoing` (`verifying` when it carries a claim): Diagnostics' snooze timer ends it then
 //!   ([`Findings::next_wake`]), and a read or a report that comes first ends it too; it is
 //!   counted while snoozed. `dismissed` is yours. Each change publishes one `finding_changed`, the finding's
-//!   first (to `new`, `was` null) included. `verifying` and `verified_fixed` come from the fix
-//!   lifecycle (plan DF Task 23), which fills `claim` and `verified_fixed_at`.
+//!   first (to `new`, `was` null) included. `verifying` comes from the fix lifecycle (plan DF
+//!   Task 23), which fills `claim`. Its detector or check passing again makes an open finding
+//!   `verified_fixed`, with or without a claim (QA-114; [`Findings::pass`]), and sets
+//!   `verified_fixed_at`; a claim it carries stays, so a later occurrence says what it came
+//!   back after.
 //! - **The list** (`diagnostics.findings`) holds the findings not yet aged out (every open one,
 //!   and a closed one whose last occurrence is within the store's 90 days), those that need you
 //!   first, then by code and place. It is cut at [`MAX_LISTED`], which keeps its answer far
@@ -489,6 +492,33 @@ impl Findings {
             .is_none_or(|e| e.opens_row(now))
     }
 
+    /// The detector or check of `code` at `place` passed at `now_ms` (Unix ms): its open
+    /// finding becomes `verified_fixed` (QA-114, module docs). `None`, with nothing changed,
+    /// when it has no finding there or its finding is closed.
+    pub fn pass(
+        &mut self,
+        code: &str,
+        place: &Place,
+        now_ms: i64,
+        fx: &mut Effects,
+    ) -> Option<Finding> {
+        let entry = self.by_key.get_mut(&finding_key(code, place))?;
+        entry.wake(now_ms, fx);
+        if !entry.state.is_open() {
+            return None;
+        }
+        entry.set(State::VerifiedFixed, fx);
+        entry.verified_fixed_at_ms = Some(now_ms);
+        entry.window = None;
+        fx.rows.push(entry.row());
+        Some(entry.view())
+    }
+
+    /// The finding of `code` at `place`, if there is one.
+    pub fn of(&self, code: &str, place: &Place) -> Option<Finding> {
+        self.by_key.get(&finding_key(code, place)).map(Entry::view)
+    }
+
     /// Ends every snooze whose time has come, as of `now_ms`.
     pub fn wake(&mut self, now_ms: i64, fx: &mut Effects) {
         for entry in self.by_key.values_mut() {
@@ -632,6 +662,47 @@ mod tests {
             "571a9d9ccce880deed9a98406a40a0af55c83611e711d897b3378a59c5f80b20"
         );
         assert_eq!(finding_id("store.disk_full", &place), "F-571a9d");
+    }
+
+    /// QA-114: its detector or check passing verifies an open finding, with or without a claim;
+    /// a pass changes nothing else.
+    #[test] // spec: QA-114
+    fn a_pass_verifies_an_open_finding_and_nothing_else() {
+        let place = Place::new(Component::Workspace, "0123456789abcdef");
+        let code = "store.disk_full";
+        let mut findings = Findings::load(Vec::new());
+        let mut fx = Effects::default();
+        assert!(findings.pass(code, &place, 1_000, &mut fx).is_none());
+        assert!(fx.rows.is_empty() && fx.events.is_empty(), "no finding yet");
+        let keep = || Kept {
+            message: "full".into(),
+            data: None,
+            span: None,
+        };
+        findings.occur(code, &place, 1_000, Duration::ZERO, keep, &mut fx);
+
+        let mut fx = Effects::default();
+        let passed = findings.pass(code, &place, 2_000, &mut fx).unwrap();
+        assert_eq!(passed.state, State::VerifiedFixed);
+        assert_eq!(
+            fx.events,
+            vec![changed(&passed.id, State::VerifiedFixed, Some(State::New))]
+        );
+        assert!(
+            matches!(&fx.rows[..], [Row::Finding(r)] if r.verified_fixed_at_ms == Some(2_000)),
+            "{:?}",
+            fx.rows
+        );
+
+        let mut fx = Effects::default();
+        assert!(findings.pass(code, &place, 3_000, &mut fx).is_none());
+        assert!(
+            fx.rows.is_empty() && fx.events.is_empty(),
+            "a closed one stays"
+        );
+        // It happening again brings it back.
+        findings.occur(code, &place, 4_000, Duration::from_secs(4), keep, &mut fx);
+        assert_eq!(findings.of(code, &place).unwrap().state, State::CameBack);
     }
 
     #[test] // spec: QA-113

@@ -14,6 +14,8 @@
 //!   `trash.restore {to}`; `tools` never names `resources`, so `server` wires it from there.
 //! - [`OutputFolder`]: the owned engine's output folder, one an agent may import from
 //!   (CORE-029); `tools` never names `engines`, so `server` wires it from the engines slot.
+//! - [`DoctorResults`](super::DoctorResults): where `workspace.doctor`'s results go (QA-108,
+//!   QA-114); `tools` never names `diagnostics`, so `server` wires Diagnostics there.
 //!
 //! [`AssetServices`] holds them as **late-bound slots**: `core_registry` builds the tools before
 //! the dispatcher, while the jobs and the engines exist only after it, so `server` makes the
@@ -31,6 +33,7 @@ use futures_util::future::BoxFuture;
 use lil_protocol::ErrorBody;
 use lil_protocol::app::{ThumbItem, ThumbsRequestParams};
 
+use super::doctor_tools::DoctorResultsSlot;
 use crate::store::WsPath;
 use crate::workspace::OpenWorkspace;
 
@@ -175,6 +178,7 @@ pub struct AssetServices {
     pub thumbs: Arc<OnceLock<Arc<dyn Thumbnails>>>,
     pub resource_ids: Arc<OnceLock<Arc<dyn ResourceIds>>>,
     pub engine_output: Arc<OnceLock<Arc<dyn OutputFolder>>>,
+    pub doctor_results: DoctorResultsSlot,
 }
 
 impl AssetServices {
@@ -191,6 +195,7 @@ impl std::fmt::Debug for AssetServices {
             .field("thumbs", &self.thumbs.get().is_some())
             .field("resource_ids", &self.resource_ids.get().is_some())
             .field("engine_output", &self.engine_output.get().is_some())
+            .field("doctor_results", &self.doctor_results.get().is_some())
             .finish()
     }
 }

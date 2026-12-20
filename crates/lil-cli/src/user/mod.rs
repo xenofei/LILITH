@@ -150,7 +150,15 @@ pub enum UserCommand {
     /// Check the suite's state database, the workspace registry and the default workspace, and
     /// repair what is safe to repair. Anything persistent beyond that is done only after you
     /// type y.
-    Doctor,
+    Doctor {
+        /// List the diagnostics checks instead, one line each: its id, its error code and when
+        /// it runs by itself (start, idle or doctor_only).
+        #[arg(long, conflicts_with = "check")]
+        list: bool,
+        /// Run only the diagnostics check <ID> and print its result. It changes nothing.
+        #[arg(long, value_name = "ID")]
+        check: Option<String>,
+    },
     /// Open the confirmation window: starts lil-image.exe beside lil.exe on the confirmation
     /// <ID>, or on every pending one. It opens without taking the focus (its taskbar button
     /// flashes). For use at a terminal, not in scripts.
@@ -241,7 +249,11 @@ pub fn run(cmd: UserCommand, global: &GlobalArgs) -> i32 {
             notify::run(global, &paths, by.as_deref(), session.as_deref())
         }
         UserCommand::Note { text, kind, attach } => note::run(global, &text, kind, &attach),
-        UserCommand::Doctor => doctor::run(global),
+        UserCommand::Doctor { list: true, .. } => doctor::list(global),
+        UserCommand::Doctor {
+            check: Some(id), ..
+        } => doctor::check(global, &id),
+        UserCommand::Doctor { .. } => doctor::run(global),
         UserCommand::ConfirmWindow { id } => confirm_window::run(global, id.as_deref()),
         UserCommand::Hook { event } => Ok(hook::run(event, global)),
         UserCommand::Test { real: _, record } => test_real::run(record.as_deref()),
@@ -667,15 +679,40 @@ mod tests {
     fn doctor_parses() {
         assert!(matches!(
             user(parse(&["lil", "doctor"])),
-            UserCommand::Doctor
+            UserCommand::Doctor {
+                list: false,
+                check: None
+            }
         ));
         let cli = parse(&["lil", "--non-interactive", "doctor"]);
         assert!(cli.global.non_interactive);
-        assert!(matches!(user(cli), UserCommand::Doctor));
+        assert!(matches!(
+            user(cli),
+            UserCommand::Doctor {
+                list: false,
+                check: None
+            }
+        ));
         assert!(
             Cli::try_parse_from(["lil", "doctor", "extra"]).is_err(),
-            "doctor takes no argument"
+            "doctor takes no positional argument"
         );
+        // QA-108: `--list` and `--check <id>`, not both.
+        assert!(matches!(
+            user(parse(&["lil", "doctor", "--list"])),
+            UserCommand::Doctor {
+                list: true,
+                check: None
+            }
+        ));
+        match user(parse(&["lil", "doctor", "--check", "git.core_longpaths"])) {
+            UserCommand::Doctor { list: false, check } => {
+                assert_eq!(check.as_deref(), Some("git.core_longpaths"));
+            }
+            other => panic!("not doctor --check: {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["lil", "doctor", "--check"]).is_err());
+        assert!(Cli::try_parse_from(["lil", "doctor", "--list", "--check", "x"]).is_err());
     }
 
     #[test] // spec: ARCH-016

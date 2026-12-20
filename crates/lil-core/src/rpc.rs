@@ -338,6 +338,10 @@ impl RpcRouter {
                     self.cancel_app_prompts(id);
                 }
             }
+            // An app counts for the diagnostics checks' quiet signal (QA-108).
+            if matches!(session.caller, CallerKind::Ui(_)) {
+                self.lifecycle.app_opened();
+            }
             conn.state = ConnState::Ready(session);
             conn.app = app;
             conn.hello_settled.cancel();
@@ -1364,6 +1368,7 @@ impl Router for RpcRouter {
                     // An app's pending cap confirmations end with its process, or at once
                     // when it has switched workspace (module docs).
                     if matches!(session.caller, CallerKind::Ui(_)) {
+                        self.lifecycle.app_closed();
                         self.app_connection_closed(&conns, session, gone.app);
                     }
                 }

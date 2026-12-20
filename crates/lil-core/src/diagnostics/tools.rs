@@ -9,8 +9,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DEFAULT_RECENT, DIAGNOSTICS_MODULE, Diagnostics, ErrorGroup, Finding, MAX_RECENT, Refused,
-    State,
+    CheckInfo, DEFAULT_RECENT, DIAGNOSTICS_MODULE, Diagnostics, ErrorGroup, Finding, MAX_RECENT,
+    Refused, State,
 };
 use crate::jobs::JobId;
 use crate::telemetry::{format_ts, parse_ts};
@@ -69,9 +69,33 @@ const SNOOZE_DESCRIPTION: &str = "Snoozes an open finding until `until` (RFC 333
 const DISMISS_DESCRIPTION: &str = "Dismisses a finding. If it happens again it comes back \
     (came_back). Returns it.";
 
+const CHECKS_DESCRIPTION: &str = "Lists the diagnostics checks of the suite's setup: each \
+    with its id, its error code (check.<id>), when it runs by itself (start: at app start and \
+    when the PC is idle; idle: when idle; doctor_only: only when asked), whether it needs a \
+    running engine, how often it runs by itself at most (interval_s), and its last run (RFC 3339 \
+    UTC) and that run's state (ok, fixed, problem, info or skipped) when it has run.";
+
+const CHECK_RUN_DESCRIPTION: &str = "Runs one diagnostics check by its id now and returns its \
+    result {id, state, detail}. It changes nothing: the workspace checks run in the default \
+    workspace as workspace.doctor with fix false does. A problem opens the check's finding at \
+    check:<id>, as does an info of a check whose code doesn't need you; a pass verifies the \
+    check's open finding. The finding it opened or verified is returned with it.";
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NoArgs {}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CheckArgs {
+    /// A check's id, as diagnostics.checks lists it.
+    id: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct ChecksResult {
+    checks: Vec<CheckInfo>,
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -167,6 +191,7 @@ struct BundleArgs {
 /// Registers the `diagnostics.*` tools (the table in the module docs of [`super`]) on `reg`.
 pub fn register_diagnostics_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
     register_findings_tools(reg, diagnostics);
+    register_check_tools(reg, diagnostics);
     let d = diagnostics.clone();
     reg.register(typed_tool(
         "diagnostics.recent",
@@ -236,6 +261,50 @@ pub fn register_diagnostics_tools(reg: &mut Registry, diagnostics: &Arc<Diagnost
                     health.unknown_kinds
                 );
                 Ok((health, summary))
+            })
+        },
+    ));
+}
+
+/// `diagnostics.checks` and `diagnostics.check_run`. An unknown check is
+/// `diagnostics.finding_unknown` (Appendix M "Tools").
+fn register_check_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
+    let d = diagnostics.clone();
+    reg.register(typed_tool(
+        "diagnostics.checks",
+        CHECKS_DESCRIPTION,
+        EffectClass::Read,
+        DIAGNOSTICS_MODULE,
+        move |_ctx, _args: NoArgs| {
+            let d = d.clone();
+            Box::pin(async move {
+                let checks = d.checks();
+                let summary = format!("{} check(s)", checks.len());
+                Ok((ChecksResult { checks }, summary))
+            })
+        },
+    ));
+    let d = diagnostics.clone();
+    reg.register(typed_tool(
+        "diagnostics.check_run",
+        CHECK_RUN_DESCRIPTION,
+        EffectClass::Write,
+        DIAGNOSTICS_MODULE,
+        move |ctx, args: CheckArgs| {
+            let d = d.clone();
+            Box::pin(async move {
+                let ran = d.run_check(&args.id).await.ok_or_else(|| {
+                    ErrorBody::new(
+                        &codes::DIAGNOSTICS_FINDING_UNKNOWN,
+                        format!(
+                            "Diagnostics has no check {}; diagnostics.checks lists them",
+                            args.id
+                        ),
+                        ctx.trace_id.clone(),
+                    )
+                })?;
+                let summary = format!("{}: {}", ran.check.state.as_str(), ran.check.detail);
+                Ok((ran, summary))
             })
         },
     ));

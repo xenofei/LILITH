@@ -320,7 +320,7 @@ pub const META: &[(&CodeSpec, CodeMeta)] = &[
     ),
     (
         &c::CHECK_CLAUDE_RULES,
-        NEEDS_YOU.with_fixes(&[FixId::ClaudeRules]),
+        NEEDS_YOU.with_fixes(&[FixId::RunCheckAgain]),
     ),
     (
         &c::CHECK_INSTRUCTION_WORKSPACE_FOLDER,

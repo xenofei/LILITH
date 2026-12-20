@@ -945,7 +945,8 @@ pub(crate) enum HookState {
 }
 
 /// The pre-commit hook's state. `core.hooksPath` is read through the store's git runner in the
-/// workspace repository, with git's normal scopes (the ones git itself honours).
+/// workspace repository, with git's normal scopes (the ones git itself honours), taking no
+/// optional lock (`--no-optional-locks`; the doctor's check, QA-108).
 ///
 /// # Errors
 /// Why `core.hooksPath` can't be read (no `git` on `PATH`, a failing `git config`).
@@ -958,7 +959,10 @@ pub(crate) async fn hook_state(
         return Ok(HookState::NoRepository);
     }
     let out = store
-        .git(&["config", "--get", "core.hooksPath"], git_env)
+        .git(
+            &["--no-optional-locks", "config", "--get", "core.hooksPath"],
+            git_env,
+        )
         .await
         .map_err(|e| e.to_string())?;
     match out.code {

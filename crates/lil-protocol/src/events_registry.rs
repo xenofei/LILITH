@@ -21,8 +21,8 @@
 
 use crate::events::SpanKind;
 
-/// The registry's version: raised by each change to [`EVENTS`]. 2 added `slow_operation`, `failure` and
-/// `finding_changed`.
+/// The registry's version: raised by each change to [`EVENTS`]. 2 added `slow_operation`, `failure`,
+/// `finding_changed` and `check_ran`.
 pub const REGISTRY_VERSION: u32 = 2;
 
 /// The kind of a topic whose events carry no `kind` (module docs).
@@ -309,6 +309,16 @@ pub const EVENTS: &[EventKind] = &[
             "finding_changed",
             &["finding", "state", "was"],
             "QA-113",
+        ),
+    ),
+    // One `check_ran` per diagnostics check run (Appendix M "Diagnostics checks").
+    since(
+        2,
+        kind(
+            "diagnostics",
+            "check_ran",
+            &["check", "state", "finding?"],
+            "QA-108",
         ),
     ),
     // `test.emit`'s topics, on test channels only (QA-066).

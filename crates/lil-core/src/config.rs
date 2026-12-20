@@ -156,6 +156,9 @@ pub enum ParentWatchStep {
 #[doc(hidden)]
 pub type ParentWatchFault = Arc<dyn Fn(ParentWatchStep) -> io::Result<()> + Send + Sync>;
 
+/// How often the diagnostics checks look whether checks are due (QA-108).
+pub const CHECKS_EVERY: Duration = Duration::from_secs(60);
+
 /// The core's configuration.
 #[derive(Clone)]
 pub struct CoreConfig {
@@ -193,6 +196,10 @@ pub struct CoreConfig {
     pub sockets: Arc<dyn SocketTable>,
     /// The channel is `test-*`: the test tools are registered.
     pub test_tools: bool,
+    /// How often the diagnostics checks look whether checks are due (QA-108;
+    /// `diagnostics::checks::run_by_themselves`): [`CHECKS_EVERY`] on stable and dev; `None` on
+    /// a test channel, where a check runs only when asked, unless an in-process test sets it.
+    pub checks_every: Option<Duration>,
     /// Test channels only: the core exits 0 once this process is gone.
     pub test_parent_pid: Option<u32>,
     /// The fail points `LIL_TEST_FAILPOINTS` arms (test channels of non-stable builds only;
@@ -268,6 +275,7 @@ impl CoreConfig {
             fake_hw: knobs.fake_hw,
             sockets,
             test_tools,
+            checks_every: (!test_tools).then_some(CHECKS_EVERY),
             test_parent_pid: overrides.parent_pid,
             failpoints,
             probe: Arc::new(SystemProbe),

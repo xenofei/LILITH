@@ -1,0 +1,696 @@
+//! The diagnostics checks (QA-108, QA-114, ARCH-020; PDF-R10; Appendix M "Diagnostics checks"):
+//! when they run by themselves (in process, with a fake clock and a quiet signal the test
+//! sets), how often (a `skipped` run not counted, a clock gone back), that they never keep the
+//! core running (a slow one neither), the findings a run, or `workspace.doctor`, opens and
+//! verifies, a check that needs the engine, and that every git command a check runs takes no
+//! optional lock (through a real test-channel core, `diagnostics.check_run`).
+//!
+//! Durations are failure deadlines, and the short pauses that show something did *not* happen
+//! (QA-031).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use lil_core::diagnostics::checks::{
+    CHECK_IDS, CHECK_INTERVAL, CheckFuture, IDLE_AFTER, Quiet, RETRY_SKIPPED, code_of,
+    run_by_themselves,
+};
+use lil_core::diagnostics::{
+    Check, CheckRun, CheckSources, CheckState, DIAGNOSTICS_TOPIC, Diagnostics, DiagnosticsSources,
+    Runs, STORE_FILE, Store,
+};
+use lil_core::events::EventBus;
+use lil_core::identity::TrustedDirs;
+use lil_core::lifecycle::{DrainReason, IDLE_EXIT_AFTER, Lifecycle};
+use lil_core::{CoreConfig, CoreThread, start_in_thread};
+use lil_platform::Clock;
+use lil_testkit::files::write_file;
+use lil_testkit::{FakeClock, RawPipe, TestApp, TestEnv, ensure_built};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+const DEADLINE: Duration = Duration::from_secs(60);
+/// The loop's look in the in-process tests.
+const EVERY: Duration = Duration::from_millis(10);
+/// Long enough for the loop to look many times: what hasn't run by then doesn't.
+const PAUSE: Duration = Duration::from_millis(300);
+
+/// A check of `id` that counts its runs and returns `state`.
+fn counted(id: &'static str, runs: Runs, state: CheckState) -> (Check, Arc<AtomicUsize>) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    let run = CheckRun::Own(Arc::new(move || -> CheckFuture {
+        seen.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { (state, "counted".to_string()) })
+    }));
+    (Check::new(id, runs, run).expect("a check code"), count)
+}
+
+/// Diagnostics over `env`'s store with `clock`, its `diagnostics` events sent to the returned
+/// receiver.
+async fn diagnostics(
+    env: &TestEnv,
+    clock: &Arc<FakeClock>,
+) -> (Arc<Diagnostics>, tokio::sync::mpsc::Receiver<String>) {
+    let bus = Arc::new(EventBus::new(clock.clone()));
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(1024);
+    bus.attach(1, tx);
+    bus.subscribe(1, &[DIAGNOSTICS_TOPIC.to_string()], &BTreeMap::new())
+        .await;
+    let d = Diagnostics::new(
+        env.env.clone(),
+        clock.clone(),
+        bus.clone(),
+        DiagnosticsSources::default(),
+        Store::open(&env.env.local_dir().join(STORE_FILE), clock.clone()),
+    );
+    bus.set_sink(d.store().event_sink());
+    (d, rx)
+}
+
+/// A quiet signal the test sets.
+fn quiet_signal() -> (Quiet, Arc<Mutex<Option<Duration>>>) {
+    let quiet = Arc::new(Mutex::new(None));
+    let read = quiet.clone();
+    (Arc::new(move || *read.lock().unwrap()), quiet)
+}
+
+async fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + DEADLINE;
+    while !done() {
+        assert!(Instant::now() < deadline, "never: {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn runs(count: &AtomicUsize) -> usize {
+    count.load(Ordering::SeqCst)
+}
+
+/// A check of `id` that counts its runs and returns the state the test sets.
+fn switched(id: &'static str, runs: Runs) -> (Check, Arc<AtomicUsize>, Arc<Mutex<CheckState>>) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let state = Arc::new(Mutex::new(CheckState::Ok));
+    let (seen, now) = (count.clone(), state.clone());
+    let run = CheckRun::Own(Arc::new(move || -> CheckFuture {
+        seen.fetch_add(1, Ordering::SeqCst);
+        let state = *now.lock().unwrap();
+        Box::pin(async move { (state, "switched".to_string()) })
+    }));
+    (
+        Check::new(id, runs, run).expect("a check code"),
+        count,
+        state,
+    )
+}
+
+/// Starts `d`'s checks by themselves with no quiet (only the start checks, at start and at an
+/// app's start); stop them with the returned token.
+fn loop_start_checks(d: &Arc<Diagnostics>) -> (CancellationToken, tokio::task::JoinHandle<()>) {
+    let stop = CancellationToken::new();
+    let looping = tokio::spawn(run_by_themselves(
+        Arc::downgrade(d),
+        Arc::new(|| None),
+        EVERY,
+        stop.clone(),
+    ));
+    (stop, looping)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-108
+async fn checks_run_at_start_and_when_idle() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, _events) = diagnostics(&env, &clock).await;
+    let (start, started) = counted("git.core_longpaths", Runs::Start, CheckState::Ok);
+    let (idle, idled) = counted("workspace.orphans", Runs::Idle, CheckState::Ok);
+    let (asked, asked_runs) = counted("git.repository", Runs::DoctorOnly, CheckState::Ok);
+    d.set_checks(vec![start, idle, asked], CheckSources::default());
+    let (quiet, set_quiet) = quiet_signal();
+    let stop = CancellationToken::new();
+    let looping = tokio::spawn(run_by_themselves(
+        Arc::downgrade(&d),
+        quiet,
+        EVERY,
+        stop.clone(),
+    ));
+
+    // At start: the start checks only.
+    wait_for("the start check at start", || runs(&started) == 1).await;
+    tokio::time::sleep(PAUSE).await;
+    assert_eq!((runs(&idled), runs(&asked_runs)), (0, 0), "not idle yet");
+
+    // Quiet, but for less than 5 minutes: still nothing more.
+    *set_quiet.lock().unwrap() = Some(Duration::from_secs(4 * 60 + 59));
+    tokio::time::sleep(PAUSE).await;
+    assert_eq!(runs(&idled), 0, "quiet for less than 5 minutes");
+
+    // Idle: the idle checks; the start check isn't due again, a doctor-only one never runs.
+    *set_quiet.lock().unwrap() = Some(Duration::from_secs(5 * 60));
+    wait_for("the idle check when idle", || runs(&idled) == 1).await;
+    tokio::time::sleep(PAUSE).await;
+    assert_eq!((runs(&started), runs(&asked_runs)), (1, 0));
+
+    // An app's start, 6 hours on: the start checks again, not the idle ones.
+    *set_quiet.lock().unwrap() = None;
+    clock.advance(CHECK_INTERVAL);
+    d.app_started();
+    wait_for("the start check at an app's start", || runs(&started) == 2).await;
+    tokio::time::sleep(PAUSE).await;
+    assert_eq!((runs(&idled), runs(&asked_runs)), (1, 0));
+
+    // On request, any check runs, whenever.
+    let ran = d.run_check("git.repository").await.expect("a check");
+    assert_eq!(ran.check.state, CheckState::Ok);
+    assert_eq!(runs(&asked_runs), 1);
+    stop.cancel();
+    looping.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-108
+async fn each_check_at_most_every_6_hours() {
+    assert_eq!(CHECK_INTERVAL, Duration::from_secs(6 * 60 * 60));
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (quiet, set_quiet) = quiet_signal();
+    *set_quiet.lock().unwrap() = Some(Duration::from_secs(60 * 60));
+    {
+        let (d, _events) = diagnostics(&env, &clock).await;
+        let (start, started) = counted("git.core_longpaths", Runs::Start, CheckState::Ok);
+        let (idle, idled) = counted("workspace.orphans", Runs::Idle, CheckState::Ok);
+        d.set_checks(vec![start, idle], CheckSources::default());
+        let stop = CancellationToken::new();
+        let looping = tokio::spawn(run_by_themselves(
+            Arc::downgrade(&d),
+            quiet.clone(),
+            EVERY,
+            stop.clone(),
+        ));
+        wait_for("both checks once", || {
+            runs(&started) == 1 && runs(&idled) == 1
+        })
+        .await;
+        clock.advance(CHECK_INTERVAL - Duration::from_secs(1));
+        tokio::time::sleep(PAUSE).await;
+        assert_eq!(
+            (runs(&started), runs(&idled)),
+            (1, 1),
+            "a second short of 6 h"
+        );
+        clock.advance(Duration::from_secs(1));
+        wait_for("both checks again at 6 h", || {
+            runs(&started) == 2 && runs(&idled) == 2
+        })
+        .await;
+        stop.cancel();
+        looping.await.unwrap();
+        d.store().close();
+    }
+
+    // The next core reads each check's last run from its heartbeat: nothing is due yet.
+    let (d, _events) = diagnostics(&env, &clock).await;
+    let (start, started) = counted("git.core_longpaths", Runs::Start, CheckState::Ok);
+    let (idle, idled) = counted("workspace.orphans", Runs::Idle, CheckState::Ok);
+    d.set_checks(vec![start, idle], CheckSources::default());
+    let listed = d.checks();
+    assert!(
+        listed
+            .iter()
+            .all(|c| c.last_run.is_some() && c.state.is_none()),
+        "{listed:?}"
+    );
+    let stop = CancellationToken::new();
+    let looping = tokio::spawn(run_by_themselves(
+        Arc::downgrade(&d),
+        quiet,
+        EVERY,
+        stop.clone(),
+    ));
+    tokio::time::sleep(PAUSE).await;
+    assert_eq!(
+        (runs(&started), runs(&idled)),
+        (0, 0),
+        "ran less than 6 h ago"
+    );
+    stop.cancel();
+    looping.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-108
+async fn a_skipped_run_does_not_count_and_is_retried_later() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, _events) = diagnostics(&env, &clock).await;
+    let (check, count, state) = switched("git.core_longpaths", Runs::Start);
+    d.set_checks(vec![check], CheckSources::default());
+    let (stop, looping) = loop_start_checks(&d);
+    wait_for("the check at start", || runs(&count) == 1).await;
+
+    // 6 hours on it is due again, and skipped (no default workspace, say).
+    clock.advance(CHECK_INTERVAL);
+    *state.lock().unwrap() = CheckState::Skipped;
+    d.app_started();
+    wait_for("the check skipped", || runs(&count) == 2).await;
+
+    // Not tried again in a tight loop: each app's start looks, nothing runs for a minute.
+    for _ in 0..3 {
+        d.app_started();
+        tokio::time::sleep(PAUSE / 3).await;
+    }
+    assert_eq!(
+        runs(&count),
+        2,
+        "a skipped check waits before it is tried again"
+    );
+
+    // A minute on it is tried again: the skipped run didn't count towards the 6 hours.
+    clock.advance(RETRY_SKIPPED);
+    *state.lock().unwrap() = CheckState::Ok;
+    d.app_started();
+    wait_for("the check tried again", || runs(&count) == 3).await;
+
+    // That run counted: not due again.
+    clock.advance(RETRY_SKIPPED);
+    d.app_started();
+    tokio::time::sleep(PAUSE).await;
+    assert_eq!(runs(&count), 3, "ran a minute ago");
+    stop.cancel();
+    looping.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-108
+async fn a_last_run_later_than_now_is_due() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, _events) = diagnostics(&env, &clock).await;
+    let (check, count, _state) = switched("git.core_longpaths", Runs::Start);
+    d.set_checks(vec![check], CheckSources::default());
+    let (stop, looping) = loop_start_checks(&d);
+    wait_for("the check at start", || runs(&count) == 1).await;
+    d.app_started();
+    tokio::time::sleep(PAUSE).await;
+    assert_eq!(runs(&count), 1, "ran just now");
+
+    // The wall clock goes back an hour: its last run is in the future, so it runs again.
+    clock.shift_utc(-60 * 60);
+    d.app_started();
+    wait_for("the check after the clock went back", || runs(&count) == 2).await;
+    stop.cancel();
+    looping.await.unwrap();
+}
+
+#[tokio::test] // spec: QA-108, QA-114
+async fn a_passing_check_verifies_a_snoozed_finding() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, _events) = diagnostics(&env, &clock).await;
+    let (check, _count, state) = switched("git.core_longpaths", Runs::Start);
+    d.set_checks(vec![check], CheckSources::default());
+
+    *state.lock().unwrap() = CheckState::Problem;
+    let failed = d.run_check("git.core_longpaths").await.expect("a check");
+    let finding = failed.finding.expect("a finding");
+    let in_a_day = clock.utc_now() + Duration::from_secs(24 * 60 * 60);
+    let until_ms = i64::try_from(
+        in_a_day
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let snoozed = d.snooze(&finding.id, until_ms).expect("snoozed");
+    assert_eq!(serde_json::to_value(snoozed[0].state).unwrap(), "snoozed");
+
+    *state.lock().unwrap() = CheckState::Ok;
+    let passed = d.run_check("git.core_longpaths").await.expect("a check");
+    let verified = passed.finding.expect("the finding it verified");
+    assert_eq!(verified.id, finding.id);
+    assert_eq!(
+        serde_json::to_value(verified.state).unwrap(),
+        "verified_fixed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-108, ARCH-020
+async fn a_slow_check_never_keeps_the_core_running() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, _events) = diagnostics(&env, &clock).await;
+    let started = Arc::new(AtomicUsize::new(0));
+    let seen = started.clone();
+    let slow = Check::new(
+        "workspace.orphans",
+        Runs::Idle,
+        CheckRun::Own(Arc::new(move || -> CheckFuture {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::pending())
+        })),
+    )
+    .expect("a check code");
+    d.set_checks(vec![slow], CheckSources::default());
+    let lifecycle = Lifecycle::new(clock.clone(), IDLE_EXIT_AFTER);
+    let quiet = lifecycle.clone();
+    let looping = tokio::spawn(run_by_themselves(
+        Arc::downgrade(&d),
+        Arc::new(move || quiet.quiet_for()),
+        EVERY,
+        lifecycle.drain_token(),
+    ));
+
+    // An app connected and quiet for 5 minutes: the idle check starts, and never ends.
+    lifecycle.connection_opened();
+    lifecycle.app_opened();
+    clock.advance(IDLE_AFTER);
+    wait_for("the slow check started", || runs(&started) == 1).await;
+
+    // The app leaves; 10 minutes on, with the check still running, the core is idle and
+    // drains, and the checks stop.
+    lifecycle.app_closed();
+    lifecycle.connection_closed();
+    clock.advance(IDLE_EXIT_AFTER);
+    assert_eq!(lifecycle.tick(), Some(DrainReason::Idle));
+    lifecycle.begin_drain(DrainReason::Idle);
+    tokio::time::timeout(DEADLINE, looping)
+        .await
+        .expect("the checks stop at the drain")
+        .unwrap();
+}
+
+/// An in-process core on `clock` with the test profile's git environment and `extra_git`,
+/// whose checks run by themselves when `every` is set, and which trusts the test app
+/// (`ui:test`).
+fn core_on(
+    env: &TestEnv,
+    clock: Arc<FakeClock>,
+    every: Option<Duration>,
+    extra_git: &[(&str, &Path)],
+) -> CoreThread {
+    let mut git_env = env.git_env();
+    git_env.extend(
+        extra_git
+            .iter()
+            .map(|(k, v)| ((*k).into(), v.as_os_str().to_owned())),
+    );
+    let base = CoreConfig::for_env(env.env.clone()).expect("core config");
+    start_in_thread(CoreConfig {
+        clock,
+        test_parent_pid: None,
+        git_env,
+        checks_every: every,
+        trusted: TrustedDirs {
+            app_dirs: vec![ensure_built().dir.clone()],
+            test_app: true,
+            ..base.trusted.clone()
+        },
+        ..base
+    })
+}
+
+/// A fresh idempotency key: `diagnostics.check_run` is a write.
+fn key() -> String {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    format!("check-{}", NEXT.fetch_add(1, Ordering::SeqCst))
+}
+
+/// A connection whose hello names `ws` (or none), subscribed to the `diagnostics` topic.
+fn session(env: &TestEnv, ws: Option<&Path>) -> RawPipe {
+    let mut pipe = RawPipe::connect(env);
+    let hello = pipe.hello(ws.map_or(json!({}), |ws| json!({ "workspace": env.workspace_id(ws) })));
+    assert_eq!(hello["result"]["status"], "ok", "{hello}");
+    let subscribed = pipe.call("lil/subscribe", json!({"topics": [DIAGNOSTICS_TOPIC]}));
+    assert!(subscribed.get("result").is_some(), "{subscribed}");
+    pipe
+}
+
+/// The next `check_ran` event of check `id`.
+fn check_ran(pipe: &mut RawPipe, id: &str) -> Value {
+    check_ran_in(|left| pipe.next_event(left), id)
+}
+
+/// The next `check_ran` event of check `id` that `next` gives.
+fn check_ran_in(mut next: impl FnMut(Duration) -> Option<Value>, id: &str) -> Value {
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let event = next(left).unwrap_or_else(|| panic!("no check_ran of {id}"));
+        let data = &event["data"];
+        if data["kind"] == "check_ran" && data["check"] == id {
+            return data.clone();
+        }
+    }
+}
+
+#[test] // spec: QA-108, ARCH-020
+fn checks_never_keep_the_core_running() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let core = core_on(&env, clock.clone(), Some(EVERY), &[]);
+    let lifecycle = core.core().lifecycle().clone();
+    {
+        // With an app connected and the core quiet for 5 minutes, the idle checks run (no
+        // default workspace: each is `skipped`).
+        let mut app = TestApp::start(&env, None, &[DIAGNOSTICS_TOPIC]);
+        clock.advance(IDLE_AFTER);
+        let ran = check_ran_in(|left| app.next_event(left), "workspace.orphans");
+        assert_eq!(ran["state"], "skipped", "{ran}");
+    }
+    let deadline = Instant::now() + DEADLINE;
+    while lifecycle.connections() > 0 {
+        assert!(Instant::now() < deadline, "the connection never closed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Every check due again, and 10 minutes after the last client: the core exits.
+    clock.advance(CHECK_INTERVAL + Duration::from_secs(10 * 60));
+    let report = core.wait_stopped(DEADLINE).expect("the core stops");
+    assert_eq!(report.reason, DrainReason::Idle);
+}
+
+/// The fixture workspace as the default, a git repository with everything committed.
+fn git_fixture(env: &TestEnv) -> PathBuf {
+    let ws = env.copy_fixture_workspace("doctor");
+    env.register_workspace(&ws, true);
+    env.git_init(&ws);
+    ws
+}
+
+#[test] // spec: QA-108, QA-114
+fn a_failing_check_opens_its_finding_and_passing_verifies_it() {
+    let env = TestEnv::new();
+    let ws = git_fixture(&env);
+    let _core = core_on(&env, FakeClock::new(), None, &[]);
+    let mut pipe = session(&env, Some(&ws));
+
+    // The fixture's `.gitignore` lacks the suite's entries: a problem, a finding that needs you.
+    let failed = pipe.tool_ok(
+        "diagnostics.check_run",
+        json!({"id": "gitignore.entries"}),
+        Some(&key()),
+    );
+    assert_eq!(failed["check"]["id"], "gitignore.entries", "{failed}");
+    assert_eq!(failed["check"]["state"], "problem", "{failed}");
+    let finding = &failed["finding"];
+    assert_eq!(finding["code"], "check.gitignore.entries", "{failed}");
+    assert_eq!(finding["place"], "check:gitignore.entries");
+    assert_eq!(
+        (&finding["state"], &finding["needs_you"]),
+        (&json!("new"), &json!(true))
+    );
+    let ran = check_ran(&mut pipe, "gitignore.entries");
+    assert_eq!(
+        ran,
+        json!({"kind": "check_ran", "check": "gitignore.entries", "state": "problem",
+               "finding": finding["id"]})
+    );
+    // The check changed nothing.
+    let gitignore = std::fs::read_to_string(ws.join(".gitignore")).unwrap_or_default();
+    assert!(!gitignore.contains(".trash/"), "{gitignore}");
+
+    // `workspace.doctor` fixes it, and the same check passing there verifies the finding.
+    let doctor = pipe.tool_ok("workspace.doctor", json!({"fix": true}), Some("fix"));
+    assert!(
+        doctor["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .any(|c| c["id"] == "gitignore.entries" && c["state"] == "fixed"),
+        "{doctor}"
+    );
+    let found = pipe.tool_ok("diagnostics.finding", json!({"id": finding["id"]}), None);
+    assert_eq!(found["finding"]["state"], "verified_fixed", "{found}");
+
+    // Broken again, then fixed by hand: the check passing verifies its finding.
+    let fixed = std::fs::read(ws.join(".gitignore")).expect("the fixed .gitignore");
+    write_file(&ws.join(".gitignore"), gitignore.as_bytes());
+    let failed = pipe.tool_ok(
+        "diagnostics.check_run",
+        json!({"id": "gitignore.entries"}),
+        Some(&key()),
+    );
+    assert_eq!(failed["check"]["state"], "problem", "{failed}");
+    let again = failed["finding"]["id"].clone();
+    write_file(&ws.join(".gitignore"), &fixed);
+    let passed = pipe.tool_ok(
+        "diagnostics.check_run",
+        json!({"id": "gitignore.entries"}),
+        Some(&key()),
+    );
+    assert_eq!(passed["check"]["state"], "ok", "{passed}");
+    assert_eq!(passed["finding"]["id"], again);
+    assert_eq!(passed["finding"]["state"], "verified_fixed", "{passed}");
+    assert_eq!(
+        check_ran(&mut pipe, "gitignore.entries")["state"],
+        "problem"
+    );
+    assert_eq!(check_ran(&mut pipe, "gitignore.entries")["state"], "ok");
+
+    // An `info` of an info-only check: a finding that doesn't need you.
+    write_file(&ws.join("CLAUDE.md"), b"# instructions\n");
+    let info = pipe.tool_ok(
+        "diagnostics.check_run",
+        json!({"id": "instruction.files"}),
+        Some(&key()),
+    );
+    assert_eq!(info["check"]["state"], "info", "{info}");
+    assert_eq!(info["finding"]["code"], "check.instruction.files");
+    assert_eq!(info["finding"]["needs_you"], false);
+
+    // `diagnostics.checks` lists every check with its last run.
+    let listed = pipe.tool_ok("diagnostics.checks", json!({}), None);
+    let checks = listed["checks"].as_array().expect("checks");
+    let ids: Vec<&str> = checks.iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, CHECK_IDS);
+    let gi = &checks[4];
+    assert_eq!(
+        (&gi["state"], &gi["code"]),
+        (&json!("ok"), &json!("check.gitignore.entries"))
+    );
+    assert!(gi["last_run"].is_string(), "{gi}");
+    assert!(
+        checks[0].get("last_run").is_none(),
+        "never ran: {}",
+        checks[0]
+    );
+
+    // An unknown check.
+    let unknown = pipe.tool(
+        "diagnostics.check_run",
+        json!({"id": "no.such"}),
+        Some(&key()),
+    );
+    assert_eq!(
+        unknown["error"]["code"], "diagnostics.finding_unknown",
+        "{unknown}"
+    );
+}
+
+#[tokio::test] // spec: QA-108
+async fn engine_check_is_skipped_while_stopped() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, mut events) = diagnostics(&env, &clock).await;
+    let (mut torch, torch_runs) = counted("torch_build", Runs::Start, CheckState::Ok);
+    torch.needs_engine = true;
+    let ready = Arc::new(AtomicBool::new(false));
+    let engine = ready.clone();
+    d.set_checks(
+        vec![torch],
+        CheckSources {
+            doctor: None,
+            engine_ready: Arc::new(move || engine.load(Ordering::SeqCst)),
+        },
+    );
+    let skipped = d.run_check("torch_build").await.expect("a check");
+    assert_eq!(skipped.check.state, CheckState::Skipped);
+    assert!(skipped.finding.is_none());
+    assert_eq!(runs(&torch_runs), 0, "not run while the engine is stopped");
+    let event: Value = serde_json::from_str(
+        &tokio::time::timeout(DEADLINE, events.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        event["params"]["data"],
+        json!({"kind": "check_ran", "check": "torch_build", "state": "skipped"})
+    );
+    assert!(code_of("torch_build").is_some());
+
+    ready.store(true, Ordering::SeqCst);
+    let ran = d.run_check("torch_build").await.expect("a check");
+    assert_eq!(ran.check.state, CheckState::Ok);
+    assert_eq!(runs(&torch_runs), 1);
+}
+
+/// Every top-level git process in the trace2 event files of `dir`: its argv and the
+/// `GIT_OPTIONAL_LOCKS` value it saw.
+fn git_runs(dir: &Path) -> Vec<(Vec<String>, Option<String>)> {
+    let mut runs: BTreeMap<String, (Vec<String>, Option<String>)> = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        for line in text.lines() {
+            let event: Value = serde_json::from_str(line).unwrap();
+            let sid = event["sid"].as_str().unwrap().to_string();
+            if sid.contains('/') {
+                continue; // a process git itself started
+            }
+            let run = runs.entry(sid).or_default();
+            match event["event"].as_str() {
+                Some("start") => {
+                    run.0 = event["argv"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|a| a.as_str().unwrap().to_string())
+                        .collect();
+                }
+                Some("def_param") if event["param"] == "GIT_OPTIONAL_LOCKS" => {
+                    run.1 = event["value"].as_str().map(str::to_string);
+                }
+                _ => {}
+            }
+        }
+    }
+    runs.into_values().collect()
+}
+
+#[test] // spec: QA-108
+#[allow(clippy::disallowed_methods)] // the test makes git's trace folder
+fn check_git_commands_take_no_optional_locks() {
+    let env = TestEnv::new();
+    let ws = git_fixture(&env);
+    let trace = env.root().join("git trace");
+    std::fs::create_dir_all(&trace).unwrap();
+    let _core = core_on(
+        &env,
+        FakeClock::new(),
+        None,
+        &[
+            ("GIT_TRACE2_EVENT", &trace),
+            ("GIT_TRACE2_ENV_VARS", Path::new("GIT_OPTIONAL_LOCKS")),
+        ],
+    );
+    let mut pipe = session(&env, Some(&ws));
+    for id in CHECK_IDS {
+        pipe.tool_ok("diagnostics.check_run", json!({ "id": id }), Some(&key()));
+    }
+    let runs = git_runs(&trace);
+    let commands: Vec<&str> = runs
+        .iter()
+        .filter_map(|(argv, _)| argv.get(2).map(String::as_str))
+        .collect();
+    for command in ["config", "ls-files", "cat-file"] {
+        assert!(commands.contains(&command), "no git {command}: {runs:?}");
+    }
+    for (argv, locks) in &runs {
+        assert_eq!(
+            argv.get(1).map(String::as_str),
+            Some("--no-optional-locks"),
+            "{argv:?}"
+        );
+        assert_eq!(locks.as_deref(), Some("0"), "{argv:?}");
+    }
+}

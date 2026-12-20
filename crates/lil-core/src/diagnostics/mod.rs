@@ -12,6 +12,8 @@
 //! | `diagnostics.seen` | write | `{ids}` | `{findings: [Finding]}` |
 //! | `diagnostics.snooze` | write | `{id, until}` | `{findings: [Finding]}` |
 //! | `diagnostics.dismiss` | write | `{id}` | `{findings: [Finding]}` |
+//! | `diagnostics.checks` | read | `{}` | `{checks: [CheckInfo]}` |
+//! | `diagnostics.check_run` | write | `{id}` | [`CheckRan`] |
 //!
 //! [`tools`] registers them.
 //!
@@ -28,7 +30,11 @@
 //!   (`failure`, `finding_changed`). A thread of its own, the snooze timer, ends each snooze
 //!   at the time picked ([`Diagnostics::snooze`]). A report never waits on the store; it reads
 //!   `suite.toml` (for the redaction) only when it opens an occurrence row, at most once per
-//!   100 ms per finding, and before it takes the findings' lock.
+//!   100 ms per finding, and before it takes the findings' lock. A detector or check that
+//!   passes again verifies its open finding ([`findings::Findings::pass`], QA-114).
+//! - **The checks** ([`checks`], QA-108, PDF-R10): the named diagnostics checks, run on request
+//!   (`diagnostics.check_run`) and by themselves at start and when the core is quiet; each
+//!   failing one opens its finding at `check:<id>`, and the same check passing verifies it.
 //! - **Recent errors** ([`recent`]): the dispatcher tells [`Diagnostics::record_error`] of
 //!   every error outcome of a `tools/call` (through `tools`' `ErrorSink`, so `tools` names no
 //!   type of this module); each is written to the store's `errors` table, `diagnostics.recent`
@@ -54,6 +60,7 @@
 //! names it.
 
 pub mod bundle;
+pub mod checks;
 pub mod findings;
 pub mod place;
 pub mod recent;
@@ -73,6 +80,9 @@ use serde_json::{Value, json};
 
 pub use crate::redact::Redactor;
 pub use bundle::{BundleResult, LOG_TAIL_BYTES};
+pub use checks::{
+    Check, CheckInfo, CheckRan, CheckResult, CheckRun, CheckSources, CheckState, Runs, Severity,
+};
 pub use findings::{
     Detail, Finding, Listed, MAX_LISTED, MAX_SHOWN_OCCURRENCES, OCCURRENCE_WINDOW, Occurrence,
     Refused, State, finding_id, finding_key,
@@ -147,6 +157,8 @@ pub struct Diagnostics {
     findings: Mutex<Findings>,
     /// The snooze timer's wake-ups ([`snooze_timer`]).
     timer: Arc<Timer>,
+    /// The checks, their last runs and their one-at-a-time lock ([`checks`]).
+    checks: checks::CheckBook,
 }
 
 impl Drop for Diagnostics {
@@ -240,6 +252,7 @@ impl Diagnostics {
         store: Store,
     ) -> Arc<Diagnostics> {
         let findings = Mutex::new(Findings::load(store.findings()));
+        let checks = checks::CheckBook::new(store.heartbeats());
         let diagnostics = Arc::new(Diagnostics {
             env,
             clock,
@@ -250,6 +263,7 @@ impl Diagnostics {
             handed: Arc::new(Mutex::new(HashSet::new())),
             findings,
             timer: Arc::new(Timer::default()),
+            checks,
         });
         {
             let weak = Arc::downgrade(&diagnostics);
@@ -516,6 +530,7 @@ impl ConnObserver for Diagnostics {
     fn said_hello(&self, _conn_id: u64, session: &Session, build_id: &str) {
         if let CallerKind::Ui(app) = &session.caller {
             lock(&self.apps).insert(app.clone(), build_id.to_string());
+            self.app_started();
         }
     }
 

@@ -57,6 +57,11 @@
 //!    started for it, and one step 3 started isn't read yet): a `warning:` for each
 //!    `engines.environment` change, dated and with the rollback hint; the asset catalogue
 //!    line; and the `models.report` counts as `info:`.
+//!
+//! The diagnostics checks (QA-108; Appendix M "Diagnostics checks"): `lil doctor --list` prints
+//! each check's id, code and when it runs by itself (`diagnostics.checks`), and `lil doctor
+//! --check <id>` runs that one alone (`diagnostics.check_run`), which changes nothing, printing
+//! `<state>: <detail>`; an unknown id can't run (exit 2).
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -1647,6 +1652,70 @@ fn comfyui_engine(
         ),
     }
     Ok(())
+}
+
+/// A client of the core for the diagnostics checks, starting it if needed (unless
+/// `--no-start`).
+fn checks_client(global: &GlobalArgs) -> Result<BlockingClient, Exit> {
+    let cfg = config(global, StartPolicy::StartIfNeeded)?;
+    match BlockingClient::connect(&cfg) {
+        Ok(client) => Ok(client),
+        Err(ClientError::NotRunning) => Err(cannot_run(
+            "no core runs, and --no-start forbids starting one",
+        )),
+        Err(e) => Err(cannot_run(e)),
+    }
+}
+
+/// The structured result of `tool` called with `args`; an error result can't run the command.
+fn checks_call(
+    client: &BlockingClient,
+    tool: &str,
+    args: Map<String, Value>,
+) -> Result<Value, Exit> {
+    match client.call_tool(tool, args, None).map_err(cannot_run)? {
+        Outcome::Ok(output) => Ok(output.structured),
+        Outcome::Error { error } => Err(cannot_run(error.message)),
+        Outcome::PendingConfirmation(_) => Err(cannot_run(format!(
+            "{tool} is waiting for a confirmation in the LILITH app."
+        ))),
+    }
+}
+
+/// `lil doctor --list` (QA-108): every diagnostics check, one line each: its id, its code and
+/// when it runs by itself.
+pub(super) fn list(global: &GlobalArgs) -> Result<i32, Exit> {
+    let client = checks_client(global)?;
+    let listed = checks_call(&client, "diagnostics.checks", Map::new())?;
+    for check in listed["checks"].as_array().into_iter().flatten() {
+        let field = |name: &str| check[name].as_str().unwrap_or_default().to_string();
+        let _ = print_line(&format!(
+            "{} {} {}",
+            field("id"),
+            field("code"),
+            field("runs")
+        ));
+    }
+    Ok(EXIT_OK)
+}
+
+/// `lil doctor --check <id>` (QA-108): runs that diagnostics check alone, which changes
+/// nothing, and prints `<state>: <detail>`; a `problem` exits 1, as `lil doctor` does.
+pub(super) fn check(global: &GlobalArgs, id: &str) -> Result<i32, Exit> {
+    let client = checks_client(global)?;
+    let mut args = Map::new();
+    args.insert("id".into(), Value::String(id.to_string()));
+    let ran = checks_call(&client, "diagnostics.check_run", args)?;
+    let mut report = Report::default();
+    report.line(
+        ran["check"]["state"].as_str().unwrap_or("problem"),
+        ran["check"]["detail"].as_str().unwrap_or_default(),
+    );
+    Ok(if report.problems > 0 {
+        EXIT_ERROR_RESULT
+    } else {
+        EXIT_OK
+    })
 }
 
 /// Whether `suite.toml` has an `[engines.comfyui]` table; `None` when it can't be read or

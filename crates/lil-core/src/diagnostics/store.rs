@@ -273,6 +273,17 @@ pub struct RepeatsRow {
     pub repeats: u64,
 }
 
+/// A detector's or check's last run (the `heartbeats` table), written whole: a diagnostics
+/// check's is written at each run, so the next core knows when each last ran (QA-108).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeartbeatRow {
+    /// The detector's or check's id.
+    pub id: String,
+    /// When it last ran, in ms since the Unix epoch.
+    pub last_run_ms: i64,
+    pub interval_s: u64,
+}
+
 /// A row for [`Store::write`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
@@ -281,6 +292,7 @@ pub enum Row {
     Finding(FindingRow),
     Occurrence(OccurrenceRow),
     Repeats(RepeatsRow),
+    Heartbeat(HeartbeatRow),
 }
 
 /// What the writer is asked to do, in order.
@@ -580,6 +592,26 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()
         })
         .unwrap_or_default()
+    }
+
+    /// Every heartbeat committed.
+    pub(crate) fn heartbeats(&self) -> Vec<HeartbeatRow> {
+        let guard = self.shared.conn();
+        let Some(conn) = guard.as_ref() else {
+            return Vec::new();
+        };
+        conn.prepare_cached("SELECT id, last_run, interval_s FROM heartbeats")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| {
+                    Ok(HeartbeatRow {
+                        id: r.get(0)?,
+                        last_run_ms: r.get(1)?,
+                        interval_s: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap_or_default()
     }
 
     /// The newest `n` occurrence rows committed of the finding whose key is `key`, oldest
@@ -1047,6 +1079,17 @@ fn insert(conn: &mut Connection, rows: &[Row]) -> rusqlite::Result<()> {
                     r.at_ms,
                     i64::try_from(r.seq).unwrap_or(i64::MAX),
                     i64::try_from(r.repeats).unwrap_or(i64::MAX)
+                ])?;
+            }
+            Row::Heartbeat(r) => {
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO heartbeats (id, last_run, interval_s) \
+                     VALUES (?1, ?2, ?3)",
+                )?
+                .execute(params![
+                    r.id,
+                    r.last_run_ms,
+                    i64::try_from(r.interval_s).unwrap_or(i64::MAX)
                 ])?;
             }
         }

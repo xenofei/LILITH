@@ -616,9 +616,9 @@ matters = "Sealed versions are never rewritten, and those links still work."
 todo = "Leave them as they are; nothing needs to change. Choose Run the check again to look at the workspace anew."
 
 ["check.claude.rules"]
-happened = "Claude Code's permission rules in the workspace lack entries for some of the suite's tools, or can't be read."
-matters = "Claude Code may then ask you about everyday tools; the suite's own confirmations still apply."
-todo = "Use the fix button to add the missing rules; it asks you first and keeps your own rules."
+happened = "Claude Code's settings file in the workspace can't be read, or isn't in the form the suite expects."
+matters = "The suite can't see or add its permission rules there, so Claude Code may ask you about everyday tools; the suite's own confirmations still apply."
+todo = "Repair the file or take it back from Git, then choose Run the check again."
 
 ["check.instruction.workspace_folder"]
 happened = "The workspace is inside a folder that Claude Code reads as instructions or settings."

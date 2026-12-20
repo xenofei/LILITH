@@ -37,7 +37,9 @@ pub use asset_tools::register_asset_tools;
 pub use collection_tools::register_collection_tools;
 pub use desktop_tools::register_desktop_tools;
 pub use dispatcher::{Dispatcher, ErrorSink, Redispatch};
-pub use doctor_tools::{DoctorArgs, DoctorCheck, register_doctor_tools};
+pub use doctor_tools::{
+    DoctorArgs, DoctorCheck, DoctorChecks, DoctorResults, DoctorResultsSlot, register_doctor_tools,
+};
 pub use job_tools::{JOB_RETRY, register_job_tools};
 pub use note_tools::register_note_tools;
 pub use paging::{offset_of, offset_page};
@@ -103,7 +105,12 @@ pub fn core_registry(
         probe.clone(),
         git_env.clone(),
     );
-    register_doctor_tools(&mut reg, probe.clone(), git_env);
+    register_doctor_tools(
+        &mut reg,
+        probe.clone(),
+        git_env,
+        services.doctor_results.clone(),
+    );
     let personal = Arc::new(Personal::new(
         env.data_dir().join("resources"),
         hub.clock().clone(),

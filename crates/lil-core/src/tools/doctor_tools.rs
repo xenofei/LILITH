@@ -81,7 +81,15 @@
 //!   the folder and says to move the workspace out of it. Nothing is changed.
 //!
 //! Git runs go through [`Store::git`](crate::store::Store::git) with the core's git
-//! environment. A second run changes nothing (QA-060).
+//! environment, `GIT_OPTIONAL_LOCKS=0` and `--no-optional-locks`, so a check never takes a git
+//! lock (QA-108). A second run changes nothing (QA-060).
+//!
+//! **Named checks** (QA-108; Appendix M "Diagnostics checks"): each id above is a check of its
+//! own ([`CHECK_IDS`]). [`DoctorChecks::run`] runs one in the default workspace as
+//! `workspace.doctor {fix: false}` does, so it changes nothing; Diagnostics' checks registry
+//! runs them by themselves and for `diagnostics.check_run`. A check that `workspace.doctor`
+//! leaves out when it doesn't apply (`legacy.unreadable`, `legacy.stray_file`,
+//! `legacy.sealed_refs`, `instruction.*`) is `ok` there, saying so.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -112,7 +120,7 @@ use crate::store::{
     DOCTOR_EXEMPT_PATH, Store, StoreError, Writer, WsPath, fsops, instruction_component,
     names_instruction, path_key,
 };
-use crate::workspace::{OpenWorkspace, volume_warnings};
+use crate::workspace::{OpenWorkspace, WorkspaceHub, volume_warnings};
 
 const DOCTOR_DESCRIPTION: &str = "Check the session's workspace and repair what is safe to \
     repair: the git repository's core.longpaths=true and lfs.setlockablereadonly=false (in the \
@@ -136,6 +144,36 @@ const PROBLEM: &str = "problem";
 const INFO: &str = "info";
 /// The `skipped` state: left as it is on purpose.
 const SKIPPED: &str = "skipped";
+
+/// Every doctor check's id, in the order `workspace.doctor` reports them (module docs): the
+/// workspace checks of the diagnostics checks registry (QA-108).
+pub const CHECK_IDS: [&str; 22] = [
+    "git.repository",
+    "git.core_longpaths",
+    "git.lfs_setlockablereadonly",
+    "git.core_autocrlf",
+    "gitignore.entries",
+    "gitattributes.entries",
+    "lfs.baseline",
+    "git.pre_commit",
+    "git.plain_binaries",
+    "sealed.readonly",
+    "workspace.volume",
+    "workspace.watcher",
+    "workspace.orphans",
+    "workspace.needs_repair",
+    "workspace.missing",
+    "legacy.names",
+    "legacy.unreadable",
+    "legacy.stray_file",
+    "legacy.sealed_refs",
+    "claude.rules",
+    "instruction.workspace_folder",
+    "instruction.files",
+];
+
+/// Git's global option that skips the operations that take optional locks (QA-108).
+const NO_OPTIONAL_LOCKS: &str = "--no-optional-locks";
 
 /// `workspace.doctor`'s arguments.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -206,25 +244,197 @@ struct DoctorResult {
     checks: Vec<DoctorCheck>,
 }
 
-/// What the tool keeps: the core's probe and git environment, and every registered tool's
-/// descriptor (set once every tool is registered).
+/// Where `workspace.doctor`'s results go (QA-108, QA-114): Diagnostics, which verifies the
+/// finding of each check that passes. `tools` defines it so that it names no `diagnostics`
+/// type; `server` fills the slot ([`super::AssetServices::doctor_results`]).
+pub trait DoctorResults: Send + Sync {
+    /// One `workspace.doctor` pass reported `checks`.
+    fn reported(&self, checks: &[DoctorCheck]);
+}
+
+/// The late-bound [`DoctorResults`] slot.
+pub type DoctorResultsSlot = Arc<OnceLock<Arc<dyn DoctorResults>>>;
+
+/// What the tool keeps: the core's probe and git environment (with `GIT_OPTIONAL_LOCKS=0`),
+/// every registered tool's descriptor (set once every tool is registered), and where its
+/// results go.
 struct Doctor {
     probe: Arc<dyn Probe>,
     git_env: Arc<Vec<(OsString, OsString)>>,
     tools: Arc<OnceLock<Vec<ToolDescriptor>>>,
+    results: DoctorResultsSlot,
 }
 
-/// Registers `workspace.doctor` on `reg`. `git_env` is added to every `git` it runs.
+impl Doctor {
+    fn new(
+        probe: Arc<dyn Probe>,
+        git_env: &[(OsString, OsString)],
+        tools: Arc<OnceLock<Vec<ToolDescriptor>>>,
+        results: DoctorResultsSlot,
+    ) -> Doctor {
+        let mut env = git_env.to_vec();
+        env.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));
+        Doctor {
+            probe,
+            git_env: Arc::new(env),
+            tools,
+            results,
+        }
+    }
+}
+
+/// What one `workspace.doctor` pass does beside reporting: `fix`, and the offers it runs.
+struct Pass {
+    fix: bool,
+    rename: bool,
+    rules: bool,
+    lfs: bool,
+    hook: bool,
+    who: Writer,
+}
+
+impl Pass {
+    /// `workspace.doctor {fix: false}`: it changes nothing.
+    const REPORT_ONLY: Pass = Pass {
+        fix: false,
+        rename: false,
+        rules: false,
+        lfs: false,
+        hook: false,
+        who: Writer::Other,
+    };
+}
+
+/// The doctor's named checks (module docs), for Diagnostics' checks registry: run one at a
+/// time in the default workspace, changing nothing.
+#[derive(Clone)]
+pub struct DoctorChecks {
+    doctor: Arc<Doctor>,
+    hub: Arc<WorkspaceHub>,
+}
+
+impl std::fmt::Debug for DoctorChecks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DoctorChecks").finish_non_exhaustive()
+    }
+}
+
+impl DoctorChecks {
+    /// The named checks over `hub`'s default workspace, with the core's probe, its git
+    /// environment and the registered tools (as [`register_doctor_tools`] keeps them).
+    pub fn new(
+        hub: Arc<WorkspaceHub>,
+        probe: Arc<dyn Probe>,
+        git_env: &[(OsString, OsString)],
+        tools: Arc<OnceLock<Vec<ToolDescriptor>>>,
+    ) -> DoctorChecks {
+        DoctorChecks {
+            doctor: Arc::new(Doctor::new(
+                probe,
+                git_env,
+                tools,
+                DoctorResultsSlot::default(),
+            )),
+            hub,
+        }
+    }
+
+    /// Runs check `id` ([`CHECK_IDS`]) in the default workspace as `workspace.doctor {fix:
+    /// false}` does: it changes nothing. `skipped` when there is no default workspace, it
+    /// can't be opened, or `id` is no doctor check.
+    pub async fn run(&self, id: &str) -> DoctorCheck {
+        let Some(ws) = self.hub.default_ref() else {
+            return DoctorCheck::new(id, SKIPPED, "no default workspace; skipped");
+        };
+        let open = match self.hub.open(&ws).await {
+            Ok(open) => open,
+            Err(e) => {
+                return DoctorCheck::new(
+                    id,
+                    SKIPPED,
+                    format!(
+                        "the default workspace can't be opened: {}; skipped",
+                        e.message
+                    ),
+                );
+            }
+        };
+        named_check(&self.doctor, &open, id)
+            .await
+            .unwrap_or_else(|| DoctorCheck::new(id, SKIPPED, "no such doctor check; skipped"))
+    }
+}
+
+/// Check `id` alone, as a report-only pass gives it (module docs): the checks it is computed
+/// with run too, and only its own result is kept. `None` for an id that is no doctor check.
+async fn named_check(d: &Doctor, open: &OpenWorkspace, id: &str) -> Option<DoctorCheck> {
+    let pass = &Pass::REPORT_ONLY;
+    let store = &open.store;
+    let one = |checks: Vec<DoctorCheck>| checks.into_iter().find(|c| c.id == id);
+    let check = match id {
+        "git.repository"
+        | "git.core_longpaths"
+        | "git.lfs_setlockablereadonly"
+        | "git.core_autocrlf" => one(git_checks(d, store, false).await)?,
+        "gitignore.entries" | "gitattributes.entries" => file_entries(store, id, pass).await,
+        "lfs.baseline" => lfs_check(store, false).await,
+        "git.pre_commit" => pre_commit_check(d, store, false).await,
+        "git.plain_binaries" => plain_binaries_check(d, store).await,
+        "sealed.readonly" => sealed_check(d, open, false).await,
+        "workspace.volume" => volume_check(d, &open.ws.path),
+        "workspace.watcher" => watcher_check(open),
+        "workspace.orphans" | "workspace.needs_repair" | "workspace.missing" => {
+            one(listed_checks(open).await)?
+        }
+        "legacy.names" | "legacy.unreadable" | "legacy.stray_file" | "legacy.sealed_refs" => {
+            match legacy_group(open, false, pass.who).await {
+                Err(names) if id == "legacy.names" => names,
+                Err(_) => DoctorCheck::new(
+                    id,
+                    SKIPPED,
+                    "the names from before the rename can't be checked; skipped",
+                ),
+                Ok(checks) => one(checks).unwrap_or_else(|| not_there(id)),
+            }
+        }
+        "claude.rules" => {
+            let tools = d.tools.get().map_or(&[][..], Vec::as_slice);
+            claude_rules_check(store, tools, false).await
+        }
+        "instruction.workspace_folder" => {
+            instruction_folder_check(open).unwrap_or_else(|| not_there(id))
+        }
+        "instruction.files" => instruction_check(open)
+            .await
+            .unwrap_or_else(|| not_there(id)),
+        _ => return None,
+    };
+    Some(check)
+}
+
+/// `ok` for a check that `workspace.doctor` leaves out when it doesn't apply (module docs).
+fn not_there(id: &str) -> DoctorCheck {
+    let detail = match id {
+        "legacy.unreadable" => "every manifest could be read for names from before the rename",
+        "legacy.stray_file" => "the workspace has no workspace file from before the rename",
+        "legacy.sealed_refs" => "no sealed snapshot keeps refs from before the rename",
+        "instruction.workspace_folder" => {
+            "the workspace folder isn't in a folder Claude Code reads as instructions or settings"
+        }
+        _ => "no path Claude Code loads as instructions or settings",
+    };
+    DoctorCheck::new(id, OK, detail)
+}
+
+/// Registers `workspace.doctor` on `reg`. `git_env` is added to every `git` it runs; its
+/// results go to `results` once that is filled.
 pub fn register_doctor_tools(
     reg: &mut Registry,
     probe: Arc<dyn Probe>,
     git_env: Arc<Vec<(OsString, OsString)>>,
+    results: DoctorResultsSlot,
 ) {
-    let doctor = Arc::new(Doctor {
-        probe,
-        git_env,
-        tools: reg.all_tools(),
-    });
+    let doctor = Arc::new(Doctor::new(probe, &git_env, reg.all_tools(), results));
     reg.register(typed_tool(
         "workspace.doctor",
         DOCTOR_DESCRIPTION,
@@ -243,50 +453,21 @@ async fn run(
     args: DoctorArgs,
 ) -> Result<(DoctorResult, String), ErrorBody> {
     let open = ctx.workspace()?.clone();
-    let fix = args.fix;
-    let rename = args.offers.contains(&DoctorOffer::LegacyNames);
-    let rules = args.offers.contains(&DoctorOffer::ClaudeRules);
-    let lfs = args.offers.contains(&DoctorOffer::LfsBaseline);
-    let hook = args.offers.contains(&DoctorOffer::PreCommit);
+    let pass = Pass {
+        fix: args.fix,
+        rename: args.offers.contains(&DoctorOffer::LegacyNames),
+        rules: args.offers.contains(&DoctorOffer::ClaudeRules),
+        lfs: args.offers.contains(&DoctorOffer::LfsBaseline),
+        hook: args.offers.contains(&DoctorOffer::PreCommit),
+        who: Writer::of(&ctx.session.caller),
+    };
     if !args.offers.is_empty() {
         refuse_offers(ctx)?;
     }
-    let who = Writer::of(&ctx.session.caller);
-    let mut checks = git_checks(d, &open.store, fix).await;
-    checks.push(
-        lines_check(
-            &open.store,
-            ".gitignore",
-            "gitignore.entries",
-            &GITIGNORE_ENTRIES,
-            fix,
-            who,
-        )
-        .await,
-    );
-    checks.push(
-        lines_check(
-            &open.store,
-            ".gitattributes",
-            "gitattributes.entries",
-            &[GITATTRIBUTES_ENTRY],
-            fix,
-            who,
-        )
-        .await,
-    );
-    checks.push(lfs_check(&open.store, lfs).await);
-    checks.push(pre_commit_check(d, &open.store, hook).await);
-    checks.push(plain_binaries_check(d, &open.store).await);
-    checks.push(sealed_check(d, &open, fix).await);
-    checks.push(volume_check(d, &open.ws.path));
-    checks.push(watcher_check(&open));
-    checks.extend(listed_checks(&open).await);
-    checks.extend(legacy_checks(&open, rename, who).await);
-    let tools = d.tools.get().map_or(&[][..], Vec::as_slice);
-    checks.push(claude_rules_check(&open.store, tools, rules).await);
-    checks.extend(instruction_folder_check(&open));
-    checks.extend(instruction_check(&open).await);
+    let checks = every_check(d, &open, &pass).await;
+    if let Some(results) = d.results.get() {
+        results.reported(&checks);
+    }
     let count = |state: &str| checks.iter().filter(|c| c.state == state).count();
     let summary = format!(
         "{} ok, {} fixed, {} problem(s)",
@@ -295,6 +476,37 @@ async fn run(
         count(PROBLEM)
     );
     Ok((DoctorResult { checks }, summary))
+}
+
+/// Every check of one `workspace.doctor` pass, in order (module docs).
+async fn every_check(d: &Doctor, open: &OpenWorkspace, pass: &Pass) -> Vec<DoctorCheck> {
+    let store = &open.store;
+    let mut checks = git_checks(d, store, pass.fix).await;
+    checks.push(file_entries(store, "gitignore.entries", pass).await);
+    checks.push(file_entries(store, "gitattributes.entries", pass).await);
+    checks.push(lfs_check(store, pass.lfs).await);
+    checks.push(pre_commit_check(d, store, pass.hook).await);
+    checks.push(plain_binaries_check(d, store).await);
+    checks.push(sealed_check(d, open, pass.fix).await);
+    checks.push(volume_check(d, &open.ws.path));
+    checks.push(watcher_check(open));
+    checks.extend(listed_checks(open).await);
+    checks.extend(legacy_checks(open, pass.rename, pass.who).await);
+    let tools = d.tools.get().map_or(&[][..], Vec::as_slice);
+    checks.push(claude_rules_check(store, tools, pass.rules).await);
+    checks.extend(instruction_folder_check(open));
+    checks.extend(instruction_check(open).await);
+    checks
+}
+
+/// `gitignore.entries` or `gitattributes.entries` ([`lines_check`]).
+async fn file_entries(store: &Store, id: &str, pass: &Pass) -> DoctorCheck {
+    let (file, lines): (&str, &[&str]) = if id == "gitignore.entries" {
+        (".gitignore", &GITIGNORE_ENTRIES)
+    } else {
+        (".gitattributes", &[GITATTRIBUTES_ENTRY])
+    };
+    lines_check(store, file, id, lines, pass.fix, pass.who).await
 }
 
 /// An offer runs only for the person: from `lil` (whose `lil doctor` asks first) or the app, in
@@ -374,7 +586,17 @@ async fn git_setting(
 ) -> DoctorCheck {
     let env = d.git_env.as_slice();
     let current = match store
-        .git(&["config", "--local", "--type=bool", "--get", key], env)
+        .git(
+            &[
+                NO_OPTIONAL_LOCKS,
+                "config",
+                "--local",
+                "--type=bool",
+                "--get",
+                key,
+            ],
+            env,
+        )
         .await
     {
         Ok(out) => out,
@@ -394,7 +616,10 @@ async fn git_setting(
             format!("{key} isn't {want} in this repository's config — run lil doctor to set it"),
         );
     }
-    match store.git(&["config", "--local", key, want], env).await {
+    match store
+        .git(&[NO_OPTIONAL_LOCKS, "config", "--local", key, want], env)
+        .await
+    {
         Ok(out) if out.code == Some(0) => DoctorCheck::new(
             id,
             FIXED,
@@ -425,7 +650,10 @@ fn git_problem(id: &str, key: &str, e: &StoreError) -> DoctorCheck {
 async fn autocrlf_check(d: &Doctor, store: &Store) -> DoctorCheck {
     const ID: &str = "git.core_autocrlf";
     let out = match store
-        .git(&["config", "--get", "core.autocrlf"], d.git_env.as_slice())
+        .git(
+            &[NO_OPTIONAL_LOCKS, "config", "--get", "core.autocrlf"],
+            d.git_env.as_slice(),
+        )
         .await
     {
         Ok(out) => out,
@@ -810,7 +1038,16 @@ async fn plain_binaries(
     );
     let env = env.as_slice();
     let ignorecase = store
-        .git(&["config", "--bool", "--get", "core.ignorecase"], env)
+        .git(
+            &[
+                NO_OPTIONAL_LOCKS,
+                "config",
+                "--bool",
+                "--get",
+                "core.ignorecase",
+            ],
+            env,
+        )
         .await
         .map_err(|e| e.to_string())?;
     let icase = ignorecase.code == Some(0) && ignorecase.stdout.trim() == "true";
@@ -819,7 +1056,7 @@ async fn plain_binaries(
         .flat_map(class_patterns)
         .map(|p| format!("{magic}{p}"))
         .collect();
-    let mut args = vec!["ls-files", "-z", "-s", "--"];
+    let mut args = vec![NO_OPTIONAL_LOCKS, "ls-files", "-z", "-s", "--"];
     args.extend(specs.iter().map(String::as_str));
     let listed = store.git(&args, env).await.map_err(|e| e.to_string())?;
     if listed.code != Some(0) {
@@ -856,7 +1093,11 @@ async fn plain_binaries(
         .collect();
     let checked = store
         .git_with_input(
-            &["cat-file", "--batch-check=%(objectname) %(objectsize)"],
+            &[
+                NO_OPTIONAL_LOCKS,
+                "cat-file",
+                "--batch-check=%(objectname) %(objectsize)",
+            ],
             input,
             env,
         )
@@ -910,7 +1151,7 @@ async fn pointer_oids(
         .flat_map(|o| format!("{o}\n").into_bytes())
         .collect();
     let read = store
-        .git_with_input(&["cat-file", "--batch"], input, env)
+        .git_with_input(&[NO_OPTIONAL_LOCKS, "cat-file", "--batch"], input, env)
         .await
         .map_err(|e| e.to_string())?;
     if read.code != Some(0) {
@@ -1601,11 +1842,22 @@ pub async fn rename_legacy(
 
 /// `legacy.names` and, when sealed snapshots hold legacy refs, `legacy.sealed_refs`.
 async fn legacy_checks(open: &OpenWorkspace, rename: bool, who: Writer) -> Vec<DoctorCheck> {
+    legacy_group(open, rename, who)
+        .await
+        .unwrap_or_else(|names| vec![names])
+}
+
+/// [`legacy_checks`]; `Err` with `legacy.names`'s problem when the names can't be checked.
+async fn legacy_group(
+    open: &OpenWorkspace,
+    rename: bool,
+    who: Writer,
+) -> Result<Vec<DoctorCheck>, DoctorCheck> {
     const ID: &str = "legacy.names";
     let found = match legacy_names(open).await {
         Ok(found) => found,
         Err(e) => {
-            return vec![DoctorCheck::new(
+            return Err(DoctorCheck::new(
                 ID,
                 PROBLEM,
                 format!(
@@ -1613,7 +1865,7 @@ async fn legacy_checks(open: &OpenWorkspace, rename: bool, who: Writer) -> Vec<D
                      again",
                     e.message
                 ),
-            )];
+            ));
         }
     };
     let mut unreadable = found.unreadable.clone();
@@ -1694,7 +1946,7 @@ async fn legacy_checks(open: &OpenWorkspace, rename: bool, who: Writer) -> Vec<D
             ),
         ));
     }
-    checks
+    Ok(checks)
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -441,3 +441,94 @@ fn doctor_adds_the_lfs_block_and_the_hook_only_after_yes() {
     assert!(!again.stderr.contains(hook_question), "{again:?}");
     assert_eq!(std::fs::read_to_string(&hook).unwrap(), installed);
 }
+
+/// The diagnostics checks, in `workspace.doctor`'s order (QA-108; Appendix M "Diagnostics
+/// checks").
+const CHECK_IDS: [&str; 22] = [
+    "git.repository",
+    "git.core_longpaths",
+    "git.lfs_setlockablereadonly",
+    "git.core_autocrlf",
+    "gitignore.entries",
+    "gitattributes.entries",
+    "lfs.baseline",
+    "git.pre_commit",
+    "git.plain_binaries",
+    "sealed.readonly",
+    "workspace.volume",
+    "workspace.watcher",
+    "workspace.orphans",
+    "workspace.needs_repair",
+    "workspace.missing",
+    "legacy.names",
+    "legacy.unreadable",
+    "legacy.stray_file",
+    "legacy.sealed_refs",
+    "claude.rules",
+    "instruction.workspace_folder",
+    "instruction.files",
+];
+
+#[test] // spec: QA-108
+fn doctor_list_names_every_check() {
+    let env = TestEnv::new();
+    let out = env.lil(&["doctor", "--list"]);
+    assert_eq!(out.code, 0, "{out:?}");
+    let lines = printed(&out);
+    let want: Vec<String> = CHECK_IDS
+        .iter()
+        .map(|id| {
+            let runs = if [
+                "git.plain_binaries",
+                "sealed.readonly",
+                "workspace.orphans",
+                "workspace.needs_repair",
+                "workspace.missing",
+                "legacy.names",
+                "legacy.unreadable",
+                "legacy.stray_file",
+                "legacy.sealed_refs",
+                "instruction.files",
+            ]
+            .contains(id)
+            {
+                "idle"
+            } else {
+                "start"
+            };
+            format!("{id} check.{id} {runs}")
+        })
+        .collect();
+    assert_eq!(lines, want, "{out:?}");
+}
+
+#[test] // spec: QA-108
+fn doctor_check_runs_one() {
+    let env = TestEnv::new();
+    let ws = env.make_workspace("checked");
+    env.register_workspace(&ws, true);
+    env.git_init(&ws);
+    let config = || std::fs::read(ws.join(".git").join("config")).unwrap();
+    let before = config();
+
+    // One check, its one line; a problem exits 1, and nothing is changed.
+    let out = env.lil(&["doctor", "--check", "git.core_longpaths"]);
+    assert_eq!(out.code, 1, "{out:?}");
+    assert_eq!(
+        printed(&out),
+        [
+            "problem: core.longpaths isn't true in this repository's config — run lil doctor to set it"
+        ],
+        "{out:?}"
+    );
+    assert_eq!(config(), before, "the check set nothing");
+
+    let ok = env.lil(&["doctor", "--check", "git.repository"]);
+    assert_eq!(ok.code, 0, "{ok:?}");
+    assert_eq!(printed(&ok), ["ok: the workspace is a git repository"]);
+
+    // An unknown check can't run.
+    let unknown = env.lil(&["doctor", "--check", "no.such"]);
+    assert_eq!(unknown.code, 2, "{unknown:?}");
+    assert!(unknown.stderr.contains("no check no.such"), "{unknown:?}");
+}
