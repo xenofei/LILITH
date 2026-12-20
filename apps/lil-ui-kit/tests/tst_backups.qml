@@ -912,6 +912,34 @@ TestCase {
         verify(!r.openFolderButton.visible)
     }
 
+    // Diagnostics' "Restore from backup" opens Restore with the file filled in, or the whole
+    // workspace for a database; the backups are read as when Restore is opened.
+    function test_restore_from_backup_opens_restore_with_the_file() { // spec: OPS-109, OPS-087
+        const core = makeCore()
+        const panel = loaded(core, [backedUp(blue, "Blue drive")]).panel
+        const rows = [Shapes.backupRow("aaaaaaaa11111111", isoAgo(hour), "ws_0123456789abcdef")]
+        const path = "projects/sketchbook/assets/prop_signal_lamp/v1.0.0/notes.txt"
+        panel.showRestore({kind: "file", path: path}, true)
+        compare(panel.view, "restore")
+        answer(core, isTool("backup.list"), Shapes.backupList(blue, rows))
+        const r = panel.restoreView
+        tryCompare(r.backupBox, "count", 1)
+        compare(r.whatBox.currentText, "A file")
+        compare(r.refField.text, path)
+        r.intoField.text = "X:\\restored"
+        r.restoreButton.click()
+        const call = nextCall(core, isTool("backup.restore"))
+        compare(call.args.what, {kind: "file", path: path})
+        answered[call.id] = true
+        core.respond(call.id, Shapes.restoreRefusal("busy"))
+        tryCompare(r.problemText, "text", Shapes.restoreRefusals["busy"][1])
+        panel.showRestore({kind: "workspace"}, true)
+        answer(core, isTool("backup.list"), Shapes.backupList(blue, rows))
+        compare(r.whatBox.currentText, "The whole workspace")
+        verify(!r.refField.visible)
+        compare(r.refField.text, "")
+    }
+
     function test_a_list_that_fails_says_why() { // spec: OPS-087
         const core = makeCore()
         const panel = loaded(core, [backedUp(blue, "Blue drive")]).panel

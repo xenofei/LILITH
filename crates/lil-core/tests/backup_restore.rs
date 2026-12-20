@@ -1559,6 +1559,16 @@ fn the_real_restic_brings_a_workspace_back_beside_and_in_place_of_its_original()
         assert_eq!(check["state"], "ok", "{report}");
     }
     assert_eq!(problems(&report), original_problems, "{report}");
+    // And the integrity pass, run in full, finds every sealed file and both databases as they
+    // should be.
+    let run = copy_cli.tool_ok("integrity.run", json!({"full": true}), Some(&next_key()));
+    let job = wait_job(&mut copy_cli, run["job"]["job_id"].as_str().unwrap(), 120);
+    assert_eq!(job["status"], "succeeded", "{job}");
+    assert_eq!(job["result"]["structured"]["found"], 0, "{job}");
+    assert_eq!(job["result"]["structured"]["cycle_done"], true, "{job}");
+    let integrity = copy_cli.tool_ok("integrity.status", json!({}), None);
+    assert_eq!(integrity["findings_total"], 0, "{integrity}");
+    assert_eq!(integrity["cursor_percent"], 100, "{integrity}");
     drop(copy_cli);
     fx.stop();
     for db in ["state.db", "index.db"] {

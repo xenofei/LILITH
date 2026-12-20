@@ -236,6 +236,12 @@ TestCase {
                of("jobs.queued", {jobs: [], next_cursor: null, lanes: []}))
         answer(core, isTool("backup.status"), "backup.status" in given ? given["backup.status"]
                : Shapes.backupStatus("none", "No backups yet: your work exists only on this disk"))
+        answer(core, isTool("integrity.status"), of("integrity.status", integrity()))
+    }
+
+    // What `integrity.status` answers; `over` replaces its fields.
+    function integrity(over) {
+        return Object.assign({last_full: null, cursor_percent: 0, skipped: 0, findings: [], findings_total: 0}, over || {})
     }
 
     // The visible texts under `item`.
@@ -1274,6 +1280,89 @@ TestCase {
                                        at: "2026-12-19T10:00:00Z"})
         wait(1200)
         compare(callsOf(core, "backup.status").length, reads)
+    }
+
+    // --- The integrity pass ---------------------------------------------------------------------
+
+    function integrityLine(panel) {
+        return find(panel.status, i => i.objectName === "integrityLine")
+    }
+
+    // The line is the first that applies: mismatches (a warning), the last full check's local date,
+    // the round's percent, else not checked yet; the online-only files skipped get a line of their own.
+    function test_the_integrity_line_in_each_state() { // spec: OPS-109
+        for (const [given, line, warns] of [
+                 [integrity(), "Integrity: not checked yet", false],
+                 [integrity({cursor_percent: 40}), "Integrity: checking, 40% of this round done", false],
+                 [integrity({cursor_percent: 100, last_full: "2026-12-19T12:00:00Z"}),
+                  "Integrity: everything matches its record (checked 19 December 2026)", false],
+                 [integrity({last_full: "2026-12-19T12:00:00Z", findings_total: 1, findings: [
+                      {ref: null, path: "<local>/state.db", kind: "database", found_at: "2026-12-19T12:00:00Z"}]}),
+                  "Integrity: 1 mismatch found", true],
+                 [integrity({findings_total: 2, findings: [
+                      {ref: null, path: "<local>/state.db", kind: "database", found_at: "2026-12-19T12:00:00Z"},
+                      {ref: null, path: "<workspace-local>/state.db", kind: "database", found_at: "2026-12-19T12:00:00Z"}]}),
+                  "Integrity: 2 mismatches found", true],
+                 [failed({code: "state.unavailable", message: "The suite's state database can't be read: locked"}),
+                  "The suite's state database can't be read: locked", true],
+                 [failed({code: "core.unreachable", message: ""}), "The core didn't answer.", true]]) {
+            answered = {}
+            const panel = makePanel(makeCore())
+            load(panel.core, {"integrity.status": given.status ? given : ok(given)})
+            tryCompare(integrityLine(panel), "text", line, 5000)
+            compare(integrityLine(panel).tone, warns ? "warning" : "", line)
+        }
+        for (const [skipped, line] of [[1, "1 online-only file wasn't checked"], [3, "3 online-only files weren't checked"]]) {
+            answered = {}
+            const panel = makePanel(makeCore())
+            load(panel.core, {"integrity.status": ok(integrity({skipped: skipped}))})
+            tryVerify(() => shows(panel.status, line), 5000, texts(panel.status).join(" | "))
+        }
+    }
+
+    // Each finding in words with "Restore from backup", which opens Restore with its file, or the
+    // whole workspace for a database; past 100, "and <n> more"; each `integrity_mismatch` reads again.
+    function test_the_findings_and_their_restore() { // spec: OPS-109, OPS-087
+        const core = makeCore()
+        const shell = fakeShellComponent.createObject(tc)
+        const panel = makePanel(core, {shell: shell})
+        const lamp = "projects/sketchbook/assets/prop_signal_lamp/v1.0.0/"
+        const at = "2026-12-19T12:00:00Z"
+        const ref = "lil://0123456789abcdef/sketchbook/prop_signal_lamp@1.0.0"
+        load(core, {"integrity.status": ok(integrity({findings_total: 104, findings_cut: true, findings: [
+            {ref: ref, path: lamp + "signal_lamp_a.png", kind: "missing", found_at: at},
+            {ref: ref, path: lamp + "notes.txt", kind: "changed", found_at: at},
+            {ref: ref, path: lamp + "signal_lamp_b.png", kind: "damaged", found_at: at},
+            {ref: null, path: "<workspace-local>/state.db", kind: "database", found_at: at}]}))})
+        tryCompare(integrityLine(panel), "text", "Integrity: 104 mismatches found", 5000)
+        for (const line of ["Missing: " + lamp + "signal_lamp_a.png", "Changed since it was sealed: " + lamp + "notes.txt",
+                            "Damaged: " + lamp + "signal_lamp_b.png", "Failed its check: this workspace's state database",
+                            "and 100 more"])
+            verify(shows(panel.status, line), line + ": " + texts(panel.status).join(" | "))
+        const rows = find(panel.status, i => i.objectName === "integrityFindings")
+        compare(rows.count, 4)
+        button(rows.itemAt(1), "Restore from backup").click()
+        compare(shell.opened, [{id: "backups", method: "showRestore", arg: {kind: "file", path: lamp + "notes.txt"}, focus: true}])
+        button(rows.itemAt(3), "Restore from backup").click()
+        compare(shell.opened[1], {id: "backups", method: "showRestore", arg: {kind: "workspace"}, focus: true})
+        // A new finding reads the list again; a backup's change doesn't.
+        const reads = callsOf(core, "integrity.status").length
+        core.emit("backups", "event", {kind: "integrity_mismatch", code: "integrity.mismatch", mismatch: "missing", at: at})
+        tryVerify(() => callsOf(core, "integrity.status").length === reads + 1, 5000, "the event reads again")
+        answer(core, isTool("integrity.status"), ok(integrity({cursor_percent: 100, last_full: at})))
+        tryCompare(integrityLine(panel), "text", "Integrity: everything matches its record (checked 19 December 2026)", 5000)
+        compare(rows.count, 0)
+        verify(!shows(panel.status, "and 100 more"))
+        core.emit("backups", "event", Shapes.backupChanged("ok", "Backed up just now"))
+        answer(core, isTool("backup.status"), Shapes.backupStatus("ok", "Backed up just now"))
+        wait(300)
+        compare(callsOf(core, "integrity.status").length, reads + 1)
+        // A hostile path is plain text.
+        core.emit("backups", "event", {kind: "integrity_mismatch", code: "integrity.mismatch", mismatch: "missing", at: at})
+        answer(core, isTool("integrity.status"), ok(integrity({findings_total: 1, findings: [
+            {ref: ref, path: "<b>bold</b>.png", kind: "missing", found_at: at}]})))
+        tryVerify(() => shows(panel.status, "Missing: <b>bold</b>.png"), 5000, texts(panel.status).join(" | "))
+        compare(walk.report(panel.status), [])
     }
 
     // A read that fails says so in a short line in the warning tone: the core's message,

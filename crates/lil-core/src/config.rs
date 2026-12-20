@@ -246,6 +246,10 @@ pub struct CoreConfig {
     /// protected folders then on the fake disk `FAKE_PROTECTED_DISK`) and `LIL_TEST_RESTIC_EXE`
     /// the restic to run. An in-process test gives its own.
     pub backup_setup: crate::backup::run::Setup,
+    /// The integrity pass's idle time, step size, cycle and poll (OPS-109):
+    /// [`Timing::default`](crate::backup::integrity::Timing) (5 minutes, 256 MiB, 30 days, 1 s);
+    /// in-process tests make them small.
+    pub integrity: crate::backup::integrity::Timing,
     /// In-process tests only (`None` from [`CoreConfig::for_env`]): runs before each pipe
     /// instance after the claimed first one is created, and an `Err` is that instance's
     /// creation error. The core then stops as after a fatal error (exit 4).
@@ -335,6 +339,7 @@ impl CoreConfig {
             git_env: Vec::new(),
             backup,
             backup_setup,
+            integrity: crate::backup::integrity::Timing::default(),
             pipe_instance_fault: None,
             parent_watch_fault: None,
             #[cfg(test)]

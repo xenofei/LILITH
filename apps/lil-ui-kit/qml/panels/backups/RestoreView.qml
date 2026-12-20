@@ -92,6 +92,15 @@ Column {
         listBackups()
     }
 
+    // Fills in what to restore: `kind` one of Words.whatKinds, and for any but the workspace its
+    // ref or path. Nothing while a restore is out.
+    function fill(kind, text) {
+        if (running)
+            return
+        whatBox.currentIndex = Math.max(0, Words.whatKinds.indexOf(kind))
+        refField.text = kind === "workspace" ? "" : (text || "")
+    }
+
     function listBackups() {
         const id = destinationId
         backups = null

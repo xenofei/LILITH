@@ -1,5 +1,6 @@
 // The status lines: the backups (APP-134: `backup.status`' line, with the button that opens the
-// Backups panel), the keep-awake (ARCH-127, which says so when this PC can't hold it), this start's
+// Backups panel), the integrity pass (OPS-109: `integrity.status`' line and its findings, each with
+// "Restore from backup"), the keep-awake (ARCH-127, which says so when this PC can't hold it), this start's
 // times (APP-136, `Core.startTimes`) and, when the app carried on with a core that didn't prove it
 // holds its pipe, that warning (ARCH-027, `Core.proofWarning`).
 //
@@ -9,6 +10,11 @@
 // and every 5 s while a backup runs (`backupRunningRefreshMs`), since the topic says only when a
 // run's phase moves, not its percent. Its tone and the words of a failed read are the Backups
 // panel's (BackupWords.statusWarns, statusProblem); a later failure leaves the last line read.
+//
+// The integrity line and its list (Appendix L "Words", the integrity pass) are read each time the
+// panel is shown and again on each `integrity_mismatch` on `backups`. "Restore from backup" asks the
+// panel to open Restore with the file filled in (`openRestore`), or the whole workspace for a
+// database.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -31,6 +37,8 @@ LCard {
     property bool canOpenBackups: true
 
     signal openBackups()
+    // Restore `what` ({kind: "file", path} or {kind: "workspace"}) from a backup.
+    signal openRestore(var what)
 
     function ms(value) {
         return MoneyText.count(String(Math.round(value))) + " ms"
@@ -45,6 +53,66 @@ LCard {
             if (data && data.kind === "backup_changed")
                 root.backupRead.request()
         }
+    }
+
+    readonly property ToolRead integrityRead: ToolRead {
+        core: root.core
+        tool: "integrity.status"
+        topic: "backups"
+        active: root.active
+        onTopicEvent: data => {
+            if (data && data.kind === "integrity_mismatch")
+                root.integrityRead.request()
+        }
+    }
+
+    readonly property var integrity: integrityRead.result
+
+    readonly property string integrityText: {
+        const s = integrity
+        if (!s)
+            return !integrityRead.error ? ""
+                   : integrityRead.error.message ? Words.shown(core, integrityRead.error.message, 400)
+                   : "The core didn't answer."
+        if (s.findings_total > 0)
+            return s.findings_total === 1 ? "Integrity: 1 mismatch found"
+                                          : "Integrity: " + s.findings_total + " mismatches found"
+        if (s.last_full) {
+            const date = new Date(s.last_full)
+            const day = isNaN(date.getTime()) ? Words.shown(core, s.last_full, 40) : Qt.formatDate(date, "d MMMM yyyy")
+            return "Integrity: everything matches its record (checked " + day + ")"
+        }
+        if (s.cursor_percent > 0)
+            return "Integrity: checking, " + s.cursor_percent + "% of this round done"
+        return "Integrity: not checked yet"
+    }
+
+    readonly property bool integrityWarns: integrity ? integrity.findings_total > 0 : !!integrityRead.error
+
+    readonly property string skippedText: !integrity || !integrity.skipped ? ""
+                                          : integrity.skipped === 1 ? "1 online-only file wasn't checked"
+                                          : integrity.skipped + " online-only files weren't checked"
+
+    readonly property var findings: integrity && integrity.findings ? integrity.findings : []
+
+    readonly property string moreText: integrity && integrity.findings_cut
+                                       ? "and " + (integrity.findings_total - findings.length) + " more" : ""
+
+    // A finding in words (Appendix L).
+    function findingText(f) {
+        if (f.kind === "database")
+            return f.path === "<local>/state.db" ? "Failed its check: the suite's state database"
+                                                 : "Failed its check: this workspace's state database"
+        const path = Words.shown(core, f.path || "", 300)
+        if (f.kind === "missing")
+            return "Missing: " + path
+        if (f.kind === "damaged")
+            return "Damaged: " + path
+        return "Changed since it was sealed: " + path
+    }
+
+    function restore(f) {
+        openRestore(f.kind === "database" ? {kind: "workspace"} : {kind: "file", path: f.path})
     }
 
     readonly property Timer backupRefresh: Timer {
@@ -101,6 +169,42 @@ LCard {
             text: "Open Backups"
             enabled: root.canOpenBackups
             onClicked: root.openBackups()
+        }
+        LineText {
+            objectName: "integrityLine"
+            visible: text !== ""
+            tone: root.integrityWarns ? "warning" : ""
+            text: root.integrityText
+        }
+        LineText {
+            objectName: "integritySkipped"
+            visible: text !== ""
+            text: root.skippedText
+        }
+        Repeater {
+            id: findingRepeater
+            objectName: "integrityFindings"
+            model: root.findings
+            delegate: Column {
+                id: finding
+                required property var modelData
+                width: parent ? parent.width : 0
+                spacing: Theme.spacing / 2
+                LineText {
+                    tone: "warning"
+                    text: root.findingText(finding.modelData)
+                }
+                LButton {
+                    text: "Restore from backup"
+                    enabled: root.canOpenBackups
+                    onClicked: root.restore(finding.modelData)
+                }
+            }
+        }
+        LineText {
+            objectName: "integrityMore"
+            visible: text !== ""
+            text: root.moreText
         }
         LineText { text: root.keepAwakeText }
         LineText { text: root.startText }

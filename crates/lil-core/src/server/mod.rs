@@ -114,6 +114,9 @@ use crate::state::{OnFatal, StateError, StateRegistry};
 use crate::store::Personal;
 use crate::telemetry::{self, HwSources, PowerSettings, Telemetry, TickMode};
 use crate::tools::backup_tools::{BackupParts, Backups, RestoreJob, RunJob, register_backup_tools};
+use crate::tools::integrity_tools::{
+    Integrity, IntegrityJob, IntegrityParts, register_integrity_tools,
+};
 use crate::tools::{
     AssetServices, Dispatcher, PipelineHooks, Registry, TestGates, TestJobHandler, ToolEstimates,
     core_registry, register_desktop_tools, register_hw_tick, register_telemetry_tools,
@@ -803,6 +806,19 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     });
     register_backup_tools(&mut registry, &backups);
     crate::tools::register_backup_snapshot(&events, &backups);
+    // The integrity pass (OPS-109): its tools here; below, once the dispatcher and the jobs
+    // exist, the calls it hears of, its job and its idle-time steps.
+    let integrity = Integrity::new(IntegrityParts {
+        hub: hub.clone(),
+        states: state.clone(),
+        probe: cfg.probe.clone(),
+        fp: cfg.failpoints.clone(),
+        clock: cfg.clock.clone(),
+        events: events.clone(),
+        lock: cfg.backup.lock.clone(),
+        timing: cfg.integrity,
+    });
+    register_integrity_tools(&mut registry, &integrity);
     spawn_personal_maintenance(personal);
     let dispatcher = Dispatcher::new(
         registry,
@@ -815,6 +831,7 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         lifecycle.clone(),
     );
     dispatcher.set_error_sink(diagnostics.clone());
+    dispatcher.set_call_observer(integrity.activity());
     let active_projects = dispatcher.active_projects().clone();
     let jobs = dispatcher.jobs().clone();
     // `asset.trash`'s in-use check (P4b-R32), right after the jobs exist: until now its slot was
@@ -863,6 +880,8 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     jobs.register(backup_job.clone());
     let restore_job = RestoreJob::new(&backups);
     jobs.register(restore_job.clone());
+    integrity.set_jobs(&jobs);
+    jobs.register(IntegrityJob::new(&integrity));
     jobs.set_preempt_agent_batches(preempt_agent_batches(&cfg.env));
     // The stall rule (ARCH-072): checked every 5 s while the core serves.
     jobs.set_stall_after(cfg.stall_after);
@@ -1062,6 +1081,8 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
             }
         });
     }
+    // The integrity pass's idle-time steps, until the drain.
+    integrity.spawn_idle(lifecycle.drain_token());
     // The thumbnail clean-up: its first pass waits for the default workspace's first reconcile.
     thumbs.spawn_clean_up(lifecycle.drain_token());
     // At the drain, thumbnail reads, hashes and renders stop at their next check.

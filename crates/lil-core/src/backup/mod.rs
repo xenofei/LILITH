@@ -26,6 +26,8 @@
 //! - [`restore`]: a `backup.restore`: what it takes from a backup, the checks before restic runs,
 //!   the verification and the overlay of what came back, and the local data folder of a restored
 //!   workspace (OPS-075, OPS-087).
+//! - [`integrity`]: the idle-time integrity pass (OPS-109): its steps over sealed files and state
+//!   databases, its cycles and findings in the suite `state.db`, and the idle time it waits for.
 //!
 //! **One run at a time** ([`BackupLock`]): the core holds one lock for a run, whichever caller
 //! started it, so a run from `lil` and one from the app exclude each other, and Sync (OPS-037)
@@ -43,6 +45,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 pub mod adding;
 pub mod drive;
 pub mod exclude;
+pub mod integrity;
 pub mod pin;
 pub mod records;
 pub mod restic;

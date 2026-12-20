@@ -254,7 +254,7 @@ fn split_last(path: &str) -> (&str, &str) {
 }
 
 /// `base` and `rest` joined by `/`, either may be empty.
-fn joined(base: &str, rest: &str) -> String {
+pub(super) fn joined(base: &str, rest: &str) -> String {
     match (base.is_empty(), rest.is_empty()) {
         (_, true) => base.to_string(),
         (true, false) => rest.to_string(),
@@ -551,7 +551,7 @@ fn hash_of(path: &Path) -> io::Result<String> {
 
 /// The workspace-relative folder of the asset whose manifest is at `manifest` (also
 /// workspace-relative): `projects/<p>/assets/<a>` for `projects/<p>/assets/<a>/<name>.manifest.json`.
-fn asset_folder(manifest: &str) -> Option<&str> {
+pub(super) fn asset_folder(manifest: &str) -> Option<&str> {
     let (folder, name) = split_last(manifest);
     let parts: Vec<&str> = folder.split('/').collect();
     (parts.len() == 4

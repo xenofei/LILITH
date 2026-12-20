@@ -399,6 +399,38 @@ const BACKUP_UNSEEN_SHEETS: &str = "CREATE TABLE backup_unseen_sheets (
 const BACKUP_UNSEEN_REMOVED: &str =
     "ALTER TABLE backup_unseen_sheets ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;";
 
+/// Suite migration 18: the idle-time integrity pass (plan 6c, OPS-109; Appendix L "The integrity
+/// pass"), by scope: a workspace id, or `suite` for the suite's own database.
+/// - `integrity_cycles`: one row per scope. `cycle` counts its cycles (0: none yet), `running` is
+///   1 while one is under way, its cursor the last file checked (`cursor_manifest`, the manifest's
+///   workspace-relative path, and `cursor_file`, the file's path in its asset folder; `NULL`
+///   before the first), `databases_done` the databases of the cycle checked so far, `skipped` the
+///   online-only files the cycle under way skipped and `last_skipped` those of the last cycle that
+///   ended, `percent` the share done, and `last_full_utc` when the last cycle ended (Unix seconds).
+/// - `integrity_findings`: one row per finding, by scope and path (Appendix L "A finding");
+///   `cycle` is the cycle that last found it, so a cycle's end drops the ones it didn't.
+const INTEGRITY: &str = "CREATE TABLE integrity_cycles (
+    scope TEXT PRIMARY KEY,
+    cycle INTEGER NOT NULL DEFAULT 0,
+    running INTEGER NOT NULL DEFAULT 0,
+    cursor_manifest TEXT,
+    cursor_file TEXT,
+    databases_done INTEGER NOT NULL DEFAULT 0,
+    skipped INTEGER NOT NULL DEFAULT 0,
+    last_skipped INTEGER NOT NULL DEFAULT 0,
+    percent INTEGER NOT NULL DEFAULT 0,
+    last_full_utc INTEGER
+);
+CREATE TABLE integrity_findings (
+    scope TEXT NOT NULL,
+    path TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('missing', 'changed', 'damaged', 'database')),
+    ref TEXT,
+    found_utc INTEGER NOT NULL,
+    cycle INTEGER NOT NULL,
+    PRIMARY KEY (scope, path)
+);";
+
 /// The suite `state.db` (`Env::local_dir()\state.db`).
 pub const SUITE_MIGRATIONS: &[&str] = &[
     IDEMPOTENCY_V1,
@@ -418,6 +450,7 @@ pub const SUITE_MIGRATIONS: &[&str] = &[
     BACKUP_DESTINATIONS,
     BACKUP_UNSEEN_SHEETS,
     BACKUP_UNSEEN_REMOVED,
+    INTEGRITY,
 ];
 
 /// A workspace's `state.db` (`Env::workspace_local_dir(ws)\state.db`).
@@ -507,7 +540,8 @@ mod tests {
             columns("generated_pending"),
             ["key", "path", "old_sha256", "new_sha256", "started_utc"]
         );
-        assert_eq!(SUITE_MIGRATIONS.len(), 17);
+        assert_eq!(SUITE_MIGRATIONS.len(), 18);
+        assert_eq!(SUITE_MIGRATIONS[17], INTEGRITY, "appended, never inserted");
         assert_eq!(
             SUITE_MIGRATIONS[15], BACKUP_UNSEEN_SHEETS,
             "appended, never inserted"

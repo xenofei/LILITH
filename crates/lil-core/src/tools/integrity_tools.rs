@@ -1,0 +1,518 @@
+//! The integrity pass's tools and its idle-time steps (OPS-109; Appendix L "The integrity
+//! pass"). The pass itself, its cycles and findings, is [`crate::backup::integrity`].
+//!
+//! | Tool | Effect | Arguments | Answer |
+//! |---|---|---|---|
+//! | `integrity.status` | read | `{}` | the session workspace's cycle (the suite's with no workspace) and the findings of it and of the suite's database ([`Status`]) |
+//! | `integrity.run` | write, a job | `{full?}` | `{job}`; the job's result `{checked_files, checked_bytes, found, skipped, cycle_done}` |
+//!
+//! Both declare the module `backup` and are for every caller; a finding's `path` goes only to
+//! `ui:*` and `cli` callers (Appendix L "Paths"). `integrity.status` reads only what the pass
+//! stored, and `integrity.run` answers once its job is submitted: neither ever walks a folder or
+//! hashes a file in the call.
+//!
+//! **Idle-time steps** ([`Integrity::spawn_idle`]). Every [`Timing::poll`] the core looks whether
+//! it has been idle for the pass for [`Timing::idle_after`] ([`Activity`]: no job, backup,
+//! restore or reconnect, and no counted call, a counted call being any but a `read` from a
+//! `ui:*` session, with no call in flight). Then one step runs, of the first open workspace or
+//! the suite's database whose cycle is under way or due ([`Start::IfDue`]), and it stops as soon
+//! as a call starts, a job or a backup runs, or the core drains. The steps are no activity for
+//! the core's idle exit (ARCH-020): they are neither calls nor jobs.
+//!
+//! **`integrity.run`'s job** runs the session workspace's cycle, then the suite's, step after
+//! step, from the cursor (a cycle under way goes on, else one starts) or from the start with
+//! `full: true`; while a backup, a restore or a reconnect holds the backup lock it waits, and
+//! goes on once the lock is free. One step runs at a time: the job waits for an idle-time step,
+//! which yields to it.
+//!
+//! **Events.** Each new finding raises one `integrity_mismatch` `{kind, code:
+//! "integrity.mismatch", mismatch, at}` on `backups`, with no path. Nothing is ever repaired.
+
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
+
+use lil_platform::Clock;
+use lil_platform::fs::Probe;
+use lil_protocol::codes;
+use lil_protocol::{CallerKind, EffectClass, ErrorBody};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+use super::backup_tools::{BACKUP_MODULE, TOPIC, is_owner, state_error};
+use super::dispatcher::CallObserver;
+use super::registry::{Registry, typed_tool};
+use crate::backup::BackupLock;
+use crate::backup::integrity::{
+    Activity, Database, Files, Kind, Pass, Report, SUITE_DB_PATH, SUITE_SCOPE, Start, Status, Stop,
+    Target, Timing, WORKSPACE_DB_PATH,
+};
+use crate::events::EventBus;
+use crate::jobs::{
+    JobCtx, JobDone, JobFailure, JobFuture, JobHandler, JobSpec, JobSummary, Jobs, Lane, Priority,
+    cancelled_error,
+};
+use crate::state::StateRegistry;
+use crate::store::FailPoints;
+use crate::workspace::{OpenWorkspace, WorkspaceHub};
+
+/// The kind of `integrity.run`'s job.
+pub const RUN_KIND: &str = "integrity.run";
+
+/// How often a job waiting for the backup lock looks again.
+const LOCK_POLL: Duration = Duration::from_millis(250);
+
+/// The parts [`Integrity::new`] takes.
+pub struct IntegrityParts {
+    pub hub: Arc<WorkspaceHub>,
+    pub states: Arc<StateRegistry>,
+    pub probe: Arc<dyn Probe>,
+    pub fp: Arc<FailPoints>,
+    pub clock: Arc<dyn Clock>,
+    pub events: Arc<EventBus>,
+    pub lock: Arc<BackupLock>,
+    pub timing: Timing,
+}
+
+/// The integrity pass's services: its steps, its idle time and its tools (module docs).
+pub struct Integrity {
+    pass: Pass,
+    hub: Arc<WorkspaceHub>,
+    states: Arc<StateRegistry>,
+    clock: Arc<dyn Clock>,
+    events: Arc<EventBus>,
+    lock: Arc<BackupLock>,
+    timing: Timing,
+    activity: Arc<Activity>,
+    /// Held by the step that runs: one at a time.
+    stepping: tokio::sync::Mutex<()>,
+    /// The core's jobs, once they exist: a job running holds the idle steps off.
+    jobs: Arc<OnceLock<Weak<Jobs>>>,
+}
+
+impl std::fmt::Debug for Integrity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Integrity").finish_non_exhaustive()
+    }
+}
+
+/// The dispatcher tells the idle time of every call.
+impl CallObserver for Activity {
+    fn call_started(&self, counted: bool) {
+        Activity::call_started(self, counted);
+    }
+
+    fn call_ended(&self, counted: bool) {
+        Activity::call_ended(self, counted);
+    }
+}
+
+/// `integrity.run`'s arguments.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RunArgs {
+    /// Start the cycles from the start, even one under way.
+    #[serde(default)]
+    full: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NoArgs {}
+
+/// `integrity.run`'s answer: its job.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+struct RunSubmitted {
+    job: JobSummary,
+}
+
+/// `integrity.run`'s job result (no path).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct RunResult {
+    pub checked_files: u64,
+    pub checked_bytes: u64,
+    /// The new findings.
+    pub found: u64,
+    pub skipped: u64,
+    /// Every cycle the job ran ended.
+    pub cycle_done: bool,
+}
+
+impl Integrity {
+    pub fn new(parts: IntegrityParts) -> Arc<Integrity> {
+        let jobs: Arc<OnceLock<Weak<Jobs>>> = Arc::new(OnceLock::new());
+        let busy = {
+            let (jobs, lock) = (jobs.clone(), parts.lock.clone());
+            Arc::new(move || {
+                lock.is_held()
+                    || jobs
+                        .get()
+                        .and_then(Weak::upgrade)
+                        .is_some_and(|jobs| jobs.busy())
+            })
+        };
+        Arc::new(Integrity {
+            pass: Pass::new(
+                parts.states.suite_db(),
+                parts.probe,
+                parts.fp,
+                parts.clock.clone(),
+            ),
+            hub: parts.hub,
+            states: parts.states,
+            activity: Activity::new(parts.clock.clone(), busy),
+            clock: parts.clock,
+            events: parts.events,
+            lock: parts.lock,
+            timing: parts.timing,
+            stepping: tokio::sync::Mutex::new(()),
+            jobs,
+        })
+    }
+
+    /// What the dispatcher tells of every call.
+    pub fn activity(&self) -> Arc<Activity> {
+        self.activity.clone()
+    }
+
+    /// The core's jobs: while one is queued or runs, no idle step runs.
+    pub fn set_jobs(&self, jobs: &Arc<Jobs>) {
+        let _ = self.jobs.set(Arc::downgrade(jobs));
+    }
+
+    /// The suite database's target.
+    fn suite_target(&self) -> Target {
+        Target {
+            scope: SUITE_SCOPE.to_string(),
+            files: None,
+            databases: vec![Database {
+                path: SUITE_DB_PATH.to_string(),
+                file: self.states.suite().path().to_path_buf(),
+            }],
+        }
+    }
+
+    /// The open workspace `open`'s target, with its manifests as its index lists them now;
+    /// `None` when they can't be listed.
+    async fn workspace_target(open: &OpenWorkspace) -> Option<Target> {
+        let manifests = match open.index.manifests().await {
+            Ok(m) => m,
+            Err(_) => {
+                // No error text: an index error may name a path (module docs).
+                tracing::warn!(
+                    "the integrity pass couldn't list a workspace's manifests; its step waits"
+                );
+                return None;
+            }
+        };
+        Some(Target {
+            scope: open.ws.id.clone(),
+            files: Some(Files {
+                root: open.ws.path.clone(),
+                workspace_id: open.ws.id.clone(),
+                manifests: manifests.iter().map(|m| m.as_str().to_string()).collect(),
+            }),
+            databases: vec![Database {
+                path: WORKSPACE_DB_PATH.to_string(),
+                file: open.state.path().to_path_buf(),
+            }],
+        })
+    }
+
+    /// One `integrity_mismatch` on `backups` for each new finding (no path).
+    fn raise(&self, found: &[Kind]) {
+        let at = self
+            .clock
+            .utc_now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        for kind in found {
+            self.events.publish(
+                TOPIC,
+                json!({
+                    "kind": "integrity_mismatch",
+                    "code": codes::INTEGRITY_MISMATCH.code,
+                    "mismatch": kind.as_str(),
+                    "at": lil_schema::time::rfc3339(at),
+                }),
+            );
+        }
+    }
+
+    /// Looks every [`Timing::poll`] whether an idle step may run, until `until` (module docs).
+    pub fn spawn_idle(self: &Arc<Self>, until: CancellationToken) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = until.cancelled() => return,
+                    () = tokio::time::sleep(me.timing.poll) => {}
+                }
+                me.idle_step(&until).await;
+            }
+        });
+    }
+
+    /// One idle step, when the core has been idle for the pass long enough and one is due.
+    async fn idle_step(&self, until: &CancellationToken) {
+        match self.activity.idle_for() {
+            Some(idle) if idle >= self.timing.idle_after => {}
+            _ => return,
+        }
+        let Ok(_stepping) = self.stepping.try_lock() else {
+            return;
+        };
+        let calls = self.activity.calls();
+        let stop: Stop = {
+            let (activity, until) = (self.activity.clone(), until.clone());
+            Arc::new(move || activity.calls() != calls || activity.busy() || until.is_cancelled())
+        };
+        let start = Start::IfDue {
+            every: self.timing.cycle_every,
+        };
+        let mut targets = Vec::new();
+        for open in self.hub.opened() {
+            if stop() {
+                return;
+            }
+            if let Some(target) = Self::workspace_target(&open).await {
+                targets.push(target);
+            }
+        }
+        targets.push(self.suite_target());
+        for target in targets {
+            if stop() {
+                return;
+            }
+            match self
+                .pass
+                .step(&target, start, self.timing.step_bytes, stop.clone())
+                .await
+            {
+                Ok(report) => {
+                    self.raise(&report.found);
+                    if !report.idle {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "an integrity step couldn't save what it found; the next step checks it again");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// `integrity.status` (module docs).
+    async fn status(&self, ctx: &super::CallCtx) -> Result<Status, ErrorBody> {
+        let scope = ctx
+            .workspace
+            .as_ref()
+            .map_or_else(|| SUITE_SCOPE.to_string(), |w| w.ws.id.clone());
+        let mut scopes = vec![scope.clone()];
+        if scope != SUITE_SCOPE {
+            scopes.push(SUITE_SCOPE.to_string());
+        }
+        self.pass
+            .status(&scope, &scopes, is_owner(&ctx.session.caller))
+            .await
+            .map_err(|e| state_error(&e, &ctx.trace_id))
+    }
+
+    /// `integrity.run`: submits its job and answers at once.
+    async fn run_tool(
+        &self,
+        ctx: &super::CallCtx,
+        args: RunArgs,
+    ) -> Result<(RunSubmitted, String), ErrorBody> {
+        let spec = JobSpec {
+            kind: RUN_KIND,
+            lane: Lane::Cpu,
+            priority: Priority::for_caller(&ctx.session.caller, false),
+            module: BACKUP_MODULE.to_string(),
+            args: serde_json::to_value(&args).expect("the job's arguments serialise"),
+            project: None,
+            asset_id: None,
+            doc_id: None,
+            expected_secs: 0,
+            expected_output_bytes: 0,
+            vram_need_mib: None,
+            engine: None,
+            group: None,
+            external_side_effects: false,
+        };
+        let job = ctx.jobs.submit(&ctx.job_caller(), spec).await?;
+        let summary = format!("integrity job {} is {}", job.job_id, job.status.wire());
+        Ok((RunSubmitted { job }, summary))
+    }
+
+    /// Waits while the backup lock is held; `false` once the job is cancelled.
+    async fn wait_for_lock(&self, job: &JobCtx) -> bool {
+        let mut cancel = job.cancel.clone();
+        while self.lock.is_held() {
+            if *cancel.borrow() {
+                return false;
+            }
+            tokio::select! {
+                _ = cancel.changed() => {}
+                () = tokio::time::sleep(LOCK_POLL) => {}
+            }
+        }
+        !*cancel.borrow()
+    }
+
+    /// `integrity.run`'s job (module docs).
+    async fn run_job(&self, job: &JobCtx) -> Result<JobDone, JobFailure> {
+        let trace = job.trace_id.as_str();
+        let args: RunArgs = serde_json::from_value(job.spec.args.clone()).map_err(|e| {
+            JobFailure::Final(ErrorBody::new(
+                &codes::CORE_BUG,
+                format!("integrity.run's job arguments can't be read: {e}"),
+                trace,
+            ))
+        })?;
+        let _stepping = self.stepping.lock().await;
+        let stop: Stop = {
+            let (cancel, lock) = (job.cancel.clone(), self.lock.clone());
+            Arc::new(move || *cancel.borrow() || lock.is_held())
+        };
+        let mut result = RunResult {
+            cycle_done: true,
+            ..RunResult::default()
+        };
+        let workspace = job.workspace.clone();
+        let parts = usize::from(workspace.is_some()) + 1;
+        for part in 0..parts {
+            let mut start = if args.full {
+                Start::Restart
+            } else {
+                Start::Begin
+            };
+            loop {
+                if !self.wait_for_lock(job).await {
+                    return Err(JobFailure::Final(cancelled_error(trace)));
+                }
+                let target = match (&workspace, part) {
+                    (Some(open), 0) => match Self::workspace_target(open).await {
+                        Some(t) => t,
+                        None => {
+                            return Err(JobFailure::Final(ErrorBody::new(
+                                &codes::STATE_UNAVAILABLE,
+                                "The workspace's index can't be read, so its sealed files can't be listed.",
+                                trace,
+                            )));
+                        }
+                    },
+                    _ => self.suite_target(),
+                };
+                let report: Report = self
+                    .pass
+                    .step(&target, start, self.timing.step_bytes, stop.clone())
+                    .await
+                    .map_err(|e| JobFailure::Final(state_error(&e, trace)))?;
+                start = Start::Continue;
+                self.raise(&report.found);
+                result.checked_files += report.checked_files;
+                result.checked_bytes += report.checked_bytes;
+                result.found += report.found.len() as u64;
+                result.skipped += report.skipped;
+                if let Ok(cycle) = self.pass.cycle(&target.scope).await {
+                    job.progress(u64::from(cycle.percent), 100, None);
+                }
+                if report.cycle_done || report.idle {
+                    result.cycle_done &= report.cycle_done;
+                    break;
+                }
+                if report.stopped && *job.cancel.borrow() {
+                    return Err(JobFailure::Final(cancelled_error(trace)));
+                }
+            }
+        }
+        Ok(JobDone {
+            structured: serde_json::to_value(&result).expect("the result serialises"),
+            artifacts: Vec::new(),
+            record: None,
+            windows: Vec::new(),
+        })
+    }
+}
+
+/// `integrity.run`'s job.
+#[derive(Debug, Clone)]
+pub struct IntegrityJob(Arc<Integrity>);
+
+impl IntegrityJob {
+    pub fn new(integrity: &Arc<Integrity>) -> Arc<IntegrityJob> {
+        Arc::new(IntegrityJob(integrity.clone()))
+    }
+}
+
+impl JobHandler for IntegrityJob {
+    fn kind(&self) -> &'static str {
+        RUN_KIND
+    }
+
+    fn run<'a>(&'a self, job: &'a JobCtx) -> JobFuture<'a, Result<JobDone, JobFailure>> {
+        Box::pin(self.0.run_job(job))
+    }
+
+    fn cancel_in_engine<'a>(&'a self, _job: &'a JobCtx) -> JobFuture<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
+}
+
+/// Whether a call counts for the pass's idle time (OPS-109): every call but a `read` from a
+/// `ui:*` session.
+pub fn counted(caller: &CallerKind, effect: Option<EffectClass>) -> bool {
+    !(matches!(caller, CallerKind::Ui(_)) && effect == Some(EffectClass::Read))
+}
+
+/// Registers `integrity.status` and `integrity.run` on `reg` (module docs).
+pub fn register_integrity_tools(reg: &mut Registry, integrity: &Arc<Integrity>) {
+    let i = integrity.clone();
+    reg.register(typed_tool(
+        "integrity.status",
+        "The integrity pass: when its last full cycle ended, how far the one under way is, the \
+         online-only files it skipped and its findings (at most 100). Paths only for ui and cli.",
+        EffectClass::Read,
+        BACKUP_MODULE,
+        move |ctx, _args: NoArgs| {
+            let i = i.clone();
+            Box::pin(async move {
+                let s = i.status(ctx).await?;
+                let summary = format!("{} integrity finding(s)", s.findings_total);
+                Ok((s, summary))
+            })
+        },
+    ));
+
+    let i = integrity.clone();
+    reg.register(typed_tool(
+        "integrity.run",
+        "Runs the integrity pass now over the session's workspace and the suite's database, or \
+         a full cycle from the start: a job. It reads and reports; it never repairs.",
+        EffectClass::Write,
+        BACKUP_MODULE,
+        move |ctx, args: RunArgs| {
+            let i = i.clone();
+            Box::pin(async move { i.run_tool(ctx, args).await })
+        },
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test] // spec: OPS-109
+    fn only_an_apps_reads_dont_count() {
+        let ui = CallerKind::Ui("image".into());
+        assert!(!counted(&ui, Some(EffectClass::Read)));
+        assert!(counted(&ui, Some(EffectClass::Write)));
+        assert!(counted(&ui, None));
+        for caller in [CallerKind::Cli, CallerKind::Mcp, CallerKind::Assistant] {
+            assert!(counted(&caller, Some(EffectClass::Read)), "{caller:?}");
+        }
+    }
+}

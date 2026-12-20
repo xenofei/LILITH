@@ -131,6 +131,26 @@ pub trait ErrorSink: Send + Sync + 'static {
     fn record_error(&self, code: &str, tool: Option<&str>, message: &str, at_ms: i64);
 }
 
+/// Hears of every `tools/call` as it starts and ends: the integrity pass's idle time (OPS-109).
+/// `counted` is false for a `read` from a `ui:*` session, which doesn't hold the pass off.
+/// `tools` defines it so that the dispatcher names no pass.
+pub trait CallObserver: Send + Sync + 'static {
+    fn call_started(&self, counted: bool);
+    fn call_ended(&self, counted: bool);
+}
+
+/// A call [`CallObserver::call_started`] was told of: its end is told when this is dropped.
+struct Observed {
+    observer: Arc<dyn CallObserver>,
+    counted: bool,
+}
+
+impl Drop for Observed {
+    fn drop(&mut self) {
+        self.observer.call_ended(self.counted);
+    }
+}
+
 /// Runs `tools/call` (module docs).
 #[derive(Clone)]
 pub struct Dispatcher {
@@ -154,6 +174,8 @@ struct Inner {
     jobs: Arc<Jobs>,
     /// Where each error outcome goes ([`Dispatcher::set_error_sink`]).
     errors: OnceLock<Arc<dyn ErrorSink>>,
+    /// Who hears of every call's start and end ([`Dispatcher::set_call_observer`]).
+    calls: OnceLock<Arc<dyn CallObserver>>,
 }
 
 impl std::fmt::Debug for Dispatcher {
@@ -203,6 +225,7 @@ impl Dispatcher {
                 active: Arc::new(ActiveProjects::new()),
                 jobs,
                 errors: OnceLock::new(),
+                calls: OnceLock::new(),
             }),
         }
     }
@@ -211,6 +234,12 @@ impl Dispatcher {
     /// first call counts.
     pub fn set_error_sink(&self, sink: Arc<dyn ErrorSink>) {
         let _ = self.inner.errors.set(sink);
+    }
+
+    /// Tells `observer` of every later call's start and end (the server sets the integrity
+    /// pass's); only the first call counts.
+    pub fn set_call_observer(&self, observer: Arc<dyn CallObserver>) {
+        let _ = self.inner.calls.set(observer);
     }
 
     /// Tells the error sink of `error`, an error outcome of `tool` that the router answered
@@ -496,6 +525,15 @@ impl Dispatcher {
             self.inner.record_error(&p.name, &refused);
             return refused;
         };
+        let observed = self.inner.calls.get().map(|observer| {
+            let effect = self.inner.reg.get(&p.name).map(|t| t.descriptor().effect);
+            let counted = super::integrity_tools::counted(&session.caller, effect);
+            observer.call_started(counted);
+            Observed {
+                observer: observer.clone(),
+                counted,
+            }
+        });
         let (name, inner, trace) = (p.name.clone(), self.inner.clone(), trace_id.clone());
         // ERROR level, so the span and its `trace_id` stay on every line even under a raised
         // level filter.
@@ -504,6 +542,7 @@ impl Dispatcher {
         // in flight until the pipeline ends.
         let pipeline = tokio::spawn(
             async move {
+                let _observed = observed;
                 inner
                     .pipeline(&in_flight, session, p, trace, delivery)
                     .await

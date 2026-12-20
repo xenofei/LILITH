@@ -363,6 +363,10 @@ Rectangle {
                         if (root.shell)
                             root.shell.openPanelOn("backups", "", "", true)
                     }
+                    onOpenRestore: what => {
+                        if (root.shell)
+                            root.shell.openPanelOn("backups", "showRestore", what, true)
+                    }
                 }
 
                 NotificationPathCard {
