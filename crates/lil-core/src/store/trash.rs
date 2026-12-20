@@ -303,6 +303,9 @@ pub(super) fn entries(
                         record,
                     });
                 }
+                None if husk(&entry.path) => {
+                    tracing::debug!(entry = %entry.path.display(), "a trash entry folder with neither record nor payload is left for the purge");
+                }
                 None => {
                     tracing::warn!(entry = %entry.path.display(), "a trash entry without a readable restore.json is kept as it is");
                     diagnostics.report(
@@ -537,11 +540,13 @@ pub(super) fn purge_payload(
     }
 }
 
-/// A purge's last step, once [`purge_payload`] is done: the record, the entry's commit marker,
-/// then the entry folder (with any stray temp in it) and the day's folder when that is empty.
-/// It is refused while the payload is still there, so the record never goes before the
-/// payload, whatever order the folder lists them in. The links are checked again
-/// as in [`purge_payload`].
+/// A purge's last step, once [`purge_payload`] is done: anything else left in the entry folder
+/// (a stray temp), then the record, the entry's commit marker, then the empty entry folder and
+/// the day's folder when that is empty. It is refused while the payload is still there, so
+/// the record never goes before the payload, whatever order the folder lists them in; and a
+/// stray file that can't be removed leaves the record too, so the entry is still listed and
+/// the next pass purges it. A record already gone (a [`husk`]) is fine. The links are checked
+/// again as in [`purge_payload`].
 pub(super) fn finish_purge(
     root: &Path,
     probe: &dyn Probe,
@@ -561,10 +566,115 @@ pub(super) fn finish_purge(
             )));
         }
     }
-    fsops::remove_file(&dir.join(RECORD))?;
-    fsops::remove_dir_all(dir)?;
+    for left in list(dir)? {
+        if left.name.eq_ignore_ascii_case(RECORD) {
+            continue;
+        }
+        if left.folder {
+            fsops::remove_dir_all(&left.path)?;
+        } else {
+            fsops::remove_file(&left.path)?;
+        }
+    }
+    match fsops::remove_file(&dir.join(RECORD)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    fsops::remove_empty_dir(dir)?;
     remove_if_empty(day);
     Ok(())
+}
+
+/// The operation that lists the trash for husks, whole.
+const LIST_HUSKS: &str = "trash.list_husks";
+
+/// The operation that removes one husk, keyed on its entry id: a husk removed is gone for good,
+/// so that one success settles it.
+const CLEAR_HUSK: &str = "trash.clear_husk";
+
+/// Reports what [`clear_husks`] met (`core.upkeep_failed`): a trash it couldn't list, or a husk
+/// it couldn't remove, is logged and reported, and the next pass tries again; a trash listed
+/// passes its operation, and a husk removed settles its own.
+pub(super) fn report_husks(
+    diagnostics: &PlacedSink,
+    husks: io::Result<Vec<(String, io::Result<()>)>>,
+) {
+    let husks = match husks {
+        Ok(husks) => husks,
+        Err(e) => {
+            tracing::warn!(error = %e, "the trash couldn't be searched for entry folders left without their record; the next run tries again");
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::of(LIST_HUSKS),
+                &format!("The trash couldn't be searched for entry folders left without their record; the next upkeep tries again: {e}"),
+                json!({}),
+            );
+            return;
+        }
+    };
+    diagnostics.passed(&codes::CORE_UPKEEP_FAILED, Op::of(LIST_HUSKS));
+    for (entry, cleared) in husks {
+        match cleared {
+            Ok(()) => {
+                diagnostics.settled(&codes::CORE_UPKEEP_FAILED, Op::new(CLEAR_HUSK, &entry));
+            }
+            Err(e) => {
+                tracing::warn!(entry, error = %e, "a trash entry folder left without its record couldn't be removed; the next run tries again");
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    Op::new(CLEAR_HUSK, &entry),
+                    &format!("A trash entry folder left without its record couldn't be removed; the next upkeep tries again: {e}"),
+                    json!({"entry": entry}),
+                );
+            }
+        }
+    }
+}
+
+/// Whether the entry folder `dir` is a husk: neither its record nor its payload is there. A
+/// purge that stopped after the record went (before the record was the last file to go) left
+/// such folders; they are never listed, and [`clear_husks`] removes them.
+fn husk(dir: &Path) -> bool {
+    let gone = |name: &str| {
+        lil_platform::fs::attributes(&dir.join(name))
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    };
+    gone(RECORD) && gone(PAYLOAD)
+}
+
+/// Removes the husks (no record, no payload) among the entry folders under `<root>\.trash`
+/// whose day is at least [`TRASH_KEEP_DAYS`] before `now_utc`, so a folder whose entry is still
+/// being made today is never one of them. Returns each one met, by its entry id, with whether
+/// it was removed; one that wasn't is tried again by the next pass.
+///
+/// # Errors
+/// When the trash can't be listed.
+pub(super) fn clear_husks(
+    root: &Path,
+    probe: &dyn Probe,
+    now_utc: i64,
+) -> io::Result<Vec<(String, io::Result<()>)>> {
+    refuse_linked_trash(root, probe)?;
+    let mut husks = Vec::new();
+    for day in list(&root.join(TRASH_DIR))?
+        .into_iter()
+        .filter(|d| d.folder)
+    {
+        if parse_date(&day.name).is_none_or(|d| d + TRASH_KEEP_DAYS * DAY > now_utc) {
+            continue;
+        }
+        for entry in list(&day.path)?.into_iter().filter(|e| e.folder) {
+            if !is_entry_id(&entry.name) || !husk(&entry.path) {
+                continue;
+            }
+            let cleared = finish_purge(root, probe, &entry.path, &day.path);
+            if cleared.is_ok() {
+                tracing::info!(entry = %entry.name, "a trash entry left without its record removed");
+            }
+            husks.push((entry.name, cleared));
+        }
+    }
+    Ok(husks)
 }
 
 impl Store {
@@ -1645,6 +1755,15 @@ impl Store {
                 }
             }
         }
+        // Entry folders an earlier purge left with neither record nor payload.
+        if stop() {
+            return Ok(report);
+        }
+        let husks = {
+            let (root, probe) = (root.clone(), self.probe().clone());
+            blocking(move || clear_husks(&root, probe.as_ref(), now_utc)).await
+        };
+        report_husks(self.diagnostics(), husks);
         // Every entry seen (purged in this pass or not), for runs whose folder went to the
         // trash without `trashed_utc`.
         let seen: Vec<TrashRecord> = found.into_iter().map(|e| e.record).collect();
@@ -1958,8 +2077,8 @@ mod tests {
 
     /// CORE-110: an entry's record goes only after its payload. The order comes from the purge's
     /// steps, never from the order the folder lists its names in: the test checks the record at
-    /// the moment the payload is gone, and a stray temp that lists before `payload` goes with
-    /// the entry folder, after the record.
+    /// the moment the payload is gone, and a stray temp that lists before `payload` goes
+    /// before the record too.
     #[test] // spec: CORE-110, ARCH-058
     fn a_purge_removes_the_record_last() {
         use lil_platform::fs::{Share, SystemProbe};

@@ -25,8 +25,8 @@ use super::order::list_with;
 use super::paths::{WsPath, path_key};
 use super::trash::{
     DAY, PAYLOAD, RECORD, RestoreRewrite, TRASH_DIR, TRASH_KEEP_DAYS, TrashRecord, claimed_payload,
-    drop_empty_entry, drop_rewritten_entry, entries, is_entry_id, parse_rfc3339, purge_entry,
-    refuse_link_at, refuse_linked_trash, remove_if_empty, restore_name,
+    clear_husks, drop_empty_entry, drop_rewritten_entry, entries, is_entry_id, parse_rfc3339,
+    purge_entry, refuse_link_at, refuse_linked_trash, remove_if_empty, report_husks, restore_name,
 };
 use super::write::{Seen, StoreError, blocking, link_refused, read_all, see};
 use crate::events::{Op, PlacedSink};
@@ -539,6 +539,12 @@ impl Personal {
                 }
             }
         }
+        // Entry folders an earlier purge left with neither record nor payload.
+        let husks = {
+            let (root, probe) = (self.root.clone(), self.probe.clone());
+            blocking(move || clear_husks(&root, probe.as_ref(), now_utc)).await
+        };
+        report_husks(&self.diagnostics, husks);
         Ok(purged)
     }
 

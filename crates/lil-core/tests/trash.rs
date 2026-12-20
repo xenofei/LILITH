@@ -547,6 +547,59 @@ async fn a_held_payload_file_keeps_the_record_until_a_later_purge() {
     assert!(store.trash_list().await.unwrap().is_empty());
 }
 
+/// CORE-110: a stray file in an entry folder (a temp left by a crash) held while the purge
+/// runs keeps the record: the stray goes before the record, so the entry is still listed and
+/// the next pass purges it. The test guards that order: had the record gone first, the folder
+/// would be left with neither record nor payload, reported as unusable on every pass.
+#[tokio::test(start_paused = true)] // spec: CORE-110, ARCH-058
+async fn a_held_stray_file_keeps_the_record_until_a_later_purge() {
+    let ws = workspace();
+    write_file(&ws.file("notes/a.txt"), b"a");
+    let store = ws.store();
+    let record = store.trash(&p("notes/a.txt"), "test").await.unwrap();
+    let dir = entry_dir(&ws, &record);
+    write_file(&dir.join(".restore.json.tmp"), b"left by a crash");
+    let held = HandleHolder::hold(&dir.join(".restore.json.tmp"), Share::None);
+
+    let failed = store.maintenance(ws.after_days(31)).await.unwrap();
+    assert!(failed.purged.is_empty(), "{failed:?}");
+    assert!(dir.join("restore.json").exists(), "the record went first");
+    assert_eq!(entries_without_record(&ws), Vec::<PathBuf>::new());
+    assert_eq!(
+        store.trash_list().await.unwrap(),
+        std::slice::from_ref(&record)
+    );
+
+    held.release();
+    let purged = store.maintenance(ws.now()).await.unwrap();
+    assert_eq!(purged.purged, std::slice::from_ref(&record.entry_id));
+    assert!(!dir.exists());
+    assert!(store.trash_list().await.unwrap().is_empty());
+}
+
+/// CORE-110: an entry folder an earlier purge left with neither record nor payload (only a
+/// stray file) is removed by the next pass once its day is 30 days past, and never listed; one
+/// from today, which may be an entry still being made, is left alone.
+#[tokio::test(start_paused = true)] // spec: CORE-110, ARCH-058
+async fn maintenance_clears_entry_folders_left_without_record_or_payload() {
+    let ws = workspace();
+    let store = ws.store();
+    let old = ws.file(".trash/2026-12-01/te_00000000000000b1");
+    write_file(&old.join(".restore.json.tmp"), b"left by a purge");
+    let today = lil_schema::time::rfc3339(ws.now());
+    let new = ws.file(&format!(".trash/{}/te_00000000000000b2", &today[..10]));
+    write_file(&new.join(".restore.json.tmp"), b"being made");
+    assert!(store.trash_list().await.unwrap().is_empty());
+
+    store.maintenance(ws.now()).await.unwrap();
+    assert!(!old.exists(), "the husk stays");
+    assert!(
+        !old.parent().unwrap().exists(),
+        "its empty day folder stays"
+    );
+    assert!(new.exists(), "today's folder went");
+}
+
 /// Clears the read-only bit as an outside program would.
 #[allow(clippy::disallowed_methods)]
 fn clear_read_only(path: &Path) {
