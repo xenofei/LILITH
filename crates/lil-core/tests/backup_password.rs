@@ -1,8 +1,8 @@
 //! `backup/password` over the real pipe of an in-process core (OPS-050; Appendix D, Appendix L
 //! "The password"): a `cli` session that shares `backups.v1` reaches the guard, which refuses
-//! any process that isn't a restic the core started for an open operation; a session without
-//! `backups.v1` is refused too; params are strict; and a refusal is logged with the destination
-//! id and the client's process id. The guard's answers themselves (the open operation, the
+//! any process that isn't a restic the core started for an open operation, before it looks the
+//! destination up; a session without `backups.v1` is refused too; params are strict; and a
+//! refusal is logged with the destination id and the client's process id. The guard's answers themselves (the open operation, the
 //! parent and its creation time) are tested with injected process facts in
 //! `backup::secret`.
 //!
@@ -170,25 +170,52 @@ fn a_session_without_backups_v1_is_refused() {
     );
 }
 
-/// A well-formed id that no record in `suite.toml` and no open operation knows is
-/// `params.invalid` (Appendix D), before the guard looks at the caller.
+/// The guard comes before any lookup of the destination: a well-formed id that no destination
+/// has gets the same refusal as a known one (no operation can be open for it), logged the same
+/// way, so a caller the guard refuses can't learn which ids exist. Only an id that isn't of the
+/// `dst_` form is `params.invalid` (Appendix D).
 #[test] // spec: OPS-050
-fn an_unknown_destination_is_params_invalid() {
+fn the_guard_comes_before_the_destination_is_looked_up() {
+    let captured = captured();
     let env = TestEnv::new();
     with_record(&env);
     let _core = core(&env);
     let mut pipe = RawPipe::connect(&env);
     pipe.hello(json!({"capabilities": lil_protocol::CAPABILITIES}));
-    let response = password(&mut pipe, "dst_ffffffff");
-    assert_eq!(
-        response["result"]["error"]["code"], "params.invalid",
-        "{response}"
-    );
-    // The known one reaches the guard.
+    let answer = |response: &Value| {
+        let result = &response["result"];
+        (
+            result["status"].clone(),
+            result["error"]["code"].clone(),
+            result["error"]["message"].clone(),
+        )
+    };
     let known = password(&mut pipe, DST);
+    let unknown = password(&mut pipe, "dst_ffffffff");
     assert_eq!(
-        known["result"]["error"]["code"], "caller.not_allowed",
+        answer(&known),
+        (
+            json!("error"),
+            json!("caller.not_allowed"),
+            json!(NOT_ALLOWED)
+        ),
         "{known}"
+    );
+    assert_eq!(answer(&unknown), answer(&known), "{unknown}");
+    let events = captured.0.lock().unwrap().clone();
+    assert!(
+        events.iter().any(|(message, fields)| {
+            message == "backup/password refused"
+                && fields
+                    .iter()
+                    .any(|(k, v)| k == "destination" && v == "\"dst_ffffffff\"")
+        }),
+        "the unknown id is refused and logged as a known one is: {events:?}"
+    );
+    let malformed = password(&mut pipe, "dst_FFFFFFFF");
+    assert_eq!(
+        malformed["result"]["error"]["code"], "params.invalid",
+        "{malformed}"
     );
 }
 

@@ -228,13 +228,9 @@ pub struct RpcRouter {
     panic_on_method: Option<&'static str>,
 }
 
-/// Why `backup/password` gave no password: an unknown destination, records that can't be read,
-/// or the guard's refusal (with the destination's label, when it has a record).
-enum Unanswered {
-    Unknown,
-    Records(String),
-    Refused(Refusal, Option<String>),
-}
+/// Why `backup/password` gave no password: the guard's refusal, with the destination's label
+/// when there is no password for it and its record can be read.
+struct Unanswered(Refusal, Option<String>);
 
 impl RpcRouter {
     /// A router for the core configured by `cfg`, serving the pipe `pipe`, whose tool calls go
@@ -921,10 +917,12 @@ impl RpcRouter {
     /// `backup/password` (module docs; Appendix L "The password"): the guard's answer for a
     /// `cli` session sharing `backups.v1`. A refusal is `caller.not_allowed` with
     /// [`NOT_ALLOWED`], logged with the destination id (when the params hold one) and the
-    /// client's process id; a destination that isn't an id, or an id that no record in
-    /// `suite.toml` and no open operation knows, is `params.invalid`; the right restic with no
-    /// password on this PC is `backup.wrong_password`, naming the destination's label; a store
-    /// that fails is `store.io`. The answer is never logged.
+    /// client's process id; a destination that isn't an id is `params.invalid`. The guard comes
+    /// before any lookup of the destination, so a well-formed id that no destination has gets the
+    /// guard's refusal too (no operation can be open for it), and no caller it refuses learns
+    /// which ids exist. The right restic with no password on this PC is
+    /// `backup.wrong_password`, naming the destination's label (its id when its record can't
+    /// be read); a store that fails is `store.io`. The answer is never logged.
     async fn backup_password(
         &self,
         conn: &ConnCtx,
@@ -987,19 +985,18 @@ impl RpcRouter {
         let inspector = self.inspector.clone();
         let client_pid = session.client_pid;
         let env = self.env.clone();
-        // A destination is known when `suite.toml` holds its record, or when an operation is
-        // open for it (an add or a reconnect runs restic before the record is saved).
+        // The guard first: `suite.toml` is read only for a caller it lets through, and only for
+        // the label of a destination with no password on this PC.
         let answered = tokio::task::spawn_blocking(move || {
-            let record = crate::backup::records::find(&env, &destination);
-            let label = match record {
-                Ok(Some(record)) => Some(record.label),
-                Ok(None) if operations.is_open(&destination) => None,
-                Ok(None) => return Err(Unanswered::Unknown),
-                Err(e) => return Err(Unanswered::Records(e.to_string())),
-            };
             operations
                 .answer(&destination, client_pid, &*inspector, &*secrets)
-                .map_err(|refusal| Unanswered::Refused(refusal, label))
+                .map_err(|refusal| {
+                    let label = matches!(refusal, Refusal::NoPassword)
+                        .then(|| crate::backup::records::find(&env, &destination))
+                        .and_then(|found| found.ok().flatten())
+                        .map(|record| record.label);
+                    Unanswered(refusal, label)
+                })
         })
         .await;
         let answered = match answered {
@@ -1012,35 +1009,6 @@ impl RpcRouter {
             }
         };
         let error = match answered {
-            Err(Unanswered::Unknown) => {
-                tracing::warn!(
-                    conn_id = conn.conn_id,
-                    client_pid,
-                    destination = p.destination,
-                    trace_id,
-                    "backup/password: no backup destination has this id"
-                );
-                ErrorBody::new(
-                    &codes::PARAMS_INVALID,
-                    "destination: no backup destination has this id.",
-                    trace_id,
-                )
-            }
-            Err(Unanswered::Records(why)) => {
-                tracing::warn!(
-                    conn_id = conn.conn_id,
-                    client_pid,
-                    destination = p.destination,
-                    error = %why,
-                    trace_id,
-                    "backup/password: the backup destinations can't be read"
-                );
-                ErrorBody::new(
-                    &codes::STORE_IO,
-                    "The backup destinations in suite.toml can't be read.",
-                    trace_id,
-                )
-            }
             Ok(password) => {
                 tracing::info!(
                     conn_id = conn.conn_id,
@@ -1054,10 +1022,10 @@ impl RpcRouter {
                 };
                 return outcome(id, Outcome::Ok(result));
             }
-            Err(Unanswered::Refused(Refusal::NotAllowed(why), _)) => {
+            Err(Unanswered(Refusal::NotAllowed(why), _)) => {
                 return refuse(why, &p.destination);
             }
-            Err(Unanswered::Refused(Refusal::NoPassword, label)) => {
+            Err(Unanswered(Refusal::NoPassword, label)) => {
                 tracing::warn!(
                     conn_id = conn.conn_id,
                     client_pid,
@@ -1074,7 +1042,7 @@ impl RpcRouter {
                     trace_id,
                 )
             }
-            Err(Unanswered::Refused(Refusal::Store(e), _)) => {
+            Err(Unanswered(Refusal::Store(e), _)) => {
                 tracing::warn!(
                     conn_id = conn.conn_id,
                     client_pid,
