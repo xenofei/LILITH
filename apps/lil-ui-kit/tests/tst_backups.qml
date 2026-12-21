@@ -1225,6 +1225,8 @@ TestCase {
         verify(!card.runDetails.expanded, "collapsed")
         // A click lands where the header is laid out: wait till the window's layout is done.
         verify(waitForPolish(card.Window.window), "laid out")
+        tryVerify(() => card.runDetails.header.width > 0 && card.runDetails.header.height > 0,
+                  2000, "sized")
         mouseClick(card.runDetails.header)
         tryVerify(() => card.runDetails.expanded, 2000, "opened")
         verify(!panel.cardRepeater.itemAt(1).runDetails.visible, "none without a detail")

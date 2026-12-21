@@ -519,9 +519,9 @@ pub struct Backups {
     marks_unread: AtomicBool,
     /// The idempotency keys of the adds a stopped core left marked that this start couldn't
     /// release, and of the adds undone whose key couldn't be released ([`Backups::undo_add`]),
-    /// as `(scope, key, destination id, label)`: a retry with one is never answered with its
-    /// stored `ok` ([`Backups::refuse_replay`]).
-    held_keys: Mutex<Vec<(String, String, String, String)>>,
+    /// as `(scope, key, destination id, label)`, the label `None` when no record gave one: a
+    /// retry with one is never answered with its stored `ok` ([`Backups::refuse_replay`]).
+    held_keys: Mutex<Vec<HeldKey>>,
     /// The workspaces opened read-write while the new drives' marks couldn't be read
     /// ([`Backups::release_pending`]): which keys are pending there is unknown, so every
     /// replay of a stored `backup.destination_add` there is refused till a read succeeds.
@@ -592,6 +592,9 @@ enum Left {
     /// is released, tried again every [`Setup::left_retry`].
     Held,
 }
+
+/// A held add key ([`Backups::held_keys`]): `(scope, key, destination id, label)`.
+type HeldKey = (String, String, String, Option<String>);
 
 /// What [`Backups::release_key`] did with an add's idempotency key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -708,6 +711,10 @@ fn drive_here(drive: Option<&drive::DriveRecord>, volumes: &[Volume]) -> bool {
 /// for its add's key ([`Backups::clear_remnants`]; Appendix L "The recovery sheet").
 const REMNANTS: &str = "LILITH is still finishing undoing an earlier add of a backup drive. It \
                         tries again every minute, so try again in a minute or two.";
+
+/// `backup.destination_add`'s refusal of a retry with the key of an undone add whose key is
+/// held and whose label no record gives (Appendix L "The recovery sheet").
+const NOTHING_ADDED: &str = "Nothing was added. Add the backup drive again.";
 
 /// The refusal for a new drive a stopped core left marked while the list of destinations
 /// can't be read ([`Left::Unreadable`]; Appendix L "The recovery sheet").
@@ -1968,6 +1975,19 @@ impl Backups {
                 trace_id,
             ));
         };
+        // An earlier add undone on this drive whose record is gone is finished before the add is
+        // asked for, or the ask refused ([`Backups::clear_remnants`]); the body does it again
+        // under the lock it already holds (`last`).
+        if !last
+            && self
+                .left()
+                .iter()
+                .any(|(id, _)| !records.iter().any(|r| r.id == *id))
+        {
+            let _changing = self.changing.lock().await;
+            let saved = self.all_records(trace_id)?;
+            self.clear_remnants(&volume, &saved, trace_id).await?;
+        }
         let protected = self.protected(workspace, self.needed_for(call, last)).await;
         if !last {
             self.keep_needed(call, protected.needed_bytes);
@@ -2076,7 +2096,7 @@ impl Backups {
         };
         let taken = self.all_records(trace)?;
         self.clear_remnants(&plan.volume, &taken, trace).await?;
-        let id = records::new_id(&taken);
+        let id = records::new_id(&taken, &self.marked_ids(trace).await?);
         // An existing `LILITH-Backups` folder is left as it is, even when empty.
         let existed = {
             let backups = plan.volume.root.join(BACKUPS_FOLDER);
@@ -2587,7 +2607,7 @@ impl Backups {
         self.held_keys
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push((scope, key, undo.id.clone(), undo.label.clone()));
+            .push((scope, key, undo.id.clone(), Some(undo.label.clone())));
     }
 
     /// Undoes an add that made the password: its record, then its entry and folders (a record
@@ -2734,7 +2754,7 @@ impl Backups {
             let label = records::find(&self.env, &mark.id)
                 .ok()
                 .flatten()
-                .map_or_else(|| DEFAULT_LABEL.to_string(), |r| r.label);
+                .map(|r| r.label);
             self.held_keys
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -2804,7 +2824,12 @@ impl Backups {
                 .unwrap_or_else(|| {
                     ErrorBody::new(
                         &codes::STATE_UNAVAILABLE,
-                        format!("Nothing was added. Add {label} as a backup drive again."),
+                        label.map_or_else(
+                            || NOTHING_ADDED.to_string(),
+                            |label| {
+                                format!("Nothing was added. Add {label} as a backup drive again.")
+                            },
+                        ),
                         trace_id,
                     )
                 }),
@@ -2813,25 +2838,26 @@ impl Backups {
 
     /// [`Backups::refuse_replay`]'s check by content: the stored `ok` of an add whose
     /// destination is hidden now (a drive a stopped core left, not yet decided) is refused in
-    /// the still-checking words for that drive; one whose destination has no record now is
-    /// refused, however it went (undone, or removed since): that add didn't stay.
+    /// the still-checking words for that drive, or, with none to say (no record names it), as
+    /// below, with [`KEYS_UNKNOWN`] while its record is there; one whose destination has no
+    /// record now is refused, however it went (undone, or removed since): that add didn't
+    /// stay.
     fn refuse_gone(&self, stored: &ToolOutput, trace_id: &str) -> Option<ErrorBody> {
         let destination = &stored.structured["destination"];
         let id = destination["id"].as_str()?;
         let label = destination["label"].as_str().unwrap_or(DEFAULT_LABEL);
-        if self.hidden().iter().any(|h| h == id) {
-            return Some(
-                self.still_checking(Some(id), false, trace_id)
-                    .unwrap_or_else(|| {
-                        ErrorBody::new(
-                            &codes::BACKUP_DESTINATION_MISSING,
-                            still_checking_message(label, Left::Checking, false),
-                            trace_id,
-                        )
-                    }),
-            );
+        let hidden = self.hidden().iter().any(|h| h == id);
+        if hidden && let Some(refused) = self.still_checking(Some(id), false, trace_id) {
+            return Some(refused);
         }
+        // Hidden with nothing checked by name (its record gone, or its check over meanwhile):
+        // what its record says, and while it is still there, that it can't be told yet.
         match records::find(&self.env, id) {
+            Ok(Some(_)) if hidden => Some(ErrorBody::new(
+                &codes::STATE_UNAVAILABLE,
+                KEYS_UNKNOWN,
+                trace_id,
+            )),
             Ok(Some(_)) => None,
             Ok(None) => Some(ErrorBody::new(
                 &codes::STATE_UNAVAILABLE,
@@ -3452,9 +3478,10 @@ impl Backups {
             ));
         };
         let records = self.all_records(trace_id)?;
-        let id = named
-            .as_ref()
-            .map_or_else(|| records::new_id(&records), |r| r.id.clone());
+        let id = match &named {
+            Some(r) => r.id.clone(),
+            None => records::new_id(&records, &self.marked_ids(trace_id).await?),
+        };
         let repo = volume.root.join(BACKUPS_FOLDER).join(&marker.repo_id);
         let operation = self.shared.operations.open(&id, Some(password.clone()));
         let restic = self.probe(RepoAddr::Folder(repo), &id, &operation);
@@ -3773,8 +3800,9 @@ impl Backups {
 
     /// The refusal ([`still_checking_message`], `backup.destination_missing`) for a new drive a
     /// stopped core left marked that this start hasn't undone or kept yet: `id`, or else the
-    /// first; `None` when there is none. It names the drive by its record's label, else the
-    /// default label. One found away whose drive was connected at the retries' last look
+    /// first; `None` when there is none. It names the drive by its record's label; one whose
+    /// record is gone is skipped, and while the list can't be read the words name no drive
+    /// ([`LEFT_UNREADABLE`]). One found away whose drive was connected at the retries' last look
     /// ([`Backups::away_here`], at most [`Setup::away_poll`] ago) is said to be checked, as it
     /// is at that retry, never to be connected. Nothing here reads the volumes.
     fn still_checking(&self, id: Option<&str>, adding: bool, trace_id: &str) -> Option<ErrorBody> {
@@ -3789,8 +3817,8 @@ impl Backups {
                 _ => match records::find(&self.env, &id) {
                     Ok(Some(record)) => Some((self.seen_away(&id, left), record.label)),
                     Ok(None) => None,
-                    // Not checked yet: its words name no label it can't read.
-                    Err(_) if left == Left::Checking => Some((left, DEFAULT_LABEL.to_string())),
+                    // No label can be read: the words name no drive (the pass, or the retry,
+                    // reads the list again).
                     Err(_) => Some((Left::Unreadable, String::new())),
                 },
             })?;
@@ -3892,7 +3920,7 @@ impl Backups {
                 let label = records::find(&self.env, &mark.id)
                     .ok()
                     .flatten()
-                    .map_or_else(|| DEFAULT_LABEL.to_string(), |r| r.label);
+                    .map(|r| r.label);
                 let mut held = self
                     .held_keys
                     .lock()
@@ -4139,6 +4167,15 @@ impl Backups {
             }
         }
         Ok(())
+    }
+
+    /// The ids of the new drives' marks ([`records::Unseen`]), which a new destination id
+    /// never takes ([`records::new_id`]).
+    async fn marked_ids(&self, trace_id: &str) -> Result<Vec<String>, ErrorBody> {
+        records::unseen(self.states.suite())
+            .await
+            .map(|marks| marks.into_iter().map(|m| m.id).collect())
+            .map_err(|e| state_error(&e, trace_id))
     }
 
     /// Removes what an add made under `root`: its temp folder, the repository folder `repo_id`

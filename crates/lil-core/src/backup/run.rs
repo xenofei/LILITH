@@ -425,13 +425,22 @@ pub fn path_blind_job_value(job: &mut serde_json::Value) -> bool {
 }
 
 /// A `lil/event` line of the `jobs` or a `job:<id>` topic as a caller that may not see paths
-/// gets it: its job's error through [`path_blind_error`]; `None` when it needs no change.
+/// gets it: its job's error through [`path_blind_error`], whether the job is the event's
+/// `data.job` (a `job` or `status` event) or its `data` itself (a `job:<id>` snapshot, a bare
+/// `JobSummary`); `None` when it needs no change.
 pub fn path_blind_event(topic: &str, line: &str) -> Option<String> {
     if (topic != "jobs" && !topic.starts_with("job:")) || !line.contains("\"error\"") {
         return None;
     }
     let mut event: serde_json::Value = serde_json::from_str(line.trim_end()).ok()?;
-    let job = event.get_mut("params")?.get_mut("data")?.get_mut("job")?;
+    let data = event.get_mut("params")?.get_mut("data")?;
+    let job = if data.get("job").is_some_and(serde_json::Value::is_object) {
+        data.get_mut("job")?
+    } else if data.get("job_id").is_some() {
+        data
+    } else {
+        return None;
+    };
     if !path_blind_job_value(job) {
         return None;
     }
