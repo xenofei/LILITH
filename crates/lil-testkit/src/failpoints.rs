@@ -62,6 +62,8 @@ pub const NAMES: &[&str] = &[
     "backup.before_sheet_decision",
     // `backup/add_state` between its read of the hidden drives and its read of the records.
     "backup.before_add_state_records",
+    // A retry of the new drives a start left, with the destinations' lock held, before it decides.
+    "backup.before_left_retry",
     "backup.unseen_clear",
     "backup.unseen_flag",
     "backup.key_release",
@@ -136,7 +138,7 @@ mod tests {
             "store.between_renames=abort,watch.start=unsupported,store.write_temp=disk_full"
         );
         // Every name and action of the closed lists is accepted.
-        assert_eq!((NAMES.len(), ACTIONS.len()), (53, 5));
+        assert_eq!((NAMES.len(), ACTIONS.len()), (54, 5));
         for name in NAMES {
             for action in ACTIONS {
                 assert_eq!(spec(&[(name, action)]), format!("{name}={action}"));

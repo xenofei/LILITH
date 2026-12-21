@@ -89,7 +89,16 @@
 //!   `an_add_still_undecided_when_lil_stops_asking_says_unconfirmed`; the line for a drive away
 //!   while it waits: `lil_says_to_plug_the_drive_back_in_while_it_waits`. The panel's lines
 //!   under the sheet while it asks (slow, a drive away, a drive it can't read): `tst_backups.qml`
-//!   `test_a_slow_add_says_so_under_the_sheet` and `test_the_cores_reason_shows_under_the_sheet`.
+//!   `test_a_slow_add_says_so_under_the_sheet` and `test_the_cores_reason_shows_under_the_sheet`;
+//!   under the panel's status once the sheet is closed, and the lost words in its banner:
+//!   `test_a_sheet_closed_while_undecided_leaves_the_line_in_the_panel`. What `lil call` prints
+//!   once the drive is back and the add decided with no restart:
+//!   `cli/backup_cli.rs` `lil_hears_the_add_decided_once_the_drive_is_back`.
+//! - **The refusals while a drive a stopped core left is checked** (away, unreadable, held), as
+//!   the retries leave them: `core/backup_tools.rs`
+//!   `a_left_add_is_decided_once_its_drive_is_back_with_no_restart`,
+//!   `a_left_add_whose_undo_failed_is_decided_again_by_the_retry` and
+//!   `a_left_add_whose_key_was_held_is_decided_once_the_key_is_released`, through `add_refused`.
 //! - **`backup/add_state`'s refusals** (an id that isn't one, a session without `backups.v1`):
 //!   `core/backup_tools.rs` `add_state_of_an_id_never_added_is_undone`.
 //! - **The refusals while an add waits for its sheet** (`backup.busy`): an add of another drive

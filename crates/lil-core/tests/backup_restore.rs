@@ -192,6 +192,8 @@ impl Fx {
             drain_within: Duration::from_secs(30),
             restic_within: DEADLINE,
             sheet_ack_within: lil_core::backup::run::SHEET_ACK_WITHIN,
+            left_retry: lil_core::backup::run::LEFT_RETRY,
+            away_poll: lil_core::backup::run::AWAY_POLL,
             while_paused: None,
         });
         fx.script = fx.env.root().join("script.json");
@@ -1667,6 +1669,8 @@ fn the_real_restic_brings_a_workspace_back_beside_and_in_place_of_its_original()
             drain_within: Duration::from_secs(30),
             restic_within: Duration::from_secs(600),
             sheet_ack_within: lil_core::backup::run::SHEET_ACK_WITHIN,
+            left_retry: lil_core::backup::run::LEFT_RETRY,
+            away_poll: lil_core::backup::run::AWAY_POLL,
             while_paused: None,
         }
     });

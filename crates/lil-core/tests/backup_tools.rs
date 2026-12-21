@@ -332,6 +332,8 @@ impl Drive {
             drain_within: Duration::from_secs(30),
             restic_within: DEADLINE,
             sheet_ack_within: lil_core::backup::run::SHEET_ACK_WITHIN,
+            left_retry: lil_core::backup::run::LEFT_RETRY,
+            away_poll: lil_core::backup::run::AWAY_POLL,
             while_paused: Some(self.pause.hook()),
         }
     }
@@ -412,6 +414,9 @@ struct Fx {
     deliver_within: Option<Duration>,
     /// The next start's `Setup::sheet_ack_within`, when a test shortens it.
     sheet_ack_within: Option<Duration>,
+    /// The next start's `Setup::left_retry` and `Setup::away_poll`, when a test changes them.
+    left_retry: Option<Duration>,
+    away_poll: Option<Duration>,
     drive: Drive,
     ws: PathBuf,
     env: TestEnv,
@@ -460,6 +465,8 @@ impl Fx {
             ids: Arc::new(SeqIds::new()),
             deliver_within: None,
             sheet_ack_within: None,
+            left_retry: None,
+            away_poll: None,
             drive,
             ws,
             env,
@@ -493,6 +500,8 @@ impl Fx {
                 sheet_ack_within: self
                     .sheet_ack_within
                     .unwrap_or(lil_core::backup::run::SHEET_ACK_WITHIN),
+                left_retry: self.left_retry.unwrap_or(lil_core::backup::run::LEFT_RETRY),
+                away_poll: self.away_poll.unwrap_or(lil_core::backup::run::AWAY_POLL),
                 ..self.drive.setup(&self.env)
             },
             ..base
@@ -2689,6 +2698,216 @@ fn a_left_add_whose_undo_failed_reads_unreadable() {
     fx.toml_fails.store(false, Ordering::SeqCst);
 }
 
+/// C-R118: a left add whose drive is away at the start is decided once its drive is connected
+/// again, with no restart (the core looks every `Setup::away_poll`): `drive_away` and the words
+/// for a drive away while it is away, then `undone`, its drive undone and its mark cleared.
+#[test] // spec: OPS-050
+fn a_left_add_is_decided_once_its_drive_is_back_with_no_restart() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    fx.drive.mounted.store(false, Ordering::SeqCst);
+    fx.away_poll = Some(Duration::from_millis(200));
+    fx.start();
+    let mut app = fx.app();
+    wait_until("the pass finds the drive away", || {
+        add_state_read(&mut app, &id).1.is_some()
+    });
+    let away = ("undoing".to_string(), Some("drive_away".to_string()));
+    assert_eq!(add_state_read(&mut app, &id), away);
+    assert_eq!(add_refused(&mut app, GUID2), AWAY_BLUE);
+    // Looked at again and again while it is away: nothing is decided.
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(add_state_read(&mut app, &id), away);
+    assert_eq!(unseen_marks(&fx.env), std::slice::from_ref(&id));
+    fx.drive.mounted.store(true, Ordering::SeqCst);
+    wait_until("the retry decides the add", || {
+        add_state_read(&mut app, &id) == ("undone".to_string(), None)
+    });
+    wait_unmarked(&fx.env);
+    assert!(!fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).exists());
+    assert!(fx.store.get(&entry(&id)).unwrap().is_none());
+    assert!(checking(&mut app).is_empty());
+    drop(app);
+    fx.stop();
+}
+
+/// C-R118: `drive_away` only while the drive is away now. Connected again, before a retry has
+/// decided the add (here none comes within the test), it reads `undoing` with no reason;
+/// away again, `drive_away` again.
+#[test] // spec: OPS-050
+fn a_left_drive_connected_again_has_no_reason_before_it_is_decided() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    fx.drive.mounted.store(false, Ordering::SeqCst);
+    fx.away_poll = Some(Duration::from_secs(3600));
+    fx.start();
+    let mut app = fx.app();
+    wait_until("the pass finds the drive away", || {
+        add_state_read(&mut app, &id).1.is_some()
+    });
+    let away = ("undoing".to_string(), Some("drive_away".to_string()));
+    assert_eq!(add_state_read(&mut app, &id), away);
+    fx.drive.mounted.store(true, Ordering::SeqCst);
+    assert_eq!(add_state_read(&mut app, &id), ("undoing".to_string(), None));
+    assert_eq!(
+        add_state_read(&mut fx.cli(), &id),
+        ("undoing".to_string(), None)
+    );
+    fx.drive.mounted.store(false, Ordering::SeqCst);
+    assert_eq!(add_state_read(&mut app, &id), away);
+    assert_eq!(unseen_marks(&fx.env), std::slice::from_ref(&id));
+    drop(app);
+    fx.stop();
+}
+
+/// C-R118: a left add whose undo failed (here `suite.toml` can't be written) is decided again
+/// every `Setup::left_retry`, not at each look for an away drive, with no restart: once the
+/// failure is gone, the next retry undoes it.
+#[test] // spec: OPS-050
+fn a_left_add_whose_undo_failed_is_decided_again_by_the_retry() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    fx.toml_fails.store(true, Ordering::SeqCst);
+    fx.left_retry = Some(Duration::from_secs(3));
+    fx.away_poll = Some(Duration::from_millis(100));
+    fx.start();
+    let mut app = fx.app();
+    wait_until("the undo has failed", || {
+        add_state_read(&mut app, &id).1.is_some()
+    });
+    let failed = std::time::Instant::now();
+    let unreadable = ("undoing".to_string(), Some("unreadable".to_string()));
+    assert_eq!(add_state_read(&mut app, &id), unreadable);
+    assert_eq!(add_refused(&mut app, GUID2), FAILED_BLUE);
+    fx.toml_fails.store(false, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        add_state_read(&mut app, &id),
+        unreadable,
+        "not decided again before its retry"
+    );
+    wait_until("the retry decides the add", || {
+        add_state_read(&mut app, &id) == ("undone".to_string(), None)
+    });
+    assert!(
+        failed.elapsed() >= Duration::from_secs(2),
+        "decided by the retry: {:?}",
+        failed.elapsed()
+    );
+    wait_unmarked(&fx.env);
+    assert!(!fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).exists());
+    assert!(fx.store.get(&entry(&id)).unwrap().is_none());
+    drop(app);
+    fx.stop();
+}
+
+/// C-R118: a left add whose key the start couldn't release is tried again every
+/// `Setup::left_retry` with no restart (its workspace is open in this core by then): held while
+/// the release fails, then released, and its drive decided.
+#[test] // spec: OPS-050
+fn a_left_add_whose_key_was_held_is_decided_once_the_key_is_released() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    let fails = Arc::new(AtomicBool::new(true));
+    {
+        let fails = fails.clone();
+        fx.fp.on(
+            "backup.key_release",
+            Box::new(move || {
+                if fails.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test fails the release"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    fx.left_retry = Some(Duration::from_millis(300));
+    fx.start();
+    let mut app = fx.app();
+    assert_eq!(add_refused(&mut app, GUID2), HELD_BLUE);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(unseen_released(&fx.env), [(id.clone(), false)]);
+    assert_eq!(checking(&mut app), std::slice::from_ref(&id));
+    fails.store(false, Ordering::SeqCst);
+    wait_until("the retry decides the add", || {
+        add_state_read(&mut app, &id) == ("undone".to_string(), None)
+    });
+    wait_unmarked(&fx.env);
+    assert!(!fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).exists());
+    drop(app);
+    fx.stop();
+}
+
+/// C-R118: a retry decides under the destinations' lock, as the start's pass does: a remove
+/// of the same drive, sent while a retry holds it (at `backup.before_left_retry`), is answered
+/// only once that retry has decided.
+#[test] // spec: OPS-050
+fn a_retry_and_a_remove_never_decide_one_drive_at_once() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    let (hold, entered) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    {
+        let (hold, entered) = (hold.clone(), entered.clone());
+        fx.fp.on(
+            "backup.before_left_retry",
+            Box::new(move || {
+                entered.store(true, Ordering::SeqCst);
+                tokio::task::block_in_place(|| {
+                    while hold.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                });
+                Ok(())
+            }),
+        );
+    }
+    fx.drive.mounted.store(false, Ordering::SeqCst);
+    fx.away_poll = Some(Duration::from_millis(100));
+    fx.start();
+    let mut app = fx.app();
+    wait_until("the pass finds the drive away", || {
+        add_state_read(&mut app, &id).1.is_some()
+    });
+    // The remove's confirmation first; its answer is sent while the retry holds the lock.
+    let key = next_key();
+    let args = json!({"id": id});
+    let first = app.tool("backup.destination_remove", args.clone(), Some(&key));
+    assert_eq!(first["status"], "pending_confirmation", "{first}");
+    let answered = app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": first["confirmation_id"], "answer": "approve"}),
+    );
+    assert_eq!(answered["result"]["status"], "ok", "{answered}");
+    fx.drive.mounted.store(true, Ordering::SeqCst);
+    wait_until("a retry holds the lock", || entered.load(Ordering::SeqCst));
+    let done = Arc::new(AtomicBool::new(false));
+    let remover = {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let removed = app.tool("backup.destination_remove", args, Some(&key));
+            done.store(true, Ordering::SeqCst);
+            (app, removed)
+        })
+    };
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(
+        !done.load(Ordering::SeqCst),
+        "the remove waits for the retry"
+    );
+    hold.store(false, Ordering::SeqCst);
+    let (mut app, removed) = remover.join().unwrap();
+    // The retry undid the add first: nothing is left for the remove.
+    assert_ne!(removed["status"], "ok", "{removed}");
+    assert_eq!(add_state_read(&mut app, &id), ("undone".to_string(), None));
+    wait_unmarked(&fx.env);
+    drop(app);
+    fx.stop();
+}
+
 /// `backup/add_state` reads which drives are hidden before the records: a left add the
 /// start's pass undoes between the two reads (run at `backup.before_add_state_records`) reads
 /// `undone`, never `stood`.
@@ -3517,15 +3736,14 @@ fn add_refused(app: &mut TestApp, guid: &str) -> String {
 }
 
 const CHECKING_BLUE: &str = "LILITH is checking the backup drive BLUE. Try again in a moment.";
-const AWAY_BLUE: &str = "LILITH is still checking the backup drive BLUE. Connect it, then start \
-                         LILITH again, before adding another drive, or remove BLUE in the \
-                         Backups panel.";
+const AWAY_BLUE: &str = "LILITH is still checking the backup drive BLUE. Connect it before adding \
+                         another drive, or remove BLUE in the Backups panel.";
 /// The words for a drive whose add's key a start couldn't release.
 const HELD_BLUE: &str = "LILITH is still checking the backup drive BLUE. Start LILITH again, or \
                          remove BLUE in the Backups panel.";
 /// The words for a drive away, to a run or a list.
-const AWAY_BLUE_USE: &str = "LILITH is still checking the backup drive BLUE. Connect it, then \
-                             start LILITH again, or remove BLUE in the Backups panel.";
+const AWAY_BLUE_USE: &str = "LILITH is still checking the backup drive BLUE. Connect it, or \
+                             remove BLUE in the Backups panel.";
 
 /// The words of a refusal for a destination still being checked.
 fn checking_words(out: &Value) -> String {
@@ -3534,8 +3752,8 @@ fn checking_words(out: &Value) -> String {
     assert_owner_words("a refusal while checking", message);
     message.to_string()
 }
-const FAILED_BLUE: &str = "LILITH couldn't read the backups on BLUE. Start LILITH again, or \
-                           remove BLUE in the Backups panel.";
+const FAILED_BLUE: &str = "LILITH couldn't read the backups on BLUE. It tries again every minute, \
+                           or you can remove BLUE in the Backups panel.";
 
 /// Removes the record and the entry of the destination `id` while no core runs, leaving its
 /// mark and its repository.
