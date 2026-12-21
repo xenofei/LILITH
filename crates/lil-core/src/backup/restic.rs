@@ -505,12 +505,14 @@ fn last_stderr_error(stderr: &str) -> Option<String> {
 }
 
 /// Ends a path at a quote, a line end or a tab, at `": "` (restic's `<op> <path>: <error>`), or
-/// at a character no Windows path holds.
+/// at a character no Windows path holds. An apostrophe followed by a letter or digit is part of
+/// a name (`O'Brien`), not the quote that ends it.
 fn path_ends_at(rest: &str) -> usize {
     let bytes = rest.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
+            b'\'' if bytes.get(i + 1).is_some_and(u8::is_ascii_alphanumeric) => i += 1,
             b'"' | b'\'' | b'\n' | b'\r' | b'\t' | b'<' | b'>' | b'|' | b'*' | b'?' => return i,
             b':' if i + 1 == bytes.len() || bytes[i + 1] == b' ' => return i,
             _ => i += 1,
@@ -520,14 +522,29 @@ fn path_ends_at(rest: &str) -> usize {
 }
 
 /// Where a path starts at byte `i` of `text`: a drive (`X:\`, `X:/`), a UNC or device path
-/// (`\\`), or restic's own form of a Windows path (`/X/`), at the start of a word.
+/// (`\\`, `//`), a path rooted with no drive (`\Users\x`), or restic's own form of a Windows
+/// path (`/X/`), at the start of a word or straight after `:`, `<`, `>` or `{`
+/// (`Stat:C:\x`). After a `:`, `//` is a URL's (`http://`), not a path.
 fn path_starts_at(text: &str, i: usize) -> bool {
     let b = text.as_bytes();
-    let word_start = i == 0
-        || matches!(
-            b[i - 1],
-            b' ' | b'"' | b'\'' | b'(' | b'[' | b'=' | b'\t' | b'\n' | b','
-        );
+    let before = i.checked_sub(1).map(|k| b[k]);
+    let word_start = matches!(
+        before,
+        None | Some(
+            b' ' | b'"'
+                | b'\''
+                | b'('
+                | b'['
+                | b'='
+                | b'\t'
+                | b'\n'
+                | b','
+                | b':'
+                | b'<'
+                | b'>'
+                | b'{'
+        )
+    );
     if !word_start {
         return false;
     }
@@ -536,10 +553,15 @@ fn path_starts_at(text: &str, i: usize) -> bool {
         && at(1) == Some(b':')
         && matches!(at(2), Some(b'\\' | b'/'));
     let unc = at(0) == Some(b'\\') && at(1) == Some(b'\\');
+    let slash_unc = at(0) == Some(b'/')
+        && at(1) == Some(b'/')
+        && at(2).is_some_and(|c| c.is_ascii_alphanumeric())
+        && before != Some(b':');
+    let rooted = at(0) == Some(b'\\') && at(1).is_some_and(|c| c.is_ascii_alphanumeric());
     let restic_form = at(0) == Some(b'/')
         && at(1).is_some_and(|c| c.is_ascii_alphabetic())
         && at(2) == Some(b'/');
-    drive || unc || restic_form
+    drive || unc || slash_unc || rooted || restic_form
 }
 
 /// `text` with every path replaced by [`PATH_MARK`]: first each of `known` (the repository, the
@@ -1345,7 +1367,7 @@ mod tests {
         assert_eq!(last_stderr_error("Fatal: not json"), None);
     }
 
-    /// C-R132: each end restic 0.20.0 tells by its exit code or a stable error form gets its
+    /// Each end restic 0.20.0 tells by its exit code or a stable error form gets its
     /// own [`End`], and anything else is [`End::Other`].
     #[test] // spec: OPS-076
     fn each_recognised_end_is_told() {
@@ -1389,7 +1411,7 @@ mod tests {
         }
     }
 
-    /// C-R132: a failure's details leave out the PC's and the Windows user's names, in any
+    /// A failure's details leave out the PC's and the Windows user's names, in any
     /// letter case, and the lock holder of restic's lock error, and are capped.
     #[test] // spec: OPS-076
     fn details_leave_out_the_pc_the_user_and_the_lock_holder() {
@@ -1474,6 +1496,23 @@ mod tests {
             (
                 "and/or http://example: 3 errors",
                 "and/or http://example: 3 errors",
+            ),
+            // A UNC path with forward slashes.
+            (
+                "open //server/share/dir/f.txt: access denied",
+                "open <path>: access denied",
+            ),
+            // A path straight after ':', '<', '>' or '{'.
+            (r"Stat:C:\Users\Fake\x.txt: gone", "Stat:<path>: gone"),
+            (r"lstat<D:\ws\a.txt>: gone", "lstat<<path>>: gone"),
+            (r"lstat>D:\ws\a.txt: gone", "lstat><path>: gone"),
+            (r"{D:\ws\a.txt: gone", "{<path>: gone"),
+            // A path rooted with no drive.
+            (r"open \Users\Fake\x.txt: denied", "open <path>: denied"),
+            // An apostrophe inside a quoted path.
+            (
+                r"remove 'C:\Users\Fake\O'Brien\notes.txt': denied",
+                "remove '<path>': denied",
             ),
         ] {
             assert_eq!(without_paths(text, &[repo, cache]), expected, "{text}");

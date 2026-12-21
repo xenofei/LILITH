@@ -14,7 +14,8 @@
 //! **Paths** (Appendix L "Paths"): a partial run's `files_unread` is in the answer only when
 //! the caller may see paths (`ui:*` and `cli`), and so is a failed run's `detail`, restic's own
 //! text (Appendix L "restic's exit codes"), which no warning line ever holds: a line embeds a
-//! run's plain line ([`super::run::plain`]).
+//! run's plain line ([`super::run::plain`]). A caller that gets no detail gets that plain
+//! line as the run's `message` too, never one that says "Details below." of a detail it lacks.
 //!
 //! A drive destination is never off-site: `pending_copies` 0, `monthly_cost` `null`,
 //! `protection` "this PC". No line here ever says there is no off-site copy.
@@ -279,7 +280,12 @@ fn destination(k: &Known, paths: bool) -> DestinationStatus {
                 at: r.at.clone(),
                 outcome: r.outcome,
                 code: r.code.clone(),
-                message: r.message.clone(),
+                // No detail, so no "Details below." either.
+                message: if paths {
+                    r.message.clone()
+                } else {
+                    r.message.as_deref().map(|m| plain(m).to_string())
+                },
                 detail: paths.then(|| r.detail.clone()).flatten(),
                 failed_step: r.failed_step,
                 partial_count: r.partial_count,
@@ -626,7 +632,7 @@ mod tests {
         assert_eq!(run["partial_count"], 150);
     }
 
-    /// C-R132: a failed run's `detail`, restic's own text, goes only to a caller that may see
+    /// A failed run's `detail`, restic's own text, goes only to a caller that may see
     /// paths, and the status line never holds it.
     #[test] // spec: OPS-076, APP-134
     fn a_runs_detail_goes_only_where_paths_do() {
@@ -646,5 +652,6 @@ mod tests {
         let without = serde_json::to_value(status(&[k], None, NOW, false)).unwrap();
         let run = without["destinations"][0]["last_run"].as_object().unwrap();
         assert!(!run.contains_key("detail"), "{run:?}");
+        assert_eq!(run["message"], "The backup tool stopped with an error.");
     }
 }

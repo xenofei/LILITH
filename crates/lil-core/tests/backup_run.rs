@@ -712,7 +712,7 @@ async fn a_failed_step_after_the_backup_is_a_warning_and_a_failed_check_is_due_a
     assert_eq!(result.outcome, RunOutcome::Ok, "{result:?}");
     assert_eq!(result.failed_step, Some(Step::Prune));
     assert_eq!(result.code.as_deref(), Some("backup.tool"));
-    // restic's text is only the detail, under a plain line (C-R132).
+    // restic's text is only the detail, under a plain line.
     assert_eq!(
         result.message.as_deref(),
         Some("The backup tool couldn't finish its work on Blue drive. Details below.")

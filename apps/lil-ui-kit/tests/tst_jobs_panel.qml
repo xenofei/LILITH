@@ -918,7 +918,7 @@ TestCase {
                   2000, known.titleText)
     }
 
-    // C-R129: plan 6c's job kinds and phase keys read as Appendix L's words, from the map lil
+    // Plan 6c's job kinds and phase keys read as Appendix L's words, from the map lil
     // reads too; a phase that is words already (the integrity check's) shows as it is, and
     // ComfyUI's phases still read as theirs.
     function test_backup_restore_and_integrity_jobs_read_as_words() { // spec: APP-114, APP-133
@@ -948,7 +948,7 @@ TestCase {
         }
     }
 
-    // C-R132: a failed job's error `detail` (restic's own text) is under its plain message in a
+    // A failed job's error `detail` (restic's own text) is under its plain message in a
     // "Details" section, collapsed till opened; never in the status line. A job with none has no
     // such section.
     function test_a_failed_jobs_detail_is_collapsed_under_its_message() { // spec: APP-114, OPS-076

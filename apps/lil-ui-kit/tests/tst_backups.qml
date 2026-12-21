@@ -860,7 +860,7 @@ TestCase {
         compare(sentAgain(core, ack), [], "nothing is sent again")
     }
 
-    // C-R117: the sheet closed (stored) while it isn't known whether its add stood. The reason's
+    // The sheet closed (stored) while it isn't known whether its add stood. The reason's
     // line shows under the panel's status instead, the quit hold stays, and an add then undone
     // says so in the banner; the line goes.
     function test_a_sheet_closed_while_undecided_leaves_the_line_in_the_panel() { // spec: OPS-050
@@ -1203,7 +1203,7 @@ TestCase {
         compare(r.problemDetails.detailText, "Fatal: it broke")
     }
 
-    // C-R132: restic's own text, an error's or a run's `detail`, is never in a line: a card shows
+    // restic's own text, an error's or a run's `detail`, is never in a line: a card shows
     // it under its lines, and the banner under the problem it says, in a "Details" section,
     // collapsed till opened. With none, there is no such section.
     function test_a_backup_tools_detail_is_collapsed_under_its_line() { // spec: OPS-076, APP-133

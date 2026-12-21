@@ -598,7 +598,7 @@ fn lil_says_to_plug_the_drive_back_in_while_it_waits() {
     }
 }
 
-/// C-R118: as above, but the drive is plugged back in while `lil` waits, with no restart: the
+/// As above, but the drive is plugged back in while `lil` waits, with no restart: the
 /// core decides the add (the drive holds no backup, so it is undone) and `lil` says so before
 /// its wait ends.
 #[test] // spec: OPS-050
@@ -902,7 +902,7 @@ fn a_partial_backup_lists_its_files_and_exits_3() {
     );
 }
 
-/// A drive whose backup fails says why, the line the status's last run holds (C-R132: a plain
+/// A drive whose backup fails says why, the line the status's last run holds (a plain
 /// line, restic's text on the "Details: " line after it), and the next drive is still backed
 /// up: exit 1.
 #[test] // spec: OPS-078

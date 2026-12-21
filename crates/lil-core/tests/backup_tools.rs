@@ -372,11 +372,12 @@ impl ProcessInspector for McpHere {
 /// every test here takes its turn, the one without a core too (its state writes go under it).
 static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The in-memory secret store, which can refuse to save and records what it saved.
+/// The in-memory secret store, which can refuse to save or to remove, and records what it saved.
 #[derive(Debug)]
 struct Flaky {
     inner: MemoryStore,
     refuse_set: AtomicBool,
+    refuse_remove: AtomicBool,
     saved: Mutex<Vec<String>>,
 }
 
@@ -394,6 +395,9 @@ impl Store for Flaky {
     }
 
     fn remove(&self, name: &str) -> Result<bool, StoreError> {
+        if self.refuse_remove.load(Ordering::SeqCst) {
+            return Err(StoreError("the test store refuses".into()));
+        }
         self.inner.remove(name)
     }
 }
@@ -436,6 +440,7 @@ impl Fx {
         let store = Arc::new(Flaky {
             inner: MemoryStore::for_env(&env.env),
             refuse_set: AtomicBool::new(false),
+            refuse_remove: AtomicBool::new(false),
             saved: Mutex::new(Vec::new()),
         });
         let shared = Shared {
@@ -1389,6 +1394,7 @@ impl Bare {
         let store = Arc::new(Flaky {
             inner: MemoryStore::for_env(&env.env),
             refuse_set: AtomicBool::new(false),
+            refuse_remove: AtomicBool::new(false),
             saved: Mutex::new(Vec::new()),
         });
         let states = Arc::new(
@@ -2419,7 +2425,7 @@ fn a_late_acknowledgement_is_refused_and_the_add_undone() {
     fx.stop();
 }
 
-/// C-R131: with no drive away and none due, the left drives' retry reads nothing at its looks:
+/// With no drive away and none due, the left drives' retry reads nothing at its looks:
 /// no volume list (and no marks). Here the one left drive's backups couldn't be read, and its
 /// retry is an hour away.
 #[test] // spec: OPS-050
@@ -2445,7 +2451,7 @@ fn an_idle_left_retry_reads_nothing() {
     fx.stop();
 }
 
-/// C-R132 (9): marks a start can't read refuse every add till the next start, in words that say
+/// Marks a start can't read refuse every add till the next start, in words that say
 /// so; a later read that works (the workspaces' key retries read them again) doesn't lift the
 /// refusal, and the next start does.
 #[test] // spec: OPS-050
@@ -2476,9 +2482,9 @@ fn marks_a_start_couldnt_read_refuse_an_add_till_the_next_start() {
     fx.stop();
 }
 
-/// C-R130: a live undo (the sheet never acknowledged) whose record can't be removed
+/// A live undo (the sheet never acknowledged) whose record can't be removed
 /// (`suite.toml` can't be written) leaves the drive hidden and marked, as a start's failed undo
-/// does: an add of another drive gets that undo's words (C-R131), from the moment the undo
+/// does: an add of another drive gets that undo's words, from the moment the undo
 /// failed, never a read failure's, and the left drives' retry undoes it with no restart once
 /// the record can be removed.
 #[test] // spec: OPS-050
@@ -2505,8 +2511,8 @@ fn a_live_undo_whose_record_stays_is_finished_by_the_retry() {
         asked["error"]["message"] == UNREMOVED_BLUE
     });
     assert_owner_words("the add's refusal", UNREMOVED_BLUE);
-    // Its sheet settled as undone when the undo began.
-    assert_eq!(add_state_read(&mut app, &id), ("undone".to_string(), None));
+    // Left as a start's undo is: `undoing`, with no reason a waiting sheet could act on.
+    assert_eq!(add_state_read(&mut app, &id), ("undoing".to_string(), None));
     assert!(!undone(&fx), "its record stays");
     fx.toml_fails.store(false, Ordering::SeqCst);
     wait_until("the retry undoes it", || {
@@ -2805,7 +2811,7 @@ fn a_left_add_whose_drive_is_away_reads_drive_away() {
 }
 
 /// A left add whose undo can't remove its record at the next start (here `suite.toml` can't
-/// be written): `undoing`, with no reason a waiting sheet could act on (C-R131: it is decided,
+/// be written): `undoing`, with no reason a waiting sheet could act on (it is decided,
 /// only its record stays), and an add of another drive gets that undo's words.
 #[test] // spec: OPS-050
 fn a_left_add_whose_record_stays_reads_undoing() {
@@ -2823,7 +2829,7 @@ fn a_left_add_whose_record_stays_reads_undoing() {
     fx.toml_fails.store(false, Ordering::SeqCst);
 }
 
-/// C-R118: a left add whose drive is away at the start is decided once its drive is connected
+/// A left add whose drive is away at the start is decided once its drive is connected
 /// again, with no restart (the core looks every `Setup::away_poll`): `drive_away` and the words
 /// for a drive away while it is away, then `undone`, its drive undone and its mark cleared.
 #[test] // spec: OPS-050
@@ -2856,7 +2862,7 @@ fn a_left_add_is_decided_once_its_drive_is_back_with_no_restart() {
     fx.stop();
 }
 
-/// C-R118: `drive_away` only while the drive is away now. Connected again, before a retry has
+/// `drive_away` only while the drive is away now. Connected again, before a retry has
 /// decided the add (here none comes within the test), it reads `undoing` with no reason;
 /// away again, `drive_away` again.
 #[test] // spec: OPS-050
@@ -2885,7 +2891,7 @@ fn a_left_drive_connected_again_has_no_reason_before_it_is_decided() {
     fx.stop();
 }
 
-/// C-R118: a left add whose undo failed (here `suite.toml` can't be written) is decided again
+/// A left add whose undo failed (here `suite.toml` can't be written) is decided again
 /// every `Setup::left_retry`, not at each look for an away drive, with no restart: once the
 /// failure is gone, the next retry undoes it.
 #[test] // spec: OPS-050
@@ -2925,7 +2931,7 @@ fn a_left_add_whose_undo_failed_is_decided_again_by_the_retry() {
     fx.stop();
 }
 
-/// C-R118: a left add whose key (in the suite `state.db`, which the core releases at once) the
+/// A left add whose key (in the suite `state.db`, which the core releases at once) the
 /// start couldn't release is tried again every `Setup::left_retry` with no restart: held while
 /// the release fails, then released, and its drive decided.
 #[test] // spec: OPS-050
@@ -2963,7 +2969,7 @@ fn a_left_add_whose_key_was_held_is_decided_once_the_key_is_released() {
     fx.stop();
 }
 
-/// C-R118: a retry decides under the destinations' lock, as the start's pass does: a remove
+/// A retry decides under the destinations' lock, as the start's pass does: a remove
 /// of the same drive, sent while a retry holds it (at `backup.before_left_retry`), is answered
 /// only once that retry has decided.
 #[test] // spec: OPS-050
@@ -3032,7 +3038,7 @@ fn a_retry_and_a_remove_never_decide_one_drive_at_once() {
     fx.stop();
 }
 
-/// C-R120/C-R121: the words for a drive found away are said only while the core's last look
+/// The words for a drive found away are said only while the core's last look
 /// at it (every `Setup::away_poll`) found it away. Connected again, the next look finds it
 /// (the retry that then decides it is held at `backup.before_left_retry`): an add, a run and a
 /// list are told it is being checked, never to connect it. Away again when that retry decides,
@@ -3103,7 +3109,7 @@ fn a_connected_drive_is_never_told_to_be_connected() {
     fx.stop();
 }
 
-/// C-R121: a refusal for a drive left checking reads no volume; only the retries' look does,
+/// A refusal for a drive left checking reads no volume; only the retries' look does,
 /// on the blocking pool. With no look due (the away poll an hour), an add, a run and a list
 /// refused for a drive found away enumerate no volume.
 #[test] // spec: OPS-050
@@ -4013,7 +4019,7 @@ fn checking_words(out: &Value) -> String {
 }
 const FAILED_BLUE: &str = "LILITH couldn't read the backups on BLUE. It tries again every minute, \
                            or you can remove BLUE in the Backups panel.";
-/// C-R131: an undo whose record couldn't be removed (at a start, a retry or a live undo).
+/// An undo whose record couldn't be removed (at a start, a retry or a live undo).
 const UNREMOVED_BLUE: &str = "LILITH couldn't finish undoing the add of BLUE. It tries again \
                               every minute, or you can remove BLUE in the Backups panel.";
 
@@ -4131,7 +4137,7 @@ fn an_unseen_add_whose_drive_is_away_is_undone_once_it_is_back() {
 /// An add left unseen whose record the next start can't remove (`suite.toml` can't be
 /// written): the record and its entry stay till a later start, and meanwhile it is shown as
 /// `checking` only, a run refuses it, and an add is refused in the words for an undo LILITH
-/// couldn't finish (C-R131).
+/// couldn't finish.
 #[test] // spec: OPS-050
 fn an_unseen_add_whose_record_stays_is_never_used() {
     let mut fx = Fx::new();
@@ -4164,6 +4170,48 @@ fn an_unseen_add_whose_record_stays_is_never_used() {
     assert!(fx.store.get(&entry(&id)).unwrap().is_none());
     assert!(!fx.drive.root.join(BACKUPS_FOLDER).exists());
 }
+
+/// An add left unseen whose record the next start removes, but whose password entry it can't:
+/// nothing is shown (it has no record), and an add of another drive is refused in words that
+/// are true of it: no read failure, no drive to remove in the Backups panel, only that LILITH
+/// is finishing the undo and tries again every minute. The retry finishes it with no restart.
+#[test] // spec: OPS-050
+fn an_unseen_add_whose_entry_stays_is_finished_by_the_retry() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    fx.store.refuse_remove.store(true, Ordering::SeqCst);
+    fx.left_retry = Some(Duration::from_millis(300));
+    fx.start();
+    let mut app = fx.app();
+    wait_until("the entry's removal has failed", || {
+        add_refused(&mut app, GUID2) == REMNANTS
+    });
+    assert!(!REMNANTS.contains("couldn't read") && !REMNANTS.contains("Backups panel"));
+    assert!(
+        lil_core::backup::records::load(&fx.env.env)
+            .unwrap()
+            .is_empty(),
+        "its record is gone"
+    );
+    assert!(fx.store.get(&entry(&id)).unwrap().is_some());
+    let listed = app.tool("backup.destinations", json!({}), None);
+    assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
+    fx.store.refuse_remove.store(false, Ordering::SeqCst);
+    wait_until("the retry finishes the undo", || undone(&fx));
+    assert!(fx.store.get(&entry(&id)).unwrap().is_none());
+    let asked = app.tool(
+        "backup.destination_add",
+        json!({"kind": "drive", "volume_guid": GUID2}),
+        Some(&next_key()),
+    );
+    assert_eq!(asked["status"], "pending_confirmation", "{asked}");
+    drop(app);
+    fx.stop();
+}
+
+/// An undo whose record is gone, but whose password entry or folders couldn't be removed.
+const REMNANTS: &str = "LILITH is still finishing undoing an earlier add of a backup drive. It \
+                        tries again every minute, so try again in a minute or two.";
 
 /// An add left unseen whose repository lists a backup at the next start: it is kept, listed
 /// again, with its entry and folder, and its mark cleared.
@@ -4623,7 +4671,7 @@ fn a_default_workspace_key_is_released_by_its_open_before_it_serves() {
     fx.stop();
 }
 
-/// C-R123: an add left unseen from a session in no workspace keeps its key in the suite
+/// An add left unseen from a session in no workspace keeps its key in the suite
 /// `state.db`: the start releases it at once, before the core serves, so a retry with it runs
 /// as a new call (refused while the drive is checked).
 #[test] // spec: OPS-050
@@ -4857,7 +4905,7 @@ fn a_key_that_cant_be_released_leaves_its_drive_for_the_next_start() {
     fx.stop();
 }
 
-/// C-R123: an add left unseen in the default workspace while another core holds that
+/// An add left unseen in the default workspace while another core holds that
 /// workspace's locks: it is opened read-only here, so its key stays pending (its `state.db`
 /// untouched) while the drive is undone without it, and `backup/add_state` reads `undone`. A
 /// retry with the key is refused as a write there. The next start, with the locks free, opens
@@ -4966,7 +5014,7 @@ fn marks_that_cant_be_read_hold_every_add_back() {
     fx.stop();
 }
 
-/// C-R123: an add left unseen in `w` while `w2` is the default: the core never opens `w` or
+/// An add left unseen in `w` while `w2` is the default: the core never opens `w` or
 /// touches its `state.db` (no lock of it held, its key's row still there), the drive is undone
 /// without the key, which stays pending in the mark (flagged as done with), and
 /// `backup/add_state` reads `undone`. Made the default again and opened by a call, `w` releases
@@ -5081,6 +5129,138 @@ fn appendix_l() -> String {
         .find("\n## Appendix ")
         .map_or(rest.len(), |e| e + 3);
     rest[..end].to_string()
+}
+
+/// A function that builds a 6c error's message, and where its words come from: for each code it
+/// gives, the functions and constants (in `files`) whose literals are that code's messages.
+struct Builder {
+    name: &'static str,
+    files: &'static [&'static str],
+    messages: &'static [(&'static str, &'static [&'static str])],
+}
+
+/// Every builder of a 6c error message that the job error sites and refusals call: each one's
+/// literals are checked against its code's Appendix D row
+/// ([`every_6c_message_builder_has_appendix_ds_words`]).
+const MESSAGE_BUILDERS: &[Builder] = &[
+    Builder {
+        name: "missing_message",
+        files: &["crates/lil-core/src/backup/run.rs"],
+        messages: &[("backup.destination_missing", &["missing_message"])],
+    },
+    Builder {
+        name: "wrong_password_message",
+        files: &["crates/lil-core/src/backup/run.rs"],
+        messages: &[("backup.wrong_password", &["wrong_password_message"])],
+    },
+    Builder {
+        name: "busy",
+        files: &[
+            "crates/lil-core/src/backup/mod.rs",
+            "crates/lil-core/src/backup/run.rs",
+        ],
+        messages: &[("backup.busy", &["busy_message"])],
+    },
+    Builder {
+        name: "cancelled_error",
+        files: &["crates/lil-core/src/jobs/runner.rs"],
+        messages: &[("job.cancelled", &["cancelled_error"])],
+    },
+    Builder {
+        name: "folder_refused",
+        files: &["crates/lil-core/src/backup/restore.rs"],
+        messages: &[
+            ("backup.synced_folder", &["synced_message"]),
+            ("store.disk_full", &["no_room_message"]),
+            ("params.invalid", &["message"]),
+        ],
+    },
+    Builder {
+        name: "state_error",
+        files: &["crates/lil-core/src/tools/backup_tools.rs"],
+        messages: &[("state.unavailable", &["state_error"])],
+    },
+    // Its message is its caller's (a run's), checked where that is built: it has no words.
+    Builder {
+        name: "spec_of",
+        files: &["crates/lil-core/src/tools/backup_tools.rs"],
+        messages: &[],
+    },
+];
+
+/// Each message builder's words are its code's: every literal of the functions and constants
+/// that give a code's messages is a message Appendix D's row for that code quotes, placeholders
+/// aside, wherever the row quotes any; one the row leaves to Appendix L (its words "in Appendix
+/// L", "are Appendix L's") is quoted there. A builder with no words has no literal, so none is
+/// left unchecked; every builder is defined where the table says.
+#[test] // spec: OPS-087, OPS-103
+fn every_6c_message_builder_has_appendix_ds_words() {
+    let spec_l = appendix_l();
+    let mut compared = 0;
+    for b in MESSAGE_BUILDERS {
+        let mut files: Vec<(String, String)> = b
+            .files
+            .iter()
+            .map(|f| (f.to_string(), repo_text(f).replace("\r\n", "\n")))
+            .collect();
+        files.push((
+            "crates/lil-core/src/tools/backup_tools.rs".into(),
+            repo_text("crates/lil-core/src/tools/backup_tools.rs").replace("\r\n", "\n"),
+        ));
+        let own = fn_body(&files, b.name).unwrap_or_else(|| panic!("no fn {}", b.name));
+        if b.messages.is_empty() {
+            assert!(literals(&own).is_empty(), "{}: words to check", b.name);
+            continue;
+        }
+        for (code, sources) in b.messages {
+            let mut messages = Vec::new();
+            for s in *sources {
+                let body = fn_body(&files, s).unwrap_or_else(|| panic!("no fn {s}"));
+                messages.extend(literals(&body));
+                let (_, consts) = called(&body);
+                messages.extend(consts.iter().filter_map(|c| const_value(&files, c)));
+            }
+            messages.retain(|m| lil_testkit::owner_words::is_words(m));
+            assert!(!messages.is_empty(), "{}: no {code} message read", b.name);
+            let quoted = appendix_d_messages(code);
+            if quoted.is_empty() {
+                continue;
+            }
+            let deferred = appendix_d_row(code).contains("Appendix L");
+            for m in &messages {
+                compared += 1;
+                let in_d = quoted.iter().any(|q| placeheld(q) == placeheld(m));
+                let in_l = deferred
+                    && spec_l
+                        .split('"')
+                        .skip(1)
+                        .step_by(2)
+                        .any(|q| placeheld(q) == placeheld(m));
+                assert!(
+                    in_d || in_l,
+                    "{}: {code}'s message {m:?} isn't one Appendix D gives ({quoted:?}){}",
+                    b.name,
+                    if deferred {
+                        " or Appendix L quotes"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+    }
+    eprintln!("builder messages compared with Appendix D: {compared}");
+    assert!(compared >= 5, "{compared} messages compared");
+}
+
+/// Appendix D's error table row for the code `code`, or "".
+fn appendix_d_row(code: &str) -> String {
+    let spec = repo_text("docs/superpowers/specs/2026-10-12-lilith-design.md");
+    let row = format!("| `{code}` |");
+    spec.lines()
+        .find(|l| l.trim_start().starts_with(&row))
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// The messages Appendix D's error table gives the code `code`: each quoted string of its row,
@@ -5201,7 +5381,7 @@ fn is_status_line(line: &str, spec: &str) -> bool {
             .is_some_and(number)
 }
 
-/// C-R127: every event plan 6c's core gives the owner carries owner text, in Appendix L's
+/// Every event plan 6c's core gives the owner carries owner text, in Appendix L's
 /// words. The kinds are read from the code ([`published_kinds`]): `backup_changed` (an add, an
 /// undo, a run's start, phases and end, a failed run, a remove) carries its status `line`, and
 /// `integrity_mismatch` carries `integrity.mismatch`'s message, for each kind of finding. A
@@ -5519,7 +5699,7 @@ fn site_words(
     words
 }
 
-/// C-R129: every job plan 6c's core runs shows the owner words: its kind, each phase it sets,
+/// Every job plan 6c's core runs shows the owner words: its kind, each phase it sets,
 /// and each error it can end with, all read from the code, so a new one is checked here too.
 /// Kinds and phase keys read through the one map the app and `lil` share
 /// (`lil_protocol::words`), in Appendix L's words; a phase that is words already is Appendix
@@ -5527,7 +5707,7 @@ fn site_words(
 /// name nothing internal, but `core.bug`'s, which names the tool for the bug's report. Every
 /// job kind of the suite is listed on stderr, with those that have no words.
 ///
-/// C-R131: a site that names its code (`codes::…`) and its message (a literal, a constant, or
+/// A site that names its code (`codes::…`) and its message (a literal, a constant, or
 /// a 6c function it calls whose words are one literal), where Appendix D's row for that code
 /// quotes messages, gives one of them, placeholders aside. Unchecked here: a site whose code
 /// comes from a builder it calls (`busy`, `cancelled_error`, `folder_refused`, `state_error`)
@@ -5743,10 +5923,18 @@ fn every_6c_job_kind_phase_and_error_has_owner_words() {
                             .filter_map(|c| const_value(&six_c, c)),
                     );
                     for f in &fns {
-                        if let Some(body) = fn_body(&six_c, f)
-                            && let [one] = literals(&body).as_slice()
-                        {
-                            messages.push(one.clone());
+                        let Some(body) = fn_body(&six_c, f) else {
+                            continue;
+                        };
+                        match literals(&body).as_slice() {
+                            [] => {}
+                            [one] => messages.push(one.clone()),
+                            more => assert!(
+                                MESSAGE_BUILDERS.iter().any(|b| b.name == f.as_str()),
+                                "{file}: {f} has {} literals; list it in MESSAGE_BUILDERS so \
+                                 they are checked",
+                                more.len()
+                            ),
                         }
                     }
                     assert!(!messages.is_empty(), "{file}: no message read at {failure}");
@@ -5821,7 +6009,7 @@ fn statement_end(text: &str, at: usize) -> usize {
     b.len()
 }
 
-/// C-R132: every main line a `backup.tool` error can carry is a plain LILITH line, never
+/// Every main line a `backup.tool` error can carry is a plain LILITH line, never
 /// restic's text (which is only the error's `detail`, out of scope here). Each way a restic call
 /// ends has its line ([`End`], every variant listed, so a new one fails to build here): owner
 /// words, quoted in Appendix L, "Details below." after it only when it has a detail. And every
@@ -5960,7 +6148,7 @@ fn every_backup_tool_line_is_plain_and_appendix_ls() {
     assert!(sites >= 8, "{sites} sites");
 }
 
-/// C-R129: the six warning lines of `backup.status`, each reached through the status a
+/// The six warning lines of `backup.status`, each reached through the status a
 /// destination's learned facts give, word for word as Appendix L writes them, its placeholders
 /// filled.
 #[test] // spec: APP-134
@@ -6106,7 +6294,7 @@ fn retry_on_a_thread(cli: RawPipe, key: &str) -> std::thread::JoinHandle<(RawPip
     })
 }
 
-/// C-R126 (R-1), C-R128 (C-1): a retry that read its add's stored `ok` while the key was held,
+/// A retry that read its add's stored `ok` while the key was held,
 /// and is asked about only once the key is released, the add undone and the same drive added
 /// again under a new id (the fail point `tools.before_replay_hook` holds it meanwhile), is
 /// refused by what the `ok` says: its destination has no record now, so that add didn't stay.
@@ -6155,7 +6343,7 @@ fn an_undone_adds_replay_after_a_re_add_is_refused_by_content() {
     fx.stop();
 }
 
-/// C-R128 (C-2): a retry that read its add's stored `ok` while the key was held, and is asked
+/// A retry that read its add's stored `ok` while the key was held, and is asked
 /// about once the key is released while the drive is still left (hidden, its record still
 /// there: its backups can't be read), is refused in the still-checking words for that drive,
 /// never answered with the `ok`.
@@ -6198,7 +6386,7 @@ fn a_replay_of_a_hidden_drives_add_gets_the_still_checking_words() {
     fx.stop();
 }
 
-/// C-R126 (R-2): a key its workspace's open couldn't release is held, then the start's pass
+/// A key its workspace's open couldn't release is held, then the start's pass
 /// keeps the drive (its repository holds a backup): the kept add's stored `ok` is right, so a
 /// retry with its key gets it, the held entry dropped.
 #[test] // spec: OPS-050
@@ -6229,7 +6417,7 @@ fn a_held_key_whose_drive_is_kept_replays_its_stored_ok() {
     fx.stop();
 }
 
-/// C-R125: a read-write open whose release of a pending key fails (the fail point
+/// A read-write open whose release of a pending key fails (the fail point
 /// `backup.key_release`) opens as usual: the workspace stays writable for other calls, a retry
 /// with that key is refused in the words for an undone add's key that can't be released, and
 /// the retry every `Setup::left_retry` releases it, so the same key then runs as a new call.
@@ -6290,7 +6478,7 @@ fn a_pending_key_that_cant_be_released_is_refused_till_a_retry_releases_it() {
     fx.stop();
 }
 
-/// C-R125: a read-write open that can't read the new drives' marks at all (the fail point
+/// A read-write open that can't read the new drives' marks at all (the fail point
 /// `backup.unseen_read`) opens as usual: a write goes through and another tool's retry is
 /// replayed as usual, but a retry of a stored `backup.destination_add` is refused in its own
 /// words. Once the marks can be read, the retry every `Setup::left_retry` releases the key and
@@ -6354,7 +6542,7 @@ fn while_the_marks_are_unreadable_an_adds_replay_is_refused() {
     fx.stop();
 }
 
-/// C-R123: a key left pending (its add undone in `w` while `w2` is the default) stays pending
+/// A key left pending (its add undone in `w` while `w2` is the default) stays pending
 /// across a restart with `w2` still the default: the next start neither drops the mark nor
 /// touches `w`'s `state.db`. Made the default again, `w`'s open by a call releases it, and that
 /// call runs as a new one.
@@ -7007,6 +7195,38 @@ fn reconnect_is_refused_while_a_run_is_out_or_the_marks_cant_be_read() {
 const MARKS_UNREAD_WORDS: &str = "LILITH couldn't read which backup drives it is still checking. \
                                   Start LILITH again before adding a drive.";
 
+/// A failed run's detail (restic's own text) reaches only a caller that may see paths: an
+/// `mcp` caller's `backup.status` has neither the detail nor the " Details below." that points
+/// at it, only the plain line; the app's has both.
+#[test] // spec: OPS-076, APP-134
+fn an_mcp_callers_status_has_the_plain_line_and_no_detail() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    add_drive(&mut app);
+    fx.drive
+        .script(&[row(&["backup"], &[restic_failure("it broke")], 1)]);
+    run_backup(&mut app);
+    let line = "The backup tool couldn't finish its work on BLUE.";
+    let shown = status(&mut app);
+    let run = &shown["destinations"][0]["last_run"];
+    assert_eq!(run["message"], format!("{line} Details below."), "{shown}");
+    assert_eq!(run["detail"], "it broke", "{shown}");
+    let mut agent = RawPipe::connect(&fx.env);
+    let hello =
+        agent.hello(json!({"workspace": fx.env.workspace_id(&fx.ws), "caller_kind": "mcp"}));
+    assert_eq!(hello["result"]["caller_kind"], "mcp", "{hello}");
+    let out = agent.tool("backup.status", json!({}), None);
+    assert_eq!(out["status"], "ok", "{out}");
+    let run = out["structured"]["destinations"][0]["last_run"]
+        .as_object()
+        .unwrap();
+    assert_eq!(run["message"], line, "{run:?}");
+    assert!(!run.contains_key("detail"), "{run:?}");
+    drop(agent);
+    drop(app);
+    fx.stop();
+}
+
 /// An `mcp` session is refused both methods with the terminal sentence, before anything is
 /// read.
 #[test] // spec: OPS-103, ARCH-031
@@ -7163,7 +7383,7 @@ fn the_doctor_reports_a_failed_check_after_a_failed_second_pass_too() {
     run_backup(&mut app);
     let (_, state, detail) = drive_line(&fx, &id);
     assert_eq!(state, "problem", "{detail}");
-    // The check's plain line, never restic's text (C-R132).
+    // The check's plain line, never restic's text.
     assert_eq!(
         detail,
         "backup drive BLUE: its last check found a problem: Some backup data on BLUE is \
@@ -7287,7 +7507,7 @@ fn the_doctor_warns_of_old_backups_and_leaves_a_running_drive_unopened() {
     run_backup(&mut app);
     let (_, state, detail) = drive_line(&fx, &id);
     assert_eq!(state, "warning", "{detail}");
-    // C-R132: the plain line, never restic's text.
+    // The plain line, never restic's text.
     assert_eq!(
         detail,
         "backup drive BLUE: old backups couldn't be removed: The backup tool couldn't finish its \
