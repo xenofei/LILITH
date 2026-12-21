@@ -12,8 +12,9 @@
 //
 // A read of the backups, or a restore's call before it answers with its job, that takes 15 s
 // says so, with "Stop waiting" (SlowWait): the app drops the call (its answer, if it comes, is
-// ignored) and the core's call finishes by itself. A restore that then starts anyway shows in
-// Jobs like any other, and the words after "Stop waiting" say so.
+// ignored) and the core's call finishes by itself. A read stopped this way says so, with "Try
+// again", which reads them again. A restore that then starts anyway shows in Jobs like any other,
+// and the words after "Stop waiting" say so.
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Dialogs
@@ -45,6 +46,8 @@ Column {
     property var listError: null
     property bool listing: false
     property var _listCall: null
+    // The last read of the backups was stopped by "Stop waiting".
+    property bool listStopped: false
     // The restore's call, then its job.
     property var _call: null
     property string jobId: ""
@@ -87,6 +90,8 @@ Column {
     readonly property alias mismatchRepeater: mismatchRepeater
     readonly property alias folderDialog: folderLoader
     readonly property alias listWait: listWait
+    readonly property alias listStoppedText: listStoppedText
+    readonly property alias tryAgainButton: tryAgainButton
     readonly property alias restoreWait: restoreWait
 
     spacing: Theme.spacing
@@ -122,6 +127,7 @@ Column {
     // newest one's answer is shown.
     function listBackups() {
         dropList()
+        listStopped = false
         const id = destinationId
         backups = null
         listError = null
@@ -336,7 +342,28 @@ Column {
         waiting: root.listing
         after: root.slowAfter
         action: "Stop waiting"
-        onActed: root.dropList()
+        onActed: {
+            root.dropList()
+            root.listStopped = true
+        }
+    }
+    Text {
+        id: listStoppedText
+        width: parent.width
+        visible: root.listStopped
+        text: "LILITH stopped waiting for the list of backups."
+        textFormat: Text.PlainText
+        color: Theme.warning
+        font.pixelSize: Theme.fontSize
+        wrapMode: Text.Wrap
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
+    }
+    LButton {
+        id: tryAgainButton
+        visible: root.listStopped
+        text: "Try again"
+        onClicked: root.listBackups()
     }
     Text {
         width: parent.width

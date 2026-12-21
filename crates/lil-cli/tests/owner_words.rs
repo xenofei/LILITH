@@ -118,7 +118,8 @@
 //!   out, still checked, records unreadable; none yet, just now, days ago); no drive yet and
 //!   none yet in `core/doctor_tool.rs`. As `lil` prints them: opens, a password that doesn't open
 //!   it, unreadable, not connected, the tool's and the newest backup's lines,
-//!   `cli/backup_cli.rs` `lil_doctors_backup_lines_name_nothing_internal`.
+//!   `cli/backup_cli.rs` `lil_doctors_backup_lines_name_nothing_internal`; the line it says
+//!   before them, `lil_doctor_says_the_backup_checks_may_take_a_while_before_they_run`.
 //! - **`backup/sheet_shown`'s refusals**: another session's, an id no add has, late while the
 //!   add is undone and once it is, `core/backup_tools.rs`
 //!   `an_acknowledgement_from_another_session_is_refused`,

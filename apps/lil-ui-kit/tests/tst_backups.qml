@@ -1321,19 +1321,24 @@ TestCase {
     }
 
     // A slow wait (SlowWait) shows only once `slowAfter` has passed: held at a minute it doesn't,
-    // and made short it does, with its line and its button.
+    // and made short it does, with its line and its button ("" for none).
     function becomesSlow(panel, wait, action) {
         waitForPolish(wait)
         verify(!wait.visible, "not slow yet")
         panel.slowAfter = 1
         tryVerify(() => wait.visible, 2000, "the slow line")
         compare(wait.line.text, "This is taking longer than usual.")
+        if (action === "") {
+            verify(!wait.button.visible, "no button of its own")
+            return
+        }
         compare(wait.button.text, action)
         compare(wait.button.Accessible.name, action)
         tryVerify(() => wait.button.width > 0 && wait.button.height > 0, 2000)
     }
 
-    // The backups' read: after 15 s "Stop waiting", which drops it; its late answer shows nothing,
+    // The backups' read: after 15 s "Stop waiting", which drops it and says so with "Try again";
+    // its late answer shows nothing, "Try again" reads them again and its answer fills the list,
     // and a read made again shows only its own answer, never an older read's.
     function test_a_slow_list_of_backups_can_stop_being_waited_on() { // spec: OPS-087
         const core = makeCore()
@@ -1349,12 +1354,36 @@ TestCase {
         verify(!r.listWait.visible, "no longer waited on")
         verify(!r.listing)
         verify(core.cancelled.indexOf(first.id) >= 0, "the read is dropped")
+        waitForPolish(r)
+        verify(r.listStoppedText.visible && r.tryAgainButton.visible, "stopped, said with Try again")
+        compare(r.listStoppedText.text, "LILITH stopped waiting for the list of backups.")
+        compare(r.listStoppedText.textFormat, Text.PlainText)
+        compare(r.tryAgainButton.text, "Try again")
+        compare(r.tryAgainButton.Accessible.name, "Try again")
         const old = [Shapes.backupRow("aaaaaaaa11111111", isoAgo(hour), "ws_0123456789abcdef")]
         deliverLate(core, first.id, Shapes.backupList(blue, old))
         wait(0)
         compare(r.backups, null, "a late answer is ignored")
         compare(r.backupBox.count, 0)
         verify(!r.restoreButton.enabled)
+        verify(r.listStoppedText.visible, "still stopped")
+        // Try again: a new read; the old read's late answer is still ignored, the new one fills
+        // the list and the line goes.
+        panel.slowAfter = 60000
+        r.tryAgainButton.click()
+        verify(!r.listStoppedText.visible && !r.tryAgainButton.visible, "reading again")
+        verify(r.listing)
+        const again = nextCall(core, isTool("backup.list"))
+        verify(again.id !== first.id)
+        compare(again.args, {destination: blue})
+        deliverLate(core, first.id, Shapes.backupList(blue, old))
+        wait(0)
+        compare(r.backups, null, "the old read's answer is still ignored")
+        const fresh = [Shapes.backupRow("cccccccc33333333", isoAgo(3 * hour), "ws_0123456789abcdef")]
+        answer(core, c => c.id === again.id, Shapes.backupList(blue, fresh))
+        tryCompare(r.backupBox, "count", 1)
+        compare(r.backups[0].id, "cccccccc33333333")
+        verify(!r.listStoppedText.visible && !r.listWait.visible)
         // Read again: a read still out when the view opens again is dropped too.
         r.backButton.click()
         panel.slowAfter = 60000
@@ -1406,9 +1435,10 @@ TestCase {
         compare(core.subscriberCount("job:" + job), 0)
     }
 
-    // An add past its confirmation: after 15 s "Hide", never a stop. Hidden, the add goes on and the
-    // quit stays held; its answer still shows the recovery sheet, which is acknowledged once drawn.
-    function test_a_slow_add_can_be_hidden_and_still_shows_its_sheet() { // spec: OPS-050, OPS-084
+    // An add past its confirmation: after 15 s the slow line, with no button of its own and never a
+    // stop: "Back", there all along, is the way out. Gone back, the add goes on and the quit stays
+    // held; its answer still shows the recovery sheet, which is acknowledged once drawn.
+    function test_a_slow_add_can_be_left_and_still_shows_its_sheet() { // spec: OPS-050, OPS-084
         const core = makeCore()
         const shell = fakeShellComponent.createObject(tc)
         const panel = loaded(core, [], {shell: shell}).panel
@@ -1430,10 +1460,11 @@ TestCase {
             Shapes.confirmation("cf_00000000000000c1", "backup.destination_add", "2026-12-07T00:00:00Z", {state: "approved"})))
         tryCompare(drive.addingLine, "text", "Adding Blue drive\u2026")
         verify(drive.addWait.waiting, "now the core is awaited")
-        becomesSlow(panel, drive.addWait, "Hide")
+        becomesSlow(panel, drive.addWait, "")
         verify(!texts(drive).some(t => t.indexOf("Stop") >= 0), "an add is never stopped")
-        drive.addWait.button.click()
-        compare(panel.view, "main", "hidden")
+        verify(drive.backButton.visible && drive.backButton.enabled, "Back is the way out")
+        drive.backButton.click()
+        compare(panel.view, "main", "gone back")
         verify(panel.sheetPending, "the quit stays held while the add is out")
         compare(core.cancelled.indexOf(call.id), -1, "the add goes on")
         verify(core.respond(call.id, Shapes.backupAdded(Shapes.backupRecord(blue, "Blue drive", "5f1e", guidA),
