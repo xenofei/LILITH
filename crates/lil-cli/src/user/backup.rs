@@ -879,19 +879,9 @@ fn phase_word(job: &Value) -> Option<&'static str> {
     }
 }
 
-/// The words of a phase key (Appendix L "Words").
+/// The words of a phase key (Appendix L "Words"): the map the app's Jobs panel reads too.
 fn words_of(phase: &str) -> Option<&'static str> {
-    match phase {
-        "staging" => Some("Getting ready"),
-        "backup" => Some("Backing up files"),
-        "second pass" => Some("Catching files that changed"),
-        "retention" => Some("Removing old backups"),
-        "check" => Some("Checking the backups"),
-        "restore" => Some("Restoring files"),
-        "verify" => Some("Checking restored files"),
-        "overlay" => Some("Putting local data in place"),
-        _ => None,
-    }
+    lil_protocol::words::job_phase_word(phase)
 }
 
 /// What [`say_changes`] said: of which job, the labels it read, and the destination and words

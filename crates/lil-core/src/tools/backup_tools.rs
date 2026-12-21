@@ -2556,9 +2556,19 @@ impl Backups {
         let changing = self.changing.clone().lock_owned().await;
         *undo.changing.lock().unwrap_or_else(PoisonError::into_inner) = Some(changing);
         if let Err(e) = records::remove(&self.env, id, &self.fp).await {
-            tracing::error!(destination = %id, error = %e, "the add whose sheet would never be seen couldn't be undone: its record stays");
+            tracing::error!(destination = %id, error = %e, "the add whose sheet would never be seen couldn't be undone: its record stays, and the left drives' retry undoes it");
             if !released {
                 self.keep_key_refused(undo);
+            }
+            // Still hidden, and marked: left as a start's failed undo is, so the left drives'
+            // retry ([`Backups::retry_left`]) finishes it with no restart, and till then it gets
+            // the words for a drive whose backups couldn't be read.
+            let mut left = self
+                .unseen_left
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !left.iter().any(|(l, _)| l == id) {
+                left.push((id.to_string(), Left::Failed));
             }
             return false;
         }
@@ -2837,14 +2847,20 @@ impl Backups {
     /// left, with no restart: one whose drive was away is decided once its volume is connected
     /// (looked at every [`Setup::away_poll`]), and one whose backups couldn't be read, whose
     /// undo failed or whose add's key couldn't be released is decided again every
-    /// [`Setup::left_retry`] ([`Backups::decide_left`]). It ends once none is left, and when
-    /// `stop` (the core's drain) is cancelled.
+    /// [`Setup::left_retry`] ([`Backups::decide_left`]). It runs for as long as the core
+    /// serves, so a drive left later (a live undo whose record couldn't be removed,
+    /// [`Backups::undo_add`]) is retried too, a whole [`Setup::left_retry`] after it was left;
+    /// it ends when `stop` (the core's drain) is cancelled.
     pub async fn retry_left(&self, hub: &WorkspaceHub, stop: &CancellationToken) {
         let mut since = tokio::time::Instant::now();
-        while !self.left().is_empty() {
+        loop {
             tokio::select! {
                 () = stop.cancelled() => return,
                 () = tokio::time::sleep(self.setup.away_poll) => {}
+            }
+            if self.left().is_empty() {
+                since = tokio::time::Instant::now();
+                continue;
             }
             let due = since.elapsed() >= self.setup.left_retry;
             if due {

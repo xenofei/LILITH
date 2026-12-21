@@ -918,6 +918,36 @@ TestCase {
                   2000, known.titleText)
     }
 
+    // C-R129: plan 6c's job kinds and phase keys read as Appendix L's words, from the map lil
+    // reads too; a phase that is words already (the integrity check's) shows as it is, and
+    // ComfyUI's phases still read as theirs.
+    function test_backup_restore_and_integrity_jobs_read_as_words() { // spec: APP-114, APP-133
+        const t = load({jobs: [job("j1", {kind: "backup.run", phase: "staging"})]})
+        const r = row(t.panel, "j1")
+        tryVerify(() => r.titleText.indexOf("Backup") === 0, 2000, r.titleText)
+        const phases = [["backup.run", "staging", "Getting ready"],
+                        ["backup.run", "backup", "Backing up files"],
+                        ["backup.run", "second pass", "Catching files that changed"],
+                        ["backup.run", "retention", "Removing old backups"],
+                        ["backup.run", "check", "Checking the backups"],
+                        ["backup.restore", "restore", "Restoring files"],
+                        ["backup.restore", "verify", "Checking restored files"],
+                        ["backup.restore", "overlay", "Putting local data in place"],
+                        ["integrity.run", "Checking sealed files and databases",
+                         "Checking sealed files and databases"],
+                        ["comfy.prompt", "sampling", "Sampling"]]
+        const kinds = {"backup.run": "Backup", "backup.restore": "Restore from backup",
+                       "integrity.run": "Integrity check", "comfy.prompt": "ComfyUI prompt"}
+        for (const [kind, phase, words] of phases) {
+            t.core.emit("jobs", "event", {kind: "job", job: job("j1", {kind: kind, phase: phase,
+                                                                       updated: iso()})})
+            tryVerify(() => r.titleText.indexOf(kinds[kind]) === 0
+                      && r.statusText.indexOf(words) >= 0, 2000, r.titleText + " / " + r.statusText)
+            if (words !== phase)
+                verify(r.statusText.indexOf(phase) < 0, "no raw key: " + r.statusText)
+        }
+    }
+
     // ARCH-025's backstop: a job too large to list comes as a stub of its id and status. Its row
     // names it by its id with "too large to list", no kind or origin made up; the job's next
     // event, whole, replaces it.
