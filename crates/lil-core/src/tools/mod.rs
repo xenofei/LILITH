@@ -47,9 +47,9 @@ pub use project_tools::{DIAGNOSTICS_MODULE, register_project_tools};
 pub use record_stage::WorkspaceRecord;
 pub use ref_tools::register_ref_tools;
 pub use registry::{
-    CallCtx, CallHold, ConfirmPolicy, Delivery, FactsFn, FactsFuture, FinishedCall, FinishedFn,
-    Registry, ReplayFn, StoredFn, Tool, ToolFuture, ToolMeta, TouchDecl, facts_fn, fill_touches,
-    typed_tool, with_estimate_key,
+    CallCtx, CallEnd, CallHold, ConfirmPolicy, Delivery, FactsFn, FactsFuture, FinishedCall,
+    FinishedFn, Registry, ReplayFn, StoredFn, Tool, ToolFuture, ToolMeta, TouchDecl, facts_fn,
+    fill_touches, typed_tool, with_estimate_key,
 };
 pub use services::{
     AssetServices, AssetUse, InUse, OutputFolder, ResourceIds, THUMB_LARGE_PX, THUMB_MAX_ITEMS,

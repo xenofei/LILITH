@@ -1873,13 +1873,16 @@ fn a_call_that_ends_before_its_hook_still_undoes_its_add() {
     assert_eq!(out["result"]["error"]["code"], "core.bug", "{out}");
     assert!(!out.to_string().contains("recovery"), "{out}");
     let (done, heard) = std::sync::mpsc::channel();
+    let (env, root) = (fx.env.env.clone(), fx.drive.root.clone());
     std::thread::spawn(move || {
+        // The undo's end, not the list (a new password's drive is hidden till its answer is
+        // settled): its record and its folder gone; then an ask, refused only while the undo
+        // lets go of the drive.
         wait_until("the add is undone", || {
-            app.tool("backup.destinations", json!({}), None)["structured"]["destinations"]
-                == json!([])
+            lil_core::backup::records::load(&env).unwrap().is_empty()
+                && !root.join(BACKUPS_FOLDER).exists()
         });
-        let again = app.tool("backup.destination_add", args.clone(), Some(&key));
-        assert_eq!(again["status"], "pending_confirmation", "{again}");
+        let again = asked_once_undone(&mut app, &args, &key);
         let id = again["confirmation_id"].as_str().unwrap().to_string();
         app.call(
             "app/confirmation.answer",
@@ -1891,6 +1894,113 @@ fn a_call_that_ends_before_its_hook_still_undoes_its_add() {
     let (added, app) = heard
         .recv_timeout(DEADLINE)
         .expect("the add after the panic isn't kept waiting");
+    assert_eq!(added["status"], "ok", "{added}");
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    drop(app);
+    fx.stop();
+}
+
+/// `backup.destination_add` asked with `key` once the last add of its drive is undone: it is
+/// refused with [`ADD_UNDOING`] only, till the undo lets go of the drive.
+fn asked_once_undone(app: &mut TestApp, args: &Value, key: &str) -> Value {
+    let mut asked = Value::Null;
+    wait_until("the undo lets go of the drive", || {
+        asked = app.tool("backup.destination_add", args.clone(), Some(key));
+        if asked["status"] == "pending_confirmation" {
+            return true;
+        }
+        assert_eq!(asked["error"]["code"], "backup.busy", "{asked}");
+        assert_eq!(asked["error"]["message"], ADD_UNDOING, "{asked}");
+        false
+    });
+    asked
+}
+
+/// The words for an add of a drive whose last add is being undone, and for a retry of that add.
+const ADD_UNDOING: &str =
+    "LILITH is still undoing the last add on that drive. Try again in a moment.";
+
+/// A call that panics after its add made the password, held before its stored row is released:
+/// a retry with its key is refused, never answered with the stored `ok` of an add being undone,
+/// and an add of the same drive with another key is refused in the same words, not as a drive
+/// that holds a destination; once the undo is done, the drive is added again.
+#[test] // spec: OPS-050
+fn an_add_being_undone_is_never_replayed_and_its_drive_waits() {
+    let mut fx = Fx::new();
+    let (panics, holding) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(true)),
+    );
+    {
+        let panics = panics.clone();
+        fx.fp.on(
+            "tools.before_finished",
+            Box::new(move || {
+                assert!(
+                    !panics.swap(false, Ordering::SeqCst),
+                    "the test panics before the finished hook"
+                );
+                Ok(())
+            }),
+        );
+        let holding = holding.clone();
+        fx.fp.on(
+            "tools.before_unsettled_release",
+            Box::new(move || {
+                if holding.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test holds the release"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    let mut app = fx.app();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    let pending = app.tool("backup.destination_add", args.clone(), Some(&key));
+    let id = pending["confirmation_id"].as_str().unwrap().to_string();
+    app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": id, "answer": "approve"}),
+    );
+    panics.store(true, Ordering::SeqCst);
+    let out = app.call(
+        "tools/call",
+        json!({"name": "backup.destination_add", "arguments": args, "idempotency_key": key}),
+    );
+    assert_eq!(out["result"]["error"]["code"], "core.bug", "{out}");
+    // Held: the add's `ok` is still stored for its key, and its record is still there.
+    assert_eq!(
+        lil_core::backup::records::load(&fx.env.env).unwrap().len(),
+        1
+    );
+    let replay = app.tool("backup.destination_add", args.clone(), Some(&key));
+    assert_eq!(replay["error"]["code"], "backup.busy", "{replay}");
+    assert_eq!(replay["error"]["message"], ADD_UNDOING, "{replay}");
+    assert_owner_words("the retry of an add being undone", ADD_UNDOING);
+    let other = app.tool("backup.destination_add", args.clone(), Some(&next_key()));
+    assert_eq!(other["error"]["code"], "backup.busy", "{other}");
+    assert_eq!(other["error"]["message"], ADD_UNDOING, "{other}");
+    assert_eq!(
+        lil_core::backup::records::load(&fx.env.env).unwrap().len(),
+        1,
+        "the undo is still held"
+    );
+    holding.store(false, Ordering::SeqCst);
+    wait_until("the add is undone", || {
+        lil_core::backup::records::load(&fx.env.env)
+            .unwrap()
+            .is_empty()
+            && !fx.drive.root.join(BACKUPS_FOLDER).exists()
+    });
+    let again = asked_once_undone(&mut app, &args, &key);
+    let id = again["confirmation_id"].as_str().unwrap().to_string();
+    app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": id, "answer": "approve"}),
+    );
+    let added = app.tool("backup.destination_add", args, Some(&key));
     assert_eq!(added["status"], "ok", "{added}");
     assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
     drop(app);
