@@ -4291,8 +4291,9 @@ fn the_doctor_warns_of_a_drive_still_checked() {
     fx.stop();
 }
 
-/// Destinations that can't be read are one problem line with nothing after it; what a drive's
-/// runs learned that can't be read is the drive's problem and the age's, never "none yet".
+/// Destinations that can't be read are one problem line with nothing after it, naming the line
+/// a TOML parse error points at; what a drive's runs learned that can't be read is the drive's
+/// problem and the age's, never "none yet".
 #[test] // spec: OPS-103
 fn the_doctor_reports_records_it_cant_read() {
     let mut fx = Fx::new();
@@ -4339,18 +4340,57 @@ fn the_doctor_reports_records_it_cant_read() {
     unread.store(false, Ordering::SeqCst);
 
     fx.env.suite_toml_set("[backup]\ndestinations = 5\n");
-    let lines = backup_lines(&fx);
-    assert_eq!(lines.len(), 2, "{lines:?}");
-    assert_eq!(lines[0], tool);
     assert_eq!(
-        (lines[1].0.as_str(), lines[1].1.as_str()),
-        ("backup.destinations", "problem")
+        backup_lines(&fx),
+        [
+            tool.clone(),
+            line(
+                "backup.destinations",
+                "problem",
+                "backups: the list of backup drives in suite.toml is damaged"
+            ),
+        ]
     );
-    assert!(
-        lines[1]
-            .2
-            .starts_with("backups: the backup drives can't be read: "),
-        "{lines:?}"
+    // Text that isn't TOML is written as text (`suite_toml_set` merges only TOML), the
+    // workspace registry before it kept: a table header that never closes, two lines on.
+    // The connection is made first: a core can't take a new one while the registry in
+    // suite.toml can't be read.
+    let mut cli = fx.cli();
+    let file = fx.env.env.suite_toml();
+    let kept = std::fs::read_to_string(&file).unwrap();
+    let kept = kept.trim_end();
+    let broken = kept.lines().count() + 2;
+    write_file(
+        &file,
+        format!("{kept}\n\n[backup.destinations.dst_0a1b2c3d\nkind = 'drive'\n").as_bytes(),
+    );
+    let out = cli.tool_ok("workspace.doctor", json!({"fix": false}), Some(&next_key()));
+    let damaged: Vec<_> = out["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["id"].as_str().unwrap().starts_with("backup."))
+        .map(|c| {
+            assert_owner_words(c["id"].as_str().unwrap(), c["detail"].as_str().unwrap());
+            line(
+                c["id"].as_str().unwrap(),
+                c["state"].as_str().unwrap(),
+                c["detail"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        damaged,
+        [
+            tool,
+            line(
+                "backup.destinations",
+                "problem",
+                &format!(
+                    "backups: the list of backup drives in suite.toml is damaged near line {broken}"
+                ),
+            ),
+        ]
     );
     drop(app);
     fx.stop();

@@ -746,15 +746,19 @@ impl Backups {
     /// known delivered yet. One a stopped core left marked is shown as `checking` till this
     /// start's pass undoes or keeps it.
     fn shown(&self, trace_id: &str) -> Result<Vec<(Record, bool)>, ErrorBody> {
-        let records = self.all_records(trace_id)?;
+        Ok(self.visible(self.all_records(trace_id)?))
+    }
+
+    /// Of `records`, the ones [`Self::shown`] shows, each with whether it is checking.
+    fn visible(&self, records: Vec<Record>) -> Vec<(Record, bool)> {
         let (hidden, left) = (self.hidden(), self.left());
-        Ok(records
+        records
             .into_iter()
             .filter_map(|r| {
                 let checking = left.iter().any(|(id, _)| *id == r.id);
                 (checking || !hidden.contains(&r.id)).then_some((r, checking))
             })
-            .collect())
+            .collect()
     }
 
     /// Every destination in `suite.toml`, hidden ones too: for the checks of a drive's and an
@@ -2504,13 +2508,13 @@ impl Backups {
                 format!("backup tool: {}", pin::LINKED),
             ),
         });
-        let shown = match self.shown("") {
-            Ok(shown) => shown,
-            Err(e) => {
+        let shown = match records::read(&self.env) {
+            Ok(records) => self.visible(records),
+            Err(why) => {
                 checks.push((
                     "backup.destinations".to_string(),
                     "problem",
-                    format!("backups: the backup drives can't be read: {}", e.message),
+                    format!("backups: {}", why.words()),
                 ));
                 return checks;
             }

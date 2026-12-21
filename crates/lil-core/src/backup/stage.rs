@@ -773,11 +773,21 @@ pub fn overlay(
                 "a {} of {} couldn't be put in place ({})",
                 kind_word(item.kind),
                 place(token),
-                e.kind()
+                put_words(e.kind())
             ))
         })?;
     }
     Ok(())
+}
+
+/// Why a copy couldn't be put in place, in plain words: a copy into its new place meets a file
+/// already there or a refused access; anything else is a write that failed.
+fn put_words(kind: io::ErrorKind) -> &'static str {
+    match kind {
+        io::ErrorKind::AlreadyExists => "a file is already there",
+        io::ErrorKind::PermissionDenied => "Windows refused access",
+        _ => "it couldn't be written",
+    }
 }
 
 /// An item's kind in an error message.

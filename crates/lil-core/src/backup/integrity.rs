@@ -1367,8 +1367,8 @@ enum DbCheck {
     Failed,
     /// It couldn't be opened or read (busy, missing): not checked.
     Unread,
-    /// `stop` turned true while it ran; `interrupted` when the query ended with SQLite's
-    /// interrupted result, not by finishing first.
+    /// `stop` turned true while it ran and it ended without finishing; `interrupted` when it
+    /// ended with SQLite's interrupted result. A check that finished first is kept as it is.
     Stopped {
         interrupted: bool,
     },
@@ -1376,8 +1376,8 @@ enum DbCheck {
 
 /// `PRAGMA quick_check` on `file` through a read-only connection of its own, interrupted once
 /// `stop` says so. The watcher starts before the query, and once `stop` is true it interrupts
-/// again and again until the query ends: SQLite forgets an interrupt that comes before a
-/// statement starts.
+/// again every millisecond until the query ends: SQLite forgets an interrupt that comes before
+/// a statement starts.
 fn quick_check(file: &Path, fp: &FailPoints, stop: &(dyn Fn() -> bool + Send + Sync)) -> DbCheck {
     use rusqlite::OpenFlags;
     if !file.is_file() {
@@ -1409,7 +1409,7 @@ fn quick_check(file: &Path, fp: &FailPoints, stop: &(dyn Fn() -> bool + Send + S
                 if stopped.load(Ordering::SeqCst) || stop() {
                     stopped.store(true, Ordering::SeqCst);
                     interrupt.interrupt();
-                    std::thread::yield_now();
+                    std::thread::sleep(Duration::from_millis(1));
                 } else {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -1423,7 +1423,9 @@ fn quick_check(file: &Path, fp: &FailPoints, stop: &(dyn Fn() -> bool + Send + S
         finished.store(true, Ordering::SeqCst);
         result
     });
-    if stopped.load(Ordering::SeqCst) {
+    // A check that finished before the interrupt took is kept: only one that didn't finish
+    // is stopped.
+    if stopped.load(Ordering::SeqCst) && result.is_err() {
         let interrupted = matches!(
             &result,
             Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)

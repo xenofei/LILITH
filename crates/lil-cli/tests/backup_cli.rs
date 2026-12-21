@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 
 use lil_testkit::files::write_file;
-use lil_testkit::{CoreFixture, TestApp, TestEnv, ensure_built};
+use lil_testkit::{CoreFixture, LilOutput, TestApp, TestEnv, ensure_built};
 use serde_json::{Value, json};
 
 const DST: &str = "dst_0123abcd";
@@ -279,6 +279,7 @@ fn run_with_no_core_says_so_and_starts_none() {
     ] {
         let out = env.lil(args);
         assert_eq!(out.code, 2, "{out:?}");
+        printed_words("lil backup run", &out);
         assert!(out.stdout.is_empty(), "{out:?}");
         assert_eq!(
             out.stderr.trim_end(),
@@ -301,6 +302,7 @@ fn with_no_destination_status_says_so_and_run_exits_1() {
 
     let out = env.lil(&["backup", "status"]);
     assert_eq!(out.code, 0, "{out:?}");
+    printed_words("lil backup status", &out);
     assert_eq!(
         out.stdout,
         "No backups yet: your work exists only on this disk\n"
@@ -315,6 +317,7 @@ fn with_no_destination_status_says_so_and_run_exits_1() {
 
     let out = env.lil(&["backup", "run"]);
     assert_eq!(out.code, 1, "{out:?}");
+    printed_words("lil backup run", &out);
     assert!(out.stdout.is_empty(), "{out:?}");
     assert_eq!(out.stderr.trim_end(), NO_DESTINATION, "{out:?}");
 }
@@ -328,6 +331,7 @@ fn run_backs_up_to_the_drive_named_or_every_drive_and_status_shows_it() {
 
     let out = d.env.lil(&["backup", "status"]);
     assert_eq!(out.code, 0, "{out:?}");
+    printed_words("lil backup status", &out);
     let lines: Vec<&str> = out.stdout.lines().collect();
     assert_eq!(
         lines[1..],
@@ -340,6 +344,7 @@ fn run_backs_up_to_the_drive_named_or_every_drive_and_status_shows_it() {
 
     let out = d.env.lil(&["backup", "run", "--destination", &d.ids[1]]);
     assert_eq!(out.code, 0, "{out:?}");
+    printed_words("lil backup run", &out);
     assert_eq!(
         outcome_lines(&out.stdout),
         ["Backed up to RED: 1.5 KiB added."],
@@ -350,6 +355,7 @@ fn run_backs_up_to_the_drive_named_or_every_drive_and_status_shows_it() {
 
     let out = d.env.lil(&["backup", "run"]);
     assert_eq!(out.code, 0, "{out:?}");
+    printed_words("lil backup run", &out);
     assert!(out.stderr.is_empty(), "{out:?}");
     assert_eq!(
         outcome_lines(&out.stdout),
@@ -366,6 +372,7 @@ fn run_backs_up_to_the_drive_named_or_every_drive_and_status_shows_it() {
 
     let out = d.env.lil(&["backup", "status"]);
     assert_eq!(out.code, 0, "{out:?}");
+    printed_words("lil backup status", &out);
     let lines: Vec<&str> = out.stdout.lines().collect();
     assert_eq!(lines.len(), 3, "{out:?}");
     for (line, label) in lines[1..].iter().zip(["BLUE", "RED"]) {
@@ -397,6 +404,7 @@ fn run_backs_up_to_the_drive_named_or_every_drive_and_status_shows_it() {
     d.unplug_all();
     let out = d.env.lil(&["backup", "status"]);
     assert_eq!(out.code, 0, "{out:?}");
+    printed_words("lil backup status", &out);
     let lines: Vec<&str> = out.stdout.lines().collect();
     assert_eq!(lines.len(), 3, "{out:?}");
     assert!(
@@ -408,6 +416,7 @@ fn run_backs_up_to_the_drive_named_or_every_drive_and_status_shows_it() {
         .env
         .lil(&["backup", "run", "--destination", "dst_ffff0000"]);
     assert_eq!(out.code, 1, "{out:?}");
+    printed_words("lil backup run", &out);
     assert!(out.stdout.is_empty(), "{out:?}");
     assert_eq!(out.stderr.trim_end(), UNKNOWN_ID, "{out:?}");
 }
@@ -436,6 +445,7 @@ fn a_partial_backup_lists_its_files_and_exits_3() {
 
     let out = d.env.lil(&["backup", "run"]);
     assert_eq!(out.code, 3, "{out:?}");
+    printed_words("lil backup run", &out);
     assert_eq!(
         outcome_lines(&out.stdout),
         [
@@ -458,6 +468,7 @@ fn a_failed_backup_says_why_and_the_next_drive_still_runs() {
 
     let out = d.env.lil(&["backup", "run"]);
     assert_eq!(out.code, 1, "{out:?}");
+    printed_words("lil backup run", &out);
     let lines = outcome_lines(&out.stdout);
     assert_eq!(lines.len(), 2, "{out:?}");
     assert_eq!(lines[1], "Backed up to RED: 1.5 KiB added.", "{out:?}");
@@ -489,6 +500,7 @@ fn list_prints_the_backups_newest_first_or_says_why_it_cant() {
 
     let out = d.env.lil(&["backup", "list", &d.ids[0]]);
     assert_eq!(out.code, 0, "{out:?}");
+    printed_words("lil backup list", &out);
     let lines: Vec<&str> = out.stdout.lines().collect();
     assert_eq!(lines.len(), 2, "{out:?}");
     // Noon UTC falls on the same day in every time zone within 11 hours of it; the time shown
@@ -506,12 +518,14 @@ fn list_prints_the_backups_newest_first_or_says_why_it_cant() {
 
     let out = d.env.lil(&["backup", "list", "dst_ffff0000"]);
     assert_eq!(out.code, 1, "{out:?}");
+    printed_words("lil backup list", &out);
     assert!(out.stdout.is_empty(), "{out:?}");
     assert_eq!(out.stderr.trim_end(), UNKNOWN_ID, "{out:?}");
 
     d.unplug_all();
     let out = d.env.lil(&["backup", "list", &d.ids[0]]);
     assert_eq!(out.code, 1, "{out:?}");
+    printed_words("lil backup list", &out);
     assert!(out.stdout.is_empty(), "{out:?}");
     assert_eq!(
         out.stderr.trim_end(),
@@ -588,6 +602,7 @@ fn restore_brings_a_file_back_into_a_new_folder_or_says_why_it_cant() {
         &to_text,
     ]);
     assert_eq!(out.code, 0, "{out:?}");
+    printed_words("lil backup restore", &out);
     let lines: Vec<&str> = out
         .stdout
         .lines()
@@ -611,6 +626,7 @@ fn restore_brings_a_file_back_into_a_new_folder_or_says_why_it_cant() {
         .env
         .lil(&["backup", "restore", &d.ids[0], &snap[..8], "--to", &to_text]);
     assert_eq!(out.code, 1, "{out:?}");
+    printed_words("lil backup restore", &out);
     assert!(out.stdout.is_empty(), "{out:?}");
     assert_eq!(
         out.stderr.trim_end(),
@@ -718,6 +734,12 @@ fn owner_words_in(what: &str, text: &str) {
     for line in text.lines() {
         lil_testkit::owner_words::assert_owner_words(what, line);
     }
+}
+
+/// What `out` printed, on stdout and stderr, names nothing internal (OPS-103).
+fn printed_words(what: &str, out: &LilOutput) {
+    owner_words_in(what, &out.stdout);
+    owner_words_in(what, &out.stderr);
 }
 
 /// Each refusal `lil backup reconnect` prints, and the prompts it prints, name nothing
