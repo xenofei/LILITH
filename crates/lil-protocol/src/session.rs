@@ -201,6 +201,11 @@ pub fn schema_hash() -> String {
             schemars::schema_for!(crate::backup::BackupPasswordResult),
             schemars::schema_for!(crate::backup::BackupReconnectParams),
             schemars::schema_for!(crate::backup::BackupReconnectResult),
+            // Unreleased within 1.5 (plan 6c, Appendix L "`lil backup`", "The recovery sheet").
+            schemars::schema_for!(crate::backup::BackupReconnectableParams),
+            schemars::schema_for!(crate::backup::BackupReconnectableResult),
+            schemars::schema_for!(crate::backup::BackupSheetShownParams),
+            schemars::schema_for!(crate::backup::BackupSheetShownResult),
         ];
         let all = serde_json::Value::Array(
             schemas
@@ -734,7 +739,13 @@ mod tests {
         // unreleased within 1.5 (plan 6c, Appendix L "Their confirmations"): `ConfirmFacts`
         // became an untagged choice of `TrashFacts` (`asset.trash`'s, its wire unchanged),
         // `BackupAddFacts` (with `SheetTo`) and `BackupRemoveFacts`, `122cde268010c58f` before.
-        assert_eq!(h, "d0c4046d42c1672e");
+        // Also unreleased within 1.5 (plan 6c, Appendix L "`lil backup`" and "The recovery
+        // sheet"): `BackupReconnectParams.repo_id`, and, hashed only from then though added
+        // before, `backup/reconnectable`'s `BackupReconnectableParams` and
+        // `BackupReconnectableResult` (with `ReconnectableDrive`) and `backup/sheet_shown`'s
+        // `BackupSheetShownParams` and `BackupSheetShownResult`, `d0c4046d42c1672e` before
+        // (`5500c619fc99c432` with `repo_id` alone).
+        assert_eq!(h, "3fb2c27cf38da4e6");
     }
 
     #[test] // spec: ARCH-029
