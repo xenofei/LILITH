@@ -4026,6 +4026,12 @@ const UNREMOVED_BLUE: &str = "LILITH couldn't finish undoing the add of BLUE. It
 /// Removes the record and the entry of the destination `id` while no core runs, leaving its
 /// mark and its repository.
 fn forget_record(fx: &Fx, id: &str) {
+    drop_record(fx, id);
+    fx.store.remove(&entry(id)).unwrap();
+}
+
+/// Removes the destination `id`'s record only, as an undo that removed it and stopped there.
+fn drop_record(fx: &Fx, id: &str) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -4037,7 +4043,6 @@ fn forget_record(fx: &Fx, id: &str) {
         ))
         .unwrap();
     assert!(removed);
-    fx.store.remove(&entry(id)).unwrap();
 }
 
 /// A file in the repository's `snapshots` folder, as a backup leaves one.
@@ -4172,9 +4177,11 @@ fn an_unseen_add_whose_record_stays_is_never_used() {
 }
 
 /// An add left unseen whose record the next start removes, but whose password entry it can't:
-/// nothing is shown (it has no record), and an add of another drive is refused in words that
-/// are true of it: no read failure, no drive to remove in the Backups panel, only that LILITH
-/// is finishing the undo and tries again every minute. The retry finishes it with no restart.
+/// with no record it has nothing to name, so it is shown nowhere and refuses nothing; an add
+/// of another drive goes on. An add of its own drive finishes it first, and while it can't, is
+/// refused in words true of it: no read failure, no drive to remove in the Backups panel, only
+/// that LILITH is finishing the undo and tries again every minute. Its folders stay meanwhile.
+/// The retry finishes it with no restart, and the drive is then added.
 #[test] // spec: OPS-050
 fn an_unseen_add_whose_entry_stays_is_finished_by_the_retry() {
     let mut fx = Fx::new();
@@ -4183,33 +4190,242 @@ fn an_unseen_add_whose_entry_stays_is_finished_by_the_retry() {
     fx.left_retry = Some(Duration::from_millis(300));
     fx.start();
     let mut app = fx.app();
-    wait_until("the entry's removal has failed", || {
-        add_refused(&mut app, GUID2) == REMNANTS
-    });
-    assert!(!REMNANTS.contains("couldn't read") && !REMNANTS.contains("Backups panel"));
-    assert!(
+    wait_until("its record is removed", || {
         lil_core::backup::records::load(&fx.env.env)
             .unwrap()
-            .is_empty(),
-        "its record is gone"
-    );
+            .is_empty()
+    });
     assert!(fx.store.get(&entry(&id)).unwrap().is_some());
+    assert!(checking(&mut app).is_empty());
     let listed = app.tool("backup.destinations", json!({}), None);
     assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
-    fx.store.refuse_remove.store(false, Ordering::SeqCst);
-    wait_until("the retry finishes the undo", || undone(&fx));
-    assert!(fx.store.get(&entry(&id)).unwrap().is_none());
-    let asked = app.tool(
+    assert_eq!(add_state_read(&mut app, &id), ("undone".to_string(), None));
+    let other = app.tool(
         "backup.destination_add",
         json!({"kind": "drive", "volume_guid": GUID2}),
         Some(&next_key()),
     );
-    assert_eq!(asked["status"], "pending_confirmation", "{asked}");
+    assert_eq!(other["status"], "pending_confirmation", "{other}");
+    let same = json!({"kind": "drive", "volume_guid": GUID});
+    let refused = add_approved(&mut app, &same, &next_key());
+    assert_eq!(refused["error"]["code"], "backup.busy", "{refused}");
+    assert_eq!(refused["error"]["message"], REMNANTS, "{refused}");
+    assert_owner_words("the add's refusal", REMNANTS);
+    assert!(!REMNANTS.contains("couldn't read") && !REMNANTS.contains("Backups panel"));
+    assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
+    fx.store.refuse_remove.store(false, Ordering::SeqCst);
+    wait_until("the retry finishes the undo", || undone(&fx));
+    assert!(fx.store.get(&entry(&id)).unwrap().is_none());
+    let (added, _) = approved(&mut app, "backup.destination_add", same);
+    assert_eq!(added["status"], "ok", "{added}");
     drop(app);
     fx.stop();
 }
 
-/// An undo whose record is gone, but whose password entry or folders couldn't be removed.
+/// An add left unseen whose record is gone (here never saved), its drive unplugged at the next
+/// start: with no record it has nothing to name, so it refuses nothing and no "Backup drive"
+/// stands for it anywhere; its password's entry goes at once, and only its folders wait for the
+/// drive. Once the drive is back, an add of it removes them first (the retries, set an hour off
+/// here, haven't), so no folder of the earlier add is left beside the new destination's.
+#[test] // spec: OPS-050
+fn a_recordless_mark_whose_drive_is_away_blocks_nothing() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    drop_record(&fx, &id);
+    fx.drive.mounted.store(false, Ordering::SeqCst);
+    fx.left_retry = Some(Duration::from_secs(3600));
+    fx.away_poll = Some(Duration::from_secs(3600));
+    fx.start();
+    let mut app = fx.app();
+    wait_until("its entry is removed, the drive away", || {
+        fx.store.get(&entry(&id)).unwrap().is_none()
+    });
+    assert!(checking(&mut app).is_empty());
+    assert_eq!(add_state_read(&mut app, &id), ("undone".to_string(), None));
+    let other = app.tool(
+        "backup.destination_add",
+        json!({"kind": "drive", "volume_guid": GUID2}),
+        Some(&next_key()),
+    );
+    assert_eq!(other["status"], "pending_confirmation", "{other}");
+    for (name, args) in [
+        ("backup.run", json!({})),
+        ("backup.run", json!({"destination": id})),
+        ("backup.list", json!({"destination": id})),
+    ] {
+        let read = app.tool(name, args, Some(&next_key()));
+        assert!(!read.to_string().contains("Backup drive"), "{name}: {read}");
+    }
+    assert_eq!(unseen_marks(&fx.env), std::slice::from_ref(&id));
+    fx.drive.mounted.store(true, Ordering::SeqCst);
+    assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
+    let (added, _) = approved(
+        &mut app,
+        "backup.destination_add",
+        json!({"kind": "drive", "volume_guid": GUID}),
+    );
+    assert_eq!(added["status"], "ok", "{added}");
+    assert!(
+        !unseen_marks(&fx.env).contains(&id),
+        "the earlier mark is gone"
+    );
+    let saved = lil_core::backup::records::load(&fx.env.env).unwrap();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert_ne!(saved[0].id, id);
+    drop(app);
+    fx.stop();
+}
+
+/// A new drive left unseen while `suite.toml` can't be read: whether it has a record isn't
+/// known, so an add is refused in words that name no drive and point at nothing to remove,
+/// only that LILITH couldn't read its list of backup drives and tries again every minute. Its
+/// add reads `undoing` with the reason `unreadable` till the retry decides it, which it does
+/// once the list can be read, with no restart; till then, readable again, it keeps those words.
+#[test] // spec: OPS-050
+fn a_left_drive_whose_list_cant_be_read_names_no_drive() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    // Its backup part damaged (`backup` not a table), the rest (the workspaces) as it was.
+    let toml = fx.env.env.suite_toml();
+    let kept = std::fs::read_to_string(&toml).unwrap();
+    let mut damaged = String::from("backup = \"damaged\"\n");
+    let mut in_backup = false;
+    for line in kept.lines() {
+        if line.starts_with('[') {
+            in_backup = line.starts_with("[backup");
+        }
+        if !in_backup {
+            damaged.push_str(line);
+            damaged.push('\n');
+        }
+    }
+    write_file(&toml, damaged.as_bytes());
+    let hold = Arc::new(AtomicBool::new(false));
+    {
+        let hold = hold.clone();
+        fx.fp.on(
+            "backup.before_left_retry",
+            Box::new(move || {
+                while hold.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(())
+            }),
+        );
+    }
+    fx.left_retry = Some(Duration::from_millis(300));
+    fx.away_poll = Some(Duration::from_millis(100));
+    fx.start();
+    let mut app = fx.app();
+    wait_until("the list can't be read", || {
+        add_refused(&mut app, GUID2) == LEFT_UNREADABLE
+    });
+    assert!(!LEFT_UNREADABLE.contains("Backup drive") && !LEFT_UNREADABLE.contains("remove"));
+    hold.store(true, Ordering::SeqCst);
+    write_file(&toml, kept.as_bytes());
+    // Readable again, the retry held: its words are still the list's, never a read failure of
+    // the drive's backups.
+    assert_eq!(add_refused(&mut app, GUID2), LEFT_UNREADABLE);
+    assert_eq!(
+        add_state_read(&mut app, &id),
+        ("undoing".to_string(), Some("unreadable".to_string()))
+    );
+    hold.store(false, Ordering::SeqCst);
+    wait_until("the retry undoes it", || undone(&fx));
+    drop(app);
+    fx.stop();
+}
+
+/// A left drive whose list of destinations couldn't be read.
+const LEFT_UNREADABLE: &str =
+    "LILITH couldn't read its list of backup drives. It tries again every minute.";
+
+/// A live undo whose record is removed but whose password entry can't be: its mark stays, so
+/// no entry is left with nothing to finish it; it reads `undone` and refuses no other add, and
+/// the retry removes the entry with no restart.
+#[test] // spec: OPS-050
+fn a_live_undo_whose_entry_stays_keeps_its_mark_till_the_retry() {
+    let mut fx = Fx::new();
+    fx.stop();
+    fx.sheet_ack_within = Some(Duration::from_millis(500));
+    fx.left_retry = Some(Duration::from_millis(300));
+    fx.away_poll = Some(Duration::from_millis(100));
+    fx.start();
+    let mut app = fx.app();
+    fx.store.refuse_remove.store(true, Ordering::SeqCst);
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let added = add_approved(&mut app, &args, &next_key());
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    let id = added["structured"]["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_until("the undo removes its record", || {
+        lil_core::backup::records::load(&fx.env.env)
+            .unwrap()
+            .is_empty()
+            && add_state_read(&mut app, &id) == ("undone".to_string(), None)
+    });
+    assert!(fx.store.get(&entry(&id)).unwrap().is_some());
+    assert_eq!(
+        unseen_marks(&fx.env),
+        std::slice::from_ref(&id),
+        "still marked"
+    );
+    let other = app.tool(
+        "backup.destination_add",
+        json!({"kind": "drive", "volume_guid": GUID2}),
+        Some(&next_key()),
+    );
+    assert_eq!(other["status"], "pending_confirmation", "{other}");
+    fx.store.refuse_remove.store(false, Ordering::SeqCst);
+    wait_until("the retry removes the entry", || {
+        fx.store.get(&entry(&id)).unwrap().is_none() && undone(&fx)
+    });
+    assert_eq!(add_state_read(&mut app, &id), ("undone".to_string(), None));
+    drop(app);
+    fx.stop();
+}
+
+/// A live undo whose record stays, which the retry then keeps (its repository holds a backup
+/// by then): the add stands, and its state reads `stood`, not its live undo's `undone`.
+#[test] // spec: OPS-050
+fn a_live_undo_the_retry_keeps_reads_stood() {
+    let mut fx = Fx::new();
+    fx.stop();
+    fx.sheet_ack_within = Some(Duration::from_millis(500));
+    fx.left_retry = Some(Duration::from_millis(300));
+    fx.away_poll = Some(Duration::from_millis(100));
+    fx.start();
+    let mut app = fx.app();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let added = add_approved(&mut app, &args, &next_key());
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    let id = added["structured"]["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fx.toml_fails.store(true, Ordering::SeqCst);
+    let other = json!({"kind": "drive", "volume_guid": GUID2});
+    wait_until("the failed undo leaves the drive", || {
+        let asked = app.tool("backup.destination_add", other.clone(), Some(&next_key()));
+        asked["error"]["message"] == UNREMOVED_BLUE
+    });
+    assert_eq!(add_state_read(&mut app, &id), ("undoing".to_string(), None));
+    put_snapshot_file(&fx.drive);
+    fx.toml_fails.store(false, Ordering::SeqCst);
+    wait_until("the retry keeps it", || {
+        add_state_read(&mut app, &id) == ("stood".to_string(), None)
+    });
+    assert_eq!(
+        lil_core::backup::records::load(&fx.env.env).unwrap()[0].id,
+        id
+    );
+    drop(app);
+    fx.stop();
+}
+
+/// An add of a drive whose earlier, undone add left folders that can't be removed first.
 const REMNANTS: &str = "LILITH is still finishing undoing an earlier add of a backup drive. It \
                         tries again every minute, so try again in a minute or two.";
 
@@ -5212,6 +5428,31 @@ fn every_6c_message_builder_has_appendix_ds_words() {
             assert!(literals(&own).is_empty(), "{}: words to check", b.name);
             continue;
         }
+        // Its own words too, not only its sources': each is a message of one of its codes (a
+        // code whose row quotes none can't be compared, as below).
+        for m in literals(&own)
+            .iter()
+            .filter(|m| lil_testkit::owner_words::is_words(m))
+        {
+            compared += 1;
+            assert!(
+                b.messages.iter().any(|(code, _)| {
+                    let quoted = appendix_d_messages(code);
+                    quoted.is_empty()
+                        || quoted.iter().any(|q| placeheld(q) == placeheld(m))
+                        || appendix_d_row(code).contains("Appendix L")
+                            && spec_l
+                                .split('"')
+                                .skip(1)
+                                .step_by(2)
+                                .any(|q| placeheld(q) == placeheld(m))
+                }),
+                "{}: its own words {m:?} aren't a message Appendix D (or, where it defers, \
+                 Appendix L) gives for {:?}",
+                b.name,
+                b.messages.iter().map(|(c, _)| *c).collect::<Vec<_>>()
+            );
+        }
         for (code, sources) in b.messages {
             let mut messages = Vec::new();
             for s in *sources {
@@ -5907,6 +6148,20 @@ fn every_6c_job_kind_phase_and_error_has_owner_words() {
                 }
                 let failure = &text[at..end];
                 let (fns, consts) = called(failure);
+                // Every 6c function the failure calls, whatever gives its code: one with more
+                // than one literal builds messages, and is listed so they are checked
+                // ([`every_6c_message_builder_has_appendix_ds_words`]).
+                for f in &fns {
+                    let Some(body) = fn_body(&six_c, f) else {
+                        continue;
+                    };
+                    let count = literals(&body).len();
+                    assert!(
+                        count < 2 || MESSAGE_BUILDERS.iter().any(|b| b.name == f.as_str()),
+                        "{file}: {f} has {count} literals; list it in MESSAGE_BUILDERS so they \
+                         are checked"
+                    );
+                }
                 for name in consts
                     .iter()
                     .filter(|c| failure.contains(&format!("codes::{c}")))
@@ -5926,15 +6181,9 @@ fn every_6c_job_kind_phase_and_error_has_owner_words() {
                         let Some(body) = fn_body(&six_c, f) else {
                             continue;
                         };
-                        match literals(&body).as_slice() {
-                            [] => {}
-                            [one] => messages.push(one.clone()),
-                            more => assert!(
-                                MESSAGE_BUILDERS.iter().any(|b| b.name == f.as_str()),
-                                "{file}: {f} has {} literals; list it in MESSAGE_BUILDERS so \
-                                 they are checked",
-                                more.len()
-                            ),
+                        // More than one: a listed builder, checked on its own (above).
+                        if let [one] = literals(&body).as_slice() {
+                            messages.push(one.clone());
                         }
                     }
                     assert!(!messages.is_empty(), "{file}: no message read at {failure}");
@@ -7222,6 +7471,67 @@ fn an_mcp_callers_status_has_the_plain_line_and_no_detail() {
         .unwrap();
     assert_eq!(run["message"], line, "{run:?}");
     assert!(!run.contains_key("detail"), "{run:?}");
+    drop(agent);
+    drop(app);
+    fx.stop();
+}
+
+/// A failed backup job's error reaches a caller that may not see paths as its plain line, with
+/// no detail and no " Details below.", wherever jobs are read: `job.wait`, `jobs.list`, and the
+/// `jobs` and `job:<id>` events (replayed from the start here). The app's `job.wait` has both.
+#[test] // spec: OPS-076, APP-134
+fn an_mcp_callers_jobs_have_the_plain_line_and_no_detail() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    add_drive(&mut app);
+    fx.drive
+        .script(&[row(&["backup"], &[restic_failure("it broke")], 1)]);
+    let job = run_backup(&mut app);
+    let line = "The backup tool couldn't finish its work on BLUE.";
+    assert_eq!(job["status"], "failed", "{job}");
+    assert_eq!(
+        job["error"]["message"],
+        format!("{line} Details below."),
+        "{job}"
+    );
+    assert_eq!(job["error"]["detail"]["text"], "it broke", "{job}");
+    let id = job["job_id"].as_str().unwrap().to_string();
+
+    let mut agent = RawPipe::connect(&fx.env);
+    let hello =
+        agent.hello(json!({"workspace": fx.env.workspace_id(&fx.ws), "caller_kind": "mcp"}));
+    assert_eq!(hello["result"]["caller_kind"], "mcp", "{hello}");
+    let plain = |job: &Value, what: &str| {
+        assert_eq!(job["job_id"], id.as_str(), "{what}: {job}");
+        assert_eq!(job["error"]["message"], line, "{what}: {job}");
+        assert!(job["error"].get("detail").is_none(), "{what}: {job}");
+    };
+    let waited = agent.tool_ok("job.wait", json!({"job_id": id, "timeout_s": 5}), None);
+    plain(&waited["job"], "job.wait");
+    let listed = agent.tool_ok("jobs.list", json!({"ids": [id]}), None);
+    plain(&listed["jobs"][0], "jobs.list");
+    let topic = format!("job:{id}");
+    let subscribed = agent.call(
+        "lil/subscribe",
+        json!({"topics": ["jobs", topic], "since_seq": {"jobs": 0, topic.clone(): 0}}),
+    );
+    assert!(subscribed.get("result").is_some(), "{subscribed}");
+    let (mut on_jobs, mut on_job) = (false, false);
+    while !(on_jobs && on_job) {
+        let event = agent
+            .next_event(Duration::from_secs(10))
+            .unwrap_or_else(|| panic!("the failed job's events (jobs {on_jobs}, job {on_job})"));
+        let job = &event["data"]["job"];
+        if job["job_id"] != id.as_str() || job["status"] != "failed" {
+            continue;
+        }
+        plain(job, &format!("the {} event", event["topic"]));
+        if event["topic"] == "jobs" {
+            on_jobs = true;
+        } else {
+            on_job = true;
+        }
+    }
     drop(agent);
     drop(app);
     fx.stop();

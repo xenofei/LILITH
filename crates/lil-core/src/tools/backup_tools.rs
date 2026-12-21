@@ -568,17 +568,25 @@ enum Left {
     Checking,
     /// Its drive wasn't connected: decided once it is.
     Away,
-    /// Its drive is here, but its backups (or the destinations) couldn't be read: decided
-    /// again every [`Setup::left_retry`].
+    /// Its drive is here, but its backups couldn't be read: decided again every
+    /// [`Setup::left_retry`].
     Failed,
+    /// The list of destinations (`suite.toml`) couldn't be read, so whether it has a record
+    /// isn't known: decided again every [`Setup::left_retry`], in words that name no drive.
+    Unreadable,
     /// Its undo couldn't remove its record (at a start's pass or a retry, or in a live undo,
     /// [`Backups::undo_add`]): decided again every [`Setup::left_retry`], in its own words.
     Unremoved,
     /// Its record is gone (removed by its undo, or never saved), but its password entry or its
-    /// folders on the drive couldn't be removed: finished by the retry every
-    /// [`Setup::left_retry`], in words that name no drive (it has no record, so no label and no
-    /// row in the Backups panel).
+    /// folders on its connected drive couldn't be removed: finished by the retry every
+    /// [`Setup::left_retry`]. With no record it has no label and no row in the Backups panel:
+    /// it never refuses a call ([`Backups::still_checking`]), only an add of its own drive
+    /// finishes it first ([`Backups::clear_remnants`]).
     Remnants,
+    /// As [`Left::Remnants`], its entry removed, but its drive isn't connected: its folders are
+    /// removed once it is (looked at every [`Setup::away_poll`]), or at the retry every
+    /// [`Setup::left_retry`].
+    RemnantsAway,
     /// Its add's idempotency key, which this core releases at once ([`Release`]), couldn't be
     /// released (its database couldn't be written): it stays as it is, unchecked, till the key
     /// is released, tried again every [`Setup::left_retry`].
@@ -678,9 +686,10 @@ fn still_checking_message(label: &str, left: Left, adding: bool) -> String {
             "LILITH couldn't finish undoing the add of {label}. It tries again every minute, or \
              you can remove {label} in the Backups panel."
         ),
-        Left::Remnants => "LILITH is still finishing undoing an earlier add of a backup drive. It \
-                           tries again every minute, so try again in a minute or two."
-            .to_string(),
+        // Never a refusal of [`Backups::still_checking`] (no record): only an add of the drive
+        // they are on gets them, when they can't be finished first.
+        Left::Remnants | Left::RemnantsAway => REMNANTS.to_string(),
+        Left::Unreadable => LEFT_UNREADABLE.to_string(),
         Left::Held => format!(
             "LILITH is still checking the backup drive {label}. It tries again every minute, or \
              you can remove {label} in the Backups panel."
@@ -693,6 +702,17 @@ fn still_checking_message(label: &str, left: Left, adding: bool) -> String {
 fn drive_here(drive: Option<&drive::DriveRecord>, volumes: &[Volume]) -> bool {
     drive.is_some_and(|d| matches!(drive::find(d, volumes), Found::Here(_)))
 }
+
+/// `backup.destination_add`'s refusal when the drive it adds still holds folders of an earlier
+/// add undone there ([`Left::Remnants`]) that can't be removed first, or whose removal waits
+/// for its add's key ([`Backups::clear_remnants`]; Appendix L "The recovery sheet").
+const REMNANTS: &str = "LILITH is still finishing undoing an earlier add of a backup drive. It \
+                        tries again every minute, so try again in a minute or two.";
+
+/// The refusal for a new drive a stopped core left marked while the list of destinations
+/// can't be read ([`Left::Unreadable`]; Appendix L "The recovery sheet").
+const LEFT_UNREADABLE: &str =
+    "LILITH couldn't read its list of backup drives. It tries again every minute.";
 
 /// `backup.destination_add`'s refusal when this start couldn't read which new drives a stopped
 /// core left marked (Appendix L "The recovery sheet").
@@ -2055,6 +2075,7 @@ impl Backups {
             },
         };
         let taken = self.all_records(trace)?;
+        self.clear_remnants(&plan.volume, &taken, trace).await?;
         let id = records::new_id(&taken);
         // An existing `LILITH-Backups` folder is left as it is, even when empty.
         let existed = {
@@ -2466,9 +2487,9 @@ impl Backups {
     /// hasn't kept or undone yet, or one hidden for an undo that couldn't finish; any other
     /// record is `stood`. Which drives are hidden is read before the records, so a record the
     /// pass keeps or undoes in between is never read as `stood` while it was hidden. A left
-    /// drive the pass found away carries `drive_away`, and one whose backups it couldn't read,
-    /// or whose undo failed, `unreadable`. An id that isn't a destination id is
-    /// `params.invalid`.
+    /// drive the pass found away carries `drive_away`, and one whose backups, or the list of
+    /// destinations, it couldn't read, `unreadable`. A live undo the retry keeps reads `stood`
+    /// ([`Backups::decided`]). An id that isn't a destination id is `params.invalid`.
     pub async fn add_state(
         &self,
         destination: &str,
@@ -2542,12 +2563,14 @@ impl Backups {
                 let here = blocking(move || drive_here(drive.as_ref(), &volumes)).await;
                 (!here).then_some(AddStateReason::DriveAway)
             }
-            Some((_, Left::Failed)) => Some(AddStateReason::Unreadable),
+            Some((_, Left::Failed | Left::Unreadable)) => Some(AddStateReason::Unreadable),
             // Decided (undone), only its record's removal failed: no reason a waiting sheet
-            // could act on.
-            Some((_, Left::Checking | Left::Held | Left::Unremoved | Left::Remnants)) | None => {
-                None
-            }
+            // could act on. (One with no record is `undone`, above.)
+            Some((
+                _,
+                Left::Checking | Left::Held | Left::Unremoved | Left::Remnants | Left::RemnantsAway,
+            ))
+            | None => None,
         };
         Ok(BackupAddStateResult {
             state: AddState::Undoing,
@@ -2575,7 +2598,9 @@ impl Backups {
     /// released before. Else its mark stays, recorded as removed, so a later start (a suite
     /// key) or its workspace's next open releases the key and drops the mark without touching
     /// the drive, and till then a retry with the key is refused ([`Backups::refuse_replay`]),
-    /// never answered with the add's stored `ok`.
+    /// never answered with the add's stored `ok`. An entry that can't be removed leaves the add
+    /// as a start's undo with no record is left ([`Left::Remnants`]): its mark stays, and the
+    /// left drives' retry removes the entry, with no restart.
     async fn undo_add(&self, undo: &AddUndo, released: bool) -> bool {
         let id = undo.id.as_str();
         if !undo.open.begin_undo() {
@@ -2604,12 +2629,27 @@ impl Backups {
             }
             return false;
         }
-        if let Err(e) = self.shared.secrets.remove(&entry(id)) {
-            tracing::error!(destination = %id, error = %e.0, "an undone add's password entry couldn't be removed");
-        }
+        let entry_stays = match self.shared.secrets.remove(&entry(id)) {
+            Ok(_) => false,
+            Err(e) => {
+                tracing::error!(destination = %id, error = %e.0, "an undone add's password entry couldn't be removed; the left drives' retry removes it");
+                true
+            }
+        };
         self.undo(&undo.root, Some(&undo.repo_id), id, undo.existed)
             .await;
-        if released {
+        if entry_stays {
+            if !released {
+                self.keep_key_refused(undo);
+            }
+            let mut left = self
+                .unseen_left
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !left.iter().any(|(l, _)| l == id) {
+                left.push((id.to_string(), Left::Remnants));
+            }
+        } else if released {
             self.forget_unseen(id).await;
         } else {
             self.keep_key_refused(undo);
@@ -2910,10 +2950,9 @@ impl Backups {
     /// is pending is decided without it. With no away one, and none due, it reads nothing.
     async fn decide_left(&self, hub: &WorkspaceHub, due: bool) {
         let left = self.left();
-        if !left
-            .iter()
-            .any(|(_, l)| *l == Left::Away || (due && *l != Left::Checking))
-        {
+        if !left.iter().any(|(_, l)| {
+            matches!(l, Left::Away | Left::RemnantsAway) || (due && *l != Left::Checking)
+        }) {
             return;
         }
         let volumes = self.volumes().await;
@@ -2949,7 +2988,15 @@ impl Backups {
             Some((_, Left::Away)) => volumes
                 .iter()
                 .any(|v| v.guid.eq_ignore_ascii_case(&mark.volume_guid)),
-            Some((_, Left::Failed | Left::Unremoved | Left::Remnants | Left::Held)) => due,
+            Some((_, Left::RemnantsAway)) => {
+                due || volumes
+                    .iter()
+                    .any(|v| v.guid.eq_ignore_ascii_case(&mark.volume_guid))
+            }
+            Some((
+                _,
+                Left::Failed | Left::Unreadable | Left::Unremoved | Left::Remnants | Left::Held,
+            )) => due,
             Some((_, Left::Checking)) | None => false,
         };
         let wanted: Vec<String> = marks
@@ -3006,11 +3053,14 @@ impl Backups {
     }
 
     /// One new drive a stopped core left marked ([`Backups::undo_unseen`]). Kept (`Ok(false)`)
-    /// when another destination names its repository, or when its repository holds a backup
-    /// ([`Backups::holds_a_backup`]). Else, its drive here, undone (`Ok(true)`): its record if it
-    /// is still the add's (the same repository), then its password's entry, then the folders it
-    /// made. Left marked (`Err`, with why) when its drive is away, its backups can't be read or
-    /// a step fails. Its log lines name the destination only.
+    /// when another destination names its repository, or when, with its record, its repository
+    /// holds a backup ([`Backups::holds_a_backup`]). Else undone (`Ok(true)`): its record (its
+    /// drive here) if it is still the add's (the same repository), then its password's entry,
+    /// then, its drive here, the folders it made, unless they hold a backup. With no record
+    /// (removed by its undo, or never saved) nothing waits for its drive but its folders: its
+    /// entry is removed at once, connected or not. Left marked (`Err`, with why) when its drive
+    /// is away, the destinations or its backups can't be read or a step fails. Its log lines
+    /// name the destination only.
     async fn undo_left(&self, mark: &records::Unseen, volumes: &[Volume]) -> Result<bool, Left> {
         let id = mark.id.as_str();
         let Ok(saved) = records::load(&self.env) else {
@@ -3018,7 +3068,7 @@ impl Backups {
                 destination = id,
                 "an add whose sheet nobody saw can't be undone till the destinations can be read"
             );
-            return Err(Left::Failed);
+            return Err(Left::Unreadable);
         };
         if saved
             .iter()
@@ -3030,47 +3080,53 @@ impl Backups {
             );
             return Ok(false);
         }
-        let Some(volume) = volumes
-            .iter()
-            .find(|v| v.guid.eq_ignore_ascii_case(&mark.volume_guid))
-        else {
-            tracing::warn!(
-                destination = id,
-                "a new backup drive whose sheet nobody saw isn't here; it is checked once it is connected"
-            );
-            return Err(Left::Away);
+        let here = |volumes: &[Volume]| {
+            volumes
+                .iter()
+                .find(|v| v.guid.eq_ignore_ascii_case(&mark.volume_guid))
+                .cloned()
         };
-        match self.holds_a_backup(mark, &volume.root).await {
-            None => {
-                tracing::warn!(
-                    destination = id,
-                    "a new backup drive's backups can't be read; it stays as it is, and is checked again soon"
-                );
-                return Err(Left::Failed);
-            }
-            Some(true) => {
-                tracing::warn!(
-                    destination = id,
-                    "a new backup drive whose sheet wasn't known to be seen holds a backup: it is kept"
-                );
-                return Ok(false);
-            }
-            Some(false) => {}
-        }
         // A record of another repository took the id since: neither it nor its entry is the
         // add's. No record: the core stopped before it saved one, or it was removed.
+        let had_record = saved.iter().any(|r| r.id == mark.id);
         let ours = match saved.iter().find(|r| r.id == mark.id) {
-            Some(record) if record.repo_id != mark.repo_id => false,
-            Some(_) => {
-                if records::remove(&self.env, id, &self.fp).await.is_err() {
+            Some(record) => {
+                let Some(volume) = here(volumes) else {
+                    tracing::warn!(
+                        destination = id,
+                        "a new backup drive whose sheet nobody saw isn't here; it is checked once it is connected"
+                    );
+                    return Err(Left::Away);
+                };
+                match self.holds_a_backup(mark, &volume.root).await {
+                    None => {
+                        tracing::warn!(
+                            destination = id,
+                            "a new backup drive's backups can't be read; it stays as it is, and is checked again soon"
+                        );
+                        return Err(Left::Failed);
+                    }
+                    Some(true) => {
+                        tracing::warn!(
+                            destination = id,
+                            "a new backup drive whose sheet wasn't known to be seen holds a backup: it is kept"
+                        );
+                        return Ok(false);
+                    }
+                    Some(false) => {}
+                }
+                if record.repo_id != mark.repo_id {
+                    false
+                } else if records::remove(&self.env, id, &self.fp).await.is_err() {
                     // Its entry stays with it.
                     tracing::error!(
                         destination = id,
                         "an add whose sheet nobody saw keeps its record till it is checked again"
                     );
                     return Err(Left::Unremoved);
+                } else {
+                    true
                 }
-                true
             }
             None => true,
         };
@@ -3080,6 +3136,37 @@ impl Backups {
                 "an undone add's password entry can't be removed; it is tried again soon"
             );
             return Err(Left::Remnants);
+        }
+        let Some(volume) = here(volumes) else {
+            tracing::info!(
+                destination = id,
+                "an undone add's folders are removed once its drive is connected"
+            );
+            return Err(Left::RemnantsAway);
+        };
+        // With no record (and now no entry) a backup in its repository is left as it is: the
+        // folder answers ([`Backups::holds_a_backup`]). With one, that was checked above.
+        let holds = if had_record {
+            Some(false)
+        } else {
+            self.holds_a_backup(mark, &volume.root).await
+        };
+        match holds {
+            None => {
+                tracing::warn!(
+                    destination = id,
+                    "an undone add's folders can't be read; they are tried again soon"
+                );
+                return Err(Left::Remnants);
+            }
+            Some(true) => {
+                tracing::warn!(
+                    destination = id,
+                    "an undone add's repository holds a backup: its folders are left as they are"
+                );
+                return Ok(true);
+            }
+            Some(false) => {}
         }
         let (root, owned, repo_id) = (volume.root.clone(), mark.id.clone(), mark.repo_id.clone());
         let existed = mark.existed;
@@ -3097,7 +3184,8 @@ impl Backups {
     /// goes, a key still pending with it (the add stood, so its stored `ok` is its answer);
     /// undone, its mark goes once its add's key is released, else it stays, flagged as done
     /// with, for the workspace's open that releases the key ([`records::drive_undone`]). Either
-    /// way it is unhidden and announced.
+    /// way it is unhidden and announced. A live undo's settled sheet ([`Backups::add_state`])
+    /// says it stood once it is kept.
     async fn decided(&self, id: &str, undone: bool) {
         if undone {
             if let Err(e) = records::drive_undone(self.states.suite(), id).await {
@@ -3105,7 +3193,16 @@ impl Backups {
             }
             self.unhide(id);
         } else {
-            // Kept: its stored `ok` is right again, so a retry with its key gets it.
+            // Kept: the add stands, whatever its live undo settled.
+            if let Some(sheet) = self
+                .settled_sheets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(id)
+            {
+                sheet.stood = true;
+            }
+            // Its stored `ok` is right again, so a retry with its key gets it.
             self.held_keys
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -3681,29 +3778,43 @@ impl Backups {
     /// ([`Backups::away_here`], at most [`Setup::away_poll`] ago) is said to be checked, as it
     /// is at that retry, never to be connected. Nothing here reads the volumes.
     fn still_checking(&self, id: Option<&str>, adding: bool, trace_id: &str) -> Option<ErrorBody> {
-        let (id, left) = self
+        let (left, label) = self
             .left()
             .into_iter()
-            .find(|(l, _)| id.is_none_or(|id| id == l))?;
-        let here = self
-            .away_here
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&id);
-        let left = if left == Left::Away && here {
-            Left::Checking
-        } else {
-            left
-        };
-        let label = records::find(&self.env, &id)
-            .ok()
-            .flatten()
-            .map_or_else(|| DEFAULT_LABEL.to_string(), |r| r.label);
+            .filter(|(l, _)| id.is_none_or(|id| id == l))
+            .find_map(|(id, left)| match left {
+                // No record: nothing to name or remove, and nothing refused for it.
+                Left::Remnants | Left::RemnantsAway => None,
+                Left::Unreadable => Some((left, String::new())),
+                _ => match records::find(&self.env, &id) {
+                    Ok(Some(record)) => Some((self.seen_away(&id, left), record.label)),
+                    Ok(None) => None,
+                    // Not checked yet: its words name no label it can't read.
+                    Err(_) if left == Left::Checking => Some((left, DEFAULT_LABEL.to_string())),
+                    Err(_) => Some((Left::Unreadable, String::new())),
+                },
+            })?;
         Some(ErrorBody::new(
             &codes::BACKUP_DESTINATION_MISSING,
             still_checking_message(&label, left, adding),
             trace_id,
         ))
+    }
+
+    /// `left` as [`Backups::still_checking`] words it: one found away whose drive was connected
+    /// at the retries' last look is being checked.
+    fn seen_away(&self, id: &str, left: Left) -> Left {
+        let here = self
+            .away_here
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|h| h == id);
+        if left == Left::Away && here {
+            Left::Checking
+        } else {
+            left
+        }
     }
 
     /// Releases the idempotency key of the add `mark` names, where this core can do it at once:
@@ -3978,6 +4089,56 @@ impl Backups {
             marker: id.to_string(),
             path: records::repository_path(&repo_id),
         })
+    }
+
+    /// Before an add writes on the drive `volume`, under the destinations' lock: each new drive
+    /// a stopped core (or a live undo) left marked on that drive whose record is gone (none in
+    /// `saved`) is finished first ([`Backups::undo_left`]), so no folder of the earlier add is
+    /// still there beside the new destination's. One that can't be finished, or whose add's key
+    /// isn't released yet ([`Left::Held`]: its drive is left as it is till then), refuses the
+    /// add with [`REMNANTS`]; so do marks that can't be read while any left drive has no
+    /// record. The left drives' retry finishes them meanwhile.
+    async fn clear_remnants(
+        &self,
+        volume: &Volume,
+        saved: &[Record],
+        trace_id: &str,
+    ) -> Result<(), ErrorBody> {
+        let refused = || ErrorBody::new(&codes::BACKUP_BUSY, REMNANTS, trace_id);
+        let recordless: Vec<(String, Left)> = self
+            .left()
+            .into_iter()
+            .filter(|(id, _)| !saved.iter().any(|r| r.id == *id))
+            .collect();
+        if recordless.is_empty() {
+            return Ok(());
+        }
+        let Ok(marks) = records::unseen(self.states.suite()).await else {
+            tracing::warn!("the new backup drives left checking can't be read; the add is refused");
+            return Err(refused());
+        };
+        let volumes = [volume.clone()];
+        for mark in marks.iter().filter(|m| {
+            !m.removed
+                && m.volume_guid.eq_ignore_ascii_case(&volume.guid)
+                && recordless.iter().any(|(id, _)| *id == m.id)
+        }) {
+            let id = mark.id.as_str();
+            if recordless
+                .iter()
+                .any(|(l, left)| l == id && *left == Left::Held)
+            {
+                return Err(refused());
+            }
+            match self.undo_left(mark, &volumes).await {
+                Ok(undone) => self.decided(id, undone).await,
+                Err(left) => {
+                    self.set_left(id, left);
+                    return Err(refused());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Removes what an add made under `root`: its temp folder, the repository folder `repo_id`
