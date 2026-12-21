@@ -374,7 +374,7 @@ TestCase {
         compare(noteOf(shell).outcomeText, "Version 1.0.0, read-only.")
     }
 
-    // PDF-R23 (T30-late-readback): a restore from the note whose connection was lost says the
+    // PDF-R23: a restore from the note whose connection was lost says the
     // asset may or may not be back. The same core may still be at it: the line stays. Once the core
     // has restarted (the restore ended with it), the note's link is opened again, which shows what
     // it came to: still in the trash, or back.

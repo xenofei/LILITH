@@ -139,7 +139,7 @@ pub const EVENTS: &[EventKind] = &[
         &["version", "restored_from"],
         "CORE-177",
     ),
-    // A restore as new version that failed (T30-restore-failed): the version asked for and the
+    // A restore as new version that failed: the version asked for and the
     // error's code only.
     since(
         3,

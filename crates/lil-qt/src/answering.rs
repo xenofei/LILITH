@@ -577,7 +577,7 @@ mod tests {
         );
     }
 
-    /// PDF-R22, T25-long-check: running a diagnostics check is a long call, by `check_run` or by
+    /// PDF-R22: running a diagnostics check is a long call, by `check_run` or by
     /// `diagnostics.fix` with `run_check_again`; every other fix is quick and keeps the age.
     #[test] // spec: APP-034, PDF-R22
     fn a_check_run_is_long_and_a_quick_fix_is_aged() {
