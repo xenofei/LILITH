@@ -829,6 +829,7 @@ impl Inner {
         // tool's work ([`CallHold`]).
         let unsettled = Unsettled {
             hold: hold.clone(),
+            fp: self.hub.failpoints().clone(),
             row: db
                 .clone()
                 .zip(key.clone())
@@ -1668,6 +1669,7 @@ impl KeyRelease {
 /// unsettled after the tool held something, it releases the call's idempotency row.
 struct Unsettled {
     hold: CallHold,
+    fp: Arc<crate::store::failpoints::FailPoints>,
     row: Option<(DbHandle, String, String)>,
 }
 
@@ -1691,11 +1693,23 @@ impl Drop for Unsettled {
             key,
             "a call ended before its tool's finished hook; its idempotency row is released"
         );
-        // The row first, then what the tool held (whose drop undoes its work): a retry that
+        // What the tool held is told first that it is being undone (a replay of the stored
+        // answer meanwhile is the tool's to refuse, [`ToolMeta::replay`](super::ToolMeta)).
+        // Then the row, then what the tool held (whose drop undoes its work): a retry that
         // finds the work undone also finds its key free.
+        self.hold.end_unsettled();
         let held = self.hold.take_any();
+        let fp = self.fp.clone();
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
+                // A test may hold the release here, the row still stored: it waits while the
+                // fail point errs, a minute at most.
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                    while fp.hit("tools.before_unsettled_release").is_err() {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
                 if let Err(e) = db.get().idem_forget(&scope, &key).await {
                     tracing::warn!(scope, key, error = %e, "the idempotency row of an unsettled call couldn't be released");
                 }

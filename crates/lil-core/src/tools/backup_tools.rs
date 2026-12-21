@@ -127,7 +127,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::paging::{offset_of, offset_page};
 use super::registry::{
-    CallCtx, ConfirmPolicy, FinishedCall, Registry, ToolMeta, facts_fn, typed_tool,
+    CallCtx, CallEnd, ConfirmPolicy, FinishedCall, Registry, ToolMeta, facts_fn, typed_tool,
 };
 use crate::backup::drive::{self, BACKUPS_FOLDER, Found, MARKER_FILE, Marker, Protected, WhyNot};
 use crate::backup::pin;
@@ -205,7 +205,55 @@ struct AddUndo {
     repo_id: String,
     /// `LILITH-Backups` was there before the add.
     existed: bool,
+    /// Its entry in [`Backups::open_adds`], till the add stands or its undo is done.
+    open: OpenAddGuard,
     _changing: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// An add that made the password whose answer isn't settled yet, in [`Backups::open_adds`]:
+/// its destination id, its call, its drive, whether its call ended before its hook, and
+/// whether its undo has begun.
+struct OpenAdd {
+    id: String,
+    call: CallKey,
+    volume_guid: String,
+    ended: CallEnd,
+    undoing: Arc<AtomicBool>,
+}
+
+impl OpenAdd {
+    /// Its undo has begun: its call ended before its hook ([`CallEnd::unsettled`]), or
+    /// its answer didn't reach the app that asked ([`OpenAddGuard::begin_undo`]).
+    fn undoing(&self) -> bool {
+        self.undoing.load(Ordering::SeqCst) || self.ended.unsettled()
+    }
+}
+
+/// Takes an add's entry out of [`Backups::open_adds`] when it is dropped: the add stands, or
+/// its undo is done (its key released first).
+struct OpenAddGuard {
+    backups: Weak<Backups>,
+    id: String,
+    undoing: Arc<AtomicBool>,
+}
+
+impl OpenAddGuard {
+    /// The add is being undone from now on.
+    fn begin_undo(&self) {
+        self.undoing.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for OpenAddGuard {
+    fn drop(&mut self) {
+        if let Some(backups) = self.backups.upgrade() {
+            backups
+                .open_adds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|a| a.id != self.id);
+        }
+    }
 }
 
 impl UnsavedAdd {
@@ -300,6 +348,11 @@ pub struct Backups {
     /// release, as `(scope, key, destination id, label)`: a retry with one is never answered
     /// with its stored `ok` ([`Backups::refuse_replay`]).
     held_keys: Mutex<Vec<(String, String, String, String)>>,
+    /// The adds that made the password whose answer isn't settled yet ([`OpenAdd`]): while
+    /// one is being undone, a new add of its drive, and a retry of its call with its key, are
+    /// refused with [`ADD_UNDOING`], never answered with "That drive already holds a backup
+    /// destination." or the add's stored `ok`.
+    open_adds: Mutex<Vec<OpenAdd>>,
 }
 
 /// Where this start's pass is with a new drive a stopped core left marked
@@ -430,6 +483,10 @@ pub const RECONNECT_NOT_A_SHEET_PASSWORD: &str = "That isn't a recovery sheet's 
 /// `backup/add`'s, and `backup/reconnect`'s, refusal of a drive that holds a destination here
 /// already (Appendix L).
 const DRIVE_TAKEN: &str = "That drive already holds a backup destination.";
+/// `backup.busy` for an add of a drive whose last add is being undone, and for a retry of that
+/// add with its key (Appendix L "The recovery sheet").
+const ADD_UNDOING: &str =
+    "LILITH is still undoing the last add on that drive. Try again in a moment.";
 
 /// A reconnected drive's label: its volume's, else [`DEFAULT_LABEL`].
 fn volume_label(volume: &Volume) -> String {
@@ -718,6 +775,7 @@ impl Backups {
             unseen_left: Mutex::new(Vec::new()),
             marks_unread: AtomicBool::new(false),
             held_keys: Mutex::new(Vec::new()),
+            open_adds: Mutex::new(Vec::new()),
         })
     }
 
@@ -954,6 +1012,16 @@ impl Backups {
                 tracing::warn!(code = %e.code, "backup_changed couldn't be sent: the status can't be read");
             }
         }
+    }
+
+    /// Whether an add of the drive `volume_guid` that made the password is being undone
+    /// ([`Backups::open_adds`]).
+    fn undoing_on(&self, volume_guid: &str) -> bool {
+        self.open_adds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|a| a.volume_guid.eq_ignore_ascii_case(volume_guid) && a.undoing())
     }
 
     /// A run that is out holds the lock, or a submitted one waits for its job; or a restore
@@ -1559,6 +1627,10 @@ impl Backups {
                 trace_id,
             ));
         }
+        // A drive whose last add is being undone isn't taken: it will be free in a moment.
+        if self.undoing_on(&args.volume_guid) {
+            return Err(ErrorBody::new(&codes::BACKUP_BUSY, ADD_UNDOING, trace_id));
+        }
         // A hidden destination's drive is taken too.
         let records = self.all_records(trace_id)?;
         if records
@@ -1747,6 +1819,17 @@ impl Backups {
         });
         drop(password);
         if recovery_sheet.is_some() {
+            let undoing = Arc::new(AtomicBool::new(false));
+            self.open_adds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(OpenAdd {
+                    id: id.clone(),
+                    call: call.clone(),
+                    volume_guid: plan.volume.guid.clone(),
+                    ended: ctx.hold.end_watch(),
+                    undoing: undoing.clone(),
+                });
             // Held until the call's answer is settled ([`Backups::finish_add`]), and undone by
             // its drop if the call ends first.
             ctx.hold.put(UnsavedAdd {
@@ -1760,6 +1843,11 @@ impl Backups {
                     root: plan.volume.root.clone(),
                     repo_id: record.repo_id.clone(),
                     existed,
+                    open: OpenAddGuard {
+                        backups: self.me.clone(),
+                        id: id.clone(),
+                        undoing,
+                    },
                     _changing: changing,
                 }),
             });
@@ -1821,13 +1909,14 @@ impl Backups {
                     return;
                 }
                 tracing::warn!(destination = %undo.id, "a new backup drive's recovery sheet never reached the app that asked: the add is undone");
+                undo.open.begin_undo();
                 if backups.fp.hit("backup.before_unseen_undo").is_err() {
                     // As if the core stopped here: its next start undoes the add.
                     return;
                 }
-                // The key first, so a retry never replays the answer of an add undone. A retry
-                // in the few milliseconds till the record goes is refused at its ask ("That
-                // drive already holds a backup destination.": the ask doesn't wait for the
+                // The key first, so a retry never replays the answer of an add undone (till
+                // then a replay is refused, [`Backups::refuse_replay`]). A retry till the undo
+                // is done is refused at its ask, [`ADD_UNDOING`] (the ask doesn't wait for the
                 // lock); the refusal writes nothing and frees its key, so the same key can be
                 // sent again. A retry past the ask waits for the lock, held till the undo is done.
                 release.release().await;
@@ -1860,6 +1949,7 @@ impl Backups {
     /// the destination is hidden from `backup.run`, `backup.list` and `backup.status`
     /// ([`Backups::records`]), so no run can have used its repository.
     async fn undo_add(&self, undo: &AddUndo) -> bool {
+        undo.open.begin_undo();
         let id = undo.id.as_str();
         if let Err(e) = records::remove(&self.env, id, &self.fp).await {
             tracing::error!(destination = %id, error = %e, "the add whose sheet would never be seen couldn't be undone: its record stays");
@@ -1954,10 +2044,21 @@ impl Backups {
         marks
     }
 
-    /// [`ToolMeta::replay`] of `backup.destination_add`: a retry whose key is one this start
-    /// couldn't release ([`Backups::hide_unseen`]) is refused, in the words for its drive while
-    /// it is left, else (it was removed since) "Nothing was added.".
+    /// [`ToolMeta::replay`] of `backup.destination_add`: a retry whose add is being undone
+    /// ([`Backups::open_adds`]) is refused with [`ADD_UNDOING`] (its stored `ok` would name a
+    /// drive about to go); one whose key this start couldn't release ([`Backups::hide_unseen`])
+    /// is refused in the words for its drive while it is left, else (it was removed since)
+    /// "Nothing was added.".
     fn refuse_replay(&self, scope: &str, key: &str, trace_id: &str) -> Option<ErrorBody> {
+        if self
+            .open_adds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|a| a.call.0 == scope && a.call.1 == key && a.undoing())
+        {
+            return Some(ErrorBody::new(&codes::BACKUP_BUSY, ADD_UNDOING, trace_id));
+        }
         let (id, label) = self
             .held_keys
             .lock()

@@ -469,6 +469,7 @@ impl Delivery {
 pub struct CallHold {
     held: Arc<Mutex<Option<Box<dyn Any + Send>>>>,
     used: Arc<std::sync::atomic::AtomicBool>,
+    ended: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for CallHold {
@@ -506,6 +507,29 @@ impl CallHold {
     /// Whether the tool has put a value during the call.
     pub fn used(&self) -> bool {
         self.used.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Told by the dispatcher when the call ends before its tool's `finished` hook ran, before
+    /// it releases the call's row and drops what is held: that work is being undone.
+    pub fn end_unsettled(&self) {
+        self.ended.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Tells whether the call ended before its tool's `finished` hook ran
+    /// ([`CallHold::end_unsettled`]), without keeping what is held alive.
+    pub fn end_watch(&self) -> CallEnd {
+        CallEnd(self.ended.clone())
+    }
+}
+
+/// Whether a call ended before its tool's `finished` hook ran ([`CallHold::end_watch`]).
+#[derive(Clone, Debug)]
+pub struct CallEnd(Arc<std::sync::atomic::AtomicBool>);
+
+impl CallEnd {
+    /// The call ended before its hook: what it held is being undone.
+    pub fn unsettled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 

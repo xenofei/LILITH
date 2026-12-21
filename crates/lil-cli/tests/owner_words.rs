@@ -33,6 +33,9 @@
 //!   isn't 1 to 64 characters, a drive not connected, a tag that isn't `manual`), **a drive that
 //!   holds a destination already**, and **an id no destination has**, to `backup.run`,
 //!   `backup.list`, `backup.destination_remove` and `backup.restore`: the same test.
+//! - **An add of a drive whose last add is being undone, and a retry of that add with its key**
+//!   (`backup.busy`): `core/backup_tools.rs`
+//!   `an_add_being_undone_is_never_replayed_and_its_drive_waits`.
 //! - **Restoring from a backup whose record of where its local data goes is damaged**: an item
 //!   naming a folder LILITH doesn't know, one naming no folder, a path that leads out of its
 //!   folder, a copy with no checksum, an item that doesn't say clearly where its copy is, and a

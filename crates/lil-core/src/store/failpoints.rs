@@ -63,6 +63,10 @@ pub const NAMES: &[&str] = &[
     // at the line cap makes a mutating tool's `ok` count as too large to send.
     "tools.before_finished",
     "tools.result_too_large",
+    // Plan 6c: in the dispatcher, when a call ended before its tool's `finished` hook, before
+    // its stored idempotency row is released: the release waits while it errs, a minute at
+    // most (a test retries the key meanwhile).
+    "tools.before_unsettled_release",
     // Plan 6c: in `backup.run`, after its job was submitted and before the call announces it:
     // the call waits while it errs, a minute at most (a test holds it here until the job has
     // ended).
