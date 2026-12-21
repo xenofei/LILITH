@@ -104,6 +104,10 @@ pub const NAMES: &[&str] = &[
     // Plan 6c: in `backup/add_state`, after it read which drives are hidden and before it
     // reads the records (a test runs code here; an error changes nothing).
     "backup.before_add_state_records",
+    // Plan 6c: in a replay of a stored `backup.destination_add`, after it read that the drive
+    // is hidden and before it checks it by name (a test runs code here; an error changes
+    // nothing).
+    "backup.before_gone_check",
     // Plan 6c: in a retry of the new drives a start left, with the destinations' lock held and
     // before anything is decided (a test runs code here; an error changes nothing).
     "backup.before_left_retry",

@@ -3859,6 +3859,15 @@ fn leave_unseen(fx: &mut Fx) -> (String, String) {
 /// [`leave_unseen`], with the add made in the workspace `ws`, or in none: its key is then in
 /// the suite `state.db`.
 fn leave_unseen_at(fx: &mut Fx, ws: Option<&Path>) -> (String, String) {
+    let (id, key) = leave_unseen_running(fx, ws);
+    fx.stop();
+    assert_eq!(unseen_marks(&fx.env), std::slice::from_ref(&id));
+    (id, key)
+}
+
+/// [`leave_unseen_at`], the core still running: as a core that stopped right after the add
+/// would have left it (hidden, marked, its record, entry and folder there, its key stored).
+fn leave_unseen_running(fx: &mut Fx, ws: Option<&Path>) -> (String, String) {
     let skipped = Arc::new(AtomicBool::new(false));
     {
         let skipped = skipped.clone();
@@ -3893,8 +3902,6 @@ fn leave_unseen_at(fx: &mut Fx, ws: Option<&Path>) -> (String, String) {
     assert!(fx.store.get(&entry(&id)).unwrap().is_some());
     assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
     drop(app);
-    fx.stop();
-    assert_eq!(unseen_marks(&fx.env), std::slice::from_ref(&id));
     (id, key)
 }
 
@@ -4343,6 +4350,11 @@ fn a_left_drive_whose_list_cant_be_read_names_no_drive() {
     assert_eq!(
         add_state_read(&mut app, &id),
         ("undoing".to_string(), Some("unreadable".to_string()))
+    );
+    assert_eq!(
+        unseen_marks(&fx.env),
+        std::slice::from_ref(&id),
+        "still marked"
     );
     hold.store(false, Ordering::SeqCst);
     wait_until("the retry undoes it", || undone(&fx));
@@ -6673,6 +6685,273 @@ fn a_replay_of_a_hidden_drives_add_gets_the_still_checking_words() {
     drop(cli);
     drop(app);
     fx.stop();
+}
+
+/// A retry that read a live add's stored `ok` (held at `tools.before_replay_hook`) while its
+/// sheet was still awaited, asked about once the add is undone with its record gone but its
+/// entry kept (hidden, its mark left for the retry): refused by what the `ok` says, the add's
+/// own label, "didn't stay". The undo waits for the retry to reach the hold.
+#[test] // spec: OPS-050
+fn a_replay_read_before_a_live_undo_is_refused_as_an_add_that_didnt_stay() {
+    let mut fx = Fx::new();
+    fx.stop();
+    fx.sheet_ack_within = Some(Duration::from_millis(300));
+    let (holding, reached) = hold_replays(&fx);
+    {
+        let reached = reached.clone();
+        fx.fp.on(
+            "backup.before_unseen_undo",
+            Box::new(move || {
+                tokio::task::block_in_place(|| {
+                    while !reached.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                });
+                Ok(())
+            }),
+        );
+    }
+    fx.start();
+    let mut app = fx.app();
+    let mut cli = fx.cli();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    approve_from(&mut app, &mut cli, &args, &key);
+    let added = cli.tool("backup.destination_add", args, Some(&key));
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    let id = added["structured"]["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fx.store.refuse_remove.store(true, Ordering::SeqCst);
+    let retry = retry_on_a_thread(fx.cli(), &key);
+    wait_until("the retry read its stored ok", || {
+        reached.load(Ordering::SeqCst)
+    });
+    wait_until("the add is undone, its entry kept", || {
+        lil_core::backup::records::load(&fx.env.env)
+            .unwrap()
+            .is_empty()
+            && add_state_read(&mut app, &id) == ("undone".to_string(), None)
+    });
+    assert_eq!(
+        unseen_marks(&fx.env),
+        std::slice::from_ref(&id),
+        "its mark is left"
+    );
+    holding.store(false, Ordering::SeqCst);
+    let (retried, answer) = retry.join().unwrap();
+    assert_eq!(answer["error"]["code"], "state.unavailable", "{answer}");
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert_eq!(
+        message,
+        "That add of BLUE didn't stay. Check the Backups panel, and add it again if it isn't \
+         listed."
+    );
+    assert!(!message.contains("Backup drive"));
+    fx.store.refuse_remove.store(false, Ordering::SeqCst);
+    drop(retried);
+    drop(cli);
+    drop(app);
+    fx.stop();
+}
+
+/// A retry asked about while its drive is still checked (its backups unreadable, hidden),
+/// held between `refuse_gone`'s read of the hidden drives and its check by name
+/// (`backup.before_gone_check`), while the left drives' retry (held at its fail point till
+/// then) keeps the drive: the check by name finds nothing left, reads the hidden drives again,
+/// and the kept add's stored `ok` is its answer, never "can't tell yet".
+#[test] // spec: OPS-050
+fn a_replay_while_its_drive_is_kept_gets_the_stored_ok() {
+    let mut fx = Fx::new();
+    let (id, key) = leave_unseen(&mut fx);
+    fx.drive.script(&[row(&["snapshots"], &[], 1)]);
+    let fails = Arc::new(AtomicBool::new(true));
+    erring_while(&fx, "backup.key_release", &fails);
+    let (holding, reached) = hold_replays(&fx);
+    let (gate, gated) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (gone, gone_held, gone_release) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    {
+        let (gate, gated, gone_held) = (gate.clone(), gated.clone(), gone_held.clone());
+        fx.fp.on(
+            "backup.before_left_retry",
+            Box::new(move || {
+                if gate.load(Ordering::SeqCst) {
+                    gated.store(true, Ordering::SeqCst);
+                    tokio::task::block_in_place(|| {
+                        while !gone_held.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    });
+                }
+                Ok(())
+            }),
+        );
+    }
+    {
+        let (gone, gone_held, gone_release) =
+            (gone.clone(), gone_held.clone(), gone_release.clone());
+        fx.fp.on(
+            "backup.before_gone_check",
+            Box::new(move || {
+                if gone.load(Ordering::SeqCst) {
+                    gone_held.store(true, Ordering::SeqCst);
+                    tokio::task::block_in_place(|| {
+                        while !gone_release.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    });
+                }
+                Ok(())
+            }),
+        );
+    }
+    fx.left_retry = Some(Duration::from_millis(300));
+    fx.start();
+    let mut app = fx.app();
+    wait_until("the read has failed", || {
+        add_refused(&mut app, GUID) == FAILED_BLUE
+    });
+    let retry = retry_on_a_thread(fx.cli(), &key);
+    wait_until("the retry read its stored ok", || {
+        reached.load(Ordering::SeqCst)
+    });
+    fails.store(false, Ordering::SeqCst);
+    wait_until("the retry released the key", || {
+        key_rows(&fx.env, &key) == 0
+    });
+    // A retry round waits, with the lock, till the replay is held; then it keeps the drive.
+    gate.store(true, Ordering::SeqCst);
+    wait_until("a retry round waits at its fail point", || {
+        gated.load(Ordering::SeqCst)
+    });
+    put_snapshot_file(&fx.drive);
+    gone.store(true, Ordering::SeqCst);
+    holding.store(false, Ordering::SeqCst);
+    wait_until("the round keeps the drive", || {
+        unseen_marks(&fx.env).is_empty() && checking(&mut app).is_empty()
+    });
+    gone_release.store(true, Ordering::SeqCst);
+    let (cli, answer) = retry.join().unwrap();
+    assert_eq!(answer["status"], "ok", "{answer}");
+    assert_eq!(answer["structured"]["destination"]["id"], id, "{answer}");
+    drop(cli);
+    drop(app);
+    fx.stop();
+}
+
+/// A retry with the key of an add left as a core that stopped right after it would leave it
+/// (its undo skipped by `backup.before_unseen_undo`: hidden, marked, its record there, never
+/// checked by this core): nothing can tell yet whether it was added, and the refusal says so.
+#[test] // spec: OPS-050
+fn a_replay_of_an_add_left_unchecked_cant_be_told_yet() {
+    let mut fx = Fx::new();
+    let ws = fx.ws.clone();
+    let (id, key) = leave_unseen_running(&mut fx, Some(&ws));
+    let (holding, reached) = hold_replays(&fx);
+    let retry = retry_on_a_thread(fx.cli(), &key);
+    wait_until("the retry read its stored ok", || {
+        reached.load(Ordering::SeqCst)
+    });
+    holding.store(false, Ordering::SeqCst);
+    let (cli, answer) = retry.join().unwrap();
+    assert_eq!(answer["error"]["code"], "state.unavailable", "{answer}");
+    assert_eq!(
+        answer["error"]["message"],
+        "LILITH can't tell yet whether that backup drive was added. Check the Backups panel \
+         before you add it again.",
+        "{answer}"
+    );
+    assert_eq!(
+        lil_core::backup::records::load(&fx.env.env).unwrap()[0].id,
+        id
+    );
+    drop(cli);
+    fx.stop();
+}
+
+/// An ask to add drive B never waits for the destinations' lock over a mark whose record is
+/// gone on drive A: here a retry round holds the lock (at `backup.before_left_retry`) while the
+/// ask runs on its own thread, and it is answered.
+#[test] // spec: OPS-050
+fn an_ask_for_another_drive_never_waits_for_a_remnants_lock() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    fx.store.refuse_remove.store(true, Ordering::SeqCst);
+    let (gate, gated) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    {
+        let (gate, gated) = (gate.clone(), gated.clone());
+        fx.fp.on(
+            "backup.before_left_retry",
+            Box::new(move || {
+                if gate.load(Ordering::SeqCst) {
+                    gated.store(true, Ordering::SeqCst);
+                    tokio::task::block_in_place(|| {
+                        while gate.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    });
+                }
+                Ok(())
+            }),
+        );
+    }
+    fx.left_retry = Some(Duration::from_millis(300));
+    fx.start();
+    wait_until("its record is removed, its entry kept", || {
+        lil_core::backup::records::load(&fx.env.env)
+            .unwrap()
+            .is_empty()
+    });
+    assert_eq!(unseen_marks(&fx.env), std::slice::from_ref(&id));
+    gate.store(true, Ordering::SeqCst);
+    // Lets the round go however the test ends, so a failure here never leaves the core held.
+    let _let_go = ClearOnDrop(gate.clone());
+    wait_until("a retry round holds the lock", || {
+        gated.load(Ordering::SeqCst)
+    });
+    let mut asker = fx.app();
+    let asked = Arc::new(Mutex::new(None));
+    let ask = {
+        let asked = asked.clone();
+        std::thread::spawn(move || {
+            let answer = asker.tool(
+                "backup.destination_add",
+                json!({"kind": "drive", "volume_guid": GUID2}),
+                Some(&next_key()),
+            );
+            *asked.lock().unwrap() = Some(answer);
+            asker
+        })
+    };
+    wait_until("the ask is answered while the lock is held", || {
+        asked.lock().unwrap().is_some()
+    });
+    let answer = asked.lock().unwrap().take().unwrap();
+    assert_eq!(answer["status"], "pending_confirmation", "{answer}");
+    gate.store(false, Ordering::SeqCst);
+    drop(ask.join().unwrap());
+    fx.store.refuse_remove.store(false, Ordering::SeqCst);
+    fx.stop();
+}
+
+/// Clears its flag when dropped, a panic's unwinding included.
+struct ClearOnDrop(Arc<AtomicBool>);
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 /// A key its workspace's open couldn't release is held, then the start's pass
