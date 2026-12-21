@@ -56,6 +56,10 @@ pub const NAMES: &[&str] = &[
     "backup.sheet_late",
     // An acknowledgement taken, its answer lost: the core closes the connection instead.
     "backup.sheet_answer_lost",
+    // An acknowledgement lost before the core weighs it: the connection closes instead.
+    "backup.sheet_request_lost",
+    // An acknowledgement held before it is weighed against the end of the add's wait.
+    "backup.before_sheet_decision",
     "backup.unseen_clear",
     "backup.unseen_flag",
     "backup.key_release",
@@ -130,7 +134,7 @@ mod tests {
             "store.between_renames=abort,watch.start=unsupported,store.write_temp=disk_full"
         );
         // Every name and action of the closed lists is accepted.
-        assert_eq!((NAMES.len(), ACTIONS.len()), (50, 5));
+        assert_eq!((NAMES.len(), ACTIONS.len()), (52, 5));
         for name in NAMES {
             for action in ACTIONS {
                 assert_eq!(spec(&[(name, action)]), format!("{name}={action}"));

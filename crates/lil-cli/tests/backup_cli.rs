@@ -357,18 +357,18 @@ fn a_refused_acknowledgement_says_the_drive_wasnt_added() {
 }
 
 /// When `lil call`'s acknowledgement gets no answer (here the core took it, then closed the
-/// connection instead of answering), the core may have heard it: `lil` never says the drive
-/// wasn't added, nor to throw the sheet away; it says it couldn't confirm the add and exits 1.
-/// The drive is listed: the add stood.
+/// connection instead of answering), the core may have heard it: `lil` asks on a new
+/// connection whether the add stood (`backup/add_state`), and it did: "Added", exit 0, and
+/// never that the drive wasn't added, nor to throw the sheet away. The drive is listed.
 #[test] // spec: OPS-050
-fn an_unanswered_acknowledgement_keeps_the_sheet() {
+fn an_unanswered_acknowledgement_that_was_heard_says_added() {
     let d = Drives::plugged(
         &["BLUE"],
         &[],
         &[("LIL_TEST_FAILPOINTS", "backup.sheet_answer_lost=io")],
     );
     let (out, mut app) = cli_add(&d, "cli-add-1");
-    assert_eq!(out.code, 1, "{out:?}");
+    assert_eq!(out.code, 0, "{out:?}");
     let printed: Value = serde_json::from_str(&out.stdout).unwrap();
     assert!(
         printed["structured"]["recovery_sheet"].is_object(),
@@ -379,18 +379,43 @@ fn an_unanswered_acknowledgement_keeps_the_sheet() {
         lines,
         [
             "This sheet counts only once LILITH says below that BLUE was added.",
-            "LILITH couldn't confirm that BLUE was added. Keep the sheet above until `lil backup \
-             status` lists it.",
+            "Added BLUE as a backup drive.",
         ],
         "{out:?}"
     );
-    for line in lines {
-        lil_testkit::owner_words::assert_owner_words("lil call's unconfirmed add", line);
-    }
     let id = printed["structured"]["destination"]["id"].clone();
     let now = listed(&mut app);
     assert_eq!(now[0]["id"], id, "the add stood: {now}");
     assert_ne!(now[0]["checking"], json!(true), "{now}");
+}
+
+/// When the acknowledgement is lost before the core weighs it (the connection closes
+/// instead), the add's wait ends as for a caller that left and the add is undone: `lil` asks
+/// on a new connection, reads `undone`, says the drive wasn't added and to throw the sheet
+/// away, and exits 1. Nothing is listed.
+#[test] // spec: OPS-050
+fn an_unanswered_acknowledgement_that_was_lost_says_not_added() {
+    let d = Drives::plugged(
+        &["BLUE"],
+        &[],
+        &[("LIL_TEST_FAILPOINTS", "backup.sheet_request_lost=io")],
+    );
+    let (out, mut app) = cli_add(&d, "cli-add-1");
+    assert_eq!(out.code, 1, "{out:?}");
+    let lines: Vec<&str> = out.stderr.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "This sheet counts only once LILITH says below that BLUE was added.",
+            "LILITH didn't hear back in time, so BLUE wasn't added. Add it again.",
+            "Throw away the sheet above.",
+        ],
+        "{out:?}"
+    );
+    for line in lines {
+        lil_testkit::owner_words::assert_owner_words("lil call's undone add", line);
+    }
+    assert_eq!(listed(&mut app), json!([]));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -659,7 +684,15 @@ fn list_prints_the_backups_newest_first_or_says_why_it_cant() {
 
     let out = d.env.lil(&["backup", "list", &d.ids[0]]);
     assert_eq!(out.code, 0, "{out:?}");
-    printed_words("lil backup list", &out);
+    // In columns, as `list_line` lays them out.
+    for line in out.stdout.lines() {
+        lil_testkit::owner_words::assert_owner_columns(
+            "lil backup list",
+            "{short:<8}  {name}  {ws}",
+            line,
+        );
+    }
+    owner_words_in("lil backup list", &out.stderr);
     let lines: Vec<&str> = out.stdout.lines().collect();
     assert_eq!(lines.len(), 2, "{out:?}");
     // Noon UTC falls on the same day in every time zone within 11 hours of it; the time shown

@@ -43,8 +43,8 @@ pub const PROTOCOL: ProtocolVersion = ProtocolVersion { major: 1, minor: 5 };
 /// later capabilities follow them; 1.3 adds `proof.v1`, which says the core answers `core/prove`
 /// (no call needs it: `core/prove` comes before a hello can share anything); 1.4 adds
 /// `assets.v1` (`app/thumbs.request`, `app/asset.trust` and `app/asset.ai_edit` need it); 1.5
-/// adds `backups.v1` (`backup/password`, `backup/reconnect` and `backup/sheet_shown` need it,
-/// Appendix L).
+/// adds `backups.v1` (`backup/password`, `backup/reconnect`, `backup/sheet_shown` and
+/// `backup/add_state` need it, Appendix L).
 pub const CAPABILITIES: &[&str] = &[
     "events.v1",
     "tools.v1",
@@ -206,6 +206,8 @@ pub fn schema_hash() -> String {
             schemars::schema_for!(crate::backup::BackupReconnectableResult),
             schemars::schema_for!(crate::backup::BackupSheetShownParams),
             schemars::schema_for!(crate::backup::BackupSheetShownResult),
+            schemars::schema_for!(crate::backup::BackupAddStateParams),
+            schemars::schema_for!(crate::backup::BackupAddStateResult),
         ];
         let all = serde_json::Value::Array(
             schemas
@@ -744,8 +746,10 @@ mod tests {
         // before, `backup/reconnectable`'s `BackupReconnectableParams` and
         // `BackupReconnectableResult` (with `ReconnectableDrive`) and `backup/sheet_shown`'s
         // `BackupSheetShownParams` and `BackupSheetShownResult`, `d0c4046d42c1672e` before
-        // (`5500c619fc99c432` with `repo_id` alone).
-        assert_eq!(h, "3fb2c27cf38da4e6");
+        // (`5500c619fc99c432` with `repo_id` alone). Then `backup/add_state`'s
+        // `BackupAddStateParams` and `BackupAddStateResult` (with `AddState`), `3fb2c27cf38da4e6`
+        // before.
+        assert_eq!(h, "6aed95f30d1a9663");
     }
 
     #[test] // spec: ARCH-029

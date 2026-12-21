@@ -10,12 +10,17 @@
 //! `backup/sheet_shown` on the same connection: the add stands only once the core hears it,
 //! and `lil` then says [`added`]. When the core refuses the acknowledgement, the add is undone:
 //! `lil` says so on stderr ([`sheet_lost`], then [`THROW_AWAY`]) and exits 1. When it can't
-//! tell (the connection closed or timed out: the core may have heard it), it never says the
-//! drive wasn't added: [`unconfirmed`], and exit 1.
+//! tell (the connection closed or timed out: the core may have heard it), it asks on a new
+//! connection whether the add stood (`backup/add_state`, every 2 s for at most 2 minutes):
+//! stood, [`added`]; undone, the same lines as a refusal; no answer either way, [`unconfirmed`]
+//! and exit 1, never that the drive wasn't added.
 
 use std::io::Read as _;
 
+use std::time::{Duration, Instant};
+
 use lil_protocol::Outcome;
+use lil_protocol::backup::AddState;
 use serde_json::{Map, Value};
 
 use super::{
@@ -84,11 +89,58 @@ pub(super) fn run(
             eprintln!("{THROW_AWAY}");
             Ok(EXIT_ERROR_RESULT)
         }
-        // It may have been heard: the add may stand.
+        // It may have been heard: the add may stand. Asked on a new connection.
         Err(_) => {
-            eprintln!("{}", unconfirmed(&label));
-            Ok(EXIT_ERROR_RESULT)
+            drop(client);
+            match settled(global, &destination) {
+                Some(AddState::Stood) => {
+                    eprintln!("{}", added(&label));
+                    Ok(code)
+                }
+                Some(_) => {
+                    eprintln!("{}", sheet_lost(&label));
+                    eprintln!("{THROW_AWAY}");
+                    Ok(EXIT_ERROR_RESULT)
+                }
+                None => {
+                    eprintln!("{}", unconfirmed(&label));
+                    Ok(EXIT_ERROR_RESULT)
+                }
+            }
         }
+    }
+}
+
+/// How long `lil call` asks whether an add stood when its acknowledgement got no answer.
+const SETTLE_WITHIN: Duration = Duration::from_secs(120);
+/// How often it asks.
+const SETTLE_EVERY: Duration = Duration::from_secs(2);
+
+/// Whether the add that made `destination` stood or was undone (`backup/add_state`, read
+/// only: the add is never sent again), asked on a new connection every [`SETTLE_EVERY`] till
+/// one of the two, for at most [`SETTLE_WITHIN`]; `None` when no answer said either.
+fn settled(global: &GlobalArgs, destination: &str) -> Option<AddState> {
+    let deadline = Instant::now() + SETTLE_WITHIN;
+    let mut client = None;
+    loop {
+        if client.is_none() {
+            client = connect(global, UnknownCwdWorkspace::Fail).ok().flatten();
+        }
+        if let Some(c) = &client {
+            match c.backup_add_state(destination) {
+                Ok(Outcome::Ok(read)) => match read.state {
+                    AddState::Stood | AddState::Undone => return Some(read.state),
+                    AddState::Waiting | AddState::Undoing => {}
+                },
+                // Refused: no answer will say it.
+                Ok(_) => return None,
+                Err(_) => client = None,
+            }
+        }
+        if Instant::now() + SETTLE_EVERY > deadline {
+            return None;
+        }
+        std::thread::sleep(SETTLE_EVERY);
     }
 }
 

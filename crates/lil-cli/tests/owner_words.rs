@@ -8,7 +8,9 @@
 //! The test reads those sources and checks every string literal that has a space and isn't
 //! SQL, or is only a label (`"destination: "`), and in `lil backup`'s `--help` every doc
 //! comment, with the one check
-//! (`lil_testkit::owner_words`) that the tests of the messages given at run time use too.
+//! (`lil_testkit::owner_words`) that the tests of the messages given at run time use too: no
+//! internal name, and no run of two or more spaces past a line's indentation outside a line in
+//! columns.
 //! Comments, log calls (`tracing::…!(…)`, to the parenthesis that closes the one it opens) and
 //! test modules are not read. A literal that must name something internal (a message only for
 //! a bug report, or a reason only logged) is listed in [`EXCEPTIONS`] by its exact text, with
@@ -79,7 +81,12 @@
 //!   `test_a_refused_acknowledgement_replaces_the_sheet`, and `cli/backup_cli.rs`
 //!   `a_refused_acknowledgement_says_the_drive_wasnt_added`. What `lil call` prints above the
 //!   sheet and once it is acknowledged: `lil_call_acknowledges_the_sheet_it_printed`; when the
-//!   acknowledgement gets no answer: `an_unanswered_acknowledgement_keeps_the_sheet`.
+//!   acknowledgement gets no answer and `backup/add_state` then reads `stood` or `undone`:
+//!   `an_unanswered_acknowledgement_that_was_heard_says_added` and
+//!   `an_unanswered_acknowledgement_that_was_lost_says_not_added`; the panel's, in
+//!   `tst_backups.qml`'s `test_an_unanswered_acknowledgement_*`.
+//! - **`backup/add_state`'s refusals** (an id that isn't one, a session without `backups.v1`):
+//!   `core/backup_tools.rs` `add_state_of_an_id_never_added_is_undone`.
 //! - **The refusals while an add waits for its sheet** (`backup.busy`): an add of another drive
 //!   at its ask, `backup/reconnectable` and `backup/reconnect`, `core/backup_tools.rs`
 //!   `while_an_add_waits_for_its_sheet_others_are_refused_and_a_remove_goes_ahead`; an add
@@ -107,6 +114,9 @@
 //!
 //! Not reached, and why:
 //!
+//! - `lil call`'s "LILITH couldn't confirm that <label> was added. …": it is printed only once
+//!   `backup/add_state` has said neither `stood` nor `undone` for 2 minutes, longer than a test
+//!   waits; the source scan reads it.
 //! - `backup.destination_add`'s own refusal of a call with no idempotency key: the dispatcher
 //!   refuses every write call without one first, in its own words shared by every tool.
 //! - Malformed arguments (a field missing or of the wrong type): the dispatcher's own
@@ -122,7 +132,9 @@
 
 use std::path::{Path, PathBuf};
 
-use lil_testkit::owner_words::{internal_names, is_words, names_in, plain, without};
+use lil_testkit::owner_words::{
+    internal_names, is_columns, is_words, names_in, plain, space_runs, without,
+};
 
 /// Literals that may name something internal, by exact text, each with the reason.
 const EXCEPTIONS: &[(&str, &str)] = &[
@@ -493,6 +505,13 @@ fn offenders() -> Vec<String> {
                     source.path, piece.line, piece.text
                 ));
             }
+            let runs = space_runs(&piece.text);
+            if !runs.is_empty() {
+                out.push(format!(
+                    "{}:{}: {:?} has a run of spaces in {runs:?}",
+                    source.path, piece.line, piece.text
+                ));
+            }
         }
     }
     out
@@ -564,6 +583,22 @@ fn the_scan_finds_each_kind_of_internal_name() {
     ));
     assert!(!is_words(" AND scope = ?1 ORDER BY path"));
     assert!(internal_names(&without("<a_b> c", '<', '>')).is_empty());
+    // A run of spaces: refused past a line's indentation, left alone in a line in columns.
+    assert_eq!(
+        space_runs("LILITH is waiting for the drive you just      added."),
+        vec!["LILITH is waiting for the drive you just      added.".to_string()]
+    );
+    assert!(space_runs("Backups:\n    Blue drive: opens").is_empty());
+    assert!(space_runs("{label:<12}  {line}").is_empty());
+    assert!(space_runs("{:>w$}  {}").is_empty());
+    assert_eq!(space_runs("{a}  {b}"), vec!["{a}  {b}".to_string()]);
+    assert!(is_columns("{x:8}") && !is_columns("{x:?}") && !is_columns("{x}"));
+    // A line in columns may have gaps between its columns, never a run inside one.
+    lil_testkit::owner_words::assert_owner_columns("a row", "{a:<8}  {b}  {c}", "x         y z  w");
+    let inside = std::panic::catch_unwind(|| {
+        lil_testkit::owner_words::assert_owner_columns("a row", "{a:<8}  {b}", "x  y z    w");
+    });
+    assert!(inside.is_err(), "a run inside a column is refused");
 
     let read = |code: &str, docs: bool| -> Vec<String> {
         rust_pieces(code, docs)

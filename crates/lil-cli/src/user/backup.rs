@@ -1225,7 +1225,8 @@ pub(crate) fn list_backups(
     }
 }
 
-/// `<short id>  Backup of <date>, <time>  <workspace id>`.
+/// `<short id>  Backup of <date>, <time>  <workspace id>`, in columns: the short id is 8
+/// characters wide.
 fn list_line(row: &Value, times: &Times<'_>) -> String {
     let id = text(&row["id"]);
     let short = id.get(..8).unwrap_or(id);
@@ -1233,8 +1234,8 @@ fn list_line(row: &Value, times: &Times<'_>) -> String {
     let name =
         parse_utc(time).map_or_else(|| format!("Backup of {time}"), |at| backup_name(at, times));
     match row["workspace"].as_str() {
-        Some(ws) => format!("{short}  {name}  {ws}"),
-        None => format!("{short}  {name}"),
+        Some(ws) => format!("{short:<8}  {name}  {ws}"),
+        None => format!("{short:<8}  {name}"),
     }
 }
 

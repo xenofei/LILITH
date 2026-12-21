@@ -65,7 +65,7 @@ fn the_shell_s_workspace_paths_against_a_real_core() {
 /// backup drive, approved through the app's own `app/confirmation.answer`, and once its recovery
 /// sheet is drawn the core hears `backup/sheet_shown` and lists the drive; not drawn (the panel
 /// hidden), the drive isn't listed (`tst_real_core_backups.qml`). The core's log then says the
-/// drive was added and never that its sheet went unacknowledged.
+/// drive was added and its sheet heard, and never that its sheet went unacknowledged.
 #[test] // spec: OPS-050
 #[ignore = "CTest's tst_real_core runs it: it needs the QML test runner that CMake builds"]
 fn the_backups_panel_acknowledges_its_sheet_to_a_real_core() {
@@ -113,6 +113,10 @@ fn the_backups_panel_acknowledges_its_sheet_to_a_real_core() {
     assert!(
         log.contains("a backup drive was added"),
         "the core added the drive:\n{log}"
+    );
+    assert!(
+        log.contains("a new backup drive's recovery sheet is on screen: the add stands"),
+        "the core heard backup/sheet_shown:\n{log}"
     );
     for never in [
         "recovery sheet was never acknowledged",

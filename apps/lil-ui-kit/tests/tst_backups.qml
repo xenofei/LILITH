@@ -680,17 +680,24 @@ TestCase {
                 data: {sent: true, reason: "closed"}}}
     }
 
-    // The `backup.destinations` reads made after the acknowledgement `ack`.
-    function readsAfter(core, ack) {
-        const at = core.calls.indexOf(ack)
-        return core.calls.filter((c, i) => i > at && c.kind === "call" && c.name === "backup.destinations")
+    // The `backup/add_state` reads, in order.
+    function stateReads(core) {
+        return core.calls.filter(c => c.kind === "addState")
+    }
+
+    // The calls after `call` that could make an add again: any but reads of its state.
+    function sentAgain(core, call) {
+        const at = core.calls.indexOf(call)
+        return core.calls.filter((c, i) => i > at && (c.kind === "sheetShown"
+                                                       || (c.kind === "call" && c.name === "backup.destination_add")))
     }
 
     // No answer to the acknowledgement (the connection closed: the core may have heard it): the
     // sheet and the quit hold stay, "I have stored this" checked or not, and nothing is read till
-    // the core is connected again. Then `backup.destinations` lists the drive: the add stood, the
-    // sheet stays as after an `ok`, and the hold ends.
-    function test_an_unanswered_acknowledgement_keeps_the_sheet_till_the_drive_is_listed() { // spec: OPS-050
+    // the core is connected again. Then `backup/add_state` is read for the add's destination:
+    // `waiting`, the sheet and the hold stay and it is read again 2 s later; `stood`, the sheet
+    // stays as after an `ok` and the hold ends. Nothing is sent again.
+    function test_an_unanswered_acknowledgement_keeps_the_sheet_till_the_add_stood() { // spec: OPS-050
         const core = makeCore()
         const shell = fakeShellComponent.createObject(tc)
         const host = loaded(core, [], {shell: shell})
@@ -706,22 +713,28 @@ TestCase {
         s.storedBox.click()
         verify(s.stored)
         verify(panel.sheetPending, "the quit stays held while it isn't known")
-        compare(readsAfter(core, ack).length, 0, "nothing is read while not connected")
+        compare(stateReads(core).length, 0, "nothing is read while not connected")
         core.connection = "ready"
-        tryVerify(() => readsAfter(core, ack).length === 1, 2000, "read once connected")
-        verify(core.respond(readsAfter(core, ack)[0].id, {status: "ok", structured: {
-            destinations: [Shapes.backupDestination(blue, "Blue drive")]}}))
+        tryVerify(() => stateReads(core).length === 1, 2000, "read once connected")
+        compare(stateReads(core)[0].args, {destination: blue})
+        verify(core.respond(stateReads(core)[0].id, {status: "ok", state: "waiting"}))
+        wait(500)
+        verify(panel.sheetPending && !s.lost, "waiting: the sheet and the hold stay")
+        compare(stateReads(core).length, 1, "read again only 2 s later")
+        tryVerify(() => stateReads(core).length === 2, 4000, "read again")
+        verify(core.respond(stateReads(core)[1].id, {status: "ok", state: "stood"}))
         tryVerify(() => !panel.sheetPending, 2000, "the add stood: the hold ends")
         verify(!s.lost)
         compare(s.sheetText.text, sheet)
-        compare(sheetAcks(core).length, 1, "never sent again")
+        compare(sentAgain(core, ack), [], "nothing is sent again")
+        wait(2500)
+        compare(stateReads(core).length, 2, "no read once it stood")
         s.closeButton.click()
         tryVerify(() => panel.sheetLoader.item === null, 2000)
     }
 
-    // The same, but the drive isn't listed once connected again (the add was undone): the sheet
-    // goes as for a refusal.
-    function test_an_unanswered_acknowledgement_whose_drive_isnt_listed_loses_the_sheet() { // spec: OPS-050
+    // The same, but the add is being undone, then undone: the sheet goes as for a refusal.
+    function test_an_unanswered_acknowledgement_whose_add_was_undone_loses_the_sheet() { // spec: OPS-050
         const core = makeCore()
         const shell = fakeShellComponent.createObject(tc)
         const host = loaded(core, [], {shell: shell})
@@ -731,13 +744,39 @@ TestCase {
         const ack = sheetAcks(core)[0]
         verify(core.respond(ack.id, lostAnswer()))
         // Still connected: read at once.
-        tryVerify(() => readsAfter(core, ack).length === 1, 2000)
-        verify(!s.lost && panel.sheetPending)
-        verify(core.respond(readsAfter(core, ack)[0].id, {status: "ok", structured: {destinations: []}}))
+        tryVerify(() => stateReads(core).length === 1, 2000)
+        verify(core.respond(stateReads(core)[0].id, {status: "ok", state: "undoing"}))
+        wait(500)
+        verify(!s.lost && panel.sheetPending, "undoing: the sheet and the hold stay")
+        tryVerify(() => stateReads(core).length === 2, 4000, "read again")
+        verify(core.respond(stateReads(core)[1].id, {status: "ok", state: "undone"}))
         tryVerify(() => s.lost, 2000)
         compare(s.lostLine.text, "LILITH didn't hear back in time, so Blue drive wasn't added. Add it again.")
         compare(holders(host, password), [], "the password is gone")
         verify(!panel.sheetPending)
+        compare(sentAgain(core, ack), [], "nothing is sent again")
+    }
+
+    // A read that fails (the core went again) is made again, never the add.
+    function test_a_failed_read_of_the_adds_state_is_made_again() { // spec: OPS-050
+        const core = makeCore()
+        const shell = fakeShellComponent.createObject(tc)
+        const host = loaded(core, [], {shell: shell})
+        const panel = host.panel
+        const s = addWithSheet(core, panel, shell, sheet)
+        tryVerify(() => sheetAcks(core).length === 1, 5000)
+        const ack = sheetAcks(core)[0]
+        verify(core.respond(ack.id, lostAnswer()))
+        tryVerify(() => stateReads(core).length === 1, 2000)
+        verify(core.respond(stateReads(core)[0].id, lostAnswer()))
+        verify(!s.lost && panel.sheetPending)
+        tryVerify(() => stateReads(core).length === 2, 4000, "read again")
+        verify(core.respond(stateReads(core)[1].id, {status: "ok", state: "stood"}))
+        tryVerify(() => !panel._ackUnsure, 2000, "the add stood")
+        verify(panel.sheetPending, "the sheet holds the quit till it is stored")
+        s.storedBox.click()
+        verify(!panel.sheetPending)
+        compare(sentAgain(core, ack), [], "nothing is sent again")
     }
 
     function test_print_and_save_take_the_sheets_exact_words() { // spec: OPS-050

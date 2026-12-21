@@ -9,7 +9,8 @@
 // Confirmations panel's answer bar sends it. The panel is hidden meanwhile, so its sheet isn't drawn
 // and nothing is acknowledged: the core doesn't list the drive. Once the panel is shown, the sheet's
 // first frame sends `backup/sheet_shown`, and the core lists the drive, to `backup.destinations` and
-// to `lil backup status`, well within the 2 minutes it waits for the acknowledgement. The sheet never
+// to `lil backup status`, well within the 2 minutes it waits for the acknowledgement; and
+// `backup/add_state`, `waiting` before, says `stood`. The sheet never
 // goes to a printer or a file: the panel's SheetOut is a recording stand-in.
 import QtQuick
 import QtTest
@@ -96,6 +97,15 @@ TestCase {
         return out.r
     }
 
+    // `backup/add_state` for `id`, through CoreCall as the panel reads it: its state.
+    function addState(id) {
+        let out = null
+        CoreCall.addState(Core, id, {owner: tc, ok: r => { out = {ok: true, r: r} }, error: e => { out = {ok: false, e: e} }})
+        tryVerify(() => out !== null, 30000, "backup/add_state answers")
+        verify(out.ok, "backup/add_state was refused: " + JSON.stringify(out.e))
+        return out.r.state
+    }
+
     // The destinations `backup.destinations` lists, as the core answers it now.
     function listed() {
         const r = coreCall("backup.destinations", {})
@@ -134,6 +144,7 @@ TestCase {
         compare(panel.sheetLabel, "Blue drive")
         wait(1000)
         verify(!listed().some(d => d.id === id), "not drawn, not acknowledged: the core doesn't list it yet")
+        compare(addState(id), "waiting", "the core still waits for the sheet")
         verify(panel.sheetPending, "the sheet holds the quit")
 
         // Shown: its first frame acknowledges it, and the core lists the drive.
@@ -145,6 +156,7 @@ TestCase {
         compare(row.label, "Blue drive")
         verify(!panel.sheetLoader.item.lost, "the sheet stays")
         verify(!panel._ackUnsure, "the acknowledgement was answered")
+        compare(addState(id), "stood", "the core says the add stood")
         const status = TestFiles.run(lil, ["backup", "status"])
         compare(status.code, 0, "lil backup status: " + status.out)
         verify(status.out.indexOf("Blue drive") >= 0, "lil backup status lists it: " + status.out)

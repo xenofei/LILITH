@@ -362,6 +362,18 @@ impl Session {
             .await
     }
 
+    /// [`Client::backup_add_state`] on the session's connection to `workspace`, as
+    /// [`Session::call_tool_in`] picks it: read only, so any connection will do.
+    pub async fn backup_add_state_in(
+        &self,
+        workspace: Option<&str>,
+        destination: &str,
+    ) -> Result<Outcome<lil_protocol::backup::BackupAddStateResult>, ClientError> {
+        self.client_in(workspace)?
+            .backup_add_state(destination)
+            .await
+    }
+
     /// Adds `topics` (live events only). Without a connection, or while the first
     /// `lil/subscribe` of one being set up is under way, they are subscribed on it, and this
     /// returns once it has its turn. A name that isn't a topic is

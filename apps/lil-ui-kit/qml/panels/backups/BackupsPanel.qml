@@ -11,8 +11,9 @@
 // sheet is replaced at once by words saying the drive wasn't added, and the password isn't shown
 // again. When the answer doesn't come (the connection closed, or no answer in time), the core may
 // have heard it: the sheet stays, and so does the quit hold, till the panel, connected again,
-// reads `backup.destinations`. Listed (and not being checked), the add stood; else the sheet goes
-// as for a refusal.
+// reads `backup/add_state`, which changes nothing: `waiting` or `undoing`, it reads it again
+// 2 s later; `stood`, the hold ends as after an `ok`; `undone`, the sheet goes as for a refusal.
+// The add itself is never sent again: its key may be released, and it would run as a new add.
 //
 // It reads `backup.status` when it is first shown and each time it is shown again, and follows
 // the `backups` topic while shown (ToolRead): each `backup_changed` reads the status again. A run's
@@ -94,7 +95,7 @@ Rectangle {
     readonly property bool _ackArmed: _ackDue && view === "sheet" && isOnScreen && !!sheetLoader.item
                                       && sheetLoader.item.visible
     // Its `backup/sheet_shown` got no answer: whether the add stood is read once connected
-    // (`confirmAdd`). `_ackCheck` is that read, while it is out.
+    // (`confirmAdd`, `backup/add_state`). `_ackCheck` is that read, while it is out.
     property bool _ackUnsure: false
     property var _ackCheck: null
     // The codes of the core's own refusals of `backup/sheet_shown`: only these say the drive
@@ -366,24 +367,26 @@ Rectangle {
         statusRead.request()
     }
 
-    // Whether the add whose acknowledgement got no answer stood: `backup.destinations` lists it
-    // (not being checked) once the core heard it. Read once connected; a read that fails is made
-    // again at the next connection, or in a moment.
+    // Whether the add whose acknowledgement got no answer stood (`backup/add_state`), read once
+    // connected: `waiting` or `undoing` is read again in 2 s; `stood` ends the hold; `undone`
+    // loses the sheet. A read that fails is made again at the next connection, or in 2 s.
     function confirmAdd() {
         if (!_ackUnsure || _ackCheck !== null || !core || core.connection !== "ready")
             return
-        const id = sheetDestination
-        _ackCheck = CoreCall.call(core, "backup.destinations", {}, {
+        _ackCheck = CoreCall.addState(core, sheetDestination, {
             owner: root,
             ok: r => {
                 root._ackCheck = null
-                const listed = (r && r.structured && Array.isArray(r.structured.destinations)
-                                ? r.structured.destinations : []).find(d => d && d.id === id)
-                if (listed && listed.checking !== true) {
+                if (!root._ackUnsure)
+                    return
+                const state = r && r.state
+                if (state === "stood") {
                     root._ackUnsure = false
                     root.statusRead.request()
-                } else {
+                } else if (state === "undone") {
                     root.sheetLost()
+                } else {
+                    ackRetry.restart()
                 }
             },
             error: () => {
