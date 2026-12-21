@@ -1301,17 +1301,7 @@ fn batch_text(scheme: &str, end: &BatchEnd) -> (&'static str, ToastText) {
     )
 }
 
-/// `secs` as "45 s", "3 min 4 s" or "1 h 5 min".
-pub fn elapsed_text(secs: i64) -> String {
-    let s = secs.max(0);
-    match s {
-        0..60 => format!("{s} s"),
-        60..3600 if s % 60 == 0 => format!("{} min", s / 60),
-        60..3600 => format!("{} min {} s", s / 60, s % 60),
-        _ if (s % 3600) / 60 == 0 => format!("{} h", s / 3600),
-        _ => format!("{} h {} min", s / 3600, (s % 3600) / 60),
-    }
-}
+pub use lil_protocol::words::elapsed_text;
 
 /// [`Notifier::pause_job_events`]: sets `held` to `on` on a test channel (`true`); on any
 /// other channel nothing changes (`false`).
@@ -1355,16 +1345,6 @@ mod tests {
         assert!(*held.borrow());
         assert!(hold_job_events(&test, &held, false));
         assert!(!*held.borrow());
-    }
-
-    #[test] // spec: APP-146
-    fn elapsed_reads_seconds_minutes_and_hours() {
-        assert_eq!(elapsed_text(0), "0 s");
-        assert_eq!(elapsed_text(45), "45 s");
-        assert_eq!(elapsed_text(184), "3 min 4 s");
-        assert_eq!(elapsed_text(120), "2 min");
-        assert_eq!(elapsed_text(3900), "1 h 5 min");
-        assert_eq!(elapsed_text(7200), "2 h");
     }
 
     #[test] // spec: APP-022

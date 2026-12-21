@@ -99,7 +99,6 @@ use super::place::Component;
 use super::store::{FixRunRow, Row, ms};
 use super::{DIAGNOSTICS_TOPIC, Diagnostics, Finding, Place, Refused, lock};
 use crate::confirm::{ConfState, Confirm, ConfirmRequest};
-use crate::interchange::notify::elapsed_text;
 use crate::session::Session;
 use crate::store::git_gate::STALE_LOCK_AGE;
 use crate::store::{GitGate, PutBack};
@@ -107,6 +106,7 @@ use crate::telemetry::{format_ts, parse_ts};
 use crate::tools::{
     DoctorOffer, OrphanFix, OrphanFixRuns, OrphanRun, OrphanWork, offers_allowed, recovery_undo,
 };
+use lil_protocol::words::elapsed_text;
 
 /// The fixes of a finding of `code` at `place`: its code's (`codes_meta`), except that a late
 /// heartbeat (`diagnostics.heartbeat_missed`) at an app's place (`process:lil-<app>`) has none.

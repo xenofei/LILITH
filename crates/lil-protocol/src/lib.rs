@@ -21,6 +21,7 @@ pub mod lowering;
 pub mod outcome;
 pub mod session;
 pub mod tools;
+pub mod words;
 
 pub use canonical::{args_hash, canonical_json};
 pub use codes::CodeSpec;

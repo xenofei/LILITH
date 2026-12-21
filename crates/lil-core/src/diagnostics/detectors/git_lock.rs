@@ -17,9 +17,9 @@ use std::time::{Duration, SystemTime};
 use serde_json::json;
 
 use super::{Component, DetectorFuture, Diagnostics, Observed, Seen};
-use crate::interchange::notify::elapsed_text;
 use crate::store::GitGate;
 use crate::store::git_gate::{OUTSIDE_LOCK_NAME, STALE_LOCK_AGE};
+use lil_protocol::words::elapsed_text;
 
 pub(super) fn run(d: &Diagnostics) -> DetectorFuture<'_> {
     Box::pin(async move {
