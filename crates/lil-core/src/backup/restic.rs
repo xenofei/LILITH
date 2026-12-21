@@ -569,7 +569,9 @@ fn path_starts_at(text: &str, i: usize) -> bool {
 /// Where a path that starts at byte `i` of `text` straight after a quote (`'` or `"`) ends: at
 /// its matching closing quote, the last of that quote on its line before `": "` (restic's
 /// `<op> <path>: <error>`) or the line's end, so a quote inside a name (`'Rock 'n' Roll'`) stays
-/// in the path. `None` when it doesn't follow a quote, or no closing quote is on its line.
+/// in the path; a quote with a path separator after it (on that stretch) isn't the closing one.
+/// With no closing quote there, it ends at that `": "` or the line's end: more is scrubbed then,
+/// never less. `None` when it doesn't follow a quote.
 fn quoted_end(text: &str, i: usize) -> Option<usize> {
     let q = *text.as_bytes().get(i.checked_sub(1)?)?;
     if q != b'\'' && q != b'"' {
@@ -578,7 +580,11 @@ fn quoted_end(text: &str, i: usize) -> Option<usize> {
     let rest = &text[i..];
     let line = &rest[..rest.find(['\n', '\r']).unwrap_or(rest.len())];
     let upto = &line[..line.find(": ").unwrap_or(line.len())];
-    upto.rfind(q as char).map(|at| i + at)
+    // A quote with more path after it (a separator) isn't the closing one: the name's own.
+    let close = upto
+        .rfind(q as char)
+        .filter(|&at| !upto[at + 1..].contains(['\\', '/']));
+    Some(i + close.unwrap_or(upto.len()))
 }
 
 /// `text` with every path replaced by [`PATH_MARK`]: first each of `known` (the repository, the
@@ -1543,6 +1549,12 @@ mod tests {
                 r"remove 'C:\Music\Rock 'n' Roll\x.txt': denied",
                 "remove '<path>': denied",
             ),
+            // An opening quote with no closing one: the path ends at ": " or the line's end.
+            (
+                r"remove 'C:\Music\Rock 'n' Roll\x.txt: denied",
+                "remove '<path>: denied",
+            ),
+            (r"open 'C:\Music\Rock 'n' Roll\x.txt", "open '<path>"),
             (
                 r#"open "D:\a "b" c\x.txt" failed"#,
                 r#"open "<path>" failed"#,

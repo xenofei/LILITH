@@ -40,7 +40,9 @@
 //!   `an_add_being_undone_is_never_replayed_and_its_drive_waits`. A retry with its key of an add
 //!   whose answer isn't settled yet (`backup.busy`), and of an undone add whose key couldn't be
 //!   released (`state.unavailable`): `a_retry_while_an_adds_answer_is_unsettled_is_refused` and
-//!   `an_undone_adds_key_that_cant_be_released_stays_refused`. A retry with its key of an add
+//!   `an_undone_adds_key_that_cant_be_released_stays_refused`; with no record to give its
+//!   label, "Nothing was added. Add the backup drive again.":
+//!   `a_held_key_with_no_record_is_refused_in_words_naming_no_drive`. A retry with its key of an add
 //!   in a workspace whose open couldn't release that key (`state.unavailable`), and of any
 //!   stored add in a workspace opened while the new drives' marks couldn't be read
 //!   (`state.unavailable`): `a_pending_key_that_cant_be_released_is_refused_till_a_retry_releases_it`

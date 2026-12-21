@@ -971,6 +971,7 @@ TestCase {
         // A click lands where the header is laid out: wait till the window's layout is done (a
         // click sent before it can hit the section's old place).
         verify(waitForPolish(t.window), "laid out")
+        tryVerify(() => r.details.header.width > 0 && r.details.header.height > 0, 2000, "sized")
         mouseClick(r.details.header)
         tryVerify(() => r.details.expanded, 2000, "opened")
         const other = row(t.panel, "d2")

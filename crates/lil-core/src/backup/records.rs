@@ -159,20 +159,31 @@ pub fn repository_path(repo_id: &str) -> String {
 }
 
 /// A new destination id, `dst_` and 8 random lowercase hex characters, that none of `taken`
-/// has.
+/// has, nor any of `marked` (the ids of new drives' marks, [`Unseen`]: a mark's undo would
+/// otherwise touch the new destination's entry).
 ///
 /// # Panics
 /// When the operating system's random generator fails.
-pub fn new_id(taken: &[Record]) -> String {
-    loop {
+pub fn new_id(taken: &[Record], marked: &[String]) -> String {
+    new_id_from(taken, marked, || {
         let mut bytes = [0u8; 4];
         lil_platform::ids::random_bytes(&mut bytes)
             .expect("the operating system random generator failed");
+        bytes
+    })
+}
+
+/// [`new_id`], its random bytes from `next`.
+fn new_id_from(taken: &[Record], marked: &[String], mut next: impl FnMut() -> [u8; 4]) -> String {
+    loop {
         let id = format!(
             "dst_{}",
-            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            next()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
         );
-        if !taken.iter().any(|r| r.id == id) {
+        if !taken.iter().any(|r| r.id == id) && !marked.contains(&id) {
             return id;
         }
     }
@@ -770,11 +781,42 @@ mod tests {
         assert!(valid_label(&"é".repeat(64)));
     }
 
+    /// An id a new drive's mark holds is never given again, nor a record's: the same random
+    /// bytes again are skipped till new ones come.
+    #[test] // spec: OPS-051
+    fn a_new_id_is_never_a_marks_or_a_records() {
+        let taken = vec![record()];
+        let marked = vec!["dst_0a0b0c0d".to_string()];
+        let mut draws = [
+            [0x0a, 0x0b, 0x0c, 0x0d],
+            [0x0a, 0x0b, 0x0c, 0x0d],
+            [0x01, 0x02, 0x03, 0x04],
+        ]
+        .into_iter();
+        let id = new_id_from(&taken, &marked, || draws.next().unwrap());
+        assert_eq!(id, "dst_01020304");
+        let mut again = [[0x0a, 0x0b, 0x0c, 0x0d], [0x0e, 0x0f, 0x10, 0x11]].into_iter();
+        assert_eq!(
+            new_id_from(&[], &[], || again.next().unwrap()),
+            "dst_0a0b0c0d",
+            "free when nothing holds it"
+        );
+        let held = taken[0].id.strip_prefix("dst_").unwrap();
+        let bytes: Vec<u8> = (0..4)
+            .map(|i| u8::from_str_radix(&held[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        let mut draws = [bytes.try_into().unwrap(), [0x01, 0x02, 0x03, 0x04]].into_iter();
+        assert_eq!(
+            new_id_from(&taken, &marked, || draws.next().unwrap()),
+            "dst_01020304"
+        );
+    }
+
     #[test] // spec: OPS-051
     fn new_ids_are_destination_ids_none_has() {
         let taken = vec![record()];
         for _ in 0..50 {
-            let id = new_id(&taken);
+            let id = new_id(&taken, &[]);
             assert!(is_destination_id(&id), "{id}");
             assert_ne!(id, taken[0].id);
         }
@@ -832,7 +874,7 @@ mod tests {
         );
         let a = record();
         let mut b = record();
-        b.id = new_id(std::slice::from_ref(&a));
+        b.id = new_id(std::slice::from_ref(&a), &[]);
         b.label = "Red".into();
         add(&env.env, &a, &fp).await.unwrap();
         add(&env.env, &b, &fp).await.unwrap();

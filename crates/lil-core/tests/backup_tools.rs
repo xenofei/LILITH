@@ -4206,8 +4206,9 @@ fn an_unseen_add_whose_entry_stays_is_finished_by_the_retry() {
         Some(&next_key()),
     );
     assert_eq!(other["status"], "pending_confirmation", "{other}");
+    // Refused at the ask, before an approval is asked for.
     let same = json!({"kind": "drive", "volume_guid": GUID});
-    let refused = add_approved(&mut app, &same, &next_key());
+    let refused = app.tool("backup.destination_add", same.clone(), Some(&next_key()));
     assert_eq!(refused["error"]["code"], "backup.busy", "{refused}");
     assert_eq!(refused["error"]["message"], REMNANTS, "{refused}");
     assert_owner_words("the add's refusal", REMNANTS);
@@ -4300,15 +4301,25 @@ fn a_left_drive_whose_list_cant_be_read_names_no_drive() {
         }
     }
     write_file(&toml, damaged.as_bytes());
-    let hold = Arc::new(AtomicBool::new(false));
+    // The retry waits at its fail point while `hold` is set; `entered` says one has reached
+    // it, so the file is restored only once no retry round can read it before the test does.
+    let (hold, entered) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
     {
-        let hold = hold.clone();
+        let (hold, entered) = (hold.clone(), entered.clone());
         fx.fp.on(
             "backup.before_left_retry",
             Box::new(move || {
-                while hold.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(10));
+                if hold.load(Ordering::SeqCst) {
+                    entered.store(true, Ordering::SeqCst);
                 }
+                tokio::task::block_in_place(|| {
+                    while hold.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                });
                 Ok(())
             }),
         );
@@ -4322,6 +4333,9 @@ fn a_left_drive_whose_list_cant_be_read_names_no_drive() {
     });
     assert!(!LEFT_UNREADABLE.contains("Backup drive") && !LEFT_UNREADABLE.contains("remove"));
     hold.store(true, Ordering::SeqCst);
+    wait_until("a retry round waits at the fail point", || {
+        entered.load(Ordering::SeqCst)
+    });
     write_file(&toml, kept.as_bytes());
     // Readable again, the retry held: its words are still the list's, never a read failure of
     // the drive's backups.
@@ -4424,6 +4438,32 @@ fn a_live_undo_the_retry_keeps_reads_stood() {
     drop(app);
     fx.stop();
 }
+
+/// A retry with its key of an add a stopped core left whose record is gone and whose key the
+/// start couldn't release: no record gives its label, so the refusal names no drive.
+#[test] // spec: OPS-050
+fn a_held_key_with_no_record_is_refused_in_words_naming_no_drive() {
+    let mut fx = Fx::new();
+    let (id, key) = leave_unseen_at(&mut fx, None);
+    drop_record(&fx, &id);
+    fx.fp.on(
+        "backup.key_release",
+        Box::new(|| Err(std::io::Error::other("the test fails the release"))),
+    );
+    fx.start();
+    let mut cli = fx.cli_at(None);
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let retried = cli.tool("backup.destination_add", args, Some(&key));
+    assert_eq!(retried["error"]["code"], "state.unavailable", "{retried}");
+    assert_eq!(retried["error"]["message"], NOTHING_ADDED, "{retried}");
+    assert_owner_words("a held key's refusal", NOTHING_ADDED);
+    assert!(!NOTHING_ADDED.contains("Backup drive"));
+    drop(cli);
+    fx.stop();
+}
+
+/// An undone add's refusal when no record gives its label.
+const NOTHING_ADDED: &str = "Nothing was added. Add the backup drive again.";
 
 /// An add of a drive whose earlier, undone add left folders that can't be removed first.
 const REMNANTS: &str = "LILITH is still finishing undoing an earlier add of a backup drive. It \
@@ -7478,7 +7518,8 @@ fn an_mcp_callers_status_has_the_plain_line_and_no_detail() {
 
 /// A failed backup job's error reaches a caller that may not see paths as its plain line, with
 /// no detail and no " Details below.", wherever jobs are read: `job.wait`, `jobs.list`, and the
-/// `jobs` and `job:<id>` events (replayed from the start here). The app's `job.wait` has both.
+/// `jobs` and `job:<id>` events (replayed from the start here), and a `job:<id>` snapshot. The
+/// app gets both, in its `job.wait` and its snapshot.
 #[test] // spec: OPS-076, APP-134
 fn an_mcp_callers_jobs_have_the_plain_line_and_no_detail() {
     let mut fx = Fx::new();
@@ -7533,6 +7574,33 @@ fn an_mcp_callers_jobs_have_the_plain_line_and_no_detail() {
         }
     }
     drop(agent);
+    // A cursor past the topic's seq always gets a snapshot, a bare job summary: plain for an
+    // mcp caller, with the detail for the app.
+    let beyond = json!({"topics": [topic.clone()], "since_seq": {topic.clone(): 1_000_000}});
+    let snapshot = |events: &mut dyn FnMut() -> Option<Value>| loop {
+        let event = events().expect("the job's snapshot");
+        if event["topic"] == topic.as_str() && event["kind"] == "snapshot" {
+            return event["data"].clone();
+        }
+    };
+    let mut late = RawPipe::connect(&fx.env);
+    late.hello(json!({"workspace": fx.env.workspace_id(&fx.ws), "caller_kind": "mcp"}));
+    let subscribed = late.call("lil/subscribe", beyond.clone());
+    assert!(subscribed.get("result").is_some(), "{subscribed}");
+    plain(
+        &snapshot(&mut || late.next_event(Duration::from_secs(10))),
+        "the snapshot",
+    );
+    drop(late);
+    let subscribed = app.call("lil/subscribe", beyond);
+    assert!(subscribed.get("result").is_some(), "{subscribed}");
+    let shown = snapshot(&mut || app.next_event(Duration::from_secs(10)));
+    assert_eq!(
+        shown["error"]["message"],
+        format!("{line} Details below."),
+        "{shown}"
+    );
+    assert_eq!(shown["error"]["detail"]["text"], "it broke", "{shown}");
     drop(app);
     fx.stop();
 }
