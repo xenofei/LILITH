@@ -372,11 +372,12 @@ impl ProcessInspector for McpHere {
 /// every test here takes its turn, the one without a core too (its state writes go under it).
 static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The in-memory secret store, which can refuse to save and records what it saved.
+/// The in-memory secret store, which can refuse to save or to remove, and records what it saved.
 #[derive(Debug)]
 struct Flaky {
     inner: MemoryStore,
     refuse_set: AtomicBool,
+    refuse_remove: AtomicBool,
     saved: Mutex<Vec<String>>,
 }
 
@@ -394,6 +395,9 @@ impl Store for Flaky {
     }
 
     fn remove(&self, name: &str) -> Result<bool, StoreError> {
+        if self.refuse_remove.load(Ordering::SeqCst) {
+            return Err(StoreError("the test store refuses".into()));
+        }
         self.inner.remove(name)
     }
 }
@@ -436,6 +440,7 @@ impl Fx {
         let store = Arc::new(Flaky {
             inner: MemoryStore::for_env(&env.env),
             refuse_set: AtomicBool::new(false),
+            refuse_remove: AtomicBool::new(false),
             saved: Mutex::new(Vec::new()),
         });
         let shared = Shared {
@@ -1389,6 +1394,7 @@ impl Bare {
         let store = Arc::new(Flaky {
             inner: MemoryStore::for_env(&env.env),
             refuse_set: AtomicBool::new(false),
+            refuse_remove: AtomicBool::new(false),
             saved: Mutex::new(Vec::new()),
         });
         let states = Arc::new(
@@ -2505,8 +2511,8 @@ fn a_live_undo_whose_record_stays_is_finished_by_the_retry() {
         asked["error"]["message"] == UNREMOVED_BLUE
     });
     assert_owner_words("the add's refusal", UNREMOVED_BLUE);
-    // Its sheet settled as undone when the undo began.
-    assert_eq!(add_state_read(&mut app, &id), ("undone".to_string(), None));
+    // Left as a start's undo is: `undoing`, with no reason a waiting sheet could act on.
+    assert_eq!(add_state_read(&mut app, &id), ("undoing".to_string(), None));
     assert!(!undone(&fx), "its record stays");
     fx.toml_fails.store(false, Ordering::SeqCst);
     wait_until("the retry undoes it", || {
@@ -4165,6 +4171,48 @@ fn an_unseen_add_whose_record_stays_is_never_used() {
     assert!(!fx.drive.root.join(BACKUPS_FOLDER).exists());
 }
 
+/// An add left unseen whose record the next start removes, but whose password entry it can't:
+/// nothing is shown (it has no record), and an add of another drive is refused in words that
+/// are true of it: no read failure, no drive to remove in the Backups panel, only that LILITH
+/// is finishing the undo and tries again every minute. The retry finishes it with no restart.
+#[test] // spec: OPS-050
+fn an_unseen_add_whose_entry_stays_is_finished_by_the_retry() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    fx.store.refuse_remove.store(true, Ordering::SeqCst);
+    fx.left_retry = Some(Duration::from_millis(300));
+    fx.start();
+    let mut app = fx.app();
+    wait_until("the entry's removal has failed", || {
+        add_refused(&mut app, GUID2) == REMNANTS
+    });
+    assert!(!REMNANTS.contains("couldn't read") && !REMNANTS.contains("Backups panel"));
+    assert!(
+        lil_core::backup::records::load(&fx.env.env)
+            .unwrap()
+            .is_empty(),
+        "its record is gone"
+    );
+    assert!(fx.store.get(&entry(&id)).unwrap().is_some());
+    let listed = app.tool("backup.destinations", json!({}), None);
+    assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
+    fx.store.refuse_remove.store(false, Ordering::SeqCst);
+    wait_until("the retry finishes the undo", || undone(&fx));
+    assert!(fx.store.get(&entry(&id)).unwrap().is_none());
+    let asked = app.tool(
+        "backup.destination_add",
+        json!({"kind": "drive", "volume_guid": GUID2}),
+        Some(&next_key()),
+    );
+    assert_eq!(asked["status"], "pending_confirmation", "{asked}");
+    drop(app);
+    fx.stop();
+}
+
+/// An undo whose record is gone, but whose password entry or folders couldn't be removed.
+const REMNANTS: &str = "LILITH is still finishing undoing an earlier add of a backup drive. It \
+                        tries again every minute, so try again in a minute or two.";
+
 /// An add left unseen whose repository lists a backup at the next start: it is kept, listed
 /// again, with its entry and folder, and its mark cleared.
 #[test] // spec: OPS-050
@@ -5083,6 +5131,138 @@ fn appendix_l() -> String {
     rest[..end].to_string()
 }
 
+/// A function that builds a 6c error's message, and where its words come from: for each code it
+/// gives, the functions and constants (in `files`) whose literals are that code's messages.
+struct Builder {
+    name: &'static str,
+    files: &'static [&'static str],
+    messages: &'static [(&'static str, &'static [&'static str])],
+}
+
+/// Every builder of a 6c error message that the job error sites and refusals call: each one's
+/// literals are checked against its code's Appendix D row
+/// ([`every_6c_message_builder_has_appendix_ds_words`]).
+const MESSAGE_BUILDERS: &[Builder] = &[
+    Builder {
+        name: "missing_message",
+        files: &["crates/lil-core/src/backup/run.rs"],
+        messages: &[("backup.destination_missing", &["missing_message"])],
+    },
+    Builder {
+        name: "wrong_password_message",
+        files: &["crates/lil-core/src/backup/run.rs"],
+        messages: &[("backup.wrong_password", &["wrong_password_message"])],
+    },
+    Builder {
+        name: "busy",
+        files: &[
+            "crates/lil-core/src/backup/mod.rs",
+            "crates/lil-core/src/backup/run.rs",
+        ],
+        messages: &[("backup.busy", &["busy_message"])],
+    },
+    Builder {
+        name: "cancelled_error",
+        files: &["crates/lil-core/src/jobs/runner.rs"],
+        messages: &[("job.cancelled", &["cancelled_error"])],
+    },
+    Builder {
+        name: "folder_refused",
+        files: &["crates/lil-core/src/backup/restore.rs"],
+        messages: &[
+            ("backup.synced_folder", &["synced_message"]),
+            ("store.disk_full", &["no_room_message"]),
+            ("params.invalid", &["message"]),
+        ],
+    },
+    Builder {
+        name: "state_error",
+        files: &["crates/lil-core/src/tools/backup_tools.rs"],
+        messages: &[("state.unavailable", &["state_error"])],
+    },
+    // Its message is its caller's (a run's), checked where that is built: it has no words.
+    Builder {
+        name: "spec_of",
+        files: &["crates/lil-core/src/tools/backup_tools.rs"],
+        messages: &[],
+    },
+];
+
+/// Each message builder's words are its code's: every literal of the functions and constants
+/// that give a code's messages is a message Appendix D's row for that code quotes, placeholders
+/// aside, wherever the row quotes any; one the row leaves to Appendix L (its words "in Appendix
+/// L", "are Appendix L's") is quoted there. A builder with no words has no literal, so none is
+/// left unchecked; every builder is defined where the table says.
+#[test] // spec: OPS-087, OPS-103
+fn every_6c_message_builder_has_appendix_ds_words() {
+    let spec_l = appendix_l();
+    let mut compared = 0;
+    for b in MESSAGE_BUILDERS {
+        let mut files: Vec<(String, String)> = b
+            .files
+            .iter()
+            .map(|f| (f.to_string(), repo_text(f).replace("\r\n", "\n")))
+            .collect();
+        files.push((
+            "crates/lil-core/src/tools/backup_tools.rs".into(),
+            repo_text("crates/lil-core/src/tools/backup_tools.rs").replace("\r\n", "\n"),
+        ));
+        let own = fn_body(&files, b.name).unwrap_or_else(|| panic!("no fn {}", b.name));
+        if b.messages.is_empty() {
+            assert!(literals(&own).is_empty(), "{}: words to check", b.name);
+            continue;
+        }
+        for (code, sources) in b.messages {
+            let mut messages = Vec::new();
+            for s in *sources {
+                let body = fn_body(&files, s).unwrap_or_else(|| panic!("no fn {s}"));
+                messages.extend(literals(&body));
+                let (_, consts) = called(&body);
+                messages.extend(consts.iter().filter_map(|c| const_value(&files, c)));
+            }
+            messages.retain(|m| lil_testkit::owner_words::is_words(m));
+            assert!(!messages.is_empty(), "{}: no {code} message read", b.name);
+            let quoted = appendix_d_messages(code);
+            if quoted.is_empty() {
+                continue;
+            }
+            let deferred = appendix_d_row(code).contains("Appendix L");
+            for m in &messages {
+                compared += 1;
+                let in_d = quoted.iter().any(|q| placeheld(q) == placeheld(m));
+                let in_l = deferred
+                    && spec_l
+                        .split('"')
+                        .skip(1)
+                        .step_by(2)
+                        .any(|q| placeheld(q) == placeheld(m));
+                assert!(
+                    in_d || in_l,
+                    "{}: {code}'s message {m:?} isn't one Appendix D gives ({quoted:?}){}",
+                    b.name,
+                    if deferred {
+                        " or Appendix L quotes"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+    }
+    eprintln!("builder messages compared with Appendix D: {compared}");
+    assert!(compared >= 5, "{compared} messages compared");
+}
+
+/// Appendix D's error table row for the code `code`, or "".
+fn appendix_d_row(code: &str) -> String {
+    let spec = repo_text("docs/superpowers/specs/2026-10-12-lilith-design.md");
+    let row = format!("| `{code}` |");
+    spec.lines()
+        .find(|l| l.trim_start().starts_with(&row))
+        .unwrap_or_default()
+        .to_string()
+}
+
 /// The messages Appendix D's error table gives the code `code`: each quoted string of its row,
 /// empty when the row quotes none.
 fn appendix_d_messages(code: &str) -> Vec<String> {
@@ -5743,10 +5923,18 @@ fn every_6c_job_kind_phase_and_error_has_owner_words() {
                             .filter_map(|c| const_value(&six_c, c)),
                     );
                     for f in &fns {
-                        if let Some(body) = fn_body(&six_c, f)
-                            && let [one] = literals(&body).as_slice()
-                        {
-                            messages.push(one.clone());
+                        let Some(body) = fn_body(&six_c, f) else {
+                            continue;
+                        };
+                        match literals(&body).as_slice() {
+                            [] => {}
+                            [one] => messages.push(one.clone()),
+                            more => assert!(
+                                MESSAGE_BUILDERS.iter().any(|b| b.name == f.as_str()),
+                                "{file}: {f} has {} literals; list it in MESSAGE_BUILDERS so \
+                                 they are checked",
+                                more.len()
+                            ),
                         }
                     }
                     assert!(!messages.is_empty(), "{file}: no message read at {failure}");
@@ -7006,6 +7194,38 @@ fn reconnect_is_refused_while_a_run_is_out_or_the_marks_cant_be_read() {
 
 const MARKS_UNREAD_WORDS: &str = "LILITH couldn't read which backup drives it is still checking. \
                                   Start LILITH again before adding a drive.";
+
+/// A failed run's detail (restic's own text) reaches only a caller that may see paths: an
+/// `mcp` caller's `backup.status` has neither the detail nor the " Details below." that points
+/// at it, only the plain line; the app's has both.
+#[test] // spec: OPS-076, APP-134
+fn an_mcp_callers_status_has_the_plain_line_and_no_detail() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    add_drive(&mut app);
+    fx.drive
+        .script(&[row(&["backup"], &[restic_failure("it broke")], 1)]);
+    run_backup(&mut app);
+    let line = "The backup tool couldn't finish its work on BLUE.";
+    let shown = status(&mut app);
+    let run = &shown["destinations"][0]["last_run"];
+    assert_eq!(run["message"], format!("{line} Details below."), "{shown}");
+    assert_eq!(run["detail"], "it broke", "{shown}");
+    let mut agent = RawPipe::connect(&fx.env);
+    let hello =
+        agent.hello(json!({"workspace": fx.env.workspace_id(&fx.ws), "caller_kind": "mcp"}));
+    assert_eq!(hello["result"]["caller_kind"], "mcp", "{hello}");
+    let out = agent.tool("backup.status", json!({}), None);
+    assert_eq!(out["status"], "ok", "{out}");
+    let run = out["structured"]["destinations"][0]["last_run"]
+        .as_object()
+        .unwrap();
+    assert_eq!(run["message"], line, "{run:?}");
+    assert!(!run.contains_key("detail"), "{run:?}");
+    drop(agent);
+    drop(app);
+    fx.stop();
+}
 
 /// An `mcp` session is refused both methods with the terminal sentence, before anything is
 /// read.

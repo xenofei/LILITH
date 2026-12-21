@@ -1846,7 +1846,7 @@ mod tests {
         );
     }
 
-    /// Restic's own text, an error's `detail`, follows its plain line on a "Details: "
+    /// restic's own text, an error's `detail`, follows its plain line on a "Details: "
     /// line, for a failed job and for a refusal; with none, there is no such line.
     #[test] // spec: OPS-076
     fn an_errors_detail_follows_on_a_details_line() {

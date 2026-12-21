@@ -56,7 +56,11 @@
 //!   status: `every_warning_status_line_is_appendix_ls`. An undo whose record stays (a live one,
 //!   or a start's) gets "LILITH couldn't finish undoing the add of <label>. …" till the retry
 //!   finishes it: `a_live_undo_whose_record_stays_is_finished_by_the_retry` and
-//!   `an_unseen_add_whose_record_stays_is_never_used`. Marks a start couldn't read refuse an
+//!   `an_unseen_add_whose_record_stays_is_never_used`. An undo whose record is gone but whose
+//!   entry or folders stay gets "LILITH is still finishing undoing an earlier add of a backup
+//!   drive. …": `an_unseen_add_whose_entry_stays_is_finished_by_the_retry`. The builders of
+//!   6c's messages, against Appendix D: `every_6c_message_builder_has_appendix_ds_words`.
+//!   Marks a start couldn't read refuse an
 //!   add till the next start: `marks_a_start_couldnt_read_refuse_an_add_till_the_next_start`.
 //! - **Every `backup.tool` main line**: one plain line for each way a restic call ends
 //!   (`restic::End`, through `run::end_line`), " Details below." after it when restic said why,
@@ -71,7 +75,9 @@
 //!   error's `detail`, isn't owner words and is out of scope; the "Details" heading over it is
 //!   the panels' (`tst_jobs_panel.qml` `test_a_failed_jobs_detail_is_collapsed_under_its_message`,
 //!   `tst_backups.qml` `test_a_backup_tools_detail_is_collapsed_under_its_line`), and lil's
-//!   "Details: " line is `lil backup`'s (`an_errors_detail_follows_on_a_details_line`).
+//!   "Details: " line is `lil backup`'s (`an_errors_detail_follows_on_a_details_line`). A
+//!   caller that gets no detail gets the plain line without " Details below.":
+//!   `core/backup_tools.rs` `an_mcp_callers_status_has_the_plain_line_and_no_detail`.
 //! - **Every `backups` event's owner text**: `backup_changed`'s status `line` and
 //!   `integrity_mismatch`'s `message` ("A sealed file or a database no longer matches its
 //!   record. Restore it from a backup."): `core/backup_tools.rs`

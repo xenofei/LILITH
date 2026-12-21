@@ -568,12 +568,17 @@ enum Left {
     Checking,
     /// Its drive wasn't connected: decided once it is.
     Away,
-    /// Its drive is here, but its backups couldn't be read or a step of its undo after its
-    /// record's removal failed: decided again every [`Setup::left_retry`].
+    /// Its drive is here, but its backups (or the destinations) couldn't be read: decided
+    /// again every [`Setup::left_retry`].
     Failed,
     /// Its undo couldn't remove its record (at a start's pass or a retry, or in a live undo,
     /// [`Backups::undo_add`]): decided again every [`Setup::left_retry`], in its own words.
     Unremoved,
+    /// Its record is gone (removed by its undo, or never saved), but its password entry or its
+    /// folders on the drive couldn't be removed: finished by the retry every
+    /// [`Setup::left_retry`], in words that name no drive (it has no record, so no label and no
+    /// row in the Backups panel).
+    Remnants,
     /// Its add's idempotency key, which this core releases at once ([`Release`]), couldn't be
     /// released (its database couldn't be written): it stays as it is, unchecked, till the key
     /// is released, tried again every [`Setup::left_retry`].
@@ -673,6 +678,9 @@ fn still_checking_message(label: &str, left: Left, adding: bool) -> String {
             "LILITH couldn't finish undoing the add of {label}. It tries again every minute, or \
              you can remove {label} in the Backups panel."
         ),
+        Left::Remnants => "LILITH is still finishing undoing an earlier add of a backup drive. It \
+                           tries again every minute, so try again in a minute or two."
+            .to_string(),
         Left::Held => format!(
             "LILITH is still checking the backup drive {label}. It tries again every minute, or \
              you can remove {label} in the Backups panel."
@@ -2493,11 +2501,15 @@ impl Backups {
                 }));
             }
         }
-        if let Some(settled) = self
-            .settled_sheets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(destination)
+        // A live undo whose record stays is left as a start's is: it reads as that one does
+        // (below), not as its settled sheet, till the retry finishes it.
+        let left_now = self.left().iter().any(|(id, _)| id == destination);
+        if !left_now
+            && let Some(settled) = self
+                .settled_sheets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(destination)
         {
             return Ok(read(if settled.stood {
                 AddState::Stood
@@ -2533,7 +2545,9 @@ impl Backups {
             Some((_, Left::Failed)) => Some(AddStateReason::Unreadable),
             // Decided (undone), only its record's removal failed: no reason a waiting sheet
             // could act on.
-            Some((_, Left::Checking | Left::Held | Left::Unremoved)) | None => None,
+            Some((_, Left::Checking | Left::Held | Left::Unremoved | Left::Remnants)) | None => {
+                None
+            }
         };
         Ok(BackupAddStateResult {
             state: AddState::Undoing,
@@ -2935,7 +2949,7 @@ impl Backups {
             Some((_, Left::Away)) => volumes
                 .iter()
                 .any(|v| v.guid.eq_ignore_ascii_case(&mark.volume_guid)),
-            Some((_, Left::Failed | Left::Unremoved | Left::Held)) => due,
+            Some((_, Left::Failed | Left::Unremoved | Left::Remnants | Left::Held)) => due,
             Some((_, Left::Checking)) | None => false,
         };
         let wanted: Vec<String> = marks
@@ -3065,7 +3079,7 @@ impl Backups {
                 destination = id,
                 "an undone add's password entry can't be removed; it is tried again soon"
             );
-            return Err(Left::Failed);
+            return Err(Left::Remnants);
         }
         let (root, owned, repo_id) = (volume.root.clone(), mark.id.clone(), mark.repo_id.clone());
         let existed = mark.existed;
@@ -3074,7 +3088,7 @@ impl Backups {
                 destination = id,
                 "an undone add's folders can't all be removed; they are tried again soon"
             );
-            return Err(Left::Failed);
+            return Err(Left::Remnants);
         }
         Ok(true)
     }
