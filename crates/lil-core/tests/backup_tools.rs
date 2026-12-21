@@ -2201,6 +2201,56 @@ fn a_fault_while_an_add_is_settled_still_undoes_it() {
     fx.stop();
 }
 
+/// A fault in an add's hook once its answer with the sheet reached the app (here, a panic before
+/// the drive is listed): the sheet was seen, so the add stands and the drive is listed.
+#[test] // spec: OPS-050
+fn a_fault_after_the_sheet_was_seen_keeps_the_add() {
+    let mut fx = Fx::new();
+    let panics = Arc::new(AtomicBool::new(true));
+    {
+        let panics = panics.clone();
+        fx.fp.on(
+            "backup.before_unseen_clear",
+            Box::new(move || {
+                assert!(
+                    !panics.swap(false, Ordering::SeqCst),
+                    "the test panics before the drive is listed"
+                );
+                Ok(())
+            }),
+        );
+    }
+    let mut app = fx.app();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    let added = add_approved(&mut app, &args, &key);
+    assert_eq!(added["status"], "ok", "{added}");
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    let id = added["structured"]["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_until("the drive is listed", || {
+        let listed = app.tool("backup.destinations", json!({}), None);
+        listed["structured"]["destinations"]
+            .as_array()
+            .is_some_and(|all| {
+                all.iter()
+                    .any(|d| d["id"] == id.as_str() && d["checking"] == false)
+            })
+    });
+    wait_unmarked(&fx.env);
+    assert!(!panics.load(Ordering::SeqCst), "the fault happened");
+    assert_eq!(
+        lil_core::backup::records::load(&fx.env.env).unwrap().len(),
+        1
+    );
+    assert!(fx.store.get(&entry(&id)).unwrap().is_some());
+    assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
+    drop(app);
+    fx.stop();
+}
+
 /// A run of one destination that fails its checks at once (its drive is gone) still sends its
 /// announcement, (destination, staging, job), before its end.
 #[test] // spec: OPS-078, ARCH-032
