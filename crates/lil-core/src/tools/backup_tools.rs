@@ -1978,12 +1978,9 @@ impl Backups {
         // An earlier add undone on this drive whose record is gone is finished before the add is
         // asked for, or the ask refused ([`Backups::clear_remnants`]); the body does it again
         // under the lock it already holds (`last`).
-        if !last
-            && self
-                .left()
-                .iter()
-                .any(|(id, _)| !records.iter().any(|r| r.id == *id))
-        {
+        // The lock is taken only for a mark on this drive: an ask for another drive never
+        // waits for it.
+        if !last && self.remnants_on(&volume, &records).await {
             let _changing = self.changing.lock().await;
             let saved = self.all_records(trace_id)?;
             self.clear_remnants(&volume, &saved, trace_id).await?;
@@ -2846,12 +2843,20 @@ impl Backups {
         let destination = &stored.structured["destination"];
         let id = destination["id"].as_str()?;
         let label = destination["label"].as_str().unwrap_or(DEFAULT_LABEL);
-        let hidden = self.hidden().iter().any(|h| h == id);
-        if hidden && let Some(refused) = self.still_checking(Some(id), false, trace_id) {
-            return Some(refused);
+        let mut hidden = self.hidden().iter().any(|h| h == id);
+        if hidden {
+            // A test may run code here, between the two reads; an error changes nothing.
+            let _ = self.fp.hit("backup.before_gone_check");
+            if let Some(refused) = self.still_checking(Some(id), false, trace_id) {
+                return Some(refused);
+            }
+            // Nothing checked by name: read again, as a check decided meanwhile (kept, so
+            // unhidden) may have ended; one kept replays its stored `ok`.
+            hidden = self.hidden().iter().any(|h| h == id);
         }
-        // Hidden with nothing checked by name (its record gone, or its check over meanwhile):
-        // what its record says, and while it is still there, that it can't be told yet.
+        // Hidden with nothing checked by name (its record gone, or a check by a core that
+        // stopped, not yet begun): what its record says, and while it is still there, that it
+        // can't be told yet.
         match records::find(&self.env, id) {
             Ok(Some(_)) if hidden => Some(ErrorBody::new(
                 &codes::STATE_UNAVAILABLE,
@@ -4167,6 +4172,30 @@ impl Backups {
             }
         }
         Ok(())
+    }
+
+    /// Whether a new drive left marked whose record is gone (none in `saved`) is on the drive
+    /// `volume`, read with no lock held; `true` too when the marks can't be read, so
+    /// [`Backups::clear_remnants`] decides (and refuses).
+    async fn remnants_on(&self, volume: &Volume, saved: &[Record]) -> bool {
+        let recordless: Vec<String> = self
+            .left()
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| !saved.iter().any(|r| r.id == *id))
+            .collect();
+        if recordless.is_empty() {
+            return false;
+        }
+        records::unseen(self.states.suite())
+            .await
+            .map_or(true, |marks| {
+                marks.iter().any(|m| {
+                    !m.removed
+                        && m.volume_guid.eq_ignore_ascii_case(&volume.guid)
+                        && recordless.contains(&m.id)
+                })
+            })
     }
 
     /// The ids of the new drives' marks ([`records::Unseen`]), which a new destination id

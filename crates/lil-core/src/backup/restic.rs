@@ -566,12 +566,11 @@ fn path_starts_at(text: &str, i: usize) -> bool {
     drive || unc || slash_unc || rooted || restic_form || file_url
 }
 
-/// Where a path that starts at byte `i` of `text` straight after a quote (`'` or `"`) ends: at
-/// its matching closing quote, the last of that quote on its line before `": "` (restic's
-/// `<op> <path>: <error>`) or the line's end, so a quote inside a name (`'Rock 'n' Roll'`) stays
-/// in the path; a quote with a path separator after it (on that stretch) isn't the closing one.
-/// With no closing quote there, it ends at that `": "` or the line's end: more is scrubbed then,
-/// never less. `None` when it doesn't follow a quote.
+/// Where a path that starts at byte `i` of `text` straight after a quote (`'` or `"`) ends: on
+/// its line, up to `": "` (restic's `<op> <path>: <error>`) or the line's end, at a closing
+/// quote only when nothing but whitespace follows it there, so a quote inside a name
+/// (`'Rock 'n' Roll'`, `O'Brien`) stays in the path; else at that `": "` or the line's end:
+/// more is scrubbed then, never less. `None` when it doesn't follow a quote.
 fn quoted_end(text: &str, i: usize) -> Option<usize> {
     let q = *text.as_bytes().get(i.checked_sub(1)?)?;
     if q != b'\'' && q != b'"' {
@@ -580,10 +579,8 @@ fn quoted_end(text: &str, i: usize) -> Option<usize> {
     let rest = &text[i..];
     let line = &rest[..rest.find(['\n', '\r']).unwrap_or(rest.len())];
     let upto = &line[..line.find(": ").unwrap_or(line.len())];
-    // A quote with more path after it (a separator) isn't the closing one: the name's own.
-    let close = upto
-        .rfind(q as char)
-        .filter(|&at| !upto[at + 1..].contains(['\\', '/']));
+    // Only a quote with nothing but whitespace after it closes: any other is the name's own.
+    let close = upto.trim_end().strip_suffix(q as char).map(str::len);
     Some(i + close.unwrap_or(upto.len()))
 }
 
@@ -1555,9 +1552,15 @@ mod tests {
                 "remove '<path>: denied",
             ),
             (r"open 'C:\Music\Rock 'n' Roll\x.txt", "open '<path>"),
+            // A quote with more than whitespace after it closes nothing: all of it goes.
+            (r#"open "D:\a "b" c\x.txt" failed"#, r#"open "<path>"#),
             (
-                r#"open "D:\a "b" c\x.txt" failed"#,
-                r#"open "<path>" failed"#,
+                r"remove 'C:\Users\Fake\O'Brien.txt: denied",
+                "remove '<path>: denied",
+            ),
+            (
+                r"remove 'C:\Music\Rock 'n' Roll.txt: denied",
+                "remove '<path>: denied",
             ),
             // An apostrophe inside a quoted path.
             (
