@@ -5,10 +5,13 @@
 //! an app's own method); it takes no key, so `--idempotency-key` with one is a usage error.
 //!
 //! **A recovery sheet** (Appendix L "The recovery sheet"). An `ok` of `backup.destination_add`
-//! that holds `recovery_sheet` is printed, stdout flushed, and only then acknowledged with
-//! `backup/sheet_shown` on the same connection: the add stands only once the core hears it.
-//! When the acknowledgement is refused or can't be sent, the add is undone: `lil` says so on
-//! stderr ([`SHEET_LOST`], then [`THROW_AWAY`]) and exits 1.
+//! that holds `recovery_sheet` is printed after [`sheet_counts_once`] (on stderr, so stdout
+//! stays the answer alone), stdout flushed, and only then acknowledged with
+//! `backup/sheet_shown` on the same connection: the add stands only once the core hears it,
+//! and `lil` then says [`added`]. When the core refuses the acknowledgement, the add is undone:
+//! `lil` says so on stderr ([`sheet_lost`], then [`THROW_AWAY`]) and exits 1. When it can't
+//! tell (the connection closed or timed out: the core may have heard it), it never says the
+//! drive wasn't added: [`unconfirmed`], and exit 1.
 
 use std::io::Read as _;
 
@@ -55,18 +58,58 @@ pub(super) fn run(
         return print_outcome(&outcome).map(|(code, _)| code);
     }
     let outcome = client.call_tool(tool, args, key).map_err(cannot_run)?;
+    let sheet = sheet_shown(tool, &outcome);
+    if let Some((_, label)) = &sheet {
+        eprintln!("{}", sheet_counts_once(label));
+    }
     let (code, printed) = print_outcome(&outcome)?;
-    let Some((destination, label)) = sheet_shown(tool, &outcome) else {
+    let Some((destination, label)) = sheet else {
         return Ok(code);
     };
     // Printed and flushed ([`print_line`]): the sheet is on the terminal now. Not printed, it
     // isn't acknowledged, and the add is undone.
-    if printed && matches!(client.backup_sheet_shown(&destination), Ok(Outcome::Ok(_))) {
-        return Ok(code);
+    if !printed {
+        eprintln!("{}", sheet_lost(&label));
+        eprintln!("{THROW_AWAY}");
+        return Ok(EXIT_ERROR_RESULT);
     }
-    eprintln!("{}", sheet_lost(&label));
-    eprintln!("{THROW_AWAY}");
-    Ok(EXIT_ERROR_RESULT)
+    match client.backup_sheet_shown(&destination) {
+        Ok(Outcome::Ok(_)) => {
+            eprintln!("{}", added(&label));
+            Ok(code)
+        }
+        // The core refused it: the add is undone, or will be.
+        Ok(_) => {
+            eprintln!("{}", sheet_lost(&label));
+            eprintln!("{THROW_AWAY}");
+            Ok(EXIT_ERROR_RESULT)
+        }
+        // It may have been heard: the add may stand.
+        Err(_) => {
+            eprintln!("{}", unconfirmed(&label));
+            Ok(EXIT_ERROR_RESULT)
+        }
+    }
+}
+
+/// Printed above a recovery sheet: it counts only once LILITH says the drive `label` was added
+/// (Appendix L "The recovery sheet").
+pub(crate) fn sheet_counts_once(label: &str) -> String {
+    format!("This sheet counts only once LILITH says below that {label} was added.")
+}
+
+/// Printed once the core heard that the sheet is on screen: the drive `label` stands.
+pub(crate) fn added(label: &str) -> String {
+    format!("Added {label} as a backup drive.")
+}
+
+/// Printed when `lil` can't tell whether the core heard that the sheet is on screen (the
+/// connection closed, or no answer came in time).
+pub(crate) fn unconfirmed(label: &str) -> String {
+    format!(
+        "LILITH couldn't confirm that {label} was added. Keep the sheet above until `lil backup \
+         status` lists it."
+    )
 }
 
 /// What `lil` says when the core didn't hear that a printed recovery sheet is on screen, so

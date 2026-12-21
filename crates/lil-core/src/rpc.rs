@@ -643,8 +643,9 @@ impl RpcRouter {
                     .await
             }
             (ConnState::Ready(session), lil_protocol::backup::SHEET_SHOWN) => {
-                self.backup_sheet_shown(conn, id, &session, req.params)
-                    .await
+                return self
+                    .backup_sheet_shown(conn, id, &session, req.params)
+                    .await;
             }
             (ConnState::Ready(_), _) => not_found(id),
         };
@@ -1021,20 +1022,20 @@ impl RpcRouter {
         id: Id,
         session: &Session,
         params: Option<Value>,
-    ) -> Response {
+    ) -> Option<Response> {
         use lil_protocol::backup::{
             BACKUPS_CAPABILITY, BackupSheetShownParams, BackupSheetShownResult,
         };
         let Some(backups) = self.backups.clone() else {
-            return not_found(id);
+            return Some(not_found(id));
         };
         let p: BackupSheetShownParams = match parse_params(params) {
             Ok(p) => p,
             Err(error) => {
-                return Response::Error {
+                return Some(Response::Error {
                     id: Some(id),
                     error,
-                };
+                });
             }
         };
         let trace_id = self.ids.id("t");
@@ -1044,11 +1045,11 @@ impl RpcRouter {
         let owner = matches!(session.caller, CallerKind::Ui(_) | CallerKind::Cli);
         if !owner || !session.capabilities.iter().any(|c| c == BACKUPS_CAPABILITY) {
             tracing::warn!(conn_id = conn.conn_id, caller = %session.caller, destination = %p.destination, trace_id, "backup/sheet_shown refused: the caller can't have a sheet");
-            return refused(ErrorBody::new(
+            return Some(refused(ErrorBody::new(
                 &codes::CALLER_NOT_ALLOWED,
                 SHEET_NOT_YOURS,
                 trace_id,
-            ));
+            )));
         }
         let Some(_in_flight) = self.lifecycle.try_call_started() else {
             tracing::info!(
@@ -1056,18 +1057,25 @@ impl RpcRouter {
                 trace_id,
                 "backup/sheet_shown refused: the core is draining"
             );
-            return refused(ErrorBody::new(
+            return Some(refused(ErrorBody::new(
                 &codes::CORE_DRAINING,
                 "The core is shutting down, so this was not done. Call it again once a core runs.",
                 trace_id,
-            ));
+            )));
         };
         match backups
             .sheet_shown(&session.id, &p.destination, &trace_id)
             .await
         {
-            Ok(()) => outcome(id, Outcome::Ok(BackupSheetShownResult {})),
-            Err(error) => refused(error),
+            // A test may lose the answer of an acknowledgement taken: the connection closes
+            // instead, so the app can't tell whether it was heard.
+            Ok(()) if backups.sheet_answer_lost() => {
+                tracing::warn!(conn_id = conn.conn_id, destination = %p.destination, "the fail point closes the connection instead of answering backup/sheet_shown");
+                conn.close.cancel();
+                None
+            }
+            Ok(()) => Some(outcome(id, Outcome::Ok(BackupSheetShownResult {}))),
+            Err(error) => Some(refused(error)),
         }
     }
 

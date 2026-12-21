@@ -82,12 +82,15 @@ pub const NAMES: &[&str] = &[
     // there (its next start undoes the add).
     "backup.before_unseen_undo",
     // Plan 6c: after the app that asked acknowledged a new backup drive's sheet
-    // (`backup/sheet_shown`), before the add lets go of its lock and is announced: the add
-    // waits while it errs, a minute at most.
+    // (`backup/sheet_shown`), before the add drops its entry and is announced: the add waits
+    // while it errs, a minute at most.
     "backup.before_unseen_clear",
     // Plan 6c: an error makes `backup/sheet_shown` count as late, as if the add's wait for it
     // had ended: it is refused and the add undone.
     "backup.sheet_late",
+    // Plan 6c: an error makes the core close the connection of a `backup/sheet_shown` it took
+    // instead of answering it, so the app can't tell whether it was heard.
+    "backup.sheet_answer_lost",
     // Plan 6c: an error makes a new backup drive's mark fail to clear (as a database that
     // can't be written would).
     "backup.unseen_clear",

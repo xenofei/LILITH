@@ -673,6 +673,73 @@ TestCase {
         compare(sheetAcks(core).length, 1)
     }
 
+    // The bridge's answer when the connection closed with the acknowledgement out: it may have run.
+    function lostAnswer() {
+        return {status: "error", error: {code: "core.unreachable", category: "transient",
+                message: "The connection to the core closed while the call was under way. It may have run.",
+                data: {sent: true, reason: "closed"}}}
+    }
+
+    // The `backup.destinations` reads made after the acknowledgement `ack`.
+    function readsAfter(core, ack) {
+        const at = core.calls.indexOf(ack)
+        return core.calls.filter((c, i) => i > at && c.kind === "call" && c.name === "backup.destinations")
+    }
+
+    // No answer to the acknowledgement (the connection closed: the core may have heard it): the
+    // sheet and the quit hold stay, "I have stored this" checked or not, and nothing is read till
+    // the core is connected again. Then `backup.destinations` lists the drive: the add stood, the
+    // sheet stays as after an `ok`, and the hold ends.
+    function test_an_unanswered_acknowledgement_keeps_the_sheet_till_the_drive_is_listed() { // spec: OPS-050
+        const core = makeCore()
+        const shell = fakeShellComponent.createObject(tc)
+        const host = loaded(core, [], {shell: shell})
+        const panel = host.panel
+        const s = addWithSheet(core, panel, shell, sheet)
+        tryVerify(() => sheetAcks(core).length === 1, 5000)
+        const ack = sheetAcks(core)[0]
+        core.connection = "connecting"
+        verify(core.respond(ack.id, lostAnswer()))
+        wait(100)
+        verify(!s.lost, "the sheet stays")
+        compare(s.sheetText.text, sheet)
+        s.storedBox.click()
+        verify(s.stored)
+        verify(panel.sheetPending, "the quit stays held while it isn't known")
+        compare(readsAfter(core, ack).length, 0, "nothing is read while not connected")
+        core.connection = "ready"
+        tryVerify(() => readsAfter(core, ack).length === 1, 2000, "read once connected")
+        verify(core.respond(readsAfter(core, ack)[0].id, {status: "ok", structured: {
+            destinations: [Shapes.backupDestination(blue, "Blue drive")]}}))
+        tryVerify(() => !panel.sheetPending, 2000, "the add stood: the hold ends")
+        verify(!s.lost)
+        compare(s.sheetText.text, sheet)
+        compare(sheetAcks(core).length, 1, "never sent again")
+        s.closeButton.click()
+        tryVerify(() => panel.sheetLoader.item === null, 2000)
+    }
+
+    // The same, but the drive isn't listed once connected again (the add was undone): the sheet
+    // goes as for a refusal.
+    function test_an_unanswered_acknowledgement_whose_drive_isnt_listed_loses_the_sheet() { // spec: OPS-050
+        const core = makeCore()
+        const shell = fakeShellComponent.createObject(tc)
+        const host = loaded(core, [], {shell: shell})
+        const panel = host.panel
+        const s = addWithSheet(core, panel, shell, sheet)
+        tryVerify(() => sheetAcks(core).length === 1, 5000)
+        const ack = sheetAcks(core)[0]
+        verify(core.respond(ack.id, lostAnswer()))
+        // Still connected: read at once.
+        tryVerify(() => readsAfter(core, ack).length === 1, 2000)
+        verify(!s.lost && panel.sheetPending)
+        verify(core.respond(readsAfter(core, ack)[0].id, {status: "ok", structured: {destinations: []}}))
+        tryVerify(() => s.lost, 2000)
+        compare(s.lostLine.text, "LILITH didn't hear back in time, so Blue drive wasn't added. Add it again.")
+        compare(holders(host, password), [], "the password is gone")
+        verify(!panel.sheetPending)
+    }
+
     function test_print_and_save_take_the_sheets_exact_words() { // spec: OPS-050
         const core = makeCore()
         const shell = fakeShellComponent.createObject(tc)

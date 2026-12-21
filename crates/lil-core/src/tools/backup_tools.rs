@@ -114,7 +114,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use lil_platform::volume::Volume;
@@ -196,8 +196,8 @@ const SUBMITTED_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
 /// hold ([`CallHold`](crate::tools::CallHold)), then [`Backups::finish_add`]'s. Dropped armed
 /// (the call ended before its hook, or the hook itself stopped: a panic, a dropped future), it
 /// releases the add's key (or, for a call that ended before its hook, finds the dispatcher's
-/// release; or keeps what [`UnsavedAdd::release_key`] found) and undoes the add, and lets
-/// `changing` go only once that is done. Dropped once the app that asked acknowledged its sheet
+/// release; or keeps what [`UnsavedAdd::release_key`] found) and undoes the add, which takes
+/// `changing` again for its undo ([`Backups::undo_add`]) and lets it go only once that is done. Dropped once the app that asked acknowledged its sheet
 /// ([`UnsavedAdd::stand`], or [`SheetAck::shown`]), it lists the drive instead: the sheet was
 /// seen.
 /// Disarmed ([`UnsavedAdd::disarm`]) once the add is listed or its undo has run.
@@ -212,12 +212,15 @@ struct UnsavedAdd {
     release: Option<KeyRelease>,
 }
 
-/// What undoes an add that made the password, and the lock it holds till then.
+/// What undoes an add that made the password, and the lock its undo holds.
 ///
-/// `open` must stay declared before `_changing`: fields drop in order, so the add's entry
-/// leaves [`Backups::open_adds`] before the lock goes. Else an add waiting for the lock could
-/// run its last checks while the entry still says this drive is being undone, and be refused
-/// with [`ADD_UNDOING`] for an undo that is done.
+/// The add lets `changing` go once its folder, record and mark exist, before it waits for its
+/// answer's delivery and its sheet's acknowledgement ([`Backups::add`]); its undo takes it
+/// again ([`Backups::undo_add`]) and keeps it here. `open` must stay declared before
+/// `changing`: fields drop in order, so the add's entry leaves [`Backups::open_adds`] before
+/// the lock goes. Else an add waiting for the lock could run its last checks while the entry
+/// still says this drive is being undone, and be refused with [`ADD_UNDOING`] for an undo
+/// that is done.
 struct AddUndo {
     id: String,
     label: String,
@@ -227,7 +230,8 @@ struct AddUndo {
     existed: bool,
     /// Its entry in [`Backups::open_adds`], till the add stands or its undo is done.
     open: OpenAddGuard,
-    _changing: tokio::sync::OwnedMutexGuard<()>,
+    /// `changing`, from when its undo takes it again till the undo is done; none before.
+    changing: Mutex<Option<tokio::sync::OwnedMutexGuard<()>>>,
 }
 
 /// An add that made the password whose answer isn't settled yet, in [`Backups::open_adds`]:
@@ -479,9 +483,12 @@ pub struct Backups {
     events: Arc<EventBus>,
     fp: Arc<FailPoints>,
     slot: Mutex<Option<RunSlot>>,
-    /// Held from the checks of a `backup.destination_add` to its password's entry, and by a
+    /// Held from the checks of a `backup.destination_add` to its password's entry (and, for
+    /// one that made the password, its mark), by the undo of such an add, and by a
     /// `backup.destination_remove`: one change of the destinations at a time, so two adds
-    /// never both make a password (Appendix L "The password").
+    /// never both make a password (Appendix L "The password"). An add that made the password
+    /// lets it go before it waits for its sheet's acknowledgement; until it is settled, every
+    /// other add and reconnect is refused instead ([`Backups::sheet_wait`]).
     changing: Arc<tokio::sync::Mutex<()>>,
     /// Where `backup_changed`s are queued, for the task that sends them (module docs).
     changes: OnceLock<tokio::sync::mpsc::UnboundedSender<Change>>,
@@ -516,6 +523,26 @@ pub struct Backups {
     /// refused with [`ADD_UNDOING`], never answered with "That drive already holds a backup
     /// destination." or the add's stored `ok`.
     open_adds: Mutex<Vec<OpenAdd>>,
+    /// The adds that made a new password and don't have their [`OpenAdd`] yet: from the
+    /// password till their entry, or their failure ([`FreshAdd`]).
+    fresh_adds: Arc<AtomicUsize>,
+}
+
+/// Counts an add that made a new password in [`Backups::fresh_adds`] till it is dropped: its
+/// entry in [`Backups::open_adds`] then refuses the other adds and reconnects, or it failed.
+struct FreshAdd(Arc<AtomicUsize>);
+
+impl FreshAdd {
+    fn new(count: &Arc<AtomicUsize>) -> FreshAdd {
+        count.fetch_add(1, Ordering::SeqCst);
+        FreshAdd(count.clone())
+    }
+}
+
+impl Drop for FreshAdd {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Where this start's pass is with a new drive a stopped core left marked
@@ -654,6 +681,10 @@ const ADD_SETTLING: &str = "A backup drive is still being added. Try again in a 
 /// add with its key (Appendix L "The recovery sheet").
 const ADD_UNDOING: &str =
     "LILITH is still undoing the last add on that drive. Try again in a moment.";
+/// `backup.busy` for any add (at its ask, and in its body), `backup/reconnectable` and
+/// `backup/reconnect` while an add that made the password waits for its sheet to be
+/// acknowledged (Appendix L "The recovery sheet").
+pub const SHEET_WAITING: &str = "LILITH is waiting for the recovery sheet of the drive you just                                  added to be shown. Try again once it's on screen.";
 
 /// `backup/sheet_shown`'s `caller.not_allowed`: from any session but the one that got the
 /// add's answer (Appendix L "The recovery sheet").
@@ -952,6 +983,7 @@ impl Backups {
             held_keys: Mutex::new(Vec::new()),
             settled_sheets: Mutex::new(std::collections::HashMap::new()),
             open_adds: Mutex::new(Vec::new()),
+            fresh_adds: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -1192,6 +1224,21 @@ impl Backups {
 
     /// Whether an add of the drive `volume_guid` that made the password is being undone
     /// ([`Backups::open_adds`]).
+    /// `backup.busy` with [`SHEET_WAITING`] while an add that made the password is unsettled:
+    /// from its new password till its sheet is acknowledged or its undo begins. Its own retry
+    /// is refused before this ([`Backups::refuse_replay`]), and an add of its drive while it
+    /// is undone after ([`ADD_UNDOING`]).
+    fn sheet_wait(&self, trace_id: &str) -> Option<ErrorBody> {
+        let waiting = self.fresh_adds.load(Ordering::SeqCst) > 0
+            || self
+                .open_adds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .any(|a| !a.undoing() && *a.ack.state() == Ack::Waiting);
+        waiting.then(|| ErrorBody::new(&codes::BACKUP_BUSY, SHEET_WAITING, trace_id))
+    }
+
     fn undoing_on(&self, volume_guid: &str) -> bool {
         self.open_adds
             .lock()
@@ -1777,8 +1824,9 @@ impl Backups {
         // A new drive a stopped core left marked that this start hasn't undone or kept (its
         // pass still running, its drive away, or its backups unreadable), or marks this start
         // couldn't read: no other drive is added till then, so no add takes or makes a
-        // password beside it. An add's own mark needs no check here: it is held only while that
-        // add runs, and adds run one at a time under `changing`.
+        // password beside it. A live add's own mark needs no check here: while it is unsettled
+        // every other add is refused ([`Backups::sheet_wait`]), and once it is undone or stands
+        // its mark is gone.
         if self.marks_unread.load(Ordering::SeqCst) {
             return Err(ErrorBody::new(
                 &codes::BACKUP_DESTINATION_MISSING,
@@ -1802,6 +1850,10 @@ impl Backups {
                 "A drive's name has 1 to 64 characters, and no control characters.",
                 trace_id,
             ));
+        }
+        // An add that made the password waits for its sheet: nothing else is added till then.
+        if let Some(refused) = self.sheet_wait(trace_id) {
+            return Err(refused);
         }
         // A drive whose last add is being undone isn't taken: it will be free in a moment.
         if self.undoing_on(&args.volume_guid) {
@@ -1903,6 +1955,11 @@ impl Backups {
                 trace,
             )
             .await?;
+        // A new password refuses every other add and reconnect till its add is settled.
+        let fresh_add = plan
+            .first
+            .is_none()
+            .then(|| FreshAdd::new(&self.fresh_adds));
         let password = match &plan.first {
             None => secret::new_password(),
             Some(first) => match self.shared.secrets.get(&entry(&first.id)) {
@@ -2031,12 +2088,16 @@ impl Backups {
                         undoing,
                         ack,
                     },
-                    _changing: changing,
+                    changing: Mutex::new(None),
                 }),
                 release: None,
                 stands: false,
                 released: None,
             });
+            // Its entry refuses the others from here ([`Backups::sheet_wait`]), so the lock
+            // goes before the waits for the delivery and the acknowledgement.
+            drop(fresh_add);
+            drop(changing);
         } else {
             drop(changing);
             self.changed(Some(&id), None, None).await;
@@ -2058,12 +2119,13 @@ impl Backups {
     /// another call's ask or refusal, nor for an add that took an existing password. Its answer
     /// with the sheet was stored: the answer stands, and once it reached its caller
     /// ([`FinishedCall::delivery`]) and that caller acknowledged the sheet
-    /// ([`Backups::sheet_shown`]) the add stands and the lock goes. An answer that didn't reach
+    /// ([`Backups::sheet_shown`]) the add stands and its entry goes. An answer that didn't reach
     /// its caller (the connection had closed, or the write failed), or whose sheet wasn't
     /// acknowledged within the wait or before the connection ended, showed the sheet to nobody
-    /// known: its key is released and the add undone, in a task of its own that
-    /// holds the lock till then (an acknowledged sheet clears the add's mark, module
-    /// docs). Else (the row couldn't be finished, or the answer was cut)
+    /// known: its key is released and the add undone, in a task of its own whose undo takes
+    /// the lock again (an acknowledged sheet clears the add's mark, module docs). The add let
+    /// the lock go before these waits; till it is settled, every other add and reconnect is
+    /// refused ([`Backups::sheet_wait`]). Else (the row couldn't be finished, or the answer was cut)
     /// nobody would see the sheet either, and every later drive would inherit a password
     /// nobody has: the add is undone as a failed add is (its record, its entry, its folders),
     /// and the caller is told to add the drive again. `None`: the answer stands.
@@ -2116,8 +2178,8 @@ impl Backups {
                 if shown {
                     // Acknowledged: whatever stops this task now, the add stands.
                     unsaved.stand();
-                    // A test may hold the add here, its sheet acknowledged and its lock still
-                    // held: it waits while the fail point errs, a minute at most.
+                    // A test may hold the add here, its sheet acknowledged and its entry still
+                    // there: it waits while the fail point errs, a minute at most.
                     let _ = tokio::time::timeout(SUBMITTED_HOLD, async {
                         while backups.fp.hit("backup.before_unseen_clear").is_err() {
                             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -2142,7 +2204,8 @@ impl Backups {
                 // then a replay is refused, [`Backups::refuse_replay`]). A retry till the undo
                 // is done is refused at its ask, [`ADD_UNDOING`] (the ask doesn't wait for the
                 // lock); the refusal writes nothing and frees its key, so the same key can be
-                // sent again. A retry past the ask waits for the lock, held till the undo is done.
+                // sent again. A retry past the ask waits for the lock, which the undo takes again
+                // and holds till it is done.
                 let released = unsaved.release_key().await;
                 if released
                     && let Err(e) = records::set_key_released(backups.states.suite(), &id).await
@@ -2187,11 +2250,17 @@ impl Backups {
     /// `backup/sheet_shown {destination}` from the session `session` (Appendix L "The recovery
     /// sheet"): the app that asked for the add that made the password shows its recovery sheet,
     /// so the add stands. Its mark is cleared and it is listed before the answer, so a core
-    /// that stops after it keeps the add; the add's task then lets go of its lock and announces
+    /// that stops after it keeps the add; the add's task then drops its entry and announces
     /// it. Again for an add that stands: `ok`. Refused: from another session
     /// (`caller.not_allowed`, [`SHEET_NOT_YOURS`]); for an id that is no such add
     /// (`params.invalid`, [`SHEET_UNKNOWN`]); late, while the add is undone (`backup.busy`,
     /// [`ADD_UNDOING`]) or once it is (`state.unavailable`).
+    /// The fail point `backup.sheet_answer_lost`: an error makes the core close the connection
+    /// of a `backup/sheet_shown` it took, instead of answering it.
+    pub fn sheet_answer_lost(&self) -> bool {
+        self.fp.hit("backup.sheet_answer_lost").is_err()
+    }
+
     pub async fn sheet_shown(
         &self,
         session: &str,
@@ -2227,6 +2296,8 @@ impl Backups {
                         }
                         Ack::Waiting => {
                             *state = Ack::Shown;
+                            // Shown at once, so an add that comes now takes its password.
+                            self.unhide(destination);
                             add.ack.heard.notify_one();
                             Heard::Now
                         }
@@ -2324,6 +2395,10 @@ impl Backups {
             self.list_standing(id).await;
             return false;
         }
+        // The add let the lock go while it waited: its undo takes it again, kept till the undo
+        // is done and its entry gone ([`AddUndo`]).
+        let changing = self.changing.clone().lock_owned().await;
+        *undo.changing.lock().unwrap_or_else(PoisonError::into_inner) = Some(changing);
         if let Err(e) = records::remove(&self.env, id, &self.fp).await {
             tracing::error!(destination = %id, error = %e, "the add whose sheet would never be seen couldn't be undone: its record stays");
             if !released {
@@ -2679,6 +2754,9 @@ impl Backups {
         if let Some(refused) = self.still_checking(None, true, trace_id) {
             return Some(refused);
         }
+        if let Some(refused) = self.sheet_wait(trace_id) {
+            return Some(refused);
+        }
         self.busy_now().then(|| self.busy(trace_id))
     }
 
@@ -2756,6 +2834,9 @@ impl Backups {
         if self.busy_now() {
             return Err(self.busy(trace_id));
         }
+        if let Some(refused) = self.sheet_wait(trace_id) {
+            return Err(refused);
+        }
         let _changing = self.changing.lock().await;
         if let Some(refused) = self.reconnect_refusal(trace_id) {
             return Err(refused);
@@ -2802,6 +2883,9 @@ impl Backups {
         // the destinations' lock a reconnect holds.
         if self.busy_now() {
             return Err(self.busy(trace_id));
+        }
+        if let Some(refused) = self.sheet_wait(trace_id) {
+            return Err(refused);
         }
         let _changing = self.changing.lock().await;
         if let Some(refused) = self.reconnect_refusal(trace_id) {
