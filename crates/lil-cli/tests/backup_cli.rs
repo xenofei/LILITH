@@ -1335,3 +1335,100 @@ fn lil_doctors_backup_lines_name_nothing_internal() {
     assert!(seen.iter().any(|l| l.contains("backup tool: ")), "{seen:?}");
     assert!(seen.iter().any(|l| l.contains("last backup: ")), "{seen:?}");
 }
+
+/// What `lil doctor` says before its backup checks, while it waits for them.
+const CHECKING: &str = "Checking the backup drives\u{2026} (up to 2 minutes each)";
+
+/// `lil --non-interactive doctor` in `env`, its stdout and stderr written to one file in the
+/// order `lil` wrote them: the lines, and its exit code.
+fn doctor_merged(env: &TestEnv) -> (Vec<String>, Option<i32>) {
+    let file = env.root().join("doctor-output.txt");
+    let out = std::fs::File::create(&file).unwrap();
+    let status = std::process::Command::new(&ensure_built().lil)
+        .args(["--non-interactive", "doctor"])
+        .current_dir(env.root())
+        .envs(env.child_env())
+        .stdin(std::process::Stdio::null())
+        .stdout(out.try_clone().unwrap())
+        .stderr(out)
+        .status()
+        .unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    (text.lines().map(str::to_string).collect(), status.code())
+}
+
+/// With a backup drive listed, `lil doctor` says how long its backup checks may take before it
+/// asks for them, so a wait there is explained: printed before every result, and already there
+/// while a drive's probe is held; with none, it says nothing of the kind.
+#[test] // spec: OPS-103
+fn lil_doctor_says_the_backup_checks_may_take_a_while_before_they_run() {
+    let drives = Drives::new(&["BLUE"], &[]);
+    let (lines, _) = doctor_merged(&drives.env);
+    let at = |what: &str| lines.iter().position(|l| l.contains(what));
+    let checking = at(CHECKING).unwrap_or_else(|| panic!("{lines:#?}"));
+    assert_eq!(
+        lines.iter().filter(|l| l.contains(CHECKING)).count(),
+        1,
+        "{lines:#?}"
+    );
+    assert_eq!(lines[checking], CHECKING, "a line of its own: {lines:#?}");
+    lil_testkit::owner_words::assert_owner_words("lil doctor", CHECKING);
+    for result in [
+        "backup tool: ",
+        "backup drive BLUE: connected, and its backups open",
+        "last backup: ",
+    ] {
+        let found = at(result).unwrap_or_else(|| panic!("{result}: {lines:#?}"));
+        assert!(checking < found, "before {result}: {lines:#?}");
+    }
+    let out = drives.env.lil(&["--non-interactive", "doctor"]);
+    assert!(out.stderr.contains(CHECKING), "on stderr: {out:?}");
+    assert!(
+        !out.stdout.contains(CHECKING),
+        "not a check's line: {out:?}"
+    );
+
+    // The drive's probe held (the stand-in waits for a file): the line is out already.
+    let (log, go) = (
+        drives.env.root().join("restic-calls.jsonl"),
+        drives.env.root().join("probe-go"),
+    );
+    let probes = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("snapshots"))
+            .count()
+    };
+    let before = probes();
+    let mut held = row(&["snapshots"], &[], 0);
+    held["wait_for"] = json!(go.display().to_string());
+    drives.script(&[held]);
+    let mut doctor = drives.env.lil_spawn(&["--non-interactive", "doctor"]);
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "never: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    until("the probe runs", &|| probes() > before);
+    until("the line is out while the probe is held", &|| {
+        doctor.stderr_so_far().contains(CHECKING)
+    });
+    write_file(&go, b"");
+    assert!(
+        doctor.wait(std::time::Duration::from_secs(60)).is_some(),
+        "it ends once the probe goes on"
+    );
+
+    let none = Drives::plugged(&["BLUE"], &[], &[]);
+    let (lines, _) = doctor_merged(&none.env);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("backups: no backup drive yet")),
+        "{lines:#?}"
+    );
+    assert!(!lines.iter().any(|l| l.contains("Checking")), "{lines:#?}");
+}

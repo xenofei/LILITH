@@ -1,7 +1,7 @@
-// A call the Backups panel waits on that is slow (Appendix L "Slow calls"): once it has been
-// `waiting` for `after` ms (15 s; a test sets less), "This is taking longer than usual." and one
-// button, `action` ("Stop waiting" or "Hide"), which emits `acted`. Both go when the wait ends,
-// and the next wait counts its 15 s again.
+// A call the Backups panel waits on that is slow: once it has been `waiting` for `after` ms
+// (15 s; a test sets less), "This is taking longer than usual." and, when `action` names one, a
+// button ("Stop waiting") that emits `acted`. Both go when the wait ends, and the next wait counts
+// its 15 s again.
 pragma ComponentBehavior: Bound
 import QtQuick
 import Lilith.UiKit
@@ -45,6 +45,7 @@ Column {
 
     LButton {
         id: button
+        visible: root.action !== ""
         text: root.action
         onClicked: root.acted()
     }

@@ -31,7 +31,10 @@
 //!    `pre_commit`; ARCH-086) is asked about the same way, and only a `y` calls
 //!    `workspace.doctor {fix: true, offers: [<offer>]}`, so the core appends the LFS baseline
 //!    block to `.gitattributes` or installs the pre-commit size guard; never with
-//!    `--non-interactive`.
+//!    `--non-interactive`. Its last checks open each backup drive's backups, one drive after
+//!    another, each for 2 minutes at most: when `suite.toml` lists a backup drive
+//!    ([`lists_backup_drives`], which touches no drive), [`BACKUP_CHECKS_LINE`] goes to stderr
+//!    before the call, so a wait there is explained.
 //! 4. Claude Code (AI-114, AI-117, ARCH-104, ARCH-108): `claude.exe` on `PATH` (on a test channel
 //!    only the test kit's, in this executable's folder); the plugin `worldwright@lilith` at
 //!    1.3.1 in the default profile (the folder `CLAUDE_CONFIG_DIR` names, else Claude Code's
@@ -68,8 +71,8 @@ use lil_client::blocking::BlockingClient;
 use lil_client::doctor::{
     SUITE_STATE_SCHEMA, StateFileState, SuiteTomlState, WORKSPACE_STATE_SCHEMA,
     comfy_pass_env_problems, comfy_pass_env_warnings, core_running, finish_recovery_at,
-    inspect_state_db, inspect_suite_toml, set_aside_db, set_aside_suffix, set_repo_autocrlf_false,
-    workspace_state_db,
+    inspect_state_db, inspect_suite_toml, lists_backup_drives, set_aside_db, set_aside_suffix,
+    set_repo_autocrlf_false, workspace_state_db,
 };
 use lil_client::{ClientError, StartPolicy, WorkspaceOrigin, WorkspaceSource};
 use lil_platform::desktop::{
@@ -191,7 +194,16 @@ pub(super) fn run(global: &GlobalArgs) -> Result<i32, Exit> {
     let core_was_running = core_running(&env);
     if let Some((default, id)) = workspace {
         let claude_here = claude.is_some();
-        workspace_checks(global, interactive, &default, id, claude_here, &mut report)?;
+        let backup_drives = lists_backup_drives(&env);
+        workspace_checks(
+            global,
+            interactive,
+            &default,
+            id,
+            claude_here,
+            backup_drives,
+            &mut report,
+        )?;
     }
 
     // 4.
@@ -454,6 +466,11 @@ const WORKSPACE_SET_ASIDE_EXPLAINED: &str = "The core can't open the workspace w
 const STOP_THE_CORE: &str = "a LILITH core is running and holds it open; stop it first \
     (lil core stop), then run lil doctor again";
 
+/// Said before `workspace.doctor` when a backup drive is listed: its backup checks open each
+/// drive's backups in turn, each for at most `restic::PROBE_LIMIT` (Appendix L "`lil doctor`'s
+/// backup checks").
+const BACKUP_CHECKS_LINE: &str = "Checking the backup drives\u{2026} (up to 2 minutes each)";
+
 /// Step 3: `workspace.doctor {fix: true}` in the default workspace, then the `core.autocrlf`,
 /// legacy-name, Claude Code rules and offer questions. The `claude.*` checks are left out when
 /// Claude Code isn't here (`claude_here`).
@@ -463,6 +480,7 @@ fn workspace_checks(
     default: &Path,
     id: String,
     claude_here: bool,
+    backup_drives: bool,
     report: &mut Report,
 ) -> Result<(), Exit> {
     let mut cfg = config(global, StartPolicy::StartIfNeeded)?;
@@ -482,6 +500,9 @@ fn workspace_checks(
     };
     let mut args = Map::new();
     args.insert("fix".into(), Value::Bool(true));
+    if backup_drives {
+        say(BACKUP_CHECKS_LINE);
+    }
     let output = match client
         .call_tool("workspace.doctor", args, None)
         .map_err(cannot_run)?
