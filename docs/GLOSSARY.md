@@ -244,7 +244,7 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | Build check (diagnostics) | One of the seven checks that fail the build when diagnostics fall behind the code. | gate, check (alone) | QA-122 |
 | Known issue | An entry in a shipped list of problems that can still happen on a machine, with the fix, and a state: Confirmed, Mitigated or Resolved. | bug, finding, known issues (alone: a milestone test report's, QA-080) | QA-098, QA-119 |
 | Event viewer | The live timeline in Diagnostics of every event, with per-job traces. | debugger, event log (APP-134's, which it grows from) | QA-098, QA-123 |
-| Shareable bundle, full bundle | The diagnostics bundle without, and with, prompts, names and paths; the shareable one is the default. | redacted bundle, debug dump | QA-084, QA-098, QA-120, ARCH-121 |
+| Shareable bundle, full bundle | The diagnostics bundle without, and with, prompts; the shareable one, the default, also removes the names and paths LILITH can recognise (best effort: check the preview before you share it), and the full one keeps them. | redacted bundle, debug dump | QA-084, QA-098, QA-120, ARCH-121 |
 | Redaction preview | What you see before a bundle is saved: every file, what was removed from each, and where the bundle is going. | sanitizer, scrub report | QA-120, QA-121 |
 
 ## Planning and records

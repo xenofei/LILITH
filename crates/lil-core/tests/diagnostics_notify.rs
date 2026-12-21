@@ -180,6 +180,44 @@ async fn only_needs_you_new_or_came_back_notifies() {
     );
 }
 
+/// QA-118: a Qt or QML warning never notifies: not as it becomes new, not however often it
+/// happens, not as it comes back after it was dismissed, whether at a QML file and line or at a
+/// Qt category; and it isn't counted among what needs you.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-118, QA-115
+async fn qt_warning_never_notifies() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let d = diagnostics(&env, &clock);
+    let mut rx = recording(&d);
+    let places = [
+        Place::new(
+            Component::Qml,
+            "apps/lil-ui-kit/qml/shell/ShellWindow.qml:40",
+        ),
+        Place::new(Component::Qt, "qt.qpa.fonts"),
+    ];
+    for place in &places {
+        for _ in 0..3 {
+            clock.advance(RATE_CAP);
+            report(&d, &codes::UI_QT_WARNING, place);
+        }
+        assert_eq!(finding(&d, &codes::UI_QT_WARNING, place).state, State::New);
+    }
+    assert_eq!(d.needs_you(), 0);
+    assert_eq!(fence(&d, &mut rx).await, Vec::new());
+
+    for place in &places {
+        d.dismiss(&id_of(&d, &codes::UI_QT_WARNING, place)).unwrap();
+        clock.advance(RATE_CAP);
+        report(&d, &codes::UI_QT_WARNING, place);
+        assert_eq!(
+            finding(&d, &codes::UI_QT_WARNING, place).state,
+            State::CameBack
+        );
+    }
+    assert_eq!(fence(&d, &mut rx).await, Vec::new());
+}
+
 /// QA-115: one notification per finding and change of state, never one per occurrence; a
 /// change seen before its turn came (here, claimed) posts nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-115

@@ -28,20 +28,41 @@
 //!   line, at most [`LOGS_TOTAL_BYTES`] in all (`lil-core`'s first, then by name and date).
 //!
 //! **Two forms** (QA-084): the **shareable** bundle, the default, holds every entry but
-//! `job_full.json`; the **full** bundle holds that too, and is made only by name, from a
-//! preview made for it or saved as it ([`Diagnostics::bundle_save`] with [`Form::Full`]); a
-//! preview made for it carries [`FULL_WARNING`]. Neither holds a confirmation or the event
-//! log: the bundle reads neither `state.db` nor the store's `events` table.
+//! `job_full.json`, with names numbered ([`Numbering`], [`number_nodes`]); the **full** bundle
+//! holds that too and keeps every name, and is made only by name, from a preview made for it
+//! or saved as it ([`Diagnostics::bundle_save`] with [`Form::Full`]); a preview made for it
+//! carries [`FULL_WARNING`]. Neither holds a confirmation or the event log: the bundle reads
+//! neither `state.db` nor the store's `events` table.
 //!
 //! **One funnel.** Every entry, every name and string in it, passes through the redaction
-//! ([`crate::redact`]) once, the logs line by line; `redactions` counts the replacements. No
-//! entry strips a path of its own. Never a workspace file.
+//! ([`crate::redact`]) once, the logs line by line, and then through the path rule the core
+//! and the apps share ([`lil_platform::path_text::without_paths`], [`without_paths`]): each
+//! JSON string on its own, so the JSON stays whole, and each other line, with the rule's three
+//! known gaps and two accepted free-text cases; all but the full form's `job_full.json`, which
+//! holds what the job was given, folder paths among them ([`FULL_WARNING`]); a finding's file
+//! or QML place is kept whole. `redactions` counts the replacements, each path left out and
+//! each numbered name among them. No entry strips a path of its own. Never a workspace file.
+//! In the shareable form only, each
+//! custom node's name (its `custom_nodes` folder) becomes `custom node <n>` in `engines.json`
+//! and `finding.json` ([`number_nodes`]), its version and commit kept, and a
+//! model file not from a hub, a file or QML place's name that isn't the suite's own and the id
+//! of a finding at such a place are swapped for their labels wherever their exact text stands,
+//! with a backstop that numbers the model names the bundle doesn't know ([`Numbering`]); the
+//! full form keeps them all. Removing
+//! names is best effort: LILITH removes the names and paths it can
+//! recognise; a name in free text that is no place's and no model file's can slip through, so
+//! the preview is there to check before you share it.
 //!
-//! **The preview** ([`Diagnostics::bundle_preview`]) builds the bundle, both forms' entries,
-//! into `<diagnostics folder>\previews\<bp_…>\files\` (with an `index.json` beside it) and
-//! answers each file's name, size and redactions. Nothing is written outside the diagnostics
-//! folder until [`Diagnostics::bundle_save`] writes the zip of one form from those files, as
-//! they were shown, to the folder or to a path you pick (never replacing a file there);
+//! **The preview** ([`Diagnostics::bundle_preview`]) builds the bundle into
+//! `<diagnostics folder>\previews\<bp_…>\files\` (with an `index.json` beside it) and
+//! answers each file's name, size and redactions: the shareable form's files, and
+//! `job_full.json` too in a preview made for the full form. A file
+//! the full form holds otherwise (its names not numbered), and `job_full.json` in a preview
+//! made for the shareable form, is kept beside them in the preview's hidden `full\` folder,
+//! neither listed nor shown. Nothing is written outside the diagnostics folder until
+//! [`Diagnostics::bundle_save`] writes the zip of one form from those files (the full form's
+//! from its hidden copy where one is kept), as they were gathered, to the folder or to a path
+//! you pick (never replacing a file there);
 //! [`Diagnostics::bundle_discard`] removes the preview's folder. A preview made more than
 //! [`PREVIEW_KEEP`] earlier (by the core's clock, the time its index records) is removed when
 //! the next one is made.
@@ -68,10 +89,10 @@
 //! made just before it. A log whose file name a rule changes is named
 //! `logs/redacted-<n>.<date>.log`. Nothing is sent anywhere (ARCH-122).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead as _, Cursor, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lil_platform::Env;
@@ -83,6 +104,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::envrecord::{EnvRecord, NoComparison, WhatChanged, diff};
+use super::place::{MAX_EXTENSION_CHARS, MAX_SUBJECT_CHARS};
 use super::{
     Component, Diagnostics, MAX_MESSAGE_CHARS, MAX_RECENT, Place, STORE_PROCESS, cut_message,
     known, lock,
@@ -125,6 +147,54 @@ const BUNDLE_VERSION: u32 = 1;
 const PREVIEW_PREFIX: &str = "bp_";
 /// The preview's list of its files, beside its `files` folder.
 const PREVIEW_INDEX: &str = "index.json";
+/// A preview's folder of the files it shows.
+const PREVIEW_FILES: &str = "files";
+/// A preview's hidden folder beside [`PREVIEW_FILES`]: the full form's copy of each file the
+/// forms hold differently, and `job_full.json` when the preview is made for the shareable
+/// form (module docs).
+const PREVIEW_FULL: &str = "full";
+/// The operation that takes ComfyUI's outputs into the Inbox (`inbox::watch`): a file place it
+/// met is an Inbox file ([`Numbering`]).
+const INBOX_TAKE_OP: &str = "inbox.take_output";
+/// The suite's own fixed file names, the one list of them: a file place
+/// with one of these names is shown as it is in both forms. Any other file's name could be a
+/// person's, so the shareable form numbers it ([`Numbering`]).
+pub const SUITE_FILE_NAMES: &[&str] = &[
+    // The core's.
+    "suite.toml",
+    "state.db",
+    "diagnostics.db",
+    "telemetry.db",
+    "core.lock",
+    "restore.json",
+    "inbox.json",
+    "manifest.snapshot.json",
+    "redirects.yaml",
+    "collections.yaml",
+    ".git",
+    // A workspace's (`lil_platform::names`).
+    "lilith.yaml",
+    "worldwright.yaml",
+    "state.json",
+    // The resource kinds (`crate::resources::RESOURCE_KINDS`), each a file place of its own.
+    "swatch",
+    "palette",
+    "prompt_preset",
+    "style_preset",
+    "model_profile",
+    "prompt_brief",
+    "workflow",
+    // The apps' (`lil_qt`).
+    "layout.json",
+    "browser.json",
+    "jobs.json",
+    "unsent-reports.json",
+];
+/// The media extensions a numbered file keeps besides
+/// [`lil_platform::path_text::KEPT_EXTENSIONS`].
+const MEDIA_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "gif", "mp4", "webm", "wav", "mp3", "flac",
+];
 
 /// `diagnostics.bundle`'s result, and `diagnostics.bundle_save`'s.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -161,7 +231,8 @@ pub struct Preview {
     /// For the full form, [`FULL_WARNING`], which the save step shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
-    /// Every file either form holds, in the bundle's order.
+    /// The shareable form's files in the bundle's order, and `job_full.json` too for the full
+    /// form.
     pub files: Vec<PreviewFile>,
 }
 
@@ -190,11 +261,36 @@ pub struct Mark {
 
 /// One file of a bundle, redacted.
 struct Entry {
+    /// Its name, in the preview and in the zip.
     name: String,
+    /// Its text and redactions: the shareable form's, or for a file only the full form holds,
+    /// the full form's.
     text: String,
     redactions: u32,
     /// Only the full form holds it.
     full_only: bool,
+    /// The full form's text and redactions, when they differ from the shareable form's.
+    full: Option<(String, u32)>,
+}
+
+impl Entry {
+    /// Whether the zip of `form` holds it.
+    fn in_form(&self, form: Form) -> bool {
+        form == Form::Full || !self.full_only
+    }
+
+    /// Its text and redactions in `form`.
+    fn of(&self, form: Form) -> (&str, u32) {
+        match (&self.full, form) {
+            (Some((text, n)), Form::Full) => (text, *n),
+            _ => (&self.text, self.redactions),
+        }
+    }
+
+    /// Whether a preview made for `form` lists and shows it (in its `files` folder).
+    fn shown(&self, form: Form) -> bool {
+        !self.full_only || form == Form::Full
+    }
 }
 
 /// What the bundle holds besides the files it reads itself.
@@ -205,6 +301,9 @@ struct Parts {
     /// From a finding: its occurrences' times (Unix ms, ascending); the logs are of the time
     /// around them.
     incident: Option<Vec<i64>>,
+    /// The model files the engine's inventory knows, each name with its SHA-256 when known:
+    /// the shareable form numbers those not from a hub.
+    models: Vec<(String, Option<String>)>,
 }
 
 /// A preview's `index.json`.
@@ -224,6 +323,9 @@ struct IndexFile {
     redactions: u32,
     #[serde(default)]
     full_only: bool,
+    /// The redactions of its full-form copy in the hidden folder, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    full_redactions: Option<u32>,
 }
 
 /// `f` on a blocking thread; a thread that stopped is a bug.
@@ -291,10 +393,13 @@ impl Diagnostics {
         let written = blocking(&trace_id, move || {
             let unix_secs = parts.unix_secs;
             let entries = assemble(&diagnostics, parts)?;
-            let shareable: Vec<&Entry> = entries.iter().filter(|e| !e.full_only).collect();
-            let bytes = zip_entries(&shareable, unix_secs)?;
+            let shareable: Vec<&Entry> = entries
+                .iter()
+                .filter(|e| e.in_form(Form::Shareable))
+                .collect();
+            let bytes = zip_entries(&shareable, Form::Shareable, unix_secs)?;
             let path = diagnostics.place_in_diagnostics(&bytes, unix_secs)?;
-            Ok::<_, std::io::Error>(result(&path, &bytes, &shareable))
+            Ok::<_, std::io::Error>(result(&path, &bytes, &shareable, Form::Shareable))
         })
         .await?;
         let result = written.map_err(|e| not_written(&e, &trace_id))?;
@@ -307,9 +412,9 @@ impl Diagnostics {
         Ok(result)
     }
 
-    /// Builds the bundle (module docs), both forms' files, into a new preview folder under the
-    /// diagnostics folder for `form`, and answers its files, with [`FULL_WARNING`] for the
-    /// full form. Nothing is written anywhere else.
+    /// Builds the bundle (module docs) into a new preview folder under the diagnostics folder
+    /// for `form`, and answers the files it shows, with [`FULL_WARNING`] for the full form.
+    /// Nothing is written anywhere else.
     ///
     /// # Errors
     /// As [`Diagnostics::bundle`].
@@ -331,6 +436,7 @@ impl Diagnostics {
             let dir = write_preview(&diagnostics.env, &preview_id, unix_secs, form, &entries)?;
             let files = entries
                 .iter()
+                .filter(|e| e.shown(form))
                 .map(|e| PreviewFile {
                     name: e.name.clone(),
                     bytes: e.text.len() as u64,
@@ -395,11 +501,8 @@ impl Diagnostics {
         let written = blocking(trace_id, move || {
             let (unix_secs, made_for, entries) = read_preview(&dir).map_err(Failed::Preview)?;
             let form = form.unwrap_or(made_for);
-            let chosen: Vec<&Entry> = entries
-                .iter()
-                .filter(|e| form == Form::Full || !e.full_only)
-                .collect();
-            let bytes = zip_entries(&chosen, unix_secs).map_err(Failed::Write)?;
+            let chosen: Vec<&Entry> = entries.iter().filter(|e| e.in_form(form)).collect();
+            let bytes = zip_entries(&chosen, form, unix_secs).map_err(Failed::Write)?;
             let path = match to {
                 Some(to) => {
                     let temp = format!(
@@ -415,7 +518,7 @@ impl Diagnostics {
                     .place_in_diagnostics(&bytes, unix_secs)
                     .map_err(Failed::Write)?,
             };
-            Ok::<_, Failed>(result(&path, &bytes, &chosen))
+            Ok::<_, Failed>(result(&path, &bytes, &chosen, form))
         })
         .await?;
         let result = written.map_err(|failed| match failed {
@@ -609,10 +712,43 @@ impl Diagnostics {
             entries.push(("job.json", shareable, false));
             entries.push(("job_full.json", full, true));
         }
+        // The engine's model files: this run's newest inventory, else those
+        // the suite state.db keeps from an earlier run's, read once per core run.
+        let mut files = Vec::new();
+        if let Some(engines) = &engines {
+            let comfy = engines.comfy();
+            files = match comfy.last_inventory() {
+                Some(inventory) => inventory.files.clone(),
+                None => comfy
+                    .stored_files()
+                    .get_or_init(|| async {
+                        Arc::new(
+                            crate::engines::comfyui::inventory::stored_files(&comfy.suite_state())
+                                .await,
+                        )
+                    })
+                    .await
+                    .to_vec(),
+            };
+        }
+        let models = {
+            files
+                .into_iter()
+                .filter_map(|f| {
+                    let name = f.path.rsplit(['\\', '/']).next()?.trim().to_string();
+                    let hash = f.sha256.map(|h| {
+                        let h = h.trim().to_ascii_lowercase();
+                        h.strip_prefix("sha256:").unwrap_or(&h).to_string()
+                    });
+                    (!name.is_empty()).then_some((name, hash))
+                })
+                .collect()
+        };
         Ok(Parts {
             unix_secs,
             entries,
             incident: times,
+            models,
         })
     }
 
@@ -736,12 +872,12 @@ fn newest_capture(environment: &Value, key: &str) -> Option<String> {
 }
 
 /// The result for the zip `bytes` of `entries` at `path`.
-fn result(path: &Path, bytes: &[u8], entries: &[&Entry]) -> BundleResult {
+fn result(path: &Path, bytes: &[u8], entries: &[&Entry], form: Form) -> BundleResult {
     BundleResult {
         path: path.display().to_string(),
         bytes: bytes.len() as u64,
         files: entries.iter().map(|e| e.name.clone()).collect(),
-        redactions: entries.iter().map(|e| e.redactions).sum(),
+        redactions: entries.iter().map(|e| e.of(form).1).sum(),
     }
 }
 
@@ -811,38 +947,46 @@ fn gather(diagnostics: &Diagnostics, parts: Parts) -> std::io::Result<Gathered> 
         }
     };
     let redactor = redactor_for(env, suite_toml.as_deref()).compile();
+    // The shareable form's entries: each custom node, each model file not from a hub and each
+    // file place numbered.
+    let mut shared = parts.entries.clone();
+    number_nodes(&mut shared);
+    let mut numbering = Numbering::of(diagnostics);
+    let (hub, mut seen) = registry_models(env);
+    seen.extend(parts.models.iter().cloned());
+    numbering.number_models(&mut shared, &hub, &seen);
+    let none = HashSet::new();
     let mut entries: Vec<Entry> = Vec::new();
-    for (name, mut value, full_only) in parts.entries {
-        let mut redactions = 0u32;
-        if name == "errors.json" {
-            // Each message redacted whole, then cut: a cut first could leave a fragment no
-            // rule knows.
-            for group in value["errors"].as_array_mut().into_iter().flatten() {
-                if let Some(message) = group["last_message"].as_str() {
-                    let (message, n) = redactor.text(message);
-                    redactions += n;
-                    group["last_message"] = json!(cut_message(&message, MAX_MESSAGE_CHARS));
-                }
-            }
+    for ((name, value, full_only), (_, shared, _)) in parts.entries.into_iter().zip(shared) {
+        if full_only {
+            // The full form's own entry holds what the job was given, folder paths among them
+            // ([`FULL_WARNING`]).
+            let (text, n) = rendered(name, value, &redactor, None)?;
+            entries.push(Entry {
+                name: name.to_string(),
+                text,
+                redactions: n,
+                full_only: true,
+                full: None,
+            });
+            continue;
         }
-        let text = serde_json::to_string_pretty(&value).map_err(std::io::Error::other)?;
-        let (text, n) = redactor.text(&text);
-        entries.push(Entry {
-            name: name.to_string(),
-            text,
-            redactions: redactions + n,
-            full_only,
-        });
+        let full = rendered(name, value, &redactor, Some(&numbering.places))?;
+        let (text, n) = rendered(name, shared, &redactor, Some(&numbering.places))?;
+        let (text, m) = numbering.text(&text);
+        push_forms(&mut entries, name, (text, n + m), full);
         if name == "manifest.json"
             && let Some(doc) = &suite_toml
         {
             let (text, n) = redactor.toml(doc);
-            entries.push(Entry {
-                name: "suite.toml".to_string(),
-                text,
-                redactions: n,
-                full_only: false,
-            });
+            let (text, cut) = without_paths(&text, false, &none);
+            let (shared, m) = numbering.text(&text);
+            push_forms(
+                &mut entries,
+                "suite.toml",
+                (shared, n + cut + m),
+                (text, n + cut),
+            );
         }
     }
     let dir = env.logs_dir();
@@ -908,12 +1052,8 @@ fn gather(diagnostics: &Diagnostics, parts: Parts) -> std::io::Result<Gathered> 
             let date = log_name(&file).map_or("unknown", |(_, date)| date);
             format!("logs/redacted-{renamed}.{date}.log")
         };
-        entries.push(Entry {
-            name,
-            text,
-            redactions: n,
-            full_only: false,
-        });
+        let (shared, m) = numbering.text(&text);
+        push_forms(&mut entries, &name, (shared, n + m), (text, n));
     }
     Ok(Gathered {
         entries,
@@ -922,8 +1062,51 @@ fn gather(diagnostics: &Diagnostics, parts: Parts) -> std::io::Result<Gathered> 
     })
 }
 
-/// The zip of `entries`, each dated `unix_secs`.
-fn zip_entries(entries: &[&Entry], unix_secs: i64) -> std::io::Result<Vec<u8>> {
+/// Entry `name`'s `value` as a file's text, redacted, and how many values were replaced: an
+/// `errors.json`'s messages each redacted whole, then cut; then, unless `places` is `None`
+/// (the full form's own entry), each string through the path rule but for a place of
+/// `places`, kept whole ([`without_paths`]).
+fn rendered(
+    name: &str,
+    mut value: Value,
+    redactor: &Compiled,
+    places: Option<&HashSet<String>>,
+) -> std::io::Result<(String, u32)> {
+    let mut redactions = 0u32;
+    if name == "errors.json" {
+        // Each message redacted whole, then cut: a cut first could leave a fragment no rule
+        // knows.
+        for group in value["errors"].as_array_mut().into_iter().flatten() {
+            if let Some(message) = group["last_message"].as_str() {
+                let (message, n) = redactor.text(message);
+                redactions += n;
+                group["last_message"] = json!(cut_message(&message, MAX_MESSAGE_CHARS));
+            }
+        }
+    }
+    let text = serde_json::to_string_pretty(&value).map_err(std::io::Error::other)?;
+    let (text, n) = redactor.text(&text);
+    let (text, cut) = match places {
+        Some(places) => without_paths(&text, true, places),
+        None => (text, 0),
+    };
+    Ok((text, redactions + n + cut))
+}
+
+/// Adds file `name` to `entries` as each form holds it, a text and its redactions each: the
+/// full form's kept apart only when it differs from the shareable form's.
+fn push_forms(entries: &mut Vec<Entry>, name: &str, shareable: (String, u32), full: (String, u32)) {
+    entries.push(Entry {
+        name: name.to_string(),
+        full: (full.0 != shareable.0).then_some(full),
+        text: shareable.0,
+        redactions: shareable.1,
+        full_only: false,
+    });
+}
+
+/// The zip of `entries` as `form` holds them, each dated `unix_secs`.
+fn zip_entries(entries: &[&Entry], form: Form, unix_secs: i64) -> std::io::Result<Vec<u8>> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
@@ -931,7 +1114,7 @@ fn zip_entries(entries: &[&Entry], unix_secs: i64) -> std::io::Result<Vec<u8>> {
     for e in entries {
         zip.start_file(e.name.as_str(), options)
             .map_err(std::io::Error::other)?;
-        zip.write_all(e.text.as_bytes())?;
+        zip.write_all(e.of(form).0.as_bytes())?;
     }
     Ok(zip.finish().map_err(std::io::Error::other)?.into_inner())
 }
@@ -985,9 +1168,11 @@ fn safe_name(name: &str) -> bool {
     })
 }
 
-/// Writes preview `id` of `entries`, made at `unix_secs` for `form` (module docs); its `files`
-/// folder. A preview made more than [`PREVIEW_KEEP`] before `unix_secs` is removed first; a
-/// preview half written is removed again.
+/// Writes preview `id` of `entries`, made at `unix_secs` for `form` (module docs): the files
+/// it shows into its [`PREVIEW_FILES`] folder, the full form's others into its hidden
+/// [`PREVIEW_FULL`] one, then its index; answers its `files` folder. A preview made more than
+/// [`PREVIEW_KEEP`] before `unix_secs` is removed first; a preview half written is removed
+/// again.
 fn write_preview(
     env: &Env,
     id: &str,
@@ -1000,16 +1185,26 @@ fn write_preview(
     prune_previews(&root, unix_secs);
     let dir = root.join(id);
     fsops::create_dir_new(&dir)?;
-    let files = dir.join("files");
+    let files = dir.join(PREVIEW_FILES);
+    let hidden = dir.join(PREVIEW_FULL);
     let written = (|| {
         let none = FailPoints::none();
         for e in entries {
+            let shown = if e.shown(form) { &files } else { &hidden };
             fsops::write_new_file(
-                &under(&files, &e.name),
+                &under(shown, &e.name),
                 ".preview.tmp",
                 e.text.as_bytes(),
                 &none,
             )?;
+            if let Some((full, _)) = &e.full {
+                fsops::write_new_file(
+                    &under(&hidden, &e.name),
+                    ".preview.tmp",
+                    full.as_bytes(),
+                    &none,
+                )?;
+            }
         }
         let index = Index {
             created: unix_secs,
@@ -1020,6 +1215,7 @@ fn write_preview(
                     name: e.name.clone(),
                     redactions: e.redactions,
                     full_only: e.full_only,
+                    full_redactions: e.full.as_ref().map(|(_, n)| *n),
                 })
                 .collect(),
         };
@@ -1034,11 +1230,12 @@ fn write_preview(
 }
 
 /// The preview in `dir`: its bundle's time, the form it was made for and its files, as they
-/// are now.
+/// are now, the hidden full-form copies among them.
 fn read_preview(dir: &Path) -> std::io::Result<(i64, Form, Vec<Entry>)> {
     let index: Index = serde_json::from_slice(&std::fs::read(dir.join(PREVIEW_INDEX))?)
         .map_err(std::io::Error::other)?;
-    let files = dir.join("files");
+    let files = dir.join(PREVIEW_FILES);
+    let hidden = dir.join(PREVIEW_FULL);
     let mut entries = Vec::with_capacity(index.files.len());
     for f in index.files {
         if !safe_name(&f.name) {
@@ -1047,12 +1244,22 @@ fn read_preview(dir: &Path) -> std::io::Result<(i64, Form, Vec<Entry>)> {
                 f.name
             )));
         }
-        let text = std::fs::read_to_string(under(&files, &f.name))?;
+        let shown = if !f.full_only || index.form == Form::Full {
+            &files
+        } else {
+            &hidden
+        };
+        let text = std::fs::read_to_string(under(shown, &f.name))?;
+        let full = match f.full_redactions {
+            Some(n) => Some((std::fs::read_to_string(under(&hidden, &f.name))?, n)),
+            None => None,
+        };
         entries.push(Entry {
             name: f.name,
             text,
             redactions: f.redactions,
             full_only: f.full_only,
+            full,
         });
     }
     Ok((index.created, index.form, entries))
@@ -1177,7 +1384,851 @@ fn prune_bundles(env: &Env, new: &Path, sink: &DiagnosticsSink) {
     }
 }
 
-/// `text` redacted line by line.
+/// The custom nodes of the shareable form's entries as `custom node <n>`: a
+/// node's name is its `custom_nodes` folder, which may be one you made, and the suite keeps no
+/// list of the nodes it knows, so no name stays; each node's version and commit stay. A name
+/// has one number in every entry (`engines.json`'s captures and changes, `finding.json`'s
+/// records and "what changed" fields), from 1 in the order of the names. The full form keeps
+/// the names.
+fn number_nodes(entries: &mut [(&'static str, Value, bool)]) {
+    let mut names = BTreeSet::new();
+    for (name, value, full_only) in entries.iter_mut() {
+        if !*full_only {
+            each_node_name(name, value, &mut |node| {
+                names.insert(node.clone());
+            });
+        }
+    }
+    let numbers: BTreeMap<String, usize> = names
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| (name, i + 1))
+        .collect();
+    for (name, value, full_only) in entries.iter_mut() {
+        if !*full_only {
+            each_node_name(name, value, &mut |node| {
+                if let Some(n) = numbers.get(node.as_str()) {
+                    *node = format!("custom node {n}");
+                }
+            });
+        }
+    }
+}
+
+/// The dotted path of a node's field in "what changed" (`comfyui.nodes.<name>`), before its
+/// name.
+const NODE_FIELD: &str = "comfyui.nodes.";
+
+/// `f` on each custom node's name in the entry `entry` ([`number_nodes`]).
+fn each_node_name(entry: &str, value: &mut Value, f: &mut dyn FnMut(&mut String)) {
+    fn in_list(list: Option<&mut Value>, f: &mut dyn FnMut(&mut String)) {
+        for node in list.and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(Value::String(name)) = node.get_mut("name") {
+                f(name);
+            }
+        }
+    }
+    fn in_changes(changes: Option<&mut Value>, f: &mut dyn FnMut(&mut String)) {
+        let fields = changes
+            .and_then(|c| c.get_mut("fields"))
+            .and_then(Value::as_array_mut);
+        for field in fields.into_iter().flatten() {
+            if let Some(Value::String(path)) = field.get_mut("field")
+                && let Some(name) = path.strip_prefix(NODE_FIELD)
+            {
+                let mut name = name.to_string();
+                f(&mut name);
+                *path = format!("{NODE_FIELD}{name}");
+            }
+        }
+    }
+    match entry {
+        "engines.json" => {
+            let Some(environment) = value.get_mut("environment") else {
+                return;
+            };
+            let captures = environment
+                .get_mut("captures")
+                .and_then(Value::as_array_mut);
+            for capture in captures.into_iter().flatten() {
+                in_list(capture.get_mut("nodes"), f);
+            }
+            let changes = environment.get_mut("changes").and_then(Value::as_array_mut);
+            for change in changes.into_iter().flatten() {
+                if change["what"] == "node"
+                    && let Some(Value::String(name)) = change.get_mut("name")
+                {
+                    f(name);
+                }
+            }
+        }
+        "finding.json" => {
+            in_changes(value.get_mut("what_changed"), f);
+            let occurrences = value.get_mut("occurrences").and_then(Value::as_array_mut);
+            for occurrence in occurrences.into_iter().flatten() {
+                let nodes = occurrence
+                    .get_mut("record")
+                    .and_then(|r| r.get_mut("comfyui"))
+                    .and_then(|c| c.get_mut("nodes"));
+                in_list(nodes, f);
+                in_changes(occurrence.get_mut("what_changed"), f);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The default workspace's `registry/models.yaml`: the
+/// SHA-256s (bare lowercase hex) of the model files it records as from a hub (a file's
+/// `source`), and each file's name with its SHA-256 when it has one; none without a workspace
+/// or a registry that can be read. Nothing is looked up anywhere else.
+fn registry_models(env: &Env) -> (HashSet<String>, Vec<(String, Option<String>)>) {
+    let workspace = crate::workspace::default_of(env).map(|w| w.path);
+    let (registry, _) = crate::engines::comfyui::inventory::read_registry(workspace.as_deref());
+    let mut hub = HashSet::new();
+    let mut names = Vec::new();
+    for model in registry {
+        hub.extend(model.hub_files.into_iter().map(|(hash, _)| hash));
+        names.extend(model.file_names);
+    }
+    (hub, names)
+}
+
+/// The model file extensions the backstop reads a name by ([`Numbering::text`]), longest first
+/// where one starts another.
+const MODEL_EXTENSIONS: &[&str] = &["safetensors", "ckpt", "pth", "pt", "bin", "gguf", "sft"];
+
+/// The suite's QML files, repo-relative, one a line: every `.qml`, `.js` and `.mjs` file the
+/// build ships in a Qt resource. Checked in, and checked against the build's own generated
+/// resource files at PR-ready (the CTest `suite_qml_list_matches_cmake`, label `deploy`, which
+/// writes the new text to `build/<preset>/suite_qml.new.txt` on a mismatch; copy it over the
+/// list). It can't see QML CMake doesn't build: a cxx-qt module's in a `build.rs`, QML read
+/// from disk, or a hand-written `.qrc` (none exists). The lil-core test `suite_qml_list` checks
+/// that each listed file exists and that the list is sorted, with no duplicate.
+const SUITE_QML_FILES: &str = include_str!("suite_qml.txt");
+
+/// What the shareable form numbers: each exact name it swaps for its label in every entry,
+/// the file and QML places both forms keep whole from the path rule, and what the model
+/// backstop keeps.
+///
+/// - **A file place** (`file:<name>`) of a finding Diagnostics holds keeps its name when the
+///   name is one of [`SUITE_FILE_NAMES`]. Any other becomes `file:inbox file <n>` when the
+///   Inbox's taking of ComfyUI's outputs ever met it ([`INBOX_TAKE_OP`]), else
+///   `file:file <n>`, the two counted apart from 1 in the order of the names, with its
+///   extension when that is one of [`lil_platform::path_text::KEPT_EXTENSIONS`] or
+///   [`MEDIA_EXTENSIONS`].
+/// - **A QML place** (`qml:<file>[:<line>]`) keeps its file when it is the suite's own: one
+///   of [`SUITE_QML_FILES`], the files of the QML modules the apps bundle, by its repo path or
+///   its name alone, or `<path>`. Any other file, whatever its shape, is
+///   numbered as a file place's name is, the same name one label; a relative path's name
+///   alone is swapped for that label too.
+/// - The name of a numbered place is swapped for its label wherever that exact text stands
+///   (in any case, not inside a longer run of letters and digits): in the finding, its
+///   messages and details, `errors.json` and the logs. A name the place cut (over
+///   [`MAX_SUBJECT_CHARS`]) is swapped whole: its kept start, then anything within one name up
+///   to its extension. The id of a finding at such a place, a hash of the
+///   place, becomes `finding <n>`.
+/// - **A model file** ([`Numbering::number_models`]) keeps its name only when its SHA-256 is
+///   a hub file's; any other is `model <n>.<extension>`, its name swapped wherever it stands
+///   as a whole model name; any other model name is numbered after them by the backstop
+///   ([`Numbering::unknown_models`]).
+#[derive(Debug, Default)]
+struct Numbering {
+    /// Each name or finding id swapped, ASCII lower-cased, and its label.
+    words: BTreeMap<String, String>,
+    /// The names of [`Numbering::words`] that are model files' (swapped only as whole model
+    /// names).
+    model_words: HashSet<String>,
+    /// Each name a place cut: its kept stem and its `.<extension>`, both
+    /// ASCII lower-cased, and its label.
+    long: Vec<(String, String, String)>,
+    /// Every finding's file and QML place, kept whole from the path rule in both forms.
+    places: HashSet<String>,
+    /// The names of the model files from a hub, ASCII lower-cased: the backstop keeps them.
+    hub_names: HashSet<String>,
+    /// The model files' labels, ASCII lower-cased: the backstop keeps them.
+    model_labels: HashSet<String>,
+    /// How many model files are numbered: the backstop's numbers come after.
+    models: usize,
+    /// Each model name the backstop numbered, lower-cased, and its number.
+    unknown: Mutex<BTreeMap<String, usize>>,
+}
+
+/// A QML place's file: `<file>` of `<file>:<line>`, or the whole subject with no line.
+fn qml_place_file(subject: &str) -> &str {
+    match subject.rsplit_once(':') {
+        Some((file, line)) if !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()) => file,
+        _ => subject,
+    }
+}
+
+/// Whether a QML place's file is the suite's own ([`Numbering`]): `<path>`, or one of
+/// [`SUITE_QML_FILES`] by its repo path or its name alone.
+fn suite_qml_file(file: &str) -> bool {
+    file == lil_platform::path_text::PATH
+        || SUITE_QML_FILES.lines().map(str::trim).any(|suite| {
+            !suite.is_empty()
+                && (suite == file || suite.rsplit('/').next().is_some_and(|name| name == file))
+        })
+}
+
+impl Numbering {
+    /// The file and QML places of the findings `diagnostics` holds, numbered (above). It takes
+    /// the findings' lock: call it with no other lock held.
+    fn of(diagnostics: &Diagnostics) -> Numbering {
+        let found = lock(&diagnostics.findings).at_places(INBOX_TAKE_OP);
+        let mut numbering = Numbering::default();
+        // Each numbered name, whether the Inbox met it, and its findings' ids.
+        let mut names: BTreeMap<String, (bool, BTreeSet<String>)> = BTreeMap::new();
+        for (id, place, inbox) in found {
+            let (name, own) = match place.split_once(':') {
+                Some(("file", name)) => (
+                    name.to_string(),
+                    SUITE_FILE_NAMES
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(name)),
+                ),
+                Some(("qml", subject)) => {
+                    let file = qml_place_file(subject);
+                    (file.to_string(), suite_qml_file(file))
+                }
+                _ => continue,
+            };
+            numbering.places.insert(place);
+            if name.is_empty() || own {
+                continue;
+            }
+            let held = names.entry(name).or_default();
+            held.0 |= inbox;
+            held.1.insert(id);
+        }
+        let (mut inbox_files, mut other_files, mut ids) = (0, 0, 0);
+        for (name, (inbox, place_ids)) in names {
+            let label = if inbox {
+                inbox_files += 1;
+                format!("inbox file {inbox_files}{}", kept_extension(&name))
+            } else {
+                other_files += 1;
+                format!("file {other_files}{}", kept_extension(&name))
+            };
+            let key = name.to_ascii_lowercase();
+            if name.chars().count() >= MAX_SUBJECT_CHARS {
+                // Its kept extension as `cut_name` keeps one, else none: the rest of the name.
+                let (stem, extension) = match key.rsplit_once('.') {
+                    Some((stem, extension))
+                        if !stem.is_empty()
+                            && !extension.is_empty()
+                            && extension.chars().count() <= MAX_EXTENSION_CHARS
+                            && extension.chars().all(char::is_alphanumeric) =>
+                    {
+                        (stem.to_string(), format!(".{extension}"))
+                    }
+                    _ => (key.clone(), String::new()),
+                };
+                numbering.long.push((stem, extension, label.clone()));
+            }
+            if let Some((_, last)) = key.rsplit_once('/') {
+                numbering
+                    .words
+                    .entry(last.to_string())
+                    .or_insert(label.clone());
+            }
+            numbering.words.entry(key).or_insert(label);
+            for id in place_ids {
+                ids += 1;
+                numbering
+                    .words
+                    .entry(id.to_ascii_lowercase())
+                    .or_insert(format!("finding {ids}"));
+            }
+        }
+        numbering
+    }
+
+    /// The model files the shareable form shows: those of
+    /// `entries` (`finding.json`'s records and "what changed" fields) and of `seen` (the
+    /// inventory's and the registry's files, each name with its SHA-256 when known). A file
+    /// whose SHA-256 is one of `hub` keeps its name; any other is `model <n>`, with its name's
+    /// extension, the same file (by its SHA-256, or by its name when it has none) one number
+    /// in every entry, from 1 in the order of the names. A name that only files not from a
+    /// hub hold is swapped wherever it stands too.
+    fn number_models(
+        &mut self,
+        entries: &mut [(&'static str, Value, bool)],
+        hub: &HashSet<String>,
+        seen: &[(String, Option<String>)],
+    ) {
+        // The file a site names: the SHA-256 of its first file not from a hub, or its name
+        // when it has no hash; `None` when every file it names is from a hub.
+        let file_of = |id: &str, hashes: &[String]| -> Option<String> {
+            if hashes.is_empty() {
+                return Some(format!("name:{}", id.to_ascii_lowercase()));
+            }
+            hashes.iter().find(|h| !hub.contains(*h)).cloned()
+        };
+        let mut files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut hub_names: HashSet<String> = HashSet::new();
+        let mut add = |id: &str, hashes: &[String]| match file_of(id, hashes) {
+            Some(file) => {
+                files
+                    .entry(id.to_ascii_lowercase())
+                    .or_default()
+                    .insert(file);
+            }
+            None => {
+                hub_names.insert(id.to_ascii_lowercase());
+            }
+        };
+        for (name, value, full_only) in entries.iter_mut() {
+            if !*full_only {
+                each_model(name, value, &mut |id, hashes| add(id, hashes));
+            }
+        }
+        for (name, hash) in seen {
+            if !name.trim().is_empty() {
+                add(name.trim(), hash.as_slice());
+            }
+        }
+        // Each file's number; a name's label is that number with the name's own extension.
+        let mut numbers: HashMap<String, usize> = HashMap::new();
+        for ids_files in files.values() {
+            for file in ids_files {
+                let n = numbers.len() + 1;
+                numbers.entry(file.clone()).or_insert(n);
+            }
+        }
+        let mut made: HashSet<String> = HashSet::new();
+        let mut label = |id: &str, n: usize| {
+            let label = format!("model {n}{}", extension_of(id));
+            made.insert(label.to_ascii_lowercase());
+            label
+        };
+        for (name, value, full_only) in entries.iter_mut() {
+            if !*full_only {
+                each_model(name, value, &mut |id, hashes| {
+                    if let Some(n) = file_of(id, hashes).and_then(|f| numbers.get(&f)) {
+                        *id = label(id, *n);
+                    }
+                });
+            }
+        }
+        for (id, ids_files) in files {
+            if hub_names.contains(&id) {
+                continue;
+            }
+            if let Some(n) = ids_files.iter().next().and_then(|f| numbers.get(f)) {
+                let label = label(&id, *n);
+                self.model_words.insert(id.clone());
+                self.words.entry(id).or_insert(label);
+            }
+        }
+        self.models = numbers.len();
+        self.model_labels.extend(made);
+        self.hub_names.extend(hub_names);
+    }
+
+    /// `text` as the shareable form holds it, and how many values were replaced: first each
+    /// name and id of [`Numbering::words`] swapped for its label wherever it stands
+    /// ([`Numbering::swap`]), then, in the text between the labels, each model file name the
+    /// bundle doesn't know numbered ([`Numbering::unknown_models`]). So a known name is swapped
+    /// whole before the backstop could cut it, and the backstop never reads a label.
+    fn text(&self, text: &str) -> (String, u32) {
+        let mut out = String::with_capacity(text.len());
+        let mut n = 0u32;
+        for piece in self.swap(text) {
+            match piece {
+                Piece::Label(label) => {
+                    out.push_str(label);
+                    n += 1;
+                }
+                Piece::Text(text) => n += self.unknown_models(text, &mut out),
+            }
+        }
+        (out, n)
+    }
+
+    /// `text` cut into its own text and the labels of the names of [`Numbering::words`] and
+    /// [`Numbering::long`] it holds, each swapped wherever that exact text stands, in any case,
+    /// but within a longer run of letters and digits. A word of letters alone right before a
+    /// `:` and a character that isn't white space, with no `:` right before it, is a place's
+    /// component or a scheme (`file:`, `process:`), not a name. A model file's name is swapped
+    /// only where it stands as a whole model name, its words back to where the backstop would
+    /// start it its own ([`name_start`]); elsewhere the backstop numbers the whole name. Any
+    /// other name inside the model name the backstop takes at the next model extension on its
+    /// line (`Sample.safetensors` or `Other Sample Name.safetensors` for a place `Sample`) is
+    /// left to the backstop, which numbers that model name whole.
+    fn swap<'a>(&'a self, text: &'a str) -> Vec<Piece<'a>> {
+        if self.words.is_empty() && self.long.is_empty() {
+            return vec![Piece::Text(text)];
+        }
+        // The words by their first character in lower case, longest first.
+        let mut by_first: HashMap<char, Vec<(&str, &str)>> = HashMap::new();
+        for (word, label) in &self.words {
+            if let Some(first) = word.chars().next() {
+                by_first
+                    .entry(lower(first))
+                    .or_default()
+                    .push((word, label));
+            }
+        }
+        for list in by_first.values_mut() {
+            list.sort_by_key(|(word, _)| std::cmp::Reverse(word.len()));
+        }
+        let mut pieces = Vec::new();
+        // Where the text not yet cut starts, where the next character is, and the one before.
+        let (mut from, mut i) = (0, 0);
+        let mut before: Option<char> = None;
+        while let Some(c) = text[i..].chars().next() {
+            let starts = before.is_none_or(|b| !b.is_alphanumeric());
+            let after_colon = before == Some(':');
+            let long = || {
+                self.long.iter().find_map(|(stem, extension, label)| {
+                    let stem_end = i + matched(&text[i..], stem)?;
+                    // A stem whose cut only seemed to keep an extension ends as one with none.
+                    long_end(text, stem_end, extension)
+                        .or_else(|| long_end(text, stem_end, ""))
+                        .map(|end| (end, label.as_str()))
+                })
+            };
+            let word = || {
+                by_first.get(&lower(c)).and_then(|list| {
+                    list.iter().find_map(|(word, label)| {
+                        let end = i + matched(&text[i..], word)?;
+                        // A model file's name only as a whole model name; any other name
+                        // not inside a model name, which the backstop numbers whole.
+                        let whole = if self.model_words.contains(*word) {
+                            let line = text[..i].rfind('\n').map_or(0, |at| at + 1);
+                            name_start(&text[line..], i - line) == i - line
+                        } else {
+                            !self.in_model_name(text, i)
+                        };
+                        (whole && ends_name(text, end, word, after_colon)).then_some((end, *label))
+                    })
+                })
+            };
+            match starts.then(|| long().or_else(word)).flatten() {
+                Some((end, label)) => {
+                    if from < i {
+                        pieces.push(Piece::Text(&text[from..i]));
+                    }
+                    pieces.push(Piece::Label(label));
+                    before = text[..end].chars().next_back();
+                    (from, i) = (end, end);
+                }
+                None => {
+                    before = Some(c);
+                    i += c.len_utf8();
+                }
+            }
+        }
+        if from < text.len() {
+            pieces.push(Piece::Text(&text[from..]));
+        }
+        pieces
+    }
+
+    /// The backstop for model names: pushes `text` to `out` with each name
+    /// that ends in a model extension ([`MODEL_EXTENSIONS`], not inside a longer run of letters
+    /// and digits) numbered `model <n>.<extension>`, after the model files' numbers, one
+    /// number per name in the bundle, unless the whole name is a hub file's name or a model
+    /// label (kept) or a known model file's name (its label). A name reaches back as
+    /// [`name_start`] says, and at least to the start of a known model file's name it ends
+    /// in, whatever marks that holds; one with no letter or digit before its extension
+    /// (`*.safetensors`) is no name. It errs toward hiding: words before a name with no mark
+    /// or lead-in between go with it. Returns how many it replaced.
+    fn unknown_models(&self, text: &str, out: &mut String) -> u32 {
+        let mut n = 0u32;
+        for line in text.split_inclusive('\n') {
+            // Where the text not yet pushed starts.
+            let mut from = 0;
+            let mut i = 0;
+            while let Some(dot) = line[i..].find('.').map(|d| i + d) {
+                i = dot + 1;
+                let Some(end) = model_extension_end(line, dot) else {
+                    continue;
+                };
+                i = end;
+                let mut start = name_start(line, dot);
+                if let Some(known) = self.model_word_start(line, end)
+                    && known < start
+                {
+                    start = name_start(line, known);
+                }
+                if !line[start..dot].chars().any(char::is_alphanumeric) {
+                    continue;
+                }
+                let name = &line[start..end].to_ascii_lowercase();
+                let label = if self.hub_names.contains(name) || self.model_labels.contains(name) {
+                    continue;
+                } else if let Some(label) = self.words.get(name) {
+                    label.clone()
+                } else {
+                    self.unknown_label(&line[start..end])
+                };
+                out.push_str(&line[from..start]);
+                out.push_str(&label);
+                n += 1;
+                from = end;
+            }
+            out.push_str(&line[from..]);
+        }
+        n
+    }
+
+    /// Whether byte `i` of `text` is inside the model name the backstop
+    /// ([`Numbering::unknown_models`]) takes at the next model extension on its line.
+    fn in_model_name(&self, text: &str, i: usize) -> bool {
+        let start = text[..i].rfind('\n').map_or(0, |at| at + 1);
+        let line = &text[start..text[i..].find('\n').map_or(text.len(), |at| i + at)];
+        let at = i - start;
+        let Some((dot, end)) = line[at..]
+            .match_indices('.')
+            .find_map(|(d, _)| model_extension_end(line, at + d).map(|end| (at + d, end)))
+        else {
+            return false;
+        };
+        let mut from = name_start(line, dot);
+        if let Some(known) = self.model_word_start(line, end)
+            && known < from
+        {
+            from = name_start(line, known);
+        }
+        from <= at
+    }
+
+    /// Where the longest known model file's name ([`Numbering::model_words`]) that `line`
+    /// holds ending at byte `end` starts, in any ASCII case and not inside a longer run of
+    /// letters and digits.
+    fn model_word_start(&self, line: &str, end: usize) -> Option<usize> {
+        let head = line[..end].to_ascii_lowercase();
+        self.model_words
+            .iter()
+            .filter(|word| {
+                head.ends_with(word.as_str())
+                    && !head[..end - word.len()]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_alphanumeric)
+            })
+            .map(|word| end - word.len())
+            .min()
+    }
+
+    /// The label of a model name the bundle doesn't know: `model <n>.<extension>`, its number
+    /// after the model files' ([`Numbering::models`]), one per name in any case.
+    fn unknown_label(&self, name: &str) -> String {
+        let mut unknown = lock(&self.unknown);
+        let next = self.models + unknown.len() + 1;
+        let n = *unknown.entry(name.to_lowercase()).or_insert(next);
+        format!("model {n}{}", extension_of(name))
+    }
+}
+
+/// A stretch of text as [`Numbering::swap`] cuts it: the text's own, or a label it put in.
+enum Piece<'a> {
+    Text(&'a str),
+    Label(&'a str),
+}
+
+/// The ComfyUI phrases a model name follows in its log lines, in lower case:
+/// the backstop never reaches back past one that opens a line or a
+/// message ([`lead_in_end`]).
+const MODEL_LEAD_INS: &[&str] = &[
+    "requested to load",
+    "loading",
+    "loaded",
+    "unloading",
+    "unloaded",
+];
+
+/// The end of the model extension ([`MODEL_EXTENSIONS`]) after the `.` at byte `dot` of
+/// `line`, when one is there and no letter or digit follows it.
+fn model_extension_end(line: &str, dot: usize) -> Option<usize> {
+    let rest = &line[dot + 1..];
+    let ext = MODEL_EXTENSIONS.iter().find(|e| {
+        rest.get(..e.len())
+            .is_some_and(|r| r.eq_ignore_ascii_case(e))
+            && !rest[e.len()..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric)
+    })?;
+    Some(dot + 1 + ext.len())
+}
+
+/// Where the model name that ends at byte `dot` of `line` (its extension's dot) starts
+/// ([`Numbering::unknown_models`]). It reaches back to the nearest of:
+/// - a closing bracket whose opening bracket is before the model name before it, with a letter
+///   or digit after it (`(A.pt), B`; the words before it are prose), an opening bracket that
+///   no closing bracket of its kind after it closes (unless the stretch holds a closing
+///   bracket that no opening bracket opens), a `"`, a backtick, a `=`, a `: `, or a `'` with
+///   no letter or digit right before it (an apostrophe is in a name: `O'Brien`);
+///   within a bracketed part (`(SDXL)`, `[v2]`, `(1)`) none of these ends it, and a closing
+///   bracket that no opening bracket opens is part of the name (`Name v2)`);
+/// - the end of a ComfyUI lead-in ([`lead_in_end`]);
+/// - the end of the model name before it on the line;
+/// - the line's start;
+///
+/// and leaves out the white space, `,` and `;` after that.
+fn name_start(line: &str, dot: usize) -> usize {
+    let head = &line[..dot];
+    // The end of the model name before it.
+    let from = head
+        .match_indices('.')
+        .filter_map(|(at, _)| model_extension_end(line, at).filter(|end| *end <= dot))
+        .next_back()
+        .unwrap_or(0);
+    // The line's brackets up to the name, paired from the left, each closing bracket with the
+    // nearest open one of its kind. Of the closing brackets after `from`: those whose opening
+    // bracket is before `from` (they close around the name before), and whether one has none.
+    let (mut open, mut paired) = (Vec::<(usize, char)>::new(), HashSet::new());
+    let (mut outer, mut stray) = (HashSet::new(), false);
+    for (at, c) in head.char_indices() {
+        let opener = match c {
+            '(' | '[' | '{' | '<' => {
+                open.push((at, c));
+                continue;
+            }
+            ')' => '(',
+            ']' => '[',
+            '}' => '{',
+            '>' => '<',
+            _ => continue,
+        };
+        if open.last().is_some_and(|(_, o)| *o == opener) {
+            let (o, _) = open.pop().expect("an open bracket");
+            if o >= from {
+                paired.insert(o);
+                paired.insert(at);
+            } else if at >= from {
+                outer.insert(at);
+            }
+        } else if at >= from {
+            stray = true;
+        }
+    }
+    let head = &line[from..dot];
+    let mut depth = 0usize;
+    let mut mark = None;
+    let mut chars = head.char_indices().rev().peekable();
+    while let Some((at, c)) = chars.next() {
+        let free = depth == 0;
+        match c {
+            ')' | ']' | '}' | '>' if paired.contains(&(from + at)) => depth += 1,
+            '(' | '[' | '{' | '<' if paired.contains(&(from + at)) => depth -= 1,
+            // Right before the extension it closes around the name itself (`(A.pt, B).pt`).
+            ')' | ']' | '}' | '>'
+                if outer.contains(&(from + at))
+                    && head[at + 1..].chars().any(char::is_alphanumeric) =>
+            {
+                mark = Some(at + 1);
+                break;
+            }
+            '(' | '[' | '{' | '<' if !stray => {
+                mark = Some(at + 1);
+                break;
+            }
+            '"' | '`' | '=' if free => {
+                mark = Some(at + 1);
+                break;
+            }
+            '\'' if free && !chars.peek().is_some_and(|(_, b)| b.is_alphanumeric()) => {
+                mark = Some(at + 1);
+                break;
+            }
+            ':' if free && head[at + 1..].starts_with(' ') => {
+                mark = Some(at + 2);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let start = (from + mark.unwrap_or(0)).max(lead_in_end(line, dot));
+    let rest = &line[start..dot];
+    start + (rest.len() - rest.trim_start_matches([' ', '\t', ',', ';']).len())
+}
+
+/// The end of the ComfyUI lead-in ([`MODEL_LEAD_INS`]) before byte `dot` of `line`, with
+/// white space after it, at the start of the line or of a quoted string (a JSON message),
+/// after white space alone or after a log prefix that ends in `] ` or `: `;
+/// 0 with none. A lead-in phrase anywhere else is the text's own, a
+/// name's words among it.
+fn lead_in_end(line: &str, dot: usize) -> usize {
+    let lower = line[..dot].to_ascii_lowercase();
+    MODEL_LEAD_INS
+        .iter()
+        .filter_map(|phrase| {
+            lower
+                .match_indices(phrase)
+                .filter(|(at, _)| {
+                    let before = &lower[..*at];
+                    let trimmed = before.trim_end();
+                    let opens = trimmed.is_empty()
+                        || trimmed.ends_with('"')
+                        || (trimmed.len() < before.len() && trimmed.ends_with([']', ':']));
+                    opens && lower[at + phrase.len()..].starts_with(char::is_whitespace)
+                })
+                .map(|(at, _)| at + phrase.len())
+                .last()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The end of a long name ([`Numbering::long`]) whose stem's kept start ends at `stem_end` of
+/// `text`: the end of the first `extension` (with its dot, in any case) after it that ends a
+/// name, within one name (no line break, tab, `"`, `\` or `/` before it, and at most
+/// [`MAX_LONG_NAME_BYTES`] on). With no extension (its place kept none), the rest of the name:
+/// up to the first of those, a `:` (no Windows name holds one) or the text's end, whatever
+/// its place's cut left out. [`Numbering::swap`] falls back to that end when a stem's cut only
+/// seemed to keep an extension (a dot in its first characters).
+fn long_end(text: &str, stem_end: usize, extension: &str) -> Option<usize> {
+    let rest = &text[stem_end..];
+    if extension.is_empty() {
+        // A Windows file name holds no `:`.
+        let end = rest.find(['\n', '\r', '\t', '"', '\\', '/', ':']);
+        return Some(stem_end + end.unwrap_or(rest.len()));
+    }
+    for (at, c) in rest.char_indices() {
+        if at > MAX_LONG_NAME_BYTES || matches!(c, '\n' | '\r' | '\t' | '"' | '\\' | '/') {
+            return None;
+        }
+        if let Some(n) = matched(&rest[at..], extension)
+            && ends_name(text, stem_end + at + n, extension, false)
+        {
+            return Some(stem_end + at + n);
+        }
+    }
+    None
+}
+
+/// How far past its kept start a long name's extension is looked for, in bytes.
+const MAX_LONG_NAME_BYTES: usize = 4096;
+
+/// `c` in lower case (its first character when that is more than one).
+fn lower(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+/// How many bytes at the start of `text` are `word` in any case, character by character.
+fn matched(text: &str, word: &str) -> Option<usize> {
+    let mut chars = text.char_indices();
+    for w in word.chars() {
+        let (_, c) = chars.next()?;
+        if !c.to_lowercase().eq(w.to_lowercase()) {
+            return None;
+        }
+    }
+    Some(chars.next().map_or(text.len(), |(at, _)| at))
+}
+
+/// Whether a match of `word` that ends at `end` of `text` ends a name: the text's end, or a
+/// character that isn't a letter or digit. A word of letters alone right before a `:` and a
+/// character that isn't white space is a place's component or a scheme (`file:`,
+/// `process:`), not a name, unless a `:` comes right before it (`after_colon`: the subject of
+/// `qml:<file>:<line>`).
+fn ends_name(text: &str, end: usize, word: &str, after_colon: bool) -> bool {
+    let mut after = text[end..].chars();
+    match after.next() {
+        None => true,
+        Some(':') => {
+            after_colon
+                || !word.bytes().all(|b| b.is_ascii_alphabetic())
+                || after.next().is_none_or(char::is_whitespace)
+        }
+        Some(next) => !next.is_alphanumeric(),
+    }
+}
+
+/// `.<extension>` of a file name `name` when the extension is one a numbered file keeps
+/// ([`Numbering`]); empty otherwise.
+fn kept_extension(name: &str) -> String {
+    let kept = |e: &str| {
+        lil_platform::path_text::KEPT_EXTENSIONS
+            .iter()
+            .chain(MEDIA_EXTENSIONS)
+            .any(|k| k.eq_ignore_ascii_case(e))
+    };
+    match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() && kept(extension) => format!(".{extension}"),
+        _ => String::new(),
+    }
+}
+
+/// `.<extension>` of a model file's name, whatever it is; empty for none.
+fn extension_of(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, extension))
+            if !stem.is_empty()
+                && !extension.is_empty()
+                && extension.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            format!(".{extension}")
+        }
+        _ => String::new(),
+    }
+}
+
+/// The dotted path of a model file's field in "what changed" (`models.<id>`), before its name.
+const MODEL_FIELD: &str = "models.";
+
+/// `f` on each model file's name in the entry `entry` with the SHA-256s it names (bare
+/// lowercase hex): `finding.json`'s records' `models` and its "what changed" `models.<id>`
+/// fields ([`Numbering::number_models`]).
+fn each_model(entry: &str, value: &mut Value, f: &mut dyn FnMut(&mut String, &[String])) {
+    fn bare(hash: &str) -> String {
+        let hash = hash.trim().to_ascii_lowercase();
+        hash.strip_prefix("sha256:").unwrap_or(&hash).to_string()
+    }
+    fn in_changes(changes: Option<&mut Value>, f: &mut dyn FnMut(&mut String, &[String])) {
+        let fields = changes
+            .and_then(|c| c.get_mut("fields"))
+            .and_then(Value::as_array_mut);
+        for field in fields.into_iter().flatten() {
+            let hashes: Vec<String> = ["was", "now"]
+                .iter()
+                .filter_map(|k| field.get(*k).and_then(Value::as_str))
+                .flat_map(|v| v.split(','))
+                .map(bare)
+                .filter(|h| !h.is_empty())
+                .collect();
+            if let Some(Value::String(path)) = field.get_mut("field")
+                && let Some(name) = path.strip_prefix(MODEL_FIELD)
+            {
+                let mut name = name.to_string();
+                f(&mut name, &hashes);
+                *path = format!("{MODEL_FIELD}{name}");
+            }
+        }
+    }
+    if entry != "finding.json" {
+        return;
+    }
+    in_changes(value.get_mut("what_changed"), f);
+    let occurrences = value.get_mut("occurrences").and_then(Value::as_array_mut);
+    for occurrence in occurrences.into_iter().flatten() {
+        let models = occurrence
+            .get_mut("record")
+            .and_then(|r| r.get_mut("models"))
+            .and_then(Value::as_array_mut);
+        for model in models.into_iter().flatten() {
+            let hashes: Vec<String> = model
+                .get("sha256")
+                .and_then(Value::as_str)
+                .map(bare)
+                .filter(|h| !h.is_empty())
+                .into_iter()
+                .collect();
+            if let Some(Value::String(id)) = model.get_mut("id") {
+                f(id, &hashes);
+            }
+        }
+        in_changes(occurrence.get_mut("what_changed"), f);
+    }
+}
+
+/// `text` redacted line by line, and then each line's paths left out ([`without_paths`]; a
+/// JSON line's strings each on its own).
 fn redact_lines(redactor: &Compiled, text: &str) -> (String, u32) {
     let mut out = String::with_capacity(text.len());
     let mut n = 0;
@@ -1187,11 +2238,64 @@ fn redact_lines(redactor: &Compiled, text: &str) -> (String, u32) {
             None => (line, ""),
         };
         let (redacted, m) = redactor.text(body);
-        n += m;
-        out.push_str(&redacted);
+        let json = serde_json::from_str::<serde::de::IgnoredAny>(&redacted).is_ok();
+        let (cut, p) = without_paths(&redacted, json, &HashSet::new());
+        n += m + p;
+        out.push_str(&cut);
         out.push_str(end);
     }
     (out, n)
+}
+
+/// `text` (redacted) with each path left out by the path rule the core and the apps share
+/// ([`lil_platform::path_text::without_paths`]; the profile folder is already its
+/// placeholder), and how many paths went. In a JSON text (`json`), each string's value goes
+/// through the rule on its own and is written back as a JSON string, so the JSON stays whole,
+/// but for a string that is one of `keep` (a finding's file place, `file:<name>`, which holds
+/// a file's name alone: [`Numbering`]); any other text goes through it line by line.
+fn without_paths(text: &str, json: bool, keep: &HashSet<String>) -> (String, u32) {
+    use lil_platform::path_text::{PATH, Profile};
+    let cut = |s: &str| lil_platform::path_text::without_paths(s, &Profile::default());
+    let paths = |s: &str| s.matches(PATH).count();
+    let out = if json {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(open) = rest.find('"') {
+            out.push_str(&rest[..open]);
+            // The string's end: the next `"` no `\` escapes.
+            let body = &rest[open + 1..];
+            let mut escaped = false;
+            let close = body.char_indices().find_map(|(k, c)| {
+                let end = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                end.then_some(k)
+            });
+            let Some(close) = close else {
+                out.push_str(&rest[open..]);
+                rest = "";
+                break;
+            };
+            let token = &rest[open..open + close + 2];
+            match serde_json::from_str::<String>(token) {
+                Ok(value) if !keep.contains(&value) && cut(&value) != value => {
+                    out.push_str(&serde_json::to_string(&cut(&value)).unwrap_or_default());
+                }
+                _ => out.push_str(token),
+            }
+            rest = &rest[open + close + 2..];
+        }
+        out.push_str(rest);
+        out
+    } else {
+        text.split_inclusive('\n')
+            .map(|line| match line.strip_suffix('\n') {
+                Some(body) => cut(body) + "\n",
+                None => cut(line),
+            })
+            .collect()
+    };
+    let n = paths(&out).saturating_sub(paths(text));
+    (out, u32::try_from(n).unwrap_or(u32::MAX))
 }
 
 /// The process and date of a log's file name `<process>.<YYYY-MM-DD>.log`, when it is one.
@@ -1343,4 +2447,354 @@ fn zip_time(unix_secs: i64) -> zip::DateTime {
         num(17..19) as u8,
     )
     .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn numbering(words: &[(&str, &str)]) -> Numbering {
+        Numbering {
+            words: words
+                .iter()
+                .map(|(w, l)| (w.to_ascii_lowercase(), (*l).to_string()))
+                .collect(),
+            ..Numbering::default()
+        }
+    }
+
+    /// A numbered name is swapped wherever its exact text stands, in any
+    /// case, a place and a sentence's end among them, but within a longer run of
+    /// letters and digits; a label that holds another word isn't swapped again.
+    #[test] // spec: QA-084
+    fn a_numbered_name_is_swapped_wherever_it_stands() {
+        let n = numbering(&[
+            ("Sample Name.png", "inbox file 1.png"),
+            ("2026-12-20_Sample Name_00001_.png", "inbox file 2.png"),
+            ("file", "file 2"),
+            ("F-0a1b2c", "finding 1"),
+            ("Sämple Ä.png", "file 1.png"),
+            ("İtem.png", "file 3.png"),
+            ("GROSSE.png", "file 4.png"),
+        ]);
+        let cases = [
+            ("file:Sample Name.png", "file:inbox file 1.png"),
+            ("\"file:sample name.PNG\"", "\"file:inbox file 1.png\""),
+            (
+                "gave up on Sample Name.png.",
+                "gave up on inbox file 1.png.",
+            ),
+            (
+                "gave up on Sample Name.png: why",
+                "gave up on inbox file 1.png: why",
+            ),
+            (
+                "output 2026-12-20_Sample Name_00001_.png: locked",
+                "output inbox file 2.png: locked",
+            ),
+            ("Sample Name.png.bak", "inbox file 1.png.bak"),
+            ("my-Sample Name.png", "my-inbox file 1.png"),
+            ("xSample Name.png", "xSample Name.png"),
+            ("took SÄMPLE ä.PNG", "took file 1.png"),
+            ("Sample Name.pngs", "Sample Name.pngs"),
+            ("caused by F-0a1b2c", "caused by finding 1"),
+            ("files", "files"),
+            ("Ünïcode file", "Ünïcode file 2"),
+            ("process:file", "process:file 2"),
+            ("file: denied", "file 2: denied"),
+            ("Sample Name.png:3", "inbox file 1.png:3"),
+            // Not the exact text: another name, which stays.
+            ("took Sample  Name.png", "took Sample  Name.png"),
+            ("took Sample%20Name.png", "took Sample%20Name.png"),
+            ("took Sample_Name.png", "took Sample_Name.png"),
+            ("took Sample Name (1).png", "took Sample Name (1).png"),
+            ("took Sample Name.jpg", "took Sample Name.jpg"),
+            // Case folds one character to one: `İ` and `ß` have no such fold to `i` and `SS`.
+            ("took item.png", "took item.png"),
+            ("took große.png", "took große.png"),
+        ];
+        for (text, want) in cases {
+            assert_eq!(n.text(text).0, want, "{text}");
+        }
+        assert_eq!(n.text("file and Sample Name.png").1, 2);
+        assert_eq!(numbering(&[]).text("file").0, "file");
+        // A letters-only file is the subject of `qml:<file>:<line>`, after its
+        // `:`, and is swapped there too.
+        let q = numbering(&[("Sample", "file 1")]);
+        assert_eq!(q.text("qml:Sample:5").0, "qml:file 1:5");
+        assert_eq!(q.text("Sample: a warning").0, "file 1: a warning");
+        assert_eq!(q.text("Sample:x").0, "Sample:x");
+    }
+
+    /// A name its place cut is swapped whole, its kept start then anything
+    /// within one name up to its extension, in any case; not across a line, tab, quote or
+    /// separator; with no such extension after it, to the end of the name as one with none.
+    #[test] // spec: QA-084
+    fn a_long_name_is_swapped_whole() {
+        let mut n = numbering(&[]);
+        n.long.push((
+            "sample name".into(),
+            ".png".into(),
+            "inbox file 1.png".into(),
+        ));
+        let cases = [
+            (
+                "took Sample Name and the rest of it.png now",
+                "took inbox file 1.png now",
+            ),
+            (
+                "\"file\":\"SAMPLE NAME more.PNG\"",
+                "\"file\":\"inbox file 1.png\"",
+            ),
+            ("Sample Name.png", "inbox file 1.png"),
+            // No extension after it: the name ends as one with none.
+            ("Sample Name\tmore.png", "inbox file 1.png\tmore.png"),
+            ("Sample Name more.pngs", "inbox file 1.png"),
+            ("Sample Name more: locked", "inbox file 1.png: locked"),
+        ];
+        for (text, want) in cases {
+            assert_eq!(n.text(text).0, want, "{text}");
+        }
+        // One its place kept no extension for: its kept start, then the rest of the name.
+        let mut n = numbering(&[]);
+        n.long
+            .push(("sample name".into(), String::new(), "file 1".into()));
+        let cases = [
+            ("took Sample Name and more.tar-gz", "took file 1"),
+            ("\"file\":\"sample name x\",", "\"file\":\"file 1\","),
+            ("Sample Name x\nnext", "file 1\nnext"),
+            ("Sample Name x/y", "file 1/y"),
+            // A Windows name holds no `:`.
+            (
+                "Could not write Sample Name x: it is locked",
+                "Could not write file 1: it is locked",
+            ),
+        ];
+        for (text, want) in cases {
+            assert_eq!(n.text(text).0, want, "{text}");
+        }
+    }
+
+    /// A numbering that knows `models` as model files, numbered from 1 in that order, and
+    /// `hub` as hub files' names.
+    fn with_models(models: &[&str], hub: &[&str]) -> Numbering {
+        let mut n = Numbering::default();
+        for (i, name) in models.iter().enumerate() {
+            let key = name.to_ascii_lowercase();
+            let label = format!("model {}{}", i + 1, extension_of(name));
+            n.model_labels.insert(label.to_ascii_lowercase());
+            n.model_words.insert(key.clone());
+            n.words.insert(key, label);
+        }
+        n.models = models.len();
+        n.hub_names
+            .extend(hub.iter().map(|h| h.to_ascii_lowercase()));
+        n
+    }
+
+    /// A known model name is swapped whole, marks inside it
+    /// and all; a model name the bundle doesn't know is numbered after the known ones,
+    /// back to the nearest mark, lead-in or line start, a bracketed part or a space before its
+    /// extension and all; only a whole hub name or label stays, not a longer name that
+    /// ends in one or in a known name.
+    #[test] // spec: QA-084
+    fn an_unknown_model_name_is_numbered_back_to_a_mark() {
+        let fresh = || {
+            with_models(
+                &[
+                    "Sample O'Name.safetensors",
+                    "Sample Name (SDXL).safetensors",
+                    "Name=v2.safetensors",
+                    "Sample Person [Pony].safetensors",
+                    "Sample Wedding.safetensors",
+                    "base.safetensors",
+                ],
+                &["lora.safetensors"],
+            )
+        };
+        let cases = [
+            // Known names with a mark inside.
+            (
+                "Requested to load Sample O'Name.safetensors",
+                "Requested to load model 1.safetensors",
+            ),
+            (
+                "loading Sample Name (SDXL).safetensors, Name=v2.safetensors",
+                "loading model 2.safetensors, model 3.safetensors",
+            ),
+            (
+                "ckpt_name: 'Sample Other.safetensors' not in [\"Sample O'Name.safetensors\", \
+                 'Sample Person [Pony].safetensors', 'Sample Wedding.safetensors', \
+                 'lora.safetensors']",
+                "ckpt_name: 'model 7.safetensors' not in [\"model 1.safetensors\", \
+                 'model 4.safetensors', 'model 5.safetensors', 'lora.safetensors']",
+            ),
+            // A longer name ending in a hub, known or label name is numbered whole; words
+            // before a known name with no mark between go with it.
+            (
+                "Requested to load Sample Name LoRA.safetensors",
+                "Requested to load model 7.safetensors",
+            ),
+            ("Sample_Name_base.safetensors", "model 7.safetensors"),
+            ("got Sample base.safetensors", "model 7.safetensors"),
+            ("x Sample Name=v2.safetensors", "model 7.safetensors"),
+            ("Sample model 1.safetensors", "model 7.safetensors"),
+            (
+                "loaded Sample Wedding.safetensors and base.safetensors",
+                "loaded model 5.safetensors model 7.safetensors",
+            ),
+            ("lora.safetensors", "lora.safetensors"),
+            (
+                "Requested to load LoRA.safetensors",
+                "Requested to load LoRA.safetensors",
+            ),
+            // A bracket or a space right before the extension.
+            ("Sample Name (1).safetensors", "model 7.safetensors"),
+            ("got: Sample [v2].safetensors", "got: model 7.safetensors"),
+            ("Sample Name .safetensors", "model 7.safetensors"),
+            // A lead-in stays.
+            (
+                "Requested to load Sample LoRA.safetensors",
+                "Requested to load model 7.safetensors",
+            ),
+            (
+                "{\"message\":\"Loading Sample Name.SFT now\"}",
+                "{\"message\":\"Loading model 7.SFT now\"}",
+            ),
+            ("lora=Sample.pt, x", "lora=model 7.pt, x"),
+            (
+                "loaded A.safetensors, B.gguf",
+                "loaded model 7.safetensors, model 8.gguf",
+            ),
+            ("files (*.safetensors)", "files (*.safetensors)"),
+            (
+                "model.safetensorsx and x.binary",
+                "model.safetensorsx and x.binary",
+            ),
+            ("one\ntwo Sample.pth", "one\nmodel 7.pth"),
+            // A closing bracket no opening bracket opens is part of the name.
+            ("Sample Name v2).safetensors", "model 7.safetensors"),
+            ("Sample Name:).safetensors", "model 7.safetensors"),
+            ("Sample )(Name.safetensors", "model 7.safetensors"),
+            ("Sample Name]v2.safetensors", "model 7.safetensors"),
+            (
+                "lora_name: 'Sample) Name.safetensors'",
+                "lora_name: 'model 7.safetensors'",
+            ),
+            (
+                "Sample Name (1.safetensors",
+                "Sample Name (model 7.safetensors",
+            ),
+            (
+                "{\"fields\":{\"message\":\"got Sample Name:).safetensors\"}}",
+                "{\"fields\":{\"message\":\"model 7.safetensors\"}}",
+            ),
+            // A lead-in only where it opens a line or a message.
+            ("Sample Name loaded v2.safetensors", "model 7.safetensors"),
+            ("Loading Sample.safetensors", "Loading model 7.safetensors"),
+            (
+                "[12:00:01] Requested to load Sample.safetensors",
+                "[12:00:01] Requested to load model 7.safetensors",
+            ),
+            (
+                "lora: loaded Sample.safetensors",
+                "lora: loaded model 7.safetensors",
+            ),
+            // A `: ` ends a name: a Windows file name can't hold a `:`.
+            (
+                "Sample Name: Other.safetensors",
+                "Sample Name: model 7.safetensors",
+            ),
+            // Brackets of another kind leave the opening one unclosed, and the stray
+            // closing one makes it part of the name.
+            ("Sample (Name].safetensors", "model 7.safetensors"),
+            ("Sample <Name> (x].safetensors", "model 7.safetensors"),
+            // A closing bracket around the model name before ends the next one.
+            (
+                "list: (A.safetensors), (B.safetensors)",
+                "list: (model 7.safetensors), (model 8.safetensors)",
+            ),
+            (
+                "x (A.safetensors) is bigger than B.safetensors",
+                "x (model 7.safetensors) model 8.safetensors",
+            ),
+            // A backtick is a mark.
+            (
+                "`Sample (Name` v2.safetensors",
+                "`Sample (Name` model 7.safetensors",
+            ),
+            // An extension the backstop doesn't read: the name stays.
+            ("loading Sample Name.onnx", "loading Sample Name.onnx"),
+            ("loading Sample Name.pkl", "loading Sample Name.pkl"),
+            // Right before the extension, it closes around the name itself.
+            (
+                "loras (A.safetensors, Sample Name).safetensors",
+                "loras (model 7.safetensors, model 8.safetensors",
+            ),
+        ];
+        for (text, want) in cases {
+            assert_eq!(fresh().text(text).0, want, "{text}");
+        }
+        // One number per name in a bundle, in any case.
+        assert_eq!(
+            fresh()
+                .text("Sample A.safetensors, sample a.SAFETENSORS; Sample B.safetensors")
+                .0,
+            "model 7.safetensors, model 7.SAFETENSORS; model 8.safetensors"
+        );
+        // A place's name right before a model extension is a model name's stem: the backstop
+        // numbers the whole name rather than the place's label splitting it.
+        let mut p = with_models(&[], &[]);
+        p.words.insert("sample".into(), "file 1".into());
+        assert_eq!(
+            p.text("Other Name:Sample.safetensors and Sample.png").0,
+            "model 1.safetensors and file 1.png"
+        );
+        // Nor anywhere inside the model name the backstop takes; known names are still
+        // swapped first.
+        let mut p = with_models(&["Sample Wedding.safetensors"], &[]);
+        p.words.insert("sample".into(), "file 1".into());
+        let cases = [
+            (
+                "loading Other Sample Name.safetensors",
+                "loading model 2.safetensors",
+            ),
+            ("Sample.png then Other.safetensors", "model 2.safetensors"),
+            (
+                "loaded Sample Wedding.safetensors; Sample: done",
+                "loaded model 1.safetensors; file 1: done",
+            ),
+            ("Sample: Other.safetensors", "file 1: model 2.safetensors"),
+        ];
+        for (text, want) in cases {
+            let mut fresh = with_models(&["Sample Wedding.safetensors"], &[]);
+            fresh.words = p.words.clone();
+            assert_eq!(fresh.text(text).0, want, "{text}");
+        }
+    }
+
+    /// A numbered file keeps a program, model, data or media extension, and
+    /// no other.
+    #[test] // spec: QA-084
+    fn a_numbered_file_keeps_only_a_listed_extension() {
+        assert_eq!(kept_extension("Sample Name.PNG"), ".PNG");
+        assert_eq!(kept_extension("take.flac"), ".flac");
+        assert_eq!(kept_extension("a.safetensors"), ".safetensors");
+        assert_eq!(kept_extension("Sample.Name"), "");
+        assert_eq!(kept_extension("Sample"), "");
+        assert_eq!(kept_extension(".png"), "");
+    }
+
+    /// The suite's own file names a file place can hold are on the one list.
+    #[test] // spec: QA-084
+    fn the_suites_own_file_names_are_listed() {
+        let named = [
+            lil_platform::names::WORKSPACE_FILE,
+            lil_platform::names::LEGACY_WORKSPACE_FILE,
+            super::super::STORE_FILE,
+        ];
+        for name in named.iter().chain(crate::resources::RESOURCE_KINDS) {
+            assert!(SUITE_FILE_NAMES.contains(name), "{name}");
+        }
+    }
 }

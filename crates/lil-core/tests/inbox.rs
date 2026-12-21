@@ -1738,6 +1738,125 @@ fn a_cloud_only_output_is_never_read_and_is_taken_once_it_is_local() {
     assert_eq!(named(&all, "ComfyUI_00001_.png").len(), 1, "{all:?}");
 }
 
+#[test] // spec: CORE-179
+fn a_file_given_up_on_is_reported_at_its_place_and_not_by_name() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let rig = Rig::new(true);
+    let base = CoreConfig::for_env(rig.env.env.clone()).expect("core config");
+    // Every open of a source for its copy fails.
+    let opened = Arc::new(AtomicUsize::new(0));
+    let count = opened.clone();
+    base.failpoints.on(
+        "inbox.before_copy",
+        Box::new(move || {
+            count.fetch_add(1, SeqCst);
+            Err(std::io::Error::other("refused"))
+        }),
+    );
+    let _core = in_process(base, 300);
+    let mut pipe = rig.session(true);
+    start_engine(&mut pipe);
+    until_on(&mut pipe);
+    rig.write_output("Sample Name.png", &comfy_png(10));
+    // Tried five times, then given up on: one finding, at the file's place.
+    let id = poll("the give-up finding", || {
+        let listed = ok(&mut pipe, "diagnostics.findings", json!({}), None);
+        listed["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .find(|f| f["code"] == "store.file_unusable")
+            .map(|f| {
+                assert_eq!(f["place"], "file:Sample Name.png", "{f}");
+                f["id"].clone()
+            })
+    });
+    assert_eq!(opened.load(SeqCst), 5);
+    // Its message says why, without the file's name.
+    let detail = ok(&mut pipe, "diagnostics.finding", json!({"id": id}), None);
+    let messages: Vec<&str> = detail["occurrences"]
+        .as_array()
+        .expect("occurrence rows")
+        .iter()
+        .filter_map(|r| r["message"].as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        ["The Inbox gave up on a ComfyUI output: fail point inbox.before_copy: refused"],
+        "{detail}"
+    );
+    assert!(entries(&mut pipe).is_empty());
+}
+
+#[test] // spec: CORE-179
+fn a_file_that_keeps_changing_is_reported_at_its_place_and_not_by_name() {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let rig = Rig::new(true);
+    let base = CoreConfig::for_env(rig.env.env.clone()).expect("core config");
+    // Every open of the source for its copy finds a byte more than the scan saw.
+    let path = rig.output.join("Sample Name.png");
+    let opened = Arc::new(AtomicUsize::new(0));
+    let count = opened.clone();
+    let grown = path.clone();
+    base.failpoints.on(
+        "inbox.before_copy",
+        Box::new(move || {
+            count.fetch_add(1, SeqCst);
+            // Tried a few times: a scanner that holds the file for a moment mustn't turn the
+            // change into a failed try (which starts the change count again).
+            let mut tries = 0;
+            loop {
+                #[allow(clippy::disallowed_methods)] // the test grows the outside program's file
+                let grew = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&grown)
+                    .and_then(|mut f| f.write_all(b"x"));
+                match grew {
+                    Err(_) if tries < 10 => {
+                        tries += 1;
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    grew => return grew,
+                }
+            }
+        }),
+    );
+    let _core = in_process(base, 100);
+    let mut pipe = rig.session(true);
+    start_engine(&mut pipe);
+    until_on(&mut pipe);
+    rig.write_output("Sample Name.png", &comfy_png(10));
+    // Read and found changed twenty times, then given up on: one finding, at the file's place.
+    let id = poll("the give-up finding", || {
+        let listed = ok(&mut pipe, "diagnostics.findings", json!({}), None);
+        listed["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .find(|f| f["code"] == "store.file_unusable")
+            .map(|f| {
+                assert_eq!(f["place"], "file:Sample Name.png", "{f}");
+                f["id"].clone()
+            })
+    });
+    assert_eq!(opened.load(SeqCst), 20);
+    // Its message says why, without the file's name.
+    let detail = ok(&mut pipe, "diagnostics.finding", json!({"id": id}), None);
+    let messages: Vec<&str> = detail["occurrences"]
+        .as_array()
+        .expect("occurrence rows")
+        .iter()
+        .filter_map(|r| r["message"].as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        ["The Inbox gave up on a ComfyUI output: it kept changing while it was read."],
+        "{detail}"
+    );
+    assert!(entries(&mut pipe).is_empty());
+}
+
 #[test] // spec: CORE-179, P4b-R35
 fn the_same_bytes_written_again_under_a_seen_name_are_listed_again() {
     let rig = Rig::new(true);

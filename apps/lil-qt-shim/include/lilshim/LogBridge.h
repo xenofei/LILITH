@@ -1,9 +1,11 @@
 #pragma once
 // The Qt log bridge. Every Qt message, and every event() the app logs, becomes one JSON line:
 // {"t_ms": <ms since the process was created>, "event": "...", ...}. A Qt message is
-// {"event": "qt_msg", "type": "debug|info|warning|critical|fatal", "category", "msg"}. Each line
-// goes to the sink the app sets (lil-image: its log file through lil_platform::logs, ARCH-117,
-// where a Qt message keeps its qt_category) and to stderr, which the deploy check reads.
+// {"event": "qt_msg", "type": "debug|info|warning|critical|fatal", "category", "msg"}, with
+// "file" and "line" when the message names a file (a QML warning: its URL). Each line goes to
+// the sink the app sets (lil-image: its log file through lil_platform::logs, ARCH-117, where a
+// Qt message keeps its qt_category, and a warning or above becomes a ui.qt_warning report,
+// QA-118) and to stderr, which the deploy check reads.
 
 #include "lilshim/shim_global.h"
 

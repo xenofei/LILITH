@@ -43,6 +43,12 @@
     ["password = '''hunter22'''", "password = '''<redacted>'''"],
     ["someone%40example.invalid", "<redacted>"],
     ["someone&#64;example.invalid", "<redacted>"],
-    ["LILITH-dev/anthropic", "<redacted>"]
+    ["LILITH-dev/anthropic", "<redacted>"],
+    ["cannot open D:\\Clients\\Sample.Folder Two\\x.png now", "cannot open D:\\Clients\\Sample.Folder Two\\x.png now"],
+    ["cannot open D:\\Clients\\Shop's Files\\x.png", "cannot open D:\\Clients\\Shop's Files\\x.png"],
+    ["abcC:\\Users\\Fake\\Fake User\\Docs\\Sample Name.pdf", "abc%USERPROFILE%\\<user> User\\Docs\\Sample Name.pdf"],
+    ["Err1D:\\Clients\\Acme\\x.txt", "Err1D:\\Clients\\Acme\\x.txt"],
+    ["FileNotFoundError: [Errno 2] No such file or directory: 'models\\\\loras\\\\clients\\\\Sample Name\\\\v2.safetensors'", "FileNotFoundError: [Errno 2] No such file or directory: 'models\\\\loras\\\\clients\\\\Sample Name\\\\v2.safetensors'"],
+    ["lora_name: 'people/Sample Name.safetensors' not in ['a.safetensors', 'people\\\\sample.safetensors']", "lora_name: 'people/Sample Name.safetensors' not in ['a.safetensors', 'people\\\\sample.safetensors']"]
   ]
 }

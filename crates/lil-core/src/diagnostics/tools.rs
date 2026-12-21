@@ -36,22 +36,22 @@ const BUNDLE_DESCRIPTION: &str = "Makes a diagnostics bundle. Without preview, i
     lines within 10 minutes of an occurrence, from every day file that time covers. With \
     job_id, it adds the job's kind, status, error code and times, never its arguments or \
     prompts. With preview true, it writes nothing outside the diagnostics folder: it builds the \
-    files of both forms into a preview folder there and returns {preview, dir, form, warning?, \
-    files: [{name, bytes, redactions, marks, full_only?}]}; diagnostics.bundle_save writes its \
-    zip. form is shareable (the default) or full, which adds job_full.json (the job's summary \
-    and tool arguments, untrusted) and is made only from a preview, whose warning the save \
-    step shows. \
+    bundle into a preview folder there and returns {preview, dir, form, warning?, files: \
+    [{name, bytes, redactions, marks, full_only?}]}, the shareable files; \
+    diagnostics.bundle_save writes either form's zip. form is shareable (the default) or full, \
+    which adds job_full.json (the job's summary and tool arguments, untrusted) and is made only \
+    from a preview, whose warning the save step shows. \
     Redacted: secrets, Claude Code profile labels, e-mail addresses, Credential Manager names, \
     Windows SIDs, well-known token formats and open/ link targets; the user-profile folder \
-    becomes %USERPROFILE%, the account name <user>, the computer name <machine>. Still in it: \
-    other programs' and network adapters' names, your folder names and any file a log or an \
-    error mentions (only a path's start in the user-profile folder is replaced), ComfyUI's \
-    folder and node packs, and your hardware. Never a workspace file, a confirmation or the \
-    event log. The folder keeps the newest 10 bundles (and those of the last minute, and the \
+    becomes %USERPROFILE%, the account name <user>, the computer name <machine>, and each \
+    path <path>. The shareable form numbers custom nodes, model files not from a hub and file \
+    names; the full form keeps them. Best effort: LILITH removes the names and paths it can \
+    recognise; check the preview before you share it. Still in it: other programs' and network \
+    adapters' names, and your hardware. Never a workspace file, a confirmation or the event log. The folder keeps the newest 10 bundles (and those of the last minute, and the \
     one before the newest); nothing is sent anywhere.";
 
 const BUNDLE_SAVE_DESCRIPTION: &str = "Writes the zip of a bundle preview (bp_ and 16 hex \
-    digits, from diagnostics.bundle with preview true) from its files as they were shown: form \
+    digits, from diagnostics.bundle with preview true) from its files as they were gathered: form \
     shareable leaves out job_full.json, form full holds it (the job's tool arguments and any \
     prompt in them); without form, the form the preview was made for. It writes to `to` when given, an absolute file path in a folder that \
     exists, never replacing a file there; else into the suite's diagnostics folder as \

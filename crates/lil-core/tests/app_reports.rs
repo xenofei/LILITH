@@ -392,6 +392,74 @@ fn deny(app: &mut TestApp, confirmation: &Value) {
     assert_eq!(denied["result"]["status"], "ok", "{denied}");
 }
 
+/// The Qt and QML warnings an app reports: each the log bridge's line and the report the app
+/// makes of it, or `null` for a line below warning level (lil_qt's `diagnostics::tests` checks
+/// the app makes these).
+const QT_WARNINGS: &str = include_str!("../../lil-protocol/tests/fixtures/qt_warnings.json");
+
+/// QA-118: an app's Qt and QML warnings are occurrences of findings grouped by their place,
+/// a QML warning's file and line (warnings on one line, at other columns and with other words,
+/// its context naming the file or only its text, are one finding) or a Qt message's category,
+/// and never their message's words.
+#[test] // spec: QA-118, QA-113
+fn qml_warning_becomes_one_finding_per_file_and_line() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let _core = core(&env, &clock);
+    let mut app = app(&env);
+    let all: Value = serde_json::from_str(QT_WARNINGS).expect("qt_warnings.json is JSON");
+    let reports: Vec<&Value> = all
+        .as_array()
+        .expect("an array")
+        .iter()
+        .map(|case| &case["report"])
+        .filter(|r| r.is_object())
+        .collect();
+    for r in &reports {
+        // Past the limit's second, so every report goes on.
+        clock.advance(Duration::from_secs(1));
+        let answer = app.call("app/diagnostics.report", (*r).clone());
+        assert_eq!(answer["result"], json!({"status": "ok"}), "{r}: {answer}");
+    }
+
+    let line_40 = "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:40";
+    let wanted = [
+        (line_40, 3),
+        ("qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:41", 1),
+        ("qml:Main.qml:7", 1),
+        ("qt:qt.qpa.fonts", 1),
+        ("qt:default", 1),
+    ];
+    let mut places: Vec<(String, u64)> = findings(&mut app)
+        .iter()
+        .map(|f| {
+            assert_eq!(f["code"], "ui.qt_warning", "{f}");
+            (f["place"].as_str().unwrap_or_default().to_string(), 0)
+        })
+        .collect();
+    for (place, n) in &mut places {
+        *n = finding_at(&mut app, place)["finding"]["occurrences"]
+            .as_u64()
+            .unwrap_or_default();
+    }
+    places.sort();
+    let mut wanted: Vec<(String, u64)> = wanted.iter().map(|(p, n)| (p.to_string(), *n)).collect();
+    wanted.sort();
+    assert_eq!(places, wanted);
+
+    // The line's finding keeps each warning's own words, with the category in its data.
+    let detail = finding_at(&mut app, line_40);
+    let rows = detail["occurrences"].as_array().expect("occurrence rows");
+    let messages: Vec<&str> = rows.iter().filter_map(|r| r["message"].as_str()).collect();
+    assert!(messages.iter().any(|m| m.contains("'width'")), "{detail}");
+    assert!(messages.iter().any(|m| m.contains("'height'")), "{detail}");
+    assert!(messages.iter().any(|m| m.contains("'x'")), "{detail}");
+    assert!(
+        rows.iter().all(|r| r["data"]["category"] == "default"),
+        "{detail}"
+    );
+}
+
 /// A frozen interface's report at `place`, sent; it is answered `{}`.
 fn report(app: &mut TestApp, place: &str) {
     let answer = app.call("app/diagnostics.report", frozen(place));

@@ -192,6 +192,27 @@ pub struct ComfyClient {
     client_id: Option<String>,
 }
 
+/// What the configured ComfyUI address's errors call one they can't show.
+const UNSHOWN_URL: &str = "the configured ComfyUI address";
+
+/// `url`, the configured ComfyUI address, as an error names it: [`UNSHOWN_URL`] when it holds
+/// an `@` anywhere (where user info ends is anyone's guess once it holds a raw `@`, `/`, `?`
+/// or `#`) or doesn't parse as a URL with a host; else its scheme, host (an IPv6 one in
+/// brackets), port and path, quoted, built from the parsed parts (no query or fragment).
+fn shown_url(url: &str) -> String {
+    match Url::parse(url) {
+        Ok(parsed) if !url.contains('@') && parsed.host_str().is_some() => {
+            let host = parsed.host_str().unwrap_or_default();
+            let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+            format!(
+                "{:?}",
+                format!("{}://{host}{port}{}", parsed.scheme(), parsed.path())
+            )
+        }
+        _ => UNSHOWN_URL.to_string(),
+    }
+}
+
 impl ComfyClient {
     /// A client of the ComfyUI at `url` (`http://127.0.0.1:8188`).
     ///
@@ -203,14 +224,17 @@ impl ComfyClient {
         let base = Url::parse(url).map_err(|e| {
             ErrorBody::new(
                 &codes::PARAMS_INVALID,
-                format!("{url:?} is not a URL: {e}"),
+                format!("{} is not a URL: {e}", shown_url(url)),
                 "",
             )
         })?;
         if base.scheme() != "http" {
             return Err(ErrorBody::new(
                 &codes::PARAMS_INVALID,
-                format!("{url:?}: ComfyUI is reached over http on loopback"),
+                format!(
+                    "{}: ComfyUI is reached over http on loopback",
+                    shown_url(url)
+                ),
                 "",
             ));
         }
@@ -222,8 +246,9 @@ impl ComfyClient {
             return Err(ErrorBody::new(
                 &codes::COMFYUI_NOT_LOOPBACK,
                 format!(
-                    "{url:?} is not on this machine's loopback: the suite talks to ComfyUI on \
-                     127.0.0.1, ::1 or localhost only (ARCH-068)."
+                    "{} is not on this machine's loopback: the suite talks to ComfyUI on \
+                     127.0.0.1, ::1 or localhost only (ARCH-068).",
+                    shown_url(url)
                 ),
                 "",
             ));
@@ -897,6 +922,66 @@ mod tests {
         );
         assert_eq!(path_segment("a/b?c#d e%"), "a%2Fb%3Fc%23d%20e%25");
         assert_eq!(path_segment("..\\x"), "..%5Cx");
+    }
+
+    /// The client's errors never show a configured URL's user info, however it is written: an
+    /// address holding an `@` is named by the setting, as one that doesn't parse is; any other
+    /// shows the parsed scheme, host, port and path.
+    #[test] // spec: ARCH-068
+    fn an_error_shows_the_url_without_its_user_info() {
+        let unshown = UNSHOWN_URL;
+        let rows = [
+            ("http://127.0.0.1:8188", "\"http://127.0.0.1:8188/\""),
+            ("http://[::1]:8188/x?q#f", "\"http://[::1]:8188/x\""),
+            ("http://user:pw@127.0.0.1:8188/x", unshown),
+            ("http://Sample%20Name:p/ss@127.0.0.1:8188/x", unshown),
+            ("http://Sample Name:p@h", unshown),
+            ("no url", unshown),
+            // With no `://`, or not quite `://`.
+            ("user:pw@127.0.0.1:8188", unshown),
+            ("user:pw@[::1]:8188", unshown),
+            ("//user:pw@h:8188", unshown),
+            ("http:/user:pw@h:8188", unshown),
+            ("http:\\\\user:pw@h:8188", unshown),
+            ("http:user:pw@h:8188", unshown),
+            ("http://user:pw@[::1]:8188/x", unshown),
+            // A raw `/` in the user info: the parser takes its start for the host and port.
+            ("http://Sample:1234/Other@127.0.0.1:8188", unshown),
+            ("http://Sample:8188/Other@127.0.0.1:8188", unshown),
+            ("http://Other/Sample@127.0.0.1:8188", unshown),
+            // A raw `@` as well: the parser ends the user info at the first one.
+            ("http://Other:p@ss/word@127.0.0.1:8188", unshown),
+            ("http://Other:x@Sample:1234/s?t@127.0.0.1", unshown),
+            ("http://Other@Sample/x@127.0.0.1", unshown),
+            // An `@` in the query.
+            ("http://u:p@127.0.0.1:8188/x?a=b@c", unshown),
+        ];
+        for (url, shown) in rows {
+            assert_eq!(shown_url(url), shown, "{url}");
+        }
+        let refused = rows
+            .iter()
+            .map(|(url, _)| *url)
+            .filter(|url| url.contains('@'))
+            .chain([
+                "http://Sample%20Name:p/ss@example.com/x",
+                "https://Sample:p/ss@127.0.0.1/x",
+                "http://Sample:p@[::1",
+                "http://Sample Name:p@example.com",
+            ]);
+        // The user info's words; none is in the messages' fixed text (`invalid ...` included).
+        let words = [
+            "Sample", "Other", "user", "pw", "u:p", "1234", "word", "s?t",
+        ];
+        for url in refused {
+            let Err(refused) = ComfyClient::new(url) else {
+                panic!("{url} was taken");
+            };
+            let message = refused.message;
+            for word in words {
+                assert!(!message.contains(word), "{url}: {message}");
+            }
+        }
     }
 
     #[test] // spec: ARCH-069

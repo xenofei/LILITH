@@ -50,10 +50,18 @@ const char *typeName(QtMsgType type)
 
 void handler(QtMsgType type, const QMessageLogContext &context, const QString &msg)
 {
-    lilshim::logEvent(QStringLiteral("qt_msg"),
-                      {{"type", QString::fromLatin1(typeName(type))},
+    QJsonObject fields{{"type", QString::fromLatin1(typeName(type))},
                        {"category", QString::fromLatin1(context.category ? context.category : "")},
-                       {"msg", msg}});
+                       {"msg", msg}};
+    // The file and line a message names: a QML warning's URL and line, which the QML engine
+    // puts in the context (its `warnings` reach this handler too), the URL written as Latin-1
+    // (QQmlEnginePrivate's dumpwarning), so it is read as Latin-1. A warning's place
+    // (lil_qt::diagnostics::log_qt_message, QA-118); a Qt message of a release build names none.
+    if (context.file && *context.file) {
+        fields.insert(QStringLiteral("file"), QString::fromLatin1(context.file));
+        fields.insert(QStringLiteral("line"), context.line);
+    }
+    lilshim::logEvent(QStringLiteral("qt_msg"), fields);
 }
 
 } // namespace

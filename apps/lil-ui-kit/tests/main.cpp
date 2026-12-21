@@ -353,8 +353,11 @@ static const char *const s_inertSchemes[] = {
 
 // The messages logged while a test captures them (TestFiles.captureMessages): QtTest can catch a
 // warning but not a `console.info`. Each message still goes on to the handler before (QtTest's).
+// With each, the file and line its context names (TestFiles.capturedContexts): what the app's log
+// bridge places a QML warning by (QA-118), read as it reads them (Latin-1).
 static QMutex s_capturedLock;
 static QStringList s_captured;
+static QVariantList s_capturedContexts;
 static bool s_capturing = false;
 static QtMessageHandler s_handlerBefore = nullptr;
 
@@ -362,8 +365,13 @@ static void captureMessage(QtMsgType type, const QMessageLogContext &context, co
 {
     {
         QMutexLocker lock(&s_capturedLock);
-        if (s_capturing)
+        if (s_capturing) {
             s_captured.append(message);
+            s_capturedContexts.append(QVariantMap{
+                {QStringLiteral("message"), message},
+                {QStringLiteral("file"), QString::fromLatin1(context.file ? context.file : "")},
+                {QStringLiteral("line"), context.line}});
+        }
     }
     if (s_handlerBefore)
         s_handlerBefore(type, context, message);
@@ -545,6 +553,7 @@ public:
     {
         QMutexLocker lock(&s_capturedLock);
         s_captured.clear();
+        s_capturedContexts.clear();
         s_capturing = true;
         if (!m_capturing) {
             m_capturing = true;
@@ -558,11 +567,20 @@ public:
         return s_captured;
     }
 
+    // The messages captured, each {message, file, line}: the file and line its context names
+    // ("" and 0 for none).
+    Q_INVOKABLE QVariantList capturedContexts() const
+    {
+        QMutexLocker lock(&s_capturedLock);
+        return s_capturedContexts;
+    }
+
     Q_INVOKABLE void stopCapture()
     {
         QMutexLocker lock(&s_capturedLock);
         s_capturing = false;
         s_captured.clear();
+        s_capturedContexts.clear();
     }
 
     // The ARGB of pixel (x, y) of the picture file `path`, or null when it can't be read or the
