@@ -125,6 +125,10 @@ pub const NAMES: &[&str] = &[
     // database that can't be written would): at the start or a retry, its drive is held; in a
     // workspace's open, or its retry, the key is refused till it is released.
     "backup.key_release",
+    // Plan 6c: once an unseen add's released key is no longer held, in a retry of the new
+    // drives a start left, or as a workspace's pending keys are released (its open, or its
+    // retry): a test runs code here; an error changes nothing.
+    "backup.key_unheld",
     // Plan 6c: an error makes the new backup drives' marks unreadable (as a database that
     // can't be read would), at the core's start, at `backup.destination_remove`'s read, and as
     // a workspace opens (or its retry), where every stored add's replay is then refused.

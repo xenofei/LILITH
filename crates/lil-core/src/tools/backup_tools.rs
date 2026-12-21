@@ -3067,6 +3067,8 @@ impl Backups {
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .retain(|(_, _, held, _)| *held != id);
+                        // A test may run code here, once the released key is no longer held.
+                        let _ = self.fp.hit("backup.key_unheld");
                     }
                 }
             }
@@ -3945,6 +3947,8 @@ impl Backups {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .retain(|(s, k, _, _)| !(*s == mark.scope && *k == mark.key));
+            // A test may run code here, once the released key is no longer held.
+            let _ = self.fp.hit("backup.key_unheld");
             tracing::info!(destination = %mark.id, "a new backup drive's add key is released in its workspace");
         }
         // Each key that couldn't be released is held by now: the blanket refusal can go.
