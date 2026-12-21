@@ -1040,24 +1040,41 @@ mod tests {
         let (_tmp, store) = store();
         let picks = json!([part(7, &["Shell"], "x", [0, 0, 1, 1])]);
         let ctx = json!({});
-        let mut note = capture(
-            &store,
-            NoteId::new(),
-            input(&picks, &ctx, Kind::Change, &[]),
-            &scrubber(),
-            &mut FakeGrabber::new(&[]),
-        );
-        let text = r"Open C:\Users\Fake\Pictures on PC-SAMPLE and mail someone@example.invalid";
-        save(&store, &mut note, text, Kind::Change, Size::Small).unwrap();
-        store.send(&note.id).unwrap();
-        store.reply(&note.id, text).unwrap();
-        let (sent, _) = store.get(&note.id).unwrap();
-        assert_eq!(sent.text, text);
-        let replies =
-            std::fs::read_to_string(store.dir().join(note.id.as_str()).join("replies.jsonl"))
-                .unwrap();
-        let reply: Value = serde_json::from_str(replies.trim()).unwrap();
-        assert_eq!(reply["text"], text);
+        // What the scrubber would change, and slash words and paths a path rule would cut.
+        for text in [
+            r"Open C:\Users\Fake\Pictures on PC-SAMPLE and mail someone@example.invalid",
+            r"Swap and/or on 12/20, see models\loras\x.safetensors and C:\Users\Fake\Pictures",
+        ] {
+            let mut note = capture(
+                &store,
+                NoteId::new(),
+                input(&picks, &ctx, Kind::Change, &[]),
+                &scrubber(),
+                &mut FakeGrabber::new(&[]),
+            );
+            save(&store, &mut note, text, Kind::Change, Size::Small).unwrap();
+            store.send(&note.id).unwrap();
+            store.reply(&note.id, text).unwrap();
+            let dir = store.dir().join(note.id.as_str());
+            let (sent, _) = store.get(&note.id).unwrap();
+            assert_eq!(sent.text, text);
+            let note_json: Value =
+                serde_json::from_str(&std::fs::read_to_string(dir.join("note.json")).unwrap())
+                    .unwrap();
+            assert_eq!(note_json["text"], text);
+            let replies = std::fs::read_to_string(dir.join("replies.jsonl")).unwrap();
+            let reply: Value = serde_json::from_str(replies.trim()).unwrap();
+            assert_eq!(reply["text"], text);
+            // The run's prompt (`note.md`, as the runner writes it) holds it as written: the
+            // text has no `<`, `>` or `&`, so the note data's escaping leaves it as it is.
+            let replies = store.replies(&note.id).unwrap();
+            let md = lil_notes::runner::note_md(&sent, &replies, &[]);
+            assert!(md.contains(&format!("):\n{text}\n")), "the note in {md}");
+            assert!(
+                md.contains(&format!("- {}: {text}\n", replies[0].utc)),
+                "the reply in {md}"
+            );
+        }
     }
 
     #[test] // spec: QA-093

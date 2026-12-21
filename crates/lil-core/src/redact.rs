@@ -78,19 +78,17 @@
 
 use std::path::Path;
 
+use lil_platform::path_text::{Profile, ProfileForm, separator_at};
 use lil_platform::{Env, names};
 
 /// How many decode-and-redact passes [`Redactor::text`] makes at most.
 pub const MAX_PASSES: usize = 3;
-/// A known literal this long or longer (in characters) goes wherever it is, inside a word too;
-/// a shorter one only as a whole word.
-pub const ANYWHERE_CHARS: usize = 6;
+pub use lil_platform::path_text::ANYWHERE_CHARS;
 /// The longest OSC body (`ESC ]` … BEL or `ESC \`) that is looked through for its end.
 const MAX_OSC_BYTES: usize = 4096;
 /// What a redacted value becomes.
 pub const REDACTED: &str = "<redacted>";
-/// What the user-profile folder becomes.
-pub const PROFILE: &str = "%USERPROFILE%";
+pub use lil_platform::path_text::PROFILE;
 /// What the computer name becomes.
 pub const MACHINE: &str = "<machine>";
 /// What a Windows SID becomes.
@@ -148,24 +146,15 @@ impl Redactor {
 
     /// [`Redactor::compile`] with the 8.3 short name of the profile folder from `short`.
     pub(crate) fn compile_with(&self, short: impl Fn(&str) -> Option<String>) -> Compiled {
-        let mut profiles: Vec<ProfileForm> = Vec::new();
-        let mut user = None;
-        if let Some(long) = self.profile_dir.as_deref().filter(|p| !p.trim().is_empty()) {
-            let long = long.trim_start_matches(r"\\?\");
-            profiles.extend(ProfileForm::parse(long));
-            if let Some(form) = short(long).as_deref().and_then(ProfileForm::parse)
-                && !profiles.contains(&form)
-            {
-                profiles.push(form);
-            }
-            user = profiles
-                .first()
-                .and_then(|f| f.parts.last())
-                .filter(|p| p.chars().count() >= 4)
-                .cloned();
-        }
-        // The more specific form first.
-        profiles.sort_by_key(|f| std::cmp::Reverse(f.len()));
+        // The long and 8.3 forms, the more specific first; the account name from the long one.
+        let profile = Profile::with_short(self.profile_dir.as_deref(), short);
+        let user = self
+            .profile_dir
+            .as_deref()
+            .map(|long| long.trim_start_matches(r"\\?\"))
+            .and_then(ProfileForm::parse)
+            .and_then(|f| f.parts.last().cloned())
+            .filter(|p| p.chars().count() >= 4);
         let mut words: Vec<String> = Vec::new();
         let names = self.names.iter().map(|n| path_literal(n));
         for name in self.labels.iter().cloned().chain(names) {
@@ -200,7 +189,7 @@ impl Redactor {
         }
         machines.sort_by_key(|m| std::cmp::Reverse(m.len()));
         Compiled {
-            profiles,
+            profile,
             words,
             user,
             machines,
@@ -247,7 +236,7 @@ fn same_text(a: &str, b: &str) -> bool {
 /// A [`Redactor`] with its forms worked out, for redacting many lines.
 #[derive(Debug, Clone)]
 pub(crate) struct Compiled {
-    profiles: Vec<ProfileForm>,
+    profile: Profile,
     /// The labels and other names, as written and JSON-escaped, longest first.
     words: Vec<String>,
     /// The account name (the profile folder's last part).
@@ -337,13 +326,6 @@ impl Compiled {
         (second, cx.n)
     }
 
-    /// Rule 2 alone over `s`: the user-profile folder, in every form it matches, becomes
-    /// [`PROFILE`]; nothing else changes. What an engine's error line is put through before
-    /// its paths are left out (QA-109), so a profile folder with spaces in its name goes whole.
-    pub(crate) fn profile_text(&self, s: &str) -> String {
-        self.profile(s, &mut Cx::default())
-    }
-
     /// The decode-and-redact pass, again until nothing changes, at most [`MAX_PASSES`] times,
     /// so an encoding nested in another (each pass decodes one level) is redacted too.
     fn passes(&self, s: &str, cx: &mut Cx) -> String {
@@ -396,17 +378,14 @@ impl Compiled {
     }
 
     fn profile(&self, s: &str, cx: &mut Cx) -> String {
-        if self.profiles.is_empty() {
+        if self.profile.is_empty() {
             return s.to_string();
         }
         let b = s.as_bytes();
         let mut out = Out::new(s);
         let mut i = 0;
         while i < b.len() {
-            let candidate = b[i] == b'\\'
-                || b[i] == b'/'
-                || (b[i].is_ascii_alphabetic() && b.get(i + 1) == Some(&b':'));
-            if candidate && let Some(end) = self.profiles.iter().find_map(|f| f.match_at(s, i)) {
+            if let Some(end) = self.profile.match_at(s, i) {
                 out.replace(i, end, PROFILE);
                 cx.n += 1;
                 i = end;
@@ -801,103 +780,6 @@ fn decode_escapes(s: &str, cx: &mut Cx) -> String {
         i += 1;
     }
     out.finish(cx)
-}
-
-/// The user-profile folder in one spelling: its drive letter (lower-cased) and its parts.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ProfileForm {
-    drive: Option<u8>,
-    parts: Vec<String>,
-}
-
-impl ProfileForm {
-    /// `path` (`C:\Users\<user>`, `/` or `\` separators) as a form; `None` with no part.
-    fn parse(path: &str) -> Option<ProfileForm> {
-        let path = path.replace('/', "\\");
-        let mut segments = path.split('\\').filter(|s| !s.is_empty()).peekable();
-        let drive = match segments.peek() {
-            Some(first) if first.len() == 2 && first.as_bytes()[1] == b':' => {
-                let letter = first.as_bytes()[0].to_ascii_lowercase();
-                segments.next();
-                letter.is_ascii_alphabetic().then_some(letter)
-            }
-            _ => None,
-        };
-        let parts: Vec<String> = segments.map(str::to_string).collect();
-        (!parts.is_empty()).then_some(ProfileForm { drive, parts })
-    }
-
-    fn len(&self) -> usize {
-        self.parts.iter().map(String::len).sum::<usize>() + self.parts.len()
-    }
-
-    /// The end of this form in `s` from byte `i`, if it is there: an optional `\\?\` prefix,
-    /// the drive (or, without a prefix, none), then each part after a separator, in any letter
-    /// case; and, for a form shorter than [`ANYWHERE_CHARS`], then a place where a name can't
-    /// go on ([`name_ends_at`]). A separator is any run of `\` or `/`, so a path escaped once
-    /// (JSON) or twice (`Debug` text inside a JSON line) matches too, and so does the prefix in
-    /// any of those spellings.
-    fn match_at(&self, s: &str, i: usize) -> Option<usize> {
-        let b = s.as_bytes();
-        let mut j = i;
-        let mut prefixed = false;
-        if let Some(lead) = separator_at(b, j)
-            && b.get(j + lead) == Some(&b'?')
-            && let Some(tail) = separator_at(b, j + lead + 1)
-        {
-            j += lead + 1 + tail;
-            prefixed = true;
-        }
-        if let Some(drive) = self.drive {
-            if b.get(j).map(u8::to_ascii_lowercase) == Some(drive) && b.get(j + 1) == Some(&b':') {
-                j += 2;
-            } else if prefixed {
-                return None;
-            }
-        }
-        for part in &self.parts {
-            j += separator_at(b, j)?;
-            j = match_ignoring_case(s, j, part)?;
-        }
-        (self.len() >= ANYWHERE_CHARS || name_ends_at(s, j)).then_some(j)
-    }
-}
-
-/// Whether a folder or file name can't go on at byte `j` of `s`: the end, a separator, or a
-/// character that isn't a letter, a digit or `_` (a `.`, `-` or `~` only when no letter or
-/// digit follows it): the profile folder's name followed by `2` is another folder.
-fn name_ends_at(s: &str, j: usize) -> bool {
-    let mut rest = s[j..].chars();
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    match rest.next() {
-        None => true,
-        Some(c) if word(c) => false,
-        Some('.' | '-' | '~') => !rest.next().is_some_and(word),
-        Some(_) => true,
-    }
-}
-
-/// The length of the path separator at `j`: a run of `\` or `/` (one, or more when escaped).
-fn separator_at(b: &[u8], j: usize) -> Option<usize> {
-    let run = b
-        .get(j..)?
-        .iter()
-        .take_while(|c| matches!(c, b'\\' | b'/'))
-        .count();
-    (run > 0).then_some(run)
-}
-
-/// The end of `word` in `s` from byte `j`, compared ignoring letter case.
-fn match_ignoring_case(s: &str, j: usize, word: &str) -> Option<usize> {
-    let rest = s.get(j..)?;
-    let mut text = rest.char_indices();
-    for want in word.chars() {
-        let (_, got) = text.next()?;
-        if !got.to_lowercase().eq(want.to_lowercase()) {
-            return None;
-        }
-    }
-    Some(j + text.next().map_or(rest.len(), |(k, _)| k))
 }
 
 /// A letter, a digit or `_`: what a whole word can't touch.

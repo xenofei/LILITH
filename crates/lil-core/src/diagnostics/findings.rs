@@ -332,6 +332,9 @@ struct Entry {
     /// The operation keys that met it in its current episode, at most [`MAX_KEYS`] (module
     /// docs).
     keys: BTreeSet<String>,
+    /// The ids of the operations that ever met it, at most [`MAX_KEYS`]: kept when its keys
+    /// clear, so the bundle still tells an Inbox output after it is verified fixed.
+    ops: BTreeSet<String>,
     /// While it carries a claim and is open, the good runs since the claim of each key the
     /// claim holds.
     runs: BTreeMap<String, u64>,
@@ -379,6 +382,10 @@ impl Entry {
             claim,
             came_back_after: json(row.came_back_after),
             window: None,
+            ops: row
+                .ops
+                .and_then(|s| serde_json::from_str::<BTreeSet<String>>(&s).ok())
+                .unwrap_or_default(),
             keys: keys.into_iter().map(|k| k.op_key).collect(),
             runs,
             toasted: true,
@@ -409,7 +416,12 @@ impl Entry {
 
     /// `op_key` met it at `now_ms`: a key it doesn't keep yet joins its keys, while it keeps
     /// fewer than [`MAX_KEYS`].
+    /// Its operation's id joins its `ops` (the caller writes it).
     fn met_by(&mut self, op_key: &str, now_ms: i64, fx: &mut Effects) {
+        let op = op_key.rsplit_once(':').map_or(op_key, |(op, _)| op);
+        if self.ops.len() < MAX_KEYS && !self.ops.contains(op) {
+            self.ops.insert(op.to_string());
+        }
         if self.keys.len() < MAX_KEYS && !self.keys.contains(op_key) {
             self.keys.insert(op_key.to_string());
             fx.rows.push(Row::Key(KeyRow {
@@ -435,6 +447,7 @@ impl Entry {
             snoozed_until_ms: self.snoozed_until_ms,
             claim: self.claim.as_ref().map(Value::to_string),
             came_back_after: self.came_back_after.as_ref().map(Value::to_string),
+            ops: (!self.ops.is_empty()).then(|| json!(self.ops).to_string()),
         })
     }
 
@@ -650,6 +663,7 @@ impl Findings {
                 came_back_after: None,
                 window: None,
                 keys: BTreeSet::new(),
+                ops: BTreeSet::new(),
                 runs: BTreeMap::new(),
                 toasted: false,
             }
@@ -1004,6 +1018,16 @@ impl Findings {
             findings: self.linked(views),
             left_out: u64::try_from(left_out).unwrap_or(u64::MAX),
         }
+    }
+
+    /// Every finding at a file or QML place (`file:<name>`, `qml:<file>[:<line>]`): its id, its
+    /// place and whether operation `op` ever met it, in any episode.
+    pub fn at_places(&self, op: &str) -> Vec<(String, String, bool)> {
+        self.by_key
+            .values()
+            .filter(|e| e.place.starts_with("file:") || e.place.starts_with("qml:"))
+            .map(|e| (e.id.clone(), e.place.clone(), e.ops.contains(op)))
+            .collect()
     }
 
     /// The finding `id` (the one last seen, should two share it) and its store key.

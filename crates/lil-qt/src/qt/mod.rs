@@ -50,7 +50,9 @@ pub mod ffi {
         fn init_logs() -> String;
 
         /// One line of the Qt log bridge (`lilshim::logEvent`, a Qt message among them) into
-        /// the app's log: a Qt message with its `qt_category`.
+        /// the app's log: a Qt message with its `qt_category`. A Qt message of warning level or
+        /// above, a QML warning among them, is also reported (QA-118): `ui.qt_warning` at the
+        /// file and line it names, else at its category (`diagnostics::log_qt_message`).
         fn log_line(line: &str);
 
         /// The event loop has ended: waits for the exports and the setup under way, at most
@@ -214,13 +216,7 @@ fn log_line(line: &str) {
     };
     let event = text(&fields, "event");
     if event == "qt_msg" {
-        let (qt_category, msg) = (text(&fields, "category"), text(&fields, "msg"));
-        match text(&fields, "type").as_str() {
-            "debug" => tracing::debug!(target: "qt", qt_category, "{msg}"),
-            "info" => tracing::info!(target: "qt", qt_category, "{msg}"),
-            "warning" => tracing::warn!(target: "qt", qt_category, "{msg}"),
-            _ => tracing::error!(target: "qt", qt_category, "{msg}"),
-        }
+        diagnostics::log_qt_message(&fields);
         return;
     }
     fields.remove("event");

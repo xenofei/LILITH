@@ -140,7 +140,8 @@ QString fromRust(const rust::String &s)
     return QString::fromUtf8(s.data(), qsizetype(s.size()));
 }
 
-// The log bridge's sink: each line into the app's log (lil_qt::log_line).
+// The log bridge's sink: each line into the app's log (lil_qt::log_line), which reports a Qt
+// message of warning level or above as ui.qt_warning (QA-118).
 void toAppLog(const char *line, qsizetype size)
 {
     lil_qt::log_line(rust::Str(line, size_t(size)));
@@ -267,6 +268,9 @@ int main(int, char **)
     lilshim::setStallReporter(&toFrozenReport);
     lilshim::setStallHeartbeat(&toFrozenHeartbeat);
 
+    // The engine's warnings (QQmlEngine::warnings) reach the log bridge's handler with their file
+    // and line, as outputWarningsToStandardError (on by default) has it, so each is reported once
+    // there (QA-118) and nothing else listens for them.
     QQmlApplicationEngine engine;
     engine.addImageProvider(QStringLiteral("lilpreview"), new lilshim::PreviewProvider);
     lilshim::logEvent(QStringLiteral("qml_import_paths"),

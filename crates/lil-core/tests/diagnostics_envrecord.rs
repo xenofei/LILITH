@@ -335,13 +335,14 @@ fn record_has_no_user_path() {
             .iter()
             .all(|f| !f.contains("Fake") && !f.contains("Users"))
     );
-    // What is kept is the last part of each.
-    assert_eq!(record.suite.version, "0.1.0");
-    assert_eq!(record.torch.cuda.as_deref(), Some("13.0"));
-    assert_eq!(record.comfyui.nodes[0].name, "nodes-a");
+    // A last part stays only as a file name on the shared list: the model's
+    // does; a version, a node's name and a fix claim under a folder are cut whole.
     assert_eq!(record.models[0].id, "a.safetensors");
+    assert_eq!(record.suite.version, "<path>");
+    assert_eq!(record.comfyui.nodes[0].name, "<path>");
+    assert_eq!(record.suite.fixes, Some(vec!["<path>".to_string()]));
+    assert_eq!(record.torch.cuda.as_deref(), Some("13.0"));
     assert!(record.settings.contains_key("workspaces.default"));
-    assert_eq!(record.suite.fixes, Some(vec!["F-0a1b2c@1".to_string()]));
 }
 
 /// Appendix M "Known issues": KI-1 (`check.torch_build`, `torch.cuda` below 13) matches a

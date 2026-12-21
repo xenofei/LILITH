@@ -132,12 +132,6 @@ pub(super) async fn run(inbox: Arc<Inbox>, stop: CancellationToken) {
     inbox.set_watch(WatchState::Off, None);
 }
 
-/// The file name of `path`, as a finding's message names a ComfyUI output (never its folder).
-fn display_name(path: &Path) -> String {
-    path.file_name()
-        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
-}
-
 /// Waits for the watch's next change and takes every change queued behind it: `true`, or
 /// `false` when the watch has ended. Never returns without a watch.
 async fn next_change(rx: Option<&mut UnboundedReceiver<DirChange>>) -> bool {
@@ -625,7 +619,8 @@ impl Watching {
                             .file(&p.file.path.to_string_lossy());
                         diagnostics.report(
                             &codes::STORE_FILE_UNUSABLE, Op::of("inbox.take_output"),
-                            &format!("The Inbox gave up on the ComfyUI output {}: it kept changing while it was read.", display_name(&p.file.path)),
+                            // The finding's place names the file; the message doesn't.
+                            "The Inbox gave up on a ComfyUI output: it kept changing while it was read.",
                             json!({}),
                         );
                         self.mark_seen(&p.file).await;
@@ -647,10 +642,7 @@ impl Watching {
                         diagnostics.report(
                             &codes::STORE_FILE_UNUSABLE,
                             Op::of("inbox.take_output"),
-                            &format!(
-                                "The Inbox gave up on the ComfyUI output {}: {why}",
-                                display_name(&p.file.path)
-                            ),
+                            &format!("The Inbox gave up on a ComfyUI output: {why}"),
                             json!({}),
                         );
                         self.mark_seen(&p.file).await;

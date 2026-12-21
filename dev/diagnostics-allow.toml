@@ -352,13 +352,6 @@ reason = "not an event: answered 8 (in the app 8)"
 
 [[allow]]
 check = "background-warning"
-file = "crates/lil-qt/src/qt/mod.rs"
-count = 2
-plan = "plan DF Task 17"
-reason = "plan DF Task 17: 2"
-
-[[allow]]
-check = "background-warning"
 file = "crates/lil-qt/src/qt/runtime.rs"
 count = 2
 plan = "none"

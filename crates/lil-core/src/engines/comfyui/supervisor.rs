@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use lil_platform::engine_spawn::{EngineSpawn, OnLine, pid_listening_on, spawn_engine};
 use lil_platform::job_object::{KillOnCloseJob, descendants};
+use lil_platform::path_text::Profile;
 use lil_platform::process::ProcessHandle;
 use lil_platform::sockets::SocketTable;
 use lil_platform::{Clock, Env};
@@ -38,7 +39,6 @@ use crate::engines::{
 use crate::events::{CORE_PROCESS, EventBus, Op, PlaceComponent};
 use crate::jobs::{EngineKind, Jobs};
 use crate::meter::UsageSink;
-use crate::redact::{Compiled, Redactor};
 use crate::state::StateDb;
 use crate::telemetry::{EngineState as TelemetryEngine, Telemetry};
 
@@ -1423,11 +1423,7 @@ impl Comfy {
         let errors = self.errors.clone();
         let (open, output_done) = tokio::sync::watch::channel(());
         // The profile folder's forms, worked out once for the engine's run.
-        let profile = Redactor {
-            profile_dir: Some(self.env.user_profile().display().to_string()),
-            ..Redactor::default()
-        }
-        .compile();
+        let profile = Profile::of(Some(&self.env.user_profile().display().to_string()));
         let sink: OnLine = Box::new(move |stream: &str, line: &str| {
             // Held by the sink, so it drops, closing `output_done`, with the readers' last use.
             let _open = &open;
@@ -1687,61 +1683,15 @@ fn version_of(stats: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// `line` with each path left out (QA-109: an exit's last lines name no folder). First the
-/// user-profile folder, in the forms the redaction matches (`profile`, rule 2 of
-/// [`crate::redact`]), becomes `%USERPROFILE%`, so a profile name with spaces goes whole. Then
-/// a quoted run (`"…"` or `'…'`) that holds a `\` or a `/` becomes one `<path>` inside its
-/// quotes, and so does each word with a `\` or a `/`, or the profile's placeholder, but a web
-/// address (`http://`, `https://`). A word runs between white space, quotes, brackets, `,`, `;`
-/// and `=`.
-pub(crate) fn without_paths(line: &str, profile: &Compiled) -> String {
-    let splits = |c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '='
-            )
-    };
-    let is_path = |word: &str| {
-        word.starts_with(crate::redact::PROFILE)
-            || ((word.contains('\\') || word.contains('/'))
-                && !(word.starts_with("http://") || word.starts_with("https://")))
-    };
-    let line = profile.profile_text(line);
-    let mut out = String::with_capacity(line.len());
-    let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String| {
-        if is_path(word) {
-            out.push_str("<path>");
-        } else {
-            out.push_str(word);
-        }
-        word.clear();
-    };
-    let mut rest = line.as_str();
-    while let Some(c) = rest.chars().next() {
-        let after = &rest[c.len_utf8()..];
-        if (c == '"' || c == '\'')
-            && let Some(end) = after.find(c)
-            && is_path(&after[..end])
-        {
-            flush(&mut word, &mut out);
-            out.push(c);
-            out.push_str("<path>");
-            out.push(c);
-            rest = &after[end + c.len_utf8()..];
-            continue;
-        }
-        if splits(c) {
-            flush(&mut word, &mut out);
-            out.push(c);
-        } else {
-            word.push(c);
-        }
-        rest = after;
-    }
-    flush(&mut word, &mut out);
-    out
+/// `line` with each path left out (QA-109: an exit's last lines name no folder), by the one
+/// rule the core and the apps share ([`lil_platform::path_text::without_paths`]): the
+/// user-profile folder in each of its forms (`profile`) goes whole, a profile name with spaces
+/// too, and each path, a relative one among them, becomes `<path>` up to the next clear break
+/// (the rule cuts when unsure: a quote or bracket a name may hold is no break); the words
+/// before a rooted path, the text after a `"` that ends a path, and a web address's scheme and
+/// host stay.
+pub(crate) fn without_paths(line: &str, profile: &Profile) -> String {
+    lil_platform::path_text::without_paths(line, profile)
 }
 
 /// Ends every process of an owned engine and waits (at most [`STOP_TIMEOUT`]) until each has
@@ -1854,17 +1804,12 @@ fn start_failed(message: String, tail: Vec<String>) -> ErrorBody {
 mod tests {
     use std::collections::BTreeMap;
 
-    /// An exit's last lines name no folder (QA-109): every path goes, in any spelling, and the
-    /// rest of the line stays; a web address stays.
+    /// An exit's last lines name no folder (QA-109): every path goes, in any spelling, up to
+    /// the next clear break, and the text before it and after a `"` that ends it stays; a web
+    /// address with nothing after its host stays.
     #[test] // spec: QA-109
     fn without_paths_leaves_out_every_path() {
-        let profile = |dir: &str| {
-            crate::redact::Redactor {
-                profile_dir: Some(dir.to_string()),
-                ..crate::redact::Redactor::default()
-            }
-            .compile_with(|_| None)
-        };
+        let profile = |dir: &str| Profile::with_short(Some(dir), |_| None);
         let fake = profile(r"C:\Users\Fake");
         let without_paths = |line: &str| super::without_paths(line, &fake);
         assert_eq!(
@@ -1877,7 +1822,7 @@ mod tests {
         );
         assert_eq!(
             without_paths(r"--output-directory=D:\models (\\nas\share\x)"),
-            "--output-directory=<path> (<path>)"
+            "--output-directory=<path>"
         );
         assert_eq!(
             without_paths("To see the GUI go to: http://127.0.0.1:8188/"),
@@ -1887,28 +1832,25 @@ mod tests {
             without_paths("RuntimeError: CUDA out of memory."),
             "RuntimeError: CUDA out of memory."
         );
-        // A profile folder with spaces goes whole, unquoted too; a quoted run with a separator
-        // is one path.
-        let spaced = profile(r"C:\Users\Fake Ann Smith");
+        // A profile folder with spaces goes whole, unquoted too, in any case; a quoted path
+        // with spaces is one path, and the rest of its line goes with it (a
+        // quote a name may hold ends no path).
+        let spaced = profile(r"C:\Users\Fake User");
         assert_eq!(
-            super::without_paths(r"C:\Users\Fake Ann Smith\ComfyUI\x.py", &spaced),
+            super::without_paths(r"C:\Users\Fake User\ComfyUI\x.py", &spaced),
             "<path>"
         );
         assert_eq!(
-            super::without_paths(
-                r"error in c:\users\fake ann smith\ComfyUI\x.py, line 3",
-                &spaced
-            ),
-            "error in <path>, line 3"
+            super::without_paths(r"error in c:\users\fake user\ComfyUI\x.py, line 3", &spaced),
+            "error in <path>"
         );
-        let short = profile(r"C:\Users\Fake Smith");
         assert_eq!(
-            super::without_paths(r"cwd: C:\Users\Fake Smith", &short),
+            super::without_paths(r"cwd: C:\Users\Fake User", &spaced),
             "cwd: <path>"
         );
         assert_eq!(
             without_paths(r#"can't open 'D:\My Models\a b.safetensors' now"#),
-            "can't open '<path>' now"
+            "can't open '<path>"
         );
     }
 

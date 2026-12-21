@@ -4,8 +4,10 @@
 //! - **Tables:** `findings`, `finding_keys`, `occurrences`, `errors` (the error outcomes
 //!   `diagnostics.recent` reports), `events` (the event log's events), `env_records`, `runs`,
 //!   `fix_runs`, `heartbeats` and `meta`. A finding's `state` and `verified_fixed_at` are what
-//!   pinning reads; its state machine is in [`super::findings`]. An occurrence row counts the
-//!   repeats of its time ([`Row::Repeats`] raises its count).
+//!   pinning reads; its state machine is in [`super::findings`]. A finding's `ops` keeps the ids
+//!   of the operations that ever met it (fixed ids, never their subjects), across its episodes.
+//!   An occurrence row counts the repeats of its time
+//!   ([`Row::Repeats`] raises its count).
 //! - **`env_records`** holds each distinct environment record once, by its hash
 //!   ([`Row::EnvRecord`]; writing it again only moves its `at` on); **`runs`** a row per core
 //!   start and per job run ([`Row::Run`], written whole when the run's record is taken and
@@ -130,7 +132,8 @@ CREATE TABLE findings (
     verified_fixed_at INTEGER,
     snoozed_until INTEGER,
     claim TEXT,
-    came_back_after TEXT
+    came_back_after TEXT,
+    ops TEXT
 );
 CREATE INDEX findings_id ON findings (id);
 CREATE TABLE finding_keys (
@@ -211,9 +214,10 @@ CREATE TABLE meta (
 /// The columns [`open_file`] checks beyond each table being there: those version 1 gained
 /// before it was released (`diagnostics.db` reached no release before them), so a file an
 /// earlier build made is put aside for the run rather than used.
-const CHECKED_COLUMNS: [(&str, &str); 2] = [
+const CHECKED_COLUMNS: [(&str, &str); 3] = [
     ("finding_keys", "finding, op_key, last_at, runs"),
     ("occurrences", "run"),
+    ("findings", "ops"),
 ];
 
 /// Entry `v` takes the file from version `v` to `v + 1`.
@@ -322,6 +326,9 @@ pub struct FindingRow {
     pub claim: Option<String>,
     /// The fix or build it came back after (`{fix?, build?}`), as JSON.
     pub came_back_after: Option<String>,
+    /// The ids of the operations that ever met it, never their subjects, as a JSON array
+    /// (module docs); `None` for none.
+    pub ops: Option<String>,
 }
 
 /// One occurrence row of a finding (Appendix M "An occurrence").
@@ -954,7 +961,7 @@ impl Store {
         };
         conn.prepare_cached(
             "SELECT key, id, code, place, state, first_at, last_at, occurrences, \
-             verified_fixed_at, snoozed_until, claim, came_back_after FROM findings",
+             verified_fixed_at, snoozed_until, claim, came_back_after, ops FROM findings",
         )
         .and_then(|mut stmt| {
             stmt.query_map([], |r| {
@@ -971,6 +978,7 @@ impl Store {
                     snoozed_until_ms: r.get(9)?,
                     claim: r.get(10)?,
                     came_back_after: r.get(11)?,
+                    ops: r.get(12)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
@@ -1614,8 +1622,8 @@ fn insert(conn: &mut Connection, rows: &[Row]) -> rusqlite::Result<()> {
                 tx.prepare_cached(
                     "INSERT OR REPLACE INTO findings (key, id, code, place, state, first_at, \
                      last_at, occurrences, verified_fixed_at, snoozed_until, claim, \
-                     came_back_after) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                     came_back_after, ops) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 )?
                 .execute(params![
                     r.key,
@@ -1629,7 +1637,8 @@ fn insert(conn: &mut Connection, rows: &[Row]) -> rusqlite::Result<()> {
                     r.verified_fixed_at_ms,
                     r.snoozed_until_ms,
                     r.claim,
-                    r.came_back_after
+                    r.came_back_after,
+                    r.ops
                 ])?;
             }
             Row::Key(r) => {

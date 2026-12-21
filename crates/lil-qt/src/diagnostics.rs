@@ -4,9 +4,15 @@
 //!
 //! - **A report** is `app/diagnostics.report {code, place, op?, message, data}`: `code` one the
 //!   core lets an app report (`codes_meta`'s `app`), its place and operation an [`At`]
-//!   (`file:<file name>` for a file the app keeps, else `process:<the app's process name>`), and
-//!   a `message` that names no path. [`report`] returns at once from any thread: the report joins
-//!   the offline queue and the link's runtime sends it, in order, when it can.
+//!   (`file:<file name>` for a file the app keeps, `qml:<file>:<line>` or `qt:<category>` for a
+//!   Qt message, else `process:<the app's process name>`), and a `message` that names no path:
+//!   [`enqueue`] leaves each path in it out, by the rule the core leaves them out of an
+//!   engine's lines by ([`lil_platform::path_text::without_paths`]), so a Qt or QML warning's
+//!   text, which can name any path, keeps none. [`report`] returns at once from any thread: the
+//!   report joins the offline queue and the link's runtime sends it, in order, when it can.
+//! - **Qt and QML warnings** (QA-118): each Qt message of warning level or above the app's log
+//!   bridge receives ([`log_qt_message`]) is `ui.qt_warning` at [`At::qt_message`], with its
+//!   category in `data`. It names no operation: it isn't a background failure.
 //! - **The offline queue:** with no core link (no session, or one that isn't ready or doesn't
 //!   share `diagnostics.v1`), reports wait, at most [`OFFLINE_REPORTS`] of them; past that the
 //!   oldest is dropped and counted ([`Offline`]), and the next report sent carries how many in
@@ -34,8 +40,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use lil_platform::path_text::{self, Profile};
 use lil_protocol::CodeSpec;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 /// The most reports kept while the app has no core link (Appendix M "Values").
 pub const OFFLINE_REPORTS: usize = 256;
@@ -50,16 +57,19 @@ pub const UNSENT_FILE: &str = "unsent-reports.json";
 /// The largest [`UNSENT_FILE`] a start reads: a larger one is corrupt.
 const UNSENT_MAX_BYTES: u64 = 1 << 20;
 
-/// Where a report or pass is: its place and the app's operation that met it or ran.
+/// Where a report or pass is: its place and the app's operation that met it or ran (none for a
+/// code that isn't a background failure, such as a Qt message's).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct At {
     place: String,
-    op: &'static str,
+    op: Option<&'static str>,
 }
 
 impl At {
     /// The file at `path`, one the app keeps, in its operation `op`: `file:<file name>`, the
-    /// file name alone, so no folder (the user's own among them) is ever sent.
+    /// file name alone, so no folder (the user's own among them) is ever sent. The core's live
+    /// store keeps it, so different files are never one finding; the shareable bundle numbers
+    /// it.
     pub fn file(op: &'static str, path: &Path) -> At {
         let name = path
             .file_name()
@@ -68,7 +78,7 @@ impl At {
             .unwrap_or_else(|| "unnamed".to_string());
         At {
             place: format!("file:{name}"),
-            op,
+            op: Some(op),
         }
     }
 
@@ -77,8 +87,39 @@ impl At {
     pub fn process(op: &'static str) -> At {
         At {
             place: format!("process:{}", crate::QT_ARGV0),
-            op,
+            op: Some(op),
         }
+    }
+
+    /// A Qt message's place (Appendix M "App reports", QA-118), with no operation:
+    /// `qml:<file>:<line>` when it names a file, else `qt:<category>` (`qt:default` for none).
+    /// The file and line are the message's context's (`file`, a QML warning's URL, and `line`);
+    /// with no file there, those `message` starts with (`<url>:<line>[:<column>]: `, as the QML
+    /// engine writes a warning, [`message_location`]). `<file>` is repo-relative as Appendix K's
+    /// source paths make it ([`lil_notes::repo_path`]), else the file name alone, so no folder
+    /// of this PC is sent, and different files are never one finding; a
+    /// `line` below 1 (none recorded) leaves `:<line>` out.
+    pub fn qt_message(category: &str, file: &str, line: i64, message: &str) -> At {
+        let category = match category.trim() {
+            "" => "default",
+            c => c,
+        };
+        let (file, line) = match file.trim() {
+            "" => message_location(message).unwrap_or(("", 0)),
+            file => (file, line),
+        };
+        let loc = lil_notes::repo_path(file.trim());
+        let file = if loc.unmapped {
+            loc.file.rsplit(['/', '\\']).next().unwrap_or_default()
+        } else {
+            loc.file.as_str()
+        };
+        let place = match (file.trim(), line) {
+            ("", _) => format!("qt:{category}"),
+            (file, line) if line > 0 => format!("qml:{file}:{line}"),
+            (file, _) => format!("qml:{file}"),
+        };
+        At { place, op: None }
     }
 
     /// `<component>:<subject>`.
@@ -86,9 +127,69 @@ impl At {
         &self.place
     }
 
-    /// The operation's id, such as `app_state.load`.
-    pub fn op(&self) -> &'static str {
+    /// The operation's id, such as `app_state.load`; none for a code that isn't a background
+    /// failure.
+    pub fn op(&self) -> Option<&'static str> {
         self.op
+    }
+}
+
+/// The file and line a Qt message's text starts with, as the QML engine writes a warning:
+/// `<url>:<line>: ` or `<url>:<line>:<column>: ` (or the text's end after the line), the URL
+/// naming a file (a `/` or `\` in it, a `.` in its last name, no white space at its start and
+/// no `: ` in it); `None` for any other text.
+pub fn message_location(message: &str) -> Option<(&str, i64)> {
+    let b = message.as_bytes();
+    let digits = |from: usize| b[from..].iter().take_while(|c| c.is_ascii_digit()).count();
+    for (i, _) in message.match_indices(':') {
+        let n = digits(i + 1);
+        if n == 0 {
+            continue;
+        }
+        let mut end = i + 1 + n;
+        if b.get(end) == Some(&b':') && digits(end + 1) > 0 {
+            end += 1 + digits(end + 1);
+        }
+        let ends = end == b.len()
+            || (b.get(end) == Some(&b':') && matches!(b.get(end + 1), None | Some(b' ')));
+        let file = &message[..i];
+        let name = file.rsplit(['/', '\\']).next().unwrap_or_default();
+        if ends
+            && file.contains(['/', '\\'])
+            && name.contains('.')
+            && !file.starts_with(char::is_whitespace)
+            && !file.contains(": ")
+        {
+            let line = message[i + 1..i + 1 + n].parse().unwrap_or(0);
+            return Some((file, line));
+        }
+    }
+    None
+}
+
+/// One Qt message of the app's log bridge (its `qt_msg` line's fields: `type`, `category`,
+/// `msg`, and `file` and `line` when its context names them) into the app's log; one of warning
+/// level or above, a QML warning among them, is also reported (QA-118): `ui.qt_warning` at
+/// [`At::qt_message`], its category in `data`, its message with its paths left out ([`enqueue`]).
+pub fn log_qt_message(fields: &Map<String, Value>) {
+    let text = |key: &str| fields.get(key).and_then(Value::as_str).unwrap_or_default();
+    let (qt_category, msg) = (text("category"), text("msg"));
+    let at = || {
+        let line = fields.get("line").and_then(Value::as_i64).unwrap_or(0);
+        At::qt_message(qt_category, text("file"), line, msg)
+    };
+    let data = || json!({"category": qt_category});
+    match text("type") {
+        "debug" => tracing::debug!(target: "qt", qt_category, "{msg}"),
+        "info" => tracing::info!(target: "qt", qt_category, "{msg}"),
+        "warning" => {
+            tracing::warn!(target: "qt", qt_category, "{msg}");
+            crate::diagnostics::report(&lil_protocol::codes::UI_QT_WARNING, &at(), msg, data());
+        }
+        _ => {
+            tracing::error!(target: "qt", qt_category, "{msg}");
+            crate::diagnostics::report(&lil_protocol::codes::UI_QT_WARNING, &at(), msg, data());
+        }
     }
 }
 
@@ -104,18 +205,30 @@ pub fn io_data(e: &std::io::Error) -> Value {
 /// Reports `code` at `at` (module docs): `message` names no path (the app redacts it before),
 /// `data` an object of what helps tell the cause (an error's kind, a count). Returns at once.
 pub fn report(code: &'static CodeSpec, at: &At, message: &str, data: Value) {
+    // A background code's report names its operation, and only one's does (the core refuses
+    // either mistake as `params.invalid`).
+    debug_assert_eq!(
+        at.op.is_some(),
+        lil_protocol::codes_meta::meta(code.code).is_some_and(|m| m.background),
+        "{} at {}: an operation goes with a background code, and only with one",
+        code.code,
+        at.place
+    );
     let data = match data {
         Value::Object(map) => Value::Object(map),
         Value::Null => json!({}),
         other => json!({ "value": other }),
     };
-    enqueue(json!({
+    let mut report = json!({
         "code": code.code,
         "place": at.place,
-        "op": at.op,
         "message": message,
         "data": data,
-    }));
+    });
+    if let Some(op) = at.op {
+        report["op"] = json!(op);
+    }
+    enqueue(report);
 }
 
 /// `code`'s operation ran without failing at `at` (module docs): a good run toward a claimed
@@ -140,7 +253,12 @@ fn pass(code: &'static CodeSpec, at: &At, settled: bool) {
         return;
     };
     if !due(
-        &format!("{}\n{}\n{}\n{settled}", code.code, at.place, at.op),
+        &format!(
+            "{}\n{}\n{}\n{settled}",
+            code.code,
+            at.place,
+            at.op.unwrap_or_default()
+        ),
         Instant::now(),
     ) {
         return;
@@ -178,14 +296,25 @@ pub fn passes_kept() -> bool {
 }
 
 /// An `app/diagnostics.report` report (a code's, never a heartbeat), into the offline queue
-/// with the time it was made in its `data` as `made_at_ms` (milliseconds since the Unix
-/// epoch), and the link told there is one to send. Returns at once.
+/// with each path in its `message` left out ([`path_text::without_paths`], this user's
+/// profile folder in its long and 8.3 forms) and the time it was made in its `data` as
+/// `made_at_ms` (milliseconds since the Unix epoch), and the link told there is one to send.
+/// Returns at once.
 pub fn enqueue(report: Value) {
+    static PROFILE: OnceLock<Profile> = OnceLock::new();
+    let mut report = report;
+    if let Some(message) = report.get_mut("message")
+        && let Some(text) = message.as_str()
+    {
+        let profile =
+            PROFILE.get_or_init(|| Profile::of(std::env::var("USERPROFILE").ok().as_deref()));
+        let cut = path_text::without_paths(text, profile);
+        *message = Value::String(cut);
+    }
     #[cfg(test)]
-    let Some(report) = test_route::route(report) else {
+    let Some(mut report) = test_route::route(report) else {
         return;
     };
-    let mut report = report;
     let made_at_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
@@ -640,8 +769,172 @@ mod tests {
     fn a_place_names_the_file_alone_or_the_process() {
         let at = At::file("app_state.load", Path::new("C:/Users/<user>/x/state.json"));
         assert_eq!(at.place(), "file:state.json");
-        assert_eq!(at.op(), "app_state.load");
+        assert_eq!(at.op(), Some("app_state.load"));
         assert_eq!(At::process("p.q").place(), "process:lil-image");
+        // The live place keeps the file's name, so two files are two places.
+        assert_eq!(
+            At::file("x.op", Path::new(r"D:\Clients\Sample\notes.txt")).place(),
+            "file:notes.txt"
+        );
+        assert_eq!(
+            At::file("x.op", Path::new(r"D:\Clients\Sample\other.txt")).place(),
+            "file:other.txt"
+        );
+    }
+
+    /// QA-118: a Qt message's place is `qml:<file>:<line>` when it names a file, repo-relative
+    /// as Appendix K's source paths make it (a `qrc:` URL of a suite module, or a file inside
+    /// the checkout), else its file name alone; `qt:<category>` when it names none. Its report
+    /// names no operation.
+    #[test] // spec: QA-118, QA-113
+    fn a_qt_message_s_place_is_its_file_and_line_or_its_category() {
+        let place = |category: &str, file: &str, line: i64| {
+            At::qt_message(category, file, line, "").place().to_string()
+        };
+        let shell = "qrc:/qt/qml/Lilith/UiKit/qml/shell/ShellWindow.qml";
+        assert_eq!(
+            place("default", shell, 40),
+            "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:40"
+        );
+        assert_eq!(
+            place(
+                "js",
+                "file:///C:/src/LILITH/apps/lil-ui-kit/qml/Theme.qml",
+                3
+            ),
+            "qml:apps/lil-ui-kit/qml/Theme.qml:3"
+        );
+        // A module of Qt's own, a local file outside the checkout: the file name alone.
+        assert_eq!(
+            place(
+                "default",
+                "qrc:/qt-project.org/imports/QtQuick/Controls/Button.qml",
+                12
+            ),
+            "qml:Button.qml:12"
+        );
+        assert_eq!(
+            place("default", r"\\?\D:\Work\Client\x.qml", 5),
+            "qml:x.qml:5"
+        );
+        // An unmapped file keeps its name, so two files at one line are two
+        // places; the shareable bundle numbers them.
+        assert_eq!(
+            place("default", r"D:\Clients\Sample\x.txt", 5),
+            "qml:x.txt:5"
+        );
+        assert_eq!(
+            place("default", r"D:\Clients\Sample\y.cpp", 5),
+            "qml:y.cpp:5"
+        );
+        // No line recorded; no file; no category.
+        assert_eq!(
+            place("default", shell, 0),
+            "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml"
+        );
+        assert_eq!(place("qt.qpa.fonts", "", 0), "qt:qt.qpa.fonts");
+        assert_eq!(place(" ", "  ", 7), "qt:default");
+        assert_eq!(At::qt_message("default", shell, 40, "").op(), None);
+    }
+
+    /// QA-118: with no file in its context, a Qt message's place is the file and line its text
+    /// starts with, as the QML engine writes a warning; a context's file comes first, and a
+    /// text that starts with no file leaves the category.
+    #[test] // spec: QA-118
+    fn a_qml_warning_with_no_context_is_placed_by_its_text() {
+        let shell = "qrc:/qt/qml/Lilith/UiKit/qml/shell/ShellWindow.qml";
+        let at = |file: &str, line: i64, message: &str| {
+            At::qt_message("default", file, line, message)
+                .place()
+                .to_string()
+        };
+        let warning = format!("{shell}:40:5: TypeError: Cannot read property 'width' of null");
+        assert_eq!(
+            at("", 0, &warning),
+            "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:40"
+        );
+        assert_eq!(
+            at(
+                "",
+                0,
+                &format!("{shell}:12: Unable to assign [undefined] to int")
+            ),
+            "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:12"
+        );
+        assert_eq!(
+            at("", 0, "file:///C:/Users/Fake User/Sketch/Main.qml:7"),
+            "qml:Main.qml:7"
+        );
+        // The context's file and line, when there are any, over the text's.
+        assert_eq!(
+            at(shell, 41, &warning),
+            "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:41"
+        );
+        // Neither: the category.
+        for text in [
+            "QFile::open: No file name specified",
+            "Unable to open default EUDC font: \"C:\\Windows\\Fonts\\EUDC.TTE\"",
+            "Error: see qml/shell/ShellWindow.qml:40: x",
+            "QQmlApplicationEngine failed to load component",
+            "Retrying in 1:30: please wait",
+            "",
+        ] {
+            assert_eq!(at("", 0, text), "qt:default", "{text}");
+        }
+    }
+
+    /// The Qt and QML warnings of `crates/lil-protocol/tests/fixtures/qt_warnings.json`, each the
+    /// log bridge's line and the report the app makes of it (none below warning level), which
+    /// lil-core's `app_reports` sends to a core.
+    const QT_WARNINGS: &str = include_str!("../../lil-protocol/tests/fixtures/qt_warnings.json");
+
+    /// QA-118: each Qt message of warning level or above the log bridge hands the app's log is
+    /// reported, `ui.qt_warning` at its file and line (its context's, else its text's) or its
+    /// category, with its category in `data` and its paths left out; a debug or info message
+    /// isn't.
+    #[test] // spec: QA-118
+    fn a_qt_warning_line_is_reported_as_the_fixture_says() {
+        let all: Value = serde_json::from_str(QT_WARNINGS).expect("qt_warnings.json is JSON");
+        let all = all.as_array().expect("an array");
+        assert!(all.len() >= 2);
+        for case in all {
+            let fields = case["line"].as_object().expect("a line is an object");
+            let ((), seen) = capture(|| log_qt_message(fields));
+            let wanted: Vec<Value> = case["report"]
+                .as_object()
+                .map(|_| case["report"].clone())
+                .into_iter()
+                .collect();
+            assert_eq!(seen, wanted, "{}", case["line"]);
+        }
+    }
+
+    /// Every report's message goes out with its local paths left out ([`enqueue`]), by the
+    /// core's rule.
+    #[test] // spec: QA-118
+    fn a_report_s_message_names_no_path() {
+        let ((), seen) = capture(|| {
+            report(
+                &lil_protocol::codes::UI_QT_WARNING,
+                &At::qt_message("default", "", 0, ""),
+                r"QFile::open: cannot open D:\Work\Client Files\notes.txt (denied)",
+                json!({"category": "default"}),
+            )
+        });
+        assert_eq!(seen[0]["message"], "QFile::open: cannot open <path>");
+    }
+
+    /// A background code's report names its operation, and only a background code's does.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "an operation goes with a background code")]
+    fn a_qt_warning_with_an_operation_is_a_mistake() {
+        report(
+            &lil_protocol::codes::UI_QT_WARNING,
+            &At::process("p.q"),
+            "m",
+            json!({}),
+        );
     }
 
     /// A report is the wire's `{code, place, op, message, data}`.

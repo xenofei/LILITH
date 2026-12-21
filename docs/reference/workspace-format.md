@@ -367,7 +367,7 @@ Jobs that run without a workspace write no line.
   kind: image
   source: hf:Qwen/Qwen-Image-2512
   files:
-    - {path: ComfyUI/models/diffusion_models/qwen_image_2512.safetensors, sha256: "…"}
+    - {path: ComfyUI/models/diffusion_models/qwen_image_2512.safetensors, sha256: "…", source: {hub: huggingface, repo: Qwen/Qwen-Image-2512, revision: main}}
   base_family: qwen-image
   license: Apache-2.0             # for reference only
   recommended: {steps: "…", cfg: "…", sampler: "…"}
@@ -377,6 +377,8 @@ Jobs that run without a workspace write no line.
   last_verified: 2026-10-11
   fallbacks: [z-image, flux2-klein-4b]
 ```
+
+- A file's optional `source` records the hub it came from: `{hub: civitai, version_id: <the model version's id>}` or `{hub: huggingface, repo: <owner>/<name>, revision?: <a branch, tag or commit>}`. Any other, or one not of these shapes, counts as none. The shareable diagnostics bundle keeps a model file's name in its records only when its SHA-256 matches a file with a hub `source`, and in free text only a name that is wholly such a file's name (spec Appendix M); the suite never looks a hash up on a hub.
 
 `registry/providers.yaml`:
 

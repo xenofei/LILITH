@@ -8,7 +8,8 @@
 //! engine-process layer (`hw`, `job_object`, `engine_spawn`), the desktop (`desktop`: toasts,
 //! the AUMID shortcut, the handlers, fullscreen, the foreground and the power request; and its
 //! fake, `desktop_fake`), Windows Hello for the reviewer key (`hello`), the shared log setup
-//! (`logs`) and the ComfyUI inbox's output-folder scan and watch (`output_watch`).
+//! (`logs`), the ComfyUI inbox's output-folder scan and watch (`output_watch`), and the one
+//! rule that takes the profile folder and every local path out of a line (`path_text`).
 
 mod classes;
 pub mod clock;
@@ -33,6 +34,7 @@ pub mod logs;
 pub mod named_mutex;
 pub mod names;
 pub mod output_watch;
+pub mod path_text;
 pub mod paths;
 pub mod pipe;
 mod power;

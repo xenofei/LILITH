@@ -15,8 +15,15 @@
 //!   inventory gave them, never read again: a `comfy.prompt` job's are the files its graph
 //!   names; every other job kind (`comfy.inventory`, `comfy.install_node`, `test.job`) and a
 //!   core start list none. Nodes and models are sorted, so equal environments hash equal.
-//! - **No user path, project title or prompt.** No field holds a path: a text that looks like
-//!   one (a model's, a node's, a version that names a folder) keeps only its last part. The
+//! - **No user path, project title or prompt.** No field holds a path: every
+//!   text field goes through one rule. A text with no separator (a version: the driver's, git's,
+//!   PyTorch's, ComfyUI's, the suite's, a Windows build, a node's version or commit) stays as it
+//!   is. A text with one (a model's, a node's, a version that names a folder, an error) keeps
+//!   only its last part when that is a file name with an extension on the shared list
+//!   ([`lil_platform::path_text::kept_file_name`]: `.safetensors`, `.gguf`, `.exe`, `.json`
+//!   and the like); anything else, a folder among them, goes by the shared path rule
+//!   ([`lil_platform::path_text::without_paths`]), so `D:\Clients\Sample` is `<path>`. In the
+//!   bundle, a custom node's name becomes `custom node <n>` (`super::bundle`). The
 //!   settings are `suite.toml`'s values, each by its dotted key with the HMAC-SHA-256 of its
 //!   value under this install's key (a random 32 bytes the store keeps in its `meta`, never
 //!   bundled and never shown: [`super::Store::env_key`]), and a key part that looks like a path
@@ -186,15 +193,22 @@ impl EnvInputs {
     }
 }
 
-/// `text` with no path in it (module docs): trimmed, and only its last part when it holds a
-/// `\` or `/`; `None` when nothing is left.
+/// `text` with no path in it (module docs): trimmed; with a separator in it, only its last part
+/// when that is a file name the shared list keeps ([`lil_platform::path_text::kept_file_name`]),
+/// else the text by the shared path rule; `None` when nothing is left.
 fn plain(text: &str) -> Option<String> {
-    let last = text
-        .trim()
-        .rsplit(['\\', '/'])
-        .find(|p| !p.trim().is_empty())?
-        .trim();
-    (!last.is_empty()).then(|| last.to_string())
+    use lil_platform::path_text::{Profile, has_separator, kept_file_name, without_paths};
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if !has_separator(text) {
+        return Some(text.to_string());
+    }
+    Some(
+        kept_file_name(text)
+            .map_or_else(|| without_paths(text, &Profile::default()), str::to_string),
+    )
 }
 
 /// The HMAC-SHA-256 of `text` under `key` (RFC 2104), lowercase hex.
@@ -903,6 +917,30 @@ mod tests {
             plain("2.47.1.windows.1").as_deref(),
             Some("2.47.1.windows.1")
         );
+        // A last part with white space can't be told from the words after it.
+        assert_eq!(
+            plain(r"models\loras\sample name v2.safetensors failed").as_deref(),
+            Some("<path>")
+        );
+        // A folder, or any name not on the list, is never kept.
+        for (text, want) in [
+            (r"D:\Clients\Sample", "<path>"),
+            (r"E:\Sample", "<path>"),
+            (r"D:\Clients\Sample\", "<path>"),
+            (r"not found at D:\Clients\Sample", "not found at <path>"),
+            (
+                r"D:\Clients\Sample\ComfyUI\custom_nodes\sample-nodes",
+                "<path>",
+            ),
+            (r"D:\Clients\Sample\notes.txt", "<path>"),
+            ("2.11.0+cu130", "2.11.0+cu130"),
+            (
+                "0123456789abcdef0123456789abcdef01234567",
+                "0123456789abcdef0123456789abcdef01234567",
+            ),
+        ] {
+            assert_eq!(plain(text).as_deref(), Some(want), "{text}");
+        }
         assert_eq!(plain("  "), None);
         let key = [7u8; 32];
         assert_eq!(

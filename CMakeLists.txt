@@ -109,3 +109,36 @@ add_subdirectory(apps/lil-qt-shim)
 add_subdirectory(apps/lil-web)
 add_subdirectory(apps/lil-ui-kit)
 add_subdirectory(apps/lil-image)
+
+# The suite's QML list: the diagnostics bundle keeps a QML place's file only when it is on
+# crates/lil-core/src/diagnostics/suite_qml.txt. Qt records each resource file it generates (a
+# QML module's QML_FILES and RESOURCES, qt_target_qml_sources, qt_add_resources) in the target
+# property _qt_generated_qrc_files; this lists them for every target of the build, and the
+# test suite_qml_list_matches_cmake (label deploy) checks the list against their QML files.
+# A target that ships no QML of the suite (a test-only module) opts out with
+#   set_property(TARGET <target> PROPERTY LIL_NOT_SHIPPED TRUE)
+function(lil_all_targets out dir)
+    get_property(targets DIRECTORY "${dir}" PROPERTY BUILDSYSTEM_TARGETS)
+    get_property(subdirs DIRECTORY "${dir}" PROPERTY SUBDIRECTORIES)
+    foreach(sub IN LISTS subdirs)
+        lil_all_targets(more "${sub}")
+        list(APPEND targets ${more})
+    endforeach()
+    set(${out} ${targets} PARENT_SCOPE)
+endfunction()
+lil_all_targets(lil_targets "${CMAKE_SOURCE_DIR}")
+set(lil_qrc_files "")
+foreach(target IN LISTS lil_targets)
+    set(qrcs "$<TARGET_PROPERTY:${target},_qt_generated_qrc_files>")
+    set(shipped "$<NOT:$<BOOL:$<TARGET_PROPERTY:${target},LIL_NOT_SHIPPED>>>")
+    string(APPEND lil_qrc_files "$<$<AND:$<BOOL:${qrcs}>,${shipped}>:$<JOIN:${qrcs},\n>\n>")
+endforeach()
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/lil_qrc_files.txt" CONTENT "${lil_qrc_files}")
+add_test(NAME suite_qml_list_matches_cmake
+    COMMAND ${CMAKE_COMMAND}
+        -DQRCS=${CMAKE_BINARY_DIR}/lil_qrc_files.txt
+        -DSRC=${CMAKE_SOURCE_DIR}
+        -DLIST=${CMAKE_SOURCE_DIR}/crates/lil-core/src/diagnostics/suite_qml.txt
+        -DNEW=${CMAKE_BINARY_DIR}/suite_qml.new.txt
+        -P ${CMAKE_SOURCE_DIR}/cmake/check_suite_qml.cmake)
+set_tests_properties(suite_qml_list_matches_cmake PROPERTIES LABELS deploy)

@@ -591,7 +591,7 @@ pub enum RegistryStatus {
 
 /// The entries of `<ws>\registry\models.yaml` and whether it could be read; none unless it is
 /// [`RegistryStatus::Ok`]. A file that can't be read or parsed is logged.
-fn read_registry(
+pub(crate) fn read_registry(
     ws: Option<&Path>,
 ) -> (Vec<lil_schema::engine_files::RegistryModel>, RegistryStatus) {
     let Some(ws) = ws else {

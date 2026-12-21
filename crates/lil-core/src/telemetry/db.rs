@@ -555,6 +555,11 @@ fn open_file(
             .map_err(|e| format!("cannot look beside {}: {e}", path.display()))?
             .is_empty();
     if exists || orphans {
+        // Its place is its file name (`file:telemetry.db`): a place keeps an absolute path's
+        // last segment only when the shared list does.
+        let name = path
+            .file_name()
+            .map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy());
         let verdict = if exists {
             check_existing(path, layout).map(Some)
         } else {
@@ -567,7 +572,7 @@ fn open_file(
                 diagnostics.passed(
                     &codes::STORE_FILE_UNUSABLE,
                     PlaceComponent::File,
-                    &path.to_string_lossy(),
+                    &name,
                     Op::of("telemetry.open_db"),
                 );
                 return Ok(conn.expect("a checked database"));
@@ -585,7 +590,7 @@ fn open_file(
                 diagnostics.report(
                     &codes::STORE_FILE_UNUSABLE,
                     PlaceComponent::File,
-                    &path.to_string_lossy(), Op::of("telemetry.open_db"),
+                    &name, Op::of("telemetry.open_db"),
                     &format!("The database of hardware readings can't be used ({why}), so it is set aside beside a new one, and the Hardware panel's earlier readings are left out."),
                     json!({"file": "telemetry.db", "set_aside": moved.len()}),
                 );

@@ -587,7 +587,8 @@ fn bundle_holds_the_listed_entries_and_no_workspace_file() {
 
     let suite_toml = &found["suite.toml"];
     assert!(suite_toml.contains("<redacted>"), "{suite_toml}");
-    assert!(suite_toml.contains("%USERPROFILE%"), "{suite_toml}");
+    // The profile's paths became `%USERPROFILE%`, and then `<path>` by the shared path rule.
+    assert!(suite_toml.contains("<path>"), "{suite_toml}");
     assert!(suite_toml.contains("p_diag"), "{suite_toml}");
     let profile_text = env.env.user_profile().display().to_string().to_lowercase();
     for (entry, text) in &found {
@@ -892,18 +893,12 @@ fn canaries(env: &TestEnv) -> Canaries {
     let pct_email = "canary.pct%40example.com".to_string();
     let secret = "canary-secret-value-5e1b".to_string();
     let mut parts = vec![
-        // The profile folder, four ways: each becomes `%USERPROFILE%`.
-        picture.clone(),
-        picture.replace('\\', "/"),
-        picture.to_uppercase(),
-        picture.replace('\\', "%5C").replace(':', "%3A"),
         // The account name alone.
         "profile".to_string(),
         label.clone(),
         config_dir.clone(),
         machine.clone(),
         sid.clone(),
-        open,
         deny,
         target,
         email.clone(),
@@ -911,6 +906,15 @@ fn canaries(env: &TestEnv) -> Canaries {
         format!("api_key={secret}"),
     ];
     parts.extend(tokens.iter().cloned());
+    // Last, as the shared path rule cuts from a path to its line's end: the profile folder,
+    // four ways (each becomes `%USERPROFILE%`, then `<path>`), and the open link.
+    parts.extend([
+        picture.clone(),
+        picture.replace('\\', "/"),
+        picture.to_uppercase(),
+        picture.replace('\\', "%5C").replace(':', "%3A"),
+        open,
+    ]);
     let mut forbidden = vec![
         profile.clone(),
         profile.replace('\\', "/"),
@@ -1043,17 +1047,21 @@ fn every_canary_is_gone_from_every_entry() {
     // Each stage did its part in the plant log (so skipping one stage fails here), and no
     // terminal control sequence is left.
     assert!(!plant.contains(r"\u001b"), "{plant}");
+    // Each planted profile path became `%USERPROFILE%` and then, with the rest of its line,
+    // `<path>` (the shared path rule cuts from a path to its line's end): one for each of the
+    // four lines of the copy with one canary a line, and one for each other copy, where the
+    // paths come last.
     let copies = 5;
-    assert_eq!(
-        plant.matches("%USERPROFILE%").count(),
-        canary.paths * copies,
+    assert!(
+        plant.matches("<path>").count() >= canary.paths + copies - 1
+            && !plant.contains("%USERPROFILE%"),
         "each planted profile path:\n{plant}"
     );
+    // Each other stage's mark is in every copy: those canaries come before the paths.
     for (placeholder, at_least) in [
         ("<user>", copies),
         ("<sid>", copies),
         ("<machine>", copies),
-        ("open/<redacted>", copies),
         ("deny/cf_0123456789abcdef/<redacted>", copies),
     ] {
         assert!(
