@@ -99,6 +99,9 @@ pub const NAMES: &[&str] = &[
     // Plan 6c: in an integrity step, after a file's first block is read: the step waits while
     // it errs, a minute at most (a test holds a step here, mid-hash).
     "integrity.mid_hash",
+    // Plan 6c: in an integrity step, as a database's `quick_check` starts: the step waits while
+    // it errs, a minute at most (a test holds a step here, in its database phase).
+    "integrity.mid_check",
     // After `collection.delete` put the deleted entry in the trash, before the YAML edit takes
     // it out of `registry/collections.yaml` (plan 4b, Task 9; CORE-155).
     "collections.after_payload",

@@ -4,7 +4,7 @@
 //! | Tool | Effect | Arguments | Answer |
 //! |---|---|---|---|
 //! | `integrity.status` | read | `{}` | the session workspace's cycle (the suite's with no workspace) and the findings of it and of the suite's database ([`Status`]) |
-//! | `integrity.run` | write, a job | `{full?}` | `{job}`; the job's result `{checked_files, checked_bytes, found, skipped, skipped_manifests, cycle_done}` |
+//! | `integrity.run` | write, a job | `{full?}` | `{job}`; the job's result `{checked_files, checked_bytes, found, skipped, skipped_manifests, cycle_done, line?}` |
 //!
 //! Both declare the module `backup` and are for every caller; a finding's `path` goes only to
 //! `ui:*` and `cli` callers (Appendix L "Paths"). `integrity.status` reads only what the pass
@@ -21,8 +21,11 @@
 //!
 //! **`integrity.run`'s job** runs the session workspace's cycle, then the suite's, step after
 //! step, from the cursor (a cycle under way goes on, else one starts) or from the start with
-//! `full: true`; while a backup, a restore or a reconnect holds the backup lock it waits, and
-//! goes on once the lock is free. One check runs at a time: a run that comes while another check
+//! `full: true`. It never waits for the backup lock: a backup, a restore or a reconnect takes the
+//! lock and then queues its job on the same cpu lane, so a job that waited would keep the lane
+//! from it for good. When the lock is held as a step begins, or a step stops for it, the job
+//! saves its place and ends with `cycle_done: false` and the line [`STOPPED_FOR_BACKUP`]; the
+//! idle pass carries the cycle on. One check runs at a time: a run that comes while another check
 //! runs answers at once all the same, and its job's phase reads [`WAITING`] until it starts
 //! ([`CHECKING`] then); an idle-time step yields to it.
 //!
@@ -31,7 +34,6 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::Duration;
 
 use lil_platform::Clock;
 use lil_platform::fs::Probe;
@@ -74,11 +76,12 @@ impl Drop for Checking<'_> {
 /// The phase of an `integrity.run` job while another check runs (Appendix L).
 pub const WAITING: &str = "A check is already running; this one will start after it.";
 
+/// The result line of a job that gave way to the backup lock (Appendix L).
+pub const STOPPED_FOR_BACKUP: &str =
+    "Stopped for a backup; the check carries on by itself when LILITH is idle.";
+
 /// Its phase while it checks (Appendix L).
 pub const CHECKING: &str = "Checking sealed files and databases";
-
-/// How often a job waiting for the backup lock looks again.
-const LOCK_POLL: Duration = Duration::from_millis(250);
 
 /// The parts [`Integrity::new`] takes.
 pub struct IntegrityParts {
@@ -158,6 +161,9 @@ pub struct RunResult {
     pub skipped_manifests: u64,
     /// Every cycle the job ran ended.
     pub cycle_done: bool,
+    /// [`STOPPED_FOR_BACKUP`] when the job gave way to a backup, a restore or a reconnect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
 }
 
 impl Integrity {
@@ -347,7 +353,12 @@ impl Integrity {
             scopes.push(SUITE_SCOPE.to_string());
         }
         self.pass
-            .status(&scope, &scopes, is_owner(&ctx.session.caller))
+            .status(
+                &scope,
+                &scopes,
+                is_owner(&ctx.session.caller),
+                self.timing.db_overdue,
+            )
             .await
             .map_err(|e| state_error(&e, &ctx.trace_id))
     }
@@ -378,25 +389,10 @@ impl Integrity {
         // The cpu lane runs one job at a time: this one waits for the check under way.
         if self.checking.load(Ordering::SeqCst) {
             ctx.jobs
-                .set_phase(&crate::jobs::JobId(job.job_id.clone()), WAITING);
+                .set_phase_if_queued(&crate::jobs::JobId(job.job_id.clone()), WAITING);
         }
         let summary = format!("integrity job {} is {}", job.job_id, job.status.wire());
         Ok((RunSubmitted { job }, summary))
-    }
-
-    /// Waits while the backup lock is held; `false` once the job is cancelled.
-    async fn wait_for_lock(&self, job: &JobCtx) -> bool {
-        let mut cancel = job.cancel.clone();
-        while self.lock.is_held() {
-            if *cancel.borrow() {
-                return false;
-            }
-            tokio::select! {
-                _ = cancel.changed() => {}
-                () = tokio::time::sleep(LOCK_POLL) => {}
-            }
-        }
-        !*cancel.borrow()
     }
 
     /// `integrity.run`'s job (module docs).
@@ -443,8 +439,12 @@ impl Integrity {
                 Start::Begin
             };
             loop {
-                if !self.wait_for_lock(job).await {
+                if *job.cancel.borrow() {
                     return Err(JobFailure::Final(cancelled_error(trace)));
+                }
+                // A backup, a restore or a reconnect waits for this job's lane: give way to it.
+                if self.lock.is_held() {
+                    return Ok(done(&gave_way(result)));
                 }
                 let target = match (&workspace, part) {
                     (Some(open), 0) => match Self::workspace_target(open).await {
@@ -478,17 +478,28 @@ impl Integrity {
                     result.cycle_done &= report.cycle_done;
                     break;
                 }
-                if report.stopped && *job.cancel.borrow() {
-                    return Err(JobFailure::Final(cancelled_error(trace)));
-                }
             }
         }
-        Ok(JobDone {
-            structured: serde_json::to_value(&result).expect("the result serialises"),
-            artifacts: Vec::new(),
-            record: None,
-            windows: Vec::new(),
-        })
+        Ok(done(&result))
+    }
+}
+
+/// A job's result, ended because the backup lock was taken: its cycle is saved, and the idle
+/// pass carries it on.
+fn gave_way(result: RunResult) -> RunResult {
+    RunResult {
+        cycle_done: false,
+        line: Some(STOPPED_FOR_BACKUP.to_string()),
+        ..result
+    }
+}
+
+fn done(result: &RunResult) -> JobDone {
+    JobDone {
+        structured: serde_json::to_value(result).expect("the result serialises"),
+        artifacts: Vec::new(),
+        record: None,
+        windows: Vec::new(),
     }
 }
 

@@ -448,6 +448,16 @@ const INTEGRITY_PARTIAL: &str = "CREATE TABLE integrity_partial (
 ALTER TABLE integrity_cycles ADD COLUMN skipped_manifests INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE integrity_cycles ADD COLUMN last_skipped_manifests INTEGER NOT NULL DEFAULT 0;";
 
+/// Suite migration 20: when the integrity pass last checked each database whole (OPS-109), and
+/// since when it has known the database, so one that is never checked shows as overdue.
+const INTEGRITY_DATABASES: &str = "CREATE TABLE integrity_databases (
+    scope TEXT NOT NULL,
+    path TEXT NOT NULL,
+    since_utc INTEGER NOT NULL,
+    checked_utc INTEGER,
+    PRIMARY KEY (scope, path)
+);";
+
 /// The suite `state.db` (`Env::local_dir()\state.db`).
 pub const SUITE_MIGRATIONS: &[&str] = &[
     IDEMPOTENCY_V1,
@@ -469,6 +479,7 @@ pub const SUITE_MIGRATIONS: &[&str] = &[
     BACKUP_UNSEEN_REMOVED,
     INTEGRITY,
     INTEGRITY_PARTIAL,
+    INTEGRITY_DATABASES,
 ];
 
 /// A workspace's `state.db` (`Env::workspace_local_dir(ws)\state.db`).
@@ -558,7 +569,11 @@ mod tests {
             columns("generated_pending"),
             ["key", "path", "old_sha256", "new_sha256", "started_utc"]
         );
-        assert_eq!(SUITE_MIGRATIONS.len(), 19);
+        assert_eq!(SUITE_MIGRATIONS.len(), 20);
+        assert_eq!(
+            SUITE_MIGRATIONS[19], INTEGRITY_DATABASES,
+            "appended, never inserted"
+        );
         assert_eq!(
             SUITE_MIGRATIONS[18], INTEGRITY_PARTIAL,
             "appended, never inserted"
