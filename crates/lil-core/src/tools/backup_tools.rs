@@ -2671,9 +2671,9 @@ impl Backups {
     /// ([`Backups::undo_add`]) or by its workspace's open ([`Backups::release_pending`]), is
     /// refused in the words for its drive while it is left, else "Nothing was added."; and
     /// any, in a workspace opened while the marks couldn't be read, with [`KEYS_UNKNOWN`]. Past
-    /// those guards, by what it says, not by when it is asked: a stored `ok` whose destination
-    /// has no record now (undone, or removed since) is refused with "<label> isn't a backup
-    /// drive here now.", and one whose records can't be read with [`KEYS_UNKNOWN`].
+    /// those guards, by what it says, not by when it is asked ([`Backups::refuse_gone`]): a
+    /// stored `ok` whose destination is hidden now, or has no record now (undone, or removed
+    /// since), or whose records can't be read ([`KEYS_UNKNOWN`]).
     fn refuse_replay(
         &self,
         scope: &str,
@@ -2730,20 +2730,35 @@ impl Backups {
     }
 
     /// [`Backups::refuse_replay`]'s check by content: the stored `ok` of an add whose
-    /// destination has no record now is refused, however it went (undone, or removed since).
+    /// destination is hidden now (a drive a stopped core left, not yet decided) is refused in
+    /// the still-checking words for that drive; one whose destination has no record now is
+    /// refused, however it went (undone, or removed since): that add didn't stay.
     fn refuse_gone(&self, stored: &ToolOutput, trace_id: &str) -> Option<ErrorBody> {
         let destination = &stored.structured["destination"];
         let id = destination["id"].as_str()?;
+        let label = destination["label"].as_str().unwrap_or(DEFAULT_LABEL);
+        if self.hidden().iter().any(|h| h == id) {
+            return Some(
+                self.still_checking(Some(id), false, trace_id)
+                    .unwrap_or_else(|| {
+                        ErrorBody::new(
+                            &codes::BACKUP_DESTINATION_MISSING,
+                            still_checking_message(label, Left::Checking, false),
+                            trace_id,
+                        )
+                    }),
+            );
+        }
         match records::find(&self.env, id) {
             Ok(Some(_)) => None,
-            Ok(None) => {
-                let label = destination["label"].as_str().unwrap_or(DEFAULT_LABEL);
-                Some(ErrorBody::new(
-                    &codes::STATE_UNAVAILABLE,
-                    format!("{label} isn't a backup drive here now. Add it again if you want it."),
-                    trace_id,
-                ))
-            }
+            Ok(None) => Some(ErrorBody::new(
+                &codes::STATE_UNAVAILABLE,
+                format!(
+                    "That add of {label} didn't stay. Check the Backups panel, and add it again \
+                     if it isn't listed."
+                ),
+                trace_id,
+            )),
             Err(_) => Some(ErrorBody::new(
                 &codes::STATE_UNAVAILABLE,
                 KEYS_UNKNOWN,
