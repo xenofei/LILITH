@@ -153,6 +153,36 @@ struct Drives {
 impl Drives {
     /// Drives labelled `labels`, added in that order; the stand-in's script is `script(front)`.
     fn new(labels: &[&str], front: &[Value]) -> Drives {
+        let mut d = Drives::plugged(labels, front, &[]);
+        let mut app = d.app();
+        d.ids = (1..=labels.len())
+            .map(|n| {
+                let added = approved(
+                    &mut app,
+                    "backup.destination_add",
+                    json!({"kind": "drive", "volume_guid": guid(n)}),
+                    &format!("add-{n}"),
+                );
+                assert_eq!(added["status"], "ok", "{added}");
+                added["structured"]["destination"]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        d
+    }
+
+    /// A `ui:test` app that shares `backups.v1`, so it can acknowledge a recovery sheet.
+    fn app(&self) -> TestApp {
+        let mut caps = lil_testkit::TEST_APP_CAPABILITIES.to_vec();
+        caps.push(lil_protocol::backup::BACKUPS_CAPABILITY);
+        TestApp::start_with_capabilities(&self.env, Some(&self.ws), &[], &caps)
+    }
+
+    /// Drives labelled `labels`, connected and none added yet, on a core started with `extra`
+    /// besides the stand-ins' variables.
+    fn plugged(labels: &[&str], front: &[Value], extra: &[(&str, &str)]) -> Drives {
         let env = TestEnv::new();
         let ws = env.make_workspace("w");
         env.register_workspace(&ws, true);
@@ -172,41 +202,27 @@ impl Drives {
             .collect();
         write_file(&volumes, Value::Array(rows).to_string().as_bytes());
         write_file(&script_file, script(front).to_string().as_bytes());
-        let core = CoreFixture::start_with_env(
-            &env,
-            &[
-                ("LIL_TEST_FAKE_VOLUMES", &volumes.display().to_string()),
-                (
-                    "LIL_TEST_RESTIC_EXE",
-                    &ensure_built().test_restic.display().to_string(),
-                ),
-                ("LIL_TEST_RESTIC_SCRIPT", &script_file.display().to_string()),
-                ("LIL_TEST_RESTIC_LOG", &log.display().to_string()),
-            ],
+        let (volumes_var, restic, script_var, log_var) = (
+            volumes.display().to_string(),
+            ensure_built().test_restic.display().to_string(),
+            script_file.display().to_string(),
+            log.display().to_string(),
         );
-        let mut app = TestApp::start(&env, Some(&ws), &[]);
-        let ids = (1..=labels.len())
-            .map(|n| {
-                let added = approved(
-                    &mut app,
-                    "backup.destination_add",
-                    json!({"kind": "drive", "volume_guid": guid(n)}),
-                    &format!("add-{n}"),
-                );
-                assert_eq!(added["status"], "ok", "{added}");
-                added["structured"]["destination"]["id"]
-                    .as_str()
-                    .unwrap()
-                    .to_string()
-            })
-            .collect();
+        let mut vars = vec![
+            ("LIL_TEST_FAKE_VOLUMES", volumes_var.as_str()),
+            ("LIL_TEST_RESTIC_EXE", restic.as_str()),
+            ("LIL_TEST_RESTIC_SCRIPT", script_var.as_str()),
+            ("LIL_TEST_RESTIC_LOG", log_var.as_str()),
+        ];
+        vars.extend_from_slice(extra);
+        let core = CoreFixture::start_with_env(&env, &vars);
         Drives {
             _core: core,
             env,
             ws,
             volumes,
             script: script_file,
-            ids,
+            ids: Vec::new(),
         }
     }
 
@@ -221,17 +237,111 @@ impl Drives {
     }
 }
 
-/// `name` called by `app` with `args` under `key`, its confirmation approved: the answer.
+/// `name` called by `app` with `args` under `key`, its confirmation approved: the answer. An
+/// add's recovery sheet is acknowledged (`backup/sheet_shown`), so the add stands.
 fn approved(app: &mut TestApp, name: &str, args: Value, key: &str) -> Value {
     let first = app.tool(name, args.clone(), Some(key));
     assert_eq!(first["status"], "pending_confirmation", "{first}");
-    let id = first["confirmation_id"].as_str().unwrap().to_string();
+    approve(app, &first);
+    let answer = app.tool(name, args, Some(key));
+    if answer["structured"]["recovery_sheet"].is_object() {
+        let shown = app.call(
+            "backup/sheet_shown",
+            json!({"destination": answer["structured"]["destination"]["id"]}),
+        );
+        assert_eq!(shown["result"]["status"], "ok", "{shown}");
+    }
+    answer
+}
+
+/// `app` approves the confirmation `pending` asks for.
+fn approve(app: &mut TestApp, pending: &Value) {
+    let id = pending["confirmation_id"].as_str().unwrap().to_string();
     let answered = app.call(
         "app/confirmation.answer",
         json!({"confirmation_id": id, "answer": "approve"}),
     );
     assert_eq!(answered["result"]["status"], "ok", "{answered}");
-    app.tool(name, args, Some(key))
+}
+
+/// `lil call backup.destination_add` of drive 1 under `key`, its confirmation approved by an
+/// app: what the second `lil call` printed, and the app.
+fn cli_add(d: &Drives, key: &str) -> (LilOutput, TestApp) {
+    let mut app = d.app();
+    let args = json!({"kind": "drive", "volume_guid": guid(1)}).to_string();
+    let call = || {
+        d.env.lil(&[
+            "call",
+            "backup.destination_add",
+            &args,
+            "--idempotency-key",
+            key,
+        ])
+    };
+    let first = call();
+    assert_eq!(first.code, 4, "pending: {first:?}");
+    approve(&mut app, &serde_json::from_str(&first.stdout).unwrap());
+    (call(), app)
+}
+
+/// The destinations `app` lists.
+fn listed(app: &mut TestApp) -> Value {
+    app.tool("backup.destinations", json!({}), None)["structured"]["destinations"].clone()
+}
+
+/// `lil call` prints the add's answer with its recovery sheet, then acknowledges it: the add
+/// stands once `lil` has exited, its drive listed, and nothing on stderr.
+#[test] // spec: OPS-050
+fn lil_call_acknowledges_the_sheet_it_printed() {
+    let d = Drives::plugged(&["BLUE"], &[], &[]);
+    let (out, mut app) = cli_add(&d, "cli-add-1");
+    assert_eq!(out.code, 0, "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let printed: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert!(
+        printed["structured"]["recovery_sheet"].is_object(),
+        "{printed}"
+    );
+    let id = printed["structured"]["destination"]["id"].clone();
+    let now = listed(&mut app);
+    assert_eq!(now[0]["id"], id, "listed at once: {now}");
+    assert_ne!(now[0]["checking"], json!(true), "{now}");
+}
+
+/// When the core refuses `lil call`'s acknowledgement (here the fail point makes it count as
+/// late), the drive wasn't added: `lil` says so on stderr, then to throw the sheet away, and
+/// exits 1; the add is undone.
+#[test] // spec: OPS-050
+fn a_refused_acknowledgement_says_the_drive_wasnt_added() {
+    let d = Drives::plugged(
+        &["BLUE"],
+        &[],
+        &[("LIL_TEST_FAILPOINTS", "backup.sheet_late=io")],
+    );
+    let (out, mut app) = cli_add(&d, "cli-add-1");
+    assert_eq!(out.code, 1, "{out:?}");
+    let printed: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert!(
+        printed["structured"]["recovery_sheet"].is_object(),
+        "printed first: {printed}"
+    );
+    let lines: Vec<&str> = out.stderr.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "LILITH didn't hear back in time, so BLUE wasn't added. Add it again.",
+            "Throw away the sheet above.",
+        ],
+        "{out:?}"
+    );
+    for line in lines {
+        lil_testkit::owner_words::assert_owner_words("lil call's refused acknowledgement", line);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while listed(&mut app) != json!([]) {
+        assert!(std::time::Instant::now() < deadline, "the add is undone");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -43,7 +43,8 @@ pub const PROTOCOL: ProtocolVersion = ProtocolVersion { major: 1, minor: 5 };
 /// later capabilities follow them; 1.3 adds `proof.v1`, which says the core answers `core/prove`
 /// (no call needs it: `core/prove` comes before a hello can share anything); 1.4 adds
 /// `assets.v1` (`app/thumbs.request`, `app/asset.trust` and `app/asset.ai_edit` need it); 1.5
-/// adds `backups.v1` (`backup/password` and `backup/reconnect` need it, Appendix L).
+/// adds `backups.v1` (`backup/password`, `backup/reconnect` and `backup/sheet_shown` need it,
+/// Appendix L).
 pub const CAPABILITIES: &[&str] = &[
     "events.v1",
     "tools.v1",

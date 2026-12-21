@@ -587,6 +587,7 @@ TestCase {
         const host = loaded(core, [], {shell: shell})
         const panel = host.panel
         const s = addWithSheet(core, panel, shell, sheet)
+        tryVerify(() => sheetAcks(core).length === 1, 5000, "drawn, so acknowledged")
         // While open: only the sheet holds it (and the scan finds it there).
         const open = holders(host, password)
         verify(open.length > 0, "the scan finds the sheet's own")
@@ -607,11 +608,69 @@ TestCase {
         compare(holders(host, "LILITH backup recovery sheet"), [], "nor the sheet's words")
         compare(JSON.stringify(core.calls).indexOf(password), -1, "no call carries it")
         compare(core.calls.map(c => c.name).filter(n => n !== "backup.status" && n !== "backup.destinations"),
-                ["backup.destination_add"], "and no other call was made")
+                ["backup.destination_add", "backup/sheet_shown"], "and no other call was made")
         const logged = TestFiles.capturedMessages()
         TestFiles.stopCapture()
         compare(logged.filter(m => m.indexOf(password) >= 0 || m.indexOf("recovery sheet") >= 0), [],
                 "no log line holds it")
+    }
+
+    function sheetAcks(core) {
+        return core.calls.filter(c => c.kind === "sheetShown")
+    }
+
+    // The core hears the sheet is on screen once, after a frame was drawn with it in view, for the
+    // add's own destination; never again, whatever is drawn later.
+    function test_the_sheet_is_acknowledged_once_after_it_is_drawn() { // spec: OPS-050
+        const core = makeCore()
+        const shell = fakeShellComponent.createObject(tc)
+        const host = loaded(core, [], {shell: shell})
+        const panel = host.panel
+        const s = addWithSheet(core, panel, shell, sheet)
+        tryVerify(() => sheetAcks(core).length === 1, 5000)
+        const ack = sheetAcks(core)[0]
+        compare(ack.name, "backup/sheet_shown")
+        compare(ack.args, {destination: blue})
+        verify(core.respond(ack.id, {status: "ok"}))
+        // More frames: no second one.
+        s.storedBox.click()
+        wait(300)
+        compare(sheetAcks(core).length, 1, "sent once")
+        verify(!s.lost)
+        compare(s.sheetText.text, sheet)
+        s.closeButton.click()
+        tryVerify(() => panel.sheetLoader.item === null, 2000)
+        compare(sheetAcks(core).length, 1)
+    }
+
+    // A refused acknowledgement (the add was undone) replaces the sheet at once: its words, and
+    // "Close", which closes without the box; the password is gone from every property, and the app
+    // may quit without asking.
+    function test_a_refused_acknowledgement_replaces_the_sheet() { // spec: OPS-050
+        const core = makeCore()
+        const shell = fakeShellComponent.createObject(tc)
+        const host = loaded(core, [], {shell: shell})
+        const panel = host.panel
+        const s = addWithSheet(core, panel, shell, sheet)
+        tryVerify(() => sheetAcks(core).length === 1, 5000)
+        verify(panel.sheetPending, "the sheet holds the quit meanwhile")
+        verify(core.respond(sheetAcks(core)[0].id, {status: "error", error: {
+            code: "state.unavailable", category: "state",
+            message: "Nothing was added. Add Blue drive as a backup drive again."}}))
+        tryVerify(() => s.lost, 2000)
+        const lost = "LILITH didn't hear back in time, so Blue drive wasn't added. Add it again."
+        compare(s.lostLine.text, lost)
+        verify(shows(s, lost))
+        verify(!shows(s, "Your recovery sheet"))
+        compare(s.text, "")
+        verify(!s.sheetText.visible && !s.storedBox.visible && !s.printButton.visible)
+        compare(holders(host, password), [], "the password is gone")
+        verify(!panel.sheetPending, "nothing to keep: the app may quit")
+        verify(s.closeButton.enabled)
+        s.closeButton.click()
+        tryVerify(() => panel.sheetLoader.item === null, 2000)
+        compare(panel.view, "main")
+        compare(sheetAcks(core).length, 1)
     }
 
     function test_print_and_save_take_the_sheets_exact_words() { // spec: OPS-050

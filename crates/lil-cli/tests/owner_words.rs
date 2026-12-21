@@ -70,6 +70,14 @@
 //!   none yet in `core/doctor_tool.rs`. As `lil` prints them: opens, a password that doesn't open
 //!   it, unreadable, not connected, the tool's and the newest backup's lines,
 //!   `cli/backup_cli.rs` `lil_doctors_backup_lines_name_nothing_internal`.
+//! - **`backup/sheet_shown`'s refusals**: another session's, an id no add has, late while the
+//!   add is undone and once it is, `core/backup_tools.rs`
+//!   `an_acknowledgement_from_another_session_is_refused`,
+//!   `an_acknowledgement_while_the_add_is_undone_is_refused` and
+//!   `a_late_acknowledgement_is_refused_and_the_add_undone`. What the panel shows and `lil call`
+//!   prints when it is refused: `tst_backups.qml`
+//!   `test_a_refused_acknowledgement_replaces_the_sheet`, and `cli/backup_cli.rs`
+//!   `a_refused_acknowledgement_says_the_drive_wasnt_added`.
 //! - **`backup/password`'s refusals** (the guard's, and an id that isn't one):
 //!   `core/backup_password.rs` `the_guard_comes_before_the_destination_is_looked_up`.
 //! - **The integrity lines**: the give-way line, `core/integrity.rs`
@@ -200,13 +208,14 @@ fn sources() -> Vec<Source> {
         whole("crates/lil-core/src/tools/backup_tools.rs", true),
         whole("crates/lil-core/src/tools/integrity_tools.rs", true),
         Source {
-            part: Some((
-                "/// `backup/reconnectable` and `backup/reconnect`",
-                "async fn hello(",
-            )),
+            part: Some(("/// `backup/sheet_shown` (Appendix D", "async fn hello(")),
             ..whole("crates/lil-core/src/rpc.rs", true)
         },
         whole("crates/lil-cli/src/user/backup.rs", true),
+        Source {
+            part: Some(("pub(crate) fn sheet_lost", "fn sheet_shown(")),
+            ..whole("crates/lil-cli/src/user/call.rs", true)
+        },
         Source {
             docs: true,
             part: Some(("pub enum BackupCommand", "\n}")),

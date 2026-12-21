@@ -28,7 +28,9 @@ use lil_core::lifecycle::Lifecycle;
 use lil_core::session::Session;
 use lil_core::state::{StateDb, StateRegistry, StateScope};
 use lil_core::store::FailPoints;
-use lil_core::tools::backup_tools::{BackupParts, Backups, NOT_ALLOWED, register_backup_tools};
+use lil_core::tools::backup_tools::{
+    BackupParts, Backups, NOT_ALLOWED, SHEET_NOT_YOURS, SHEET_UNKNOWN, register_backup_tools,
+};
 use lil_core::tools::{Dispatcher, PipelineHooks, Registry};
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
 use lil_platform::process::{ProcessInfo, ProcessInspector, SystemInspector};
@@ -328,6 +330,7 @@ impl Drive {
                 ),
             drain_within: Duration::from_secs(30),
             restic_within: DEADLINE,
+            sheet_ack_within: lil_core::backup::run::SHEET_ACK_WITHIN,
             while_paused: Some(self.pause.hook()),
         }
     }
@@ -406,6 +409,8 @@ struct Fx {
     ids: Arc<SeqIds>,
     /// The next start's `CoreConfig::deliver_within`, when a test shortens it.
     deliver_within: Option<Duration>,
+    /// The next start's `Setup::sheet_ack_within`, when a test shortens it.
+    sheet_ack_within: Option<Duration>,
     drive: Drive,
     ws: PathBuf,
     env: TestEnv,
@@ -453,6 +458,7 @@ impl Fx {
             fp,
             ids: Arc::new(SeqIds::new()),
             deliver_within: None,
+            sheet_ack_within: None,
             drive,
             ws,
             env,
@@ -482,13 +488,25 @@ impl Fx {
                 mcp_dirs: vec![self.env.root().join("mcp")],
                 test_app: true,
             },
-            backup_setup: self.drive.setup(&self.env),
+            backup_setup: Setup {
+                sheet_ack_within: self
+                    .sheet_ack_within
+                    .unwrap_or(lil_core::backup::run::SHEET_ACK_WITHIN),
+                ..self.drive.setup(&self.env)
+            },
             ..base
         }));
     }
 
+    /// A `ui:test` app that shares `backups.v1`, as the Backups panel's app does, so it can
+    /// acknowledge a recovery sheet (`backup/sheet_shown`).
     fn app(&self) -> TestApp {
-        TestApp::start(&self.env, Some(&self.ws), &["backups", "confirmations"])
+        TestApp::start_with_capabilities(
+            &self.env,
+            Some(&self.ws),
+            &["backups", "confirmations"],
+            &backup_app_capabilities(),
+        )
     }
 
     fn cli(&self) -> RawPipe {
@@ -556,7 +574,49 @@ fn approved(app: &mut TestApp, name: &str, args: Value) -> (Value, String) {
         json!({"confirmation_id": id, "answer": "approve"}),
     );
     assert_eq!(answered["result"]["status"], "ok", "{answered}");
-    (app.tool(name, args, Some(&key)), key)
+    let answer = app.tool(name, args, Some(&key));
+    if name == "backup.destination_add" {
+        settle(app, &answer);
+    }
+    (answer, key)
+}
+
+/// A connection that can call a core method: the app's, or a raw pipe's.
+trait Caller {
+    fn method(&mut self, method: &str, params: Value) -> Value;
+}
+
+impl Caller for TestApp {
+    fn method(&mut self, method: &str, params: Value) -> Value {
+        self.call(method, params)
+    }
+}
+
+impl Caller for RawPipe {
+    fn method(&mut self, method: &str, params: Value) -> Value {
+        self.call(method, params)
+    }
+}
+
+/// `backup/sheet_shown` for the destination `added` names, from `caller`: the response.
+fn sheet_shown(caller: &mut impl Caller, added: &Value) -> Value {
+    let id = added["structured"]["destination"]["id"].as_str().unwrap();
+    caller.method("backup/sheet_shown", json!({"destination": id}))
+}
+
+/// `caller` says the recovery sheet in `added` is on screen, as the app that asked does once it
+/// shows it: the add stands.
+fn shown(caller: &mut impl Caller, added: &Value) {
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    let ok = sheet_shown(caller, added);
+    assert_eq!(ok["result"]["status"], "ok", "{ok}");
+}
+
+/// [`shown`] for an add's answer with a sheet; nothing for any other answer.
+fn settle(caller: &mut impl Caller, added: &Value) {
+    if added["structured"]["recovery_sheet"].is_object() {
+        shown(caller, added);
+    }
 }
 
 /// The next `backup_changed` on `backups` that `app` gets, every event before it kept in
@@ -676,6 +736,7 @@ fn the_first_drive_gives_the_sheet_once_and_nothing_keeps_the_password() {
     assert_eq!(answered["result"]["status"], "ok", "{answered}");
     let added = app.tool("backup.destination_add", args.clone(), Some(&key));
     assert_eq!(added["status"], "ok", "{added}");
+    shown(&mut app, &added);
     let out = &added["structured"];
     let dst = out["destination"]["id"].as_str().unwrap().to_string();
     assert!(dst.starts_with("dst_"), "{out}");
@@ -938,16 +999,23 @@ fn two_adds_at_once_make_one_password() {
         assert_eq!(answered["result"]["status"], "ok", "{answered}");
     }
     let (by_app, by_cli) = std::thread::scope(|scope| {
-        let from_app =
-            scope.spawn(|| app.tool("backup.destination_add", first_args, Some(&app_key)));
+        // Each shows the sheet its answer has, so the other's add, waiting for the lock, goes on.
+        let from_app = scope.spawn(|| {
+            let added = app.tool("backup.destination_add", first_args, Some(&app_key));
+            settle(&mut app, &added);
+            added
+        });
         wait_until("the app's add is in restic init", || {
             restic_calls(&fx.drive, "init") == 1
         });
         // The app's add holds the lock; the cli's checks its facts (listing the volumes once
         // the destinations are read), then waits for the lock.
         let listed = fx.drive.volume_calls.load(Ordering::SeqCst);
-        let from_cli =
-            scope.spawn(|| cli.tool("backup.destination_add", second_args, Some(&cli_key)));
+        let from_cli = scope.spawn(|| {
+            let added = cli.tool("backup.destination_add", second_args, Some(&cli_key));
+            settle(&mut cli, &added);
+            added
+        });
         wait_until("the cli's add checked its facts", || {
             fx.drive.volume_calls.load(Ordering::SeqCst) > listed
         });
@@ -1200,6 +1268,7 @@ fn the_cli_adds_and_a_remove_keeps_the_backups() {
     let added = cli.tool("backup.destination_add", args, Some(&key));
     assert_eq!(added["status"], "ok", "{added}");
     assert!(added["structured"]["recovery_sheet"]["text"].is_string());
+    shown(&mut cli, &added);
     let dst = added["structured"]["destination"]["id"]
         .as_str()
         .unwrap()
@@ -1631,6 +1700,7 @@ fn an_add_whose_sheet_cant_be_kept_is_undone() {
     let first = app.tool("backup.destination_add", args, Some(&key));
     assert_eq!(first["status"], "ok", "{first}");
     assert!(first["structured"]["recovery_sheet"].is_object(), "{first}");
+    shown(&mut app, &first);
 
     // A second drive whose answer can't be stored: it took the first's password, so it is
     // kept.
@@ -2107,9 +2177,9 @@ fn an_undone_adds_key_that_cant_be_released_stays_refused() {
     fx.stop();
 }
 
-/// A retry with an add's key while the add waits to know its answer reached the app: refused
-/// in plain words, never its stored `ok`, till the add stands; then it replays the stored
-/// answer, which holds no sheet.
+/// A retry with an add's key while the add waits to know its answer reached the app, and then
+/// for its sheet's acknowledgement: refused in plain words, never its stored `ok`, till the add
+/// stands; then it replays the stored answer, which holds no sheet.
 #[test] // spec: OPS-050
 fn a_retry_while_an_adds_answer_is_unsettled_is_refused() {
     let mut fx = Fx::new();
@@ -2145,6 +2215,10 @@ fn a_retry_while_an_adds_answer_is_unsettled_is_refused() {
     assert_eq!(retry["error"]["message"], ADD_SETTLING, "{retry}");
     assert_owner_words("the retry of an add not settled yet", ADD_SETTLING);
     holding.store(false, Ordering::SeqCst);
+    // In the pipe, it waits for the sheet's acknowledgement: still refused.
+    let retry = app.tool("backup.destination_add", args.clone(), Some(&key));
+    assert_eq!(retry["error"]["message"], ADD_SETTLING, "{retry}");
+    shown(&mut app, &added);
     let mut replayed = Value::Null;
     wait_until("the add stands", || {
         replayed = app.tool("backup.destination_add", args.clone(), Some(&key));
@@ -2164,8 +2238,9 @@ fn a_retry_while_an_adds_answer_is_unsettled_is_refused() {
     fx.stop();
 }
 
-/// A fault in an add's hook after it took the add (here, a panic before it waits for its
-/// delivery): the add is still undone, its key first, so the same key adds the drive again.
+/// A fault in an add's hook after it took the add, before its sheet is acknowledged (here, a
+/// panic before it waits for its delivery): the add is still undone, its key first, so the
+/// same key adds the drive again.
 #[test] // spec: OPS-050
 fn a_fault_while_an_add_is_settled_still_undoes_it() {
     let mut fx = Fx::new();
@@ -2201,8 +2276,8 @@ fn a_fault_while_an_add_is_settled_still_undoes_it() {
     fx.stop();
 }
 
-/// A fault in an add's hook once its answer with the sheet reached the app (here, a panic before
-/// the drive is listed): the sheet was seen, so the add stands and the drive is listed.
+/// A fault in an add's hook once the app acknowledged its sheet (here, a panic before the add
+/// lets go of its lock): the sheet was seen, so the add stands and the drive is listed.
 #[test] // spec: OPS-050
 fn a_fault_after_the_sheet_was_seen_keeps_the_add() {
     let mut fx = Fx::new();
@@ -2225,7 +2300,7 @@ fn a_fault_after_the_sheet_was_seen_keeps_the_add() {
     let key = next_key();
     let added = add_approved(&mut app, &args, &key);
     assert_eq!(added["status"], "ok", "{added}");
-    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    shown(&mut app, &added);
     let id = added["structured"]["destination"]["id"]
         .as_str()
         .unwrap()
@@ -2247,6 +2322,214 @@ fn a_fault_after_the_sheet_was_seen_keeps_the_add() {
     );
     assert!(fx.store.get(&entry(&id)).unwrap().is_some());
     assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
+    drop(app);
+    fx.stop();
+}
+
+/// The test app's capabilities and `backups.v1`.
+fn backup_app_capabilities() -> Vec<&'static str> {
+    let mut caps = lil_testkit::TEST_APP_CAPABILITIES.to_vec();
+    caps.push(lil_protocol::backup::BACKUPS_CAPABILITY);
+    caps
+}
+
+/// Whether the add is undone: no record, no folder, no mark.
+fn undone(fx: &Fx) -> bool {
+    lil_core::backup::records::load(&fx.env.env)
+        .unwrap()
+        .is_empty()
+        && !fx.drive.root.join(BACKUPS_FOLDER).exists()
+        && unseen_marks(&fx.env).is_empty()
+}
+
+/// An add whose sheet isn't acknowledged within the wait is undone, its key first; an
+/// acknowledgement that comes after is refused with `state.unavailable`, in words that say
+/// nothing was added. The key then adds the drive again.
+#[test] // spec: OPS-050
+fn a_late_acknowledgement_is_refused_and_the_add_undone() {
+    let mut fx = Fx::new();
+    fx.stop();
+    fx.sheet_ack_within = Some(Duration::from_millis(300));
+    fx.start();
+    let mut app = fx.app();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    let added = add_approved(&mut app, &args, &key);
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    wait_until("the add is undone", || undone(&fx));
+    let late = sheet_shown(&mut app, &added);
+    assert_eq!(
+        late["result"]["error"]["code"], "state.unavailable",
+        "{late}"
+    );
+    assert_eq!(
+        late["result"]["error"]["message"], "Nothing was added. Add BLUE as a backup drive again.",
+        "{late}"
+    );
+    assert!(undone(&fx));
+    let again = asked_once_undone(&mut app, &args, &key);
+    assert_eq!(again["status"], "pending_confirmation", "{again}");
+    drop(app);
+    fx.stop();
+}
+
+/// An acknowledgement that comes while the add is being undone (the fail point makes it count
+/// as late): refused with `backup.busy` and the words that say the add is being undone; the
+/// add is undone, and the same acknowledgement is then refused with `state.unavailable`.
+#[test] // spec: OPS-050
+fn an_acknowledgement_while_the_add_is_undone_is_refused() {
+    let mut fx = Fx::new();
+    fx.fp.on(
+        "backup.sheet_late",
+        Box::new(|| Err(std::io::Error::other("late"))),
+    );
+    let mut app = fx.app();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let added = add_approved(&mut app, &args, &next_key());
+    let late = sheet_shown(&mut app, &added);
+    assert_eq!(late["result"]["error"]["code"], "backup.busy", "{late}");
+    assert_eq!(late["result"]["error"]["message"], ADD_UNDOING, "{late}");
+    wait_until("the add is undone", || undone(&fx));
+    wait_until("the refusal says nothing was added", || {
+        sheet_shown(&mut app, &added)["result"]["error"]["code"] == "state.unavailable"
+    });
+    drop(app);
+    fx.stop();
+}
+
+/// An add whose caller's connection closes before it acknowledges the sheet is undone at once,
+/// without waiting out the 2 minutes.
+#[test] // spec: OPS-050
+fn an_add_whose_caller_left_before_the_acknowledgement_is_undone() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let mut cli = fx.cli();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    approve_from(&mut app, &mut cli, &args, &key);
+    let added = cli.tool("backup.destination_add", args, Some(&key));
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    assert_eq!(
+        lil_core::backup::records::load(&fx.env.env).unwrap().len(),
+        1
+    );
+    drop(cli);
+    wait_until("the add is undone", || undone(&fx));
+    let listed = app.tool("backup.destinations", json!({}), None);
+    assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
+    drop(app);
+    fx.stop();
+}
+
+/// Only the session that got the add's answer acknowledges its sheet: another app's
+/// acknowledgement is refused with `caller.not_allowed`, one naming no drive being added with
+/// `params.invalid`, both in plain words, and neither settles the add; the add's own then does.
+#[test] // spec: OPS-050
+fn an_acknowledgement_from_another_session_is_refused() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let mut cli = fx.cli();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    approve_from(&mut app, &mut cli, &args, &key);
+    let added = cli.tool("backup.destination_add", args.clone(), Some(&key));
+    let other = sheet_shown(&mut app, &added);
+    assert_eq!(
+        other["result"]["error"]["code"], "caller.not_allowed",
+        "{other}"
+    );
+    assert_eq!(
+        other["result"]["error"]["message"], SHEET_NOT_YOURS,
+        "{other}"
+    );
+    assert_owner_words("an acknowledgement from another app", SHEET_NOT_YOURS);
+    let unknown = cli.call("backup/sheet_shown", json!({"destination": "dst_00000000"}));
+    assert_eq!(
+        unknown["result"]["error"]["code"], "params.invalid",
+        "{unknown}"
+    );
+    assert_eq!(
+        unknown["result"]["error"]["message"], SHEET_UNKNOWN,
+        "{unknown}"
+    );
+    assert_owner_words("an acknowledgement of no drive being added", SHEET_UNKNOWN);
+    let retry = cli.tool("backup.destination_add", args, Some(&key));
+    assert_eq!(
+        retry["error"]["message"], ADD_SETTLING,
+        "still settling: {retry}"
+    );
+    shown(&mut cli, &added);
+    // Again from its own session: still `ok`; from another: still refused.
+    shown(&mut cli, &added);
+    let other = sheet_shown(&mut app, &added);
+    assert_eq!(
+        other["result"]["error"]["code"], "caller.not_allowed",
+        "{other}"
+    );
+    let id = added["structured"]["destination"]["id"].clone();
+    wait_until("the drive is listed", || {
+        status(&mut app)["destinations"][0]["id"] == id
+    });
+    drop(cli);
+    drop(app);
+    fx.stop();
+}
+
+/// A core that stops while an add waits for its sheet's acknowledgement: its next start's pass
+/// undoes the add (no backup was made to it), and leaves no mark.
+#[test] // spec: OPS-050
+fn a_core_that_stops_before_the_acknowledgement_undoes_the_add_at_its_next_start() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let mut cli = fx.cli();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    approve_from(&mut app, &mut cli, &args, &key);
+    let added = cli.tool("backup.destination_add", args, Some(&key));
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    fx.stop();
+    drop(cli);
+    drop(app);
+    fx.start();
+    wait_until("the next start undoes the add", || undone(&fx));
+    let mut app = fx.app();
+    assert!(checking(&mut app).is_empty());
+    assert_eq!(status(&mut app)["destinations"], json!([]));
+    assert!(
+        fx.store
+            .get(&entry(
+                added["structured"]["destination"]["id"].as_str().unwrap()
+            ))
+            .unwrap()
+            .is_none()
+    );
+    drop(app);
+    fx.stop();
+}
+
+/// A core that stops right after an add's sheet was acknowledged: the add stands at its next
+/// start, listed and not checked, with no mark left.
+#[test] // spec: OPS-050
+fn a_core_that_stops_after_the_acknowledgement_keeps_the_add() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let mut cli = fx.cli();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    approve_from(&mut app, &mut cli, &args, &key);
+    let added = cli.tool("backup.destination_add", args, Some(&key));
+    shown(&mut cli, &added);
+    fx.stop();
+    drop(cli);
+    drop(app);
+    fx.start();
+    let mut app = fx.app();
+    let id = added["structured"]["destination"]["id"].clone();
+    let now = status(&mut app);
+    assert_eq!(now["destinations"][0]["id"], id, "{now}");
+    assert_ne!(now["destinations"][0]["checking"], json!(true), "{now}");
+    assert!(unseen_marks(&fx.env).is_empty());
+    assert!(fx.drive.root.join(BACKUPS_FOLDER).exists());
     drop(app);
     fx.stop();
 }
@@ -2407,6 +2690,7 @@ fn a_run_is_answered_while_an_earlier_change_waits_to_be_sent() {
     let drive = fx.drive.clone();
     let added = std::thread::spawn(move || {
         let added = cli.tool("backup.destination_add", args, Some(&key));
+        settle(&mut cli, &added);
         (added, cli)
     });
     wait_until("the add is in restic init", || {
@@ -2528,7 +2812,7 @@ fn an_add_whose_caller_left_is_undone_and_its_key_runs_again() {
     approve_from(&mut app, &mut cli, &args, &key);
     let added = cli.tool("backup.destination_add", args, Some(&key));
     assert_eq!(added["status"], "ok", "{added}");
-    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    shown(&mut cli, &added);
     let id = added["structured"]["destination"]["id"]
         .as_str()
         .unwrap()
@@ -2985,29 +3269,13 @@ fn an_unseen_add_whose_backups_cant_be_read_stays_unused() {
     assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
 }
 
-/// A drive being added that made the password is hidden from its mark till its answer is known
-/// delivered: held there (its answer with the sheet written, its mark not yet cleared), another
+/// A new password's drive whose sheet isn't acknowledged yet is hidden from every caller: the
 /// caller's `backup.run {}` and named run are refused and touch nothing, its `backup.list` finds
-/// no such destination, and `backup.status` lists none. Once its mark is cleared it is listed.
+/// no such destination, and `backup.status` lists none; its drive is still taken. Once the app
+/// that asked acknowledges the sheet, it is listed, and no mark is left.
 #[test] // spec: OPS-050
-fn a_drive_being_added_is_hidden_till_its_sheet_is_delivered() {
+fn a_drive_being_added_is_hidden_till_its_sheet_is_acknowledged() {
     let mut fx = Fx::new();
-    let holding = Arc::new(AtomicBool::new(true));
-    let reached = Arc::new(AtomicBool::new(false));
-    {
-        let (holding, reached) = (holding.clone(), reached.clone());
-        fx.fp.on(
-            "backup.before_unseen_clear",
-            Box::new(move || {
-                reached.store(true, Ordering::SeqCst);
-                if holding.load(Ordering::SeqCst) {
-                    Err(std::io::Error::other("the test holds the add"))
-                } else {
-                    Ok(())
-                }
-            }),
-        );
-    }
     let mut app = fx.app();
     let mut cli = fx.cli();
     let args = json!({"kind": "drive", "volume_guid": GUID});
@@ -3020,7 +3288,6 @@ fn a_drive_being_added_is_hidden_till_its_sheet_is_delivered() {
         .as_str()
         .unwrap()
         .to_string();
-    wait_until("the add is held", || reached.load(Ordering::SeqCst));
 
     for args in [json!({}), json!({"destination": id})] {
         let run = app.tool("backup.run", args, Some(&next_key()));
@@ -3045,18 +3312,19 @@ fn a_drive_being_added_is_hidden_till_its_sheet_is_delivered() {
     assert_eq!(status(&mut app)["destinations"], json!([]));
     assert_eq!(restic_calls(&fx.drive, "backup"), 0);
     assert_eq!(restic_calls(&fx.drive, "snapshots"), 0);
+    assert_eq!(unseen_marks(&fx.env), std::slice::from_ref(&id));
 
-    holding.store(false, Ordering::SeqCst);
-    wait_until("the drive is listed", || {
-        status(&mut app)["destinations"][0]["id"] == json!(id)
-    });
+    shown(&mut cli, &added);
+    // Listed and unmarked by the time the acknowledgement is answered.
+    assert_eq!(status(&mut app)["destinations"][0]["id"], json!(id));
+    assert!(unseen_marks(&fx.env).is_empty());
     drop(cli);
     drop(app);
     fx.stop();
     assert!(unseen_marks(&fx.env).is_empty());
 }
 
-/// An add whose sheet reached the app that asked leaves no mark: the next start keeps it.
+/// An add whose sheet the app that asked acknowledged leaves no mark: the next start keeps it.
 #[test] // spec: OPS-050
 fn a_delivered_add_leaves_no_mark() {
     let mut fx = Fx::new();
@@ -3065,7 +3333,7 @@ fn a_delivered_add_leaves_no_mark() {
         .as_str()
         .unwrap()
         .to_string();
-    // A second add waits for the lock the first holds till its delivery is settled.
+    // A second add waits for the lock the first holds till its sheet is acknowledged.
     let (also, _) = approved(
         &mut app,
         "backup.destination_add",

@@ -166,6 +166,10 @@ pub struct Setup {
     pub drain_within: Duration,
     /// The longest one restic call may run.
     pub restic_within: Duration,
+    /// How long an add that made the password waits, once its answer is in the pipe, for the
+    /// app that asked to say its recovery sheet is on screen (`backup/sheet_shown`):
+    /// [`SHEET_ACK_WITHIN`]; tests shorten it.
+    pub sheet_ack_within: Duration,
     /// A test's hook, run in each stage's pause; `None` outside the tests.
     #[doc(hidden)]
     pub while_paused: Option<PauseHook>,
@@ -205,10 +209,16 @@ impl Setup {
             restic_env: SecretEnv::none(),
             drain_within: crate::write_gate::DRAIN_WITHIN,
             restic_within: restic::RUN_LIMIT,
+            sheet_ack_within: SHEET_ACK_WITHIN,
             while_paused: None,
         }
     }
 }
+
+/// How long an add that made the password waits for its recovery sheet's acknowledgement
+/// (`backup/sheet_shown`) once its answer is in the pipe: 2 minutes (Appendix L "The recovery
+/// sheet").
+pub const SHEET_ACK_WITHIN: Duration = Duration::from_secs(120);
 
 /// What a run needs.
 #[derive(Clone)]

@@ -20,6 +20,8 @@
 //   })
 //   read.cancel()                 // ends the page that is out; false once settled
 //
+//   CoreCall.sheetShown(Core, destination, {owner: root, ok: () => ..., error: error => ...})
+//                                 // `backup/sheet_shown`: the add's recovery sheet is on screen
 //   CoreCall.setWorkspace(Core, id, {owner: root, ok: hello => ..., error: error => ...})
 //                                 // a new hello naming workspace `id` (P4a-R34)
 //   CoreCall.useDefaultWorkspace(Core, {owner: root, ok: hello => ..., error: error => ...})
@@ -157,6 +159,14 @@ function appCall(core, method, params, handlers) {
     const h = handlers || {}
     const watcher = watch(h.owner)
     return track(core, core.appCall(method, JSON.stringify(params || {})), h, true, watcher)
+}
+
+// The same for `Core.sheetShown` (`backup/sheet_shown`, Appendix L "The recovery sheet"): never
+// retried.
+function sheetShown(core, destination, handlers) {
+    const h = handlers || {}
+    const watcher = watch(h.owner)
+    return track(core, core.sheetShown(destination), h, true, watcher)
 }
 
 // The same for `Core.setWorkspace`.

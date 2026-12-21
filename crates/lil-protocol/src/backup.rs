@@ -1,14 +1,18 @@
-//! The three core methods of protocol 1.5 that serve `lil`'s own backup commands (Appendix D,
-//! "Methods and results"; Appendix L, "The password", "`lil backup`"): `backup/password`, which
+//! The four core methods of protocol 1.5 for backups (Appendix D, "Methods and results";
+//! Appendix L, "The password", "The recovery sheet", "`lil backup`"): `backup/password`, which
 //! restic's `--password-command` (`lil backup password-command <destination id>`) asks for the
 //! repository password; `backup/reconnectable`, which lists the repositories `lil backup
-//! reconnect` can offer; and `backup/reconnect`, which `lil backup reconnect` hands a recovery
-//! sheet's password. None is a tool: each is outside the registry, the call journal,
-//! idempotency and every record, and neither the password nor an answer holding it is logged.
+//! reconnect` can offer; `backup/reconnect`, which `lil backup reconnect` hands a recovery
+//! sheet's password; and `backup/sheet_shown`, with which the app that asked for an add that
+//! made the password says its recovery sheet is on screen (the add stands only then). None is a
+//! tool: each is outside the registry, the call journal, idempotency and every record, and
+//! neither the password nor an answer holding it is logged.
 //!
-//! Each is for `cli` sessions only, after the hello, and needs [`BACKUPS_CAPABILITY`] in the
-//! session's shared capabilities (the two reconnect methods also a hello with
-//! `non_interactive: false`); any other call gets `caller.not_allowed`. Params are parsed
+//! Each needs [`BACKUPS_CAPABILITY`] in the session's shared capabilities, after the hello. The
+//! first three are for `cli` sessions only (the two reconnect methods also a hello with
+//! `non_interactive: false`); `backup/sheet_shown` is for the `ui:*` or `cli` session that got
+//! the add's answer, for that add only. Any other call gets `caller.not_allowed` (or, for
+//! `backup/sheet_shown` naming no drive being added, `params.invalid`). Params are parsed
 //! strictly: an unknown field is -32602. `Debug` never shows a password.
 
 use std::fmt;
@@ -22,7 +26,9 @@ pub const PASSWORD: &str = "backup/password";
 pub const RECONNECT: &str = "backup/reconnect";
 /// `backup/reconnectable` (protocol 1.5).
 pub const RECONNECTABLE: &str = "backup/reconnectable";
-/// The capability both methods need (protocol 1.5).
+/// `backup/sheet_shown` (protocol 1.5).
+pub const SHEET_SHOWN: &str = "backup/sheet_shown";
+/// The capability the methods need (protocol 1.5).
 pub const BACKUPS_CAPABILITY: &str = "backups.v1";
 
 /// `backup/password` params: the destination whose repository restic is opening.
@@ -47,6 +53,19 @@ impl fmt::Debug for BackupPasswordResult {
             .finish()
     }
 }
+
+/// `backup/sheet_shown` params: the new drive whose recovery sheet the app shows now, as the
+/// add's answer named it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BackupSheetShownParams {
+    /// `dst_` and 8 lowercase hex characters.
+    pub destination: String,
+}
+
+/// `backup/sheet_shown` result, inside the `Outcome`: none; `ok` says the add stands.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BackupSheetShownResult {}
 
 /// `backup/reconnectable` params: none.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -121,6 +140,7 @@ mod tests {
         assert_eq!(PASSWORD, "backup/password");
         assert_eq!(RECONNECT, "backup/reconnect");
         assert_eq!(RECONNECTABLE, "backup/reconnectable");
+        assert_eq!(SHEET_SHOWN, "backup/sheet_shown");
         assert_eq!(BACKUPS_CAPABILITY, "backups.v1");
     }
 
@@ -150,6 +170,19 @@ mod tests {
             "repo_id is required"
         );
         assert!(serde_json::from_value::<BackupReconnectableParams>(json!({"x": 1})).is_err());
+        let p: BackupSheetShownParams =
+            serde_json::from_value(json!({"destination": "dst_0123abcd"})).unwrap();
+        assert_eq!(p.destination, "dst_0123abcd");
+        assert!(
+            serde_json::from_value::<BackupSheetShownParams>(
+                json!({"destination": "dst_0123abcd", "text": "x"})
+            )
+            .is_err()
+        );
+        assert_eq!(
+            serde_json::to_value(Outcome::Ok(BackupSheetShownResult {})).unwrap(),
+            json!({"status": "ok"})
+        );
         let listed = Outcome::Ok(BackupReconnectableResult {
             drives: vec![ReconnectableDrive {
                 volume_guid: "{g}".into(),

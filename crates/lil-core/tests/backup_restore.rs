@@ -191,6 +191,7 @@ impl Fx {
                 ),
             drain_within: Duration::from_secs(30),
             restic_within: DEADLINE,
+            sheet_ack_within: lil_core::backup::run::SHEET_ACK_WITHIN,
             while_paused: None,
         });
         fx.script = fx.env.root().join("script.json");
@@ -273,11 +274,15 @@ impl Fx {
         write_file(&self.script, Value::Array(rows).to_string().as_bytes());
     }
 
+    /// A `ui:test` app that shares `backups.v1`, so it can acknowledge a recovery sheet.
     fn app(&self) -> TestApp {
-        TestApp::start(
+        let mut caps = lil_testkit::TEST_APP_CAPABILITIES.to_vec();
+        caps.push(lil_protocol::backup::BACKUPS_CAPABILITY);
+        TestApp::start_with_capabilities(
             &self.env,
             Some(&self.ws),
             &["backups", "jobs", "confirmations"],
+            &caps,
         )
     }
 
@@ -334,7 +339,11 @@ fn add_drive(app: &mut TestApp) -> String {
         .as_str()
         .unwrap()
         .to_string();
-    // A new password's destination is listed once its answer is known delivered.
+    // A new password's destination stands once its sheet is acknowledged.
+    if added["structured"]["recovery_sheet"].is_object() {
+        let shown = app.call("backup/sheet_shown", json!({"destination": id}));
+        assert_eq!(shown["result"]["status"], "ok", "{shown}");
+    }
     let until = std::time::Instant::now() + Duration::from_secs(60);
     loop {
         let status = app.tool("backup.status", json!({}), None);
@@ -1491,6 +1500,7 @@ fn a_restore_queued_at_a_restart_ends_interrupted() {
     fx.script(&backup_rows(&fx, &map_of(&fx, json!([])), &[file]));
     let mut caps = lil_testkit::TEST_APP_CAPABILITIES.to_vec();
     caps.push("queue.v1");
+    caps.push(lil_protocol::backup::BACKUPS_CAPABILITY);
     let mut app = TestApp::start_with_capabilities(
         &fx.env,
         Some(&fx.ws),
@@ -1656,6 +1666,7 @@ fn the_real_restic_brings_a_workspace_back_beside_and_in_place_of_its_original()
             restic_env,
             drain_within: Duration::from_secs(30),
             restic_within: Duration::from_secs(600),
+            sheet_ack_within: lil_core::backup::run::SHEET_ACK_WITHIN,
             while_paused: None,
         }
     });

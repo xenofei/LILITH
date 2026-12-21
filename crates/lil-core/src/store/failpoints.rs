@@ -77,13 +77,17 @@ pub const NAMES: &[&str] = &[
     // the call waits while it errs, a minute at most (a test holds it here until the job has
     // ended).
     "backup.run_submitted",
-    // Plan 6c: when a new backup drive's sheet didn't reach the app that asked, before the
-    // core undoes the add: an error skips that undo, as if the core had stopped there (its
-    // next start undoes the add).
+    // Plan 6c: when a new backup drive's sheet wasn't acknowledged by the app that asked,
+    // before the core undoes the add: an error skips that undo, as if the core had stopped
+    // there (its next start undoes the add).
     "backup.before_unseen_undo",
-    // Plan 6c: after a new backup drive's answer with its sheet was written, before its mark is
-    // cleared and it is listed: the add waits while it errs, a minute at most.
+    // Plan 6c: after the app that asked acknowledged a new backup drive's sheet
+    // (`backup/sheet_shown`), before the add lets go of its lock and is announced: the add
+    // waits while it errs, a minute at most.
     "backup.before_unseen_clear",
+    // Plan 6c: an error makes `backup/sheet_shown` count as late, as if the add's wait for it
+    // had ended: it is refused and the add undone.
+    "backup.sheet_late",
     // Plan 6c: an error makes a new backup drive's mark fail to clear (as a database that
     // can't be written would).
     "backup.unseen_clear",

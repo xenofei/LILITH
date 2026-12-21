@@ -5,6 +5,12 @@
 // drive" shows AddDrive, then, after the add that made the password, the recovery sheet
 // (RecoverySheet), once; "Restore…" shows RestoreView.
 //
+// The add stands only once the core hears the sheet is on screen (Appendix L "The recovery sheet"):
+// after the first frame drawn with the sheet in view, the panel sends `backup/sheet_shown` for the
+// add's destination, once. When the core refuses it (too late, or the add is already undone), the
+// sheet is replaced at once by words saying the drive wasn't added, and the password isn't shown
+// again.
+//
 // It reads `backup.status` when it is first shown and each time it is shown again, and follows
 // the `backups` topic while shown (ToolRead): each `backup_changed` reads the status again. A run's
 // phase comes from those events and the status; its percent from its job's progress on `job:<id>`
@@ -73,6 +79,15 @@ Rectangle {
 
     // The destination whose remove is out, "" for none.
     property string removingId: ""
+
+    // The add whose recovery sheet is open: its destination's id and label (as shown).
+    property string sheetDestination: ""
+    property string sheetLabel: ""
+    // Its `backup/sheet_shown` isn't sent yet; it goes after the next frame drawn while the sheet is
+    // in view (`_ackArmed`).
+    property bool _ackDue: false
+    readonly property bool _ackArmed: _ackDue && view === "sheet" && isOnScreen && !!sheetLoader.item
+                                      && sheetLoader.item.visible
 
     // The status's percent only for the phase shown: a change of phase comes before the read.
     readonly property string runningText: {
@@ -272,13 +287,16 @@ Rectangle {
     }
 
     // The add's answer: the recovery sheet when it made the password, once. `sheetText` goes to
-    // the sheet and nowhere else.
-    function added(sheetText) {
+    // the sheet and nowhere else; `destination` is the add's record.
+    function added(destination, sheetText) {
         statusRead.request()
         if (sheetText === "") {
             showView("main")
             return
         }
+        sheetDestination = destination && destination.id ? String(destination.id) : ""
+        sheetLabel = destination && destination.label ? Words.shown(core, destination.label, 64) : "the drive"
+        _ackDue = sheetDestination !== ""
         sheetLoader.active = true
         sheetLoader.item.text = sheetText
         if (shell && typeof shell.openPanelOn === "function")
@@ -298,8 +316,31 @@ Rectangle {
     }
 
     function sheetClosed() {
+        _ackDue = false
         sheetLoader.active = false
         showView("main")
+    }
+
+    // A frame was drawn with the sheet in view: the core hears it is on screen, once.
+    function sheetDrawn() {
+        if (!_ackArmed)
+            return
+        _ackDue = false
+        CoreCall.sheetShown(core, sheetDestination, {
+            owner: root,
+            ok: () => {},
+            error: () => {
+                const words = "LILITH didn't hear back in time, so " + root.sheetLabel + " wasn't added. Add it again."
+                // The sheet is replaced; closed meanwhile, the banner says it.
+                if (root.sheetLoader.item) {
+                    root.sheetLoader.item.lose(words)
+                } else {
+                    root.banner.kind = "danger"
+                    root.banner.show(words)
+                }
+                root.statusRead.request()
+            }
+        })
     }
 
     LBanner {
@@ -366,6 +407,14 @@ Rectangle {
             target: root.Window.window
             function onActiveFocusItemChanged() {
                 scroller.reveal(root.Window.window.activeFocusItem)
+            }
+        }
+
+        Connections {
+            target: root.Window.window
+            enabled: root._ackArmed
+            function onFrameSwapped() {
+                root.sheetDrawn()
             }
         }
 
@@ -480,7 +529,7 @@ Rectangle {
                 visible: root.view === "add"
                 core: root.core
                 onConfirmationAsked: id => root.askConfirmation(id)
-                onAdded: (destination, sheetText) => root.added(sheetText)
+                onAdded: (destination, sheetText) => root.added(destination, sheetText)
                 onBack: root.showView("main")
             }
 

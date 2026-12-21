@@ -58,30 +58,33 @@
 //! dispatcher releases the key, so a retry with it adds the drive as a new call
 //! ([`ToolMeta::finished`]). A call that ends before that hook (a panic, a dropped future) is
 //! undone the same way, by the drop of what the add left in its call's hold
-//! ([`CallHold`](crate::tools::CallHold)), and its key is released too. A stored answer that
-//! doesn't reach its caller (its connection closed first, or the write failed: the connection
-//! tells, [`FinishedCall::delivery`]) showed the sheet to nobody: once that is known its key is
-//! released and the add undone the same way, the lock held till then. An add that makes the
-//! password is marked in the suite `state.db` before its record is saved, and the mark goes once
-//! its answer was written or the add is undone: a core that stopped in between checks it at its
-//! next start: kept from runs, lists and restores before anything is served (shown only as
-//! `checking`, and removable), and undone unless its repository holds a backup already or another
-//! destination names it ([`Backups::hide_unseen`], [`Backups::undo_unseen`]). Its add's key is
-//! released before anything is served, so no retry is answered with its stored `ok`; one that
-//! can't be released yet leaves the drive as it is and refuses that retry
-//! ([`ToolMeta::replay`]). A remove of a destination with a mark flags the mark first, so a
-//! later start only clears it. That answer not in the pipe within 30
-//! seconds of being ready (lines queued before it included) counts as not written, and is never
-//! written: the router's deadline (`CoreConfig::deliver_within`). A client that never reads is
-//! caught only once the pipe's buffer is full; an answer the pipe takes counts as written. Bytes
-//! written to the pipe that the app never shows (it dies right after) are beyond the core; the
-//! app's quit guard covers a normal quit there. An add that took the existing password made no sheet: it is
-//! kept, and an answer that couldn't be stored is the dispatcher's usual `state.unavailable`
-//! with `data.ran: true`.
+//! ([`CallHold`](crate::tools::CallHold)), and its key is released too. The add stands only once
+//! the app that asked says its sheet is on screen: `backup/sheet_shown` from the session that
+//! got the answer ([`Backups::sheet_shown`]), within [`Setup::sheet_ack_within`] (2 minutes)
+//! of the answer reaching the pipe. A stored answer that doesn't reach its caller (its
+//! connection closed first, or the write failed: the connection tells,
+//! [`FinishedCall::delivery`]), or whose sheet isn't acknowledged in that wait or before that
+//! connection ends, showed the sheet to nobody known: its key is released and the add undone
+//! the same way, the lock held till then, and a late acknowledgement is refused. An add that
+//! makes the password is marked in the suite `state.db` before its record is saved, and the mark
+//! goes once its sheet is acknowledged (before that answer, so a core that stops after it keeps
+//! the add) or the add is undone: a core that stopped in between checks it at its next start:
+//! kept from runs, lists and restores before anything is served (shown only as `checking`, and
+//! removable), and undone unless its repository holds a backup already or another destination
+//! names it ([`Backups::hide_unseen`], [`Backups::undo_unseen`]). Its add's key is released
+//! before anything is served, so no retry is answered with its stored `ok`; one that can't be
+//! released yet leaves the drive as it is and refuses that retry ([`ToolMeta::replay`]). A
+//! remove of a destination with a mark flags the mark first, so a later start only clears it.
+//! That answer not in the pipe within 30 seconds of being ready (lines queued before it
+//! included) counts as not written, and is never written: the router's deadline
+//! (`CoreConfig::deliver_within`). A client that never reads is caught only once the pipe's
+//! buffer is full. An add that took the existing password made no sheet: it is kept, and an
+//! answer that couldn't be stored is the dispatcher's usual `state.unavailable` with
+//! `data.ran: true`.
 //!
 //! **One change of the destinations at a time.** `backup.destination_add` runs from its checks to
 //! its password's entry under one lock (an add that made the password, until its call's answer is
-//! settled and delivered: the guard is in the call's hold, so every end of the call lets it go),
+//! settled and its sheet acknowledged: the guard is in the call's hold, so every end of the call lets it go),
 //! which `backup.destination_remove` takes too, and makes its checks again under it: of two adds at
 //! once, the second finds the first's destination and takes its password, so one password still
 //! covers every repository, and only the first gives a recovery sheet. A `backup.list` while a run
@@ -194,13 +197,14 @@ const SUBMITTED_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
 /// (the call ended before its hook, or the hook itself stopped: a panic, a dropped future), it
 /// releases the add's key (or, for a call that ended before its hook, finds the dispatcher's
 /// release; or keeps what [`UnsavedAdd::release_key`] found) and undoes the add, and lets
-/// `changing` go only once that is done. Dropped once its answer is known to have reached the
-/// app that asked ([`UnsavedAdd::stand`]), it lists the drive instead: the sheet was seen.
+/// `changing` go only once that is done. Dropped once the app that asked acknowledged its sheet
+/// ([`UnsavedAdd::stand`], or [`SheetAck::shown`]), it lists the drive instead: the sheet was
+/// seen.
 /// Disarmed ([`UnsavedAdd::disarm`]) once the add is listed or its undo has run.
 struct UnsavedAdd {
     backups: Arc<Backups>,
     undo: Option<AddUndo>,
-    /// The answer reached the app that asked: the add stands, whatever stops it now.
+    /// The app that asked acknowledged the sheet: the add stands, whatever stops it now.
     stands: bool,
     /// What [`UnsavedAdd::release_key`] found, once it ran.
     released: Option<bool>,
@@ -227,14 +231,86 @@ struct AddUndo {
 }
 
 /// An add that made the password whose answer isn't settled yet, in [`Backups::open_adds`]:
-/// its destination id, its call, its drive, whether its call ended before its hook, and
-/// whether its undo has begun.
+/// its destination id and label, its call and the session that made it, its drive, whether its
+/// call ended before its hook, whether its undo has begun, and whether its sheet was
+/// acknowledged.
 struct OpenAdd {
     id: String,
+    label: String,
     call: CallKey,
+    session: String,
     volume_guid: String,
     ended: CallEnd,
     undoing: Arc<AtomicBool>,
+    ack: Arc<SheetAck>,
+}
+
+/// An add that made the password whose entry left [`Backups::open_adds`]: the session that made
+/// it, its label, and whether it stood (its sheet acknowledged) or was undone. A late
+/// `backup/sheet_shown` is answered from it ([`Backups::sheet_shown`]).
+struct SettledSheet {
+    session: String,
+    label: String,
+    stood: bool,
+}
+
+/// Whether the app that asked for an add that made the password said its recovery sheet is on
+/// screen (`backup/sheet_shown`). One lock decides, so the acknowledgement and the end of the
+/// add's wait for it never both win: once shown the add stands, once missed it is undone and a
+/// late acknowledgement is refused.
+#[derive(Default)]
+struct SheetAck {
+    state: Mutex<Ack>,
+    heard: tokio::sync::Notify,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Ack {
+    #[default]
+    Waiting,
+    Shown,
+    Missed,
+}
+
+impl SheetAck {
+    fn state(&self) -> std::sync::MutexGuard<'_, Ack> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The sheet was acknowledged: the add stands.
+    fn shown(&self) -> bool {
+        *self.state() == Ack::Shown
+    }
+
+    /// Whether the sheet was acknowledged; if not, it is missed from now on.
+    fn shown_else_missed(&self) -> bool {
+        let mut state = self.state();
+        if *state == Ack::Shown {
+            return true;
+        }
+        *state = Ack::Missed;
+        false
+    }
+
+    /// Waits for the acknowledgement, `within` at most, and no longer once `closed` is
+    /// cancelled (the connection of the app that asked ended): whether it came.
+    async fn heard_within(
+        &self,
+        closed: Option<tokio_util::sync::CancellationToken>,
+        within: std::time::Duration,
+    ) -> bool {
+        let heard = async {
+            match closed {
+                Some(closed) => tokio::select! {
+                    () = self.heard.notified() => {}
+                    () = closed.cancelled() => {}
+                },
+                None => self.heard.notified().await,
+            }
+        };
+        let _ = tokio::time::timeout(within, heard).await;
+        self.shown_else_missed()
+    }
 }
 
 impl OpenAdd {
@@ -246,31 +322,56 @@ impl OpenAdd {
 }
 
 /// Takes an add's entry out of [`Backups::open_adds`] when it is dropped: the add stands, or
-/// its undo is done (its key released first, or kept refused, [`Backups::undo_add`]).
+/// its undo is done (its key released first, or kept refused, [`Backups::undo_add`]). What
+/// became of it stays for a late `backup/sheet_shown` ([`SettledSheet`]).
 struct OpenAddGuard {
     backups: Weak<Backups>,
     id: String,
     call: CallKey,
     ended: CallEnd,
     undoing: Arc<AtomicBool>,
+    ack: Arc<SheetAck>,
 }
 
 impl OpenAddGuard {
-    /// The add is being undone from now on.
-    fn begin_undo(&self) {
+    /// The add is being undone from now on, unless its sheet was acknowledged: then it stands,
+    /// and this is `false`.
+    fn begin_undo(&self) -> bool {
+        if self.ack.shown_else_missed() {
+            return false;
+        }
         self.undoing.store(true, Ordering::SeqCst);
+        true
     }
 }
 
 impl Drop for OpenAddGuard {
     fn drop(&mut self) {
-        if let Some(backups) = self.backups.upgrade() {
-            backups
-                .open_adds
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .retain(|a| a.id != self.id);
-        }
+        let Some(backups) = self.backups.upgrade() else {
+            return;
+        };
+        let mut adds = backups
+            .open_adds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(i) = adds.iter().position(|a| a.id == self.id) else {
+            return;
+        };
+        let add = adds.remove(i);
+        drop(adds);
+        let stood = add.ack.shown();
+        backups
+            .settled_sheets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                add.id,
+                SettledSheet {
+                    session: add.session,
+                    label: add.label,
+                    stood,
+                },
+            );
     }
 }
 
@@ -291,7 +392,7 @@ impl UnsavedAdd {
         released
     }
 
-    /// The add's answer reached the app that asked: from now on it stands.
+    /// The app that asked acknowledged the add's sheet: from now on it stands.
     fn stand(&mut self) {
         self.stands = true;
     }
@@ -308,6 +409,8 @@ impl Drop for UnsavedAdd {
         let Some(undo) = self.undo.take() else {
             return;
         };
+        // Acknowledged before this task could say so: it stands all the same.
+        self.stands = self.stands || undo.open.ack.shown();
         if self.stands {
             tracing::error!(destination = %undo.id, "a new backup drive's add stopped after its sheet was seen; the drive is listed");
         } else {
@@ -388,7 +491,7 @@ pub struct Backups {
     /// The restore out, from its call to its job (module docs, "Restore").
     restoring: Mutex<Option<RestoreSlot>>,
     /// The new drives marked as unseen ([`records::Unseen`]): from an add's mark till its
-    /// answer is known delivered or it is undone, and those a stopped core left, from this start
+    /// sheet is acknowledged or it is undone, and those a stopped core left, from this start
     /// till each is undone or kept ([`Backups::hide_unseen`]). Never backed up to, listed by
     /// `backup.list` or restored from ([`Backups::records`]).
     unseen_hidden: Mutex<Vec<String>>,
@@ -405,6 +508,9 @@ pub struct Backups {
     /// as `(scope, key, destination id, label)`: a retry with one is never answered with its
     /// stored `ok` ([`Backups::refuse_replay`]).
     held_keys: Mutex<Vec<(String, String, String, String)>>,
+    /// By destination id: each add that made the password whose entry left `open_adds`, for a
+    /// late `backup/sheet_shown` ([`Backups::sheet_shown`]).
+    settled_sheets: Mutex<std::collections::HashMap<String, SettledSheet>>,
     /// The adds that made the password whose answer isn't settled yet ([`OpenAdd`]): while
     /// one is being undone, a new add of its drive, and a retry of its call with its key, are
     /// refused with [`ADD_UNDOING`], never answered with "That drive already holds a backup
@@ -541,13 +647,21 @@ pub const RECONNECT_NOT_A_SHEET_PASSWORD: &str = "That isn't a recovery sheet's 
 /// already (Appendix L).
 const DRIVE_TAKEN: &str = "That drive already holds a backup destination.";
 /// `backup.busy` for a retry of an add that made the password with its key while its answer
-/// isn't settled yet (not yet known to have reached the app that asked; Appendix L "The
+/// isn't settled yet (its sheet not yet acknowledged by the app that asked; Appendix L "The
 /// recovery sheet").
 const ADD_SETTLING: &str = "A backup drive is still being added. Try again in a moment.";
 /// `backup.busy` for an add of a drive whose last add is being undone, and for a retry of that
 /// add with its key (Appendix L "The recovery sheet").
 const ADD_UNDOING: &str =
     "LILITH is still undoing the last add on that drive. Try again in a moment.";
+
+/// `backup/sheet_shown`'s `caller.not_allowed`: from any session but the one that got the
+/// add's answer (Appendix L "The recovery sheet").
+pub const SHEET_NOT_YOURS: &str =
+    "Only the app that asked to add this backup drive can confirm its recovery sheet.";
+/// `backup/sheet_shown`'s `params.invalid`: no add that made the password has that id
+/// (Appendix L "The recovery sheet").
+pub const SHEET_UNKNOWN: &str = "LILITH isn't adding that backup drive.";
 
 /// A reconnected drive's label: its volume's, else [`DEFAULT_LABEL`].
 fn volume_label(volume: &Volume) -> String {
@@ -836,6 +950,7 @@ impl Backups {
             unseen_left: Mutex::new(Vec::new()),
             marks_unread: AtomicBool::new(false),
             held_keys: Mutex::new(Vec::new()),
+            settled_sheets: Mutex::new(std::collections::HashMap::new()),
             open_adds: Mutex::new(Vec::new()),
         })
     }
@@ -861,8 +976,8 @@ impl Backups {
     }
 
     /// The destinations `backup.destinations`, `backup.status` and `backup.destination_remove`
-    /// show, each with whether it is `checking`: all but a drive being added whose answer isn't
-    /// known delivered yet. One a stopped core left marked is shown as `checking` till this
+    /// show, each with whether it is `checking`: all but a drive being added whose sheet isn't
+    /// acknowledged yet. One a stopped core left marked is shown as `checking` till this
     /// start's pass undoes or keeps it.
     fn shown(&self, trace_id: &str) -> Result<Vec<(Record, bool)>, ErrorBody> {
         Ok(self.visible(self.all_records(trace_id)?))
@@ -1822,7 +1937,7 @@ impl Backups {
             .make_repository(&plan, &id, &password, existed, trace)
             .await?;
         // A new password: marked before the record is saved, so a core that stops before its
-        // sheet is known to have reached the app that asked undoes the add at its next start
+        // sheet is acknowledged by the app that asked undoes the add at its next start
         // ([`Backups::undo_unseen`]).
         let fresh = plan.first.is_none();
         if fresh {
@@ -1881,15 +1996,19 @@ impl Backups {
         drop(password);
         if recovery_sheet.is_some() {
             let undoing = Arc::new(AtomicBool::new(false));
+            let ack = Arc::new(SheetAck::default());
             self.open_adds
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(OpenAdd {
                     id: id.clone(),
+                    label: record.label.clone(),
                     call: call.clone(),
+                    session: ctx.session.id.clone(),
                     volume_guid: plan.volume.guid.clone(),
                     ended: ctx.hold.end_watch(),
                     undoing: undoing.clone(),
+                    ack: ack.clone(),
                 });
             // Held until the call's answer is settled ([`Backups::finish_add`]), and undone by
             // its drop if the call ends first.
@@ -1910,6 +2029,7 @@ impl Backups {
                         call: call.clone(),
                         ended: ctx.hold.end_watch(),
                         undoing,
+                        ack,
                     },
                     _changing: changing,
                 }),
@@ -1921,7 +2041,7 @@ impl Backups {
             drop(changing);
             self.changed(Some(&id), None, None).await;
         }
-        // A new password's destination is announced once it is listed: its answer delivered
+        // A new password's destination is announced once it is listed: its sheet acknowledged
         // ([`Backups::finish_add`]), or its undo.
         let summary = format!("Added {} as a backup drive.", record.label);
         Ok((
@@ -1936,11 +2056,13 @@ impl Backups {
     /// At the end of every `backup.destination_add` call that reached the dispatcher's stages
     /// ([`ToolMeta::finished`]), with what that call's own add left in its hold: none for
     /// another call's ask or refusal, nor for an add that took an existing password. Its answer
-    /// with the sheet was stored: the answer stands, and once it is known to have reached its
-    /// caller ([`FinishedCall::delivery`]) the add stands and the lock goes. An answer that
-    /// didn't reach its caller (the connection had closed, or the write failed) showed the
-    /// sheet to nobody: its key is released and the add undone, in a task of its own that
-    /// holds the lock till then (an answer that did reach it clears the add's mark, module
+    /// with the sheet was stored: the answer stands, and once it reached its caller
+    /// ([`FinishedCall::delivery`]) and that caller acknowledged the sheet
+    /// ([`Backups::sheet_shown`]) the add stands and the lock goes. An answer that didn't reach
+    /// its caller (the connection had closed, or the write failed), or whose sheet wasn't
+    /// acknowledged within the wait or before the connection ended, showed the sheet to nobody
+    /// known: its key is released and the add undone, in a task of its own that
+    /// holds the lock till then (an acknowledged sheet clears the add's mark, module
     /// docs). Else (the row couldn't be finished, or the answer was cut)
     /// nobody would see the sheet either, and every later drive would inherit a password
     /// nobody has: the add is undone as a failed add is (its record, its entry, its folders),
@@ -1964,6 +2086,7 @@ impl Backups {
                 .upgrade()
                 .expect("the backup tools outlive their calls");
             let delivery = call.delivery;
+            let closed = delivery.closed();
             tokio::spawn(async move {
                 // A test may hold the add here, its answer stored and not yet known to have
                 // reached the app: it waits while the fail point errs, a minute at most. Till
@@ -1975,11 +2098,26 @@ impl Backups {
                     }
                 })
                 .await;
-                if delivery.delivered().await {
-                    // The sheet was seen: whatever stops this task now, the add stands.
+                // In the pipe, the answer still has to be on screen: the app that asked says so
+                // with `backup/sheet_shown` ([`Backups::sheet_shown`]), within the wait, before
+                // its connection ends.
+                let delivered = delivery.delivered().await;
+                let mut shown = false;
+                if let Some(undo) = unsaved.undo() {
+                    if delivered {
+                        shown = undo
+                            .open
+                            .ack
+                            .heard_within(closed, backups.setup.sheet_ack_within)
+                            .await;
+                    }
+                    shown = shown || !undo.open.begin_undo();
+                }
+                if shown {
+                    // Acknowledged: whatever stops this task now, the add stands.
                     unsaved.stand();
-                    // A test may hold the add here, its answer written and its destination
-                    // still hidden: it waits while the fail point errs, a minute at most.
+                    // A test may hold the add here, its sheet acknowledged and its lock still
+                    // held: it waits while the fail point errs, a minute at most.
                     let _ = tokio::time::timeout(SUBMITTED_HOLD, async {
                         while backups.fp.hit("backup.before_unseen_clear").is_err() {
                             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1990,9 +2128,10 @@ impl Backups {
                     unsaved.disarm();
                     return;
                 }
-                tracing::warn!(destination = %id, "a new backup drive's recovery sheet never reached the app that asked: the add is undone");
-                if let Some(undo) = unsaved.undo() {
-                    undo.open.begin_undo();
+                if delivered {
+                    tracing::warn!(destination = %id, "a new backup drive's recovery sheet was never acknowledged by the app that asked: the add is undone");
+                } else {
+                    tracing::warn!(destination = %id, "a new backup drive's recovery sheet never reached the app that asked: the add is undone");
                 }
                 if backups.fp.hit("backup.before_unseen_undo").is_err() {
                     // As if the core stopped here: its next start undoes the add.
@@ -2037,12 +2176,125 @@ impl Backups {
         })
     }
 
-    /// Lists the new drive `id` whose answer with its sheet reached the app that asked: listed
-    /// first, so that app finds it at once; then its mark goes and the change is sent.
+    /// Lists the new drive `id` whose sheet the app that asked acknowledged: listed first, so
+    /// that app finds it at once; then its mark goes and the change is sent.
     async fn list_standing(&self, id: &str) {
         self.unhide(id);
         self.forget_unseen(id).await;
         self.changed(Some(id), None, None).await;
+    }
+
+    /// `backup/sheet_shown {destination}` from the session `session` (Appendix L "The recovery
+    /// sheet"): the app that asked for the add that made the password shows its recovery sheet,
+    /// so the add stands. Its mark is cleared and it is listed before the answer, so a core
+    /// that stops after it keeps the add; the add's task then lets go of its lock and announces
+    /// it. Again for an add that stands: `ok`. Refused: from another session
+    /// (`caller.not_allowed`, [`SHEET_NOT_YOURS`]); for an id that is no such add
+    /// (`params.invalid`, [`SHEET_UNKNOWN`]); late, while the add is undone (`backup.busy`,
+    /// [`ADD_UNDOING`]) or once it is (`state.unavailable`).
+    pub async fn sheet_shown(
+        &self,
+        session: &str,
+        destination: &str,
+        trace_id: &str,
+    ) -> Result<(), ErrorBody> {
+        enum Heard {
+            Now,
+            Before,
+            Undoing,
+            Undone(String),
+            NotYours,
+            Unknown,
+        }
+        let late = self.fp.hit("backup.sheet_late").is_err();
+        let heard = {
+            let adds = self
+                .open_adds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match adds.iter().find(|a| a.id == destination) {
+                Some(add) if add.session != session => Heard::NotYours,
+                Some(add) => {
+                    let mut state = add.ack.state();
+                    match *state {
+                        Ack::Shown => Heard::Before,
+                        Ack::Missed => Heard::Undoing,
+                        Ack::Waiting if late || add.undoing() => {
+                            *state = Ack::Missed;
+                            add.undoing.store(true, Ordering::SeqCst);
+                            add.ack.heard.notify_one();
+                            Heard::Undoing
+                        }
+                        Ack::Waiting => {
+                            *state = Ack::Shown;
+                            add.ack.heard.notify_one();
+                            Heard::Now
+                        }
+                    }
+                }
+                None => match self
+                    .settled_sheets
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(destination)
+                {
+                    Some(s) if s.session != session => Heard::NotYours,
+                    Some(s) if s.stood => Heard::Before,
+                    Some(s) => Heard::Undone(s.label.clone()),
+                    None => Heard::Unknown,
+                },
+            }
+        };
+        match heard {
+            Heard::Now => {
+                tracing::info!(
+                    destination,
+                    "a new backup drive's recovery sheet is on screen: the add stands"
+                );
+                self.forget_unseen(destination).await;
+                Ok(())
+            }
+            // Again: its mark is cleared before this `ok` too, even while the first
+            // acknowledgement's clear is still under way.
+            Heard::Before => {
+                self.forget_unseen(destination).await;
+                Ok(())
+            }
+            Heard::Undoing => {
+                tracing::warn!(
+                    destination,
+                    "a new backup drive's sheet was acknowledged too late: refused, the add is undone"
+                );
+                Err(ErrorBody::new(&codes::BACKUP_BUSY, ADD_UNDOING, trace_id))
+            }
+            Heard::Undone(label) => {
+                tracing::warn!(
+                    destination,
+                    "a new backup drive's sheet was acknowledged after its add was undone: refused"
+                );
+                Err(ErrorBody::new(
+                    &codes::STATE_UNAVAILABLE,
+                    format!("Nothing was added. Add {label} as a backup drive again."),
+                    trace_id,
+                ))
+            }
+            Heard::NotYours => {
+                tracing::warn!(
+                    destination,
+                    "backup/sheet_shown refused: another session's add"
+                );
+                Err(ErrorBody::new(
+                    &codes::CALLER_NOT_ALLOWED,
+                    SHEET_NOT_YOURS,
+                    trace_id,
+                ))
+            }
+            Heard::Unknown => Err(ErrorBody::new(
+                &codes::PARAMS_INVALID,
+                SHEET_UNKNOWN,
+                trace_id,
+            )),
+        }
     }
 
     /// An undone add whose key couldn't be released: a retry with the key is refused till a
@@ -2066,8 +2318,12 @@ impl Backups {
     /// key and drops the mark without touching the drive, and till then a retry with the key is
     /// refused ([`Backups::refuse_replay`]), never answered with the add's stored `ok`.
     async fn undo_add(&self, undo: &AddUndo, released: bool) -> bool {
-        undo.open.begin_undo();
         let id = undo.id.as_str();
+        if !undo.open.begin_undo() {
+            tracing::warn!(destination = %id, "a new backup drive's sheet was acknowledged before its undo began: it stands");
+            self.list_standing(id).await;
+            return false;
+        }
         if let Err(e) = records::remove(&self.env, id, &self.fp).await {
             tracing::error!(destination = %id, error = %e, "the add whose sheet would never be seen couldn't be undone: its record stays");
             if !released {
@@ -2093,8 +2349,8 @@ impl Backups {
         true
     }
 
-    /// Forgets the mark of the new drive `id` ([`records::clear_unseen`]): its sheet reached the
-    /// app that asked, or its add is undone. A mark that stays is undone at the next start.
+    /// Forgets the mark of the new drive `id` ([`records::clear_unseen`]): its sheet was
+    /// acknowledged by the app that asked, or its add is undone. A mark that stays is undone at the next start.
     /// It is listed again ([`Backups::records`]).
     async fn forget_unseen(&self, id: &str) {
         let cleared = match self.fp.hit("backup.unseen_clear") {
@@ -2110,7 +2366,7 @@ impl Backups {
     }
 
     /// At the core's start, before anything is served: hides each new drive whose add made the
-    /// password and whose sheet a stopped core never knew to reach the app that asked
+    /// password and whose sheet a stopped core never heard acknowledged by the app that asked
     /// ([`records::Unseen`]), so nothing backs up to it, lists or restores from it (it is shown
     /// as `checking`); one removed since is left alone. Then releases, once, each add's
     /// idempotency key ([`Backups::release_key`]): a workspace's `state.db`, the default's too,

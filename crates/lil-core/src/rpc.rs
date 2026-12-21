@@ -61,7 +61,10 @@
 //!   either: they go to the backup services for a `cli` session whose hello said
 //!   `non_interactive: false` and that shares `backups.v1` (else `caller.not_allowed`), each
 //!   with an in-flight permit, outside the call journal and idempotency; the password is never
-//!   logged.
+//!   logged. `backup/sheet_shown` (Appendix L "The recovery sheet") goes to the backup services
+//!   for a `ui:*` or `cli` session that shares `backups.v1` (else `caller.not_allowed`), with an
+//!   in-flight permit, outside the call journal and idempotency: they answer it only for the
+//!   session that got the add's answer.
 //!   `core/drain` and `lil/*` run on the connection's reader ([`Router::runs_inline`]): they
 //!   are cheap and take no in-flight permit, so they are not refused or delayed for want of
 //!   one. Reading stays in order, though: one read after a request that waits for a permit
@@ -166,7 +169,7 @@ use crate::lifecycle::{DrainReason, Lifecycle};
 use crate::meter::Caps;
 use crate::session::Session;
 use crate::store::WsPath;
-use crate::tools::backup_tools::Backups;
+use crate::tools::backup_tools::{Backups, SHEET_NOT_YOURS};
 use crate::tools::{Dispatcher, ThumbState, Thumbnails, thumbs_request_px};
 use crate::transport::{ConnCtx, ConnObserver, Router};
 use crate::workspace::{WorkspaceRef, resolve_workspace};
@@ -244,8 +247,8 @@ pub struct RpcRouter {
     /// The backup operations and the secret store `backup/password` reads; `None`: the method
     /// is -32601.
     backup: Option<(Arc<Operations>, Arc<dyn Store>)>,
-    /// The backup services `backup/reconnectable` and `backup/reconnect` ask; `None`: the
-    /// methods are -32601.
+    /// The backup services `backup/reconnectable`, `backup/reconnect` and `backup/sheet_shown`
+    /// ask; `None`: the methods are -32601.
     backups: Option<Arc<Backups>>,
     /// Told when a session is established and when its connection ends.
     observers: Vec<Arc<dyn ConnObserver>>,
@@ -333,7 +336,8 @@ impl RpcRouter {
         self
     }
 
-    /// Serves `backup/reconnectable` and `backup/reconnect` with `backups`.
+    /// Serves `backup/reconnectable`, `backup/reconnect` and `backup/sheet_shown` with
+    /// `backups`.
     #[must_use]
     pub fn with_backups(mut self, backups: Arc<Backups>) -> RpcRouter {
         self.backups = Some(backups);
@@ -350,6 +354,19 @@ impl RpcRouter {
     /// The state of connection `conn_id`; `None` once it has closed.
     pub fn state(&self, conn_id: u64) -> Option<ConnState> {
         self.conns().get(&conn_id).map(|c| c.state.clone())
+    }
+
+    /// Cancelled once the connection `conn_id` has ended (its `closed`), however it ends; one
+    /// already cancelled when it has ended already.
+    fn ended(&self, conn_id: u64) -> CancellationToken {
+        self.conns()
+            .get(&conn_id)
+            .map(|c| c.ended.clone())
+            .unwrap_or_else(|| {
+                let ended = CancellationToken::new();
+                ended.cancel();
+                ended
+            })
     }
 
     fn conns(&self) -> MutexGuard<'_, HashMap<u64, Conn>> {
@@ -578,7 +595,8 @@ impl RpcRouter {
                             .finished
                             .is_some() =>
                     {
-                        let (tell, delivery) = crate::tools::Delivery::told();
+                        let (tell, delivery) =
+                            crate::tools::Delivery::told(self.ended(conn.conn_id));
                         let answered = self
                             .dispatcher
                             .call_answered(session, params, delivery)
@@ -622,6 +640,10 @@ impl RpcRouter {
                 m @ (lil_protocol::backup::RECONNECTABLE | lil_protocol::backup::RECONNECT),
             ) => {
                 self.backup_reconnect(conn, id, &session, m, req.params)
+                    .await
+            }
+            (ConnState::Ready(session), lil_protocol::backup::SHEET_SHOWN) => {
+                self.backup_sheet_shown(conn, id, &session, req.params)
                     .await
             }
             (ConnState::Ready(_), _) => not_found(id),
@@ -985,6 +1007,68 @@ impl RpcRouter {
             _ => jobs.resume(lane, PauseReason::Manual).await,
         };
         outcome(id, Outcome::Ok(state))
+    }
+
+    /// `backup/sheet_shown` (Appendix D; Appendix L "The recovery sheet"): the app that asked
+    /// for an add that made the password shows its recovery sheet. For a `ui:*` or `cli`
+    /// session that shares `backups.v1`, else `caller.not_allowed` with [`SHEET_NOT_YOURS`]; the
+    /// backup services answer it only for the session that got the add's answer. It counts as a
+    /// call in flight until it is answered, and a draining core answers `core.draining`.
+    /// Outside the call journal and idempotency.
+    async fn backup_sheet_shown(
+        &self,
+        conn: &ConnCtx,
+        id: Id,
+        session: &Session,
+        params: Option<Value>,
+    ) -> Response {
+        use lil_protocol::backup::{
+            BACKUPS_CAPABILITY, BackupSheetShownParams, BackupSheetShownResult,
+        };
+        let Some(backups) = self.backups.clone() else {
+            return not_found(id);
+        };
+        let p: BackupSheetShownParams = match parse_params(params) {
+            Ok(p) => p,
+            Err(error) => {
+                return Response::Error {
+                    id: Some(id),
+                    error,
+                };
+            }
+        };
+        let trace_id = self.ids.id("t");
+        let refused = |error: ErrorBody| {
+            outcome::<BackupSheetShownResult>(id.clone(), Outcome::Error { error })
+        };
+        let owner = matches!(session.caller, CallerKind::Ui(_) | CallerKind::Cli);
+        if !owner || !session.capabilities.iter().any(|c| c == BACKUPS_CAPABILITY) {
+            tracing::warn!(conn_id = conn.conn_id, caller = %session.caller, destination = %p.destination, trace_id, "backup/sheet_shown refused: the caller can't have a sheet");
+            return refused(ErrorBody::new(
+                &codes::CALLER_NOT_ALLOWED,
+                SHEET_NOT_YOURS,
+                trace_id,
+            ));
+        }
+        let Some(_in_flight) = self.lifecycle.try_call_started() else {
+            tracing::info!(
+                conn_id = conn.conn_id,
+                trace_id,
+                "backup/sheet_shown refused: the core is draining"
+            );
+            return refused(ErrorBody::new(
+                &codes::CORE_DRAINING,
+                "The core is shutting down, so this was not done. Call it again once a core runs.",
+                trace_id,
+            ));
+        };
+        match backups
+            .sheet_shown(&session.id, &p.destination, &trace_id)
+            .await
+        {
+            Ok(()) => outcome(id, Outcome::Ok(BackupSheetShownResult {})),
+            Err(error) => refused(error),
+        }
     }
 
     /// `backup/reconnectable` and `backup/reconnect` (Appendix D; Appendix L "`lil backup`"),
