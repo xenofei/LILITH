@@ -4940,6 +4940,115 @@ fn a_pending_key_is_released_by_its_workspaces_open_before_it_serves() {
     fx.stop();
 }
 
+/// A fail point that errs while `flag` is set: what a test arms to fail or hold a step.
+fn erring_while(fx: &Fx, name: &str, flag: &Arc<AtomicBool>) {
+    let flag = flag.clone();
+    fx.fp.on(
+        name,
+        Box::new(move || {
+            if flag.load(Ordering::SeqCst) {
+                Err(std::io::Error::other("the test holds or fails this step"))
+            } else {
+                Ok(())
+            }
+        }),
+    );
+}
+
+/// A retry that read its add's stored `ok` while the key was held, and is asked
+/// about only once the key is released and the add undone (the fail point
+/// `tools.before_replay_hook` holds it between the two), is refused by what the `ok` says: its
+/// destination has no record now. No guard is left by then, so only that check refuses it.
+#[test] // spec: OPS-050
+fn a_replay_read_before_its_key_was_released_is_refused_by_content() {
+    let mut fx = Fx::new();
+    let (id, key) = leave_unseen(&mut fx);
+    let fails = Arc::new(AtomicBool::new(true));
+    erring_while(&fx, "backup.key_release", &fails);
+    let holding = Arc::new(AtomicBool::new(true));
+    let reached = Arc::new(AtomicBool::new(false));
+    {
+        let (holding, reached) = (holding.clone(), reached.clone());
+        fx.fp.on(
+            "tools.before_replay_hook",
+            Box::new(move || {
+                reached.store(true, Ordering::SeqCst);
+                if holding.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test holds the replay"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    fx.left_retry = Some(Duration::from_millis(300));
+    fx.start();
+    let mut cli = fx.cli();
+    let wrote = cli.tool("test.write", json!({"label": "w"}), Some(&next_key()));
+    assert_eq!(wrote["status"], "ok", "{wrote}");
+    wait_until("its drive is done with", || {
+        unseen_removed(&fx.env) == [(id.clone(), true)]
+    });
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let retry = {
+        let key = key.clone();
+        std::thread::spawn(move || {
+            let answer = cli.tool("backup.destination_add", args, Some(&key));
+            (cli, answer)
+        })
+    };
+    wait_until("the retry read its stored ok", || {
+        reached.load(Ordering::SeqCst)
+    });
+    fails.store(false, Ordering::SeqCst);
+    wait_until("the retry released the key", || {
+        key_rows(&fx.env, &key) == 0
+    });
+    assert!(unseen_marks(&fx.env).is_empty());
+    holding.store(false, Ordering::SeqCst);
+    let (cli, answer) = retry.join().unwrap();
+    assert_eq!(answer["error"]["code"], "state.unavailable", "{answer}");
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert_eq!(
+        message,
+        "BLUE isn't a backup drive here now. Add it again if you want it."
+    );
+    assert_owner_words("the replay of an add whose destination is gone", message);
+    drop(cli);
+    fx.stop();
+}
+
+/// A key its workspace's open couldn't release is held, then the start's pass
+/// keeps the drive (its repository holds a backup): the kept add's stored `ok` is right, so a
+/// retry with its key gets it, the held entry dropped.
+#[test] // spec: OPS-050
+fn a_held_key_whose_drive_is_kept_replays_its_stored_ok() {
+    let mut fx = Fx::new();
+    let (id, key) = leave_unseen(&mut fx);
+    let one = json!([{"id": "aaaa1111", "time": "2026-12-01T10:00:00Z", "tags": ["manual"]}]);
+    fx.drive
+        .script(&[row(&["snapshots"], &[one.to_string()], 0)]);
+    let fails = Arc::new(AtomicBool::new(true));
+    erring_while(&fx, "backup.key_release", &fails);
+    let holding = Arc::new(AtomicBool::new(true));
+    erring_while(&fx, "backup.before_unseen_pass", &holding);
+    fx.start();
+    let mut cli = fx.cli();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    // The open of `w` couldn't release the key: it is held, and its replay refused in the
+    // words for its drive still being checked.
+    let refused = cli.tool("backup.destination_add", args.clone(), Some(&key));
+    assert_eq!(refused["status"], "error", "{refused}");
+    holding.store(false, Ordering::SeqCst);
+    wait_unmarked(&fx.env);
+    let replay = cli.tool("backup.destination_add", args, Some(&key));
+    assert_eq!(replay["status"], "ok", "{replay}");
+    assert_eq!(replay["structured"]["destination"]["id"], id, "{replay}");
+    assert_eq!(key_rows(&fx.env, &key), 1, "the kept add's key stays");
+    drop(cli);
+    fx.stop();
+}
+
 /// A read-write open whose release of a pending key fails (the fail point
 /// `backup.key_release`) opens as usual: the workspace stays writable for other calls, a retry
 /// with that key is refused in the words for an undone add's key that can't be released, and

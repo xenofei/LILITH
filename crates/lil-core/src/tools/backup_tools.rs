@@ -2670,8 +2670,17 @@ impl Backups {
     /// couldn't be released, at this start ([`Backups::hide_unseen`]), by an undo
     /// ([`Backups::undo_add`]) or by its workspace's open ([`Backups::release_pending`]), is
     /// refused in the words for its drive while it is left, else "Nothing was added."; and
-    /// any, in a workspace opened while the marks couldn't be read, with [`KEYS_UNKNOWN`].
-    fn refuse_replay(&self, scope: &str, key: &str, trace_id: &str) -> Option<ErrorBody> {
+    /// any, in a workspace opened while the marks couldn't be read, with [`KEYS_UNKNOWN`]. Past
+    /// those guards, by what it says, not by when it is asked: a stored `ok` whose destination
+    /// has no record now (undone, or removed since) is refused with "<label> isn't a backup
+    /// drive here now.", and one whose records can't be read with [`KEYS_UNKNOWN`].
+    fn refuse_replay(
+        &self,
+        scope: &str,
+        key: &str,
+        stored: &ToolOutput,
+        trace_id: &str,
+    ) -> Option<ErrorBody> {
         let open = self
             .open_adds
             .lock()
@@ -2699,8 +2708,14 @@ impl Backups {
                 .unwrap_or_else(PoisonError::into_inner)
                 .iter()
                 .any(|b| b == workspace);
-            return blind
-                .then(|| ErrorBody::new(&codes::STATE_UNAVAILABLE, KEYS_UNKNOWN, trace_id));
+            if blind {
+                return Some(ErrorBody::new(
+                    &codes::STATE_UNAVAILABLE,
+                    KEYS_UNKNOWN,
+                    trace_id,
+                ));
+            }
+            return self.refuse_gone(stored, trace_id);
         };
         Some(
             self.still_checking(Some(&id), false, trace_id)
@@ -2712,6 +2727,29 @@ impl Backups {
                     )
                 }),
         )
+    }
+
+    /// [`Backups::refuse_replay`]'s check by content: the stored `ok` of an add whose
+    /// destination has no record now is refused, however it went (undone, or removed since).
+    fn refuse_gone(&self, stored: &ToolOutput, trace_id: &str) -> Option<ErrorBody> {
+        let destination = &stored.structured["destination"];
+        let id = destination["id"].as_str()?;
+        match records::find(&self.env, id) {
+            Ok(Some(_)) => None,
+            Ok(None) => {
+                let label = destination["label"].as_str().unwrap_or(DEFAULT_LABEL);
+                Some(ErrorBody::new(
+                    &codes::STATE_UNAVAILABLE,
+                    format!("{label} isn't a backup drive here now. Add it again if you want it."),
+                    trace_id,
+                ))
+            }
+            Err(_) => Some(ErrorBody::new(
+                &codes::STATE_UNAVAILABLE,
+                KEYS_UNKNOWN,
+                trace_id,
+            )),
+        }
     }
 
     /// Once the core serves (restic's password command asks it), with the marks
@@ -2998,6 +3036,11 @@ impl Backups {
             }
             self.unhide(id);
         } else {
+            // Kept: its stored `ok` is right again, so a retry with its key gets it.
+            self.held_keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|(_, _, held, _)| held != id);
             self.forget_unseen(id).await;
         }
         self.changed(Some(id), None, None).await;
@@ -4934,8 +4977,8 @@ pub fn register_backup_tools(reg: &mut Registry, backups: &Arc<Backups>) {
                 let b = finish_b.clone();
                 Box::pin(async move { b.finish_add(call).await })
             })),
-            replay: Some(Arc::new(move |scope, key, trace_id| {
-                replay_b.refuse_replay(scope, key, trace_id)
+            replay: Some(Arc::new(move |scope, key, stored, trace_id| {
+                replay_b.refuse_replay(scope, key, stored, trace_id)
             })),
         },
     );

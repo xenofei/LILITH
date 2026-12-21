@@ -715,11 +715,24 @@ impl Inner {
                     Ok(Begun::Fresh(claim)) => (Some(claim), None),
                     Ok(Begun::Done(outcome)) => {
                         // A stored `ok` its tool says may not be replayed now.
-                        if matches!(*outcome, Outcome::Ok(_))
+                        if let Outcome::Ok(stored) = &*outcome
                             && let Some(refuse) = &self.reg.meta(&p.name).replay
-                            && let Some(error) = refuse(&scope, key, trace_id)
                         {
-                            return Outcome::Error { error };
+                            // A test may hold the replay here, after the row was read and
+                            // before the tool is asked: it waits while the fail point errs, a
+                            // minute at most.
+                            let fp = self.hub.failpoints();
+                            let _ =
+                                tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                                    while fp.hit("tools.before_replay_hook").is_err() {
+                                        tokio::time::sleep(std::time::Duration::from_millis(10))
+                                            .await;
+                                    }
+                                })
+                                .await;
+                            if let Some(error) = refuse(&scope, key, stored, trace_id) {
+                                return Outcome::Error { error };
+                            }
                         }
                         return *outcome;
                     }
