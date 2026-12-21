@@ -224,7 +224,10 @@ impl StageError {
                                  backup. Try again in a moment."
                 .to_string(),
             StageError::Io(why) => format!("The backup's copy of LILITH's data failed: {why}"),
-            StageError::Refused(why) => format!("The backup's stage map can't be used: {why}"),
+            StageError::Refused(why) => format!(
+                "The backup's record of where LILITH's data goes is damaged, so none of it was \
+                 put in place: {why}"
+            ),
         }
     }
 }
@@ -331,7 +334,7 @@ pub async fn make(ctx: StageCtx) -> Result<Staged, StageError> {
         }
     })
     .await
-    .map_err(|e| io_error("the stage folder can't be made", &e))?;
+    .map_err(|e| io_error("the folder for the backup's copies can't be made", &e))?;
     let made = lil_schema::time::rfc3339(
         clock
             .utc_now()
@@ -398,7 +401,7 @@ async fn staged(
                 move || fsops::ensure_dir(&dir)
             })
             .await
-            .map_err(|e| io_error("the stage folder can't be made", &e))?;
+            .map_err(|e| io_error("the folder for the backup's copies can't be made", &e))?;
             parked.vacuum_into(&to).await.map_err(|e| {
                 StageError::Io(format!(
                     "a state database couldn't be copied and checked ({e})"
@@ -470,7 +473,7 @@ async fn staged(
                 );
                 StageError::Busy
             } else {
-                io_error("a file couldn't be copied to the backup stage", &e)
+                io_error("a file couldn't be copied for the backup", &e)
             }
         })
     };
@@ -683,7 +686,8 @@ pub struct Within<'a> {
 /// token path under `targets`.
 ///
 /// Every path is checked and every staged copy's SHA-256 is compared with the map's before
-/// anything is written. Error messages name an item by its kind and token, never by a path.
+/// anything is written. Error messages name an item by its kind and, in plain words, the folder
+/// its token stands for; never by a path or a token.
 ///
 /// # Errors
 /// [`StageError::Refused`] for a token path or a staged path that would leave its folder, an
@@ -703,30 +707,32 @@ pub fn overlay(
     let mut plan = Vec::new();
     for item in &map.items {
         let (token, rest) = token_path(&item.restores_to)?;
-        let base = targets
-            .get(token)
-            .ok_or_else(|| StageError::Refused(format!("{token} isn't a token")))?;
+        let base = targets.get(token).ok_or_else(unknown_place)?;
         if !may_write(token, base, within) {
             return Err(StageError::Refused(format!(
-                "the target of {token} is outside the folders a restore may write it to"
+                "an item of {} would go outside the folders a restore may write",
+                place(token)
             )));
         }
         let to = base.join(&rest);
         let from = match (&item.staged, &item.live) {
             (Some(staged), None) => {
                 if item.sha256.is_none() {
-                    return Err(StageError::Refused("a staged item has no SHA-256".into()));
+                    return Err(StageError::Refused(format!(
+                        "an item of {} has no checksum to check its copy by",
+                        place(token)
+                    )));
                 }
                 staged_folder.join(relative(staged)?)
             }
-            (None, Some(live)) if *live == item.restores_to => live_from
-                .get(token)
-                .ok_or_else(|| StageError::Refused(format!("{token} isn't a token")))?
-                .join(&rest),
+            (None, Some(live)) if *live == item.restores_to => {
+                live_from.get(token).ok_or_else(unknown_place)?.join(&rest)
+            }
             _ => {
-                return Err(StageError::Refused(
-                    "an item needs one of staged and live, and live must be its restores_to".into(),
-                ));
+                return Err(StageError::Refused(format!(
+                    "an item of {} doesn't say clearly where its copy is",
+                    place(token)
+                )));
             }
         };
         plan.push((item, token, from, to));
@@ -738,15 +744,18 @@ pub fn overlay(
         {
             let found = sha256_file(from).map_err(|e| {
                 StageError::Io(format!(
-                    "a staged {} of {token} can't be read ({})",
+                    "the backup's copy of a {} of {} can't be read ({})",
                     kind_word(item.kind),
+                    place(token),
                     e.kind()
                 ))
             })?;
             if !found.eq_ignore_ascii_case(want) {
                 return Err(StageError::Io(format!(
-                    "a staged {} of {token} doesn't match its SHA-256 in the map",
-                    kind_word(item.kind)
+                    "the backup's copy of a {} of {} doesn't match the checksum the backup \
+                     recorded",
+                    kind_word(item.kind),
+                    place(token)
                 )));
             }
         }
@@ -761,8 +770,9 @@ pub fn overlay(
         };
         copied.map_err(|e| {
             StageError::Io(format!(
-                "a {} of {token} couldn't be put in place ({})",
+                "a {} of {} couldn't be put in place ({})",
                 kind_word(item.kind),
+                place(token),
                 e.kind()
             ))
         })?;
@@ -779,12 +789,28 @@ fn kind_word(kind: ItemKind) -> &'static str {
     }
 }
 
+/// A token's folder in an error message, in plain words.
+fn place(token: &str) -> &'static str {
+    match token {
+        WORKSPACE => "the workspace",
+        DATA => "LILITH's settings",
+        LOCAL => "LILITH's local data",
+        WORKSPACE_LOCAL => "the workspace's local data",
+        _ => "a folder LILITH doesn't know",
+    }
+}
+
+/// An item whose token names no folder the restore knows.
+fn unknown_place() -> StageError {
+    StageError::Refused("an item names a folder LILITH doesn't know".into())
+}
+
 /// `<token>/<rest>`: the token and the checked rest.
 fn token_path(path: &str) -> Result<(&str, PathBuf), StageError> {
     let (token, rest) = path.split_once('/').unwrap_or((path, ""));
     if !(token.starts_with('<') && token.ends_with('>')) {
         return Err(StageError::Refused(
-            "a path that doesn't start with a token".into(),
+            "an item doesn't say which folder it goes in".into(),
         ));
     }
     Ok((token, relative(rest)?))
@@ -793,7 +819,7 @@ fn token_path(path: &str) -> Result<(&str, PathBuf), StageError> {
 /// A `/`-separated relative path made only of plain names: no root, drive, `.` or `..`, no
 /// empty part and no `\` or `:`, so it can't leave the folder it is joined to.
 pub(crate) fn relative(rest: &str) -> Result<PathBuf, StageError> {
-    let leaves = || StageError::Refused("a path in the map would leave its folder".into());
+    let leaves = || StageError::Refused("an item's path would lead out of its folder".into());
     let mut out = PathBuf::new();
     for part in rest.split('/') {
         if part.is_empty() || part == "." || part == ".." || part.contains(['\\', ':']) {

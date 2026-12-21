@@ -209,7 +209,7 @@ pub enum BackupCommand {
     /// Show the backup status line, then each backup drive: its last backup and whether it is
     /// connected.
     Status {
-        /// Print the backup.status answer as JSON.
+        /// Print the whole backup state as JSON, each backup drive's id included.
         #[arg(long)]
         json: bool,
     },
@@ -217,20 +217,20 @@ pub enum BackupCommand {
     /// it starts no core. Exits 0 when every backup is whole, 3 when one is partial and none
     /// failed, else 1.
     Run {
-        /// The backup drive's destination id (dst_ and 8 lowercase hex characters).
+        /// Back up to this backup drive only: its id, as lil backup status --json shows it.
         #[arg(long, value_name = "ID")]
         destination: Option<String>,
     },
     /// List the backups on a backup drive, newest first.
     List {
-        /// The destination id (dst_ and 8 lowercase hex characters).
+        /// The backup drive's id, as lil backup status --json shows it.
         destination: String,
     },
     /// Restore the whole workspace, or the one file --path names, from a backup into an empty
     /// or new folder outside the workspace; nothing in the workspace changes. Exits 0, 3 when a
     /// restored file doesn't match its record, else 1.
     Restore {
-        /// The destination id (dst_ and 8 lowercase hex characters).
+        /// The backup drive's id, as lil backup status --json shows it.
         destination: String,
         /// The backup's id, short or full, as lil backup list shows it.
         backup_id: String,
@@ -248,7 +248,7 @@ pub enum BackupCommand {
     /// restic's password command, not for people: prints the backup password for a restic
     /// LILITH started, and nothing for anyone else.
     PasswordCommand {
-        /// The destination id (dst_ and 8 lowercase hex characters).
+        /// The backup drive's id, as lil backup status --json shows it.
         destination: String,
     },
 }

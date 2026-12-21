@@ -208,11 +208,15 @@ fn doctor(pipe: &mut RawPipe, fix: bool) -> Vec<(String, String, String)> {
 }
 
 /// The `(state, detail)` of check `id`.
+/// One check's `(state, detail)`; a backup check's detail names nothing internal (OPS-103).
 fn check<'a>(checks: &'a [(String, String, String)], id: &str) -> (&'a str, &'a str) {
     let c = checks
         .iter()
         .find(|c| c.0 == id)
         .unwrap_or_else(|| panic!("no {id} in {checks:?}"));
+    if id.starts_with("backup.") {
+        lil_testkit::owner_words::assert_owner_words(id, &c.2);
+    }
     (c.1.as_str(), c.2.as_str())
 }
 

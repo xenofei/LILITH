@@ -40,6 +40,9 @@ pub const KIND_DRIVE: &str = "drive";
 /// The longest label, in characters (Appendix L).
 pub const LABEL_MAX_CHARS: usize = 64;
 
+/// The refusal of a destination id that no destination here has (Appendix L).
+pub const NO_SUCH_DRIVE: &str = "No backup drive here has that id.";
+
 /// The label of a drive whose volume has none, when none is given (Appendix L).
 pub const DEFAULT_LABEL: &str = "Backup drive";
 
@@ -194,7 +197,12 @@ pub fn load(env: &Env) -> Result<Vec<Record>, StoreError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(unreadable(e.kind())),
     };
-    let tables = lil_schema::suite_edit::backup_destinations(&text).map_err(unreadable)?;
+    // The parse error names the TOML's own keys and may quote the file: it goes to the log, and
+    // the words say only what is damaged.
+    let tables = lil_schema::suite_edit::backup_destinations(&text).map_err(|e| {
+        tracing::warn!(error = %e, "suite.toml's backup destinations can't be read");
+        unreadable("the part that lists the backup drives is damaged")
+    })?;
     Ok(tables
         .iter()
         .filter_map(|(id, fields)| {

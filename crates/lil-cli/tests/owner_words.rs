@@ -1,265 +1,484 @@
 //! The backups' owner-facing words name no internal id, field or code (OPS-087, OPS-103,
 //! OPS-109): the Backups panel's and the Diagnostics status lines' words (their QML and JS),
-//! `lil backup`'s printed lines, and the messages the backup and integrity code gives (`lil
-//! doctor`'s backup lines and the refusals and errors of the `backup.*` and
+//! the quit ask and a backup drive's confirmation, `lil backup`'s printed lines and its
+//! `--help`, and the messages the backup and integrity code gives (`lil doctor`'s backup lines,
+//! `backup/password` and `backup/reconnect`, and the refusals and errors of the `backup.*` and
 //! `integrity.mismatch` codes, which live in `lil-core`'s backup modules and tools).
 //!
-//! The test reads those sources and takes each string literal that reads as words for you: one
-//! that starts with a capital letter and has a space, or one that starts with a `<field>: `
-//! prefix. Placeholders (`{…}` in a Rust format string, `<…>` in the words), command and file
-//! names are taken out first. What is left must hold no `snake_case` word, no dotted code
-//! (`backup.tool`), no `camelCase` word and no argument name used as a label (`destination: `).
-//! Comments, log lines (`tracing::…!`), SQL and test modules are not read.
+//! The test reads those sources and checks every string literal that has a space and isn't
+//! SQL, and in `lil backup`'s `--help` every doc comment, with the one check
+//! (`lil_testkit::owner_words`) that the tests of the messages given at run time use too.
+//! Comments, log calls (`tracing::…!(…)`, to the parenthesis that closes the one it opens) and
+//! test modules are not read. A literal that must name something internal (a message only for
+//! a bug report, or a reason only logged) is listed in [`EXCEPTIONS`] by its exact text, with
+//! the reason. Files shared with other plans are read only in their backup parts.
+//!
+//! # Checked at run time
+//!
+//! A source scan can't see a message built at run time, so the tests below run each 6c refusal
+//! and error path through the real tool calls (or `lil`) of a core a test starts, and put the
+//! message that comes back through the same check (`assert_owner_words`). Every path, and the
+//! test that exercises it (`core` is `crates/lil-core/tests`, `cli` is `crates/lil-cli/tests`):
+//!
+//! - **`backup.restore`'s `params.invalid` refusals** of what it restores (a project name that
+//!   isn't a valid one, a project without its name, an asset not named `<project>/<asset>`, an
+//!   asset with a path, a file path that leaves the workspace, a file with a project or asset, a
+//!   whole workspace with either, a kind that isn't one) and of where to (not a full path, a
+//!   file): `core/backup_restore.rs` `each_refusal_of_the_backup_tools_names_nothing_internal`.
+//!   Its refusals of the folder (not empty, inside a workspace or LILITH's folders, synced, no
+//!   room) and of the backup (not on the drive, a part it doesn't hold, an id two backups
+//!   share): `every_refusal_comes_before_restic_restores_anything`, through `refusal`.
+//! - **`backup.destination_add`'s and `backup.run`'s own refusals** (not a drive, a name that
+//!   isn't 1 to 64 characters, a drive not connected, a tag that isn't `manual`), **a drive that
+//!   holds a destination already**, and **an id no destination has**, to `backup.run`,
+//!   `backup.list`, `backup.destination_remove` and `backup.restore`: the same test.
+//! - **Restoring from a backup whose record of where its local data goes is damaged**: an item
+//!   naming a folder LILITH doesn't know, one naming no folder, a path that leads out of its
+//!   folder, a copy with no checksum, an item that doesn't say clearly where its copy is, and a
+//!   file already where an item goes (the overlay's `store.io`): `core/backup_restore.rs`
+//!   `a_damaged_record_of_where_local_data_goes_fails_in_plain_words`. A target outside the
+//!   folders a restore may write and a copy that doesn't match its checksum, through the
+//!   overlay itself, and a backup's failed copy, in `core/backup_stage.rs`:
+//!   - `overlay_refuses_a_path_that_leaves_its_target_and_writes_nothing`;
+//!   - `overlay_refuses_a_target_outside_the_side_folder_and_the_new_local_data_folder`;
+//!   - `overlay_checks_each_staged_copy_against_the_map`;
+//!   - `a_failed_copy_removes_the_stage_and_fails_the_run`;
+//!   - `a_database_copy_that_fails_names_no_path`.
+//! - **The pin's words**: missing and mismatch as an add's `backup.tool` error,
+//!   `core/backup_restore.rs` `an_add_the_pin_refuses_fails_in_its_words`; missing, mismatch,
+//!   unreadable and linked as `lil doctor`'s line, `core/doctor_tool.rs`
+//!   `doctor_checks_restic_against_its_pin`, through `check`.
+//! - **The reconnect refusals**, through `backup/reconnectable` and `backup/reconnect`
+//!   (`core/backup_tools.rs`, the `reconnect_*` tests, through `reconnect` and `reconnectable`):
+//!   a wrong password, another password than the others', a drive still checked, the marks
+//!   unread or a run out, a password without a sheet's shape, an entry or record that can't be
+//!   saved, an agent's session. Through `lil backup reconnect`: no terminal, a password without
+//!   a sheet's shape, a wrong password, no backups on a connected drive, `cli/backup_cli.rs`
+//!   `reconnects_refusals_name_nothing_internal`.
+//! - **`lil doctor`'s backup lines**: every state of a drive and of the newest backup in
+//!   `core/backup_tools.rs`'s `the_doctor_*` tests, through `backup_lines` (opens, not
+//!   connected, a password that doesn't open it, unreadable, another drive than the one added,
+//!   its last check's problem, old backups not removed, unopened while a run or a reconnect is
+//!   out, still checked, records unreadable; none yet, just now, days ago); no drive yet and
+//!   none yet in `core/doctor_tool.rs`. As `lil` prints them: opens, a password that doesn't open
+//!   it, unreadable, not connected, the tool's and the newest backup's lines,
+//!   `cli/backup_cli.rs` `lil_doctors_backup_lines_name_nothing_internal`.
+//! - **`backup/password`'s refusals** (the guard's, and an id that isn't one):
+//!   `core/backup_password.rs` `the_guard_comes_before_the_destination_is_looked_up`.
+//! - **The integrity lines**: the give-way line, `core/integrity.rs`
+//!   `nothing_runs_during_a_backup` and `core/backup_restore.rs`
+//!   `an_integrity_check_gives_way_to_a_backup_and_a_restore`; the queued and checking lines,
+//!   `core/integrity.rs` `a_second_run_waits_for_the_first_and_says_so`.
+//! - **`job.retry` of a restore** (`job.not_retryable`): `core/backup_restore.rs`
+//!   `a_restore_queued_at_a_restart_ends_interrupted`, through `refusal`.
+//! - **`suite.toml`'s backup drives that can't be read**, as `lil doctor`'s line:
+//!   `core/backup_tools.rs` `the_doctor_reports_records_it_cant_read`.
+//! - Besides, every refusal `core/backup_tools.rs` reads through `code`, `add_refused` and
+//!   `checking_words`, and every ended job's error and line `core/backup_restore.rs` waits for.
+//!
+//! Not reached, and why:
+//!
+//! - `backup.destination_add`'s own refusal of a call with no idempotency key: the dispatcher
+//!   refuses every write call without one first, in its own words shared by every tool.
+//! - Malformed arguments (a field missing or of the wrong type): the dispatcher's own
+//!   "Invalid arguments for …" answers first, for every tool, so the add's and the remove's
+//!   "invalid arguments: …" after it is never reached.
+//! - The overlay's "the backup's copy of a … can't be read": a restore lists a copy it can't
+//!   read as not matching before the overlay runs, and no test makes one unreadable to the
+//!   overlay itself.
+//! - "That backup drive isn't set up here any more." (a drive removed between a restore's
+//!   submit and its run, or during a remove) and a run's "No backup drive here has that id."
+//!   for a record gone between the tool's check and the run: each needs a remove to land inside
+//!   that gap, which no test can time.
 
 use std::path::{Path, PathBuf};
 
-/// Command and file names the words may hold.
-const ALLOWED: &[&str] = &[
-    "lil backup reconnect",
-    "lil backup run",
-    "lil backup",
-    "lil dev fetch-tools",
-    "lil doctor",
-    "restic.exe",
-    "LILITH-Backups",
+use lil_testkit::owner_words::{internal_names, is_words, names_in, plain, without};
+
+/// Literals that may name something internal, by exact text, each with the reason.
+const EXCEPTIONS: &[(&str, &str)] = &[
+    (
+        "backup.run's job arguments can't be read: {e}",
+        "core.bug: a bug in LILITH itself; the tool's name is what its report needs",
+    ),
+    (
+        "backup.restore's job arguments can't be read: {e}",
+        "core.bug: a bug in LILITH itself; the tool's name is what its report needs",
+    ),
+    (
+        "integrity.run's job arguments can't be read: {e}",
+        "core.bug: a bug in LILITH itself; the tool's name is what its report needs",
+    ),
+    (
+        "the session doesn't share backups.v1",
+        "a reason only written to the log (`why` in tracing::warn!); the caller gets other words",
+    ),
 ];
 
-/// File extensions: a dotted word with one of these is a file name.
-const EXTENSIONS: &[&str] = &[
-    "toml", "yaml", "yml", "json", "jsonl", "md", "txt", "exe", "db", "log",
-];
+/// A file read: its path from the repository root, how it is read, and the part read when the
+/// file is shared with other plans (from the first line holding `start` to the first line after
+/// it holding `end`).
+struct Source {
+    path: String,
+    rust: bool,
+    /// Its `///` doc comments are words too (`lil backup`'s `--help`).
+    docs: bool,
+    part: Option<(&'static str, &'static str)>,
+}
 
-/// Argument names that must not label words.
-const FIELDS: &[&str] = &[
-    "destination",
-    "id",
-    "kind",
-    "tag",
-    "to",
-    "what",
-    "label",
-    "path",
-    "ref",
-    "full",
-    "volume_guid",
-    "repo_id",
-    "snapshot_id",
-    "findings_cut",
-    "backup_id",
-];
-
-const SQL: &[&str] = &[
-    "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "PRAGMA", "WITH",
-];
+fn whole(path: &str, rust: bool) -> Source {
+    Source {
+        path: path.to_string(),
+        rust,
+        docs: false,
+        part: None,
+    }
+}
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
 }
 
-/// The files read: (path from the repository root, whether it is Rust).
-fn sources() -> Vec<(PathBuf, bool)> {
-    let root = repo();
+/// The files read (module docs).
+fn sources() -> Vec<Source> {
     let mut out = Vec::new();
     for (dir, exts) in [
         ("apps/lil-ui-kit/qml/panels/backups", &["qml", "js"][..]),
         ("crates/lil-core/src/backup", &["rs"][..]),
     ] {
-        let mut names: Vec<PathBuf> = std::fs::read_dir(root.join(dir))
+        let mut names: Vec<PathBuf> = std::fs::read_dir(repo().join(dir))
             .unwrap_or_else(|e| panic!("{dir}: {e}"))
             .map(|e| e.unwrap().path())
             .filter(|p| p.extension().is_some_and(|x| exts.iter().any(|e| x == *e)))
             .collect();
         names.sort();
-        out.extend(names.into_iter().map(|p| {
-            let rust = p.extension().is_some_and(|x| x == "rs");
-            (p, rust)
-        }));
+        for name in names {
+            let rust = name.extension().is_some_and(|x| x == "rs");
+            let file = name.file_name().unwrap().to_string_lossy().into_owned();
+            out.push(whole(&format!("{dir}/{file}"), rust));
+        }
     }
-    for (file, rust) in [
-        (
+    out.extend([
+        whole(
             "apps/lil-ui-kit/qml/panels/diagnostics/StatusLines.qml",
             false,
         ),
-        (
+        whole(
             "apps/lil-ui-kit/qml/panels/diagnostics/DiagnosticsText.js",
             false,
         ),
-        (
+        whole(
             "apps/lil-ui-kit/qml/panels/diagnostics/DiagnosticsPanel.qml",
             false,
         ),
-        ("crates/lil-core/src/tools/backup_tools.rs", true),
-        ("crates/lil-core/src/tools/integrity_tools.rs", true),
-        ("crates/lil-cli/src/user/backup.rs", true),
-    ] {
-        out.push((root.join(file), rust));
-    }
+        whole("apps/lil-ui-kit/qml/shell/QuitAsk.qml", false),
+        Source {
+            part: Some((
+                "readonly property var backupLines",
+                "readonly property alias backupItems",
+            )),
+            ..whole(
+                "apps/lil-ui-kit/qml/panels/confirmations/ConfirmationCard.qml",
+                false,
+            )
+        },
+        whole("crates/lil-core/src/tools/backup_tools.rs", true),
+        whole("crates/lil-core/src/tools/integrity_tools.rs", true),
+        Source {
+            part: Some((
+                "/// `backup/reconnectable` and `backup/reconnect`",
+                "async fn hello(",
+            )),
+            ..whole("crates/lil-core/src/rpc.rs", true)
+        },
+        whole("crates/lil-cli/src/user/backup.rs", true),
+        Source {
+            docs: true,
+            part: Some(("pub enum BackupCommand", "\n}")),
+            ..whole("crates/lil-cli/src/user/mod.rs", true)
+        },
+    ]);
     out
 }
 
-/// The string literals of `line`: double-quoted, and single-quoted too in QML and JS.
-fn literals(line: &str, rust: bool) -> Vec<String> {
-    let chars: Vec<char> = line.chars().collect();
+/// A piece of text read as words: its 1-based line and the text.
+struct Piece {
+    line: usize,
+    text: String,
+}
+
+/// The string literals of QML or JS `text`, double- or single-quoted, a line at a time; a line
+/// stops at `//`.
+fn script_pieces(text: &str) -> Vec<Piece> {
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '"' || (!rust && c == '\'') {
-            let mut text = String::new();
-            let mut j = i + 1;
-            while j < chars.len() && chars[j] != c {
-                if chars[j] == '\\' && j + 1 < chars.len() {
-                    j += 1;
-                }
-                text.push(chars[j]);
-                j += 1;
-            }
-            out.push(text);
-            i = j + 1;
-        } else if !rust && c == '/' && chars.get(i + 1) == Some(&'/') {
-            break;
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
-/// `text` with every `open … close` span taken out.
-fn without(text: &str, open: char, close: char) -> String {
-    let mut out = String::new();
-    let mut depth = 0;
-    for c in text.chars() {
-        if c == open {
-            depth += 1;
-        } else if c == close && depth > 0 {
-            depth -= 1;
-        } else if depth == 0 {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// The leading `<word>: ` of `text`, if it has one.
-fn label(text: &str) -> Option<&str> {
-    let (word, _) = text.split_once(": ")?;
-    (!word.is_empty()
-        && word
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c == '_' || c == '.'))
-    .then_some(word)
-}
-
-/// Whether `text` reads as words for you (module docs).
-fn is_words(text: &str) -> bool {
-    let t = text.trim();
-    if label(t).is_some() {
-        return true;
-    }
-    let mut chars = t.chars();
-    let starts = chars.next().is_some_and(|c| c.is_ascii_uppercase())
-        && chars
-            .next()
-            .is_some_and(|c| c.is_ascii_lowercase() || c == ' ' || c == '\'');
-    starts && t.contains(' ') && !SQL.iter().any(|k| t.starts_with(k))
-}
-
-/// The internal names `text` holds (module docs).
-fn internal_names(text: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    if let Some(word) = label(text.trim())
-        && (FIELDS.contains(&word) || word.contains('_') || word.contains('.'))
-    {
-        found.push(format!("{word}: "));
-    }
-    for raw in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')) {
-        let word = raw.trim_matches('.');
-        if word.is_empty() {
+    for (n, line) in text.lines().enumerate() {
+        if line.trim_start().starts_with("//") {
             continue;
         }
-        let lower_start = word.starts_with(|c: char| c.is_ascii_lowercase());
-        if lower_start && word.contains('_') {
-            found.push(word.to_string());
-        } else if let Some((left, right)) = word.rsplit_once('.') {
-            let file = EXTENSIONS.contains(&right);
-            if lower_start && left.len() >= 2 && !right.is_empty() && !file {
-                found.push(word.to_string());
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '"' || c == '\'' {
+                let mut s = String::new();
+                let mut j = i + 1;
+                while j < chars.len() && chars[j] != c {
+                    if chars[j] == '\\' && j + 1 < chars.len() {
+                        j += 1;
+                    }
+                    s.push(chars[j]);
+                    j += 1;
+                }
+                out.push(Piece {
+                    line: n + 1,
+                    text: s,
+                });
+                i = j + 1;
+            } else if c == '/' && chars.get(i + 1) == Some(&'/') {
+                break;
+            } else {
+                i += 1;
             }
-        } else if lower_start && word.chars().any(|c| c.is_ascii_uppercase()) {
-            found.push(word.to_string());
         }
     }
-    found
+    out
 }
 
-/// Every literal of the sources that reads as words and names something internal.
-fn offenders() -> Vec<String> {
-    let mut out = Vec::new();
-    for (path, rust) in sources() {
-        let text =
-            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let text = if rust {
-            let code = text.split("\n#[cfg(test)]").next().unwrap_or_default();
-            // A string continued with `\` at a line's end, joined as Rust reads it; the lines
-            // it took stay as empty lines, so the line numbers hold.
-            let mut joined = String::new();
-            let mut lines = code.split('\n');
-            while let Some(line) = lines.next() {
-                if let Some(head) = line.strip_suffix('\\') {
-                    joined.push_str(head);
-                    let mut taken = 0;
-                    for next in lines.by_ref() {
-                        taken += 1;
-                        let next = next.trim_start();
-                        if let Some(more) = next.strip_suffix('\\') {
-                            joined.push_str(more);
-                        } else {
-                            joined.push_str(next);
-                            break;
-                        }
-                    }
-                    joined.push('\n');
-                    joined.push_str(&"\n".repeat(taken));
+/// Rust `text` with each string continued by `\` at a line's end joined as Rust reads it; the
+/// lines it took stay as empty lines, so the line numbers hold.
+fn joined(text: &str) -> String {
+    let mut out = String::new();
+    let mut lines = text.split('\n');
+    while let Some(line) = lines.next() {
+        if let Some(head) = line.strip_suffix('\\') {
+            out.push_str(head);
+            let mut taken = 0;
+            for next in lines.by_ref() {
+                taken += 1;
+                let next = next.trim_start();
+                if let Some(more) = next.strip_suffix('\\') {
+                    out.push_str(more);
                 } else {
-                    joined.push_str(line);
-                    joined.push('\n');
+                    out.push_str(next);
+                    break;
                 }
             }
-            joined
+            out.push('\n');
+            out.push_str(&"\n".repeat(taken));
         } else {
-            text
-        };
-        let mut in_log = false;
-        for (n, line) in text.lines().enumerate() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("//") {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The string literals of Rust `text` outside comments and log calls, and, with `docs`, each
+/// run of `///` doc lines as one piece. A log call is skipped from `tracing::` to the
+/// parenthesis that closes the one it opens.
+fn rust_pieces(text: &str, docs: bool) -> Vec<Piece> {
+    let c: Vec<char> = text.chars().collect();
+    let at = |i: usize, s: &str| {
+        s.chars()
+            .enumerate()
+            .all(|(k, ch)| c.get(i + k) == Some(&ch))
+    };
+    let ident = |i: usize| i > 0 && (c[i - 1].is_ascii_alphanumeric() || c[i - 1] == '_');
+    let mut out = Vec::new();
+    let mut line = 1;
+    let mut i = 0;
+    // A log call: `pending` from `tracing::` to its `(`, then the depth of its parentheses.
+    let mut pending = false;
+    let mut depth: Option<usize> = None;
+    let mut doc: Option<Piece> = None;
+    while i < c.len() {
+        let ch = c[i];
+        if ch == '\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let is_doc = at(i, "///") && !at(i, "////");
+        if !is_doc && let Some(piece) = doc.take() {
+            out.push(piece);
+        }
+        if at(i, "//") {
+            let start = i;
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+            if is_doc && docs {
+                let text: String = c[start + 3..i].iter().collect();
+                let piece = doc.get_or_insert(Piece {
+                    line,
+                    text: String::new(),
+                });
+                if !piece.text.is_empty() {
+                    piece.text.push(' ');
+                }
+                piece.text.push_str(text.trim());
+            }
+            continue;
+        }
+        if at(i, "/*") {
+            while i < c.len() && !at(i, "*/") {
+                if c[i] == '\n' {
+                    line += 1;
+                }
+                i += 1;
+            }
+            i += 2;
+            continue;
+        }
+        if !ident(i) && at(i, "tracing::") {
+            pending = true;
+            i += "tracing::".len();
+            continue;
+        }
+        let logged = pending || depth.is_some();
+        // A raw string: r"…", r#"…"#, br"…".
+        if !ident(i) && (at(i, "r\"") || at(i, "r#") || at(i, "br\"") || at(i, "br#")) {
+            let mut j = i + if ch == 'b' { 2 } else { 1 };
+            let mut hashes = 0;
+            while c.get(j) == Some(&'#') {
+                hashes += 1;
+                j += 1;
+            }
+            if c.get(j) == Some(&'"') {
+                let first = line;
+                let close = format!("\"{}", "#".repeat(hashes));
+                j += 1;
+                let mut s = String::new();
+                while j < c.len() && !at(j, &close) {
+                    if c[j] == '\n' {
+                        line += 1;
+                    }
+                    s.push(c[j]);
+                    j += 1;
+                }
+                if !logged {
+                    out.push(Piece {
+                        line: first,
+                        text: s,
+                    });
+                }
+                i = j + close.len();
                 continue;
             }
-            if rust && trimmed.contains("tracing::") {
-                in_log = true;
-            }
-            if !in_log {
-                for literal in literals(line, rust) {
-                    let mut words = without(&without(&literal, '{', '}'), '<', '>');
-                    for allowed in ALLOWED {
-                        words = words.replace(allowed, "");
-                    }
-                    if !is_words(&words) {
-                        continue;
-                    }
-                    let names = internal_names(&words);
-                    if !names.is_empty() {
-                        out.push(format!(
-                            "{}:{}: {literal:?} names {names:?}",
-                            path.strip_prefix(repo()).unwrap_or(&path).display(),
-                            n + 1
-                        ));
-                    }
+        }
+        if ch == '"' {
+            let first = line;
+            let mut s = String::new();
+            let mut j = i + 1;
+            while j < c.len() && c[j] != '"' {
+                if c[j] == '\\' && j + 1 < c.len() {
+                    j += 1;
                 }
+                if c[j] == '\n' {
+                    line += 1;
+                }
+                s.push(c[j]);
+                j += 1;
             }
-            if in_log && (trimmed.contains(");") || trimmed.ends_with(')')) {
-                in_log = false;
+            if !logged {
+                out.push(Piece {
+                    line: first,
+                    text: s,
+                });
+            }
+            i = j + 1;
+            continue;
+        }
+        if ch == '\'' {
+            // A char literal ('x', '\n', '\''), else a lifetime.
+            if c.get(i + 1) == Some(&'\\') {
+                let mut j = i + 3;
+                while j < c.len() && c[j] != '\'' {
+                    j += 1;
+                }
+                i = j + 1;
+            } else if c.get(i + 2) == Some(&'\'') {
+                i += 3;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '(' {
+            if pending {
+                pending = false;
+                depth = Some(1);
+            } else if let Some(d) = depth.as_mut() {
+                *d += 1;
+            }
+        } else if ch == ')'
+            && let Some(d) = depth.as_mut()
+        {
+            *d -= 1;
+            if *d == 0 {
+                depth = None;
+            }
+        } else if pending && (ch == ';' || ch == '{' || ch == ',') {
+            // `use tracing::…;`: a path that opens no call.
+            pending = false;
+        }
+        i += 1;
+    }
+    out.extend(doc);
+    out
+}
+
+/// The lines of `text` from the first holding `start` to the first after it holding `end`.
+fn part_lines(text: &str, start: &str, end: &str) -> (usize, usize) {
+    let from = text
+        .find(start)
+        .unwrap_or_else(|| panic!("no {start:?} in the file"));
+    let to = from
+        + text[from..]
+            .find(end)
+            .unwrap_or_else(|| panic!("no {end:?} after {start:?}"));
+    let line = |at: usize| text[..at].matches('\n').count() + 1;
+    (line(from), line(to + end.len()))
+}
+
+/// The pieces of one source that read as words.
+fn pieces(source: &Source) -> Vec<Piece> {
+    let path = repo().join(&source.path);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let text = text.replace("\r\n", "\n");
+    let all = if source.rust {
+        let code = text.split("\n#[cfg(test)]").next().unwrap_or_default();
+        rust_pieces(&joined(code), source.docs)
+    } else {
+        script_pieces(&text)
+    };
+    let range = source
+        .part
+        .map(|(start, end)| part_lines(&text, start, end));
+    all.into_iter()
+        .filter(|p| range.is_none_or(|(from, to)| (from..=to).contains(&p.line)))
+        .filter(|p| is_words(&plain(&p.text)))
+        .collect()
+}
+
+/// Every piece of the sources that reads as words and names something internal.
+fn offenders() -> Vec<String> {
+    let mut out = Vec::new();
+    for source in sources() {
+        for piece in pieces(&source) {
+            if EXCEPTIONS.iter().any(|(text, _)| *text == piece.text) {
+                continue;
+            }
+            let names = names_in(&piece.text);
+            if !names.is_empty() {
+                out.push(format!(
+                    "{}:{}: {:?} names {names:?}",
+                    source.path, piece.line, piece.text
+                ));
             }
         }
     }
@@ -276,7 +495,20 @@ fn the_backups_words_name_no_internal_id_field_or_code() {
     );
 }
 
-/// The scan itself finds each kind of name, and leaves placeholders, commands and file names.
+/// Each exception is still a literal of a source read, so the list never outlives its words.
+#[test] // spec: OPS-103
+fn each_exception_is_still_in_the_sources() {
+    let all: Vec<String> = sources()
+        .iter()
+        .flat_map(|s| pieces(s).into_iter().map(|p| p.text))
+        .collect();
+    for (text, _) in EXCEPTIONS {
+        assert!(all.iter().any(|t| t == text), "{text:?} is no longer read");
+    }
+}
+
+/// The scan itself finds each kind of name in a literal however it starts, and in a line after
+/// a one-line log call; and leaves placeholders, commands, file names and SQL alone.
 #[test] // spec: OPS-103
 fn the_scan_finds_each_kind_of_internal_name() {
     for (words, name) in [
@@ -294,28 +526,42 @@ fn the_scan_finds_each_kind_of_internal_name() {
             "destination: no backup destination has this id.",
             "destination: ",
         ),
+        ("{x} isn't a restores_to", "restores_to"),
+        (
+            "LILITH can't read state.db's integrity_cycles",
+            "integrity_cycles",
+        ),
+        ("a backup_id that names no backup", "backup_id"),
     ] {
-        assert!(is_words(words), "{words}");
-        assert!(
-            internal_names(words).iter().any(|n| n == name),
-            "{words}: {:?}",
-            internal_names(words)
-        );
+        assert!(is_words(&plain(words)), "{words}");
+        let found = names_in(words);
+        assert!(found.iter().any(|n| n == name), "{words}: {found:?}");
     }
-    let plain = without(
-        "Run lil backup reconnect, then open <folder>\\LILITH-Backups in suite.toml.",
-        '<',
-        '>',
-    )
-    .replace("lil backup reconnect", "")
-    .replace("LILITH-Backups", "");
-    assert!(
-        internal_names(&plain).is_empty(),
-        "{:?}",
-        internal_names(&plain)
-    );
+    let words = "Run lil backup reconnect, then open <folder>\\LILITH-Backups in suite.toml.";
+    assert!(names_in(words).is_empty(), "{:?}", names_in(words));
     assert!(!is_words("backup.status"));
     assert!(!is_words(
         "SELECT path FROM integrity_findings WHERE scope = ?1"
     ));
+    assert!(!is_words(" AND scope = ?1 ORDER BY path"));
+    assert!(internal_names(&without("<a_b> c", '<', '>')).is_empty());
+
+    let read = |code: &str, docs: bool| -> Vec<String> {
+        rust_pieces(code, docs)
+            .into_iter()
+            .map(|p| p.text)
+            .collect()
+    };
+    // A one-line log arm, then a refusal: the refusal is still read.
+    let code = "match x {\n    0 => tracing::info!(\"a (b\"),\n    _ => {}\n}\nlet e = \"destination: no id.\";\n";
+    assert_eq!(read(code, false), vec!["destination: no id.".to_string()]);
+    // A log call over several lines is skipped whole, and what follows it is read.
+    let code = "tracing::warn!(\n    why = \"x_y z\",\n    \"a b_c\"\n);\nlet e = \"c d_e\";\n";
+    assert_eq!(read(code, false), vec!["c d_e".to_string()]);
+    // Doc comments, when read, are one piece per run of lines.
+    let code = "/// Print the backup.status answer\n/// as JSON.\n#[arg(long)]\njson: bool,\n";
+    assert_eq!(
+        read(code, true),
+        vec!["Print the backup.status answer as JSON.".to_string()]
+    );
 }

@@ -27,7 +27,7 @@ const BLUE: &str = "dst_bbbb0002";
 const RED: &str = "dst_aaaa0001";
 
 const NO_DESTINATION: &str = "There is no backup drive yet. Add one in the Backups panel.";
-const UNKNOWN_ID: &str = "That backup drive isn't set up here any more.";
+const UNKNOWN_ID: &str = "No backup drive here has that id.";
 
 /// The phases' words (Appendix L "Words").
 const PHASES: [&str; 5] = [
@@ -707,4 +707,146 @@ fn reconnect_adds_a_drive_from_the_recovery_sheet() {
          again.",
         "{again:?}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The words lil prints for the backups name nothing internal (OPS-103)
+// ---------------------------------------------------------------------------------------------
+
+/// Each of `text`'s lines names nothing internal (OPS-103).
+fn owner_words_in(what: &str, text: &str) {
+    for line in text.lines() {
+        lil_testkit::owner_words::assert_owner_words(what, line);
+    }
+}
+
+/// Each refusal `lil backup reconnect` prints, and the prompts it prints, name nothing
+/// internal: no terminal, a password without a recovery sheet's shape, a wrong password, and no
+/// backups on any connected drive.
+#[test] // spec: OPS-103
+fn reconnects_refusals_name_nothing_internal() {
+    let env = TestEnv::new();
+    let ws = env.make_workspace("w");
+    env.register_workspace(&ws, true);
+    let root = env.root().join("drives").join("GREEN");
+    write_file(
+        &root
+            .join("LILITH-Backups")
+            .join("5f1e00cc")
+            .join(".lilith-destination.json"),
+        json!({"id": "dst_9999eeee", "repo_id": "5f1e00cc", "created": "2026-12-01T10:00:00Z"})
+            .to_string()
+            .as_bytes(),
+    );
+    let (volumes, script_file, log) = (
+        env.root().join("volumes.json"),
+        env.root().join("restic-script.json"),
+        env.root().join("restic-calls.jsonl"),
+    );
+    write_file(
+        &volumes,
+        json!([volume(1, "GREEN", &root)]).to_string().as_bytes(),
+    );
+    write_file(
+        &script_file,
+        script(&[row(&["snapshots"], &[], 12)])
+            .to_string()
+            .as_bytes(),
+    );
+    let _core = CoreFixture::start_with_env(
+        &env,
+        &[
+            ("LIL_TEST_FAKE_VOLUMES", &volumes.display().to_string()),
+            ("LIL_TEST_RESTIC_SCRIPT", &script_file.display().to_string()),
+            ("LIL_TEST_RESTIC_LOG", &log.display().to_string()),
+        ],
+    );
+    let sheet = "abcd efgh ijkl mnop qrst uvwx yz23 4567 abcd efgh ijkl mnop qrst\n";
+    for (args, typed, last) in [
+        (
+            &["--non-interactive", "backup", "reconnect"][..],
+            sheet,
+            "lil backup reconnect asks for your recovery sheet's password, so it needs a \
+             terminal.",
+        ),
+        (
+            &["backup", "reconnect"][..],
+            "abcd efgh\n",
+            "That isn't a recovery sheet's password, which has 52 letters and digits in groups \
+             of four. Nothing was changed.",
+        ),
+        (
+            &["backup", "reconnect"][..],
+            sheet,
+            "That password doesn't open these backups. Nothing was changed.",
+        ),
+    ] {
+        let out = env.lil_with_stdin(args, typed);
+        assert_ne!(out.code, 0, "{out:?}");
+        assert!(out.stderr.trim_end().ends_with(last), "{out:?}");
+        owner_words_in("lil backup reconnect", &out.stdout);
+        owner_words_in("lil backup reconnect", &out.stderr);
+    }
+    write_file(&volumes, b"[]");
+    let out = env.lil_with_stdin(&["backup", "reconnect"], sheet);
+    assert_eq!(out.code, 1, "{out:?}");
+    assert_eq!(
+        out.stderr.trim_end(),
+        "No LILITH backups were found on a connected drive. Connect the backup drive, then try \
+         again.",
+        "{out:?}"
+    );
+    owner_words_in("lil backup reconnect", &out.stderr);
+}
+
+/// `lil doctor`'s backup lines name nothing internal in each state a test core reaches: a
+/// drive whose backups open, its password not opening them, its backups unreadable, and the
+/// drive not connected; with the backup tool's line and the newest backup's.
+#[test] // spec: OPS-103
+fn lil_doctors_backup_lines_name_nothing_internal() {
+    let drives = Drives::new(&["BLUE"], &[]);
+    let failing = {
+        let mut r = row(&["snapshots"], &[], 1);
+        r["stderr"] = json!(["Fatal: it broke"]);
+        r
+    };
+    let mut seen = Vec::new();
+    for (front, plugged, want) in [
+        (
+            vec![],
+            true,
+            "backup drive BLUE: connected, and its backups open",
+        ),
+        (
+            vec![row(&["snapshots"], &[], 12)],
+            true,
+            "backup drive BLUE: the password on this PC doesn't open its backups; run lil \
+             backup reconnect",
+        ),
+        (
+            vec![failing],
+            true,
+            "backup drive BLUE: its backups can't be read: ",
+        ),
+        (vec![], false, "backup drive BLUE: not connected"),
+    ] {
+        drives.script(&front);
+        if !plugged {
+            drives.unplug_all();
+        }
+        let out = drives.env.lil(&["--non-interactive", "doctor"]);
+        let lines: Vec<&str> = out
+            .stdout
+            .lines()
+            .chain(out.stderr.lines())
+            .filter(|l| l.contains("backup"))
+            .collect();
+        assert!(lines.iter().any(|l| l.contains(want)), "{want}: {out:?}");
+        for line in lines {
+            lil_testkit::owner_words::assert_owner_words("lil doctor", line);
+            seen.push(line.to_string());
+        }
+    }
+    assert!(seen.iter().any(|l| l.contains("backup tool: ")), "{seen:?}");
+    assert!(seen.iter().any(|l| l.contains("last backup: ")), "{seen:?}");
 }

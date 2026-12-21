@@ -4,7 +4,8 @@
 //! with the watcher fence ([`RawPipe`]), the fake clock and ids for in-process tests
 //! ([`FakeClock`], [`SeqIds`]), fixture workspaces and isolated git ([`workspace`],
 //! [`gitops`]), open-handle holders ([`HandleHolder`]), fail points ([`failpoints`]), the
-//! owner's test parameters ([`params`]) and UTC date helpers ([`utc`]); and the plan-3 fakes
+//! owner's test parameters ([`params`]), UTC date helpers ([`utc`]) and the owner-words check
+//! ([`owner_words`]); and the plan-3 fakes
 //! (QA-066): an in-process ComfyUI ([`FakeComfy`], also served by `lil-fake-comfyui`) and the
 //! ComfyUI shape fixtures it is checked against ([`comfy_shapes`]), fake
 //! hardware ([`FakeHwScript`]), the `ui:test` app ([`TestApp`]), stdio servers under the fake
@@ -24,6 +25,7 @@ pub mod files;
 pub mod gitops;
 pub mod handles;
 pub mod ids;
+pub mod owner_words;
 pub mod params;
 pub mod png;
 pub mod ports;

@@ -22,6 +22,7 @@ use lil_core::tools::integrity_tools::{CHECKING, STOPPED_FOR_BACKUP, WAITING};
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
 use lil_platform::process::{ProcessInfo, ProcessInspector, SystemInspector};
 use lil_testkit::files::write_file;
+use lil_testkit::owner_words::assert_owner_words;
 use lil_testkit::{FakeClock, RawPipe, TestEnv};
 use serde_json::{Value, json};
 
@@ -399,6 +400,7 @@ fn nothing_runs_during_a_backup() {
     let result = &job["result"]["structured"];
     assert_eq!(result["cycle_done"], false, "{job}");
     assert_eq!(result["line"], STOPPED_FOR_BACKUP, "{job}");
+    assert_owner_words("the give-way line", result["line"].as_str().unwrap());
     assert_eq!(fx.passes(), 0, "the job read during a backup");
     // Once the lock is free, the idle pass checks everything.
     drop(guard);
@@ -546,6 +548,7 @@ fn a_second_run_waits_for_the_first_and_says_so() {
     loop {
         let waited = pipe.tool_ok("job.wait", json!({"job_id": second, "timeout_s": 1}), None);
         if waited["job"]["phase"] == WAITING {
+            assert_owner_words("the queued line", WAITING);
             break;
         }
         assert!(
@@ -562,5 +565,6 @@ fn a_second_run_waits_for_the_first_and_says_so() {
     let job = wait_job(&mut pipe, &second);
     assert_eq!(job["status"], "succeeded", "{job}");
     assert_eq!(job["phase"], CHECKING, "{job}");
+    assert_owner_words("the checking line", job["phase"].as_str().unwrap());
     assert_eq!(fx.passes(), SEALED * 2, "each run read every file once");
 }
