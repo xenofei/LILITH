@@ -40,7 +40,11 @@
 //!   `an_add_being_undone_is_never_replayed_and_its_drive_waits`. A retry with its key of an add
 //!   whose answer isn't settled yet (`backup.busy`), and of an undone add whose key couldn't be
 //!   released (`state.unavailable`): `a_retry_while_an_adds_answer_is_unsettled_is_refused` and
-//!   `an_undone_adds_key_that_cant_be_released_stays_refused`.
+//!   `an_undone_adds_key_that_cant_be_released_stays_refused`. A retry with its key of an add
+//!   in a workspace whose open couldn't release that key (`state.unavailable`), and of any
+//!   stored add in a workspace opened while the new drives' marks couldn't be read
+//!   (`state.unavailable`): `a_pending_key_that_cant_be_released_is_refused_till_a_retry_releases_it`
+//!   and `while_the_marks_are_unreadable_an_adds_replay_is_refused`.
 //! - **Restoring from a backup whose record of where its local data goes is damaged**: an item
 //!   naming a folder LILITH doesn't know, one naming no folder, a path that leads out of its
 //!   folder, a copy with no checksum, an item that doesn't say clearly where its copy is, and a

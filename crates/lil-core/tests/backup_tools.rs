@@ -4940,6 +4940,131 @@ fn a_pending_key_is_released_by_its_workspaces_open_before_it_serves() {
     fx.stop();
 }
 
+/// C-R125: a read-write open whose release of a pending key fails (the fail point
+/// `backup.key_release`) opens as usual: the workspace stays writable for other calls, a retry
+/// with that key is refused in the words for an undone add's key that can't be released, and
+/// the retry every `Setup::left_retry` releases it, so the same key then runs as a new call.
+#[test] // spec: OPS-050
+fn a_pending_key_that_cant_be_released_is_refused_till_a_retry_releases_it() {
+    let mut fx = Fx::new();
+    let (id, key) = leave_unseen(&mut fx);
+    let fails = Arc::new(AtomicBool::new(true));
+    {
+        let fails = fails.clone();
+        fx.fp.on(
+            "backup.key_release",
+            Box::new(move || {
+                if fails.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test fails the release"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    fx.left_retry = Some(Duration::from_millis(300));
+    fx.start();
+    let mut cli = fx.cli();
+    let wrote = cli.tool("test.write", json!({"label": "w"}), Some(&next_key()));
+    assert_eq!(
+        wrote["status"], "ok",
+        "the workspace stays writable: {wrote}"
+    );
+    wait_until("its drive is done with", || {
+        unseen_removed(&fx.env) == [(id.clone(), true)]
+    });
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let retry = cli.tool("backup.destination_add", args.clone(), Some(&key));
+    assert_eq!(retry["error"]["code"], "state.unavailable", "{retry}");
+    let message = retry["error"]["message"].as_str().unwrap();
+    assert_eq!(
+        message,
+        "Nothing was added. Add BLUE as a backup drive again."
+    );
+    assert_owner_words(
+        "the retry of a key its workspace's open couldn't release",
+        message,
+    );
+    assert_eq!(key_rows(&fx.env, &key), 1);
+    fails.store(false, Ordering::SeqCst);
+    wait_unmarked(&fx.env);
+    assert_eq!(key_rows(&fx.env, &key), 0);
+    // An app to ask, so the new call stops at its confirmation.
+    let app = fx.app();
+    let again = cli.tool("backup.destination_add", args, Some(&key));
+    assert_eq!(
+        again["status"], "pending_confirmation",
+        "a new call: {again}"
+    );
+    drop(cli);
+    drop(app);
+    fx.stop();
+}
+
+/// C-R125: a read-write open that can't read the new drives' marks at all (the fail point
+/// `backup.unseen_read`) opens as usual: a write goes through and another tool's retry is
+/// replayed as usual, but a retry of a stored `backup.destination_add` is refused in its own
+/// words. Once the marks can be read, the retry every `Setup::left_retry` releases the key and
+/// lifts the refusal: the same key then runs as a new call.
+#[test] // spec: OPS-050
+fn while_the_marks_are_unreadable_an_adds_replay_is_refused() {
+    let mut fx = Fx::new();
+    let (_, key) = leave_unseen(&mut fx);
+    let fails = Arc::new(AtomicBool::new(true));
+    {
+        let fails = fails.clone();
+        fx.fp.on(
+            "backup.unseen_read",
+            Box::new(move || {
+                if fails.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test fails the read"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    fx.left_retry = Some(Duration::from_millis(300));
+    fx.start();
+    let mut cli = fx.cli();
+    let write_key = next_key();
+    let wrote = cli.tool("test.write", json!({"label": "w"}), Some(&write_key));
+    assert_eq!(
+        wrote["status"], "ok",
+        "the workspace stays writable: {wrote}"
+    );
+    let again = cli.tool("test.write", json!({"label": "w"}), Some(&write_key));
+    assert_eq!(again, wrote, "another tool's retry is replayed");
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let retry = cli.tool("backup.destination_add", args.clone(), Some(&key));
+    assert_eq!(retry["error"]["code"], "state.unavailable", "{retry}");
+    let message = retry["error"]["message"].as_str().unwrap();
+    assert_eq!(
+        message,
+        "LILITH can't tell yet whether that backup drive was added. Check the Backups panel \
+         before you add it again."
+    );
+    assert_owner_words(
+        "the retry of an add while the marks are unreadable",
+        message,
+    );
+    assert_eq!(key_rows(&fx.env, &key), 1);
+    fails.store(false, Ordering::SeqCst);
+    wait_until("the retry releases the key", || {
+        key_rows(&fx.env, &key) == 0
+    });
+    // A new call: this start couldn't read the marks, so its add is refused at its ask.
+    let again = cli.tool("backup.destination_add", args, Some(&key));
+    assert_eq!(
+        again["error"]["message"],
+        "LILITH couldn't read which backup drives it is still checking. Start LILITH again \
+         before adding a drive.",
+        "{again}"
+    );
+    drop(cli);
+    fx.stop();
+}
+
 /// C-R123: a key left pending (its add undone in `w` while `w2` is the default) stays pending
 /// across a restart with `w2` still the default: the next start neither drops the mark nor
 /// touches `w`'s `state.db`. Made the default again, `w`'s open by a call releases it, and that

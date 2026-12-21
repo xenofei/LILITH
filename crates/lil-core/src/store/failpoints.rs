@@ -113,11 +113,13 @@ pub const NAMES: &[&str] = &[
     // Plan 6c: an error makes `backup.destination_remove`'s flag on a new drive's mark fail
     // (as a database that can't be written would): nothing is removed.
     "backup.unseen_flag",
-    // Plan 6c: an error makes the start's release of an unseen add's idempotency key fail (as
-    // a workspace whose locks are held elsewhere would): the drive is left for the next start.
+    // Plan 6c: an error makes the release of an unseen add's idempotency key fail (as a
+    // database that can't be written would): at the start or a retry, its drive is held; in a
+    // workspace's open, or its retry, the key is refused till it is released.
     "backup.key_release",
     // Plan 6c: an error makes the new backup drives' marks unreadable (as a database that
-    // can't be read would), at the core's start and at `backup.destination_remove`'s read.
+    // can't be read would), at the core's start, at `backup.destination_remove`'s read, and as
+    // a workspace opens (or its retry), where every stored add's replay is then refused.
     "backup.unseen_read",
     // Plan 6c: at the core's start, before its pass over the new backup drives a stopped core
     // left marked: the pass waits while it errs, a minute at most.
