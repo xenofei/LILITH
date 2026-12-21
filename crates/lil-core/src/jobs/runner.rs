@@ -3725,10 +3725,9 @@ impl Jobs {
         }
         let origin = row.origin.ok_or_else(|| {
             not_retryable(if row.kind == RESTORE_KIND {
-                format!(
-                    "Job {id} is a restore, and LILITH keeps no copy of what it restores or \
-                     where; start the restore again."
-                )
+                "That job is a restore, and LILITH keeps no copy of what it restores or where; \
+                 start the restore again."
+                    .to_string()
             } else {
                 format!(
                     "Job {id} was not started by a tool call, so there is nothing to run again."

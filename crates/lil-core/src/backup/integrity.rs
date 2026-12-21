@@ -1141,7 +1141,7 @@ fn walk(
             return w;
         }
         let seen = match quick_check(&db.file, fp, stop) {
-            DbCheck::Stopped => {
+            DbCheck::Stopped { .. } => {
                 w.stopped = true;
                 return w;
             }
@@ -1367,12 +1367,17 @@ enum DbCheck {
     Failed,
     /// It couldn't be opened or read (busy, missing): not checked.
     Unread,
-    /// `stop` interrupted it.
-    Stopped,
+    /// `stop` turned true while it ran; `interrupted` when the query ended with SQLite's
+    /// interrupted result, not by finishing first.
+    Stopped {
+        interrupted: bool,
+    },
 }
 
 /// `PRAGMA quick_check` on `file` through a read-only connection of its own, interrupted once
-/// `stop` says so.
+/// `stop` says so. The watcher starts before the query, and once `stop` is true it interrupts
+/// again and again until the query ends: SQLite forgets an interrupt that comes before a
+/// statement starts.
 fn quick_check(file: &Path, fp: &FailPoints, stop: &(dyn Fn() -> bool + Send + Sync)) -> DbCheck {
     use rusqlite::OpenFlags;
     if !file.is_file() {
@@ -1396,17 +1401,21 @@ fn quick_check(file: &Path, fp: &FailPoints, stop: &(dyn Fn() -> bool + Send + S
     let interrupt = conn.get_interrupt_handle();
     let finished = std::sync::atomic::AtomicBool::new(false);
     let stopped = std::sync::atomic::AtomicBool::new(false);
+    let watching = std::sync::Barrier::new(2);
     let result = std::thread::scope(|s| {
         s.spawn(|| {
+            watching.wait();
             while !finished.load(Ordering::SeqCst) {
-                if stop() {
+                if stopped.load(Ordering::SeqCst) || stop() {
                     stopped.store(true, Ordering::SeqCst);
                     interrupt.interrupt();
-                    return;
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                std::thread::sleep(Duration::from_millis(10));
             }
         });
+        watching.wait();
         let result = conn.prepare("PRAGMA quick_check").and_then(|mut stmt| {
             stmt.query_map([], |r| r.get::<_, String>(0))
                 .and_then(|rows| rows.collect::<rusqlite::Result<Vec<String>>>())
@@ -1415,7 +1424,11 @@ fn quick_check(file: &Path, fp: &FailPoints, stop: &(dyn Fn() -> bool + Send + S
         result
     });
     if stopped.load(Ordering::SeqCst) {
-        return DbCheck::Stopped;
+        let interrupted = matches!(
+            &result,
+            Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
+        );
+        return DbCheck::Stopped { interrupted };
     }
     match result {
         Ok(rows) if rows.len() == 1 && rows[0] == "ok" => DbCheck::Ok,
@@ -2368,35 +2381,26 @@ mod tests {
         fx.states.close();
     }
 
-    /// A `stop` that turns true while `quick_check` runs interrupts it: the check says so, and
-    /// ends long before a whole one would.
+    /// A `stop` that is true while `quick_check` runs interrupts it: the query ends with
+    /// SQLite's interrupted result, not by finishing, and the check says it was stopped.
     #[test] // spec: OPS-109
     fn a_stop_during_quick_check_interrupts_it() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("big.db");
+        let file = dir.path().join("small.db");
         rusqlite::Connection::open(&file)
             .unwrap()
             .execute_batch(
-                "CREATE TABLE t (a INTEGER, b BLOB, c TEXT);
-                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600000)
-                 INSERT INTO t SELECT i, randomblob(64), hex(randomblob(16)) FROM n;
-                 CREATE INDEX t_b ON t (b);
-                 CREATE INDEX t_c ON t (c);
-                 CREATE INDEX t_ac ON t (a, c);",
+                "CREATE TABLE t (a INTEGER, b BLOB);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+                 INSERT INTO t SELECT i, randomblob(32) FROM n;
+                 CREATE INDEX t_b ON t (b);",
             )
             .unwrap();
         let fp = FailPoints::none();
-        let started = std::time::Instant::now();
         assert_eq!(quick_check(&file, &fp, &|| false), DbCheck::Ok);
-        let whole = started.elapsed();
-        // It turns true a tenth of the way into the check, never at its start.
-        let started = std::time::Instant::now();
-        let stop = move || started.elapsed() >= whole / 10;
-        assert_eq!(quick_check(&file, &fp, &stop), DbCheck::Stopped);
-        let stopped = started.elapsed();
-        assert!(
-            stopped < whole / 2,
-            "stopped after {stopped:?}; a whole check took {whole:?}"
+        assert_eq!(
+            quick_check(&file, &fp, &|| true),
+            DbCheck::Stopped { interrupted: true }
         );
     }
 

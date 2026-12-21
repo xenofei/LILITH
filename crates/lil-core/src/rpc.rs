@@ -1140,7 +1140,7 @@ impl RpcRouter {
         if !is_destination_id(&p.destination) {
             let error = ErrorBody::new(
                 &codes::PARAMS_INVALID,
-                "destination: a destination id is dst_ and 8 lowercase hex characters.",
+                "That isn't a backup drive's id.",
                 trace_id,
             );
             return outcome::<BackupPasswordResult>(id, Outcome::Error { error });

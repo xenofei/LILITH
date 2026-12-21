@@ -431,7 +431,7 @@ async fn run(ctx: &RunCtx, destination: &str, tag: &str) -> Result<RunResult, Ca
             return Ok(refused(
                 destination,
                 &codes::PARAMS_INVALID,
-                "That backup drive isn't set up here any more.",
+                records::NO_SUCH_DRIVE,
             ));
         }
         Err(e) => {

@@ -368,7 +368,7 @@ fn add_call(ctx: &CallCtx) -> Result<CallKey, ErrorBody> {
         Some(key) if !key.is_empty() => Ok((ctx.session.idem_scope(), key.clone())),
         _ => Err(ErrorBody::new(
             &codes::IDEMPOTENCY_KEY_REQUIRED,
-            "backup.destination_add changes things, so the call needs an idempotency key.",
+            "Adding a backup drive changes things, so the call needs an idempotency key.",
             &ctx.trace_id,
         )),
     }
@@ -1096,10 +1096,7 @@ impl Backups {
             .into_iter()
             .find(|r| r.id == args.destination)
         else {
-            return Err(invalid(
-                "That backup drive isn't set up here any more.",
-                trace_id,
-            ));
+            return Err(invalid(records::NO_SUCH_DRIVE, trace_id));
         };
         // A run holds the lock through its retention, prune and check, whose restic lock a list
         // would meet (exit code 11), unlock and meet again: it waits for the run instead.
@@ -1312,10 +1309,7 @@ impl Backups {
         let destinations: Vec<String> = match args.destination {
             Some(d) if records.iter().any(|r| r.id == d) => vec![d],
             Some(_) => {
-                return Err(invalid(
-                    "That backup drive isn't set up here any more.",
-                    trace,
-                ));
+                return Err(invalid(records::NO_SUCH_DRIVE, trace));
             }
             None => records.iter().map(|r| r.id.clone()).collect(),
         };
@@ -2895,7 +2889,7 @@ impl Backups {
             .into_iter()
             .map(|(r, _)| r)
             .find(|r| r.id == id)
-            .ok_or_else(|| invalid("That backup drive isn't set up here any more.", trace_id))
+            .ok_or_else(|| invalid(records::NO_SUCH_DRIVE, trace_id))
     }
 
     async fn remove(
@@ -3105,10 +3099,7 @@ impl Backups {
             .into_iter()
             .find(|r| r.id == args.destination)
         else {
-            return Err(invalid(
-                "That backup drive isn't set up here any more.",
-                trace,
-            ));
+            return Err(invalid(records::NO_SUCH_DRIVE, trace));
         };
         let to = PathBuf::from(&args.to);
         {

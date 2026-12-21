@@ -28,6 +28,7 @@ use lil_platform::fs::SyncProvider;
 use lil_platform::process::{ProcessInfo, ProcessInspector, SystemInspector};
 use lil_platform::volume::Volume;
 use lil_testkit::files::write_file;
+use lil_testkit::owner_words::assert_owner_words;
 use lil_testkit::{RawPipe, SeqIds, TestApp, TestEnv, ensure_built};
 use serde_json::{Value, json};
 
@@ -166,11 +167,18 @@ impl Fx {
     /// The fixture workspace `ws-w`, registered and the default, and a core whose restic is the
     /// stand-in.
     fn stand_in() -> Fx {
+        let exe = ensure_built().test_restic.clone();
+        let pin = lil_core::backup::pin::Pin::for_tests_of_file(&exe);
+        Fx::stand_in_at(exe, pin)
+    }
+
+    /// [`Fx::stand_in`] with restic at `exe` and pinned to `pin`.
+    fn stand_in_at(exe: PathBuf, pin: lil_core::backup::pin::Pin) -> Fx {
         let env = TestEnv::new();
         let mut fx = Fx::with(env, |env, knobs| Setup {
             facts: knobs.facts(),
-            restic_exe: ensure_built().test_restic.clone(),
-            restic_pin: lil_core::backup::pin::Pin::for_tests_of_file(&ensure_built().test_restic),
+            restic_exe: exe,
+            restic_pin: pin,
             lil_exe: env.root().join("bin").join("lil.exe"),
             restic_env: SecretEnv::none()
                 .with(
@@ -350,13 +358,16 @@ fn in_backup(path: &Path) -> String {
     format!("/{drive}/{}", rest.replace('\\', "/"))
 }
 
-/// The error `(code, message)` of a tool's outcome.
+/// The error `(code, message)` of a tool's outcome; its message names nothing internal
+/// (OPS-103).
 fn refusal(out: &Value) -> (String, String) {
     assert_eq!(out["status"], "error", "{out}");
-    (
+    let (code, message) = (
         out["error"]["code"].as_str().unwrap().to_string(),
         out["error"]["message"].as_str().unwrap().to_string(),
-    )
+    );
+    assert_owner_words(&code, &message);
+    (code, message)
 }
 
 /// Waits for `job` from `pipe`, up to `within_s` seconds (a failure deadline): its summary.
@@ -368,6 +379,15 @@ fn wait_job(pipe: &mut RawPipe, job: &str, within_s: u64) -> Value {
         assert_eq!(waited["status"], "ok", "{waited}");
         let job = waited["structured"]["job"].clone();
         if ["succeeded", "failed", "cancelled"].contains(&job["status"].as_str().unwrap()) {
+            // A job's error and line name nothing internal (OPS-103).
+            for words in [
+                &job["error"]["message"],
+                &job["result"]["structured"]["line"],
+            ] {
+                if let Some(words) = words.as_str() {
+                    assert_owner_words("a job's words", words);
+                }
+            }
             return job;
         }
         assert!(
@@ -1101,6 +1121,280 @@ fn a_restore_and_a_backup_exclude_each_other_in_their_own_words() {
     );
 }
 
+/// Every `params.invalid` refusal of the backup and restore tools, an unknown destination id and
+/// a drive that holds a destination already, each given back through the real tool calls, in
+/// words that name nothing internal (OPS-103; lil-cli's `tests/owner_words.rs` lists every path
+/// checked at run time).
+#[test] // spec: OPS-103, OPS-075, OPS-078
+fn each_refusal_of_the_backup_tools_names_nothing_internal() {
+    use lil_core::backup::records::NO_SUCH_DRIVE;
+    let fx = Fx::stand_in();
+    let node = format!("{}/notes.md", in_backup(&fx.ws));
+    fx.script(&backup_rows(&fx, &map_of(&fx, json!([])), &[node]));
+    let mut app = fx.app();
+    let dst = add_drive(&mut app);
+    let mut cli = fx.cli_in(&fx.ws);
+    let new = fx.env.root().join("restored");
+    let a_file = fx.env.root().join("a-file.txt");
+    write_file(&a_file, b"x");
+    let invalid = |out: &Value, message: &str| {
+        assert_eq!(
+            refusal(out),
+            ("params.invalid".to_string(), message.to_string())
+        );
+    };
+
+    // backup.restore's own refusals of what it restores and where to.
+    for (what, to, message) in [
+        (
+            json!({"kind": "project", "ref": "a/b"}),
+            new.clone(),
+            "That project name isn't a valid one.",
+        ),
+        (
+            json!({"kind": "project"}),
+            new.clone(),
+            "To restore a project, give its slug and no file path.",
+        ),
+        (
+            json!({"kind": "asset", "ref": "sketchbook"}),
+            new.clone(),
+            "Name an asset as <project slug>/<asset id>.",
+        ),
+        (
+            json!({"kind": "asset", "path": "notes.md"}),
+            new.clone(),
+            "To restore an asset, give <project slug>/<asset id> and no file path.",
+        ),
+        (
+            json!({"kind": "file", "path": "../notes.md"}),
+            new.clone(),
+            "Give the file's path relative to the workspace folder, such as \
+             projects/<slug>/notes.md.",
+        ),
+        (
+            json!({"kind": "file", "ref": "x", "path": "notes.md"}),
+            new.clone(),
+            "To restore a file, give its path alone.",
+        ),
+        (
+            json!({"kind": "workspace", "ref": "x"}),
+            new.clone(),
+            "To restore the whole workspace, give no project, asset or file.",
+        ),
+        (
+            json!({"kind": "notes"}),
+            new.clone(),
+            "Pick what to restore: the whole workspace, a project, an asset or a file.",
+        ),
+        (
+            json!({"kind": "workspace"}),
+            PathBuf::from("restored"),
+            "Give the full path of the folder to restore into.",
+        ),
+        (
+            json!({"kind": "workspace"}),
+            a_file.clone(),
+            "That is a file, not a folder. Pick an empty or new folder.",
+        ),
+    ] {
+        invalid(&restore(&mut cli, &dst, &SNAP[..8], what, &to), message);
+    }
+
+    // An id no destination here has, to each tool that takes one.
+    let whole = json!({"kind": "workspace"});
+    for out in [
+        cli.tool(
+            "backup.run",
+            json!({"destination": "dst_0000beef"}),
+            Some(&next_key()),
+        ),
+        cli.tool("backup.list", json!({"destination": "dst_0000beef"}), None),
+        cli.tool(
+            "backup.destination_remove",
+            json!({"id": "dst_0000beef"}),
+            Some(&next_key()),
+        ),
+        restore(&mut cli, "dst_0000beef", &SNAP[..8], whole, &new),
+    ] {
+        invalid(&out, NO_SUCH_DRIVE);
+    }
+
+    // backup.run's tag, and backup.destination_add's own refusals.
+    invalid(
+        &cli.tool("backup.run", json!({"tag": "pre-risky"}), Some(&next_key())),
+        "Only a manual backup can be started this way.",
+    );
+    let add = |app: &mut TestApp, args: Value| {
+        app.tool("backup.destination_add", args, Some(&next_key()))
+    };
+    invalid(
+        &add(&mut app, json!({"kind": "b2", "volume_guid": GUID})),
+        "Only a drive can be added as a backup destination.",
+    );
+    invalid(
+        &add(
+            &mut app,
+            json!({"kind": "drive", "volume_guid": GUID, "label": "a\u{7}b"}),
+        ),
+        "A drive's name has 1 to 64 characters, and no control characters.",
+    );
+    let away = add(
+        &mut app,
+        json!({"kind": "drive", "volume_guid": "{bbbbbbbb-0000-0000-0000-000000000002}"}),
+    );
+    assert_eq!(
+        refusal(&away).1,
+        "That drive isn't connected. Connect it, then try again."
+    );
+    invalid(
+        &add(&mut app, json!({"kind": "drive", "volume_guid": GUID})),
+        "That drive already holds a backup destination.",
+    );
+    assert!(
+        fx.calls().iter().all(|c| c[0] != "restore"),
+        "{:?}",
+        fx.calls()
+    );
+}
+
+/// A whole restore from a backup whose record of where its local data goes is damaged fails in
+/// plain words, one for each way the restore can meet it, and puts none of that data in place;
+/// a staged file that meets one already there fails in the overlay's words (OPS-075, OPS-103).
+/// The record's other reasons can't be met through a restore: a known folder is always the
+/// side folder's, and a staged copy that doesn't match or can't be read is listed instead.
+#[test] // spec: OPS-075, OPS-103
+fn a_damaged_record_of_where_local_data_goes_fails_in_plain_words() {
+    let fx = Fx::stand_in();
+    let yaml = "x: 1\n";
+    let sha = lil_schema::sha256_hex(yaml.as_bytes());
+    let item = |restores_to: &str| {
+        json!({
+            "staged": "workspace/a.yaml",
+            "restores_to": restores_to,
+            "kind": "file",
+            "sha256": sha,
+        })
+    };
+    let damaged = "The backup's record of where LILITH's data goes is damaged, so none of it was \
+                   put in place: ";
+    let cases = [
+        (
+            item("<nowhere>/a.yaml"),
+            "store.path_invalid",
+            format!("{damaged}an item names a folder LILITH doesn't know"),
+        ),
+        (
+            item("workspace/a.yaml"),
+            "store.path_invalid",
+            format!("{damaged}an item doesn't say which folder it goes in"),
+        ),
+        (
+            item("<workspace>/../a.yaml"),
+            "store.path_invalid",
+            format!("{damaged}an item's path would lead out of its folder"),
+        ),
+        (
+            json!({
+                "staged": "workspace/a.yaml",
+                "restores_to": "<workspace>/a.yaml",
+                "kind": "file",
+                "sha256": null,
+            }),
+            "store.path_invalid",
+            format!("{damaged}an item of the workspace has no checksum to check its copy by"),
+        ),
+        (
+            json!({
+                "staged": "workspace/a.yaml",
+                "live": "<workspace>/a.yaml",
+                "restores_to": "<workspace>/a.yaml",
+                "kind": "file",
+                "sha256": sha,
+            }),
+            "store.path_invalid",
+            format!("{damaged}an item of the workspace doesn't say clearly where its copy is"),
+        ),
+        (
+            item("<workspace>/notes.md"),
+            "store.io",
+            "The restored local data couldn't be put in place: a file of the workspace couldn't \
+             be put in place (entity already exists)"
+                .to_string(),
+        ),
+    ];
+    let mut app = fx.app();
+    let dst = add_drive(&mut app);
+    let mut cli = fx.cli_in(&fx.ws);
+    let stage = in_backup(&fx.env.env.local_dir().join("backup-stage"));
+    for (i, (item, code, message)) in cases.into_iter().enumerate() {
+        let map = map_of(&fx, json!([item]));
+        let mut rows = vec![ls_row(&stage, &[])];
+        rows.extend(backup_rows(&fx, &map, &[]));
+        let restored = |from: &str, files: Value| {
+            let mut r = row(&["restore", &format!("{SNAP}:{from}")], &[]);
+            r["files"] = files;
+            r
+        };
+        rows.extend([
+            restored(&in_backup(&fx.ws), json!({"notes.md": "notes"})),
+            restored(
+                &in_backup(&fx.env.env.data_dir()),
+                json!({"suite.toml": "x = 1"}),
+            ),
+            restored(
+                &stage,
+                json!({"stage-map.json": map.to_string(), "workspace/a.yaml": yaml}),
+            ),
+        ]);
+        fx.script(&rows);
+        let to = fx.env.root().join(format!("restored-{i}"));
+        let job = start_restore(&mut cli, &dst, json!({"kind": "workspace"}), &to);
+        let job = wait_job(&mut cli, &job, 60);
+        assert_eq!(job["status"], "failed", "case {i}: {job}");
+        assert_eq!(job["error"]["code"], code, "case {i}: {job}");
+        assert_eq!(job["error"]["message"], message.as_str(), "case {i}: {job}");
+        assert!(
+            !to.join("workspace").join("a.yaml").exists(),
+            "case {i}: put in place"
+        );
+    }
+}
+
+/// An add whose restic.exe is missing, or doesn't match its pin, fails in the pin's words, and
+/// they name nothing internal (OPS-049, OPS-103).
+#[test] // spec: OPS-049, OPS-103
+fn an_add_the_pin_refuses_fails_in_its_words() {
+    use lil_core::backup::pin::{self, Pin};
+    let stand_in = ensure_built().test_restic.clone();
+    for (exe, pinned, why) in [
+        (None, Pin::compiled(), pin::MISSING),
+        (
+            Some(stand_in.clone()),
+            Pin::expecting(&"0".repeat(64)),
+            pin::MISMATCH,
+        ),
+    ] {
+        let missing = std::env::temp_dir().join("lil-no-tools").join("restic.exe");
+        let fx = Fx::stand_in_at(exe.unwrap_or(missing), pinned);
+        let mut app = fx.app();
+        let key = next_key();
+        let args = json!({"kind": "drive", "volume_guid": GUID});
+        let mut out = app.tool("backup.destination_add", args.clone(), Some(&key));
+        if out["status"] == "pending_confirmation" {
+            let id = out["confirmation_id"].as_str().unwrap().to_string();
+            app.call(
+                "app/confirmation.answer",
+                json!({"confirmation_id": id, "answer": "approve"}),
+            );
+            out = app.tool("backup.destination_add", args, Some(&key));
+        }
+        let (code, message) = refusal(&out);
+        assert_eq!(code, "backup.tool", "{out}");
+        assert!(message.contains(why), "{message}");
+    }
+}
+
 /// An integrity check never keeps a backup or a restore waiting (OPS-109): they take the backup
 /// lock first and then queue their job on the cpu lane the check's job holds, so the check gives
 /// way, whether held mid-hash or as a database's check starts, and ends with its place saved and
@@ -1231,10 +1525,9 @@ fn a_restore_queued_at_a_restart_ends_interrupted() {
         refusal(&retried),
         (
             "job.not_retryable".to_string(),
-            format!(
-                "Job {job} is a restore, and LILITH keeps no copy of what it restores or where; \
-                 start the restore again."
-            )
+            "That job is a restore, and LILITH keeps no copy of what it restores or where; start \
+             the restore again."
+                .to_string()
         )
     );
     assert!(restores(&fx).is_empty(), "{:?}", fx.calls());

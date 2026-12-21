@@ -167,6 +167,7 @@ impl What {
             ("project", Some(slug), None) if name(slug) => Ok(What::Project {
                 project: slug.to_string(),
             }),
+            ("project", Some(_), None) => Err("That project name isn't a valid one.".into()),
             ("asset", Some(r), None) => match r.split_once('/') {
                 Some((p, a)) if name(p) && name(a) => Ok(What::Asset {
                     project: p.to_string(),
@@ -178,7 +179,7 @@ impl What {
                 let path = path.replace('\\', "/");
                 let path = path.trim_matches('/');
                 if path.is_empty() || stage::relative(path).is_err() {
-                    return Err("Give the file's path inside the workspace, \
+                    return Err("Give the file's path relative to the workspace folder, \
                                 such as projects/<slug>/notes.md."
                         .to_string());
                 }

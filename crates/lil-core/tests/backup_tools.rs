@@ -37,6 +37,7 @@ use lil_platform::{Clock, IdSource};
 use lil_protocol::app::{Answer, ConfirmationAnswerParams};
 use lil_protocol::{CallerKind, Outcome, ToolCallParams, ToolOutput};
 use lil_testkit::files::write_file;
+use lil_testkit::owner_words::assert_owner_words;
 use lil_testkit::{FakeClock, RawPipe, SeqIds, TestApp, TestEnv, ensure_built};
 use serde_json::{Value, json};
 
@@ -1384,9 +1385,13 @@ impl Bare {
     }
 }
 
+/// The error `(code, message)` of a tool's outcome; its message names nothing internal (OPS-103).
 fn code(out: &Outcome<ToolOutput>) -> (String, String) {
     match out {
-        Outcome::Error { error } => (error.code.clone(), error.message.clone()),
+        Outcome::Error { error } => {
+            assert_owner_words(&error.code, &error.message);
+            (error.code.clone(), error.message.clone())
+        }
         other => panic!("expected an error, got {other:?}"),
     }
 }
@@ -2380,7 +2385,9 @@ fn add_refused(app: &mut TestApp, guid: &str) -> String {
         refused["error"]["code"], "backup.destination_missing",
         "{refused}"
     );
-    refused["error"]["message"].as_str().unwrap().to_string()
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert_owner_words("the add's refusal", message);
+    message.to_string()
 }
 
 const CHECKING_BLUE: &str = "LILITH is checking the backup drive BLUE. Try again in a moment.";
@@ -2397,7 +2404,9 @@ const AWAY_BLUE_USE: &str = "LILITH is still checking the backup drive BLUE. Con
 /// The words of a refusal for a destination still being checked.
 fn checking_words(out: &Value) -> String {
     assert_eq!(out["error"]["code"], "backup.destination_missing", "{out}");
-    out["error"]["message"].as_str().unwrap().to_string()
+    let message = out["error"]["message"].as_str().unwrap();
+    assert_owner_words("a refusal while checking", message);
+    message.to_string()
 }
 const FAILED_BLUE: &str = "LILITH couldn't read the backups on BLUE. Start LILITH again, or \
                            remove BLUE in the Backups panel.";
@@ -3394,16 +3403,24 @@ fn put_repository(root: &Path, repo_id: &str, made: &str) {
     );
 }
 
+/// `backup/reconnectable`'s result; a refusal's words name nothing internal (OPS-103).
 fn reconnectable(cli: &mut RawPipe) -> Value {
     let response = cli.call("backup/reconnectable", json!({}));
+    if let Some(message) = response["result"]["error"]["message"].as_str() {
+        assert_owner_words("backup/reconnectable", message);
+    }
     response["result"].clone()
 }
 
+/// `backup/reconnect`'s result; a refusal's words name nothing internal (OPS-103).
 fn reconnect(cli: &mut RawPipe, guid: &str, repo_id: &str, password: &str) -> Value {
     let response = cli.call(
         "backup/reconnect",
         json!({"volume_guid": guid, "repo_id": repo_id, "password": password}),
     );
+    if let Some(message) = response["result"]["error"]["message"].as_str() {
+        assert_owner_words("backup/reconnect", message);
+    }
     response["result"].clone()
 }
 
@@ -3959,7 +3976,8 @@ fn reconnect_methods_refuse_an_mcp_session() {
 // lil doctor's backup checks (workspace.doctor).
 // ---------------------------------------------------------------------------------------------
 
-/// `workspace.doctor`'s backup lines, `(id, state, detail)`.
+/// `workspace.doctor`'s backup lines, `(id, state, detail)`; no detail names anything internal
+/// (OPS-103).
 fn backup_lines(fx: &Fx) -> Vec<(String, String, String)> {
     let mut cli = fx.cli();
     let out = cli.tool_ok("workspace.doctor", json!({"fix": false}), Some(&next_key()));
@@ -3969,6 +3987,7 @@ fn backup_lines(fx: &Fx) -> Vec<(String, String, String)> {
         .iter()
         .filter(|c| c["id"].as_str().unwrap().starts_with("backup."))
         .map(|c| {
+            assert_owner_words(c["id"].as_str().unwrap(), c["detail"].as_str().unwrap());
             (
                 c["id"].as_str().unwrap().to_string(),
                 c["state"].as_str().unwrap().to_string(),

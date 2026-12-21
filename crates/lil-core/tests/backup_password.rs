@@ -217,6 +217,10 @@ fn the_guard_comes_before_the_destination_is_looked_up() {
         malformed["result"]["error"]["code"], "params.invalid",
         "{malformed}"
     );
+    for refused in [&known, &malformed] {
+        let message = refused["result"]["error"]["message"].as_str().unwrap();
+        lil_testkit::owner_words::assert_owner_words("backup/password", message);
+    }
 }
 
 /// Before the hello it needs the handshake; a destination that isn't an id is
@@ -231,6 +235,10 @@ fn params_are_checked_and_the_hello_comes_first() {
     pipe.hello(json!({"capabilities": lil_protocol::CAPABILITIES}));
     let bad = password(&mut pipe, r"C:\x");
     assert_eq!(bad["result"]["error"]["code"], "params.invalid", "{bad}");
+    assert_eq!(
+        bad["result"]["error"]["message"], "That isn't a backup drive's id.",
+        "{bad}"
+    );
     let unknown = pipe.call(
         "backup/password",
         json!({"destination": DST, "password": "x"}),

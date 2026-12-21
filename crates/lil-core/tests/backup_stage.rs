@@ -22,6 +22,7 @@ use lil_core::write_gate::{self, DRAIN_WITHIN};
 use lil_platform::SystemClock;
 use lil_platform::fs::SystemProbe;
 use lil_testkit::files::write_file;
+use lil_testkit::owner_words::assert_owner_words;
 use lil_testkit::{FakeClock, SeqIds, TestEnv, sha256_file};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value, json};
@@ -529,6 +530,7 @@ fn a_failed_copy_removes_the_stage_and_fails_the_run() {
     let err = runtime().block_on(stage::make(f.ctx())).unwrap_err();
     assert!(matches!(err, StageError::Io(_)), "{err:?}");
     assert_eq!(err.code(), "store.io");
+    assert_owner_words("a failed copy", &err.message());
     let root = f.env.root().display().to_string();
     assert!(!err.message().contains(&root), "{}", err.message());
     assert!(!f.stage_folder().exists(), "the stage was left behind");
@@ -560,6 +562,7 @@ fn a_database_copy_that_fails_names_no_path() {
     assert!(matches!(err, StageError::Io(_)), "{err:?}");
     assert_eq!(err.code(), "store.io");
     let message = err.message();
+    assert_owner_words("a failed database copy", &message);
     for path in [f.env.root().display().to_string(), stage::STAGE_DIR.into()] {
         assert!(!message.contains(&path), "{message}");
     }
@@ -844,6 +847,7 @@ fn overlay_refuses_a_path_that_leaves_its_target_and_writes_nothing() {
         let err =
             stage::overlay(&map, &staged.folder, &live_from(&f), &r.targets, &within).unwrap_err();
         assert!(matches!(err, StageError::Refused(_)), "{bad}: {err:?}");
+        assert_owner_words(bad, &err.message());
         assert!(!f.env.root().join("restore").exists(), "{bad} wrote");
     }
     // A staged path that leaves the stage.
@@ -912,6 +916,7 @@ fn overlay_refuses_a_target_outside_the_side_folder_and_the_new_local_data_folde
         )
         .unwrap_err();
         assert!(matches!(err, StageError::Refused(_)), "{err:?}");
+        assert_owner_words("a target outside", &err.message());
         assert!(!f.env.root().join("restore").exists());
         assert_eq!(files_under(&f.ws), before);
     }
@@ -934,6 +939,7 @@ fn overlay_checks_each_staged_copy_against_the_map() {
     let err =
         stage::overlay(&map, &staged.folder, &live_from(&f), &r.targets, &within).unwrap_err();
     assert!(matches!(err, StageError::Io(_)), "{err:?}");
+    assert_owner_words("a mismatch", &err.message());
     assert!(
         !f.env.root().join("restore").exists(),
         "a mismatch writes nothing"
