@@ -245,6 +245,23 @@ impl Client {
         decode(result, method)
     }
 
+    /// `backup/sheet_shown` (protocol 1.5, Appendix L "The recovery sheet"): the recovery sheet
+    /// of the add that made `destination` is on screen, so the add stands. Only the connection
+    /// that got the add's answer may send it, and only within the add's wait; a refusal
+    /// (`caller.not_allowed`, `params.invalid`, a late one) is an error outcome, not a
+    /// [`ClientError`]. Needs `backups.v1` in the shared capabilities, which this client offers.
+    pub async fn backup_sheet_shown(
+        &self,
+        destination: &str,
+    ) -> Result<Outcome<lil_protocol::backup::BackupSheetShownResult>, ClientError> {
+        let params = lil_protocol::backup::BackupSheetShownParams {
+            destination: destination.to_string(),
+        };
+        let method = lil_protocol::backup::SHEET_SHOWN;
+        let result = self.conn.call(method, to_value(&params)).await?;
+        decode(result, method)
+    }
+
     /// `backup/reconnectable` (protocol 1.5, Appendix L): the repositories on connected drives
     /// that `lil backup reconnect` can add, one entry each. For a `cli` session whose hello said
     /// `non_interactive: false` and that shares `backups.v1`; a refusal is an error outcome.

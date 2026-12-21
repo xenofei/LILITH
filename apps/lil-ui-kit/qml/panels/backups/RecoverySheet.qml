@@ -7,6 +7,10 @@
 // it: nothing logs it, announces it or hands it to any other item. `close()` clears it before
 // `closed()`, and the panel then destroys the sheet (a Loader), so no property outlives it.
 //
+// When the core refuses the panel's word that the sheet is on screen (`backup/sheet_shown`), the add
+// was undone: `lose(words)` clears the text at once and shows only `words` and "Close", so the
+// password is never shown again.
+//
 // Printing and saving go through `sheetOut`, the panel's (Lilith.Shim's SheetOut in the app, a fake
 // in the tests): `print(text, window)`, true when the page went to the printer (false for a cancel
 // too, so a false says only "Nothing was printed."), and `writeTo(url, text)`, true when the file is
@@ -27,11 +31,15 @@ Column {
     property string suggestedName
     // What the last print or save said, "" for nothing.
     property string outcome: ""
+    // Set by `lose()`: why the sheet is gone, "" while it is shown.
+    property string lostText: ""
 
     signal closed()
 
-    // "I have stored this" is checked: the shell lets the app quit without asking.
-    readonly property bool stored: storedBox.checked
+    // "I have stored this" is checked, or the sheet is gone: the shell lets the app quit without
+    // asking.
+    readonly property bool stored: storedBox.checked || lostText !== ""
+    readonly property bool lost: lostText !== ""
     readonly property bool canPrint: !!sheetOut && typeof sheetOut.print === "function"
     readonly property bool canSave: !!sheetOut && typeof sheetOut.writeTo === "function"
     readonly property alias sheetText: sheetText
@@ -40,15 +48,23 @@ Column {
     readonly property alias storedBox: storedBox
     readonly property alias closeButton: closeButton
     readonly property alias outcomeText: outcomeText
+    readonly property alias lostLine: lostLine
     readonly property alias saveDialog: saveDialog
 
     spacing: Theme.spacing
 
     function close() {
-        if (!storedBox.checked)
+        if (!stored)
             return
         text = ""
         closed()
+    }
+
+    // The add was undone: the sheet goes, and `words` say so.
+    function lose(words) {
+        text = ""
+        outcome = ""
+        lostText = words
     }
 
     function printSheet() {
@@ -72,11 +88,25 @@ Column {
 
     // The first control, for the panel to give the keyboard to.
     function focusFirst() {
-        (canPrint ? printButton : canSave ? saveButton : storedBox).forceActiveFocus(Qt.TabFocusReason)
+        (lost ? closeButton : canPrint ? printButton : canSave ? saveButton : storedBox).forceActiveFocus(Qt.TabFocusReason)
+    }
+
+    Text {
+        id: lostLine
+        width: parent.width
+        visible: root.lost
+        text: root.lostText
+        textFormat: Text.PlainText
+        color: Theme.warning
+        font.pixelSize: Theme.fontSize
+        wrapMode: Text.Wrap
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
     }
 
     Text {
         width: parent.width
+        visible: !root.lost
         text: "Your recovery sheet"
         textFormat: Text.PlainText
         color: Theme.text
@@ -88,6 +118,7 @@ Column {
 
     Text {
         width: parent.width
+        visible: !root.lost
         text: "This is the only time LILITH shows this password. Print it or save it somewhere off this PC before you close this."
         textFormat: Text.PlainText
         color: Theme.warning
@@ -99,6 +130,7 @@ Column {
 
     Rectangle {
         width: parent.width
+        visible: !root.lost
         height: sheetText.implicitHeight + 2 * Theme.spacing
         radius: Theme.radius
         color: Theme.bg
@@ -122,6 +154,7 @@ Column {
 
     Flow {
         width: parent.width
+        visible: !root.lost
         spacing: Theme.spacing
 
         LButton {
@@ -154,6 +187,7 @@ Column {
 
     LCheckBox {
         id: storedBox
+        visible: !root.lost
         text: "I have stored this"
     }
 
@@ -161,7 +195,7 @@ Column {
         id: closeButton
         primary: true
         text: "Close"
-        enabled: storedBox.checked
+        enabled: root.stored
         onClicked: root.close()
     }
 

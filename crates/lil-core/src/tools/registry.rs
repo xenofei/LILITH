@@ -432,27 +432,48 @@ pub struct FinishedCall {
     pub release: KeyRelease,
 }
 
-/// Whether a call's answer reached its caller ([`FinishedCall::delivery`]).
+/// Whether a call's answer reached its caller ([`FinishedCall::delivery`]), and when the
+/// caller's connection closes.
 #[derive(Debug)]
-pub struct Delivery(Option<tokio::sync::oneshot::Receiver<bool>>);
+pub struct Delivery {
+    heard: Option<tokio::sync::oneshot::Receiver<bool>>,
+    closed: Option<tokio_util::sync::CancellationToken>,
+}
 
 impl Delivery {
     /// For a caller without a connection to write to (an in-process call): the answer is
-    /// delivered as it is returned.
+    /// delivered as it is returned, and there is no connection to close.
     pub fn assumed() -> Delivery {
-        Delivery(None)
+        Delivery {
+            heard: None,
+            closed: None,
+        }
     }
 
     /// A delivery the caller's connection tells through the sender: `true` once the answer is
-    /// written to it, `false` when it can't be.
-    pub fn told() -> (tokio::sync::oneshot::Sender<bool>, Delivery) {
+    /// written to it, `false` when it can't be. `closed` is cancelled when that connection
+    /// ends.
+    pub fn told(
+        closed: tokio_util::sync::CancellationToken,
+    ) -> (tokio::sync::oneshot::Sender<bool>, Delivery) {
         let (tell, heard) = tokio::sync::oneshot::channel();
-        (tell, Delivery(Some(heard)))
+        (
+            tell,
+            Delivery {
+                heard: Some(heard),
+                closed: Some(closed),
+            },
+        )
+    }
+
+    /// Cancelled when the caller's connection ends; `None` for a caller without one.
+    pub fn closed(&self) -> Option<tokio_util::sync::CancellationToken> {
+        self.closed.clone()
     }
 
     /// Whether the answer was delivered; a teller gone without a word: it wasn't.
     pub async fn delivered(self) -> bool {
-        match self.0 {
+        match self.heard {
             None => true,
             Some(heard) => heard.await.unwrap_or(false),
         }

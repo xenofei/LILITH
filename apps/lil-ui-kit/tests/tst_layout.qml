@@ -413,7 +413,7 @@ TestCase {
     function openSheet(shell) {
         const panel = shell.docks.backups.content
         panel.sheetOut = {print: (text, window) => true, writeTo: (url, text) => true}
-        panel.added("LILITH backup recovery sheet\nPassword: TEST TEST TEST")
+        panel.added({id: "dst_0000000a", label: "Blue drive"}, "LILITH backup recovery sheet\nPassword: TEST TEST TEST")
         tryVerify(() => shell.docks.backups.isOpen && panel.view === "sheet" && panel.sheetLoader.item, 5000,
                   "the sheet is open")
         tryVerify(() => panel.shown, 5000, shell.docks.backups.onScreenTerms())

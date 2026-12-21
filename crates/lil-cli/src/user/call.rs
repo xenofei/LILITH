@@ -3,6 +3,12 @@
 //! Without a key, `lil-client` mints one, so the call runs once. An `app/*` name is sent as
 //! that method, so the core answers it as it answers a `cli` caller (`caller.not_allowed` for
 //! an app's own method); it takes no key, so `--idempotency-key` with one is a usage error.
+//!
+//! **A recovery sheet** (Appendix L "The recovery sheet"). An `ok` of `backup.destination_add`
+//! that holds `recovery_sheet` is printed, stdout flushed, and only then acknowledged with
+//! `backup/sheet_shown` on the same connection: the add stands only once the core hears it.
+//! When the acknowledgement is refused or can't be sent, the add is undone: `lil` says so on
+//! stderr ([`SHEET_LOST`], then [`THROW_AWAY`]) and exits 1.
 
 use std::io::Read as _;
 
@@ -46,22 +52,64 @@ pub(super) fn run(
         let outcome = client
             .app_call(tool, Value::Object(args))
             .map_err(cannot_run)?;
-        return print_outcome(&outcome);
+        return print_outcome(&outcome).map(|(code, _)| code);
     }
     let outcome = client.call_tool(tool, args, key).map_err(cannot_run)?;
-    print_outcome(&outcome)
+    let (code, printed) = print_outcome(&outcome)?;
+    let Some((destination, label)) = sheet_shown(tool, &outcome) else {
+        return Ok(code);
+    };
+    // Printed and flushed ([`print_line`]): the sheet is on the terminal now. Not printed, it
+    // isn't acknowledged, and the add is undone.
+    if printed && matches!(client.backup_sheet_shown(&destination), Ok(Outcome::Ok(_))) {
+        return Ok(code);
+    }
+    eprintln!("{}", sheet_lost(&label));
+    eprintln!("{THROW_AWAY}");
+    Ok(EXIT_ERROR_RESULT)
 }
 
-/// Prints `outcome` as pretty JSON; its exit code.
-fn print_outcome<T: serde::Serialize>(outcome: &Outcome<T>) -> Result<i32, Exit> {
+/// What `lil` says when the core didn't hear that a printed recovery sheet is on screen, so
+/// the drive `label` wasn't added (the panel's words too; Appendix L "The recovery sheet").
+pub(crate) fn sheet_lost(label: &str) -> String {
+    format!("LILITH didn't hear back in time, so {label} wasn't added. Add it again.")
+}
+
+/// The line after [`sheet_lost`]: the printed sheet's password opens nothing.
+pub(crate) const THROW_AWAY: &str = "Throw away the sheet above.";
+
+/// The destination id and label of an `ok` of `backup.destination_add` that holds a recovery
+/// sheet; `None` for any other outcome.
+fn sheet_shown(
+    tool: &str,
+    outcome: &Outcome<lil_protocol::ToolOutput>,
+) -> Option<(String, String)> {
+    let Outcome::Ok(output) = outcome else {
+        return None;
+    };
+    let s = &output.structured;
+    if tool != "backup.destination_add" || !s["recovery_sheet"].is_object() {
+        return None;
+    }
+    let destination = s["destination"]["id"].as_str()?.to_string();
+    let label = s["destination"]["label"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    Some((destination, label))
+}
+
+/// Prints `outcome` as pretty JSON; its exit code, and whether stdout took it all.
+fn print_outcome<T: serde::Serialize>(outcome: &Outcome<T>) -> Result<(i32, bool), Exit> {
     let text = serde_json::to_string_pretty(outcome)
         .map_err(|e| cannot_run(format!("Cannot print the core's answer: {e}")))?;
-    let _ = print_line(&text);
-    Ok(match outcome {
+    let printed = print_line(&text).is_ok();
+    let code = match outcome {
         Outcome::Ok(_) => EXIT_OK,
         Outcome::Error { .. } => EXIT_ERROR_RESULT,
         Outcome::PendingConfirmation(_) => EXIT_PENDING,
-    })
+    };
+    Ok((code, printed))
 }
 
 /// The tool's arguments: `{}` when none are given, stdin for `-`, else the text itself. It

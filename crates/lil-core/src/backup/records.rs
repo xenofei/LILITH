@@ -18,8 +18,8 @@
 //!
 //! **A sheet nobody saw yet** ([`Unseen`]) is the suite `state.db` table
 //! `backup_unseen_sheets` (suite migrations 16 and 17): a new drive whose add made the
-//! password, from before its record is saved until its answer with the recovery sheet was
-//! written to the app that asked, or the add is undone. A row a stopped core left is checked at
+//! password, from before its record is saved until the app that asked acknowledged its
+//! recovery sheet (`backup/sheet_shown`), or the add is undone. A row a stopped core left is checked at
 //! the next start: kept when its repository holds a backup or another destination names it,
 //! else undone; one flagged `removed` (its destination removed since) is only dropped.
 
@@ -667,7 +667,8 @@ pub async fn flag_removed(db: &StateDb, id: &str) -> Result<(), StateError> {
     .await
 }
 
-/// Forgets the mark of `id`: its sheet reached the app that asked, or its add is undone.
+/// Forgets the mark of `id`: its sheet was acknowledged by the app that asked, or its add is
+/// undone.
 ///
 /// # Errors
 /// The database's errors.
