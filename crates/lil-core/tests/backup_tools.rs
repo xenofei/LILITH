@@ -4955,16 +4955,198 @@ fn erring_while(fx: &Fx, name: &str, flag: &Arc<AtomicBool>) {
     );
 }
 
-/// A retry that read its add's stored `ok` while the key was held, and is asked
-/// about only once the key is released and the add undone (the fail point
-/// `tools.before_replay_hook` holds it between the two), is refused by what the `ok` says: its
-/// destination has no record now. No guard is left by then, so only that check refuses it.
-#[test] // spec: OPS-050
-fn a_replay_read_before_its_key_was_released_is_refused_by_content() {
+/// The repository's root, for the files this test reads: the core's sources and the spec.
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
+}
+
+/// A file of the repository, as text.
+#[allow(clippy::disallowed_methods)] // the repository's own sources and spec, read only
+fn repo_text(relative: &str) -> String {
+    std::fs::read_to_string(repo_root().join(relative)).unwrap()
+}
+
+/// Appendix L of the design spec: from its heading to the next appendix's.
+fn appendix_l() -> String {
+    let spec = repo_text("docs/superpowers/specs/2026-10-12-lilith-design.md");
+    let start = spec
+        .find("## Appendix L")
+        .expect("the spec has an Appendix L");
+    let rest = &spec[start..];
+    let end = rest[3..]
+        .find("\n## Appendix ")
+        .map_or(rest.len(), |e| e + 3);
+    rest[..end].to_string()
+}
+
+/// The event kinds the core's backup and integrity code publishes, read from its sources: each
+/// `.publish(` call there, by the kind its payload names, or `integrity_mismatch` for one built
+/// by `mismatch_event`. A call whose kind can't be told is listed as `?` and fails the test.
+fn published_kinds() -> Vec<String> {
+    let mut files = vec![
+        "crates/lil-core/src/tools/backup_tools.rs".to_string(),
+        "crates/lil-core/src/tools/integrity_tools.rs".to_string(),
+    ];
+    #[allow(clippy::disallowed_methods)] // the repository's own sources, read only
+    for entry in std::fs::read_dir(repo_root().join("crates/lil-core/src/backup")).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        files.push(format!("crates/lil-core/src/backup/{name}"));
+    }
+    let mut kinds = Vec::new();
+    for file in files {
+        let text = repo_text(&file);
+        for (at, _) in text.match_indices(".publish(") {
+            let call = &text[at..text[at..].find(");").map_or(text.len(), |e| at + e)];
+            let kind = if let Some(k) = call.find("\"kind\": \"") {
+                let rest = &call[k + 9..];
+                rest[..rest.find('"').unwrap()].to_string()
+            } else if call.contains("mismatch_event(") {
+                "integrity_mismatch".to_string()
+            } else {
+                format!("? in {file}")
+            };
+            kinds.push(kind);
+        }
+    }
+    kinds.sort();
+    kinds
+}
+
+/// Whether `line` is one of Appendix L's status lines (APP-134) a `backup_changed` can carry,
+/// with `<when>` and `<n>` filled in; each form is checked to be in `spec` as written.
+fn is_status_line(line: &str, spec: &str) -> bool {
+    let fixed = [
+        "No backups yet: your work exists only on this disk",
+        "Last backup failed: open the Backups panel to see why",
+        "Backup drive not seen for 7 days",
+        "Backing up…",
+    ];
+    for words in fixed {
+        assert!(
+            spec.contains(&format!("\"{words}")),
+            "{words}: not in Appendix L"
+        );
+    }
+    for form in [
+        "\"Backed up <when>\"",
+        "\"Backing up… <n>%\"",
+        "\"Not backed up for <n> days\"",
+    ] {
+        assert!(spec.contains(form), "{form}: not in Appendix L");
+    }
+    let number = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    let when = |s: &str| {
+        s == "just now"
+            || ["minute", "hour", "day"].iter().any(|unit| {
+                s == format!("1 {unit} ago")
+                    || s.strip_suffix(&format!(" {unit}s ago")).is_some_and(number)
+            })
+    };
+    fixed.contains(&line)
+        || line.strip_prefix("Backed up ").is_some_and(when)
+        || line
+            .strip_prefix("Backing up… ")
+            .and_then(|r| r.strip_suffix('%'))
+            .is_some_and(number)
+        || line
+            .strip_prefix("Not backed up for ")
+            .and_then(|r| r.strip_suffix(" days"))
+            .is_some_and(number)
+}
+
+/// Every event plan 6c's core gives the owner carries owner text, in Appendix L's
+/// words. The kinds are read from the code ([`published_kinds`]): `backup_changed` (an add, an
+/// undo, a run's start, phases and end, a failed run, a remove) carries its status `line`, and
+/// `integrity_mismatch` carries `integrity.mismatch`'s message, for each kind of finding. A
+/// kind this test doesn't know fails it, so a new one gets its words checked here. The integrity
+/// job's own words (its phases and the line of a job that gave way) are Appendix L's too. The
+/// panels show no event's text: on each event they read `backup.status` or `integrity.status`
+/// again, whose lines `tst_backups` and `tst_diagnostics` check.
+#[test] // spec: APP-134, OPS-109, ARCH-032
+fn every_owner_visible_backups_event_carries_its_words() {
+    let spec = appendix_l();
+    assert_eq!(
+        published_kinds(),
+        ["backup_changed", "integrity_mismatch"],
+        "each kind needs its words checked here"
+    );
+
+    // `integrity_mismatch`, for each kind of finding.
+    let quoted = "`integrity.mismatch`'s message is \"";
+    let at = spec.find(quoted).expect("Appendix L gives the message") + quoted.len();
+    let message = &spec[at..at + spec[at..].find('"').unwrap()];
+    for kind in ["missing", "changed", "damaged", "database"] {
+        let event = lil_core::tools::integrity_tools::mismatch_event(kind, "2026-12-21T10:00:00Z");
+        assert_eq!(event["kind"], "integrity_mismatch", "{event}");
+        assert_eq!(event["message"], message, "{event}");
+        assert_owner_words("an integrity_mismatch event", message);
+    }
+    use lil_core::tools::integrity_tools::{CHECKING, STOPPED_FOR_BACKUP, WAITING};
+    for words in [CHECKING, WAITING, STOPPED_FOR_BACKUP] {
+        assert!(spec.contains(words), "{words}: not in Appendix L");
+    }
+
+    // `backup_changed`, from each thing that sends one: an undo at the start first.
     let mut fx = Fx::new();
-    let (id, key) = leave_unseen(&mut fx);
-    let fails = Arc::new(AtomicBool::new(true));
-    erring_while(&fx, "backup.key_release", &fails);
+    let (id, _) = leave_unseen(&mut fx);
+    let holding = Arc::new(AtomicBool::new(true));
+    erring_while(&fx, "backup.before_unseen_pass", &holding);
+    fx.start();
+    let mut app = fx.app();
+    let mut seen = Vec::new();
+    holding.store(false, Ordering::SeqCst);
+    let undone = next_change(&mut app, &mut seen);
+    assert_eq!(undone["destination"], id.as_str(), "{undone}");
+    fx.drive.script(&[]);
+    let added = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(run_backup(&mut app)["status"], "succeeded");
+    fx.drive.script(&[row(&["backup"], &[], 1)]);
+    assert_eq!(run_backup(&mut app)["status"], "failed");
+    let (removed, _) = approved(&mut app, "backup.destination_remove", json!({"id": added}));
+    assert_eq!(removed["status"], "ok", "{removed}");
+    // Every change those sent, each with the state it ends in.
+    wait_until("the remove's change", || {
+        while let Some(event) = app.next_event(Duration::from_millis(500)) {
+            seen.push(event);
+        }
+        seen.iter().any(|e| {
+            e["data"]["kind"] == "backup_changed"
+                && e["data"]["state"] == "none"
+                && e["data"]["destination"] == added.as_str()
+        })
+    });
+    let changes: Vec<&Value> = seen
+        .iter()
+        .filter(|e| e["topic"] == "backups")
+        .map(|e| &e["data"])
+        .collect();
+    let states: std::collections::BTreeSet<&str> =
+        changes.iter().filter_map(|c| c["state"].as_str()).collect();
+    assert_eq!(
+        states,
+        ["failed", "none", "ok", "running"].into_iter().collect(),
+        "{changes:?}"
+    );
+    for change in &changes {
+        assert_eq!(change["kind"], "backup_changed", "{change}");
+        let line = change["line"].as_str().unwrap_or_default();
+        assert!(!line.is_empty(), "no owner text: {change}");
+        assert!(
+            is_status_line(line, &spec),
+            "not Appendix L's words: {change}"
+        );
+        assert_owner_words("a backup_changed line", line);
+    }
+    drop(app);
+    fx.stop();
+}
+
+/// Holds every replay whose tool has a `replay` hook at `tools.before_replay_hook` while the
+/// first flag is set; the second says one got there.
+fn hold_replays(fx: &Fx) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
     let holding = Arc::new(AtomicBool::new(true));
     let reached = Arc::new(AtomicBool::new(false));
     {
@@ -4981,6 +5163,31 @@ fn a_replay_read_before_its_key_was_released_is_refused_by_content() {
             }),
         );
     }
+    (holding, reached)
+}
+
+/// Sends a retry of the add with `key` from `cli` on its own thread: its answer, and `cli`.
+fn retry_on_a_thread(cli: RawPipe, key: &str) -> std::thread::JoinHandle<(RawPipe, Value)> {
+    let (mut cli, key) = (cli, key.to_string());
+    std::thread::spawn(move || {
+        let args = json!({"kind": "drive", "volume_guid": GUID});
+        let answer = cli.tool("backup.destination_add", args, Some(&key));
+        (cli, answer)
+    })
+}
+
+/// A retry that read its add's stored `ok` while the key was held,
+/// and is asked about only once the key is released, the add undone and the same drive added
+/// again under a new id (the fail point `tools.before_replay_hook` holds it meanwhile), is
+/// refused by what the `ok` says: its destination has no record now, so that add didn't stay.
+/// No guard is left by then, so only that check refuses it.
+#[test] // spec: OPS-050
+fn an_undone_adds_replay_after_a_re_add_is_refused_by_content() {
+    let mut fx = Fx::new();
+    let (id, key) = leave_unseen(&mut fx);
+    let fails = Arc::new(AtomicBool::new(true));
+    erring_while(&fx, "backup.key_release", &fails);
+    let (holding, reached) = hold_replays(&fx);
     fx.left_retry = Some(Duration::from_millis(300));
     fx.start();
     let mut cli = fx.cli();
@@ -4989,14 +5196,7 @@ fn a_replay_read_before_its_key_was_released_is_refused_by_content() {
     wait_until("its drive is done with", || {
         unseen_removed(&fx.env) == [(id.clone(), true)]
     });
-    let args = json!({"kind": "drive", "volume_guid": GUID});
-    let retry = {
-        let key = key.clone();
-        std::thread::spawn(move || {
-            let answer = cli.tool("backup.destination_add", args, Some(&key));
-            (cli, answer)
-        })
-    };
+    let retry = retry_on_a_thread(cli, &key);
     wait_until("the retry read its stored ok", || {
         reached.load(Ordering::SeqCst)
     });
@@ -5005,16 +5205,66 @@ fn a_replay_read_before_its_key_was_released_is_refused_by_content() {
         key_rows(&fx.env, &key) == 0
     });
     assert!(unseen_marks(&fx.env).is_empty());
+    // The same drive, added again: a new id.
+    fx.drive.script(&[]);
+    let mut app = fx.app();
+    let again = add_drive(&mut app);
+    assert_ne!(again["destination"]["id"], id, "{again}");
     holding.store(false, Ordering::SeqCst);
     let (cli, answer) = retry.join().unwrap();
     assert_eq!(answer["error"]["code"], "state.unavailable", "{answer}");
     let message = answer["error"]["message"].as_str().unwrap();
     assert_eq!(
         message,
-        "BLUE isn't a backup drive here now. Add it again if you want it."
+        "That add of BLUE didn't stay. Check the Backups panel, and add it again if it isn't \
+         listed."
     );
-    assert_owner_words("the replay of an add whose destination is gone", message);
+    assert_owner_words("the replay of an add that didn't stay", message);
     drop(cli);
+    drop(app);
+    fx.stop();
+}
+
+/// A retry that read its add's stored `ok` while the key was held, and is asked
+/// about once the key is released while the drive is still left (hidden, its record still
+/// there: its backups can't be read), is refused in the still-checking words for that drive,
+/// never answered with the `ok`.
+#[test] // spec: OPS-050
+fn a_replay_of_a_hidden_drives_add_gets_the_still_checking_words() {
+    let mut fx = Fx::new();
+    let (_, key) = leave_unseen(&mut fx);
+    fx.drive.script(&[row(&["snapshots"], &[], 1)]);
+    let fails = Arc::new(AtomicBool::new(true));
+    erring_while(&fx, "backup.key_release", &fails);
+    let (holding, reached) = hold_replays(&fx);
+    fx.left_retry = Some(Duration::from_millis(300));
+    fx.start();
+    let mut app = fx.app();
+    wait_until("the read has failed", || {
+        add_refused(&mut app, GUID) == FAILED_BLUE
+    });
+    let cli = fx.cli();
+    let retry = retry_on_a_thread(cli, &key);
+    wait_until("the retry read its stored ok", || {
+        reached.load(Ordering::SeqCst)
+    });
+    fails.store(false, Ordering::SeqCst);
+    wait_until("the retry released the key", || {
+        key_rows(&fx.env, &key) == 0
+    });
+    holding.store(false, Ordering::SeqCst);
+    let (cli, answer) = retry.join().unwrap();
+    assert_eq!(
+        answer["error"]["code"], "backup.destination_missing",
+        "{answer}"
+    );
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(
+        [FAILED_BLUE, CHECKING_BLUE].contains(&message),
+        "the still-checking words: {answer}"
+    );
+    drop(cli);
+    drop(app);
     fx.stop();
 }
 

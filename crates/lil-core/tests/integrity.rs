@@ -18,7 +18,7 @@ use lil_core::backup::Shared;
 use lil_core::backup::integrity::{DB_OVERDUE, IDLE_AFTER, Timing};
 use lil_core::identity::{MCP_EXE, TrustedDirs};
 use lil_core::store::FailPoints;
-use lil_core::tools::integrity_tools::{CHECKING, STOPPED_FOR_BACKUP, WAITING};
+use lil_core::tools::integrity_tools::{CHECKING, MISMATCH_MESSAGE, STOPPED_FOR_BACKUP, WAITING};
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
 use lil_platform::process::{ProcessInfo, ProcessInspector, SystemInspector};
 use lil_testkit::files::write_file;
@@ -282,6 +282,7 @@ fn each_finding_raises_one_event_and_nothing_is_repaired() {
     assert_eq!(kinds, ["changed", "damaged", "missing"], "{events:?}");
     for event in &events {
         assert_eq!(event["code"], "integrity.mismatch", "{event}");
+        assert_eq!(event["message"], MISMATCH_MESSAGE, "{event}");
         assert!(
             !event.to_string().contains("signal_lamp"),
             "a path: {event}"

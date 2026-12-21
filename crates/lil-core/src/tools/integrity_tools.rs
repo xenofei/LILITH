@@ -85,6 +85,23 @@ pub const STOPPED_FOR_BACKUP: &str = concat!(
 /// Its phase while it checks (Appendix L).
 pub const CHECKING: &str = "Checking sealed files and databases";
 
+/// `integrity.mismatch`'s message, which each `integrity_mismatch` event carries (Appendix L).
+pub const MISMATCH_MESSAGE: &str =
+    "A sealed file or a database no longer matches its record. Restore it from a backup.";
+
+/// The `integrity_mismatch` event on `backups` for one new finding of the kind `mismatch`
+/// (`missing`, `changed`, `damaged` or `database`), found at `at` (RFC 3339): no path, and
+/// [`MISMATCH_MESSAGE`] as its owner text (Appendix L "The `backups` topic").
+pub fn mismatch_event(mismatch: &str, at: &str) -> serde_json::Value {
+    json!({
+        "kind": "integrity_mismatch",
+        "code": codes::INTEGRITY_MISMATCH.code,
+        "message": MISMATCH_MESSAGE,
+        "mismatch": mismatch,
+        "at": at,
+    })
+}
+
 /// The parts [`Integrity::new`] takes.
 pub struct IntegrityParts {
     pub hub: Arc<WorkspaceHub>,
@@ -260,12 +277,7 @@ impl Integrity {
         for kind in found {
             self.events.publish(
                 TOPIC,
-                json!({
-                    "kind": "integrity_mismatch",
-                    "code": codes::INTEGRITY_MISMATCH.code,
-                    "mismatch": kind.as_str(),
-                    "at": lil_schema::time::rfc3339(at),
-                }),
+                mismatch_event(kind.as_str(), &lil_schema::time::rfc3339(at)),
             );
         }
     }
