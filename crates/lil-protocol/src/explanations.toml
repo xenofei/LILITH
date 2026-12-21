@@ -423,7 +423,7 @@ todo = "Follow the steps on the page of the finding the fix was for, then choose
 ["diagnostics.bundle_incomplete"]
 happened = "A diagnostics bundle was made without one of its usual files. A log or your settings file couldn't be read, or the logs already filled the space a bundle gives them."
 matters = "The bundle has less detail than usual, so a problem it is meant to show may be harder to trace. Nothing else is affected."
-todo = "Make another bundle once the unreadable file can be read again, for example after the program using it closes. If the logs were full, make the bundle from the finding you're looking into, which takes only the logs of its time. If it was already made from a finding, that log is too big to include, and the rest of the bundle is complete."
+todo = "Make another bundle once the unreadable file can be read again, for example after the program using it closes. If the logs were full, make the bundle from the finding you're looking into, which takes only the logs of its time. If it was already made from a finding, its logs are too big to include in full; the rest is complete."
 
 ["index.unavailable"]
 happened = "The workspace index isn't ready or is being rebuilt, so background work that needed it was skipped."
