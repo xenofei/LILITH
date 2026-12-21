@@ -59,9 +59,9 @@ TestCase {
         compare(line(card, "store").text, "Store: 12.3 MB of its 100 MB cap")
         compare(line(card, "pinned").text, "Evidence kept for open findings: 1.5 MB of its 50 MB cap")
         compare(line(card, "storeWriteFailures").text, "Store writes that failed: 4")
-        compare(line(card, "dropped").text, "Events dropped: 3 (client_queue_full 2, store_queue_full 1)")
+        compare(line(card, "dropped").text, "Events dropped: 3 (2 when an app fell behind, 1 when Diagnostics' store fell behind)")
         compare(line(card, "unknownKinds").text, "Events of an unknown kind: 3")
-        compare(line(card, "late").text, "Late heartbeats: 1 (disk_filling)")
+        compare(line(card, "late").text, "1 check is late")
         compare(line(card, "clockJumps").text, "Clock jumps: 5")
         // A count above zero is a warning; the clock jumps are a marker, never one.
         for (const name of ["storeWriteFailures", "dropped", "unknownKinds", "late"])
@@ -76,7 +76,7 @@ TestCase {
     function test_nothing_wrong_is_plain() { // spec: QA-117
         const card = cardOf(Shapes.diagnosticsHealth())
         compare(line(card, "dropped").text, "Events dropped: 0")
-        compare(line(card, "late").text, "Late heartbeats: 0")
+        compare(line(card, "late").text, "No check is late")
         for (const name of ["storeWriteFailures", "dropped", "unknownKinds", "late"])
             compare(line(card, name).tone, "", name)
         verify(!card.warning)
@@ -97,6 +97,7 @@ TestCase {
         const card = cardOf(undefined)
         compare(line(card, "store").text, "Store: not known")
         compare(line(card, "dropped").text, "Events dropped: not known")
+        compare(line(card, "late").text, "Late checks: not known")
         verify(!card.warning)
     }
 }

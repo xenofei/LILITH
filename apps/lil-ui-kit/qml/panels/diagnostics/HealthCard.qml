@@ -1,7 +1,8 @@
 // Diagnostics' own health (QA-117; Appendix M "Diagnostics watches itself"): each count of
 // `diagnostics.health` on one card, the events dropped by reason, those of an unknown kind, the
-// store's failed writes, its size and its pinned evidence against their caps, the late heartbeats
-// and the clock jumps. A store that keeps this run in memory (`store` "memory_only") turns the
+// store's failed writes, its size and its pinned evidence against their caps, how many checks are
+// late and the clock jumps, all in words: a drop's reason as what happened, a late heartbeat only
+// counted (its `diagnostics.heartbeat_missed` finding names it, with its page). A store that keeps this run in memory (`store` "memory_only") turns the
 // card to a warning. It only shows `health`, `diagnostics.health`'s structured result or a
 // `diagnostics` `health` event's fields; the panel reads and follows it.
 import QtQuick
@@ -16,7 +17,7 @@ LCard {
     property var health: null
 
     readonly property bool warning: !!health && health.store === "memory_only"
-    readonly property var lateHeartbeats: health ? health.heartbeats.filter(h => h.late).map(h => h.id) : []
+    readonly property int lateCount: health ? health.heartbeats.filter(h => h.late).length : 0
     readonly property int droppedCount: {
         if (!health)
             return 0
@@ -36,6 +37,16 @@ LCard {
         return label + ": " + (health ? Format.group(n) : Words.notKnown)
     }
 
+    // A drop's reason as what happened, after its count.
+    function reasonWords(reason) {
+        switch (reason) {
+        case "client_queue_full": return "when an app fell behind"
+        case "payload_too_large": return "too large to send"
+        case "store_queue_full": return "when Diagnostics' store fell behind"
+        default: return "for another reason"
+        }
+    }
+
     readonly property string droppedLine: {
         const line = countLine("Events dropped", droppedCount)
         if (!health || droppedCount === 0)
@@ -43,10 +54,15 @@ LCard {
         const reasons = []
         for (const reason in health.dropped) {
             if (health.dropped[reason] > 0)
-                reasons.push(reason + " " + Format.group(health.dropped[reason]))
+                reasons.push(Format.group(health.dropped[reason]) + " " + reasonWords(reason))
         }
         return line + " (" + reasons.join(", ") + ")"
     }
+
+    readonly property string lateLine: !health ? "Late checks: " + Words.notKnown
+                                       : lateCount === 0 ? "No check is late"
+                                       : lateCount === 1 ? "1 check is late"
+                                       : Format.group(lateCount) + " checks are late"
 
     title: "Diagnostics' own health"
     border.color: warning ? Theme.warning : Theme.surfaceRaised
@@ -93,9 +109,8 @@ LCard {
         }
         LineText {
             objectName: "late"
-            tone: root.lateHeartbeats.length > 0 ? "warning" : ""
-            text: root.countLine("Late heartbeats", root.lateHeartbeats.length)
-                  + (root.lateHeartbeats.length > 0 ? " (" + root.lateHeartbeats.join(", ") + ")" : "")
+            tone: root.lateCount > 0 ? "warning" : ""
+            text: root.lateLine
         }
         LineText {
             objectName: "clockJumps"

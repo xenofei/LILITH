@@ -41,3 +41,237 @@ function fixJob(error) {
     const job = error && error.data ? error.data.job_id : null
     return action && action.id === "show_job" && typeof job === "string" ? job : ""
 }
+
+// --- Findings (QA-111, QA-113, QA-116) -----------------------------------------------------------
+// The words the quiet panel shows of a finding: never a code, a raw place or an id. A code's words
+// are its explanation page's, which the app reads from the pages the suite ships
+// (`core.explanationPage`); none are copied here.
+
+// The states a finding is open in, and those the status line counts (Appendix M "The status line").
+const openStates = ["new", "ongoing", "came_back", "snoozed", "verifying"]
+const countedStates = ["new", "ongoing", "came_back", "snoozed"]
+
+// The code of Diagnostics' own store failing (QA-117): while it is open, as while the store keeps
+// this run in memory, the status line says "Diagnostics itself has a problem".
+const ownProblemCodes = ["diagnostics.store_unavailable"]
+
+// `code`'s page, `{happened, matters, todo}`, or null.
+function page(core, code) {
+    if (!core || typeof core.explanationPage !== "function" || !code)
+        return null
+    const p = core.explanationPage(String(code))
+    return p && p.happened !== undefined ? p : null
+}
+
+// A finding's title: the first sentence of its page's "what happened".
+function findingTitle(core, code) {
+    const p = page(core, code)
+    if (!p)
+        return "A problem Diagnostics found"
+    const text = String(p.happened)
+    const end = text.search(/[.!?](\s|$)/)
+    return end < 0 ? text : text.slice(0, end + 1)
+}
+
+// The app's name in a process name `lil-<app>`: "Image" for `lil-image`.
+function appName(process) {
+    const name = process.slice(4)
+    return name.charAt(0).toUpperCase() + name.slice(1)
+}
+
+// `text` with its first letter a capital, as a line starts.
+function sentence(text) {
+    const t = String(text)
+    return t.charAt(0).toUpperCase() + t.slice(1)
+}
+
+// Where a finding is, in plain words (Appendix M "Places"). `names` holds each workspace's name by
+// its id (`workspaces.list`): a workspace is named by it, so two read apart.
+function placeText(core, place, names) {
+    const text = String(place || "")
+    const at = text.indexOf(":")
+    const component = at < 0 ? "" : text.slice(0, at)
+    const subject = at < 0 ? "" : text.slice(at + 1)
+    switch (component) {
+    case "engine":
+        return subject === "comfyui" ? "ComfyUI" : "an engine"
+    case "volume":
+        return subject === "network" ? "a network drive" : "a drive on this PC"
+    case "workspace":
+        return names && names[subject] ? "the " + shown(core, names[subject], 60) + " workspace" : "a workspace"
+    case "process":
+        if (subject === "lil-core")
+            return "the core"
+        return /^lil-[a-z0-9]+$/.test(subject) ? "the " + appName(subject) + " app" : "another program of the suite"
+    case "qml":
+    case "qt":
+        return "the app's interface"
+    case "check":
+        return "a setup check"
+    case "cap":
+        return subject === "monthly" ? "the monthly spending cap" : "a spending cap"
+    case "hardware":
+        return "this PC's hardware"
+    case "file":
+        return "the file " + shown(core, subject, 120)
+    default:
+        return "the suite"
+    }
+}
+
+// A finding's state in words, with its snooze time.
+function stateText(core, finding) {
+    switch (finding.state) {
+    case "new": return "New"
+    case "ongoing": return "Ongoing"
+    case "came_back": return "Came back"
+    case "snoozed": return finding.snoozed_until ? "Snoozed until " + when(core, finding.snoozed_until) : "Snoozed"
+    case "verifying": return "Fix claimed, being checked"
+    case "verified_fixed": return "Fixed"
+    case "dismissed": return "Dismissed"
+    default: return notKnown
+    }
+}
+
+// How often and when: "3 times, last 2026-12-20 10:00:00".
+function timesText(core, finding) {
+    const n = Number(finding.occurrences) || 0
+    const times = n === 1 ? "Once" : grouped(n) + " times"
+    return times + ", last " + when(core, finding.last_at)
+}
+
+// A finding's row read out: its title, where, its state, how often and whether it needs you.
+function findingName(core, f, names) {
+    const parts = [findingTitle(core, f.code), "at " + placeText(core, f.place, names), stateText(core, f), timesText(core, f)]
+    if (f.needs_you)
+        parts.push("needs you")
+    return parts.join(", ")
+}
+
+// A count with its thousands grouped.
+function grouped(n) {
+    return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",")
+}
+
+// The open findings, ordered as the list shows them (QA-113): grouped by code and place, those
+// that need you first, each caused one right after its cause (inhibition). `heading`: the row
+// starts its code's group, a root whose code isn't the root's before it; a caused row never does,
+// as it sits under its cause (`cause`) and says its own title.
+function ordered(findings) {
+    const open = (findings || []).filter(f => openStates.indexOf(f.state) >= 0)
+    const ids = open.map(f => f.id)
+    const byKey = (a, b) => (b.needs_you - a.needs_you) || (a.code < b.code ? -1 : a.code > b.code ? 1 : 0)
+                           || (a.place < b.place ? -1 : a.place > b.place ? 1 : 0)
+    const roots = open.filter(f => !f.caused_by || ids.indexOf(f.caused_by) < 0).sort(byKey)
+    const out = []
+    let code = null
+    for (const f of roots) {
+        out.push({finding: f, caused: false, heading: f.code !== code})
+        code = f.code
+        for (const c of open.filter(c => c.caused_by === f.id).sort(byKey))
+            out.push({finding: c, caused: true, heading: false, cause: f})
+    }
+    return out
+}
+
+// How many things need you (Appendix M "The status line"): the findings whose code needs you that
+// are new, ongoing, came back or snoozed, a caused one counting with its open cause.
+function needsYouCount(findings) {
+    const list = findings || []
+    const open = list.filter(f => openStates.indexOf(f.state) >= 0).map(f => f.id)
+    return list.filter(f => f.needs_you && countedStates.indexOf(f.state) >= 0
+                            && !(f.caused_by && open.indexOf(f.caused_by) >= 0)).length
+}
+
+// Whether Diagnostics itself has a problem (QA-117): its store keeps this run in memory, or one of
+// its own findings is open.
+function ownProblem(findings, health) {
+    if (health && health.store === "memory_only")
+        return true
+    return (findings || []).some(f => ownProblemCodes.indexOf(f.code) >= 0 && countedStates.indexOf(f.state) >= 0)
+}
+
+// The status line (QA-116): one of its three forms, or why it can't be said yet. No score.
+function statusLine(findings, health) {
+    if (ownProblem(findings, health))
+        return "Diagnostics itself has a problem"
+    if (findings === null || findings === undefined)
+        return "Diagnostics hasn't answered yet"
+    const n = needsYouCount(findings)
+    if (n === 0)
+        return "All checks pass"
+    return n === 1 ? "1 thing needs you" : grouped(n) + " things need you"
+}
+
+// A "what changed" field's name in words (Appendix M "The environment record and runs").
+function fieldText(core, field) {
+    const f = String(field)
+    const rest = (prefix) => shown(core, f.slice(prefix.length), 120)
+    const fixed = {
+        "suite.version": "The suite's version", "suite.commit": "The suite's build",
+        "suite.committed": "The suite's build time", "suite.fixes": "The fixes in the suite's build",
+        "windows_build": "Windows", "driver": "The GPU driver", "comfyui.version": "ComfyUI",
+        "torch.version": "PyTorch", "torch.cuda": "PyTorch's CUDA version", "git": "Git", "git_lfs": "Git LFS"
+    }
+    if (fixed[f])
+        return fixed[f]
+    if (f.indexOf("comfyui.nodes.") === 0)
+        return "The ComfyUI node pack " + rest("comfyui.nodes.")
+    if (f.indexOf("models.") === 0)
+        return "The model " + rest("models.")
+    if (f.indexOf("settings.") === 0)
+        return "A setting"
+    if (f.indexOf("apps.") === 0) {
+        const parts = f.split(".")
+        return "The " + shown(core, parts[1], 60) + " app's " + (parts[2] === "commit" ? "build" : "version")
+    }
+    return shown(core, f, 120)
+}
+
+// "What changed" in lines (QA-110).
+function whatChangedLines(core, wc) {
+    if (!wc)
+        return []
+    if (!wc.against) {
+        switch (wc.reason) {
+        case "no_earlier_good_run":
+            return ["Nothing to compare with: no earlier run went without this problem."]
+        case "record_unknown":
+            return ["Not known: what this PC had then is no longer kept."]
+        default:
+            return ["Not known: the run it first happened in isn't recorded."]
+        }
+    }
+    const fields = wc.fields || []
+    if (fields.length === 0)
+        return ["Nothing changed since the last run that worked (" + when(core, wc.against.ended) + ")."]
+    const lines = ["Since the last run that worked (" + when(core, wc.against.ended) + "):"]
+    for (const c of fields) {
+        const name = fieldText(core, c.field)
+        const was = c.was !== undefined ? shown(core, c.was, 120) : ""
+        const now = c.now !== undefined ? shown(core, c.now, 120) : ""
+        if (c.change === "added")
+            lines.push(name + " was added" + (now ? ": " + now : ""))
+        else if (c.change === "removed")
+            lines.push(name + " was removed" + (was ? " (was " + was + ")" : ""))
+        else
+            lines.push(name + " changed" + (was || now ? ": " + was + " → " + now : ""))
+    }
+    return lines
+}
+
+// A known issue in words (QA-119).
+function knownIssueText(core, issue) {
+    if (!issue)
+        return ""
+    const state = issue.state === "resolved" ? "fixed in version " + shown(core, issue.resolved_in || notKnown, 40)
+                : issue.state === "mitigated" ? "worked around" : "confirmed, not fixed yet"
+    return "Known issue (" + state + "): " + shown(core, issue.title, 300) + " " + shown(core, issue.fix, 400)
+}
+
+// The line a button shows while its confirmation waits for your answer: `rest` says what then
+// happens, a button's name in single quotes (no quotes inside quotes). It goes when the
+// confirmation ends (ConfirmationWatch).
+function waitingLine(rest) {
+    return "Waiting for your answer in Confirmations: " + rest
+}

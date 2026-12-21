@@ -94,10 +94,9 @@ LCard {
         width: parent.width
         spacing: 2
 
-        LineText {
-            visible: text !== ""
-            tone: "warning"
-            text: Words.errorText(root.core, root.runningRead.error || root.queuedRead.error)
+        ErrorLine {
+            core: root.core
+            error: root.runningRead.error || root.queuedRead.error
         }
         LineText {
             text: root.countOf(root.runningRead) + " running, " + root.countOf(root.queuedRead) + " queued"

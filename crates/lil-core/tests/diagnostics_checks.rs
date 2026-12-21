@@ -1045,3 +1045,322 @@ fn fixed_git_versions_stand_in_for_git_on_a_test_channel() {
         git_runs(&trace)
     );
 }
+
+/// `app`'s `tools/call` of `name`, checked to succeed: its `structured` value.
+fn tool_ok(app: &mut TestApp, name: &str, args: Value, key: Option<&str>) -> Value {
+    let result = app.tool(name, args, key);
+    assert_eq!(result["status"], "ok", "{name}: {result}");
+    result["structured"].clone()
+}
+
+/// Claude Code's two names for the suite's tools, as their permission rules start.
+const RULE_PREFIXES: [&str; 2] = ["mcp__plugin_worldwright_lil__", "mcp__lil__"];
+
+/// A settings file's `permissions.<list>` rules.
+fn rules_in(settings: &Value, list: &str) -> Vec<String> {
+    settings["permissions"][list]
+        .as_array()
+        .map(|rules| {
+            rules
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The tool names `rules` carry, sorted, each once.
+fn tool_names(rules: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = rules
+        .iter()
+        .filter_map(|r| RULE_PREFIXES.iter().find_map(|p| r.strip_prefix(p)))
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The `will` of the confirmation `id`, the only argument it shows, checked to name no code,
+/// place or id (the no-code-names rule).
+fn shown_will(app: &mut TestApp, id: &str) -> String {
+    let got = app.call("app/confirmation.get", json!({"confirmation_id": id}));
+    assert_eq!(got["result"]["status"], "ok", "{got}");
+    let arguments = &got["result"]["confirmation"]["arguments"];
+    let keys: Vec<&String> = arguments.as_object().expect("an object").keys().collect();
+    assert_eq!(keys, ["will"], "only what it will do is shown: {arguments}");
+    let text = arguments.to_string();
+    for code in lil_protocol::codes::ALL {
+        assert!(!text.contains(code.code), "{} in {text}", code.code);
+    }
+    for raw in [
+        "workspace:",
+        "process:",
+        "check:",
+        "claude.rules",
+        "claude_rules",
+        "F-",
+        "fr_",
+        "cf_",
+    ] {
+        assert!(!text.contains(raw), "{raw} in {text}");
+    }
+    arguments["will"].as_str().expect("will").to_string()
+}
+
+/// The owner decision of 2026-12-20: a setup check whose last result is `info` suggests its
+/// offer (`claude.rules`, `claude_rules`) with no finding; the button asks first, naming the
+/// rules it adds in plain words; "no" leaves the file byte for byte, "yes" adds exactly the
+/// rules it named, keeps the owner's own rule and the rest of the file, and the check runs again
+/// (`ok`, so the suggestion goes).
+#[test] // spec: QA-112, AI-114
+fn a_suggested_setup_asks_first_and_adds_exactly_what_it_names() {
+    let env = TestEnv::new();
+    let ws = git_fixture(&env);
+    let settings = ws.join(".claude").join("settings.json");
+    let owner: &[u8] = b"{\n  \"theme\": \"dark\",\n  \"permissions\": {\n    \"allow\": [\"Bash(git status)\", \"mcp__lil__lil_status\"]\n  }\n}\n";
+    write_file(&settings, owner);
+    let _core = core_on(&env, FakeClock::new(), None, &[]);
+    let mut app = TestApp::start(&env, Some(&ws), &[DIAGNOSTICS_TOPIC]);
+
+    let ran = tool_ok(
+        &mut app,
+        "diagnostics.check_run",
+        json!({"id": "claude.rules"}),
+        Some(&key()),
+    );
+    assert_eq!(ran["check"]["state"], "info", "{ran}");
+    assert!(ran.get("finding").is_none(), "info opens no finding: {ran}");
+    let listed = tool_ok(&mut app, "diagnostics.checks", json!({}), None);
+    let row = |listed: &Value| {
+        listed["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .find(|c| c["id"] == "claude.rules")
+            .cloned()
+            .expect("the claude.rules row")
+    };
+    let suggestion = &row(&listed)["suggestion"];
+    assert_eq!(
+        suggestion["fix"],
+        json!({"id": "claude_rules", "label": "Add the Claude Code rules", "asks": true,
+               "undo": "none"}),
+        "{listed}"
+    );
+    let line = suggestion["text"].as_str().expect("its line");
+    assert!(
+        line.contains("Claude Code") && line.ends_with('.'),
+        "{line}"
+    );
+    let ask = |app: &mut TestApp| {
+        let asked = tool_ok(
+            app,
+            "diagnostics.fix",
+            json!({"check": "claude.rules", "fix": "claude_rules"}),
+            Some(&key()),
+        );
+        asked["pending_confirmation"]["confirmation_id"]
+            .as_str()
+            .expect("it asks first")
+            .to_string()
+    };
+
+    // No: nothing changes.
+    let first = ask(&mut app);
+    let will = shown_will(&mut app, &first);
+    assert!(will.starts_with("Add the Claude Code rules. "), "{will}");
+    assert!(
+        will.contains("Your own rules and everything else in the file are kept"),
+        "{will}"
+    );
+    assert!(
+        will.contains("user-level Claude Code settings are not touched"),
+        "{will}"
+    );
+    let denied = app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": first, "answer": "deny"}),
+    );
+    assert_eq!(denied["result"]["status"], "ok", "{denied}");
+    let again = tool_ok(
+        &mut app,
+        "diagnostics.check_run",
+        json!({"id": "claude.rules"}),
+        Some(&key()),
+    );
+    assert_eq!(again["check"]["state"], "info", "{again}");
+    assert_eq!(
+        std::fs::read(&settings).unwrap(),
+        owner,
+        "no leaves the file byte for byte"
+    );
+
+    // Yes, but the file can't be written: the suggestion stays and says why, in the words of
+    // `diagnostics.fix_failed`; the file is as it was.
+    set_readonly(&settings, true);
+    let failing = ask(&mut app);
+    let approved = app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": failing, "answer": "approve"}),
+    );
+    assert_eq!(approved["result"]["status"], "ok", "{approved}");
+    let deadline = Instant::now() + DEADLINE;
+    let listed = loop {
+        let listed = tool_ok(&mut app, "diagnostics.checks", json!({}), None);
+        if row(&listed)["suggestion"].get("failed").is_some() {
+            break listed;
+        }
+        assert!(Instant::now() < deadline, "no failed run: {listed}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let failed = &row(&listed)["suggestion"]["failed"];
+    assert_eq!(failed["code"], "diagnostics.fix_failed", "{listed}");
+    assert!(
+        failed["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("can't be written")),
+        "{listed}"
+    );
+    assert_eq!(std::fs::read(&settings).unwrap(), owner);
+    set_readonly(&settings, false);
+
+    // Yes: exactly the rules it named are added.
+    let second = ask(&mut app);
+    let will = shown_will(&mut app, &second);
+    let approved = app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": second, "answer": "approve"}),
+    );
+    assert_eq!(approved["result"]["status"], "ok", "{approved}");
+    while check_ran_in(|left| app.next_event(left), "claude.rules")["state"] != "ok" {}
+    let before: Value = serde_json::from_slice(owner).unwrap();
+    let after: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(
+        after["theme"], "dark",
+        "the rest of the file is kept: {after}"
+    );
+    let placed = rules_in(&before, "allow");
+    let kept_allow = rules_in(&after, "allow");
+    assert_eq!(
+        kept_allow[..placed.len()],
+        placed[..],
+        "the owner's rules stay first: {after}"
+    );
+    let added_allow = kept_allow[placed.len()..].to_vec();
+    let added_ask = rules_in(&after, "ask");
+    let (allow_names, ask_names) = (tool_names(&added_allow), tool_names(&added_ask));
+    assert!(!allow_names.is_empty() && !ask_names.is_empty(), "{after}");
+    // The confirmation names the tools by their suite names: map the rules' names back.
+    let listed = app.call(lil_protocol::method::TOOLS_LIST, json!({}));
+    let suite: Vec<String> = listed["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("tools/list: {listed}"))
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_string))
+        .collect();
+    let named = |lowered: &[String]| {
+        let mut names: Vec<String> = lowered
+            .iter()
+            .map(|n| {
+                suite
+                    .iter()
+                    .find(|s| lil_protocol::lowering::mcp_name(s) == *n)
+                    .cloned()
+                    .unwrap_or_else(|| n.clone())
+            })
+            .collect();
+        names.sort();
+        names
+    };
+    // The default workspace, by its name, and its settings file by one native path.
+    let workspaces = tool_ok(&mut app, "workspaces.list", json!({}), None);
+    let default = workspaces["workspaces"]
+        .as_array()
+        .expect("workspaces")
+        .iter()
+        .find(|w| w["default"] == true)
+        .unwrap_or_else(|| panic!("the default workspace: {workspaces}"))
+        .clone();
+    let folder = default["path"].as_str().expect("its folder").to_string();
+    // Its file's name, else its folder's (as `workspace_name` reads it).
+    let name = default["name"].as_str().map_or_else(
+        || {
+            std::path::Path::new(&folder)
+                .file_name()
+                .expect("a folder name")
+                .to_string_lossy()
+                .into_owned()
+        },
+        str::to_string,
+    );
+    let settings_path = std::path::Path::new(&folder)
+        .join(".claude")
+        .join("settings.json");
+    assert!(
+        will.contains(&format!(
+            "the default workspace \"{name}\", in the file {}.",
+            settings_path.display()
+        )),
+        "{will}"
+    );
+    assert_eq!(
+        will,
+        lil_core::tools::claude_rules_will(
+            "Add the Claude Code rules",
+            &format!("the default workspace \"{name}\""),
+            std::path::Path::new(&folder),
+            &named(&allow_names),
+            &named(&ask_names)
+        ),
+        "the confirmation named exactly the tools whose rules were added"
+    );
+    for (added, names) in [(&added_allow, &allow_names), (&added_ask, &ask_names)] {
+        let mut wanted: Vec<String> = names
+            .iter()
+            .flat_map(|n| RULE_PREFIXES.iter().map(move |p| format!("{p}{n}")))
+            .filter(|r| !placed.contains(r))
+            .collect();
+        wanted.sort();
+        let mut added = added.clone();
+        added.sort();
+        assert_eq!(
+            added, wanted,
+            "each named tool under both names, nothing else"
+        );
+    }
+
+    // The check is ok now: no suggestion, and still no finding.
+    let listed = tool_ok(&mut app, "diagnostics.checks", json!({}), None);
+    assert_eq!(row(&listed)["state"], "ok", "{listed}");
+    assert!(row(&listed).get("suggestion").is_none(), "{listed}");
+    // It opened no finding of its check's code (the check row names it: the code of the
+    // `claude.rules` check).
+    let checked = row(&listed);
+    assert_eq!(checked["id"], "claude.rules", "{listed}");
+    let code = checked["code"].clone();
+    assert_eq!(
+        code,
+        json!(format!("check.{}", checked["id"].as_str().unwrap())),
+        "{listed}"
+    );
+    let findings = tool_ok(&mut app, "diagnostics.findings", json!({}), None);
+    assert!(
+        !findings["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .any(|f| f["code"] == code),
+        "{findings}"
+    );
+}
+
+/// Makes `path` read-only, or writable again: the fixture stands in for a file the suite can't
+/// write, so it sets the permission itself.
+#[allow(clippy::disallowed_methods, clippy::permissions_set_readonly_false)]
+fn set_readonly(path: &std::path::Path, readonly: bool) {
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(readonly);
+    std::fs::set_permissions(path, permissions).unwrap();
+}

@@ -22,8 +22,8 @@ LCard {
     property var thumbs: Thumbs
 
     property bool clearing: false
-    // Why the last clear failed, in words; "" when it didn't.
-    property string clearProblem
+    // Why the last clear failed (its ErrorBody); null when it didn't.
+    property var clearError: null
     // The clear has waited `slowWaitMs` (CoreCall.SLOW_WAIT_MS; a test sets less).
     property bool slow: false
     property int slowWaitMs: CoreCall.SLOW_WAIT_MS
@@ -54,7 +54,7 @@ LCard {
     function clear() {
         clearing = true
         slow = false
-        clearProblem = ""
+        clearError = null
         _clearCall = CoreCall.call(core, "diagnostics.clear_thumbs", {}, {
             owner: root,
             slowAfterMs: root.slowWaitMs,
@@ -67,7 +67,7 @@ LCard {
             },
             error: e => {
                 root._ended()
-                root.clearProblem = "The thumbnail cache wasn't cleared: " + Words.errorText(root.core, e)
+                root.clearError = e
             }
         })
     }
@@ -105,10 +105,10 @@ LCard {
             text: "Over the cap, the thumbnails used least recently go first, large ones before small ones. "
                   + "The cap is [thumbnails] cache_cap_mib in suite.toml, read when the core starts."
         }
-        LineText {
-            visible: text !== ""
-            tone: "warning"
-            text: root.clearProblem !== "" ? root.clearProblem : Words.errorText(root.core, root.read.error)
+        ErrorLine {
+            core: root.core
+            error: root.clearError || root.read.error
+            prefix: root.clearError ? "The thumbnail cache wasn't cleared: " : ""
         }
         LButton {
             id: clearButton

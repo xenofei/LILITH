@@ -1,12 +1,17 @@
 // grab_diagnostics: the Diagnostics and Backups panels offscreen, saved as
 // <grab dir>/diagnostics-<state>.png (LIL_GRAB_DIR, else CMake's build/<preset>/grabs) for the
 // reviewer, on FakeCore's scripted answers: the panel alone at the shell's 1280 x 800 with
-// everything in order, the same with problems on each card, scrolled to its end, the panel docked
-// in the shell's Default layout, and the Backups panel's empty state. Each grab must have the
-// window's size and not be one flat colour.
+// everything in order (Diagnostics' checks all passing), the same with problems on each card and
+// findings that need you, scrolled to its end, the panel docked in the shell's Default layout,
+// each with Diagnostics answered, and the Backups panel's empty state; and the quiet panel's states
+// (findings-none, findings-some, finding-open, health-card and suggested-setup) with the
+// confirmations its buttons ask (suggested-setup-confirmation, orphan-trash-confirmation and
+// restart-core-confirmation). Each grab must have the window's size and not be one flat colour.
 import QtQuick
 import QtTest
 import Lilith.UiKit
+import "CoreShapes.js" as Shapes
+import "ConfirmShapes.js" as Confirm
 
 TestCase {
     id: tc
@@ -73,6 +78,26 @@ TestCase {
     Component {
         id: shellComponent
         ShellWindow {}
+    }
+
+    Component {
+        id: confirmationsComponent
+        Window {
+            id: host
+            required property var core
+            readonly property alias panel: confirmations
+            width: 1280
+            height: 800
+            visible: true
+            color: Theme.bg
+
+            ConfirmationsPanel {
+                id: confirmations
+                anchors.fill: parent
+                core: host.core
+                title: "Confirmations"
+            }
+        }
     }
 
     property var answered: ({})
@@ -207,7 +232,10 @@ TestCase {
         const core = fakeComponent.createObject(tc)
         const host = makeHost(core)
         load(core)
+        loadDiagnostics(core, [])
+        answer(core, isTool("diagnostics.thumbs"), {bytes: 151000000, entries: 1240, cap_bytes: 524288000})
         tryVerify(() => host.panel.models.view.count === 5 && host.panel.log.view.count === 24, 5000)
+        tryCompare(host.panel.statusLine, "line", "All checks pass", 5000)
         save(host, "ok")
         host.panel.scroller.contentY = Math.max(0, host.panel.scroller.contentHeight - host.panel.scroller.height)
         save(host, "ok-end")
@@ -217,7 +245,10 @@ TestCase {
         const core = fakeComponent.createObject(tc)
         const host = makeHost(core)
         load(core, problems())
+        loadQuietFindings(core)
         tryVerify(() => host.panel.errors.rows.length === 2 && host.panel.models.view.count === 1, 5000)
+        tryVerify(() => host.panel.findingsList.repeater.count === 5, 5000)
+        tryCompare(host.panel.statusLine, "line", "3 things need you", 5000)
         save(host, "problems")
     }
 
@@ -225,6 +256,8 @@ TestCase {
         const core = fakeComponent.createObject(tc)
         const host = makeHost(core)
         load(core)
+        loadDiagnostics(core, [])
+        tryCompare(host.panel.statusLine, "line", "All checks pass", 5000)
         const dir = TestFiles.newDir("grab-bundle")
         verify(TestFiles.write(dir + "/source.zip", "bytes"))
         host.panel.exportTo("file:///" + dir + "/lilith.zip")
@@ -244,6 +277,9 @@ TestCase {
         shell.docks.diagnostics.setAsCurrentTab()
         tryVerify(() => shell.docks.diagnostics.content.visible && shell.docks.diagnostics.content.width > 0, 5000)
         core.emit("engines", "event", {kind: "status", engine: engine()})
+        // What the docked panel shows: Diagnostics' own reads answered, every check passing.
+        loadDiagnostics(core, [])
+        tryCompare(shell.docks.diagnostics.content.statusLine, "line", "All checks pass", 5000)
         save(shell, "docked")
         shell.destroy()
         wait(100)
@@ -253,5 +289,110 @@ TestCase {
         const core = fakeComponent.createObject(tc)
         const host = createTemporaryObject(backupsComponent, tc, {core: core})
         save(host, "backups")
+    }
+
+    // --- The quiet panel ------------------------------------------------------------------------
+
+    // Answers the panel's reads of Diagnostics' own.
+    function loadDiagnostics(core, findings, health, checks) {
+        answer(core, isTool("diagnostics.findings"), {findings: findings || []})
+        answer(core, isTool("diagnostics.health"), health || Shapes.diagnosticsHealth())
+        answer(core, isTool("diagnostics.checks"), {checks: checks || [Shapes.checkInfo()]})
+    }
+
+    // The quiet findings, and their workspace's name, which the panel reads for a finding at one.
+    function loadQuietFindings(core) {
+        loadDiagnostics(core, Shapes.quietFindings())
+        answer(core, isTool("workspaces.list"), {workspaces: Shapes.quietWorkspaces(), next_cursor: null})
+    }
+
+    function test_grab_findings_none() { // spec: QA-116, QA-113
+        const core = fakeComponent.createObject(tc)
+        const host = makeHost(core)
+        load(core)
+        loadDiagnostics(core, [])
+        tryVerify(() => host.panel.statusLine.line === "All checks pass", 5000)
+        save(host, "findings-none")
+    }
+
+    function test_grab_findings_some() { // spec: QA-116, QA-113
+        const core = fakeComponent.createObject(tc)
+        const host = makeHost(core)
+        load(core)
+        loadQuietFindings(core)
+        tryVerify(() => host.panel.findingsList.repeater.count === 5, 5000)
+        save(host, "findings-some")
+    }
+
+    function test_grab_finding_open() { // spec: QA-111, QA-114
+        const core = fakeComponent.createObject(tc)
+        const host = makeHost(core)
+        load(core)
+        loadQuietFindings(core)
+        tryVerify(() => host.panel.findingsList.repeater.count === 5, 5000)
+        const f = Shapes.quietFindings()[2]
+        host.panel.findingsList.selected(f.id)
+        answer(core, isTool("diagnostics.finding"), Shapes.quietDetail(f))
+        tryVerify(() => host.panel.findingDetail.fixRepeater.count === 2 && host.panel.findingDetail.actionRepeater.count === 5, 5000)
+        save(host, "finding-open")
+        // Snooze, Dismiss and Mark as fixed: in the window in the grab of the opened finding.
+        const actions = host.panel.findingDetail.actionRepeater
+        for (let i = 0; i < actions.count; ++i) {
+            const b = actions.itemAt(i)
+            const at = b.mapToItem(host.contentItem, 0, 0)
+            verify(b.visible && at.y >= 0 && at.y + b.height <= host.height, b.text + " is in the grab: " + at.y)
+        }
+    }
+
+    function test_grab_health_card() { // spec: QA-117
+        const core = fakeComponent.createObject(tc)
+        const host = makeHost(core)
+        load(core)
+        const late = {id: "git_floor", last_run: "2026-12-19T10:00:00.000Z", interval_s: 21600, late: true}
+        // A late heartbeat comes with its finding, as the core reports it.
+        const missed = Shapes.finding({id: "F-0a1b31", code: "diagnostics.heartbeat_missed", place: "process:lil-core"})
+        loadDiagnostics(core, [missed], Shapes.diagnosticsHealth({
+            dropped: {client_queue_full: 0, payload_too_large: 2, store_queue_full: 0}, clock_jumps: 1,
+            heartbeats: [{id: "disk_filling", last_run: "2026-12-20T10:00:00.000Z", interval_s: 60, late: false}, late]}))
+        tryVerify(() => host.panel.healthCard.health !== null, 5000)
+        save(host, "health-card")
+    }
+
+    function test_grab_suggested_setup() { // spec: QA-112
+        const core = fakeComponent.createObject(tc)
+        const host = makeHost(core)
+        load(core)
+        loadDiagnostics(core, [], null, [Shapes.checkInfo({state: "info", suggestion: Shapes.claudeRulesSuggestion()})])
+        tryVerify(() => host.panel.suggestedSetup.visible, 5000)
+        save(host, "suggested-setup")
+    }
+
+    // A confirmation the panel's button asks, as an app's own, opened in the Confirmations panel.
+    function grabConfirmation(view, state) {
+        const core = fakeComponent.createObject(tc)
+        const host = createTemporaryObject(confirmationsComponent, tc, {core: core})
+        tryVerify(() => core.calls.some(c => c.kind === "appCall" && c.name === "app/confirmations.list"), 5000)
+        Confirm.answerLists(core, [view], [])
+        tryVerify(() => host.panel.list.loaded, 5000)
+        host.panel.showConfirmation(view.id)
+        tryVerify(() => host.panel.dialogPopup.opened, 5000)
+        save(host, state)
+    }
+
+    function test_grab_suggested_setup_confirmation() { // spec: QA-112, APP-115
+        grabConfirmation(Confirm.view({id: "cf_0000000000000301", tool: "diagnostics.fix", caller_kind: "ui:image",
+                                       arguments: {will: Shapes.claudeRulesWill()}}), "suggested-setup-confirmation")
+    }
+
+    function test_grab_orphan_trash_confirmation() { // spec: QA-112, APP-115
+        grabConfirmation(Confirm.view({id: "cf_0000000000000302", tool: "diagnostics.fix", caller_kind: "ui:image",
+                                       arguments: Shapes.fixAskArguments("F-0a1b2c", "orphan_trash", Shapes.orphanTrashWill())}),
+                         "orphan-trash-confirmation")
+    }
+
+    function test_grab_restart_core_confirmation() { // spec: QA-112, APP-115, ARCH-100
+        grabConfirmation(Confirm.view({id: "cf_0000000000000303", tool: "diagnostics.fix", caller_kind: "ui:image",
+                                       arguments: Shapes.fixAskArguments("F-0a1b32", "restart_core", Shapes.restartCoreWill())}),
+                         "restart-core-confirmation")
     }
 }

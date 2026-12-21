@@ -355,6 +355,53 @@ impl DoctorChecks {
             .unwrap_or_else(|| DoctorCheck::new(id, SKIPPED, "no such doctor check; skipped"))
     }
 
+    /// The tools whose Claude Code rules the `claude_rules` offer would add to the default
+    /// workspace's settings now, by their suite names (`asset.get`; `lil_status` as it is):
+    /// the default workspace's folder, then those to allow and those to ask about, sorted; a
+    /// tool counts when either of its two rules is missing. `Err` says why the settings can't
+    /// be read.
+    pub async fn claude_rules_missing(
+        &self,
+    ) -> Result<(std::path::PathBuf, Vec<String>, Vec<String>), String> {
+        let open = self
+            .default_open("claude.rules")
+            .await
+            .map_err(|skipped| skipped.detail)?;
+        let rel = WsPath::parse(CLAUDE_SETTINGS).expect("the doctor's file names are valid");
+        let text = match open.store.read(&rel).await {
+            Ok(Some(bytes)) => String::from_utf8(bytes)
+                .map_err(|_| format!("{CLAUDE_SETTINGS} is not UTF-8 text"))?,
+            Ok(None) => String::new(),
+            Err(e) => return Err(format!("{CLAUDE_SETTINGS} can't be read: {e}")),
+        };
+        let placed = placed_rules(&text).ok_or_else(|| {
+            format!("{CLAUDE_SETTINGS} is not a JSON object with permissions lists")
+        })?;
+        let tools = self.doctor.tools.get().map_or(&[][..], Vec::as_slice);
+        let (allow, ask) = claude_rules(tools);
+        let suite_name = |lowered: &str| {
+            tools
+                .iter()
+                .find(|t| mcp_name(&t.name) == lowered)
+                .map_or_else(|| lowered.to_string(), |t| t.name.clone())
+        };
+        let names = |rules: Vec<String>| {
+            let mut names: Vec<String> = rules
+                .into_iter()
+                .filter(|rule| !placed.contains(rule))
+                .filter_map(|rule| {
+                    CLAUDE_TOOL_PREFIXES
+                        .iter()
+                        .find_map(|p| rule.strip_prefix(p).map(suite_name))
+                })
+                .collect();
+            names.sort();
+            names.dedup();
+            names
+        };
+        Ok((open.ws.path.clone(), names(allow), names(ask)))
+    }
+
     /// Runs `offer` in the default workspace, written as `caller`'s, as `workspace.doctor {fix:
     /// false, offers: [offer]}` does (a Diagnostics fix, QA-112): the result of the check it
     /// fixes ([`DoctorOffer::check`]). `skipped` when there is no default workspace or it can't
@@ -2091,6 +2138,96 @@ pub fn claude_rules(tools: &[ToolDescriptor]) -> (Vec<String>, Vec<String>) {
     allow.sort();
     ask.sort();
     (allow, ask)
+}
+
+/// The rules `settings` already holds in its `permissions.allow`, `ask` and `deny` lists. Empty
+/// text holds none. `None` when `settings` is not a JSON object, or its `permissions` or one of
+/// those lists has another type (as [`with_rules`] reads it).
+fn placed_rules(settings: &str) -> Option<Vec<String>> {
+    if settings.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let root: Value = serde_json::from_str(settings).ok()?;
+    let Some(permissions) = root.as_object()?.get("permissions") else {
+        return Some(Vec::new());
+    };
+    let permissions = permissions.as_object()?;
+    let mut placed = Vec::new();
+    for list in ["allow", "ask", "deny"] {
+        match permissions.get(list) {
+            None => {}
+            Some(Value::Array(rules)) => {
+                placed.extend(rules.iter().filter_map(Value::as_str).map(str::to_string));
+            }
+            Some(_) => return None,
+        }
+    }
+    Some(placed)
+}
+
+/// What the `claude_rules` offer's confirmation says it will add (QA-112): the tools Claude Code
+/// may then use without asking (`allow`) and those it asks you about each time (`ask`), by the
+/// suite's tool names, grouped in words by the part before their first dot ("asset (get, trash)"),
+/// a tool without a dot by what it does, the default workspace as `workspace` words it ("the
+/// default workspace \"Sketchbook\""), the settings file by its one native path in `folder`, and
+/// that your own rules, the rest of the file and your user-level settings are kept. The two
+/// lists and the folder are what [`DoctorChecks::claude_rules_missing`] gives.
+pub fn claude_rules_will(
+    label: &str,
+    workspace: &str,
+    folder: &Path,
+    allow: &[String],
+    ask: &[String],
+) -> String {
+    let words = |part: &str| part.replace(['_', '.'], " ");
+    // The suite's tools whose names have no dot, by what they do.
+    let alone_words = |name: &str| match name {
+        LIL_STATUS => "the suite's status".to_string(),
+        "open_in" => "opening things in another app".to_string(),
+        other => format!("the {} tool", words(other)),
+    };
+    let list = |names: &[String]| {
+        if names.is_empty() {
+            return "no tools".to_string();
+        }
+        let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+        let mut alone = Vec::new();
+        for name in names {
+            let Some((group, rest)) = name.split_once('.') else {
+                alone.push(alone_words(name));
+                continue;
+            };
+            match groups.iter_mut().find(|(g, _)| g == group) {
+                Some((_, items)) => items.push(words(rest)),
+                None => groups.push((group.to_string(), vec![words(rest)])),
+            }
+        }
+        let mut parts: Vec<String> = groups
+            .into_iter()
+            .map(|(group, items)| format!("{} ({})", words(&group), items.join(", ")))
+            .collect();
+        parts.extend(alone);
+        let n = names.len();
+        format!(
+            "{n} {}: {}",
+            if n == 1 { "tool" } else { "tools" },
+            parts.join("; ")
+        )
+    };
+    // One native path: the file's parts joined in the folder, not `/` after a `\\`.
+    let settings = CLAUDE_SETTINGS
+        .split('/')
+        .fold(folder.to_path_buf(), |path, part| path.join(part));
+    format!(
+        "{label}. It adds permission rules for the suite's tools to the Claude Code settings of \
+         {workspace}, in the file {}. Claude Code may use without asking {}. It asks you each \
+         time before using {}. Each rule is added under both names Claude Code gives the suite's \
+         tools. Your own rules and everything else in the file are kept, and your user-level \
+         Claude Code settings are not touched. Nothing changes unless you approve.",
+        settings.display(),
+        list(allow),
+        list(ask)
+    )
 }
 
 /// `settings` with every rule of `allow` and `ask` that none of its `permissions.allow`, `ask`

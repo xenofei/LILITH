@@ -5,7 +5,9 @@
 // "approval" (a confirmation), "pin" alone (a note pin; "pinned" stays the word for a kept run),
 // "downloads" and "staging" (the Inbox), and "stars" (a rating). A code identifier that holds one
 // of them is in `allowed`, each with its reason. The files that landed after the scan was written
-// (`late`: the region notes files) are checked to be among those read.
+// (`late`: the region notes files) are checked to be among those read. The explanation pages the
+// suite ships (lil-protocol's explanations.toml, which the panels show inline) are read the same
+// way, every text of every page.
 import QtQuick
 import QtTest
 import Qt.labs.folderlistmodel
@@ -199,5 +201,40 @@ TestCase {
             }
         }
         verify(hits.length === 0, hits.length + " string(s) use an avoided word:\n" + hits.join("\n"))
+    }
+
+    // The pages' texts: each `happened`, `matters` and `todo` of explanations.toml, as
+    // [{line, code, text}].
+    function pageTexts(src) {
+        const out = []
+        let code = ""
+        const lines = String(src).split(/\r?\n/)
+        for (let i = 0; i < lines.length; ++i) {
+            const head = /^\["([^"]+)"\]/.exec(lines[i])
+            if (head) {
+                code = head[1]
+                continue
+            }
+            const field = /^(happened|matters|todo) = "(.*)"$/.exec(lines[i])
+            if (field)
+                out.push({line: i + 1, code: code, text: field[2].replace(/\\"/g, "\"")})
+        }
+        return out
+    }
+
+    function test_the_explanation_pages_avoid_the_glossarys_avoided_words() { // spec: APP-163, APP-165, QA-111
+        const url = String(Qt.resolvedUrl("../../../crates/lil-protocol/src/explanations.toml"))
+        const path = url.replace(/^file:\/\/\/?/, Qt.platform.os === "windows" ? "" : "/")
+        const src = TestFiles.read(path)
+        verify(src !== null, "read " + path)
+        const texts = pageTexts(src)
+        verify(texts.length > 300, "the scan reads every page (" + texts.length + " texts)")
+        const hits = []
+        for (const t of texts) {
+            const words = hitsIn(t.text)
+            if (words.length > 0)
+                hits.push("explanations.toml:" + t.line + " (" + t.code + "): " + words.join(", ") + ": " + JSON.stringify(t.text))
+        }
+        verify(hits.length === 0, hits.length + " page text(s) use an avoided word:\n" + hits.join("\n"))
     }
 }

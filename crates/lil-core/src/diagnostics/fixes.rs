@@ -50,7 +50,8 @@
 //!   `caller.not_allowed`, as `workspace.doctor` refuses an agent's offers
 //!   ([`offers_allowed`]).
 //! - **A fix run** ([`FixRun`]) `{id, finding, fix, at, result, undo?}` is kept in the store's
-//!   `fix_runs` and published once as `fix_ran`, and again when undone. A fix that changed
+//!   `fix_runs` and published once as `fix_ran` (a failed one's with `error` {code, message},
+//!   why: a fix you approved has no call to fail), and again when undone. A fix that changed
 //!   something and is `done` claims its finding by the button (`{by: "button", fix, fix_run,
 //!   at}`),
 //!   which makes it `verifying` ([`super::findings`]); one that changes nothing
@@ -75,7 +76,7 @@
 //!   (`suite.committed` at or after the commit's), and an occurrence with no record, or a
 //!   record with neither, when it happened at or after the commit.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::SystemTime;
@@ -97,14 +98,15 @@ use super::detectors::{GitRunning, WorkspaceGit};
 use super::findings::finding_key;
 use super::place::Component;
 use super::store::{FixRunRow, Row, ms};
-use super::{DIAGNOSTICS_TOPIC, Diagnostics, Finding, Place, Refused, lock};
+use super::{CheckState, DIAGNOSTICS_TOPIC, Diagnostics, Finding, Place, Refused, lock};
 use crate::confirm::{ConfState, Confirm, ConfirmRequest};
 use crate::session::Session;
 use crate::store::git_gate::STALE_LOCK_AGE;
 use crate::store::{GitGate, PutBack};
 use crate::telemetry::{format_ts, parse_ts};
 use crate::tools::{
-    DoctorOffer, OrphanFix, OrphanFixRuns, OrphanRun, OrphanWork, offers_allowed, recovery_undo,
+    DoctorOffer, OrphanFix, OrphanFixRuns, OrphanRun, OrphanWork, claude_rules_will,
+    offers_allowed, recovery_undo,
 };
 use lil_protocol::words::{counted, elapsed_text, is_are};
 
@@ -146,8 +148,10 @@ pub fn claims_of(list: &str) -> Vec<(String, i64, u32)> {
         .collect()
 }
 
-/// Whether a fix's run can be undone (Appendix M's "Undo" column).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Whether a fix's run can be undone (Appendix M's "Undo" column), as a finding's offered fix
+/// names it ([`FixOffer`]): `none`, `nothing` or `undoable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum Undo {
     /// It can't be undone, so it asks first (QA-112).
     None,
@@ -282,7 +286,9 @@ struct RestartCore(Arc<dyn CoreRestart>);
 impl FixWork for RestartCore {
     fn cost(&self) -> Option<String> {
         Some(format!(
-            "What the core is running is interrupted and not run again: {}.",
+            "What the core is running is interrupted and not run again: {}. Open documents \
+             keep working and keep autosaving; AI and workspace actions wait until the core is \
+             back.",
             self.0.interrupts()
         ))
     }
@@ -636,7 +642,22 @@ async fn named_workspace(d: &Diagnostics, id: Option<String>) -> Option<Named> {
 fn workspace_words(what: &str, named: Option<&Named>) -> String {
     named.map_or_else(
         || what.to_string(),
-        |(name, folder)| format!("{what} \"{name}\" in the folder {}", folder.display()),
+        |(_, folder)| {
+            format!(
+                "{} in the folder {}",
+                workspace_name_words(what, named),
+                folder.display()
+            )
+        },
+    )
+}
+
+/// A workspace by its name alone, after `what`: `<what> "<name>"`, or `<what>` when it isn't
+/// known; for a confirmation that names its folder another way (the settings file's path).
+fn workspace_name_words(what: &str, named: Option<&Named>) -> String {
+    named.map_or_else(
+        || what.to_string(),
+        |(name, _)| format!("{what} \"{name}\""),
     )
 }
 
@@ -1009,6 +1030,9 @@ pub(super) struct FixBook {
     set: OnceLock<Fixes>,
     runs: Mutex<Runs>,
     waiting: Mutex<HashSet<String>>,
+    /// Why the last approved run of a check's suggested offer didn't work, by check, until
+    /// it is approved again (`Suggestion::failed`).
+    suggestions_failed: Mutex<HashMap<String, FixFailure>>,
 }
 
 /// The fix runs kept, and the work in flight: `fix:<finding key>|<fix>` while a fix runs,
@@ -1029,6 +1053,7 @@ impl FixBook {
                 in_flight: HashSet::new(),
             }),
             waiting: Mutex::new(HashSet::new()),
+            suggestions_failed: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -1055,11 +1080,261 @@ impl FixBook {
     }
 }
 
+/// One fix a finding offers, as `diagnostics.finding` answers it (`fixes`): its id, its
+/// button's label, whether it asks you first and whether its run can be undone. The app makes
+/// its buttons from these alone, so they are always the running core's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct FixOffer {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub asks: bool,
+    pub undo: Undo,
+}
+
+/// What a setup check suggests (owner decision 2026-12-20; Appendix M "Tools",
+/// `diagnostics.checks`): while its last result is `info`, what is missing in plain words and
+/// the offer that adds it, which asks first. It opens no finding; `diagnostics.fix {check, fix}`
+/// runs it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Suggestion {
+    /// What is missing, in plain words.
+    pub text: &'static str,
+    /// The offer that adds it.
+    pub fix: FixOffer,
+    /// Why its last approved run didn't work, while the check still suggests it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed: Option<FixFailure>,
+}
+
+/// Why a fix you approved didn't work, as Diagnostics shows it beside its code's page
+/// (QA-111): the code (`diagnostics.fix_failed`) and what went wrong.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct FixFailure {
+    pub code: String,
+    pub message: String,
+}
+
+impl FixFailure {
+    fn new(message: impl Into<String>) -> FixFailure {
+        FixFailure {
+            code: codes::DIAGNOSTICS_FIX_FAILED.code.to_string(),
+            message: message.into(),
+        }
+    }
+}
+
+/// The setup checks a suggestion completes while their last result is `info`: the check, the
+/// offer and what is missing.
+const SUGGESTED: [(&str, FixId, &str); 1] = [(
+    "claude.rules",
+    FixId::ClaudeRules,
+    "Claude Code is missing permission rules for the suite's tools in this workspace, so it \
+     asks you before it uses them.",
+)];
+
+/// The doctor's offer that fix `id` runs, for one of `workspace.doctor`'s offers.
+const fn offer_of(id: FixId) -> Option<DoctorOffer> {
+    match id {
+        FixId::LfsBaseline => Some(DoctorOffer::LfsBaseline),
+        FixId::PreCommit => Some(DoctorOffer::PreCommit),
+        FixId::LegacyNames => Some(DoctorOffer::LegacyNames),
+        FixId::ClaudeRules => Some(DoctorOffer::ClaudeRules),
+        _ => None,
+    }
+}
+
 impl Diagnostics {
     /// Sets the fixes it runs (the server's [`Fixes::new`]), once; a second call is ignored.
     pub fn set_fixes(&self, fixes: Fixes) {
         let set = self.fixes.set.set(fixes).is_ok();
         debug_assert!(set, "Diagnostics::set_fixes called twice");
+    }
+
+    /// What check `id` suggests while its last result is `state` ([`Suggestion`]); none while
+    /// it isn't `info`, for a check no suggestion completes, or while this core runs no fixes.
+    pub(super) fn suggestion(&self, id: &str, state: Option<CheckState>) -> Option<Suggestion> {
+        if state != Some(CheckState::Info) {
+            return None;
+        }
+        let (_, fix_id, text) = SUGGESTED.iter().find(|(check, ..)| *check == id)?;
+        let fix = self.fixes.set.get()?.get(fix_id.id())?;
+        Some(Suggestion {
+            text,
+            fix: FixOffer {
+                id: fix.id.id(),
+                label: fix.label,
+                asks: fix.asks,
+                undo: fix.undo,
+            },
+            failed: lock(&self.fixes.suggestions_failed).get(id).cloned(),
+        })
+    }
+
+    /// `diagnostics.fix {check, fix}`: asks you to run check `check`'s suggested offer `fix`
+    /// ([`Suggestion`]), naming exactly what it adds, and runs it on your approval, then runs
+    /// the check again; nothing is opened, claimed or recorded as a fix run, and a deny, an
+    /// expiry or a cancel changes nothing.
+    ///
+    /// # Errors
+    /// `diagnostics.finding_unknown` for a check Diagnostics doesn't hold; `params.invalid` when
+    /// the check suggests no such fix now (its last result isn't `info`); `confirm.unavailable`
+    /// when no one can be asked; `caller.not_allowed` for an agent; `diagnostics.fix_failed`
+    /// when what it would add can't be read.
+    pub async fn suggested_fix(
+        self: &Arc<Self>,
+        check: &str,
+        fix: &str,
+        session: &Session,
+        trace_id: &str,
+    ) -> Result<PendingConfirmation, ErrorBody> {
+        let error = |code: &CodeSpec, message: String| ErrorBody::new(code, message, trace_id);
+        let state = self.check_state(check).ok_or_else(|| {
+            error(
+                &codes::DIAGNOSTICS_FINDING_UNKNOWN,
+                format!("Diagnostics has no check {check}; diagnostics.checks lists them"),
+            )
+        })?;
+        let suggested = self
+            .suggestion(check, state)
+            .filter(|s| s.fix.id == fix)
+            .ok_or_else(|| {
+                error(
+                    &codes::PARAMS_INVALID,
+                    format!(
+                        "check {check} suggests no fix {fix} now: only a check whose last \
+                         result is info suggests its offer (diagnostics.checks shows it)"
+                    ),
+                )
+            })?;
+        let fixes = self.fixes.set.get().ok_or_else(|| {
+            error(
+                &codes::DIAGNOSTICS_FIX_FAILED,
+                "This core runs no fixes; nothing was changed.".to_string(),
+            )
+        })?;
+        let chosen = fixes
+            .get(suggested.fix.id)
+            .expect("a suggestion's fix is registered");
+        if session.non_interactive {
+            return Err(unavailable(chosen, trace_id));
+        }
+        if !offers_allowed(session) {
+            return Err(error(
+                &codes::CALLER_NOT_ALLOWED,
+                format!(
+                    "\"{}\" runs only for you, from the app or lil in a terminal, as \
+                     workspace.doctor's offers do; this session can't run it. Nothing was changed.",
+                    chosen.label
+                ),
+            ));
+        }
+        let (doctor, offer) = match (self.doctor(), offer_of(chosen.id)) {
+            (Some(doctor), Some(offer)) => (doctor.clone(), offer),
+            _ => {
+                return Err(error(
+                    &codes::DIAGNOSTICS_FIX_FAILED,
+                    "This core runs no workspace checks; nothing was asked or changed.".to_string(),
+                ));
+            }
+        };
+        let will = match offer {
+            DoctorOffer::ClaudeRules => {
+                let (folder, allow, ask) = doctor.claude_rules_missing().await.map_err(|why| {
+                    error(
+                        &codes::DIAGNOSTICS_FIX_FAILED,
+                        format!(
+                            "\"{}\" can't run: {why}. Nothing was asked or changed.",
+                            chosen.label
+                        ),
+                    )
+                })?;
+                let named = named_workspace(self, None).await;
+                let workspace = workspace_name_words("the default workspace", named.as_ref());
+                claude_rules_will(chosen.label, &workspace, &folder, &allow, &ask)
+            }
+            _ => format!("{}.", chosen.label),
+        };
+        let unavailable = || unavailable(chosen, trace_id);
+        let confirm = fixes.confirm.upgrade().ok_or_else(unavailable)?;
+        if !confirm.answerable().await {
+            return Err(unavailable());
+        }
+        // Only `will` is shown: it names what the offer adds in plain words. The hash names the
+        // check and the offer, so the same suggestion gives the same confirmation while it waits.
+        let hashed = json!({"check": check, "fix": chosen.id.id()});
+        let request = ConfirmRequest {
+            scope: format!("{}|{NO_WORKSPACE}", session.caller),
+            idem_key: format!("diagnostics.fix|check|{check}|{}", chosen.id.id()),
+            tool: "diagnostics.fix".to_string(),
+            args_hash: args_hash(&hashed),
+            arguments: json!({ "will": will }),
+            caller_kind: session.caller.to_string(),
+            session_id: session.id.clone(),
+            project: None,
+            covers: vec![Cover::Confirm],
+            cap: None,
+            files: None,
+            facts: None,
+            facts_sha256: None,
+        };
+        let pending = confirm.request(request).await.map_err(|e| {
+            ErrorBody::new(
+                &codes::STATE_UNAVAILABLE,
+                format!(
+                    "The core's state database is not available, so the fix can't be confirmed; \
+                     try again ({e})."
+                ),
+                trace_id,
+            )
+        })?;
+        let id = pending.confirmation_id.clone();
+        if lock(&self.fixes.waiting).insert(id.clone()) {
+            let weak = Arc::downgrade(self);
+            let (check, caller) = (check.to_string(), session.caller.clone());
+            tokio::spawn(async move {
+                let answer = confirm.wait_end(&id).await;
+                let Some(d) = weak.upgrade() else {
+                    return;
+                };
+                lock(&d.fixes.waiting).remove(&id);
+                if answer != Some(ConfState::Approved) {
+                    return;
+                }
+                let Some(_running) = d.fixes.begin(format!("suggested:{check}")) else {
+                    tracing::info!(confirmation = %id, "an approved suggestion is already running");
+                    return;
+                };
+                lock(&d.fixes.suggestions_failed).remove(&check);
+                let done = doctor.offer(offer, &caller).await;
+                tracing::info!(confirmation = %id, state = %done.state, "a suggested fix ran");
+                // A run that didn't work says why on the suggestion while the check still
+                // suggests it (the check's own run below reads again what is missing).
+                if !matches!(done.state.as_str(), "ok" | "fixed") {
+                    lock(&d.fixes.suggestions_failed)
+                        .insert(check.clone(), FixFailure::new(done.detail));
+                }
+                d.run_check(&check).await;
+            });
+        }
+        Ok(pending)
+    }
+
+    /// The fixes a finding of `code` at `place` offers: [`fixes_at`]'s, in order, each as this
+    /// core's registry has it; none while it runs no fixes, as `diagnostics.fix` then runs none.
+    pub fn fix_offers(&self, code: &str, place: &str) -> Vec<FixOffer> {
+        let Some(fixes) = self.fixes.set.get() else {
+            return Vec::new();
+        };
+        fixes_at(code, place)
+            .iter()
+            .filter_map(|id| fixes.get(id.id()))
+            .map(|fix| FixOffer {
+                id: fix.id.id(),
+                label: fix.label,
+                asks: fix.asks,
+                undo: fix.undo,
+            })
+            .collect()
     }
 
     /// `diagnostics.fix`: runs fix `fix` of the finding `finding` for `session` (module docs).
@@ -1341,13 +1616,13 @@ impl Diagnostics {
         let ran = match outcome {
             Ok(ran) => ran,
             Err(why) => {
-                self.keep_run(key, &run);
+                self.keep_run(key, &run, Some(&why));
                 return Err((run, why));
             }
         };
         run.result = FixResult::Done;
         run.undo = ran.undo;
-        self.keep_run(key, &run);
+        self.keep_run(key, &run, None);
         if fix.undo != Undo::Nothing {
             let claim =
                 json!({"by": "button", "fix": fix.id.id(), "fix_run": run.id, "at": run.at});
@@ -1362,8 +1637,8 @@ impl Diagnostics {
     }
 
     /// Keeps `run` of the finding of store key `key` (a new one, or an undo of a kept one) and
-    /// publishes its `fix_ran`.
-    fn keep_run(&self, key: &str, run: &FixRun) {
+    /// publishes its `fix_ran`, with `error` saying why when it failed (`why`).
+    fn keep_run(&self, key: &str, run: &FixRun, why: Option<&str>) {
         let recorded = Recorded {
             key: key.to_string(),
             run: run.clone(),
@@ -1376,16 +1651,17 @@ impl Diagnostics {
             }
         }
         self.store.write(vec![recorded.row()]);
-        self.events.publish(
-            DIAGNOSTICS_TOPIC,
-            json!({
-                "kind": "fix_ran",
-                "fix_run": run.id,
-                "finding": run.finding,
-                "fix": run.fix,
-                "result": run.result.as_str(),
-            }),
-        );
+        let mut data = json!({
+            "kind": "fix_ran",
+            "fix_run": run.id,
+            "finding": run.finding,
+            "fix": run.fix,
+            "result": run.result.as_str(),
+        });
+        if let Some(why) = why {
+            data["error"] = json!(FixFailure::new(why));
+        }
+        self.events.publish(DIAGNOSTICS_TOPIC, data);
     }
 
     /// `diagnostics.undo`: undoes fix run `id` (module docs).
@@ -1483,7 +1759,7 @@ impl Diagnostics {
             })?;
         let mut run = recorded.run;
         run.result = FixResult::Undone;
-        self.keep_run(&recorded.key, &run);
+        self.keep_run(&recorded.key, &run, None);
         self.change(|f, _, fx| f.withdraw(&recorded.key, &run.id, fx));
         Ok(run)
     }

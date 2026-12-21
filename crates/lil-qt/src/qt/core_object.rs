@@ -67,7 +67,11 @@
 //! - **Others:** `retryNow()` (the Unavailable banner's "Try again"), `endSession()` (the app
 //!   closes: the session ends now, and every later request fails `core.unreachable`),
 //!   `shownText(text, maxChars)` (`lil_parse::shown_text`, P4a-R8), `shownLinkText(text,
-//!   maxChars)` (`args::shown_outside`, P4a-R9).
+//!   maxChars)` (`args::shown_outside`, P4a-R9), and `explanationPage(code)` (QA-111): an error
+//!   code's plain page, `{happened, matters, todo}`, from the pages the suite ships
+//!   (`lil_protocol::explanations`, the same compiled text the core reads), so it shows with no
+//!   core and while the core doesn't answer; null for a code with no page. The app keeps no
+//!   copy of the pages.
 //!
 //! The session starts only in a process that asked for one ([`super::serve`]): lil-image does,
 //! the QML tests don't, and there every request fails `core.unreachable` and the connection is
@@ -78,7 +82,7 @@ use core::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use cxx_qt::{CxxQtType, Threading};
-use cxx_qt_lib::{QString, QVariant};
+use cxx_qt_lib::{QMap, QMapPair_QString_QVariant, QString, QVariant};
 use lil_protocol::EventKind;
 use tokio::task::AbortHandle;
 
@@ -146,6 +150,11 @@ pub mod qobject {
         /// token split by a visible mark or written in fullwidth digits still shows (P4a-R9).
         #[qinvokable]
         fn shown_link_text(self: &Core, text: &QString, max_chars: i32) -> QString;
+
+        /// `code`'s explanation page, `{happened, matters, todo}`, or null for a code with none
+        /// (QA-111).
+        #[qinvokable]
+        fn explanation_page(self: &Core, code: &QString) -> QVariant;
 
         /// Switches to workspace `id` with a new hello (P4a-R34).
         #[qinvokable]
@@ -554,6 +563,10 @@ impl qobject::Core {
         QString::from(lil_parse::shown_text(&text.to_string(), max).as_str())
     }
 
+    pub fn explanation_page(&self, code: &QString) -> QVariant {
+        page_variant(&code.to_string())
+    }
+
     pub fn shown_link_text(&self, text: &QString, max_chars: i32) -> QString {
         let max = usize::try_from(max_chars).unwrap_or(0);
         QString::from(crate::args::shown_outside(&text.to_string(), max).as_str())
@@ -587,5 +600,65 @@ impl qobject::Core {
             .as_ref()
             .and_then(|r| r.last_seq(&topic.to_string()))
             .map_or(-1.0, |seq| seq as f64)
+    }
+}
+
+/// `code`'s page from `lil_protocol::explanations` as a map of its three parts; an invalid
+/// variant (QML's null) for a code with no page.
+fn page_variant(code: &str) -> QVariant {
+    let Some(page) = lil_protocol::explanations::page(code) else {
+        return QVariant::default();
+    };
+    let mut map = QMap::<QMapPair_QString_QVariant>::default();
+    for (part, text) in [
+        ("happened", &page.happened),
+        ("matters", &page.matters),
+        ("todo", &page.todo),
+    ] {
+        map.insert(
+            QString::from(part),
+            QVariant::from(&QString::from(text.as_str())),
+        );
+    }
+    QVariant::from(&map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// QA-111: `Core.explanationPage` gives every catalogue code's page as the suite ships it,
+    /// part for part, and null for a code with none.
+    #[test]
+    fn explanation_page_is_the_shipped_page_of_every_code() {
+        for spec in lil_protocol::codes::ALL {
+            let page = lil_protocol::explanations::page(spec.code)
+                .unwrap_or_else(|| panic!("{} has a page", spec.code));
+            let map = page_variant(spec.code)
+                .value::<QMap<QMapPair_QString_QVariant>>()
+                .unwrap_or_else(|| panic!("{}'s page is a map", spec.code));
+            assert_eq!(map.len(), 3, "{}: three parts", spec.code);
+            for (part, text) in [
+                ("happened", &page.happened),
+                ("matters", &page.matters),
+                ("todo", &page.todo),
+            ] {
+                let shown = map
+                    .get(&QString::from(part))
+                    .and_then(|v| v.value::<QString>())
+                    .map(|q| q.to_string());
+                assert_eq!(
+                    shown.as_deref(),
+                    Some(text.as_str()),
+                    "{} {part}",
+                    spec.code
+                );
+            }
+        }
+        assert!(
+            page_variant("no.such_code")
+                .value::<QMap<QMapPair_QString_QVariant>>()
+                .is_none()
+        );
     }
 }

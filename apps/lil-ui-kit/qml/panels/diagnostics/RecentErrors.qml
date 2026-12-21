@@ -1,8 +1,11 @@
-// The recent errors by code (ARCH-121, QA-083), from `diagnostics.recent`, read again on each
+// The recent errors by code (ARCH-121, QA-083), each headed by its code's title (its page's first
+// sentence, never the code), from `diagnostics.recent`, read again on each
 // event of the `diagnostics` topic, at most once a second: an event names the code but not the
 // message. The core keeps them redacted; they can still name your files, so they are shown as
-// untrusted text and logged nowhere new. A row for a job's failure offers "Show the job". The rows
-// are kept by code and updated in place, so a re-read leaves the keyboard focus where it was.
+// untrusted text and logged nowhere new. A row names no tool or job id: a row for a job's failure
+// offers "Show the job", which opens it. Each row
+// opens its code's page inline ("What this means", folded). The rows are kept by code and updated in
+// place, so a re-read leaves the keyboard focus where it was.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -75,7 +78,7 @@ LCard {
 
     function headLine(row) {
         const times = row.times === 1 ? "once" : MoneyText.count(String(row.times)) + " times"
-        return Words.shown(core, row.code, 120) + " · " + times
+        return Words.findingTitle(core, row.code) + " · " + times
     }
 
     function detailLine(row) {
@@ -83,10 +86,6 @@ LCard {
         if (row.times > 1)
             parts.push("first " + Words.when(core, row.first_at))
         parts.push("last " + Words.when(core, row.last_at))
-        if (row.last_tool !== "")
-            parts.push("from " + Words.shown(core, row.last_tool, 80))
-        if (row.last_job_id !== "")
-            parts.push("job " + Words.shown(core, row.last_job_id, 60))
         return parts.join(", ")
     }
 
@@ -112,10 +111,9 @@ LCard {
         width: parent.width
         spacing: Theme.spacing
 
-        LineText {
-            visible: text !== ""
-            tone: "warning"
-            text: Words.errorText(root.core, errorsRead.error)
+        ErrorLine {
+            core: root.core
+            error: errorsRead.error
         }
         LineText {
             visible: errorsRead.loaded && root.rows.length === 0
@@ -151,11 +149,17 @@ LCard {
                 LineText {
                     text: Words.shown(root.core, row.last_message, 600)
                 }
+                PageSection {
+                    objectName: "errorPage"
+                    core: root.core
+                    code: row.code
+                    expanded: false
+                }
                 LButton {
                     id: jobButton
                     visible: row.last_job_id !== ""
                     text: "Show the job"
-                    Accessible.name: "Show the job of " + Words.shown(root.core, row.code, 120)
+                    Accessible.name: "Show the job that failed: " + Words.findingTitle(root.core, row.code)
                     onClicked: root.showJob(row.last_job_id)
                 }
             }

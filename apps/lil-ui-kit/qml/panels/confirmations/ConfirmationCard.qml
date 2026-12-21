@@ -1,5 +1,11 @@
 // One confirmation's facts (APP-115, APP-045): who asked, the exact action, the kind of request and
-// the time left. The tool and every argument are what the core sent, not a summary, as plain text
+// the time left. A request one of the suite's apps made for an action you started in it (`ui:*`)
+// says so in words ("You asked for a Diagnostics fix", "You asked in LILITH Image"); a tool without
+// a name in words is "another action in LILITH Image", its exact name under the folded "Details".
+// A Diagnostics fix that says what it will do (`will`) shows that alone under "It will:", without
+// its key: its other arguments (`finding`, `fix`) are ids the core reads, not words for you. Any
+// other request of an app is shown exactly, and so is every agent's request. The
+// tool and every argument are what the core sent, not a summary, as plain text
 // (lil_qt::confirm_text, P4a-R8): every invisible character is a marker, a value's extra lines carry a
 // continuation mark and its key stands apart, so a value can't pass for another argument, and a value
 // that isn't all shown says so. The paths a call touches are listed when the tool declares them
@@ -37,11 +43,32 @@ LCard {
 
     // The row came as a stub (ARCH-025: too large to list): its id and state only.
     readonly property bool rowCut: !!view && !!view.row_cut
-    // The arguments as shown: [{key, text, cut}].
-    readonly property var argumentRows: view && view.shown ? view.shown.rows : []
+    // The arguments as shown: [{key, text, cut}]; for an app's own Diagnostics fix that says what
+    // it will do, its `will` alone.
+    readonly property var argumentRows: {
+        const rows = view && view.shown ? view.shown.rows : []
+        if (!own || view.tool !== "diagnostics.fix")
+            return rows
+        const list = []
+        for (let i = 0; i < (Number(rows.length) || 0); ++i)
+            list.push(rows[i])
+        const will = list.filter(r => r.key === "will")
+        return will.length > 0 ? will : list
+    }
+    // An app's own Diagnostics fix says what it will do: "It will:" and no `will` key.
+    readonly property bool saysWill: own && view.tool === "diagnostics.fix" && argumentRows.length > 0
+                                     && argumentRows[0].key === "will"
     readonly property string whoText: view && !rowCut ? Words.who(view.caller_kind, _shown) : ""
-    readonly property string actionText: view && !rowCut ? _shown(view.tool, 200) : ""
+    // One of the suite's apps asked, for your own click: its action and kind are said in words, and
+    // what it will do (`will`) comes first, without its key. An agent's request is shown exactly.
+    readonly property bool own: !!view && !rowCut && Words.isOwn(view.caller_kind)
+    readonly property string actionText: !view || rowCut ? ""
+        : own ? Words.actionName(view.tool, view.caller_kind, _shown) : _shown(view.tool, 200)
+    // An app's own request for a tool without a name in words: its exact name, folded away.
+    readonly property bool hasDetails: own && Words.plainAction(view.tool) === ""
+    readonly property alias details: details
     readonly property string kindText: !view || rowCut ? ""
+        : own ? "You asked in " + Words.appName(view.caller_kind, _shown) + (Words.coversCap(view) ? ". It counts against a spending cap" : "")
         : Words.coversCap(view) && Words.coversConfirm(view) ? "Agent request and spending cap"
         : Words.coversCap(view) ? "Spending cap" : "Agent request"
     property real nowMs: Date.now()
@@ -103,6 +130,7 @@ LCard {
     // Each name from outside is isolated: its own letters can't reorder the words beside it.
     readonly property string actionTitle: !view ? _shown(confirmationId, 60)
                                           : rowCut ? Words.ltr("Request " + Words.isolate(_shown(view.id, 60)))
+                                                : own ? Words.ltr("You asked for " + Words.isolate(actionText))
                                                 : Words.ltr(Words.isolate(whoText) + " asks to run " + Words.isolate(actionText))
     readonly property string factsText: kindText + (view && view.project ? " · project " + Words.isolate(_shown(view.project, 100)) : "")
                                         + (countdownText !== "" ? " · " + countdownText : "")
@@ -194,7 +222,7 @@ LCard {
         Text {
             width: parent.width
             visible: root.argumentRows.length > 0 || (!!root.view && !!root.view.shown && !root.view.shown.over)
-            text: root.argumentRows.length > 0 ? "Exact action:" : "No arguments."
+            text: root.argumentRows.length === 0 ? "No arguments." : root.saysWill ? "It will:" : "Exact action:"
             textFormat: Text.PlainText
             color: Theme.textMuted
             font.pixelSize: Theme.fontSize
@@ -258,7 +286,8 @@ LCard {
                         id: keyText
                         width: parent.width
                         visible: text !== ""
-                        text: argument.modelData.key !== "" ? Words.ltr(argument.modelData.key) : ""
+                        text: argument.modelData.key !== "" && !(root.saysWill && argument.modelData.key === "will")
+                              ? Words.ltr(argument.modelData.key) : ""
                         textFormat: Text.PlainText
                         color: Theme.textMuted
                         font.pixelSize: Theme.fontSize
@@ -271,14 +300,25 @@ LCard {
                     Text {
                         id: valueText
                         width: parent.width
-                        text: Words.ltr(argument.previewCut ? argument.modelData.text.slice(0, root.previewChars) + "…"
-                                                            : argument.modelData.text)
+                        readonly property string shownText: argument.previewCut ? argument.modelData.text.slice(0, root.previewChars) + "…"
+                                                                                : argument.modelData.text
+                        // A fix's `will` is prose: a path that fits on a line stays whole, a longer
+                        // one breaks only at its separators.
+                        text: Words.ltr(root.saysWill ? Words.pathBreaks(shownText, w => valueMetrics.advanceWidth(w) <= width)
+                                                      : shownText)
                         textFormat: Text.PlainText
                         color: Theme.text
                         font.pixelSize: Theme.fontSize
-                        wrapMode: Text.WrapAnywhere
+                        // Whole words where they fit, so prose reads; a long unbroken value still
+                        // wraps anywhere, every character shown.
+                        wrapMode: Text.WrapAtWordBoundaryOrAnywhere
                         Accessible.role: Accessible.StaticText
                         Accessible.name: Words.spoken(text)
+
+                        FontMetrics {
+                            id: valueMetrics
+                            font: valueText.font
+                        }
                     }
 
                     Text {
@@ -308,6 +348,25 @@ LCard {
                         Accessible.name: text
                     }
                 }
+            }
+        }
+
+        LSection {
+            id: details
+            width: parent.width
+            visible: root.hasDetails
+            title: "Details"
+            expanded: false
+
+            Text {
+                width: details.width
+                text: root.hasDetails ? Words.ltr("Action id: " + Words.isolate(root._shown(root.view.tool, 200))) : ""
+                textFormat: Text.PlainText
+                color: Theme.textMuted
+                font.pixelSize: Theme.fontSize
+                wrapMode: Text.WrapAnywhere
+                Accessible.role: Accessible.StaticText
+                Accessible.name: Words.spoken(text)
             }
         }
 

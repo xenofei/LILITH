@@ -91,7 +91,11 @@ ListView {
         readonly property var view: root.list.view(cid)
         // A row too large to list (ARCH-025) is a stub of its id and state.
         readonly property bool rowCut: !!view && !!view.row_cut
-        readonly property string actionText: view ? ConfirmInput.shownLine(String(rowCut ? view.id : view.tool), 200) : ""
+        // An app's own request by its action in words ("another action" for a tool without a
+        // name, as the row names the app after it), an agent's by its exact tool.
+        readonly property string actionText: !view ? "" : rowCut ? ConfirmInput.shownLine(String(view.id), 200)
+            : Words.isOwn(view.caller_kind) ? (Words.plainAction(view.tool) || "another action")
+            : ConfirmInput.shownLine(String(view.tool), 200)
         readonly property string whoText: view ? Words.who(view.caller_kind, (t, n) => ConfirmInput.shownLine(t, n)) : ""
         readonly property string outcomeText: view ? Words.outcome(view, false) : ""
 

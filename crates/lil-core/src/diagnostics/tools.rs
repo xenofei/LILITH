@@ -14,7 +14,7 @@ use super::findings::is_zero;
 use super::known::{self, KnownIssue};
 use super::{
     CheckInfo, DEFAULT_RECENT, DIAGNOSTICS_MODULE, Detail, Diagnostics, ErrorGroup, Finding,
-    FixAnswer, FixRun, MAX_EVENT_PAGE, MAX_RECENT, Occurrence, Refused, State,
+    FixAnswer, FixOffer, FixRun, MAX_EVENT_PAGE, MAX_RECENT, Occurrence, Refused, State,
 };
 use crate::jobs::JobId;
 use crate::telemetry::{format_ts, parse_ts};
@@ -101,7 +101,10 @@ const FINDING_DESCRIPTION: &str = "Returns one finding by its id (F- and 6 hex d
     in no run, before the core's start was recorded, or its run's row or every occurrence is \
     no longer kept), no_earlier_good_run (no earlier run of that kind ended without it; one \
     still running may become it once it ends), or record_unknown (the record of either run \
-    isn't kept).";
+    isn't kept). `fixes` are the fixes this finding offers, in order, the first the default: \
+    each {id, label, asks, undo}, `asks` true when it asks you first and `undo` none (it can't \
+    be undone), nothing (it changes nothing) or undoable (diagnostics.undo undoes its run); run \
+    one with diagnostics.fix.";
 
 const SEEN_DESCRIPTION: &str = "Marks findings as seen: each of `ids` that is new or came \
     back becomes ongoing (a finding that came back still says what it came back after). \
@@ -127,7 +130,11 @@ const CHECKS_DESCRIPTION: &str = "Lists the diagnostics checks of the suite's se
     with its id, its error code (check.<id>), when it runs by itself (start: at app start and \
     when the PC is idle; idle: when idle; doctor_only: only when asked), whether it needs a \
     running engine, how often it runs by itself at most (interval_s), and its last run (RFC 3339 \
-    UTC) and that run's state (ok, fixed, problem, info or skipped) when it has run.";
+    UTC) and that run's state (ok, fixed, problem, info or skipped) when it has run. A check \
+    whose last run is info and that an offer completes has a `suggestion` {text, fix: {id, \
+    label, asks, undo}, failed?}: what is missing in plain words and the offer that adds it, run \
+    with diagnostics.fix {check, fix}; it opens no finding. `failed` {code, message} says why \
+    the offer's last approved run didn't work.";
 
 const CHECK_RUN_DESCRIPTION: &str = "Runs one diagnostics check by its id now and returns its \
     result {id, state, detail}. It changes nothing: the workspace checks run in the default \
@@ -144,7 +151,11 @@ const FIX_DESCRIPTION: &str = "Runs one of a finding's fixes (its code's fixes t
     LILITH app. Otherwise it returns the fix run {id, finding, fix, at, result: done, failed or \
     undone, undo?}. A fix that changed something and is done marks the finding verifying until \
     its check passes again. workspace.doctor's offers (lfs_baseline, pre_commit, legacy_names, \
-    claude_rules) are refused for an agent. A fix that ran and failed is diagnostics.fix_failed.";
+    claude_rules) are refused for an agent. A fix that ran and failed is diagnostics.fix_failed. \
+    With `check` (a check's id) instead of `finding`, it runs the offer the check's suggestion \
+    names (diagnostics.checks): it always asks first, naming what it adds, and answers \
+    {pending_confirmation}; on your approval the offer runs and the check runs again. Give \
+    exactly one of `finding` and `check`.";
 
 const UNDO_DESCRIPTION: &str = "Undoes a fix run (fr_ and 16 hex digits) that is done, of a fix \
     that can be undone, while its finding is kept. Returns the run, now undone; the finding is \
@@ -162,8 +173,12 @@ struct NoArgs {}
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct FixArgs {
-    /// A finding's id: `F-` and 6 hex digits.
-    finding: String,
+    /// A finding's id: `F-` and 6 hex digits. Give this or `check`.
+    #[serde(default)]
+    finding: Option<String>,
+    /// A check's id whose suggestion names `fix` (`diagnostics.checks`). Give this or `finding`.
+    #[serde(default)]
+    check: Option<String>,
     /// One of the finding's fixes, by its id (`run_check_again`, `restart_core`, ...).
     fix: String,
 }
@@ -252,6 +267,8 @@ struct FindingAnswer {
     known_issue: Option<&'static KnownIssue>,
     /// What changed since the last run that worked.
     what_changed: WhatChanged,
+    /// The fixes it offers ([`Diagnostics::fix_offers`]), the first the default; empty for none.
+    fixes: Vec<FixOffer>,
 }
 
 /// A finding with its `known_issue` (Appendix M "A finding"). It stands in for that field until
@@ -266,7 +283,11 @@ struct FindingRow {
 }
 
 impl FindingAnswer {
-    fn of(detail: Detail, known_issue: Option<&'static KnownIssue>) -> FindingAnswer {
+    fn of(
+        detail: Detail,
+        known_issue: Option<&'static KnownIssue>,
+        fixes: Vec<FixOffer>,
+    ) -> FindingAnswer {
         FindingAnswer {
             finding: FindingRow {
                 finding: detail.finding,
@@ -277,6 +298,7 @@ impl FindingAnswer {
             fix_runs: detail.fix_runs,
             known_issue,
             what_changed: detail.what_changed,
+            fixes,
         }
     }
 }
@@ -630,9 +652,24 @@ fn register_fix_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
         move |ctx, args: FixArgs| {
             let d = d.clone();
             Box::pin(async move {
-                let answer = d
-                    .fix(&args.finding, &args.fix, &ctx.session, &ctx.trace_id)
-                    .await?;
+                let answer = match (&args.finding, &args.check) {
+                    (Some(finding), None) => {
+                        d.fix(finding, &args.fix, &ctx.session, &ctx.trace_id)
+                            .await?
+                    }
+                    (None, Some(check)) => FixAnswer::Asked {
+                        pending_confirmation: d
+                            .suggested_fix(check, &args.fix, &ctx.session, &ctx.trace_id)
+                            .await?,
+                    },
+                    _ => {
+                        return Err(ErrorBody::new(
+                            &codes::PARAMS_INVALID,
+                            "give exactly one of finding and check".to_string(),
+                            ctx.trace_id.clone(),
+                        ));
+                    }
+                };
                 let summary = match &answer {
                     FixAnswer::Ran(run) => {
                         format!("{} {}: {}", run.fix, run.id, run.result.as_str())
@@ -713,7 +750,8 @@ fn register_findings_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
                 let detail = tokio::task::spawn_blocking(move || {
                     d.finding(&id).map(|detail| {
                         let known = known::for_finding(&d, &detail.finding);
-                        FindingAnswer::of(detail, known)
+                        let fixes = d.fix_offers(&detail.finding.code, &detail.finding.place);
+                        FindingAnswer::of(detail, known, fixes)
                     })
                 })
                 .await
@@ -883,7 +921,8 @@ mod tests {
             },
         };
 
-        let shown = serde_json::to_value(FindingAnswer::of(detail(), Some(issue))).unwrap();
+        let shown =
+            serde_json::to_value(FindingAnswer::of(detail(), Some(issue), Vec::new())).unwrap();
         assert_eq!(shown["finding"]["known_issue"], "KI-1", "{shown}");
         assert_eq!(shown["finding"]["id"], "F-000001", "{shown}");
         assert_eq!(
@@ -893,9 +932,109 @@ mod tests {
         );
         assert!(shown.get("left_out").is_none(), "{shown}");
         assert!(shown.get("fix_runs").is_none(), "{shown}");
+        assert_eq!(shown["fixes"], json!([]), "always there: {shown}");
 
-        let plain = serde_json::to_value(FindingAnswer::of(detail(), None)).unwrap();
+        let plain = serde_json::to_value(FindingAnswer::of(detail(), None, Vec::new())).unwrap();
         assert!(plain.get("known_issue").is_none(), "{plain}");
         assert!(plain["finding"].get("known_issue").is_none(), "{plain}");
+    }
+
+    /// Every tool that asks for your own clicks in an app too (CORE-109): those that ask every
+    /// caller, and Diagnostics' fixes that ask first (`diagnostics.fix`, its fix book's
+    /// confirmation). Each has a name in words in the confirmations the apps show (`actionNames`
+    /// in the UI kit's ConfirmText.js), so an app's request for it never reads as "another
+    /// action"; and every name there is of a tool that exists. The registry is the server's:
+    /// `core_registry` and Diagnostics' tools.
+    #[test] // spec: CORE-109, APP-115, QA-112
+    fn every_tool_that_asks_your_own_clicks_has_a_name_in_words() {
+        use std::path::Path;
+
+        use lil_platform::fs::{Probe, SystemProbe};
+        use lil_platform::{Clock, IdSource};
+        use lil_testkit::{FakeClock, SeqIds, TestEnv};
+
+        use crate::diagnostics::{Diagnostics, DiagnosticsSources, STORE_FILE, Store};
+        use crate::events::EventBus;
+        use crate::state::{OnFatal, StateRegistry};
+        use crate::store::FailPoints;
+        use crate::tools::core_registry;
+        use crate::tools::registry::ConfirmPolicy;
+        use crate::tools::services::AssetServices;
+        use crate::tools::test_tools::TestGates;
+        use crate::watch::WatchConfig;
+        use crate::workspace::WorkspaceHub;
+
+        let env = TestEnv::new();
+        let no_fatal: OnFatal = Arc::new(|what: &str| panic!("unexpected fatal report: {what}"));
+        let states = Arc::new(StateRegistry::open(&env.env, no_fatal).unwrap());
+        let clock: Arc<dyn Clock> = FakeClock::new();
+        let ids: Arc<dyn IdSource> = Arc::new(SeqIds::new());
+        let events = Arc::new(EventBus::new(clock.clone()));
+        let probe: Arc<dyn Probe> = Arc::new(SystemProbe);
+        let hub = WorkspaceHub::new(
+            env.env.clone(),
+            states.clone(),
+            events.clone(),
+            clock.clone(),
+            ids,
+            FailPoints::none(),
+            probe.clone(),
+            WatchConfig::default(),
+        );
+        let mut reg = core_registry(
+            false,
+            &Arc::new(TestGates::new()),
+            &states,
+            &hub,
+            &env.env,
+            &probe,
+            Arc::default(),
+            &AssetServices::unwired(),
+        );
+        let diagnostics = Diagnostics::new(
+            env.env.clone(),
+            clock.clone(),
+            events,
+            DiagnosticsSources::default(),
+            Store::open(&env.env.local_dir().join(STORE_FILE), clock),
+        );
+        register_diagnostics_tools(&mut reg, &diagnostics);
+
+        let mut asks: Vec<String> = reg
+            .descriptors()
+            .into_iter()
+            .map(|d| d.name)
+            .filter(|name| reg.meta(name).confirm_policy == ConfirmPolicy::EveryCaller)
+            .collect();
+        assert!(asks.iter().any(|t| t == "asset.trash"), "{asks:?}");
+        asks.push("diagnostics.fix".to_string());
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/lil-ui-kit/qml/dialogs/ConfirmText.js");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let start = text
+            .find("const actionNames = {")
+            .expect("ConfirmText.js names its actions in `actionNames`");
+        let names = &text[start..start + text[start..].find('}').unwrap()];
+        for tool in &asks {
+            assert!(
+                names.contains(&format!("\"{tool}\": \"")),
+                "{tool} asks for your own clicks but has no name in words in {}",
+                path.display()
+            );
+        }
+        let tools: Vec<String> = reg.descriptors().into_iter().map(|d| d.name).collect();
+        let named: Vec<&str> = names
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix('"')?.split_once("\": \""))
+            .map(|(tool, _)| tool)
+            .collect();
+        assert!(named.len() >= asks.len(), "{named:?}");
+        for tool in named {
+            assert!(
+                tools.iter().any(|t| t == tool),
+                "{tool} is named in {} but is no tool",
+                path.display()
+            );
+        }
     }
 }
