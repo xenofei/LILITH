@@ -6711,6 +6711,11 @@ fn a_replay_read_before_a_live_undo_is_refused_as_an_add_that_didnt_stay() {
             }),
         );
     }
+    // However the test ends, the holds let go, so a failure never leaves the core held.
+    let _let_go = LetGo {
+        set: vec![reached.clone()],
+        clear: vec![holding.clone()],
+    };
     fx.start();
     let mut app = fx.app();
     let mut cli = fx.cli();
@@ -6813,6 +6818,14 @@ fn a_replay_while_its_drive_is_kept_gets_the_stored_ok() {
             }),
         );
     }
+    // However the test ends, the holds let go, so a failure never leaves the core held.
+    let _let_go = LetGo {
+        set: vec![reached.clone(), gone_held.clone(), gone_release.clone()],
+        clear: vec![holding.clone()],
+    };
+    // The replay is let go only once the round that released its key has dropped the held key
+    // (`Backups::decide_left`, on `Release::Done`): else it would be refused as a held key's,
+    // never reaching the check by content this test is about.
     fx.left_retry = Some(Duration::from_millis(300));
     fx.start();
     let mut app = fx.app();
@@ -6943,6 +6956,24 @@ fn an_ask_for_another_drive_never_waits_for_a_remnants_lock() {
     drop(ask.join().unwrap());
     fx.store.refuse_remove.store(false, Ordering::SeqCst);
     fx.stop();
+}
+
+/// When dropped, a panic's unwinding included, sets each flag of `set` and clears each of
+/// `clear`: the release flags of a test's holds, so a failure never leaves the core held.
+struct LetGo {
+    set: Vec<Arc<AtomicBool>>,
+    clear: Vec<Arc<AtomicBool>>,
+}
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        for flag in &self.set {
+            flag.store(true, Ordering::SeqCst);
+        }
+        for flag in &self.clear {
+            flag.store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 /// Clears its flag when dropped, a panic's unwinding included.
