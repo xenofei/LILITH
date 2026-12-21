@@ -160,10 +160,9 @@ LCard {
         width: parent.width
         spacing: 2
 
-        LineText {
-            visible: text !== ""
-            tone: "warning"
-            text: Words.errorText(root.core, root.statusRead.error)
+        ErrorLine {
+            core: root.core
+            error: root.statusRead.error
         }
         LineText {
             visible: root.statusRead.loaded && root.engines.length === 0
@@ -196,10 +195,9 @@ LCard {
 
         LineText { text: root.vramText }
 
-        LineText {
-            visible: text !== ""
-            tone: "warning"
-            text: Words.errorText(root.core, root.environmentRead.error)
+        ErrorLine {
+            core: root.core
+            error: root.environmentRead.error
         }
         LineText {
             visible: root.environmentRead.loaded && root.captures.length === 0

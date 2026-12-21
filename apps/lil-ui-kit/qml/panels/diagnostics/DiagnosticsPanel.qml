@@ -1,4 +1,6 @@
-// The Diagnostics panel (ARCH-121, ARCH-126, ARCH-127, APP-134, APP-136, CORE-164, QA-083): the
+// The Diagnostics panel (ARCH-121, ARCH-126, ARCH-127, APP-134, APP-136, CORE-164, QA-083): it
+// opens with one status line (QA-116), then a column of sections: the suggested setup, the open
+// findings, the finding opened and Diagnostics' own health (QA-111, QA-113, QA-117); then the
 // versions, the engines with their launch profile, the queue, the telemetry summary, the status
 // lines (backups, keep-awake, this start's times), the notification path, the recent errors by
 // code, the event log, the model inventory and the thumbnail cache (APP-038), with "Export
@@ -43,6 +45,8 @@ Rectangle {
     property string exportedPath
     // The job the last failed export's fix opens; "" for none.
     property string fixJobId
+    // The error the banner shows, whose page is folded under it; null for none.
+    property var bannerError: null
     property bool exporting: false
 
     // Whether the cards are live. A flicker (floating and re-docking moves the item) isn't a hide.
@@ -63,12 +67,23 @@ Rectangle {
     readonly property alias thumbCache: thumbCacheCard
     readonly property alias ownLog: ownEventLog
     readonly property alias banner: panelBanner
+    readonly property alias bannerErrorPage: bannerErrorPage
     readonly property alias exportButton: exportButton
     readonly property alias explorerButton: explorerButton
     readonly property alias fixButton: fixButton
     readonly property alias exporter: bundleExport
     readonly property alias saveDialog: dialogLoader
     readonly property alias scroller: scroller
+    readonly property alias statusLine: statusLine
+    readonly property alias findingsList: findingsList
+    readonly property alias findingDetail: findingDetail
+    readonly property alias suggestedSetup: suggestedSetup
+    readonly property alias healthCard: healthCard
+
+    // The finding opened in the list, or "".
+    property string selectedFinding
+    // Diagnostics' own health: the last read, or a newer `health` event's.
+    property var health: null
 
     color: Theme.surface
 
@@ -116,7 +131,7 @@ Rectangle {
                 root.exporting = false
                 root.fixJobId = Words.fixJob(e)
                 root.showProblem("The diagnostics bundle wasn't made: "
-                                 + Words.errorText(root.core, e, root.fixJobId !== ""))
+                                 + Words.errorText(root.core, e, root.fixJobId !== ""), e)
             }
         })
     }
@@ -131,7 +146,9 @@ Rectangle {
         }
     }
 
-    function showProblem(text) {
+    // `error`: the ErrorBody the text says, whose page goes under the banner.
+    function showProblem(text, error) {
+        bannerError = error || null
         panelBanner.kind = "danger"
         panelBanner.show(text)
     }
@@ -149,6 +166,66 @@ Rectangle {
             // The event's notification path is as it was at the change: read it afresh.
             if (data && data.kind === "settings")
                 root.desktopRead.request()
+        }
+    }
+
+    readonly property ToolRead findingsRead: ToolRead {
+        core: root.core
+        tool: "diagnostics.findings"
+        topic: "diagnostics"
+        active: root.shown
+        onTopicEvent: data => {
+            if (data && (data.kind === "finding_changed" || data.kind === "failure" || data.kind === "fix_ran"))
+                root.findingsRead.request()
+        }
+    }
+
+    readonly property ToolRead healthRead: ToolRead {
+        core: root.core
+        tool: "diagnostics.health"
+        topic: "diagnostics"
+        active: root.shown
+        onAnswered: (structured, current) => {
+            if (current)
+                root.health = structured
+        }
+        onTopicEvent: data => {
+            if (!data || data.kind !== "health")
+                return
+            const health = Object.assign({}, data)
+            delete health.kind
+            root.health = health
+            root.healthRead.eventApplied()
+        }
+    }
+
+    // The workspaces' names, read while a finding is at a workspace: each place is named by it.
+    readonly property bool _workspaceFinding: (findingsRead.result ? findingsRead.result.findings || [] : [])
+                                              .some(f => String(f.place).startsWith("workspace:"))
+    readonly property ToolRead workspacesRead: ToolRead {
+        core: root.core
+        tool: "workspaces.list"
+        pagesOf: "workspaces"
+        rowId: w => w && w.id
+        active: root.shown && root._workspaceFinding
+    }
+    readonly property var workspaceNames: {
+        const names = {}
+        for (const w of (workspacesRead.result ? workspacesRead.result.workspaces || [] : [])) {
+            if (w && w.id && w.name)
+                names[w.id] = w.name
+        }
+        return names
+    }
+
+    readonly property ToolRead checksRead: ToolRead {
+        core: root.core
+        tool: "diagnostics.checks"
+        topic: "diagnostics"
+        active: root.shown
+        onTopicEvent: data => {
+            if (data && data.kind === "check_ran")
+                root.checksRead.request()
         }
     }
 
@@ -172,6 +249,7 @@ Rectangle {
             const b = root._bundle || {}
             root.exporting = false
             root.exportedPath = path
+            root.bannerError = null
             panelBanner.kind = "ok"
             panelBanner.show("Saved the diagnostics bundle as " + Words.shown(root.core, path, 260) + ": "
                              + MoneyText.count(String((b.files || []).length)) + " files, "
@@ -207,11 +285,39 @@ Rectangle {
     LBanner {
         id: panelBanner
         width: parent.width
+        onClosed: root.bannerError = null
+    }
+
+    // The banner's error, by its code's page (QA-111).
+    PageSection {
+        id: bannerErrorPage
+        objectName: "bannerErrorPage"
+        anchors.top: panelBanner.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.leftMargin: Theme.spacing
+        anchors.rightMargin: Theme.spacing
+        visible: panelBanner.visible && page !== null
+        core: root.core
+        code: root.bannerError && root.bannerError.code ? String(root.bannerError.code) : ""
+        title: "What this error means"
+        expanded: false
+    }
+
+    DiagnosticsStatus {
+        id: statusLine
+        anchors.top: bannerErrorPage.visible ? bannerErrorPage.bottom : panelBanner.visible ? panelBanner.bottom : parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        core: root.core
+        findings: root.findingsRead.result ? root.findingsRead.result.findings : null
+        health: root.health
+        error: root.findingsRead.error
     }
 
     Flow {
         id: header
-        anchors.top: panelBanner.visible ? panelBanner.bottom : parent.top
+        anchors.top: statusLine.bottom
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.margins: Theme.spacing
@@ -251,7 +357,7 @@ Rectangle {
         anchors.margins: Theme.spacing
         clip: true
         contentWidth: width
-        contentHeight: content.height
+        contentHeight: content.y + content.height
         boundsBehavior: Flickable.StopAtBounds
         // The keyboard scrolls it: one tab stop, then the arrows, Page Up and Page Down, Home and
         // End.
@@ -270,10 +376,10 @@ Rectangle {
                 return
             let inside = false
             for (let p = item.parent; p && !inside; p = p.parent)
-                inside = p === content
+                inside = p === sections || p === content
             if (!inside)
                 return
-            const top = item.mapToItem(content, 0, 0).y
+            const top = item.mapToItem(scroller.contentItem, 0, 0).y
             if (top < contentY)
                 contentY = Math.max(0, top)
             else if (top + item.height > contentY + height)
@@ -303,8 +409,52 @@ Rectangle {
             }
         }
 
+        // Diagnostics' own sections, one under the other (the suggested setup, the findings, the
+        // finding opened, its own health); the figures' grid follows them. A new section goes in
+        // as one more item of this column.
+        Column {
+            id: sections
+            width: scroller.width
+            spacing: 2 * Theme.spacing
+
+            SuggestedSetup {
+                id: suggestedSetup
+                width: parent.width
+                core: root.core
+                checks: root.checksRead.result ? root.checksRead.result.checks : null
+            }
+
+            FindingsList {
+                id: findingsList
+                width: parent.width
+                core: root.core
+                findings: root.findingsRead.result ? root.findingsRead.result.findings : null
+                readFailed: !!root.findingsRead.error
+                selectedId: root.selectedFinding
+                workspaceNames: root.workspaceNames
+                onSelected: findingId => root.selectedFinding = findingId
+            }
+
+            FindingDetail {
+                id: findingDetail
+                width: parent.width
+                core: root.core
+                active: root.shown
+                findingId: root.selectedFinding
+                workspaceNames: root.workspaceNames
+                onShowJob: jobId => root.showJob(jobId)
+            }
+
+            HealthCard {
+                id: healthCard
+                width: parent.width
+                health: root.health
+            }
+        }
+
         Grid {
             id: content
+            y: sections.height + 2 * Theme.spacing
             width: scroller.width
             columns: scroller.wide ? 2 : 1
             spacing: 2 * Theme.spacing
@@ -370,7 +520,7 @@ Rectangle {
                     core: root.core
                     path: root.desktopRead.result ? root.desktopRead.result.notification_path : null
                     appMissing: !!root.setup && root.setup.appMissing === true
-                    problem: Words.errorText(root.core, root.desktopRead.error)
+                    error: root.desktopRead.error
                 }
             }
 

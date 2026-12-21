@@ -12,8 +12,8 @@ LCard {
     required property var core
     // desktop.get's notification_path, null until it is read.
     property var path: null
-    // Why it couldn't be read, in words; "" for none.
-    property string problem
+    // Why it couldn't be read: desktop.get's ErrorBody, or null.
+    property var error: null
     // The setup is withheld: lil-image.exe isn't where the core looks for it.
     property bool appMissing: false
 
@@ -25,10 +25,9 @@ LCard {
         width: parent.width
         spacing: 2
 
-        LineText {
-            visible: root.problem !== ""
-            tone: "warning"
-            text: root.problem
+        ErrorLine {
+            core: root.core
+            error: root.error
         }
         LineText {
             visible: !!root.path && root.problems.length === 0

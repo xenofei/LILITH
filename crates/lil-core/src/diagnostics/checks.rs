@@ -315,6 +315,10 @@ pub struct CheckInfo {
     /// Its last run's state, in this core's run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<CheckState>,
+    /// What its last run suggests you set up, with the offer that does it, while that run is
+    /// `info` and an offer completes it ([`super::fixes::Suggestion`]); no finding is opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<super::fixes::Suggestion>,
 }
 
 /// One check run as `diagnostics.check_run` returns it.
@@ -412,6 +416,16 @@ impl Diagnostics {
         self.checks.set.get()?.sources.doctor.as_ref()
     }
 
+    /// Check `id`'s last run's state in this core's run (`Some(None)` before it ran); `None` for
+    /// a check Diagnostics doesn't hold.
+    pub(super) fn check_state(&self, id: &str) -> Option<Option<CheckState>> {
+        let set = self.checks.set.get()?;
+        set.list
+            .iter()
+            .any(|c| c.id == id)
+            .then(|| lock(&self.checks.last).get(id).and_then(|r| r.state))
+    }
+
     /// `diagnostics.checks`: every check, with its last run.
     pub fn checks(&self) -> Vec<CheckInfo> {
         let last = lock(&self.checks.last);
@@ -420,6 +434,7 @@ impl Diagnostics {
             .iter()
             .map(|c| {
                 let run = last.get(c.id);
+                let state = run.and_then(|r| r.state);
                 CheckInfo {
                     id: c.id.to_string(),
                     code: c.code.code.to_string(),
@@ -427,7 +442,8 @@ impl Diagnostics {
                     needs_engine: c.needs_engine,
                     interval_s: c.interval.as_secs(),
                     last_run: run.map(|r| format_ts(r.tried_ms)),
-                    state: run.and_then(|r| r.state),
+                    state,
+                    suggestion: self.suggestion(c.id, state),
                 }
             })
             .collect()

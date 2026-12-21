@@ -3,7 +3,9 @@
 // shell's when it has one), oldest first. It stays on the newest until you scroll or arrow back,
 // and picks it up again when you return to the last row; at the top it reads the older rows
 // (`fetchOlder`). One tab stop; the arrow keys move through it. Every field comes from outside:
-// plain text, cut (P4a-R8).
+// plain text, cut (P4a-R8). The rows are the raw event text, codes and ids as they were sent: a
+// log viewer for a report, not words for reading, so they sit folded under "Raw events", which
+// says so, and the card's own lines stay plain.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -17,6 +19,8 @@ LCard {
     required property var model
 
     readonly property alias view: list
+    // The folded section the raw rows are in.
+    readonly property alias rawEvents: rawEvents
     property bool following: true
 
     function followNewest() {
@@ -71,77 +75,85 @@ LCard {
                   + "needs: it shows no events until a newer core runs."
         }
 
-        ListView {
-            id: list
-
+        LSection {
+            id: rawEvents
             width: parent.width
-            height: 240
-            visible: count > 0
-            clip: true
-            model: root.model
-            activeFocusOnTab: true
-            boundsBehavior: Flickable.StopAtBounds
-            highlightMoveDuration: 0
-            highlightResizeDuration: 0
+            visible: list.count > 0
+            title: "Raw events, as the suite records them (for a report)"
+            expanded: false
 
-            Accessible.role: Accessible.List
-            Accessible.name: "Event log"
+            ListView {
+                id: list
 
-            function keyMoved() {
-                root.following = currentIndex === count - 1
-            }
+                width: parent.width
+                height: 240
+                visible: count > 0
+                clip: true
+                model: root.model
+                activeFocusOnTab: true
+                boundsBehavior: Flickable.StopAtBounds
+                highlightMoveDuration: 0
+                highlightResizeDuration: 0
 
-            onVisibleChanged: {
-                if (visible)
-                    Qt.callLater(root.followNewest)
-            }
-            onMovementEnded: root.following = root.lastRowIsShown()
-            // Older rows from the history at the top.
-            onAtYBeginningChanged: {
-                if (atYBeginning && !root.following && root.model.hasOlder)
-                    root.model.fetchOlder()
-            }
-            Keys.onUpPressed: event => {
-                root.following = false
-                event.accepted = false
-            }
-            Keys.onDownPressed: event => {
-                event.accepted = false
-                Qt.callLater(list.keyMoved)
-            }
+                Accessible.role: Accessible.List
+                Accessible.name: "Event log"
 
-            highlight: Rectangle {
-                color: Theme.surfaceRaised
-                visible: list.activeFocus
-            }
+                function keyMoved() {
+                    root.following = currentIndex === count - 1
+                }
 
-            delegate: Item {
-                id: row
-                required property string topic
-                required property string kind
-                required property string text
-                required property real receivedMs
+                onVisibleChanged: {
+                    if (visible)
+                        Qt.callLater(root.followNewest)
+                }
+                onMovementEnded: root.following = root.lastRowIsShown()
+                // Older rows from the history at the top.
+                onAtYBeginningChanged: {
+                    if (atYBeginning && !root.following && root.model.hasOlder)
+                        root.model.fetchOlder()
+                }
+                Keys.onUpPressed: event => {
+                    root.following = false
+                    event.accepted = false
+                }
+                Keys.onDownPressed: event => {
+                    event.accepted = false
+                    Qt.callLater(list.keyMoved)
+                }
 
-                readonly property string shownTopic: Words.shown(root.core, topic, 60)
-                readonly property string shownText: Words.shown(root.core, text, 300)
+                highlight: Rectangle {
+                    color: Theme.surfaceRaised
+                    visible: list.activeFocus
+                }
 
-                width: ListView.view.width
-                height: line.implicitHeight + 4
+                delegate: Item {
+                    id: row
+                    required property string topic
+                    required property string kind
+                    required property string text
+                    required property real receivedMs
 
-                Accessible.role: Accessible.ListItem
-                Accessible.name: kind + " on " + shownTopic + ": " + Words.shown(root.core, text, 120)
+                    readonly property string shownTopic: Words.shown(root.core, topic, 60)
+                    readonly property string shownText: Words.shown(root.core, text, 300)
 
-                Text {
-                    id: line
-                    x: 4
-                    y: 2
-                    width: parent.width - 8
-                    text: Qt.formatTime(new Date(row.receivedMs), "HH:mm:ss") + "  " + row.shownTopic + " "
-                          + Words.shown(root.core, row.kind, 40) + "  " + row.shownText
-                    textFormat: Text.PlainText
-                    color: Theme.text
-                    font.pixelSize: Theme.fontSize - 1
-                    elide: Text.ElideRight
+                    width: ListView.view.width
+                    height: line.implicitHeight + 4
+
+                    Accessible.role: Accessible.ListItem
+                    Accessible.name: kind + " on " + shownTopic + ": " + Words.shown(root.core, text, 120)
+
+                    Text {
+                        id: line
+                        x: 4
+                        y: 2
+                        width: parent.width - 8
+                        text: Qt.formatTime(new Date(row.receivedMs), "HH:mm:ss") + "  " + row.shownTopic + " "
+                              + Words.shown(root.core, row.kind, 40) + "  " + row.shownText
+                        textFormat: Text.PlainText
+                        color: Theme.text
+                        font.pixelSize: Theme.fontSize - 1
+                        elide: Text.ElideRight
+                    }
                 }
             }
         }

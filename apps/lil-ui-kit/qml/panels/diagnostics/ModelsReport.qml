@@ -74,10 +74,12 @@ LCard {
             return ""
         const has = state => (report.models || []).filter(m => (m.states || []).indexOf(state) >= 0).length
         const parts = []
+        // The noun that fits the count: "1 orphan", "3 orphans".
+        const counted = (n, one, many) => count(n) + (n === 1 ? one : many)
         if (registryRead && has("orphan") > 0)
-            parts.push(count(has("orphan")) + " orphan")
+            parts.push(counted(has("orphan"), " orphan", " orphans"))
         if (has("duplicate") > 0)
-            parts.push(count(has("duplicate")) + " duplicate")
+            parts.push(counted(has("duplicate"), " duplicate", " duplicates"))
         if (has("unknown_family") > 0)
             parts.push(count(has("unknown_family")) + " of unknown family")
         if (registryRead && (report.missing || []).length > 0)
@@ -105,7 +107,7 @@ LCard {
     function detailLine(row) {
         const e = row.entry
         if (row.missing)
-            return "recorded in registry/models.yaml as " + Words.shown(core, e.model_id, 80) + ", not on disk"
+            return "registered as '" + Words.shown(core, e.model_id, 80) + "' in registry/models.yaml, not on disk"
         const parts = [sizeText(e.size)]
         if (e.model_name)
             parts.push(Words.shown(core, e.model_name, 120))
@@ -148,10 +150,9 @@ LCard {
             text: "There is no model inventory until ComfyUI's folder is set: root under [engines.comfyui] "
                   + "in suite.toml."
         }
-        LineText {
-            visible: text !== ""
-            tone: "warning"
-            text: root.noModelsFolder ? "" : Words.errorText(root.core, reportRead.error)
+        ErrorLine {
+            core: root.core
+            error: root.noModelsFolder ? null : reportRead.error
         }
         LineText {
             visible: text !== ""

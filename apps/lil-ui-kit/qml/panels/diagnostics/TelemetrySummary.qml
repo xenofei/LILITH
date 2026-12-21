@@ -42,10 +42,9 @@ LCard {
         width: parent.width
         spacing: 2
 
-        LineText {
-            visible: text !== ""
-            tone: "warning"
-            text: Words.errorText(root.core, root.snapshotRead.error)
+        ErrorLine {
+            core: root.core
+            error: root.snapshotRead.error
         }
         LineText {
             visible: !root.read

@@ -340,7 +340,7 @@ pub const EVENTS: &[EventKind] = &[
         kind(
             "diagnostics",
             "fix_ran",
-            &["fix_run", "finding", "fix", "result"],
+            &["fix_run", "finding", "fix", "result", "error?"],
             "QA-112",
         ),
     ),

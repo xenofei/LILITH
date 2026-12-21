@@ -153,7 +153,7 @@ todo = "Try the call or job again once; work the suite does on its own tries aga
 ["state.unavailable"]
 happened = "The core's own database couldn't be read or written for a moment."
 matters = "The call didn't complete."
-todo = "Try again; the suite does the work only once. If it keeps happening, choose Restart the core, which ends the work it was doing."
+todo = "Try again; the suite does the work only once. If it keeps happening, choose \"Restart the core\", which ends the work it was doing."
 
 ["store.busy"]
 happened = "Another program was using the file the suite needed to write for more than 10 seconds."
@@ -403,12 +403,12 @@ todo = "Remove region notes you no longer need, then add the new one."
 ["diagnostics.store_unavailable"]
 happened = "Diagnostics couldn't open its database on disk or write to it, so it keeps its records in memory only until the core exits."
 matters = "Findings and their details from now on are lost when the core exits."
-todo = "Save a bundle from the Diagnostics panel to keep them. If the disk is full, free space on it, then choose Restart the core."
+todo = "Save a bundle from the Diagnostics panel to keep them. If the disk is full, free space on it, then choose \"Restart the core\"."
 
 ["diagnostics.heartbeat_missed"]
 happened = "One of the detectors or diagnostics checks, in the core or in an app, has been silent for twice its usual interval."
 matters = "Problems it watches for may go unnoticed meanwhile. This is a fault in the suite, not in your setup."
-todo = "Choose Restart the core if it is in the core, which ends the work it was doing. Close and reopen the app if it is in an app. Save a shareable bundle from the Diagnostics panel if it comes back, so the fault can be fixed."
+todo = "Choose \"Restart the core\" if it is in the core, which ends the work it was doing. Close and reopen the app if it is in an app. Save a shareable bundle from the Diagnostics panel if it comes back, so the fault can be fixed."
 
 ["diagnostics.finding_unknown"]
 happened = "Diagnostics doesn't have the finding, fix, diagnostics check or bundle preview that was asked for."
@@ -418,7 +418,7 @@ todo = "Open the Diagnostics panel again and choose from what it shows now."
 ["diagnostics.fix_failed"]
 happened = "A fix from the Diagnostics panel started but didn't finish its work."
 matters = "It changed nothing more, and the problem it was meant to fix is still there."
-todo = "Follow the steps on the page of the finding the fix was for, then choose Mark as fixed there."
+todo = "Follow the steps on the page of the finding the fix was for, then choose \"Mark as fixed\" there."
 
 ["diagnostics.bundle_incomplete"]
 happened = "A diagnostics bundle was made without one of its usual files. A log or your settings file couldn't be read, or the logs already filled the space a bundle gives them."
@@ -443,7 +443,7 @@ todo = "Reopen the workspace so it is scanned again."
 ["telemetry.memory_only"]
 happened = "The suite couldn't open its database of hardware readings, so it keeps them in memory only until the core exits."
 matters = "The earlier readings in the Hardware panel are lost when the core exits."
-todo = "Free space on the disk with the suite's local data if it is full. Then choose Restart the core, which ends the work it was doing."
+todo = "Free space on the disk with the suite's local data if it is full. Then choose \"Restart the core\", which ends the work it was doing."
 
 ["inbox.watch_failed"]
 happened = "The Inbox couldn't watch ComfyUI's output folder for new pictures."
@@ -523,7 +523,7 @@ todo = "Keep working; the finding keeps the details needed to fix it."
 ["core.not_answering"]
 happened = "The core is connected but hasn't answered the app for 15 seconds."
 matters = "Calls from the app wait while the core is silent."
-todo = "Wait a little longer. If it still doesn't answer, choose Restart the core, which ends the work it was doing."
+todo = "Wait a little longer. If it still doesn't answer, choose \"Restart the core\", which ends the work it was doing."
 
 ["app.state_unusable"]
 happened = "A LILITH app couldn't read or save a file it keeps its state in, couldn't find its folders, or couldn't reach your default workspace."
@@ -553,12 +553,12 @@ todo = "Try again from where you started it. If it fails again, restart the app.
 ["git.lock_stale"]
 happened = "Git's lock on the workspace's repository is over a minute old, no program is using it, and no Git program is working on this PC."
 matters = "The suite waits for Git while the lock is there, so your changes can't be saved."
-todo = "Make sure no Git is working on this repository from another PC or a Linux environment. Then choose Remove the stale lock; it looks at this PC again and asks first."
+todo = "Make sure no Git is working on this repository from another PC or a Linux environment. Then choose \"Remove the stale lock\"; it looks at this PC again and asks first."
 
 ["store.orphan"]
 happened = "The suite found an orphan: output files on disk that no asset lists, probably left by a crash while they were being saved."
 matters = "They take space and don't show in your projects. Nothing removes them without you."
-todo = "Choose Put the orphan back if it matches a candidate run, or Move the orphan to the trash; both can be undone."
+todo = "Choose \"Put the orphan back\" if these are takes you want to keep, or \"Move the orphan to the trash\"; both can be undone."
 
 ["cap.alert"]
 happened = "Your spending reached 50, 80 or 100 percent of one of your spending caps."
@@ -573,42 +573,42 @@ todo = "Look at the Hardware panel, then improve the cooling or close other prog
 ["check.git_floor"]
 happened = "Git older than 2.38 or Git LFS older than 3.8 is installed on this PC, or one of them is missing."
 matters = "The suite keeps workspaces in Git and relies on what these versions do."
-todo = "Update Git for Windows, which includes Git LFS, then choose Run the check again."
+todo = "Update Git for Windows, which includes Git LFS, then choose \"Run the check again\"."
 
 ["check.torch_build"]
 happened = "ComfyUI's PyTorch is built for a CUDA version below 13, or without CUDA."
 matters = "Some model files the suite uses are several times slower below CUDA 13, because their optimised GPU code needs it. Without CUDA, ComfyUI can't use an NVIDIA graphics card."
-todo = "Install ComfyUI's CUDA 13 build of PyTorch, then choose Run the check again."
+todo = "Install ComfyUI's CUDA 13 build of PyTorch, then choose \"Run the check again\"."
 
 ["check.git.repository"]
 happened = "The diagnostics check of the workspace's Git repository didn't pass."
 matters = "The suite keeps the workspace in Git, and the other Git tests need a working repository."
-todo = "Read the details in the Diagnostics panel, repair the repository, then choose Run the check again."
+todo = "Read the details in the Diagnostics panel, repair the repository, then choose \"Run the check again\"."
 
 ["check.git.core_longpaths"]
 happened = "The workspace's Git repository isn't set to handle file paths longer than 260 characters."
 matters = "Git can then fail on deeply nested assets, so saving or Sync may not work."
-todo = "Open a terminal and type lil doctor, which sets it, then choose Run the check again."
+todo = "Open a terminal and type lil doctor, which sets it, then choose \"Run the check again\"."
 
 ["check.git.lfs_setlockablereadonly"]
 happened = "Git LFS in the workspace's repository may make some files read-only when it fetches them."
 matters = "The suite then can't write those files, and saving them fails."
-todo = "Open a terminal and type lil doctor, which changes the setting, then choose Run the check again."
+todo = "Open a terminal and type lil doctor, which changes the setting, then choose \"Run the check again\"."
 
 ["check.git.core_autocrlf"]
 happened = "Git is set to change line endings in text files when it saves them to the repository and when it writes them back."
 matters = "Settings and records outside your projects can come back different from what the suite wrote."
-todo = "Open a terminal and type lil doctor, which asks before it turns this off for this repository only; then choose Run the check again."
+todo = "Open a terminal and type lil doctor, which asks before it turns this off for this repository only; then choose \"Run the check again\"."
 
 ["check.gitignore.entries"]
 happened = "The workspace's Git ignore list lacks entries the suite needs."
 matters = "Git may then track the suite's local, temporary or trash files with your work."
-todo = "Open a terminal and type lil doctor, which adds them, then choose Run the check again."
+todo = "Open a terminal and type lil doctor, which adds them, then choose \"Run the check again\"."
 
 ["check.gitattributes.entries"]
 happened = "The workspace's Git attributes lack the entry that keeps project files exactly as written."
 matters = "Git may then change line endings inside your projects."
-todo = "Open a terminal and type lil doctor, which adds it, then choose Run the check again."
+todo = "Open a terminal and type lil doctor, which adds it, then choose \"Run the check again\"."
 
 ["check.lfs.baseline"]
 happened = "The workspace's Git attributes lack the suite's Git LFS rows for images, audio and other large files."
@@ -623,37 +623,37 @@ todo = "Use the fix button to install the suite's guard; it asks you first."
 ["check.git.plain_binaries"]
 happened = "Some images or other large files in the repository are kept in plain Git, not in Git LFS."
 matters = "The repository grows larger and slower with each change to them."
-todo = "Follow the details if you want them moved to Git LFS, which rewrites the repository's past; then choose Run the check again."
+todo = "Follow the details if you want them moved to Git LFS, which rewrites the repository's past; then choose \"Run the check again\"."
 
 ["check.sealed.readonly"]
 happened = "Some sealed files in the workspace are no longer read-only, or were edited outside the suite."
 matters = "Sealed versions are meant never to change, and an edited one no longer matches its record."
-todo = "Open a terminal and type lil doctor to make unchanged files read-only again. Keep any edit as a new version, then choose Run the check again."
+todo = "Open a terminal and type lil doctor to make unchanged files read-only again. Keep any edit as a new version, then choose \"Run the check again\"."
 
 ["check.workspace.volume"]
 happened = "The workspace is on a network or cloud drive, or on one without stable file IDs."
 matters = "The suite may then miss outside edits or confuse moved files; a local NTFS or ReFS disk outside synced folders is safest."
-todo = "Move the workspace to a local disk outside synced folders, then choose Run the check again."
+todo = "Move the workspace to a local disk outside synced folders, then choose \"Run the check again\"."
 
 ["check.workspace.watcher"]
 happened = "The workspace folder isn't being watched for changes made outside the suite."
 matters = "Outside edits are found only when the workspace opens or when they are reported to the suite."
-todo = "Reopen the workspace, then choose Run the check again."
+todo = "Reopen the workspace, then choose \"Run the check again\"."
 
 ["check.workspace.orphans"]
 happened = "The workspace has orphans: output files that no asset lists, probably left by a crash."
 matters = "They take space and stay hidden from your projects, and the suite never removes them by itself."
-todo = "Put each orphan back or move it to the trash from its own finding, then choose Run the check again."
+todo = "Put each orphan back or move it to the trash from its own finding, then choose \"Run the check again\"."
 
 ["check.workspace.needs_repair"]
 happened = "Some manifests or other files in the workspace can't be read, so the suite leaves them untouched."
 matters = "The assets they belong to can't change until they are repaired."
-todo = "Repair them yourself or take them back from Git, then choose Run the check again."
+todo = "Repair them yourself or take them back from Git, then choose \"Run the check again\"."
 
 ["check.workspace.missing"]
 happened = "Files the suite expects in the workspace have disappeared outside the suite."
 matters = "Assets that use them are incomplete until they return."
-todo = "Put them back, where the same content is recognised, or record their removal; then choose Run the check again."
+todo = "Put them back, where the same content is recognised, or record their removal; then choose \"Run the check again\"."
 
 ["check.legacy.names"]
 happened = "The workspace still uses names from before the suite was renamed."
@@ -663,29 +663,29 @@ todo = "Use the fix button to rename them; it asks you first."
 ["check.legacy.unreadable"]
 happened = "Some manifests can't be read right now, often because they are cloud-only, so the suite couldn't look for old names in them."
 matters = "Those assets keep their old names until they can be read."
-todo = "Make them available offline, then choose Run the check again."
+todo = "Make them available offline, then choose \"Run the check again\"."
 
 ["check.legacy.stray_file"]
 happened = "The workspace has both its current workspace file and the one from before the rename."
 matters = "The suite reads the current file and never touches the old one."
-todo = "Remove the old file yourself once you no longer need it, then choose Run the check again."
+todo = "Remove the old file yourself once you no longer need it, then choose \"Run the check again\"."
 
 ["check.legacy.sealed_refs"]
 happened = "Some sealed versions still contain links in the old form from before the rename."
 matters = "Sealed versions are never rewritten, and those links still work."
-todo = "Leave them as they are; nothing needs to change. Choose Run the check again to look at the workspace anew."
+todo = "Leave them as they are; nothing needs to change. Choose \"Run the check again\" to look at the workspace anew."
 
 ["check.claude.rules"]
 happened = "Claude Code's settings file in the workspace can't be read, or isn't in the form the suite expects."
 matters = "The suite can't see or add its permission rules there, so Claude Code may ask you about everyday tools; the suite's own confirmations still apply."
-todo = "Repair the file or take it back from Git, then choose Run the check again."
+todo = "Repair the file or take it back from Git, then choose \"Run the check again\"."
 
 ["check.instruction.workspace_folder"]
 happened = "The workspace is inside a folder that Claude Code reads as instructions or settings."
 matters = "Everything the suite writes in the workspace lands where Claude Code would read it as instructions."
-todo = "Move the workspace out of that folder and register it again, then choose Run the check again."
+todo = "Move the workspace out of that folder and register it again, then choose \"Run the check again\"."
 
 ["check.instruction.files"]
 happened = "The workspace contains files that Claude Code loads as instructions or settings."
 matters = "Anything there shapes what Claude Code does when it works in the workspace."
-todo = "Look through the list in the details and remove what you don't want there, then choose Run the check again."
+todo = "Look through the list in the details and remove what you don't want there, then choose \"Run the check again\"."

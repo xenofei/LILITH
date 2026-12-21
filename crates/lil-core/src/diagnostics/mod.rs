@@ -10,14 +10,14 @@
 //! | `diagnostics.bundle_discard` | write | `{preview}` | `{}` |
 //! | `diagnostics.health` | read | `{}` | [`Health`] |
 //! | `diagnostics.findings` | read | `{state?, needs_you?}` | [`Listed`] |
-//! | `diagnostics.finding` | read | `{id}` | [`Detail`] |
+//! | `diagnostics.finding` | read | `{id}` | [`Detail`], with its known issue and its [`FixOffer`]s |
 //! | `diagnostics.seen` | write | `{ids}` | `{findings: [Finding]}` |
 //! | `diagnostics.snooze` | write | `{id, until}` | `{findings: [Finding]}` |
 //! | `diagnostics.dismiss` | write | `{id}` | `{findings: [Finding]}` |
-//! | `diagnostics.checks` | read | `{}` | `{checks: [CheckInfo]}` |
+//! | `diagnostics.checks` | read | `{}` | `{checks: [CheckInfo]}`, each with its `suggestion` while one is offered |
 //! | `diagnostics.check_run` | write | `{id}` | [`CheckRan`] |
 //! | `diagnostics.events` | read | `{before?, topics?, limit}` (1–1,000) | [`EventHistory`] |
-//! | `diagnostics.fix` | write | `{finding, fix}` | [`FixAnswer`] |
+//! | `diagnostics.fix` | write | `{finding, fix}` or `{check, fix}` | [`FixAnswer`] |
 //! | `diagnostics.undo` | write | `{fix_run}` | [`FixRun`] |
 //! | `diagnostics.mark_fixed` | write | `{id}` | `{findings: [Finding]}` |
 //!
@@ -139,7 +139,8 @@ pub use findings::{
 };
 use findings::{Effects, Findings, Kept, claimed_entry};
 pub use fixes::{
-    CoreRestart, Fix, FixAnswer, FixResult, FixRun, FixWork, Fixes, NotBuilt, Ran, Undo, fixes_at,
+    CoreRestart, Fix, FixAnswer, FixFailure, FixOffer, FixResult, FixRun, FixWork, Fixes, NotBuilt,
+    Ran, Undo, fixes_at,
 };
 pub use health::{CLOCK_JUMP, Health, Heartbeat, LATE_AFTER, StoreState, watch_by_itself};
 pub use notify::{DiagnosticsToast, PostToast};

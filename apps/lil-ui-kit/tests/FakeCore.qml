@@ -116,6 +116,8 @@ QtObject {
     function lastSeq(topic) { return topic in _seqs ? _seqs[topic] : -1 }
     // The real one (lil_parse::shown_text), so a test sees what the user would.
     function shownText(text, maxChars) { return Core.shownText(text, maxChars) }
+    // The page the suite ships for `code`, as the real Core reads it.
+    function explanationPage(code) { return Core.explanationPage(code) }
 
     // A session state as Core applies one: every field stored before any signal, `connection`
     // signalling last. A QML property signals as it is set, so here the fields it depends on are

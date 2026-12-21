@@ -8,6 +8,7 @@ import Lilith.Core
 import Lilith.Shim
 import Lilith.UiKit
 import "ConfirmShapes.js" as Shapes
+import "../qml/dialogs/ConfirmText.js" as ConfirmText
 
 TestCase {
     id: tc
@@ -787,6 +788,193 @@ TestCase {
         Shapes.answerLists(fake, [crane], [])
         tryVerify(() => later.dialogPopup.opened, 2000, "it opens once they are")
         closeDialog(later)
+    }
+
+    // QA-112, APP-115: a request one of the suite's apps made for an action you started in it (a
+    // Diagnostics fix) says so in words: "You asked for a Diagnostics fix", "You asked in LILITH
+    // Image". What a Diagnostics fix will do is shown alone under "It will:", with no `will` key,
+    // wrapped at words; the ids the core reads (`finding`, `fix`) aren't shown. Any other request of
+    // an app is shown exactly, a `will` key included, under its action in words; a tool without a
+    // name in words is "another action in LILITH Image", its id under the folded "Details", and a
+    // spending cap reads "It counts against a spending cap". An agent's request of the same tool is
+    // shown exactly. Its history row names the app and the action in words.
+    function test_an_apps_own_request_is_in_words_and_an_agents_is_exact() { // spec: QA-112, APP-115
+        const will = "Move the orphan to the trash. It moves 1 orphan of the workspace \"Sketchbook\" to the workspace trash."
+        const own = Shapes.view({id: "cf_00000000000000d1", tool: "diagnostics.fix", caller_kind: "ui:image",
+                                 arguments: {finding: "F-0a1b2c", fix: "orphan_trash", will: will}})
+        const agent = Shapes.view({id: "cf_00000000000000d2", tool: "diagnostics.fix", caller_kind: "mcp",
+                                   arguments: {finding: "F-0a1b2c", fix: "orphan_trash", will: will}})
+        const bare = Shapes.view({id: "cf_00000000000000d4", tool: "asset.trash", caller_kind: "ui:image",
+                                  arguments: {path: "C:\\art\\crane.png", will: "Something else."}})
+        const unnamed = Shapes.view({id: "cf_00000000000000d5", tool: "comfy.partner_call", caller_kind: "ui:image",
+                                     covers: ["confirm", "cap"], arguments: {prompt: "a paper crane"}})
+        const done = Shapes.answeredView(Shapes.view({id: "cf_00000000000000d3", tool: "diagnostics.fix",
+                                                      caller_kind: "ui:image", arguments: {will: will}}), "denied", "app")
+        const doneUnnamed = Shapes.answeredView(Shapes.view({id: "cf_00000000000000d6", tool: "comfy.partner_call",
+                                                             caller_kind: "ui:image"}), "approved", "app")
+        const willOnly = Shapes.view({id: "cf_00000000000000d7", tool: "asset.trash", caller_kind: "ui:image",
+                                      arguments: {will: "Something else."}})
+        const panel = makePanel([own, agent, bare, unnamed, willOnly], [done, doneUnnamed])
+        compare(panel.cardRepeater.count, 5)
+        const cardOf = id => {
+            for (let i = 0; i < panel.cardRepeater.count; ++i) {
+                if (panel.cardRepeater.itemAt(i).confirmationId === id)
+                    return panel.cardRepeater.itemAt(i)
+            }
+            return null
+        }
+        const labelled = (card, text) => {
+            const walkItem = item => {
+                if (item.visible && item.text === text)
+                    return true
+                for (let n = 0; n < item.children.length; ++n) {
+                    if (walkItem(item.children[n]))
+                        return true
+                }
+                return false
+            }
+            return walkItem(card)
+        }
+        const unmarked = t => plain(t).replace(/[\u2068\u2069]/g, "")
+        const mine = cardOf(own.id)
+        compare(mine.whoText, "LILITH Image")
+        compare(mine.actionText, "a Diagnostics fix")
+        compare(unmarked(mine.actionTitle), "You asked for a Diagnostics fix")
+        compare(mine.kindText, "You asked in LILITH Image")
+        verify(unmarked(mine.factsLine.text).indexOf("You asked in LILITH Image · Expires in ") === 0, mine.factsLine.text)
+        compare(mine.argumentRows.map(r => r.key), ["will"], "the ids aren't shown")
+        tryCompare(mine.rowRepeater, "count", 1)
+        const row = mine.rowRepeater.itemAt(0)
+        verify(!row.keyText.visible, "no will key")
+        compare(plain(row.valueText.text), will)
+        compare(row.valueText.wrapMode, Text.WrapAtWordBoundaryOrAnywhere)
+        verify(labelled(mine, "It will:"))
+        verify(!labelled(mine, "Exact action:"))
+        verify(!mine.details.visible, "a named action has no details")
+        // A path in a fix's `will` that fits on a line is held whole; a longer one breaks only at
+        // its separators, never after its drive. The marks are layout only.
+        const path = "Add the rules, in the file D:\\art\\sketchbook\\.claude\\settings.json. And a/b."
+        compare(ConfirmText.pathBreaks(path, () => true),
+                "Add the rules, in the file D:\uFEFF\\\uFEFFart\\\uFEFFsketchbook\\\uFEFF.claude\\\uFEFFsettings.json. And a/\uFEFFb.")
+        compare(ConfirmText.pathBreaks(path, () => false),
+                "Add the rules, in the file D:\uFEFF\\\u200Bart\\\u200Bsketchbook\\\u200B.claude\\\u200Bsettings.json. And a/b.")
+        for (const whole of [true, false])
+            compare(ConfirmText.spoken(ConfirmText.pathBreaks(path, () => whole)), path)
+        // The dialog shows the same.
+        openDialog(panel, own.id)
+        const dialogCard = panel.dialog.card
+        compare(unmarked(dialogCard.actionTitle), "You asked for a Diagnostics fix")
+        compare(dialogCard.argumentRows.map(r => r.key), ["will"])
+        closeDialog(panel)
+        // An app's request of another tool: its action in words and its exact arguments, a `will`
+        // key included.
+        const plainOwn = cardOf(bare.id)
+        compare(unmarked(plainOwn.actionTitle), "You asked for an asset moved to the trash")
+        compare(plainOwn.argumentRows.map(r => r.key), ["path", "will"])
+        verify(labelled(plainOwn, "Exact action:"))
+        verify(!labelled(plainOwn, "It will:"))
+        tryCompare(plainOwn.rowRepeater, "count", 2)
+        compare(plain(plainOwn.rowRepeater.itemAt(1).keyText.text), "will")
+        // Even when `will` is its first argument: only a Diagnostics fix says "It will:".
+        const willFirst = cardOf(willOnly.id)
+        compare(willFirst.argumentRows.map(r => r.key), ["will"])
+        verify(!willFirst.saysWill)
+        verify(labelled(willFirst, "Exact action:"))
+        verify(!labelled(willFirst, "It will:"))
+        tryCompare(willFirst.rowRepeater, "count", 1)
+        verify(willFirst.rowRepeater.itemAt(0).keyText.visible, "its key is shown")
+        compare(plain(willFirst.rowRepeater.itemAt(0).keyText.text), "will")
+        // A tool without a name in words: another action of the app, its id only under the folded
+        // details; over a spending cap, it says so.
+        const other = cardOf(unnamed.id)
+        compare(other.actionText, "another action in LILITH Image")
+        compare(unmarked(other.actionTitle), "You asked for another action in LILITH Image")
+        compare(other.kindText, "You asked in LILITH Image. It counts against a spending cap")
+        verify(unmarked(other.factsLine.text).indexOf("You asked in LILITH Image. It counts against a spending cap · Expires in ") === 0,
+               other.factsLine.text)
+        verify(other.details.visible)
+        verify(!other.details.expanded, "folded at first")
+        compare(other.details.header.text, "Details")
+        const shownIds = []
+        const collect = item => {
+            if (item.visible && typeof item.text === "string" && item.text.indexOf("comfy.partner_call") >= 0)
+                shownIds.push(item)
+            for (let n = 0; n < item.children.length; ++n)
+                collect(item.children[n])
+        }
+        collect(other)
+        compare(shownIds.length, 0, "the id is folded away")
+        other.details.header.clicked()
+        tryVerify(() => other.details.expanded)
+        collect(other)
+        compare(shownIds.length, 1, "the id under the details")
+        compare(unmarked(shownIds[0].text), "Action id: comfy.partner_call")
+        // An agent's request of the same tool: its exact tool, every key, "Agent request".
+        const theirs = cardOf(agent.id)
+        compare(theirs.whoText, "Claude Code")
+        compare(theirs.actionText, "diagnostics.fix")
+        compare(unmarked(theirs.actionTitle), "Claude Code asks to run diagnostics.fix")
+        compare(theirs.kindText, "Agent request")
+        tryCompare(theirs.rowRepeater, "count", 3)
+        compare([0, 1, 2].map(i => plain(theirs.rowRepeater.itemAt(i).keyText.text)), ["finding", "fix", "will"])
+        verify(labelled(theirs, "Exact action:"))
+        verify(!labelled(theirs, "It will:"))
+        // The history row of an app's own request names its action in words.
+        panel.historyTab.clicked()
+        tryCompare(panel.history, "count", 2)
+        tryVerify(() => panel.history.itemAtIndex(0) && panel.history.itemAtIndex(1), 2000, "the rows are made")
+        const historyRows = [0, 1].map(i => panel.history.itemAtIndex(i))
+        compare(historyRows.map(r => r.actionText).sort(), ["a Diagnostics fix", "another action"])
+        compare(historyRows.map(r => r.whoText), ["LILITH Image", "LILITH Image"])
+    }
+
+    // AI-215, CORE-109: an agent's request never reads as yours, whatever its tool, its arguments
+    // or its spending cap: no "You asked" anywhere on its card or its history row.
+    function test_an_agents_request_never_says_you_asked() { // spec: APP-115, CORE-109, AI-215
+        const will = "Move the orphan to the trash. It moves 1 orphan of the workspace \"Sketchbook\" to the workspace trash."
+        const kinds = ["mcp", "assistant", "cli", "ui", "uix:image", "plugin:image"]
+        const asks = [{tool: "diagnostics.fix", arguments: {finding: "F-0a1b2c", fix: "orphan_trash", will: will}},
+                      {tool: "diagnostics.fix", arguments: {will: will}},
+                      {tool: "asset.trash", arguments: {path: "C:\\art\\crane.png"}},
+                      {tool: "comfy.partner_call", covers: ["confirm", "cap"], arguments: {prompt: "a paper crane"}},
+                      {tool: "comfy.partner_call", covers: ["cap"], arguments: {}}]
+        const pending = []
+        for (const kind of kinds) {
+            for (const ask of asks)
+                pending.push(Shapes.view(Object.assign({id: "cf_00000000000001" + String(pending.length).padStart(2, "0"),
+                                                        caller_kind: kind}, ask)))
+        }
+        // One answered request of each kind, each of another tool.
+        const history = kinds.map((kind, i) => Shapes.answeredView(Shapes.view(Object.assign(
+            {id: "cf_000000000000020" + i, caller_kind: kind}, asks[i % asks.length])), "denied", "app"))
+        const panel = makePanel(pending, history)
+        compare(panel.cardRepeater.count, pending.length)
+        const words = []
+        const collect = item => {
+            if (typeof item.text === "string" && item.text !== "")
+                words.push(String(item.text))
+            const a = LilShim.accessibleOf(item)
+            if (a && a.name)
+                words.push(String(a.name))
+            for (let i = 0; i < item.children.length; ++i)
+                collect(item.children[i])
+        }
+        for (let i = 0; i < panel.cardRepeater.count; ++i) {
+            const card = panel.cardRepeater.itemAt(i)
+            verify(!card.own, card.confirmationId)
+            verify(card.actionTitle.indexOf("You asked") < 0, card.actionTitle)
+            verify(card.kindText.indexOf("You asked") < 0, card.kindText)
+            verify(!card.details.visible, "an agent's tool is shown exactly, not folded away")
+            collect(card)
+        }
+        panel.historyTab.clicked()
+        tryCompare(panel.history, "count", history.length)
+        for (let i = 0; i < history.length; ++i) {
+            tryVerify(() => panel.history.itemAtIndex(i), 2000, "the row is made")
+            collect(panel.history.itemAtIndex(i))
+        }
+        const said = words.filter(t => t.indexOf("You asked") >= 0)
+        compare(said, [], "no agent's request reads as yours")
     }
 
     function test_history_tab_shows_confirmed_via() { // spec: APP-046

@@ -25,7 +25,7 @@ use lil_core::diagnostics::store::ms;
 use lil_core::diagnostics::{
     Check, CheckSources, CheckState, Component, CoreRestart, DIAGNOSTICS_TOPIC, DetectorSources,
     Diagnostics, DiagnosticsSources, Finding, FixAnswer, FixResult, FixWork, Fixes, GOOD_RUNS,
-    NotBuilt, Place, Ran, Refused, STORE_FILE, State, Store,
+    NotBuilt, Place, Ran, Refused, STORE_FILE, State, Store, fixes_at,
 };
 use lil_core::events::{CORE_PROCESS, EventBus, Op, Reporter};
 use lil_core::index::{Index, Scope};
@@ -59,6 +59,8 @@ struct Did {
     put_back: AtomicU64,
     undone: AtomicU64,
     trashed: AtomicU64,
+    /// The trash's test work fails.
+    trash_fails: AtomicBool,
     restarts: AtomicU64,
     installed: AtomicBool,
     /// How many times the core's restart was asked what it interrupts.
@@ -116,6 +118,9 @@ impl FixWork for Trash {
         _caller: &'a CallerKind,
     ) -> BoxFuture<'a, Result<Ran, String>> {
         Box::pin(async move {
+            if self.0.trash_fails.load(Ordering::SeqCst) {
+                return Err("the trash can't be reached".to_string());
+            }
             self.0.trashed.fetch_add(1, Ordering::SeqCst);
             Ok(Ran::default())
         })
@@ -482,6 +487,28 @@ async fn a_fix_that_deletes_asks_first() {
     assert_eq!(alone.code, "confirm.unavailable", "{alone:?}");
 }
 
+/// QA-112, QA-111: a fix you approved that then fails has no call to fail, so its `fix_ran`
+/// says why (`error`, `diagnostics.fix_failed`), for the panel to show with its page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-112, QA-111
+async fn an_approved_fix_that_fails_says_why() {
+    let fx = fixture(true);
+    fx.did.trash_fails.store(true, Ordering::SeqCst);
+    let id = fx.open(&codes::STORE_ORPHAN, &orphan_place());
+    let asked = fx.asked(&app(), &id, "orphan_trash").await;
+    fx.answer(&asked, Answer::Approve).await;
+    wait_for("its run is kept", || fx.events("fix_ran").len() == 1).await;
+    let ran = fx.events("fix_ran").remove(0);
+    assert_eq!(ran["result"], "failed", "{ran}");
+    assert_eq!(
+        ran["error"],
+        json!({"code": "diagnostics.fix_failed", "message": "the trash can't be reached"}),
+        "{ran}"
+    );
+    let (finding, runs) = fx.detail(&id);
+    assert_eq!(runs[0].result, FixResult::Failed);
+    assert_eq!(finding.claim, None, "a failed run claims nothing");
+}
+
 /// QA-112, APP-034: a fix that can't be undone asks first, naming its cost (`restart_core`:
 /// what it interrupts); it runs on your approval, and its run has no undo.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-112, APP-034
@@ -493,9 +520,12 @@ async fn a_fix_that_cant_be_undone_asks_first() {
     let pending = fx.confirm.list(ListState::Pending, 50).await.unwrap();
     let will = pending[0].arguments["will"].as_str().unwrap().to_string();
     assert!(will.starts_with("Restart the core."), "{will}");
+    // It says plainly what a restart interrupts and what it leaves alone.
     assert!(
         will.ends_with(
-            "What the core is running is interrupted and not run again: running job number 1."
+            "What the core is running is interrupted and not run again: running job number 1. \
+             Open documents keep working and keep autosaving; AI and workspace actions wait \
+             until the core is back."
         ),
         "{will}"
     );
@@ -554,6 +584,161 @@ async fn a_late_app_heartbeat_offers_no_core_restart() {
         &Place::new(Component::Process, "lil-core"),
     );
     fx.asked(&app(), &at_core, "restart_core").await;
+}
+
+/// The fixes a finding offers (`diagnostics.finding`'s `fixes`, the app's buttons) are
+/// `fixes_at`'s for its code and place, in order, each with the registry's label, asking and
+/// undo: a late heartbeat at an app's place offers no "Restart the core", and a core that runs no
+/// fixes offers none.
+#[test] // spec: QA-003, QA-112
+fn a_findings_offered_fixes_are_fixes_at_with_the_registrys_words() {
+    let fx = fixture(false);
+    let image = Place::new(Component::Process, "lil-image");
+    let core = Place::new(Component::Process, "lil-core");
+    let cases = [
+        (&codes::DIAGNOSTICS_HEARTBEAT_MISSED, image.clone()),
+        (&codes::DIAGNOSTICS_HEARTBEAT_MISSED, core.clone()),
+        (&codes::STORE_ORPHAN, orphan_place()),
+        (
+            &codes::CHECK_GIT_FLOOR,
+            Place::new(Component::Check, "git_floor"),
+        ),
+        (&codes::JOB_HELD, core.clone()),
+        (&codes::UI_FROZEN, image.clone()),
+        (&codes::CORE_NOT_ANSWERING, image.clone()),
+    ];
+    for (code, place) in &cases {
+        let offered = fx.d.fix_offers(code.code, place.as_str());
+        let ids: Vec<&str> = offered.iter().map(|o| o.id).collect();
+        let wanted: Vec<&str> = fixes_at(code.code, place.as_str())
+            .iter()
+            .map(|f| f.id())
+            .collect();
+        assert_eq!(ids, wanted, "{} at {place}", code.code);
+        for offer in &offered {
+            let label = offer.label;
+            assert!(
+                !label.is_empty() && !label.contains('_') && !label.contains('.'),
+                "{label:?} is plain words"
+            );
+        }
+    }
+    let heartbeat_at = |place: &Place| {
+        fx.d.fix_offers(codes::DIAGNOSTICS_HEARTBEAT_MISSED.code, place.as_str())
+    };
+    assert!(heartbeat_at(&image).is_empty(), "no fix at an app's place");
+    let restart = &heartbeat_at(&core)[0];
+    assert_eq!(
+        serde_json::to_value(restart).unwrap(),
+        json!({"id": "restart_core", "label": "Restart the core", "asks": true, "undo": "none"})
+    );
+    let orphan =
+        fx.d.fix_offers(codes::STORE_ORPHAN.code, orphan_place().as_str());
+    assert_eq!(
+        serde_json::to_value(&orphan).unwrap(),
+        json!([
+            {"id": "orphan_put_back", "label": "Put the orphan back", "asks": false,
+             "undo": "undoable"},
+            {"id": "orphan_trash", "label": "Move the orphan to the trash", "asks": true,
+             "undo": "undoable"},
+        ])
+    );
+    let check =
+        fx.d.fix_offers(codes::CHECK_GIT_FLOOR.code, "check:git_floor");
+    assert_eq!(
+        serde_json::to_value(&check).unwrap(),
+        json!([{"id": "run_check_again", "label": "Run the check again", "asks": false,
+                "undo": "nothing"}])
+    );
+
+    let env = TestEnv::new();
+    let (bare, _bus) = diagnostics(&env, &FakeClock::new());
+    assert!(
+        bare.fix_offers(codes::STORE_ORPHAN.code, orphan_place().as_str())
+            .is_empty(),
+        "a core that runs no fixes offers none"
+    );
+}
+
+/// A setup suggestion (owner decision 2026-12-20): `diagnostics.checks` lists one only while
+/// its check's last result is `info`; an agent, a non-interactive session, a fix the check
+/// doesn't suggest and an unknown check are refused before anything is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-112
+async fn a_setup_suggestion_is_offered_only_while_info_and_never_to_an_agent() {
+    let fx = fixture(false);
+    let state = Arc::new(std::sync::Mutex::new(CheckState::Info));
+    let now = state.clone();
+    let run = CheckRun::Own(Arc::new(move || -> CheckFuture {
+        let state = *now.lock().unwrap();
+        Box::pin(async move { (state, "the rules".to_string()) })
+    }));
+    let check = Check::new("claude.rules", Runs::Start, run).expect("a check code");
+    fx.d.set_checks(vec![check], CheckSources::default());
+    let row = |d: &Diagnostics| {
+        let checks = d.checks();
+        serde_json::to_value(&checks[0]).unwrap()
+    };
+    assert!(row(&fx.d).get("suggestion").is_none(), "not before it ran");
+    fx.d.run_check("claude.rules").await.expect("it runs");
+    let listed = row(&fx.d);
+    assert_eq!(
+        listed["suggestion"]["fix"],
+        json!({"id": "claude_rules", "label": "Add the Claude Code rules", "asks": true,
+               "undo": "none"}),
+        "{listed}"
+    );
+    let refused = |s: Session, check: &'static str, fix: &'static str| {
+        let d = fx.d.clone();
+        async move {
+            d.suggested_fix(check, fix, &s, "t_test")
+                .await
+                .expect_err("refused")
+                .code
+        }
+    };
+    assert_eq!(
+        refused(
+            session(CallerKind::Mcp, "s_mcp", false),
+            "claude.rules",
+            "claude_rules"
+        )
+        .await,
+        "caller.not_allowed"
+    );
+    assert_eq!(
+        refused(
+            session(CallerKind::Ui("test".into()), "s_q", true),
+            "claude.rules",
+            "claude_rules"
+        )
+        .await,
+        "confirm.unavailable"
+    );
+    assert_eq!(
+        refused(app(), "claude.rules", "pre_commit").await,
+        "params.invalid"
+    );
+    assert_eq!(
+        refused(app(), "no.such", "claude_rules").await,
+        "diagnostics.finding_unknown"
+    );
+    assert!(
+        fx.confirm
+            .list(ListState::Pending, 50)
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing was asked"
+    );
+
+    // Once the check is ok, it suggests nothing.
+    *state.lock().unwrap() = CheckState::Ok;
+    fx.d.run_check("claude.rules").await.expect("it runs");
+    assert!(row(&fx.d).get("suggestion").is_none(), "{}", row(&fx.d));
+    assert_eq!(
+        refused(app(), "claude.rules", "claude_rules").await,
+        "params.invalid"
+    );
 }
 
 /// QA-114: a fix button that changed something claims the finding (`verifying`); its check
@@ -2092,6 +2277,14 @@ fn the_fix_tools_run_through_a_core() {
             "diagnostics.store_unavailable"
         );
 
+        // Its buttons, as the running core offers them (`fixes_at`).
+        let detail = pipe.tool_ok("diagnostics.finding", json!({"id": id}), None);
+        assert_eq!(
+            detail["fixes"],
+            json!([{"id": "restart_core", "label": "Restart the core", "asks": true,
+                    "undo": "none"}]),
+            "{detail}"
+        );
         let alone = pipe.tool(
             "diagnostics.fix",
             json!({"finding": id, "fix": "restart_core"}),
