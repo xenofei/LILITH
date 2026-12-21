@@ -1054,7 +1054,9 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         let (backups, hub, until) = (backups.clone(), hub.clone(), lifecycle.drain_token());
         tokio::spawn(async move { backups.retry_keys(&hub, &until).await });
     }
-    if !unseen.is_empty() {
+    {
+        // The left drives' retry runs for as long as the core serves: a live undo may leave one
+        // too.
         let (backups, hub, until) = (backups.clone(), hub.clone(), lifecycle.drain_token());
         tokio::spawn(async move {
             backups.undo_unseen(unseen).await;

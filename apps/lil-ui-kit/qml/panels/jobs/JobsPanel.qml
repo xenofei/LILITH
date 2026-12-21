@@ -317,11 +317,9 @@ Rectangle {
         return PausedText.laneLabel(lane, core)
     }
 
+    // A phase key's words (lil-protocol's map, shared with lil), or the phase as it is.
     function phaseLabel(phase) {
-        const known = {loading_models: "Loading models", encoding: "Encoding", sampling: "Sampling",
-                       decoding: "Decoding", saving: "Saving", ingesting: "Bringing in the outputs",
-                       other: "Working"}
-        return word(known, phase)
+        return JobText.phaseWord(phase) || shown(phase)
     }
 
     // A running job's substatus: nothing for `executing`, else its words or its name.

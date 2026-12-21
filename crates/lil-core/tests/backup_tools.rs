@@ -2419,6 +2419,48 @@ fn a_late_acknowledgement_is_refused_and_the_add_undone() {
     fx.stop();
 }
 
+/// A live undo (the sheet never acknowledged) whose record can't be removed
+/// (`suite.toml` can't be written) leaves the drive hidden and marked, as a start's failed undo
+/// does: an add of another drive gets the words for a drive whose backups couldn't be read, and
+/// the left drives' retry undoes it with no restart once the record can be removed.
+#[test] // spec: OPS-050
+fn a_live_undo_whose_record_stays_is_finished_by_the_retry() {
+    let mut fx = Fx::new();
+    fx.stop();
+    fx.sheet_ack_within = Some(Duration::from_millis(500));
+    fx.left_retry = Some(Duration::from_secs(2));
+    fx.away_poll = Some(Duration::from_millis(100));
+    fx.start();
+    let mut app = fx.app();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let added = add_approved(&mut app, &args, &next_key());
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    let id = added["structured"]["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fx.toml_fails.store(true, Ordering::SeqCst);
+    let other = json!({"kind": "drive", "volume_guid": GUID2});
+    wait_until("the failed undo leaves the drive", || {
+        let asked = app.tool("backup.destination_add", other.clone(), Some(&next_key()));
+        asked["error"]["message"] == FAILED_BLUE
+    });
+    assert_owner_words("the add's refusal", FAILED_BLUE);
+    assert!(!undone(&fx), "its record stays");
+    fx.toml_fails.store(false, Ordering::SeqCst);
+    wait_until("the retry undoes it", || {
+        add_state_read(&mut app, &id) == ("undone".to_string(), None)
+    });
+    wait_until("nothing is left", || undone(&fx));
+    let asked = app.tool("backup.destination_add", other, Some(&next_key()));
+    assert_eq!(
+        asked["status"], "pending_confirmation",
+        "the words are gone: {asked}"
+    );
+    drop(app);
+    fx.stop();
+}
+
 /// An acknowledgement that comes while the add is being undone (the fail point makes it count
 /// as late): refused with `backup.busy` and the words that say the add is being undone; the
 /// add is undone, and the same acknowledgement is then refused with `state.unavailable`.
@@ -5142,6 +5184,556 @@ fn every_owner_visible_backups_event_carries_its_words() {
     }
     drop(app);
     fx.stop();
+}
+
+/// The `.rs` files under the repository folder `dir`, as repository paths, sorted.
+fn rust_files(dir: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    #[allow(clippy::disallowed_methods)] // the repository's own sources, read only
+    for entry in std::fs::read_dir(repo_root().join(dir)).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if path.is_dir() {
+            out.extend(rust_files(&format!("{dir}/{name}")));
+        } else if name.ends_with(".rs") {
+            out.push(format!("{dir}/{name}"));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Plan 6c's core sources: its two tool modules and the `backup` module.
+fn six_c_sources() -> Vec<String> {
+    let mut files = vec![
+        "crates/lil-core/src/tools/backup_tools.rs".to_string(),
+        "crates/lil-core/src/tools/integrity_tools.rs".to_string(),
+    ];
+    files.extend(rust_files("crates/lil-core/src/backup"));
+    files
+}
+
+/// The end of the bracketed span that opens at `text[open]` (`(` or `{`), string and char
+/// literals skipped: the index of its closing bracket.
+fn span_end(text: &str, open: usize) -> usize {
+    let b = text.as_bytes();
+    let (up, down) = (b[open], if b[open] == b'(' { b')' } else { b'}' });
+    let (mut depth, mut i) = (0usize, open);
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'\'' if b.get(i + 2) == Some(&b'\'') => i += 2,
+            b'\'' if b.get(i + 1) == Some(&b'\\') => {
+                i += 2;
+                while b[i] != b'\'' {
+                    i += 1;
+                }
+            }
+            c if c == up => depth += 1,
+            c if c == down => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    panic!("an unclosed span at {open}")
+}
+
+/// The string literals of Rust `code`, as their text: escapes read, a `\` line continuation
+/// joined. Those inside a `tracing::` macro (the log, never shown) are left out, and so are
+/// those of a `core.bug` error, which names the tool for the bug's report.
+fn literals(code: &str) -> Vec<String> {
+    let mut code = code.to_string();
+    while let Some(at) = code.find("tracing::") {
+        let open = at + code[at..].find('(').unwrap();
+        let end = span_end(&code, open);
+        code.replace_range(at..=end, "");
+    }
+    while let Some(bug) = code.find("codes::CORE_BUG") {
+        let at = code[..bug].rfind("ErrorBody::new(").unwrap();
+        let end = span_end(&code, at + "ErrorBody::new".len());
+        code.replace_range(at..=end, "");
+    }
+    let (b, mut out, mut i) = (code.as_bytes(), Vec::new(), 0);
+    while i < b.len() {
+        if b[i] == b'\'' && b.get(i + 2) == Some(&b'\'') {
+            i += 3;
+            continue;
+        }
+        if b[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let mut lit = String::new();
+        i += 1;
+        while b[i] != b'"' {
+            assert!(i + 1 < b.len(), "an unclosed literal in {code:?}");
+            if b[i] == b'\\' {
+                match b[i + 1] {
+                    b'\n' | b'\r' => {
+                        i += 1;
+                        while b[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    b'n' => lit.push('\n'),
+                    other => lit.push(other as char),
+                }
+                i += 2;
+            } else {
+                let ch = code[i..].chars().next().unwrap();
+                lit.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out.push(lit);
+        i += 1;
+    }
+    out
+}
+
+/// The body of the function `name` defined in one of `files`, or `None`.
+fn fn_body(files: &[(String, String)], name: &str) -> Option<String> {
+    for (_, text) in files {
+        for pat in [format!("fn {name}("), format!("fn {name}<")] {
+            if let Some(at) = text.find(&pat) {
+                let open = at + text[at..].find('{')?;
+                return Some(text[open..=span_end(text, open)].to_string());
+            }
+        }
+    }
+    None
+}
+
+/// The value of the string constant `name` in `files`.
+fn const_value(files: &[(String, String)], name: &str) -> Option<String> {
+    let pat = format!("const {name}: &str =");
+    files.iter().find_map(|(_, text)| {
+        let at = text.find(&pat)? + pat.len();
+        let end = at + text[at..].find(";\n")?;
+        let joined = literals(&text[at..end]).concat();
+        Some(joined)
+    })
+}
+
+/// The names `code` calls (`name(`, `.name(`, `path::name(`) and the constants it names.
+fn called(code: &str) -> (Vec<String>, Vec<String>) {
+    let (mut fns, mut consts) = (Vec::new(), Vec::new());
+    let mut word = String::new();
+    for ch in code.chars().chain([' ']) {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            word.push(ch);
+            continue;
+        }
+        if !word.is_empty() && !word.starts_with(|c: char| c.is_ascii_digit()) {
+            if ch == '(' || ch == '<' {
+                fns.push(word.clone());
+            } else if word.len() > 1 && word.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
+                consts.push(word.clone());
+            }
+        }
+        word.clear();
+    }
+    (fns, consts)
+}
+
+/// Every string a job error built at `failure` may carry: its own literals, and those of the
+/// functions that it and the lines before it (`site`, which make what it passes on) call, the
+/// core's (`all`), then theirs in turn that 6c defines (`six_c`, three calls deep), and of the
+/// constants they name. A call whose words are another tool's or the dispatcher's isn't
+/// followed.
+fn site_words(
+    six_c: &[(String, String)],
+    all: &[(String, String)],
+    site: &str,
+    failure: &str,
+) -> Vec<String> {
+    const NOT_FOLLOWED: &[&str] = &[
+        "new",
+        "map_err",
+        "clone",
+        "find",
+        "iter",
+        "into",
+        "from",
+        "unwrap_or_default",
+        "unwrap_or_else",
+        "unwrap_or",
+        "as_str",
+        "to_string",
+        "format",
+        "json",
+        "Some",
+        "Ok",
+        "Err",
+        "Final",
+        "blocking",
+        "await",
+        "first",
+        "all",
+        "is_none",
+        "spec_of",
+        "lock",
+        "set_phase",
+    ];
+    let mut words = literals(failure);
+    let (mut todo, mut consts) = called(site);
+    let mut seen: Vec<String> = Vec::new();
+    for depth in 0..3 {
+        let files = if depth == 0 { all } else { six_c };
+        let mut next = Vec::new();
+        for name in todo.drain(..) {
+            if NOT_FOLLOWED.contains(&name.as_str()) || seen.contains(&name) {
+                continue;
+            }
+            seen.push(name.clone());
+            if let Some(body) = fn_body(files, &name) {
+                words.extend(literals(&body));
+                let (f, c) = called(&body);
+                next.extend(f);
+                consts.extend(c);
+            }
+        }
+        todo = next;
+    }
+    for name in consts {
+        if let Some(value) = const_value(all, &name) {
+            words.push(value);
+        }
+    }
+    words
+}
+
+/// Every job plan 6c's core runs shows the owner words: its kind, each phase it sets,
+/// and each error it can end with, all read from the code, so a new one is checked here too.
+/// Kinds and phase keys read through the one map the app and `lil` share
+/// (`lil_protocol::words`), in Appendix L's words; a phase that is words already is Appendix
+/// L's; each job error's words (from the failure, what it passes on, and the builders it calls)
+/// name nothing internal, but `core.bug`'s, which names the tool for the bug's report. Every
+/// job kind of the suite is listed on stderr, with those that have no words.
+#[test] // spec: APP-114, APP-133, OPS-109
+fn every_6c_job_kind_phase_and_error_has_owner_words() {
+    let spec = appendix_l();
+    let mut core = Vec::new();
+    for file in rust_files("crates/lil-core/src") {
+        let text = repo_text(&file).replace("\r\n", "\n");
+        core.push((file, text));
+    }
+    let six_c: Vec<(String, String)> = core
+        .iter()
+        .filter(|(f, _)| six_c_sources().contains(f))
+        .cloned()
+        .collect();
+
+    // The suite's job kinds: each handler's `fn kind`, and each `JobSpec`'s `kind`.
+    let mut kinds: Vec<(String, bool)> = Vec::new();
+    for (file, text) in &core {
+        for pat in ["fn kind(&self) -> &'static str {", "JobSpec {"] {
+            for (at, _) in text.match_indices(pat) {
+                // A handler's kind: in an `impl JobHandler for`.
+                let impl_line = text[..at].rfind("\nimpl").map_or("", |n| {
+                    let rest = &text[n + 1..];
+                    &rest[..rest.find('\n').unwrap_or(rest.len())]
+                });
+                if pat.starts_with("fn") && !impl_line.contains("JobHandler for") {
+                    continue;
+                }
+                let rest = &text[at + pat.len()..];
+                let expr = if pat.starts_with("fn") {
+                    rest[..rest.find('}').unwrap()].trim().to_string()
+                } else {
+                    let Some(k) = rest[..rest.find('}').unwrap_or(rest.len())].find("kind:") else {
+                        continue;
+                    };
+                    let after = &rest[k + 5..];
+                    after[..after.find([',', '\n']).unwrap()].trim().to_string()
+                };
+                let kind = if let Some(lit) = literals(&expr).first() {
+                    lit.clone()
+                } else if let Some(value) = const_value(&[(file.clone(), text.clone())], &expr)
+                    .or_else(|| const_value(&core, &expr))
+                {
+                    value
+                } else {
+                    continue; // not a job's kind (a match, or another trait's)
+                };
+                let is_six_c = six_c_sources().contains(file);
+                if !kinds.iter().any(|(k, _)| *k == kind) {
+                    kinds.push((kind, is_six_c));
+                }
+            }
+        }
+    }
+    // And each `<NAME>_KIND` string constant (a kind the core submits by name).
+    for (file, text) in &core {
+        for (at, _) in text.match_indices("_KIND: &str = ") {
+            let start = text[..at].rfind(' ').unwrap() + 1;
+            let name = &text[start..at + 5];
+            if let Some(kind) = const_value(&[(file.clone(), text.clone())], name)
+                && !kinds.iter().any(|(k, _)| *k == kind)
+            {
+                kinds.push((kind, six_c_sources().contains(file)));
+            }
+        }
+    }
+    kinds.sort();
+    let six_c_kinds: Vec<&str> = kinds.iter().filter(|k| k.1).map(|k| k.0.as_str()).collect();
+    assert_eq!(
+        six_c_kinds,
+        ["backup.restore", "backup.run", "integrity.run"]
+    );
+    for (kind, is_six_c) in &kinds {
+        let word = lil_protocol::words::job_kind_word(kind);
+        eprintln!("job kind {kind}: {word:?}");
+        if *is_six_c {
+            let word = word.unwrap_or_else(|| panic!("{kind} has no words"));
+            assert!(
+                spec.contains(&format!("`{kind}` \"{word}\"")),
+                "{kind} \"{word}\": not Appendix L's"
+            );
+            assert_owner_words("a job kind's words", word);
+        } else if word.is_none() {
+            eprintln!("job kind {kind}: not 6c's, and it has no words");
+        }
+    }
+
+    // Each phase 6c's jobs set: a key in Appendix L's words, or words already.
+    let mut phases = Vec::new();
+    for (_, text) in &six_c {
+        for pat in ["set_phase(", "set_phase_if_queued("] {
+            for (at, _) in text.match_indices(pat) {
+                if text[..at].ends_with("fn ") {
+                    continue;
+                }
+                let open = at + pat.len() - 1;
+                let args = &text[open + 1..span_end(text, open)];
+                let arg = args.rsplit(',').next().unwrap().trim();
+                if arg == "phase.as_str()" {
+                    // A run's phase: each key `Phase::as_str` gives.
+                    let (file, text) = six_c
+                        .iter()
+                        .find(|(_, t)| t.contains("\nimpl Phase {"))
+                        .unwrap();
+                    let from = text.find("\nimpl Phase {").unwrap();
+                    let body = fn_body(&[(file.clone(), text[from..].to_string())], "as_str");
+                    phases.extend(literals(&body.unwrap()));
+                } else if let Some(value) = const_value(&six_c, arg) {
+                    phases.push(value);
+                } else {
+                    panic!("a phase this test can't read: {arg}");
+                }
+            }
+        }
+    }
+    phases.sort();
+    phases.dedup();
+    assert!(phases.len() >= 10, "{phases:?}");
+    for phase in &phases {
+        match lil_protocol::words::job_phase_word(phase) {
+            Some(word) => {
+                assert!(
+                    spec.contains(&format!("`{phase}` \"{word}\"")),
+                    "{phase} \"{word}\": not Appendix L's"
+                );
+                assert_owner_words("a job phase's words", word);
+            }
+            None => {
+                assert!(
+                    spec.contains(phase.as_str()),
+                    "{phase}: not Appendix L's words"
+                );
+                assert_owner_words("a job phase that is words", phase);
+            }
+        }
+    }
+
+    // Each error 6c's jobs can end with. Its builders are looked up in 6c's sources first, then
+    // in the rest of the core (the runner's `cancelled_error`).
+    let lookup: Vec<(String, String)> = six_c.iter().chain(core.iter()).cloned().collect();
+    let mut sites = 0;
+    let mut bugs = 0;
+    for (file, text) in &six_c {
+        for pat in [
+            "JobFailure::Final",
+            "JobFailure::Retryable",
+            "JobFailure::Interrupted",
+            "JobFailure::Unknown",
+            "final_error(",
+        ] {
+            for (at, _) in text.match_indices(pat) {
+                let line_start = text[..at].rfind('\n').map_or(0, |n| n + 1);
+                let line = &text[line_start..at];
+                if line.trim_start().starts_with("//") || line.trim_end().ends_with("fn") {
+                    continue;
+                }
+                if text[at..].starts_with("JobFailure::Final(ErrorBody::new(spec, message") {
+                    continue; // final_error's own body: its callers are the sites
+                }
+                sites += 1;
+                // The failure's statement, and the fourteen lines before it, which make what it
+                // passes on.
+                let end = at + text[at..].find(";\n").unwrap_or(text.len() - at);
+                // From a statement's end, so no literal is cut.
+                let back = text[..line_start]
+                    .match_indices('\n')
+                    .rev()
+                    .nth(14)
+                    .map_or(0, |(n, _)| n);
+                let before = ["{\n", ";\n", "}\n"]
+                    .iter()
+                    .filter_map(|m| text[back..line_start].find(m).map(|n| back + n + 2))
+                    .min()
+                    .unwrap_or(line_start);
+                let site = &text[before..end];
+                if text[at..end].contains("codes::CORE_BUG") {
+                    bugs += 1;
+                    continue;
+                }
+                let words = site_words(&six_c, &lookup, site, &text[at..end]);
+                assert!(
+                    !words.is_empty(),
+                    "{file}: a job error with no words: {site}"
+                );
+                for word in words
+                    .iter()
+                    .filter(|w| lil_testkit::owner_words::is_words(w))
+                {
+                    assert_owner_words(&format!("a job error's words in {file}"), word);
+                }
+            }
+        }
+    }
+    eprintln!("job error sites: {sites}, of which core.bug: {bugs}");
+    assert!(sites >= 20 && bugs == 3, "{sites} sites, {bugs} core.bug");
+
+    // One map: the Jobs panel, Home and `lil` all read lil-protocol's.
+    let format = repo_text("crates/lil-qt/src/format.rs");
+    assert!(format.contains("lil_protocol::words::job_kind_word(kind)"));
+    assert!(format.contains("lil_protocol::words::job_phase_word(phase)"));
+    let panel = repo_text("apps/lil-ui-kit/qml/panels/jobs/JobsPanel.qml");
+    assert!(panel.contains("JobText.phaseWord(phase)"));
+    let lil = repo_text("crates/lil-cli/src/user/backup.rs");
+    assert!(lil.contains("lil_protocol::words::job_phase_word(phase)"));
+}
+
+/// The six warning lines of `backup.status`, each reached through the status a
+/// destination's learned facts give, word for word as Appendix L writes them, its placeholders
+/// filled.
+#[test] // spec: APP-134
+fn every_warning_status_line_is_appendix_ls() {
+    use lil_core::backup::records::{LastRun, Learned, Record, RunOutcome, Step};
+    use lil_core::backup::status::{Known, State, status};
+    let spec = appendix_l();
+    const NOW: i64 = 1_900_000_000;
+    const DAY: i64 = 86_400;
+    let known = |label: &str, ago: i64| Known {
+        record: Record {
+            id: "dst_aaaaaaaa".into(),
+            label: label.into(),
+            created: "2026-12-19T10:00:00Z".into(),
+            repo_id: "5f1e".into(),
+            volume_guid: "{aaaaaaaa-0000-0000-0000-000000000001}".into(),
+            marker: "dst_aaaaaaaa".into(),
+            path: "LILITH-Backups\\5f1e".into(),
+        },
+        learned: Learned {
+            last_ok: Some(NOW - ago),
+            last_seen: Some(NOW - ago),
+            last_run: Some(LastRun {
+                at: "2026-12-19T10:00:00Z".into(),
+                outcome: RunOutcome::Ok,
+                code: None,
+                message: None,
+                failed_step: None,
+                partial_count: 0,
+                files_unread: Vec::new(),
+            }),
+            ..Learned::default()
+        },
+        seen: true,
+        checking: false,
+    };
+    let message = "The backup tool failed: no room";
+    let mut check = known("Blue", DAY);
+    check.learned.check_failed = true;
+    check.learned.check_message = Some(message.into());
+    let mut unseen = known("Blue", DAY);
+    unseen.learned.last_seen = Some(NOW - 8 * DAY);
+    unseen.seen = false;
+    let old = known("Blue", 9 * DAY);
+    let mut second = known("Blue", 3 * 3_600);
+    second.learned.last_run = Some(LastRun {
+        message: Some(message.into()),
+        failed_step: Some(Step::SecondPass),
+        ..check.learned.last_run.clone().unwrap()
+    });
+    let mut partial = known("Blue", DAY);
+    partial.learned.last_run = Some(LastRun {
+        outcome: RunOutcome::Partial,
+        code: Some("backup.partial".into()),
+        partial_count: 3,
+        ..check.learned.last_run.clone().unwrap()
+    });
+    let mut pruned = known("Blue", DAY);
+    pruned.learned.last_run = Some(LastRun {
+        message: Some(message.into()),
+        failed_step: Some(Step::Retention),
+        ..check.learned.last_run.clone().unwrap()
+    });
+    for (k, form, filled) in [
+        (
+            check,
+            "The last check of <label> found a problem: <the error's message>",
+            format!("The last check of Blue found a problem: {message}"),
+        ),
+        (
+            unseen,
+            "Backup drive not seen for 7 days",
+            "Backup drive not seen for 7 days".to_string(),
+        ),
+        (
+            old,
+            "Not backed up for <n> days",
+            "Not backed up for 9 days".to_string(),
+        ),
+        (
+            second,
+            "Backed up <when>, but the second pass didn't finish: <the error's message>",
+            format!("Backed up 3 hours ago, but the second pass didn't finish: {message}"),
+        ),
+        (
+            partial,
+            "Partial backup: <n> files could not be read",
+            "Partial backup: 3 files could not be read".to_string(),
+        ),
+        (
+            pruned,
+            "Old backups on <label> couldn't be removed: <the error's message>",
+            format!("Old backups on Blue couldn't be removed: {message}"),
+        ),
+    ] {
+        assert!(
+            spec.contains(&format!("\"{form}\"")),
+            "{form}: not in Appendix L"
+        );
+        let s = status(std::slice::from_ref(&k), None, NOW, false);
+        assert_eq!(
+            (s.state, s.line.as_str()),
+            (State::Warning, filled.as_str()),
+            "{form}"
+        );
+        assert_owner_words("a warning status line", &s.line);
+    }
 }
 
 /// Holds every replay whose tool has a `replay` hook at `tools.before_replay_hook` while the

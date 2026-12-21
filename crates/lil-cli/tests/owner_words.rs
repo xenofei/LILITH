@@ -47,6 +47,15 @@
 //!   and `while_the_marks_are_unreadable_an_adds_replay_is_refused`. A retry with its key of
 //!   an add whose destination has no record now, undone or removed since
 //!   (`state.unavailable`): `an_undone_adds_replay_after_a_re_add_is_refused_by_content`.
+//! - **Every job plan 6c runs**: its kind's words ("Backup", "Restore from backup", "Integrity
+//!   check") and each phase's (a run's and a restore's keys, through `lil_protocol::words`, the
+//!   map the Jobs panel and `lil` share), and the words of each error it can end with:
+//!   `core/backup_tools.rs` `every_6c_job_kind_phase_and_error_has_owner_words`; as the Jobs
+//!   panel shows them, `tst_jobs_panel.qml`
+//!   `test_backup_restore_and_integrity_jobs_read_as_words`. The six warning lines of the
+//!   status: `every_warning_status_line_is_appendix_ls`. A live undo whose record stays gets the
+//!   words for a drive whose backups couldn't be read till the retry finishes it:
+//!   `a_live_undo_whose_record_stays_is_finished_by_the_retry`.
 //! - **Every `backups` event's owner text**: `backup_changed`'s status `line` and
 //!   `integrity_mismatch`'s `message` ("A sealed file or a database no longer matches its
 //!   record. Restore it from a backup."): `core/backup_tools.rs`
@@ -249,6 +258,7 @@ fn sources() -> Vec<Source> {
         },
         whole("crates/lil-core/src/tools/backup_tools.rs", true),
         whole("crates/lil-core/src/tools/integrity_tools.rs", true),
+        whole("crates/lil-protocol/src/words.rs", true),
         Source {
             part: Some(("/// `backup/sheet_shown` (Appendix D", "async fn hello(")),
             ..whole("crates/lil-core/src/rpc.rs", true)
