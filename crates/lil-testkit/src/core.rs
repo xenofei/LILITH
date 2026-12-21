@@ -135,6 +135,19 @@ impl CoreFixture {
     pub fn wait_exit(&mut self, within: Duration) -> Option<u32> {
         wait_handle(&self.handle, within)
     }
+
+    /// Kills the core at once, as a crash or a power cut would stop it (nothing is drained),
+    /// and waits for it to exit.
+    ///
+    /// # Panics
+    /// If it still runs after the drain wait.
+    pub fn kill(self) {
+        let _ = self.handle.kill();
+        assert!(
+            wait_handle(&self.handle, DRAIN_WAIT).is_some(),
+            "the killed core still runs"
+        );
+    }
 }
 
 impl Drop for CoreFixture {

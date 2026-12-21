@@ -98,6 +98,20 @@ Rectangle {
     // (`confirmAdd`, `backup/add_state`). `_ackCheck` is that read, while it is out.
     property bool _ackUnsure: false
     property var _ackCheck: null
+    // While that is read: the core's reason the add isn't decided yet (`backup/add_state`'s
+    // `reason`, "" for none), and whether 15 s went by without an answer that decides it.
+    property string _ackReason: ""
+    property bool _ackSlow: false
+    // Under the sheet while that is read: the reason's line, else after 15 s the slow line.
+    readonly property string ackNote: {
+        if (!_ackUnsure)
+            return ""
+        if (_ackReason === "drive_away")
+            return "Plug " + sheetLabel + " back in so LILITH can tell whether it was added. Keep this sheet until then."
+        if (_ackReason === "unreadable")
+            return "LILITH can't read " + sheetLabel + " right now, so it can't tell yet whether it was added. Keep this sheet until it can."
+        return _ackSlow ? "This is taking longer than usual." : ""
+    }
     // The codes of the core's own refusals of `backup/sheet_shown`: only these say the drive
     // wasn't added. Any other error (the bridge's `core.unreachable`, …) may have been heard.
     readonly property var _ackRefusals: ["backup.busy", "state.unavailable", "caller.not_allowed",
@@ -347,6 +361,8 @@ Rectangle {
                 if (e && root._ackRefusals.indexOf(e.code) >= 0) {
                     root.sheetLost()
                 } else {
+                    root._ackReason = ""
+                    root._ackSlow = false
                     root._ackUnsure = true
                     root.confirmAdd()
                 }
@@ -368,8 +384,9 @@ Rectangle {
     }
 
     // Whether the add whose acknowledgement got no answer stood (`backup/add_state`), read once
-    // connected: `waiting` or `undoing` is read again in 2 s; `stood` ends the hold; `undone`
-    // loses the sheet. A read that fails is made again at the next connection, or in 2 s.
+    // connected: `waiting` or `undoing` is read again in 2 s, for as long as it takes (its reason,
+    // if any, kept for `ackNote`); `stood` ends the hold; `undone` loses the sheet. A read that
+    // fails is made again at the next connection, or in 2 s.
     function confirmAdd() {
         if (!_ackUnsure || _ackCheck !== null || !core || core.connection !== "ready")
             return
@@ -386,6 +403,7 @@ Rectangle {
                 } else if (state === "undone") {
                     root.sheetLost()
                 } else {
+                    root._ackReason = (r && r.reason) || ""
                     ackRetry.restart()
                 }
             },
@@ -400,6 +418,13 @@ Rectangle {
         id: ackRetry
         interval: 2000
         onTriggered: root.confirmAdd()
+    }
+
+    // 15 s of reads that don't decide the add: the slow line (`ackNote`).
+    Timer {
+        interval: 15000
+        running: root._ackUnsure
+        onTriggered: root._ackSlow = true
     }
 
     Connections {
@@ -618,6 +643,7 @@ Rectangle {
                     width: sheetLoader.width
                     sheetOut: root.sheetOut
                     suggestedName: "LILITH recovery sheet.txt"
+                    note: root.ackNote
                     onClosed: root.sheetClosed()
                 }
             }

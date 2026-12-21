@@ -2412,11 +2412,20 @@ fn an_acknowledgement_while_the_add_is_undone_is_refused() {
 
 /// `backup/add_state` for `id`, read by `caller`: its state.
 fn add_state(caller: &mut impl Caller, id: &str) -> String {
+    add_state_read(caller, id).0
+}
+
+/// `backup/add_state` for `id`, read by `caller`: its state and its reason, if any.
+fn add_state_read(caller: &mut impl Caller, id: &str) -> (String, Option<String>) {
     let read = caller.method("backup/add_state", json!({"destination": id}));
-    read["result"]["state"]
+    let state = read["result"]["state"]
         .as_str()
         .unwrap_or_else(|| panic!("{read}"))
-        .to_string()
+        .to_string();
+    let reason = read["result"]
+        .get("reason")
+        .map(|r| r.as_str().unwrap_or_else(|| panic!("{read}")).to_string());
+    (state, reason)
 }
 
 /// Holds `backup/sheet_shown` before it is weighed (`backup.before_sheet_decision`) while the
@@ -2444,12 +2453,28 @@ fn hold_decisions(fx: &mut Fx) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
 }
 
 /// The core is slow to settle: the acknowledgement is held before it is weighed, and
-/// `backup/add_state`, read by another session, says `waiting`; once it is weighed, `stood`.
-/// Reading it changes nothing: the add waits on, and stands only through its acknowledgement.
+/// `backup/add_state`, read by another session, says `waiting`. Weighed and answered `ok`, the
+/// add still says `waiting` while its entry is there (held at `backup.before_unseen_clear`),
+/// and `stood` once it is gone. Reading it changes nothing: the add waits on, and stands only
+/// through its acknowledgement.
 #[test] // spec: OPS-050
 fn an_add_slow_to_settle_reads_waiting_then_stood() {
     let mut fx = Fx::new();
     let (hold, reached) = hold_decisions(&mut fx);
+    let clearing = Arc::new(AtomicBool::new(true));
+    {
+        let clearing = clearing.clone();
+        fx.fp.on(
+            "backup.before_unseen_clear",
+            Box::new(move || {
+                if clearing.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test holds the entry"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
     let mut app = fx.app();
     let mut cli = fx.cli();
     let args = json!({"kind": "drive", "volume_guid": GUID});
@@ -2474,7 +2499,15 @@ fn an_add_slow_to_settle_reads_waiting_then_stood() {
         ack.join().unwrap()
     });
     assert_eq!(ok["result"]["status"], "ok", "{ok}");
-    assert_eq!(add_state(&mut app, &id), "stood");
+    // Its mark is cleared before the `ok`; its entry is still there.
+    assert!(unseen_marks(&fx.env).is_empty());
+    for _ in 0..3 {
+        assert_eq!(add_state(&mut app, &id), "waiting");
+    }
+    clearing.store(false, Ordering::SeqCst);
+    wait_until("the add reads stood", || {
+        add_state(&mut app, &id) == "stood"
+    });
     assert_eq!(add_state(&mut cli, &id), "stood");
     assert_eq!(destination_ids(&mut app), vec![id]);
     drop((app, cli));
@@ -2587,6 +2620,159 @@ fn add_state_of_an_id_never_added_is_undone() {
     );
     assert_owner_words("backup/add_state's refusal", ADD_STATE_NOT_ALLOWED);
     drop((app, cli, plain));
+    fx.stop();
+}
+
+/// A left add whose drive is away at the next start (Appendix L "The recovery sheet"):
+/// `undoing` with no reason while the start's pass hasn't reached it, then `undoing` with
+/// `drive_away` once the pass found its drive away; `undone` once the drive is back and the
+/// pass undid it.
+#[test] // spec: OPS-050
+fn a_left_add_whose_drive_is_away_reads_drive_away() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    fx.drive.mounted.store(false, Ordering::SeqCst);
+    let pass = Arc::new(AtomicBool::new(true));
+    {
+        let pass = pass.clone();
+        fx.fp.on(
+            "backup.before_unseen_pass",
+            Box::new(move || {
+                if pass.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test holds the pass"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    fx.start();
+    let mut app = fx.app();
+    assert_eq!(add_state_read(&mut app, &id), ("undoing".to_string(), None));
+    pass.store(false, Ordering::SeqCst);
+    wait_until("the pass finds the drive away", || {
+        add_state_read(&mut app, &id).1.is_some()
+    });
+    let away = ("undoing".to_string(), Some("drive_away".to_string()));
+    assert_eq!(add_state_read(&mut app, &id), away);
+    assert_eq!(add_state_read(&mut fx.cli(), &id), away);
+    drop(app);
+    fx.stop();
+
+    fx.drive.mounted.store(true, Ordering::SeqCst);
+    fx.start();
+    wait_unmarked(&fx.env);
+    let mut app = fx.app();
+    assert_eq!(add_state_read(&mut app, &id), ("undone".to_string(), None));
+    drop(app);
+    fx.stop();
+}
+
+/// A left add whose undo fails at the next start (here `suite.toml` can't be written):
+/// `undoing` with `unreadable`.
+#[test] // spec: OPS-050
+fn a_left_add_whose_undo_failed_reads_unreadable() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    fx.toml_fails.store(true, Ordering::SeqCst);
+    fx.start();
+    let mut app = fx.app();
+    wait_until("the undo has failed", || {
+        add_state_read(&mut app, &id).1.is_some()
+    });
+    assert_eq!(
+        add_state_read(&mut app, &id),
+        ("undoing".to_string(), Some("unreadable".to_string()))
+    );
+    drop(app);
+    fx.stop();
+    fx.toml_fails.store(false, Ordering::SeqCst);
+}
+
+/// `backup/add_state` reads which drives are hidden before the records: a left add the
+/// start's pass undoes between the two reads (run at `backup.before_add_state_records`) reads
+/// `undone`, never `stood`.
+#[test] // spec: OPS-050
+fn add_state_reads_the_hidden_drives_before_the_records() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    let pass = Arc::new(AtomicBool::new(true));
+    {
+        let pass = pass.clone();
+        fx.fp.on(
+            "backup.before_unseen_pass",
+            Box::new(move || {
+                if pass.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test holds the pass"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    let between = Arc::new(AtomicBool::new(false));
+    {
+        let (between, pass) = (between.clone(), pass.clone());
+        let env = fx.env.env.clone();
+        fx.fp.on(
+            "backup.before_add_state_records",
+            Box::new(move || {
+                if between.swap(false, Ordering::SeqCst) {
+                    // The pass runs on the core's other worker while this one waits.
+                    tokio::task::block_in_place(|| {
+                        pass.store(false, Ordering::SeqCst);
+                        wait_until("the pass undid the add", || {
+                            lil_core::backup::records::load(&env).unwrap().is_empty()
+                        });
+                        std::thread::sleep(Duration::from_millis(200));
+                    });
+                }
+                Ok(())
+            }),
+        );
+    }
+    fx.start();
+    let mut app = fx.app();
+    assert_eq!(add_state(&mut app, &id), "undoing");
+    between.store(true, Ordering::SeqCst);
+    assert_eq!(add_state(&mut app, &id), "undone");
+    assert!(
+        !between.load(Ordering::SeqCst),
+        "the pass ran between the reads"
+    );
+    wait_unmarked(&fx.env);
+    drop(app);
+    fx.stop();
+}
+
+/// A start that couldn't read the marks can't tell a drive whose add is left from one that
+/// stands: while it can't, any record reads `undoing`, with no reason.
+#[test] // spec: OPS-050
+fn while_the_marks_are_unread_any_record_reads_undoing() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let added = add_approved(&mut app, &args, &next_key());
+    assert_eq!(added["status"], "ok", "{added}");
+    shown(&mut app, &added);
+    let id = added["structured"]["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_until("the add reads stood", || {
+        add_state(&mut app, &id) == "stood"
+    });
+    drop(app);
+    fx.stop();
+    fx.fp.on(
+        "backup.unseen_read",
+        Box::new(|| Err(std::io::Error::other("the test fails the read"))),
+    );
+    fx.start();
+    let mut app = fx.app();
+    assert_eq!(add_state_read(&mut app, &id), ("undoing".to_string(), None));
+    assert_eq!(add_state(&mut app, "dst_0000abcd"), "undone");
+    drop(app);
     fx.stop();
 }
 

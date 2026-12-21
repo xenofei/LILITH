@@ -236,8 +236,15 @@ impl TestEnv {
     /// # Panics
     /// If `lil` cannot be started.
     pub fn lil_spawn(&self, args: &[&str]) -> LilChild {
+        self.lil_spawn_with(args, &[])
+    }
+
+    /// [`TestEnv::lil_spawn`] with the variables in `extra` added after
+    /// [`TestEnv::child_env`] (each replaces one of the same name).
+    pub fn lil_spawn_with(&self, args: &[&str], extra: &[(&str, OsString)]) -> LilChild {
         self.launched.store(true, Ordering::Relaxed);
         let mut cmd = self.lil_command(self.root(), args);
+        cmd.envs(extra.iter().map(|(k, v)| (*k, v)));
         LilChild::spawn(&mut cmd, format!("lil {}", args.join(" ")))
     }
 

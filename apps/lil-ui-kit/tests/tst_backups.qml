@@ -779,6 +779,87 @@ TestCase {
         compare(sentAgain(core, ack), [], "nothing is sent again")
     }
 
+    // Answers each read of the add's state not answered yet with `answer`; `answered` keeps track.
+    function answerReads(core, answered, answer) {
+        for (const c of stateReads(core)) {
+            if (!answered[c.id]) {
+                answered[c.id] = true
+                verify(core.respond(c.id, answer))
+            }
+        }
+    }
+
+    // Reads that keep saying `waiting`: the panel never gives up. The sheet and the quit hold stay,
+    // it reads on every 2 s, and after 15 s the line under the sheet says it is slow. Once the add
+    // stood, the hold and the line go.
+    function test_a_slow_add_says_so_under_the_sheet() { // spec: OPS-050
+        const core = makeCore()
+        const shell = fakeShellComponent.createObject(tc)
+        const host = loaded(core, [], {shell: shell})
+        const panel = host.panel
+        const s = addWithSheet(core, panel, shell, sheet)
+        tryVerify(() => sheetAcks(core).length === 1, 5000)
+        const ack = sheetAcks(core)[0]
+        verify(core.respond(ack.id, lostAnswer()))
+        const lost = Date.now()
+        const answered = {}
+        const waiting = {status: "ok", state: "waiting"}
+        tryVerify(() => { answerReads(core, answered, waiting); return stateReads(core).length >= 3 }, 8000)
+        verify(!s.noteLine.visible, "not slow yet")
+        compare(panel.ackNote, "")
+        tryVerify(() => { answerReads(core, answered, waiting); return s.noteLine.visible }, 20000,
+                  "the slow line")
+        verify(Date.now() - lost >= 14500, "after 15 s")
+        compare(s.noteLine.text, "This is taking longer than usual.")
+        verify(shows(s, "This is taking longer than usual."))
+        verify(!s.lost && panel.sheetPending, "the sheet and the hold stay")
+        const reads = stateReads(core).length
+        verify(reads >= 6, "read every 2 s: " + reads)
+        tryVerify(() => { answerReads(core, answered, waiting); return stateReads(core).length > reads }, 4000,
+                  "and on")
+        answerReads(core, answered, waiting)
+        tryVerify(() => stateReads(core).length > reads + 1, 4000)
+        answerReads(core, answered, {status: "ok", state: "stood"})
+        tryVerify(() => !panel._ackUnsure, 2000, "the add stood")
+        verify(!s.noteLine.visible, "the line goes")
+        compare(s.sheetText.text, sheet)
+        compare(sentAgain(core, ack), [], "nothing is sent again")
+    }
+
+    // A read with the core's reason shows its line under the sheet at once, in place of the slow
+    // line: a drive away, then a drive it can't read; a read without one shows neither.
+    function test_the_cores_reason_shows_under_the_sheet() { // spec: OPS-050
+        const core = makeCore()
+        const shell = fakeShellComponent.createObject(tc)
+        const host = loaded(core, [], {shell: shell})
+        const panel = host.panel
+        const s = addWithSheet(core, panel, shell, sheet)
+        tryVerify(() => sheetAcks(core).length === 1, 5000)
+        const ack = sheetAcks(core)[0]
+        verify(core.respond(ack.id, lostAnswer()))
+        tryVerify(() => stateReads(core).length === 1, 2000)
+        verify(core.respond(stateReads(core)[0].id, {status: "ok", state: "undoing", reason: "drive_away"}))
+        const away = "Plug Blue drive back in so LILITH can tell whether it was added. Keep this sheet until then."
+        tryVerify(() => s.noteLine.visible, 2000)
+        compare(s.noteLine.text, away)
+        verify(shows(s, away))
+        verify(!s.lost && panel.sheetPending, "the sheet and the hold stay")
+        tryVerify(() => stateReads(core).length === 2, 4000, "read again")
+        verify(core.respond(stateReads(core)[1].id, {status: "ok", state: "undoing", reason: "unreadable"}))
+        const unreadable = "LILITH can't read Blue drive right now, so it can't tell yet whether it was added. "
+                           + "Keep this sheet until it can."
+        tryVerify(() => s.noteLine.text === unreadable, 2000)
+        verify(s.noteLine.visible)
+        tryVerify(() => stateReads(core).length === 3, 4000, "read again")
+        verify(core.respond(stateReads(core)[2].id, {status: "ok", state: "waiting"}))
+        tryVerify(() => !s.noteLine.visible, 2000, "no reason, not slow yet: no line")
+        tryVerify(() => stateReads(core).length === 4, 4000, "read again")
+        verify(core.respond(stateReads(core)[3].id, {status: "ok", state: "stood"}))
+        tryVerify(() => !panel._ackUnsure, 2000, "the add stood")
+        verify(!s.noteLine.visible)
+        compare(sentAgain(core, ack), [], "nothing is sent again")
+    }
+
     function test_print_and_save_take_the_sheets_exact_words() { // spec: OPS-050
         const core = makeCore()
         const shell = fakeShellComponent.createObject(tc)

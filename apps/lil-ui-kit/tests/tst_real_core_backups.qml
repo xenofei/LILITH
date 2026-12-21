@@ -10,7 +10,7 @@
 // and nothing is acknowledged: the core doesn't list the drive. Once the panel is shown, the sheet's
 // first frame sends `backup/sheet_shown`, and the core lists the drive, to `backup.destinations` and
 // to `lil backup status`, well within the 2 minutes it waits for the acknowledgement; and
-// `backup/add_state`, `waiting` before, says `stood`. The sheet never
+// `backup/add_state`, `waiting` before, says `stood` (once the add's entry is gone). The sheet never
 // goes to a printer or a file: the panel's SheetOut is a recording stand-in.
 import QtQuick
 import QtTest
@@ -156,7 +156,14 @@ TestCase {
         compare(row.label, "Blue drive")
         verify(!panel.sheetLoader.item.lost, "the sheet stays")
         verify(!panel._ackUnsure, "the acknowledgement was answered")
-        compare(addState(id), "stood", "the core says the add stood")
+        // `waiting` till the add's entry is gone, after its mark is cleared: read again till then.
+        let state = addState(id)
+        const until = Date.now() + 30000
+        while (state !== "stood" && Date.now() < until) {
+            wait(100)
+            state = addState(id)
+        }
+        compare(state, "stood", "the core says the add stood")
         const status = TestFiles.run(lil, ["backup", "status"])
         compare(status.code, 0, "lil backup status: " + status.out)
         verify(status.out.indexOf("Blue drive") >= 0, "lil backup status lists it: " + status.out)

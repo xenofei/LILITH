@@ -123,6 +123,7 @@ fn the_backups_panel_acknowledges_its_sheet_to_a_real_core() {
         "recovery sheet never reached",
         "recovery sheet would never be seen",
         "backup/sheet_shown refused",
+        "acknowledged too late",
     ] {
         assert!(!log.contains(never), "{never}:\n{log}");
     }

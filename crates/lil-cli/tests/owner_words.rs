@@ -84,7 +84,12 @@
 //!   acknowledgement gets no answer and `backup/add_state` then reads `stood` or `undone`:
 //!   `an_unanswered_acknowledgement_that_was_heard_says_added` and
 //!   `an_unanswered_acknowledgement_that_was_lost_says_not_added`; the panel's, in
-//!   `tst_backups.qml`'s `test_an_unanswered_acknowledgement_*`.
+//!   `tst_backups.qml`'s `test_an_unanswered_acknowledgement_*`. What `lil call` prints when
+//!   `backup/add_state` still reads neither once its wait ends (shortened on a test channel):
+//!   `an_add_still_undecided_when_lil_stops_asking_says_unconfirmed`; the line for a drive away
+//!   while it waits: `lil_says_to_plug_the_drive_back_in_while_it_waits`. The panel's lines
+//!   under the sheet while it asks (slow, a drive away, a drive it can't read): `tst_backups.qml`
+//!   `test_a_slow_add_says_so_under_the_sheet` and `test_the_cores_reason_shows_under_the_sheet`.
 //! - **`backup/add_state`'s refusals** (an id that isn't one, a session without `backups.v1`):
 //!   `core/backup_tools.rs` `add_state_of_an_id_never_added_is_undone`.
 //! - **The refusals while an add waits for its sheet** (`backup.busy`): an add of another drive
@@ -114,9 +119,6 @@
 //!
 //! Not reached, and why:
 //!
-//! - `lil call`'s "LILITH couldn't confirm that <label> was added. …": it is printed only once
-//!   `backup/add_state` has said neither `stood` nor `undone` for 2 minutes, longer than a test
-//!   waits; the source scan reads it.
 //! - `backup.destination_add`'s own refusal of a call with no idempotency key: the dispatcher
 //!   refuses every write call without one first, in its own words shared by every tool.
 //! - Malformed arguments (a field missing or of the wrong type): the dispatcher's own
@@ -583,7 +585,8 @@ fn the_scan_finds_each_kind_of_internal_name() {
     ));
     assert!(!is_words(" AND scope = ?1 ORDER BY path"));
     assert!(internal_names(&without("<a_b> c", '<', '>')).is_empty());
-    // A run of spaces: refused past a line's indentation, left alone in a line in columns.
+    // A run of spaces: refused past a line's indentation, left alone between the columns of a
+    // line in columns, and refused anywhere else in it.
     assert_eq!(
         space_runs("LILITH is waiting for the drive you just      added."),
         vec!["LILITH is waiting for the drive you just      added.".to_string()]
@@ -592,6 +595,15 @@ fn the_scan_finds_each_kind_of_internal_name() {
     assert!(space_runs("{label:<12}  {line}").is_empty());
     assert!(space_runs("{:>w$}  {}").is_empty());
     assert_eq!(space_runs("{a}  {b}"), vec!["{a}  {b}".to_string()]);
+    assert!(space_runs("{short:<8}  {name}  {ws}").is_empty());
+    for loose in [
+        "{label:<12}  {line} was      added.",
+        "Lost  words {x:<8}  {y}",
+        "{x:<8}  {y}  ",
+        "{x:<8}  and  {y}",
+    ] {
+        assert_eq!(space_runs(loose), vec![loose.to_string()], "{loose}");
+    }
     assert!(is_columns("{x:8}") && !is_columns("{x:?}") && !is_columns("{x}"));
     // A line in columns may have gaps between its columns, never a run inside one.
     lil_testkit::owner_words::assert_owner_columns("a row", "{a:<8}  {b}  {c}", "x         y z  w");

@@ -748,8 +748,9 @@ mod tests {
         // `BackupSheetShownParams` and `BackupSheetShownResult`, `d0c4046d42c1672e` before
         // (`5500c619fc99c432` with `repo_id` alone). Then `backup/add_state`'s
         // `BackupAddStateParams` and `BackupAddStateResult` (with `AddState`), `3fb2c27cf38da4e6`
-        // before.
-        assert_eq!(h, "6aed95f30d1a9663");
+        // before. Then `BackupAddStateResult`'s optional `reason` (`AddStateReason`),
+        // `6aed95f30d1a9663` before.
+        assert_eq!(h, "540b1c6ac1aac273");
     }
 
     #[test] // spec: ARCH-029

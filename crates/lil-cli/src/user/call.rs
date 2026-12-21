@@ -11,21 +11,27 @@
 //! and `lil` then says [`added`]. When the core refuses the acknowledgement, the add is undone:
 //! `lil` says so on stderr ([`sheet_lost`], then [`THROW_AWAY`]) and exits 1. When it can't
 //! tell (the connection closed or timed out: the core may have heard it), it asks on a new
-//! connection whether the add stood (`backup/add_state`, every 2 s for at most 2 minutes):
-//! stood, [`added`]; undone, the same lines as a refusal; no answer either way, [`unconfirmed`]
-//! and exit 1, never that the drive wasn't added.
+//! connection whether the add stood (`backup/add_state`, every 2 s for at most 2 minutes; a
+//! draining core counts as a lost connection, so the next core is asked): stood, [`added`];
+//! undone, the same lines as a refusal; no answer either way, [`unconfirmed`] and exit 1, never
+//! that the drive wasn't added. While it waits, a reason the core gives is printed once
+//! ([`plug_back_in`], [`cant_read_yet`]). On a test channel, `LIL_TEST_SETTLE_SECS` shortens
+//! the 2 minutes ([`settle_within`]).
 
 use std::io::Read as _;
 
 use std::time::{Duration, Instant};
 
+use lil_client::blocking::BlockingClient;
+use lil_client::{ClientError, StartPolicy, resolve_workspace};
+use lil_platform::{Channel, ENV_TEST_SETTLE_SECS, Env};
 use lil_protocol::Outcome;
-use lil_protocol::backup::AddState;
+use lil_protocol::backup::{AddState, AddStateReason, BackupAddStateResult};
 use serde_json::{Map, Value};
 
 use super::{
     EXIT_ERROR_RESULT, EXIT_OK, EXIT_PENDING, Exit, GlobalArgs, UnknownCwdWorkspace, cannot_run,
-    connect, print_line,
+    config, connect, print_line,
 };
 
 pub(super) fn run(
@@ -92,7 +98,7 @@ pub(super) fn run(
         // It may have been heard: the add may stand. Asked on a new connection.
         Err(_) => {
             drop(client);
-            match settled(global, &destination) {
+            match settled(global, &destination, &label) {
                 Some(AddState::Stood) => {
                     eprintln!("{}", added(&label));
                     Ok(code)
@@ -116,31 +122,91 @@ const SETTLE_WITHIN: Duration = Duration::from_secs(120);
 /// How often it asks.
 const SETTLE_EVERY: Duration = Duration::from_secs(2);
 
-/// Whether the add that made `destination` stood or was undone (`backup/add_state`, read
-/// only: the add is never sent again), asked on a new connection every [`SETTLE_EVERY`] till
-/// one of the two, for at most [`SETTLE_WITHIN`]; `None` when no answer said either.
-fn settled(global: &GlobalArgs, destination: &str) -> Option<AddState> {
-    let deadline = Instant::now() + SETTLE_WITHIN;
+/// [`SETTLE_WITHIN`], or on a test channel the whole seconds `LIL_TEST_SETTLE_SECS` names (a
+/// value that isn't a number is ignored).
+fn settle_within(channel: &Channel, var: &dyn Fn(&str) -> Option<String>) -> Duration {
+    match channel {
+        Channel::Test(_) => var(ENV_TEST_SETTLE_SECS)
+            .and_then(|v| v.trim().parse().ok())
+            .map_or(SETTLE_WITHIN, Duration::from_secs),
+        _ => SETTLE_WITHIN,
+    }
+}
+
+/// What one `backup/add_state` answer tells [`settled`].
+#[derive(Debug, PartialEq, Eq)]
+enum Read {
+    /// Stood or undone.
+    Decided(AddState),
+    /// Waiting or undoing, with the core's reason, if any.
+    Undecided(Option<AddStateReason>),
+    /// No answer, or a draining core: asked again on a new connection.
+    Reconnect,
+    /// Refused: no answer will say it.
+    Refused,
+}
+
+fn read(answer: Result<Outcome<BackupAddStateResult>, ClientError>) -> Read {
+    match answer {
+        Ok(Outcome::Ok(read)) => match read.state {
+            AddState::Stood | AddState::Undone => Read::Decided(read.state),
+            AddState::Waiting | AddState::Undoing => Read::Undecided(read.reason),
+        },
+        Ok(Outcome::Error { error }) if error.code == lil_protocol::codes::CORE_DRAINING.code => {
+            Read::Reconnect
+        }
+        Ok(_) => Read::Refused,
+        Err(_) => Read::Reconnect,
+    }
+}
+
+/// Whether the add that made `destination` (the drive `label`) stood or was undone
+/// (`backup/add_state`, read only: the add is never sent again), asked on a new connection
+/// every [`SETTLE_EVERY`] till one of the two, for at most [`settle_within`]; `None` when no
+/// answer said either. A reason the core gives is printed once, on stderr. Its connections
+/// are made with the configuration [`connect`] used, quietly: a core that is gone, stopping
+/// or starting is only asked again, and prints nothing.
+fn settled(global: &GlobalArgs, destination: &str, label: &str) -> Option<AddState> {
+    let within = Env::from_process().map_or(SETTLE_WITHIN, |env| {
+        settle_within(env.channel(), &|name| std::env::var(name).ok())
+    });
+    let deadline = Instant::now() + within;
+    let mut cfg = config(global, StartPolicy::StartIfNeeded).ok()?;
+    let cwd = std::env::current_dir().ok()?;
+    cfg.set_workspace(resolve_workspace(&cfg.env, global.workspace.as_deref(), &cwd).ok()?);
     let mut client = None;
+    let mut said = None;
     loop {
         if client.is_none() {
-            client = connect(global, UnknownCwdWorkspace::Fail).ok().flatten();
+            client = BlockingClient::connect(&cfg).ok();
         }
         if let Some(c) = &client {
-            match c.backup_add_state(destination) {
-                Ok(Outcome::Ok(read)) => match read.state {
-                    AddState::Stood | AddState::Undone => return Some(read.state),
-                    AddState::Waiting | AddState::Undoing => {}
-                },
-                // Refused: no answer will say it.
-                Ok(_) => return None,
-                Err(_) => client = None,
+            match read(c.backup_add_state(destination)) {
+                Read::Decided(state) => return Some(state),
+                Read::Undecided(reason) => {
+                    if let Some(why) = reason
+                        && reason != said
+                    {
+                        eprintln!("{}", waiting_because(why, label));
+                        said = reason;
+                    }
+                }
+                Read::Reconnect => client = None,
+                Read::Refused => return None,
             }
         }
         if Instant::now() + SETTLE_EVERY > deadline {
             return None;
         }
         std::thread::sleep(SETTLE_EVERY);
+    }
+}
+
+/// The line for why the add of the drive `label` isn't decided yet.
+fn waiting_because(reason: AddStateReason, label: &str) -> String {
+    match reason {
+        AddStateReason::DriveAway => plug_back_in(label),
+        AddStateReason::Unreadable => cant_read_yet(label),
     }
 }
 
@@ -172,6 +238,24 @@ pub(crate) fn sheet_lost(label: &str) -> String {
 
 /// The line after [`sheet_lost`]: the printed sheet's password opens nothing.
 pub(crate) const THROW_AWAY: &str = "Throw away the sheet above.";
+
+/// Printed while `lil` waits, when the core says the drive `label` isn't connected
+/// (`drive_away`; the panel's words too, Appendix L "The recovery sheet").
+pub(crate) fn plug_back_in(label: &str) -> String {
+    format!(
+        "Plug {label} back in so LILITH can tell whether it was added. Keep this sheet until \
+         then."
+    )
+}
+
+/// Printed while `lil` waits, when the core says it can't read the drive `label`
+/// (`unreadable`; the panel's words too).
+pub(crate) fn cant_read_yet(label: &str) -> String {
+    format!(
+        "LILITH can't read {label} right now, so it can't tell yet whether it was added. Keep \
+         this sheet until it can."
+    )
+}
 
 /// The destination id and label of an `ok` of `backup.destination_add` that holds a recovery
 /// sheet; `None` for any other outcome.
@@ -274,5 +358,48 @@ mod tests {
             assert!(err.contains("not valid JSON"), "{bad}: {err}");
         }
         assert!(arguments(None).unwrap().is_empty());
+    }
+
+    /// `LIL_TEST_SETTLE_SECS` counts on test channels only; a value that isn't a number is
+    /// ignored.
+    #[test] // spec: OPS-050, OPS-090
+    fn the_settle_knob_is_read_on_test_channels_only() {
+        let set = |v: &'static str| {
+            move |name: &str| (name == ENV_TEST_SETTLE_SECS).then(|| v.to_string())
+        };
+        let test = Channel::Test("ab12cd34".into());
+        assert_eq!(settle_within(&test, &set("3")), Duration::from_secs(3));
+        assert_eq!(settle_within(&test, &set(" 0 ")), Duration::ZERO);
+        assert_eq!(settle_within(&test, &set("soon")), SETTLE_WITHIN);
+        assert_eq!(settle_within(&test, &|_| None), SETTLE_WITHIN);
+        for other in [Channel::Dev, Channel::Stable] {
+            assert_eq!(settle_within(&other, &set("3")), SETTLE_WITHIN);
+        }
+    }
+
+    /// A draining core is asked again on a new connection, as a lost one is; any other refusal
+    /// ends the wait.
+    #[test] // spec: OPS-050
+    fn a_draining_core_counts_as_a_lost_connection() {
+        use lil_protocol::{ErrorBody, codes};
+        let refused = |spec: &codes::CodeSpec| Outcome::Error {
+            error: ErrorBody::new(spec, "words", "t1"),
+        };
+        assert_eq!(read(Ok(refused(&codes::CORE_DRAINING))), Read::Reconnect);
+        assert_eq!(read(Err(ClientError::NotRunning)), Read::Reconnect);
+        assert_eq!(read(Ok(refused(&codes::CALLER_NOT_ALLOWED))), Read::Refused);
+        assert_eq!(read(Ok(refused(&codes::PARAMS_INVALID))), Read::Refused);
+        let ok = |state, reason| Outcome::Ok(BackupAddStateResult { state, reason });
+        assert_eq!(
+            read(Ok(ok(AddState::Stood, None))),
+            Read::Decided(AddState::Stood)
+        );
+        assert_eq!(
+            read(Ok(ok(AddState::Undone, None))),
+            Read::Decided(AddState::Undone)
+        );
+        assert_eq!(read(Ok(ok(AddState::Waiting, None))), Read::Undecided(None));
+        let away = Some(AddStateReason::DriveAway);
+        assert_eq!(read(Ok(ok(AddState::Undoing, away))), Read::Undecided(away));
     }
 }
