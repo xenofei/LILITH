@@ -589,6 +589,16 @@ impl WorkspaceHub {
     ///    held by another core → [`Access::ReadOnly`];
     /// 3. the workspace `state.db` for that access: only a read-write open, which holds every
     ///    lock, copies a legacy `state.db` forward (D3);
+    ///    3a. read-write only, the keys still pending of new backup drives' adds made in this
+    ///    workspace and undone while it wasn't open read-write here (Appendix L "The recovery
+    ///    sheet"): each is released through this `state.db` and recorded as released in the
+    ///    suite's, which drops a mark whose drive is done with
+    ///    ([`crate::backup::records::set_key_released`]). So no call is ever answered with an
+    ///    undone add's stored `ok`. Marks that can't be read, or a key that can't be released,
+    ///    fail the open (`state.unavailable`): nothing is served, and the next call opens it
+    ///    again. Read-only, they stay pending. The fail point `workspace.pending_keys_released`
+    ///    comes after this step, either access (a test runs code there; an error changes
+    ///    nothing);
     /// 4. the store, and its `recover()` (read-write only); its `maintenance()` then starts in
     ///    the background and runs every [`MAINTENANCE_PERIOD`] while the workspace stays open;
     ///    4a. the workspace id (QA-038, [`WorkspaceHub::record_id`]): read-write, a
@@ -692,6 +702,17 @@ impl WorkspaceHub {
             .for_workspace(ws, access)
             .await
             .map_err(|e| state_unavailable(ws, &e))?;
+        // 3a.
+        if access == Access::ReadWrite
+            && let Err(e) = self.release_pending_keys(ws, &state).await
+        {
+            tracing::error!(workspace = %ws.path.display(), error = %e, "the keys pending here of undone backup drive adds can't be released; the workspace isn't opened");
+            // Closed before its locks are let go of, as the hub's close does.
+            let (states, id) = (self.states.clone(), ws.id.clone());
+            let _ = tokio::task::spawn_blocking(move || states.close_workspace(&id)).await;
+            return Err(state_unavailable(ws, &e));
+        }
+        let _ = self.failpoints.hit("workspace.pending_keys_released");
         // 4.
         let store = Arc::new(
             Store::new(
@@ -809,6 +830,27 @@ impl WorkspaceHub {
             hook(&open);
         }
         Ok(open)
+    }
+
+    /// Step 3a: releases, through the workspace's own read-write `state.db`, each key still
+    /// pending of a new backup drive's add made in `ws`, and records it as released in the
+    /// suite `state.db`.
+    async fn release_pending_keys(
+        &self,
+        ws: &WorkspaceRef,
+        state: &StateDb,
+    ) -> Result<(), StateError> {
+        let suite = self.states.suite();
+        let marks = crate::backup::records::unseen(suite).await?;
+        for mark in marks
+            .iter()
+            .filter(|m| m.workspace == ws.id && !m.key_released)
+        {
+            state.idem_forget(&mark.scope, &mark.key).await?;
+            crate::backup::records::set_key_released(suite, &mark.id).await?;
+            tracing::info!(destination = %mark.id, "a new backup drive's add key is released as its workspace opens");
+        }
+        Ok(())
     }
 
     /// Step 6a: names the sources of old trust records (`Store::name_trust_refs`), once per
@@ -976,127 +1018,6 @@ impl WorkspaceHub {
             }),
         };
         Arc::new(index)
-    }
-
-    /// Forgets the idempotency row `scope_key`/`key` in the workspace `ws`, before the core
-    /// serves or while it serves. Open here read-write: through its open `state.db`; open here
-    /// read-only: `Ok(false)`, nothing done. Not open here: through its `state.db` alone
-    /// ([`WorkspaceHub::forget_key_unopened`]), with the workspace's once-cell held for the
-    /// whole of it, so an [`WorkspaceHub::open`] of it meanwhile waits till the release is done
-    /// (its locks let go of and its `state.db` closed) and then opens it as usual. A cell this
-    /// call made and nobody else took is dropped again; no cell or database it didn't make is
-    /// closed. A workspace let go of ([`WorkspaceHub::close`]) is released once its last holder
-    /// has closed it (awaited as an open awaits it); `Ok(false)` while a call still holds it,
-    /// or once the hub has closed.
-    ///
-    /// # Errors
-    /// As [`WorkspaceHub::forget_key_unopened`]'s, and an open `state.db` that can't forget
-    /// the row.
-    pub async fn forget_key(
-        &self,
-        ws: &WorkspaceRef,
-        scope_key: &str,
-        key: &str,
-    ) -> Result<bool, String> {
-        let (cell, made, wait) = {
-            let mut opens = lock(&self.opens);
-            if opens.closed {
-                return Ok(false);
-            }
-            let made = !opens.cells.contains_key(&ws.id);
-            // As [`WorkspaceHub::open`] does: one let go of that a call still holds is left as
-            // it is (tried again later); one whose last holder has dropped it is taken out, its
-            // close awaited inside the init, so an open meanwhile waits for that too.
-            let mut wait = None;
-            if made && let Some(closing) = opens.closing.get(&ws.id) {
-                if closing.open.strong_count() > 0 {
-                    return Ok(false);
-                }
-                wait = opens.closing.remove(&ws.id).map(|c| c.gone);
-            }
-            let cell = opens.cells.entry(ws.id.clone()).or_default().clone();
-            (cell, made, wait)
-        };
-        let mut unopened = None;
-        let slot = &mut unopened;
-        let open = cell
-            .get_or_try_init(|| async move {
-                if let Some(mut gone) = wait {
-                    // Ends (with an error) once the last holder's drop has closed everything.
-                    let _ = gone.changed().await;
-                }
-                *slot = Some(self.forget_key_unopened(ws, scope_key, key).await);
-                // The cell stays empty: an open waiting on it opens the workspace anew.
-                Err(())
-            })
-            .await;
-        let forgot = match open {
-            Ok(open) if open.access == Access::ReadWrite => open
-                .state
-                .idem_forget(scope_key, key)
-                .await
-                .map(|()| true)
-                .map_err(|e| e.to_string()),
-            Ok(_) => Ok(false),
-            Err(()) => unopened.unwrap_or(Ok(false)),
-        };
-        if made {
-            let mut opens = lock(&self.opens);
-            // Only the cell this call made, still empty, and held by nothing but the map and
-            // this call (an open takes its clone under this lock).
-            if opens
-                .cells
-                .get(&ws.id)
-                .is_some_and(|c| Arc::ptr_eq(c, &cell) && c.get().is_none())
-                && Arc::strong_count(&cell) == 2
-            {
-                opens.cells.remove(&ws.id);
-            }
-        }
-        forgot
-    }
-
-    /// Forgets the idempotency row `scope_key`/`key` in the workspace `ws`, which this hub
-    /// hasn't opened, through its `state.db` alone: its locks taken as an open takes them (D4,
-    /// [`take_core_locks`]), the database opened read-write, the row forgotten, then the
-    /// database closed and the locks released. Nothing else of the workspace is opened (no
-    /// recovery, index or watcher). `Ok(false)`: a lock is held elsewhere (another core, or
-    /// this hub serving it), and nothing was done. Only through [`WorkspaceHub::forget_key`],
-    /// which keeps an open of the workspace out meanwhile. The fail point
-    /// `workspace.forget_key_locked` comes once the locks are taken (a test runs code there;
-    /// an error changes nothing).
-    ///
-    /// # Errors
-    /// What went wrong, as text: a lock file or the database that can't be opened, or the
-    /// row that can't be forgotten.
-    async fn forget_key_unopened(
-        &self,
-        ws: &WorkspaceRef,
-        scope_key: &str,
-        key: &str,
-    ) -> Result<bool, String> {
-        check_workspace(&ws.path);
-        let root = ws.path.clone();
-        let probe = self.probe.clone();
-        let taken = tokio::task::spawn_blocking(move || take_core_locks(&root, probe.as_ref()))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| format!("{}: {}", e.file.display(), e.error))?;
-        let Some(locks) = taken else {
-            return Ok(false);
-        };
-        let _ = self.failpoints.hit("workspace.forget_key_locked");
-        let forgot = match self.states.for_workspace(ws, Access::ReadWrite).await {
-            Ok(db) => db
-                .idem_forget(scope_key, key)
-                .await
-                .map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
-        };
-        let (states, id) = (self.states.clone(), ws.id.clone());
-        let _ = tokio::task::spawn_blocking(move || states.close_workspace(&id)).await;
-        drop(locks);
-        forgot.map(|()| true)
     }
 
     /// Lets go of the workspace `id` if it is open. Unless a call still holds it, it is closed

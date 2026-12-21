@@ -563,8 +563,9 @@ pub struct Unseen {
     pub key: String,
     /// The add's idempotency key was released.
     pub key_released: bool,
-    /// `backup.destination_remove` removed the destination: its mark is only cleared, and its
-    /// drive never touched.
+    /// The drive is done with: `backup.destination_remove` removed the destination, or the add
+    /// was undone. Its drive is never touched again, and its mark goes once the add's key is
+    /// released too (till then the key is pending: [`set_key_released`]).
     pub removed: bool,
 }
 
@@ -632,7 +633,9 @@ pub async fn unseen(db: &StateDb) -> Result<Vec<Unseen>, StateError> {
     .await
 }
 
-/// Records that the add of `id`'s idempotency key was released.
+/// Records that the add of `id`'s idempotency key was released: a mark whose drive is done
+/// with (`removed`) goes, any other is kept for its drive's check. One call on the database's
+/// thread, so it and [`drive_undone`] never miss each other.
 ///
 /// # Errors
 /// The database's errors.
@@ -640,9 +643,40 @@ pub async fn set_key_released(db: &StateDb, id: &str) -> Result<(), StateError> 
     let id = id.to_string();
     db.call(move |conn| {
         conn.execute(
-            "UPDATE backup_unseen_sheets SET key_released = 1 WHERE id = ?1",
+            "DELETE FROM backup_unseen_sheets WHERE id = ?1 AND removed = 1",
             params![id],
         )
+        .and_then(|_| {
+            conn.execute(
+                "UPDATE backup_unseen_sheets SET key_released = 1 WHERE id = ?1",
+                params![id],
+            )
+        })
+        .map(drop)
+        .map_err(|e| sql(&e))
+    })
+    .await
+}
+
+/// Records that the add of `id` is undone on its drive: its mark goes when its key is
+/// released, else it stays, flagged as removed, with the key pending till its workspace's next
+/// read-write open releases it ([`set_key_released`]).
+///
+/// # Errors
+/// The database's errors.
+pub async fn drive_undone(db: &StateDb, id: &str) -> Result<(), StateError> {
+    let id = id.to_string();
+    db.call(move |conn| {
+        conn.execute(
+            "DELETE FROM backup_unseen_sheets WHERE id = ?1 AND key_released = 1",
+            params![id],
+        )
+        .and_then(|_| {
+            conn.execute(
+                "UPDATE backup_unseen_sheets SET removed = 1 WHERE id = ?1",
+                params![id],
+            )
+        })
         .map(drop)
         .map_err(|e| sql(&e))
     })
