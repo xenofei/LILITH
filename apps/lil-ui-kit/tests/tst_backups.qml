@@ -860,6 +860,41 @@ TestCase {
         compare(sentAgain(core, ack), [], "nothing is sent again")
     }
 
+    // The sheet closed (stored) while it isn't known whether its add stood. The reason's
+    // line shows under the panel's status instead, the quit hold stays, and an add then undone
+    // says so in the banner; the line goes.
+    function test_a_sheet_closed_while_undecided_leaves_the_line_in_the_panel() { // spec: OPS-050
+        const core = makeCore()
+        const shell = fakeShellComponent.createObject(tc)
+        const host = loaded(core, [], {shell: shell})
+        const panel = host.panel
+        const s = addWithSheet(core, panel, shell, sheet)
+        tryVerify(() => sheetAcks(core).length === 1, 5000)
+        const ack = sheetAcks(core)[0]
+        verify(core.respond(ack.id, lostAnswer()))
+        tryVerify(() => stateReads(core).length === 1, 2000)
+        s.storedBox.click()
+        s.closeButton.click()
+        tryVerify(() => panel.sheetLoader.item === null, 2000)
+        compare(panel.view, "main")
+        verify(!panel.ackNoteText.visible, "no reason yet: no line")
+        verify(core.respond(stateReads(core)[0].id, {status: "ok", state: "undoing", reason: "drive_away"}))
+        const away = "Plug Blue drive back in so LILITH can tell whether it was added. Keep this sheet until then."
+        tryVerify(() => panel.ackNoteText.visible, 2000)
+        compare(panel.ackNoteText.text, away)
+        verify(shows(panel, away))
+        verify(panel.sheetPending, "the hold stays")
+        verify(!panel.banner.visible)
+        tryVerify(() => stateReads(core).length === 2, 4000, "read again")
+        verify(core.respond(stateReads(core)[1].id, {status: "ok", state: "undone"}))
+        const lost = "LILITH didn't hear back in time, so Blue drive wasn't added. Add it again."
+        tryVerify(() => panel.banner.visible, 2000)
+        compare(panel.banner.text, lost)
+        verify(!panel.ackNoteText.visible, "the line goes")
+        verify(!panel.sheetPending)
+        compare(sentAgain(core, ack), [], "nothing is sent again")
+    }
+
     function test_print_and_save_take_the_sheets_exact_words() { // spec: OPS-050
         const core = makeCore()
         const shell = fakeShellComponent.createObject(tc)

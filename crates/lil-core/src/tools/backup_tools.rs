@@ -549,18 +549,19 @@ impl Drop for FreshAdd {
 }
 
 /// Where this start's pass is with a new drive a stopped core left marked
-/// ([`Backups::undo_unseen`]).
+/// ([`Backups::undo_unseen`]), then its retries ([`Backups::retry_left`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Left {
     /// The pass hasn't reached it yet.
     Checking,
-    /// Its drive isn't connected.
+    /// Its drive wasn't connected: decided once it is.
     Away,
-    /// Its drive is here, but its backups couldn't be read or a step of its undo failed.
+    /// Its drive is here, but its backups couldn't be read or a step of its undo failed:
+    /// decided again every [`Setup::left_retry`].
     Failed,
     /// Its add's idempotency key couldn't be released at this start (its workspace's locks are
     /// held elsewhere, or its database couldn't be written): it stays as it is, unchecked, till
-    /// a start releases it.
+    /// the key is released, tried again every [`Setup::left_retry`].
     Held,
 }
 
@@ -629,16 +630,16 @@ fn still_checking_message(label: &str, left: Left, adding: bool) -> String {
             format!("LILITH is checking the backup drive {label}. Try again in a moment.")
         }
         Left::Away if adding => format!(
-            "LILITH is still checking the backup drive {label}. Connect it, then start LILITH \
-             again, before adding another drive, or remove {label} in the Backups panel."
+            "LILITH is still checking the backup drive {label}. Connect it before adding another \
+             drive, or remove {label} in the Backups panel."
         ),
         Left::Away => format!(
-            "LILITH is still checking the backup drive {label}. Connect it, then start LILITH \
-             again, or remove {label} in the Backups panel."
+            "LILITH is still checking the backup drive {label}. Connect it, or remove {label} in \
+             the Backups panel."
         ),
         Left::Failed => format!(
-            "LILITH couldn't read the backups on {label}. Start LILITH again, or remove {label} \
-             in the Backups panel."
+            "LILITH couldn't read the backups on {label}. It tries again every minute, or you can \
+             remove {label} in the Backups panel."
         ),
         Left::Held => format!(
             "LILITH is still checking the backup drive {label}. Start LILITH again, or remove \
@@ -2406,7 +2407,7 @@ impl Backups {
     /// drive the pass found away carries `drive_away`, and one whose backups it couldn't read,
     /// or whose undo failed, `unreadable`. An id that isn't a destination id is
     /// `params.invalid`.
-    pub fn add_state(
+    pub async fn add_state(
         &self,
         destination: &str,
         trace_id: &str,
@@ -2462,14 +2463,25 @@ impl Backups {
         if !hidden && !unread {
             return Ok(read(AddState::Stood));
         }
-        let reason =
-            left.iter()
-                .find(|(id, _)| id == destination)
-                .and_then(|(_, left)| match left {
-                    Left::Away => Some(AddStateReason::DriveAway),
-                    Left::Failed => Some(AddStateReason::Unreadable),
-                    Left::Checking | Left::Held => None,
-                });
+        let reason = match left.iter().find(|(id, _)| id == destination) {
+            // Away when it was last decided: still away only while its drive (its volume and
+            // marker, never a letter) isn't connected now. Here, it is decided at the next
+            // retry ([`Backups::retry_left`]), and has no reason till then.
+            Some((_, Left::Away)) => {
+                let drive = records
+                    .iter()
+                    .find(|r| r.id == destination)
+                    .map(Record::drive);
+                let volumes = self.volumes().await;
+                let here = blocking(move || {
+                    drive.is_some_and(|d| matches!(drive::find(&d, &volumes), Found::Here(_)))
+                })
+                .await;
+                (!here).then_some(AddStateReason::DriveAway)
+            }
+            Some((_, Left::Failed)) => Some(AddStateReason::Unreadable),
+            Some((_, Left::Checking | Left::Held)) | None => None,
+        };
         Ok(BackupAddStateResult {
             state: AddState::Undoing,
             reason,
@@ -2555,8 +2567,8 @@ impl Backups {
     /// idempotency key ([`Backups::release_key`]): a workspace's `state.db`, the default's too,
     /// is opened alone and closed again, its locks let go of before any call can open it, so
     /// no retry with the key can be answered with its stored `ok`. A key that can't be released
-    /// leaves its drive as it is, unchecked and shown as `checking`, till a later start
-    /// releases it, and a retry with it is refused ([`Backups::refuse_replay`]). Marks that
+    /// leaves its drive as it is, unchecked and shown as `checking`, till a retry
+    /// ([`Backups::retry_left`]) or a later start releases it, and a retry with it is refused ([`Backups::refuse_replay`]). Marks that
     /// can't be read refuse every add till the next start. What it returns is for
     /// [`Backups::undo_unseen`], once the core serves. Its log lines name the destination only.
     pub async fn hide_unseen(&self, hub: &WorkspaceHub) -> Vec<records::Unseen> {
@@ -2650,11 +2662,12 @@ impl Backups {
 
     /// Once the core serves (restic's password command asks it), with the marks
     /// [`Backups::hide_unseen`] read, under the destinations' lock: a mark whose add's key
-    /// couldn't be released is left for a later start, one whose destination was removed is
+    /// couldn't be released is left as it is (held), one whose destination was removed is
     /// cleared without touching its drive, one removed once the core served (no longer left:
     /// the remove dealt with its mark) is skipped, and each other is checked in turn
-    /// ([`Backups::undo_left`]): kept, undone as a failed add is, or left marked for the next
-    /// start. One kept or undone is announced and unhidden, and its mark cleared.
+    /// ([`Backups::undo_left`]): kept, undone as a failed add is, or left marked. One kept or
+    /// undone is announced and unhidden, and its mark cleared. Those left are decided again
+    /// with no restart ([`Backups::retry_left`]), or at the next start.
     pub async fn undo_unseen(&self, marks: Vec<records::Unseen>) {
         if marks.is_empty() {
             return;
@@ -2704,6 +2717,97 @@ impl Backups {
         }
     }
 
+    /// After the start's pass ([`Backups::undo_unseen`]), while a new drive it left is still
+    /// left, with no restart: one whose drive was away is decided once its volume is connected
+    /// (looked at every [`Setup::away_poll`]), and one whose backups couldn't be read, whose
+    /// undo failed or whose add's key couldn't be released is decided again every
+    /// [`Setup::left_retry`] ([`Backups::decide_left`]). It ends once none is left, and when
+    /// `stop` (the core's drain) is cancelled.
+    pub async fn retry_left(&self, hub: &WorkspaceHub, stop: &CancellationToken) {
+        let mut since = tokio::time::Instant::now();
+        while !self.left().is_empty() {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(self.setup.away_poll) => {}
+            }
+            let due = since.elapsed() >= self.setup.left_retry;
+            if due {
+                since = tokio::time::Instant::now();
+            }
+            self.decide_left(hub, due).await;
+        }
+    }
+
+    /// One round of [`Backups::retry_left`]: the left drives due now (each away one whose volume
+    /// is connected; when `due`, each one that failed or is held too) are decided as the start's
+    /// pass decides them, one change of the destinations at a time under the same lock, with
+    /// their marks read again under it (a remove meanwhile took its drive off the left ones). A
+    /// held one is decided once its key is released ([`Backups::release_key`]).
+    async fn decide_left(&self, hub: &WorkspaceHub, due: bool) {
+        let left = self.left();
+        let volumes = self.volumes().await;
+        let Ok(marks) = records::unseen(self.states.suite()).await else {
+            tracing::warn!("the new backup drives left checking can't be read; tried again soon");
+            return;
+        };
+        let now = |mark: &records::Unseen| match left.iter().find(|(id, _)| *id == mark.id) {
+            Some((_, Left::Away)) => volumes
+                .iter()
+                .any(|v| v.guid.eq_ignore_ascii_case(&mark.volume_guid)),
+            Some((_, Left::Failed | Left::Held)) => due,
+            Some((_, Left::Checking)) | None => false,
+        };
+        let wanted: Vec<String> = marks
+            .iter()
+            .filter(|m| now(m))
+            .map(|m| m.id.clone())
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let _changing = self.changing.lock().await;
+        // A test may run code here, with the lock held, before anything is decided.
+        let _ = self.fp.hit("backup.before_left_retry");
+        let Ok(marks) = records::unseen(self.states.suite()).await else {
+            tracing::warn!("the new backup drives left checking can't be read; tried again soon");
+            return;
+        };
+        let volumes = self.volumes().await;
+        for mut mark in marks.into_iter().filter(|m| wanted.contains(&m.id)) {
+            let id = mark.id.clone();
+            if !self.left().iter().any(|(l, _)| *l == id) {
+                continue;
+            }
+            if !mark.key_released {
+                if !self.release_key(hub, &mark).await {
+                    continue;
+                }
+                mark.key_released = true;
+                if records::set_key_released(self.states.suite(), &id)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(destination = %id, "an undone add's released key can't be recorded");
+                }
+                self.held_keys
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .retain(|(_, _, held, _)| *held != id);
+            }
+            if mark.removed {
+                self.forget_unseen(&id).await;
+                continue;
+            }
+            match self.undo_left(&mark, &volumes).await {
+                Ok(()) => {
+                    self.forget_unseen(&id).await;
+                    self.changed(Some(&id), None, None).await;
+                }
+                Err(left) => self.set_left(&id, left),
+            }
+        }
+    }
+
     /// One new drive a stopped core left marked ([`Backups::undo_unseen`]). Kept (`Ok`) when
     /// another destination names its repository, or when its repository holds a backup
     /// ([`Backups::holds_a_backup`]). Else, its drive here, undone (`Ok`): its record if it is
@@ -2735,7 +2839,7 @@ impl Backups {
         else {
             tracing::warn!(
                 destination = id,
-                "a new backup drive whose sheet nobody saw isn't here; a later start checks it"
+                "a new backup drive whose sheet nobody saw isn't here; it is checked once it is connected"
             );
             return Err(Left::Away);
         };
@@ -2743,7 +2847,7 @@ impl Backups {
             None => {
                 tracing::warn!(
                     destination = id,
-                    "a new backup drive's backups can't be read; it stays as it is, and the next start checks it again"
+                    "a new backup drive's backups can't be read; it stays as it is, and is checked again soon"
                 );
                 return Err(Left::Failed);
             }
@@ -2765,7 +2869,7 @@ impl Backups {
                     // Its entry stays with it.
                     tracing::error!(
                         destination = id,
-                        "an add whose sheet nobody saw keeps its record till the next start"
+                        "an add whose sheet nobody saw keeps its record till it is checked again"
                     );
                     return Err(Left::Failed);
                 }
@@ -2776,7 +2880,7 @@ impl Backups {
         if ours && self.shared.secrets.remove(&entry(id)).is_err() {
             tracing::error!(
                 destination = id,
-                "an undone add's password entry can't be removed; the next start tries again"
+                "an undone add's password entry can't be removed; it is tried again soon"
             );
             return Err(Left::Failed);
         }
@@ -2785,7 +2889,7 @@ impl Backups {
         if !blocking(move || adding::undo(&root, &owned, Some(&repo_id), existed)).await {
             tracing::warn!(
                 destination = id,
-                "an undone add's folders can't all be removed; the next start tries again"
+                "an undone add's folders can't all be removed; they are tried again soon"
             );
             return Err(Left::Failed);
         }
@@ -3376,7 +3480,8 @@ impl Backups {
 
     /// Releases the idempotency key of the add `mark` names, in the database it is in: the
     /// suite's, or its registered workspace's, the default's too, through that `state.db` alone
-    /// ([`WorkspaceHub::forget_key_unopened`]), before the core serves. A workspace no longer
+    /// ([`WorkspaceHub::forget_key_unopened`]) before the core serves, or once it serves through
+    /// the workspace's open `state.db` when this core has it open read-write. A workspace no longer
     /// registered can't be reached by a call: its key is left to expire. Whether it is released
     /// (else the next start tries again): not when the fail point `backup.key_release` errs.
     async fn release_key(&self, hub: &WorkspaceHub, mark: &records::Unseen) -> bool {
@@ -3392,13 +3497,21 @@ impl Backups {
             let Some(ws) = crate::workspace::registered_ref(&self.env, &mark.workspace) else {
                 return true;
             };
-            matches!(
-                hub.forget_key_unopened(&ws, &mark.scope, &mark.key).await,
-                Ok(true)
-            )
+            // Once the core serves (a retry, [`Backups::retry_left`]), the workspace may be open
+            // here: its key goes through its open `state.db`.
+            match hub.opened().into_iter().find(|o| o.ws.id == ws.id) {
+                Some(open) => {
+                    open.access == crate::store::Access::ReadWrite
+                        && open.state.idem_forget(&mark.scope, &mark.key).await.is_ok()
+                }
+                None => matches!(
+                    hub.forget_key_unopened(&ws, &mark.scope, &mark.key).await,
+                    Ok(true)
+                ),
+            }
         };
         if !forgot {
-            tracing::warn!(destination = %mark.id, "an undone add's key can't be released yet; the next start tries again");
+            tracing::warn!(destination = %mark.id, "an undone add's key can't be released yet; it is tried again soon");
         }
         forgot
     }

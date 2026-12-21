@@ -102,7 +102,8 @@ Rectangle {
     // `reason`, "" for none), and whether 15 s went by without an answer that decides it.
     property string _ackReason: ""
     property bool _ackSlow: false
-    // Under the sheet while that is read: the reason's line, else after 15 s the slow line.
+    // Under the sheet while that is read: the reason's line, else after 15 s the slow line. With
+    // the sheet closed meanwhile, under the panel's status instead (`ackNoteText`).
     readonly property string ackNote: {
         if (!_ackUnsure)
             return ""
@@ -130,6 +131,7 @@ Rectangle {
     readonly property alias banner: banner
     readonly property alias scroller: scroller
     readonly property alias statusText: statusText
+    readonly property alias ackNoteText: ackNoteText
     readonly property alias introText: introText
     readonly property alias runningLine: runningLine
     readonly property alias backUpButton: backUpButton
@@ -541,6 +543,22 @@ Rectangle {
                           : statusRead.error ? Words.statusProblem(root.core, statusRead.error) : ""
                     textFormat: Text.PlainText
                     color: Words.statusWarns(root.status) ? Theme.warning : Theme.text
+                    font.pixelSize: Theme.fontSize
+                    wrapMode: Text.Wrap
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
+                }
+
+                // The sheet was closed while it isn't known whether its add stood: the reason's
+                // line or the slow line (`ackNote`) shows here, the hold stays (`sheetPending`), and
+                // an add then undone says so in the banner (`sheetLost`).
+                Text {
+                    id: ackNoteText
+                    width: parent.width
+                    visible: text !== ""
+                    text: sheetLoader.item ? "" : root.ackNote
+                    textFormat: Text.PlainText
+                    color: Theme.warning
                     font.pixelSize: Theme.fontSize
                     wrapMode: Text.Wrap
                     Accessible.role: Accessible.StaticText

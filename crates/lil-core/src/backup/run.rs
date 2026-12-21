@@ -170,6 +170,13 @@ pub struct Setup {
     /// app that asked to say its recovery sheet is on screen (`backup/sheet_shown`):
     /// [`SHEET_ACK_WITHIN`]; tests shorten it.
     pub sheet_ack_within: Duration,
+    /// How often the core decides again on a new drive a stopped core left marked whose
+    /// backups couldn't be read, whose undo failed or whose add's key couldn't be released
+    /// ([`LEFT_RETRY`]; on a test channel `LIL_TEST_LEFT_RETRY_MS`).
+    pub left_retry: Duration,
+    /// How often it looks whether such a drive that wasn't connected is now ([`AWAY_POLL`], or
+    /// `left_retry` when that is shorter).
+    pub away_poll: Duration,
     /// A test's hook, run in each stage's pause; `None` outside the tests.
     #[doc(hidden)]
     pub while_paused: Option<PauseHook>,
@@ -210,10 +217,19 @@ impl Setup {
             drain_within: crate::write_gate::DRAIN_WITHIN,
             restic_within: restic::RUN_LIMIT,
             sheet_ack_within: SHEET_ACK_WITHIN,
+            left_retry: LEFT_RETRY,
+            away_poll: AWAY_POLL,
             while_paused: None,
         }
     }
 }
+
+/// How often a left drive whose backups couldn't be read, whose undo failed or whose add's
+/// key couldn't be released is decided again: every minute (Appendix L "The recovery sheet").
+pub const LEFT_RETRY: Duration = Duration::from_secs(60);
+
+/// How often the core looks whether a left drive that wasn't connected is now: every 10 s.
+pub const AWAY_POLL: Duration = Duration::from_secs(10);
 
 /// How long an add that made the password waits for its recovery sheet's acknowledgement
 /// (`backup/sheet_shown`) once its answer is in the pipe: 2 minutes (Appendix L "The recovery

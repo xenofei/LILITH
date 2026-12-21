@@ -1041,8 +1041,11 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         cfg.pipe_instance_fault.clone(),
     ));
     if !unseen.is_empty() {
-        let backups = backups.clone();
-        tokio::spawn(async move { backups.undo_unseen(unseen).await });
+        let (backups, hub, until) = (backups.clone(), hub.clone(), lifecycle.drain_token());
+        tokio::spawn(async move {
+            backups.undo_unseen(unseen).await;
+            backups.retry_left(&hub, &until).await;
+        });
     }
 
     if let Some(ws) = hub.default_ref() {

@@ -237,6 +237,16 @@ impl Drives {
         write_file(&self.volumes, b"[]");
     }
 
+    /// Plugs the drives `labels` back in, as [`Drives::plugged`] connected them.
+    fn plug_back(&self, labels: &[&str]) {
+        let rows: Vec<Value> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| volume(i + 1, label, &self.env.root().join("drives").join(label)))
+            .collect();
+        write_file(&self.volumes, Value::Array(rows).to_string().as_bytes());
+    }
+
     /// Kills the core, as a crash would stop it: an add it holds is neither kept nor undone.
     fn kill_core(&mut self) {
         self.core.take().expect("a core runs").kill();
@@ -585,6 +595,87 @@ fn lil_says_to_plug_the_drive_back_in_while_it_waits() {
     );
     for line in lines {
         lil_testkit::owner_words::assert_owner_words("lil call's wait for a drive away", line);
+    }
+}
+
+/// As above, but the drive is plugged back in while `lil` waits, with no restart: the
+/// core decides the add (the drive holds no backup, so it is undone) and `lil` says so before
+/// its wait ends.
+#[test] // spec: OPS-050
+fn lil_hears_the_add_decided_once_the_drive_is_back() {
+    let mut d = Drives::plugged(
+        &["BLUE"],
+        &[],
+        &[(
+            "LIL_TEST_FAILPOINTS",
+            "backup.sheet_request_lost=io,backup.before_delivery_wait=io",
+        )],
+    );
+    let mut app = d.app();
+    let args = json!({"kind": "drive", "volume_guid": guid(1)}).to_string();
+    let call = [
+        "call",
+        "backup.destination_add",
+        &args,
+        "--idempotency-key",
+        "k1",
+    ];
+    let first = d.env.lil(&call);
+    assert_eq!(first.code, 4, "pending: {first:?}");
+    approve(&mut app, &serde_json::from_str(&first.stdout).unwrap());
+    drop(app);
+    let mut asking = ["--no-start"].to_vec();
+    asking.extend_from_slice(&call);
+    let mut lil = d
+        .env
+        .lil_spawn_with(&asking, &[("LIL_TEST_SETTLE_SECS", "90".into())]);
+    let lines = lil.stdout_lines();
+    let printed = loop {
+        match lines.next() {
+            Some(line) if line.contains("recovery_sheet") => break true,
+            Some(_) => {}
+            None => break false,
+        }
+    };
+    assert!(printed, "{}", lil.stderr_so_far());
+    d.kill_core();
+    d.unplug_all();
+    d.start_core();
+    let away = "Plug BLUE back in so LILITH can tell whether it was added.";
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    while !lil.stderr_so_far().contains(away) {
+        assert!(
+            std::time::Instant::now() < until,
+            "no line for a drive away:\n{}\ncore log:\n{}",
+            lil.stderr_so_far(),
+            core_log(&d.env)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let back = std::time::Instant::now();
+    d.plug_back(&["BLUE"]);
+    let code = lil.wait(std::time::Duration::from_secs(60));
+    assert_eq!(code, Some(1), "{}", lil.stderr_so_far());
+    assert!(
+        back.elapsed() < std::time::Duration::from_secs(30),
+        "decided within the core's look for the drive: {:?}",
+        back.elapsed()
+    );
+    let stderr = lil.stderr_so_far();
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "This sheet counts only once LILITH says below that BLUE was added.",
+            "Plug BLUE back in so LILITH can tell whether it was added. Keep this sheet until \
+             then.",
+            "LILITH didn't hear back in time, so BLUE wasn't added. Add it again.",
+            "Throw away the sheet above.",
+        ],
+        "{stderr}"
+    );
+    for line in lines {
+        lil_testkit::owner_words::assert_owner_words("lil call's wait for a drive back", line);
     }
 }
 

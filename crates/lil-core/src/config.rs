@@ -39,6 +39,10 @@ pub const ENV_TEST_RESTIC_EXE: &str = "LIL_TEST_RESTIC_EXE";
 /// Test channels only: the SHA-256 restic.exe is checked against instead of the compiled pin's
 /// (`crate::backup::pin`, OPS-049), so a test core can pin the stand-in.
 pub const ENV_TEST_RESTIC_PIN: &str = "LIL_TEST_RESTIC_PIN";
+/// Test channels only: how often, in milliseconds, a left backup drive is decided again
+/// (`Setup::left_retry`, and `Setup::away_poll` when shorter); 0 or a value that doesn't parse
+/// is ignored.
+pub const ENV_TEST_LEFT_RETRY_MS: &str = "LIL_TEST_LEFT_RETRY_MS";
 /// Test channels only: a confirmation's lifetime in seconds instead of 30 minutes.
 pub const ENV_TEST_CONFIRM_LIFETIME_SECS: &str = "LIL_TEST_CONFIRM_LIFETIME_SECS";
 
@@ -79,6 +83,8 @@ struct TestKnobs {
     restic_exe: Option<PathBuf>,
     /// `LIL_TEST_RESTIC_PIN`.
     restic_pin: Option<String>,
+    /// `LIL_TEST_LEFT_RETRY_MS`; a value that does not parse, or 0, is `None`.
+    left_retry: Option<Duration>,
 }
 
 fn test_knobs(channel: &Channel, var: &dyn Fn(&str) -> Option<String>) -> TestKnobs {
@@ -112,6 +118,10 @@ fn test_knobs(channel: &Channel, var: &dyn Fn(&str) -> Option<String>) -> TestKn
         restic_pin: var(ENV_TEST_RESTIC_PIN)
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty()),
+        left_retry: var(ENV_TEST_LEFT_RETRY_MS)
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|ms| *ms > 0)
+            .map(Duration::from_millis),
     }
 }
 
@@ -310,6 +320,10 @@ impl CoreConfig {
         if let Some(sha256) = knobs.restic_pin {
             backup_setup.restic_pin = crate::backup::pin::Pin::expecting(&sha256);
         }
+        if let Some(every) = knobs.left_retry {
+            backup_setup.left_retry = every;
+            backup_setup.away_poll = backup_setup.away_poll.min(every);
+        }
         Ok(CoreConfig {
             env,
             clock: Arc::new(SystemClock::new()),
@@ -426,9 +440,9 @@ mod tests {
 
     /// `LIL_TEST_FAKE_HW`, `LIL_TEST_CONFIRM_LIFETIME_SECS`, `LIL_TEST_FAKE_SOCKETS`,
     /// `LIL_TEST_STALL_SECS`, `LIL_TEST_DESKTOP_POLL_MS`, `LIL_TEST_THUMB_SLOW_MS`,
-    /// `LIL_TEST_INBOX_STABLE_MS`, `LIL_TEST_FAKE_VOLUMES`, `LIL_TEST_RESTIC_EXE` and
-    /// `LIL_TEST_RESTIC_PIN` count on test channels only; a lifetime that does not parse is
-    /// ignored.
+    /// `LIL_TEST_INBOX_STABLE_MS`, `LIL_TEST_FAKE_VOLUMES`, `LIL_TEST_RESTIC_EXE`,
+    /// `LIL_TEST_RESTIC_PIN` and `LIL_TEST_LEFT_RETRY_MS` count on test channels only; a
+    /// lifetime that does not parse is ignored.
     #[test] // spec: QA-066, CORE-115, OPS-090
     fn test_knobs_are_read_on_test_channels_only() {
         let set = |name: &str| match name {
@@ -442,6 +456,7 @@ mod tests {
             ENV_TEST_FAKE_VOLUMES => Some(r"C:\t\volumes.json".to_string()),
             ENV_TEST_RESTIC_EXE => Some(r"C:\t\lil-test-restic.exe".to_string()),
             ENV_TEST_RESTIC_PIN => Some("ab".repeat(32)),
+            ENV_TEST_LEFT_RETRY_MS => Some("250".to_string()),
             _ => None,
         };
         let test = Channel::Test("ab12cd34".into());
@@ -458,6 +473,7 @@ mod tests {
                 fake_volumes: Some(PathBuf::from(r"C:\t\volumes.json")),
                 restic_exe: Some(PathBuf::from(r"C:\t\lil-test-restic.exe")),
                 restic_pin: Some("ab".repeat(32)),
+                left_retry: Some(Duration::from_millis(250)),
             }
         );
         let unparsable =
