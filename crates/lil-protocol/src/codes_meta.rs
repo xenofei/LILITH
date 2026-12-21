@@ -218,6 +218,11 @@ pub const META: &[(&CodeSpec, CodeMeta)] = &[
     ),
     (&c::DIAGNOSTICS_FINDING_UNKNOWN, QUIET),
     (&c::DIAGNOSTICS_FIX_FAILED, NEEDS_YOU),
+    // The bundle is written all the same, with every other file. A file that couldn't be read
+    // is in a bundle made once it can be; a log past the logs' 32 MiB is only in a bundle made
+    // from a finding, whose logs are those of its time, unless it is one already: that log is
+    // too big for it. A bundle that leaves nothing out passes it for the files it read again.
+    (&c::DIAGNOSTICS_BUNDLE_INCOMPLETE, QUIET),
     (&c::INDEX_UNAVAILABLE, BACKGROUND),
     (&c::WATCH_LOST, BACKGROUND_NEEDS_YOU),
     (&c::WATCH_RESCAN_FAILED, BACKGROUND_NEEDS_YOU),

@@ -749,6 +749,25 @@ impl Findings {
         self.pass_key(&finding_key(code, place), now_ms, fx)
     }
 
+    /// [`Findings::pass`] of the finding of `code` at `place` by a pass that tested again only
+    /// part of what its occurrences named: nothing changes, `None`, when a key its episode met
+    /// is in `untested` (a diagnostics bundle's logs it didn't read).
+    pub fn pass_tested(
+        &mut self,
+        code: &str,
+        place: &Place,
+        untested: &HashSet<String>,
+        now_ms: i64,
+        fx: &mut Effects,
+    ) -> Option<Finding> {
+        let key = finding_key(code, place);
+        let entry = self.by_key.get(&key)?;
+        if entry.keys.iter().any(|k| untested.contains(k)) {
+            return None;
+        }
+        self.pass_key(&key, now_ms, fx)
+    }
+
     /// [`Findings::pass`] of the finding of store key `key`.
     pub fn pass_key(&mut self, key: &str, now_ms: i64, fx: &mut Effects) -> Option<Finding> {
         let entry = self.by_key.get_mut(key)?;

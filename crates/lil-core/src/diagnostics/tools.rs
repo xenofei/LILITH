@@ -8,6 +8,7 @@ use lil_protocol::{EffectClass, ErrorBody, codes, is_valid_topic};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::bundle::{BundleResult, Form, Preview};
 use super::envrecord::WhatChanged;
 use super::findings::is_zero;
 use super::known::{self, KnownIssue};
@@ -25,22 +26,40 @@ const RECENT_DESCRIPTION: &str = "Returns the core's recent errors grouped by co
     one's message (redacted as a diagnostics bundle is) and the tool it came from, or for a \
     job's failure the job's kind and id. `limit` is 1-200 (default 50).";
 
-const BUNDLE_DESCRIPTION: &str = "Writes a diagnostics bundle, one zip in the suite's \
-    diagnostics folder, and returns its path, its size in bytes, the files in it and how many \
-    values were redacted. It holds the component versions, the redacted suite.toml, the recent \
-    errors, a hardware snapshot, the engines' status and environment, and the newest 5 MiB of \
-    each process's newest log; with job_id, that job's summary and its tool arguments \
-    (untrusted). Secrets, Claude Code profile labels, e-mail addresses and Credential Manager \
-    names, Windows SIDs, well-known token formats and open/ link targets are redacted, the \
-    user-profile folder becomes %USERPROFILE%, the account name <user> and the computer name \
-    <machine>. Still in it: the names of other programs and network adapters (the hardware \
-    snapshot), the job's arguments with any prompt text, your folder names and any file a log \
-    or an error mentions (only the start of a path in the user-profile folder is replaced), \
-    ComfyUI's folder and node packs, and your hardware. It never holds a workspace file; a bundle \
-    made in the same second as another gets a name of its own, the folder keeps the newest 10 \
-    (and every bundle made in the last minute, and the one before the newest), and nothing is \
-    sent anywhere: the bundle leaves \
-    this PC only when you hand it on.";
+const BUNDLE_DESCRIPTION: &str = "Makes a diagnostics bundle. Without preview, it writes the \
+    shareable bundle, one zip in the suite's diagnostics folder, and returns its path, size, \
+    files and how many values were redacted. It holds Diagnostics' own health first, the \
+    component versions, the redacted suite.toml, the recent errors, a hardware snapshot, the \
+    engines' status and environment, and the newest 5 MiB of each process's newest log. With \
+    finding (F- and 6 hex digits), it adds that finding's newest 100 occurrences, each with its \
+    environment record, what changed and its known issue, and the logs are every process's \
+    lines within 10 minutes of an occurrence, from every day file that time covers. With \
+    job_id, it adds the job's kind, status, error code and times, never its arguments or \
+    prompts. With preview true, it writes nothing outside the diagnostics folder: it builds the \
+    files of both forms into a preview folder there and returns {preview, dir, form, warning?, \
+    files: [{name, bytes, redactions, marks, full_only?}]}; diagnostics.bundle_save writes its \
+    zip. form is shareable (the default) or full, which adds job_full.json (the job's summary \
+    and tool arguments, untrusted) and is made only from a preview, whose warning the save \
+    step shows. \
+    Redacted: secrets, Claude Code profile labels, e-mail addresses, Credential Manager names, \
+    Windows SIDs, well-known token formats and open/ link targets; the user-profile folder \
+    becomes %USERPROFILE%, the account name <user>, the computer name <machine>. Still in it: \
+    other programs' and network adapters' names, your folder names and any file a log or an \
+    error mentions (only a path's start in the user-profile folder is replaced), ComfyUI's \
+    folder and node packs, and your hardware. Never a workspace file, a confirmation or the \
+    event log. The folder keeps the newest 10 bundles (and those of the last minute, and the \
+    one before the newest); nothing is sent anywhere.";
+
+const BUNDLE_SAVE_DESCRIPTION: &str = "Writes the zip of a bundle preview (bp_ and 16 hex \
+    digits, from diagnostics.bundle with preview true) from its files as they were shown: form \
+    shareable leaves out job_full.json, form full holds it (the job's tool arguments and any \
+    prompt in them); without form, the form the preview was made for. It writes to `to` when given, an absolute file path in a folder that \
+    exists, never replacing a file there; else into the suite's diagnostics folder as \
+    diagnostics.bundle does. Returns the zip's path, size, files and redactions. The preview \
+    stays until diagnostics.bundle_discard removes it.";
+
+const BUNDLE_DISCARD_DESCRIPTION: &str = "Removes a bundle preview (bp_ and 16 hex digits) and \
+    its files from the diagnostics folder.";
 
 const HEALTH_DESCRIPTION: &str = "Returns Diagnostics' own health: how many events the core \
     dropped since it started, by reason (client_queue_full: a subscriber's event queue was full; \
@@ -315,10 +334,53 @@ struct RecentResult {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct BundleArgs {
-    /// A job (`j_<16 hex>`) whose summary and tool arguments the bundle adds.
+    /// A job (`j_<16 hex>`) whose kind, status, code and times the bundle adds (and, in the
+    /// full form, its summary and tool arguments).
     #[serde(default)]
     job_id: Option<String>,
+    /// A finding's id (`F-` and 6 hex digits) whose occurrences, and the logs of their time,
+    /// the bundle holds.
+    #[serde(default)]
+    finding: Option<String>,
+    /// Build it into a preview folder under the diagnostics folder instead of writing the zip.
+    #[serde(default)]
+    preview: bool,
+    /// `shareable` (the default) or `full`, which only a preview makes.
+    #[serde(default)]
+    form: Form,
 }
+
+/// `diagnostics.bundle`'s answer: the zip written, or the preview.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+enum BundleAnswer {
+    Written(BundleResult),
+    Previewed(Preview),
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct BundleSaveArgs {
+    /// A preview's id: `bp_` and 16 hex digits.
+    preview: String,
+    /// `shareable` or `full`; the preview's own form when not given.
+    #[serde(default)]
+    form: Option<Form>,
+    /// An absolute path for the zip, in a folder that exists; the diagnostics folder when not
+    /// given.
+    #[serde(default)]
+    to: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PreviewArgs {
+    /// A preview's id: `bp_` and 16 hex digits.
+    preview: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct Discarded {}
 
 /// Registers the `diagnostics.*` tools (the table in the module docs of [`super`]) on `reg`.
 pub fn register_diagnostics_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
@@ -367,17 +429,39 @@ pub fn register_diagnostics_tools(reg: &mut Registry, diagnostics: &Arc<Diagnost
             let d = d.clone();
             Box::pin(async move {
                 let job = args.job_id.map(JobId);
-                let result = d.bundle(ctx, job.as_ref()).await?;
+                let finding = args.finding.as_deref();
+                if args.preview {
+                    let preview = d
+                        .bundle_preview(ctx, job.as_ref(), finding, args.form)
+                        .await?;
+                    let summary = format!(
+                        "diagnostics bundle preview {} ({} files)",
+                        preview.preview,
+                        preview.files.len()
+                    );
+                    return Ok((BundleAnswer::Previewed(preview), summary));
+                }
+                if args.form == Form::Full {
+                    return Err(ErrorBody::new(
+                        &codes::PARAMS_INVALID,
+                        "the full bundle is made only from a preview: call diagnostics.bundle \
+                         with preview true, then diagnostics.bundle_save"
+                            .to_string(),
+                        ctx.trace_id.clone(),
+                    ));
+                }
+                let result = d.bundle(ctx, job.as_ref(), finding).await?;
                 let summary = format!(
                     "diagnostics bundle {} ({} files, {} redactions)",
                     result.path,
                     result.files.len(),
                     result.redactions
                 );
-                Ok((result, summary))
+                Ok((BundleAnswer::Written(result), summary))
             })
         },
     ));
+    register_bundle_tools(reg, diagnostics);
     let d = diagnostics.clone();
     reg.register(typed_tool(
         "diagnostics.events",
@@ -444,6 +528,48 @@ pub fn register_diagnostics_tools(reg: &mut Registry, diagnostics: &Arc<Diagnost
                     health.unknown_kinds, health.store_write_failures
                 );
                 Ok((health, summary))
+            })
+        },
+    ));
+}
+
+/// `diagnostics.bundle_save` and `diagnostics.bundle_discard` (a preview's save or discard). A
+/// preview Diagnostics doesn't hold is `diagnostics.finding_unknown` (Appendix M "Tools").
+fn register_bundle_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
+    let d = diagnostics.clone();
+    reg.register(typed_tool(
+        "diagnostics.bundle_save",
+        BUNDLE_SAVE_DESCRIPTION,
+        EffectClass::Write,
+        DIAGNOSTICS_MODULE,
+        move |ctx, args: BundleSaveArgs| {
+            let d = d.clone();
+            Box::pin(async move {
+                let result = d
+                    .bundle_save(&ctx.trace_id, &args.preview, args.form, args.to.as_deref())
+                    .await?;
+                let summary = format!(
+                    "diagnostics bundle {} ({} files, {} redactions)",
+                    result.path,
+                    result.files.len(),
+                    result.redactions
+                );
+                Ok((result, summary))
+            })
+        },
+    ));
+    let d = diagnostics.clone();
+    reg.register(typed_tool(
+        "diagnostics.bundle_discard",
+        BUNDLE_DISCARD_DESCRIPTION,
+        EffectClass::Write,
+        DIAGNOSTICS_MODULE,
+        move |ctx, args: PreviewArgs| {
+            let d = d.clone();
+            Box::pin(async move {
+                d.bundle_discard(&ctx.trace_id, &args.preview).await?;
+                let summary = format!("diagnostics bundle preview {} discarded", args.preview);
+                Ok((Discarded {}, summary))
             })
         },
     ));

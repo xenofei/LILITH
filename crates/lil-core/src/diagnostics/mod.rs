@@ -5,7 +5,9 @@
 //! | Tool | Effect | Arguments | `structured` |
 //! |---|---|---|---|
 //! | `diagnostics.recent` | read | `{limit?}` (1–200, default 50) | `{errors: [ErrorGroup]}` |
-//! | `diagnostics.bundle` | write | `{job_id?}` | [`BundleResult`] |
+//! | `diagnostics.bundle` | write | `{job_id?, finding?, preview?, form?}` | [`BundleResult`], or a [`Preview`] |
+//! | `diagnostics.bundle_save` | write | `{preview, form?, to?}` | [`BundleResult`] |
+//! | `diagnostics.bundle_discard` | write | `{preview}` | `{}` |
 //! | `diagnostics.health` | read | `{}` | [`Health`] |
 //! | `diagnostics.findings` | read | `{state?, needs_you?}` | [`Listed`] |
 //! | `diagnostics.finding` | read | `{id}` | [`Detail`] |
@@ -78,8 +80,10 @@
 //!   follow it, so its log has no gap and no repeat.
 //! - **The bundle** ([`bundle`]): one zip in `<local dir>\diagnostics\`, written through the
 //!   store's cache writer, never holding a workspace file, every entry redacted
-//!   ([`crate::redact`]). Nothing is sent anywhere (ARCH-122): the bundle leaves the machine only
-//!   when you hand it on.
+//!   ([`crate::redact`]); shareable by default, without a job's arguments, or full by name;
+//!   from a finding, with its occurrences and the logs of their time; previewed first in a
+//!   folder under the diagnostics folder when asked. Nothing is sent anywhere (ARCH-122): the
+//!   bundle leaves the machine only when you hand it on.
 //! - **Versions**: the apps whose `core/hello` this core answered, by app, with the
 //!   `build_id` each gave (a [`ConnObserver`]).
 //! - **Its own health** ([`health`], QA-117; Appendix M "Diagnostics watches itself"): the
@@ -121,7 +125,10 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 pub use crate::redact::Redactor;
-pub use bundle::{BundleResult, LOG_TAIL_BYTES};
+pub use bundle::{
+    BundleResult, FULL_WARNING, Form, INCIDENT_MARGIN, LOG_TAIL_BYTES, PREVIEW_KEEP, Preview,
+    PreviewFile,
+};
 pub use checks::{
     Check, CheckInfo, CheckRan, CheckResult, CheckRun, CheckSources, CheckState, Runs, Severity,
 };
@@ -381,6 +388,14 @@ impl Diagnostics {
                 }
             }));
         diagnostics
+    }
+
+    /// The pass of `code` at `place` by something that tested again only part of what its
+    /// occurrences named: its open finding is verified at once, with or without a claim,
+    /// unless a key its episode met is in `untested` ([`Findings::pass_tested`]). A bundle
+    /// passes `diagnostics.bundle_incomplete` so ([`bundle`] module docs).
+    pub(crate) fn pass_tested(&self, code: &CodeSpec, place: &Place, untested: &HashSet<String>) {
+        self.change(|f, now_ms, fx| f.pass_tested(code.code, place, untested, now_ms, fx));
     }
 
     /// The store (module docs).

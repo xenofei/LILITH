@@ -370,6 +370,14 @@ pub const DIAGNOSTICS_FIX_FAILED: CodeSpec = spec(
     R::AfterResolve,
     false,
 );
+/// A diagnostics bundle or preview left out a file it holds as a rule: `suite.toml` or a log couldn't be
+/// read, or the logs reached their 32 MiB in all (Appendix G). A Diagnostics entry only.
+pub const DIAGNOSTICS_BUNDLE_INCOMPLETE: CodeSpec = spec(
+    "diagnostics.bundle_incomplete",
+    C::Transient,
+    R::Never,
+    false,
+);
 /// Background failure (QA-106): the index closed or is rebuilding.
 pub const INDEX_UNAVAILABLE: CodeSpec = spec("index.unavailable", C::Transient, R::Never, false);
 /// Background failure (QA-106): the folder watcher was lost.
@@ -606,6 +614,7 @@ pub const ALL: &[&CodeSpec] = &[
     &DIAGNOSTICS_HEARTBEAT_MISSED,
     &DIAGNOSTICS_FINDING_UNKNOWN,
     &DIAGNOSTICS_FIX_FAILED,
+    &DIAGNOSTICS_BUNDLE_INCOMPLETE,
     &INDEX_UNAVAILABLE,
     &WATCH_LOST,
     &WATCH_RESCAN_FAILED,
@@ -901,6 +910,12 @@ mod tests {
             R::AfterResolve,
             false,
         ),
+        (
+            "diagnostics.bundle_incomplete",
+            C::Transient,
+            R::Never,
+            false,
+        ),
         ("index.unavailable", C::Transient, R::Never, false),
         ("watch.lost", C::Transient, R::Never, false),
         ("watch.rescan_failed", C::Transient, R::Never, false),
@@ -992,7 +1007,7 @@ mod tests {
 
     #[test] // spec: QA-003, QA-004, QA-005
     fn code_specs_follow_the_table() {
-        assert_eq!(TABLE.len(), 135);
+        assert_eq!(TABLE.len(), 136);
         assert_eq!(ALL.len(), TABLE.len());
         for (spec, (code, category, retry, provisional)) in ALL.iter().zip(TABLE) {
             assert_eq!(spec.code, *code);

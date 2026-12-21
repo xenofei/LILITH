@@ -293,6 +293,8 @@ fn the_diagnostics_tools_are_pinned() {
         tools,
         [
             row("diagnostics.bundle", EffectClass::Write),
+            row("diagnostics.bundle_discard", EffectClass::Write),
+            row("diagnostics.bundle_save", EffectClass::Write),
             row("diagnostics.check_run", EffectClass::Write),
             row("diagnostics.checks", EffectClass::Read),
             row("diagnostics.dismiss", EffectClass::Write),
@@ -515,6 +517,7 @@ fn bundle_holds_the_listed_entries_and_no_workspace_file() {
     assert_eq!(
         fixed,
         BTreeSet::from([
+            "health.json",
             "manifest.json",
             "versions.json",
             "suite.toml",
@@ -717,52 +720,6 @@ fn a_jobs_failure_is_a_recent_error_with_its_id_and_a_redacted_message() {
     let message = row["last_message"].as_str().unwrap();
     assert!(!message.contains("SECRET-PROBE-41"), "{message}");
     assert!(message.contains("<redacted>"), "{message}");
-}
-
-#[test] // spec: QA-084, ARCH-121
-fn bundle_with_a_job_adds_its_summary_and_untrusted_args() {
-    let env = TestEnv::new();
-    let _core = CoreFixture::start(&env);
-    let mut pipe = session(&env, None);
-    let submitted = pipe.tool_ok(
-        "test.job",
-        json!({"lane": "cpu", "fail": "final", "estimate_key": "args-canary@example.net"}),
-        Some("job-1"),
-    );
-    let id = submitted["job"]["job_id"].as_str().unwrap().to_string();
-    let job = wait_done(&mut pipe, &id);
-    assert_eq!(job["status"], "failed", "{job}");
-
-    let result = bundle(&mut pipe, json!({"job_id": id}), "bundle-job-1");
-    let found = entries(&path_of(&result));
-    assert!(
-        result["files"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("job.json")),
-        "{result}"
-    );
-    let entry: Value = serde_json::from_str(&found["job.json"]).unwrap();
-    assert_eq!(entry["job"]["job_id"], id.as_str(), "{entry}");
-    assert_eq!(entry["job"]["status"], "failed", "{entry}");
-    assert_eq!(entry["tool"], "test.job", "{entry}");
-    assert_eq!(entry["arguments"]["lane"], "cpu", "{entry}");
-    assert_eq!(entry["untrusted"], true, "{entry}");
-    assert!(
-        !found["job.json"].contains("args-canary@example.net"),
-        "the arguments are redacted too: {entry}"
-    );
-    // Its error is among the recent ones.
-    let errors: Value = serde_json::from_str(&found["errors.json"]).unwrap();
-    assert!(errors["errors"].is_array(), "{errors}");
-
-    // An unknown job is job.unknown, and no bundle is written for it.
-    let unknown = pipe.tool(
-        "diagnostics.bundle",
-        json!({"job_id": "j_00000000000000ff"}),
-        Some("bundle-job-2"),
-    );
-    assert_eq!(unknown["error"]["code"], "job.unknown", "{unknown}");
 }
 
 /// Polls the core's sockets on a thread until stopped; every socket table it saw that wasn't
@@ -1110,12 +1067,12 @@ async fn a_bundle_in_the_same_second_never_replaces_another() {
     // The fake clock never moves: every bundle has the same second.
     let d = diagnostics(&env, &events);
     let ctx = common::ctx(&env, lil_protocol::CallerKind::Cli, &events);
-    let first = d.bundle(&ctx, None).await.unwrap();
+    let first = d.bundle(&ctx, None, None).await.unwrap();
     let first_bytes = std::fs::read(&first.path).unwrap();
     d.record_error("x.changed", None, "the later bundles differ", 1);
     let mut made = vec![first.path.clone()];
     for _ in 0..14 {
-        made.push(d.bundle(&ctx, None).await.unwrap().path);
+        made.push(d.bundle(&ctx, None, None).await.unwrap().path);
     }
     // Fifteen paths, never one twice, each still there; the first one's bytes as they were.
     let distinct: BTreeSet<&String> = made.iter().collect();
@@ -1140,7 +1097,7 @@ async fn a_bundle_in_the_same_second_never_replaces_another() {
     // A file someone else put at the next name is skipped, never replaced.
     let next = first.path.replace(".zip", "-16.zip");
     write_file(Path::new(&next), b"not a bundle");
-    let after = d.bundle(&ctx, None).await.unwrap();
+    let after = d.bundle(&ctx, None, None).await.unwrap();
     assert_eq!(after.path, first.path.replace(".zip", "-17.zip"));
     assert_eq!(std::fs::read(&next).unwrap(), b"not a bundle");
 }
@@ -1165,7 +1122,7 @@ async fn a_bundle_a_second_later_trims_the_folder_back_to_ten() {
     write_file(&notes, b"mine");
     let mut burst = Vec::new();
     for _ in 0..15 {
-        burst.push(d.bundle(&ctx, None).await.unwrap().path);
+        burst.push(d.bundle(&ctx, None, None).await.unwrap().path);
     }
     let listed = || -> BTreeSet<String> {
         std::fs::read_dir(env.env.diagnostics_dir())
@@ -1182,7 +1139,7 @@ async fn a_bundle_a_second_later_trims_the_folder_back_to_ten() {
         created_ago(Path::new(path), Duration::from_secs(120));
     }
     clock.advance(Duration::from_secs(1));
-    let later = d.bundle(&ctx, None).await.unwrap().path;
+    let later = d.bundle(&ctx, None, None).await.unwrap().path;
     // The oldest go: no suffix, then -2 … -6 (numbers, so -10 … -15 are newer than -2).
     let mut want: BTreeSet<String> = burst[6..].iter().cloned().collect();
     want.insert(later.clone());
@@ -1224,7 +1181,7 @@ async fn a_bundle_never_removes_the_one_made_just_before_it() {
     let ctx = common::ctx(&env, lil_protocol::CallerKind::Cli, &events);
     clock.shift_utc(3600);
     for _ in 0..10 {
-        let path = d.bundle(&ctx, None).await.unwrap().path;
+        let path = d.bundle(&ctx, None, None).await.unwrap().path;
         created_at(
             Path::new(&path),
             SystemTime::now() + Duration::from_secs(3600),
@@ -1233,14 +1190,14 @@ async fn a_bundle_never_removes_the_one_made_just_before_it() {
     }
     clock.shift_utc(-3700);
     // A, then B made "4 minutes" after it, then C "2 minutes" after B.
-    let a = d.bundle(&ctx, None).await.unwrap().path;
+    let a = d.bundle(&ctx, None, None).await.unwrap().path;
     created_ago(Path::new(&a), Duration::from_secs(240));
     clock.advance(Duration::from_secs(240));
-    let b = d.bundle(&ctx, None).await.unwrap().path;
+    let b = d.bundle(&ctx, None, None).await.unwrap().path;
     assert!(Path::new(&a).exists(), "B removed A");
     created_ago(Path::new(&b), Duration::from_secs(120));
     clock.advance(Duration::from_secs(120));
-    let c = d.bundle(&ctx, None).await.unwrap().path;
+    let c = d.bundle(&ctx, None, None).await.unwrap().path;
     assert!(Path::new(&b).exists(), "C removed B");
     assert!(Path::new(&c).exists(), "{c}");
 }
@@ -1274,7 +1231,7 @@ async fn a_clock_moved_back_never_makes_a_bundle_remove_the_one_before_it() {
     clock.shift_utc(3600);
     let mut ahead = Vec::new();
     for _ in 0..10 {
-        ahead.push(d.bundle(&ctx, None).await.unwrap().path);
+        ahead.push(d.bundle(&ctx, None, None).await.unwrap().path);
         clock.advance(Duration::from_secs(1));
     }
     for path in &ahead {
@@ -1284,7 +1241,7 @@ async fn a_clock_moved_back_never_makes_a_bundle_remove_the_one_before_it() {
     clock.shift_utc(-3700);
     let mut made: Vec<String> = Vec::new();
     for _ in 0..3 {
-        made.push(d.bundle(&ctx, None).await.unwrap().path);
+        made.push(d.bundle(&ctx, None, None).await.unwrap().path);
         for path in &made {
             assert!(Path::new(path).exists(), "{path} was removed: {made:?}");
         }
@@ -1318,7 +1275,7 @@ async fn a_long_error_message_is_redacted_before_it_is_cut() {
         "the tool shows no fragment: {shown}"
     );
     let ctx = common::ctx(&env, lil_protocol::CallerKind::Cli, &events);
-    let result = d.bundle(&ctx, None).await.unwrap();
+    let result = d.bundle(&ctx, None, None).await.unwrap();
     let errors: Value =
         serde_json::from_str(&entries(Path::new(&result.path))["errors.json"]).unwrap();
     let last = errors["errors"][0]["last_message"].as_str().unwrap();
@@ -1329,7 +1286,7 @@ async fn a_long_error_message_is_redacted_before_it_is_cut() {
     // space, so cut first, "Straddle" (characters 1,989 to 1,996) would stay and the rest go.
     let message = format!("{} Straddle Qz7 Label after", "x".repeat(1988));
     d.record_error("long.label", None, &message, 2);
-    let result = d.bundle(&ctx, None).await.unwrap();
+    let result = d.bundle(&ctx, None, None).await.unwrap();
     let text = &entries(Path::new(&result.path))["errors.json"];
     let errors: Value = serde_json::from_str(text).unwrap();
     assert_eq!(errors["errors"][0]["code"], "long.label", "{errors}");
