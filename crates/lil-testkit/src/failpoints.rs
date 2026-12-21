@@ -46,6 +46,9 @@ pub const NAMES: &[&str] = &[
     // Before the release of a call's row when it ended before its tool's hook (it waits while
     // it errs).
     "tools.before_unsettled_release",
+    // An undone call's row release fails; an add waits before its delivery wait.
+    "tools.row_release",
+    "backup.before_delivery_wait",
     "backup.run_submitted",
     "backup.before_unseen_undo",
     "backup.before_unseen_clear",
@@ -123,7 +126,7 @@ mod tests {
             "store.between_renames=abort,watch.start=unsupported,store.write_temp=disk_full"
         );
         // Every name and action of the closed lists is accepted.
-        assert_eq!((NAMES.len(), ACTIONS.len()), (46, 5));
+        assert_eq!((NAMES.len(), ACTIONS.len()), (48, 5));
         for name in NAMES {
             for action in ACTIONS {
                 assert_eq!(spec(&[(name, action)]), format!("{name}={action}"));

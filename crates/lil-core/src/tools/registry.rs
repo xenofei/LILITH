@@ -470,6 +470,7 @@ pub struct CallHold {
     held: Arc<Mutex<Option<Box<dyn Any + Send>>>>,
     used: Arc<std::sync::atomic::AtomicBool>,
     ended: Arc<std::sync::atomic::AtomicBool>,
+    row_kept: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for CallHold {
@@ -515,21 +516,41 @@ impl CallHold {
         self.ended.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Told by the dispatcher when the row of a call that ended before its hook couldn't be
+    /// released, before it drops what is held: a retry with the key would replay that row.
+    pub fn keep_row(&self) {
+        self.row_kept
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Tells whether the call ended before its tool's `finished` hook ran
-    /// ([`CallHold::end_unsettled`]), without keeping what is held alive.
+    /// ([`CallHold::end_unsettled`]), and whether its row was kept
+    /// ([`CallHold::keep_row`]), without keeping what is held alive.
     pub fn end_watch(&self) -> CallEnd {
-        CallEnd(self.ended.clone())
+        CallEnd {
+            ended: self.ended.clone(),
+            row_kept: self.row_kept.clone(),
+        }
     }
 }
 
 /// Whether a call ended before its tool's `finished` hook ran ([`CallHold::end_watch`]).
 #[derive(Clone, Debug)]
-pub struct CallEnd(Arc<std::sync::atomic::AtomicBool>);
+pub struct CallEnd {
+    ended: Arc<std::sync::atomic::AtomicBool>,
+    row_kept: Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl CallEnd {
     /// The call ended before its hook: what it held is being undone.
     pub fn unsettled(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
+        self.ended.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The call ended before its hook and its row couldn't be released: its key still
+    /// answers with what it stored.
+    pub fn row_kept(&self) -> bool {
+        self.row_kept.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 

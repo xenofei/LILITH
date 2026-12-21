@@ -859,6 +859,7 @@ impl Inner {
             trace_id: trace_id.to_string(),
             delivery,
             release: KeyRelease {
+                fp: self.hub.failpoints().clone(),
                 row: db
                     .clone()
                     .zip(key.clone())
@@ -1638,6 +1639,7 @@ impl DbHandle {
 /// A call's idempotency row, for its tool's `finished` hook to release later
 /// ([`FinishedCall::release`]).
 pub struct KeyRelease {
+    fp: Arc<crate::store::failpoints::FailPoints>,
     row: Option<(DbHandle, String, String)>,
 }
 
@@ -1654,14 +1656,24 @@ impl std::fmt::Debug for KeyRelease {
 
 impl KeyRelease {
     /// Removes the row, stored or not, so no replay answers with what the tool undid and a
-    /// retry with the key runs as a new call. A call without a key has none.
-    pub async fn release(self) {
+    /// retry with the key runs as a new call. A call without a key has none. Whether the row
+    /// is gone (else the tool keeps the key refused, and has a later start release it).
+    pub async fn release(self) -> bool {
         let Some((db, scope, key)) = self.row else {
-            return;
+            return true;
         };
-        if let Err(e) = db.get().idem_forget(&scope, &key).await {
+        let forgot = match self.fp.hit("tools.row_release") {
+            Ok(()) => db
+                .get()
+                .idem_forget(&scope, &key)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(e) = &forgot {
             tracing::warn!(scope, key, error = %e, "an undone call's idempotency row couldn't be released; a retry with its key waits for the core to restart");
         }
+        forgot.is_ok()
     }
 }
 
@@ -1699,7 +1711,7 @@ impl Drop for Unsettled {
         // finds the work undone also finds its key free.
         self.hold.end_unsettled();
         let held = self.hold.take_any();
-        let fp = self.fp.clone();
+        let (fp, hold) = (self.fp.clone(), self.hold.clone());
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
                 // A test may hold the release here, the row still stored: it waits while the
@@ -1710,8 +1722,13 @@ impl Drop for Unsettled {
                     }
                 })
                 .await;
-                if let Err(e) = db.get().idem_forget(&scope, &key).await {
-                    tracing::warn!(scope, key, error = %e, "the idempotency row of an unsettled call couldn't be released");
+                let forgot = match fp.hit("tools.row_release") {
+                    Ok(()) => db.get().idem_forget(&scope, &key).await.map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                if let Err(e) = forgot {
+                    tracing::warn!(scope, key, error = %e, "the idempotency row of an unsettled call couldn't be released; a retry with its key waits for the core to restart");
+                    hold.keep_row();
                 }
                 drop(held);
             });
