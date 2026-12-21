@@ -51,6 +51,9 @@ Column {
         const connection = core ? core.connection : ""
         if (connection === "reconnecting" || connection === "connecting")
             return "Not connected to the core yet: the buttons come back when it is."
+        // Connected, but the core doesn't answer (APP-034): it may yet, or a restart may be needed.
+        if (connection === "not_answering")
+            return "The core isn't answering: the buttons come back when it does. It is still waiting."
         return bannerBehind
             ? "Not connected to the core, and this may not clear by itself. Close this and use the banner in the main LILITH window. Closing answers nothing: this stays waiting."
             : "Not connected to the core, so this can't be answered for now. It is still waiting."

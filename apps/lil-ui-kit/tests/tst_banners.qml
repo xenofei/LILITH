@@ -141,6 +141,39 @@ TestCase {
         tryCompare(t.shell.dockingArea, "y", dockTop, 2000, "the docks come back")
     }
 
+    function test_not_answering_acts_as_connection_loss() { // spec: APP-034
+        const t = load()
+        const banner = t.shell.connectionBanner
+        const actions = actionsOf(t.shell.contentItem).filter(a => a.visible)
+        verify(actions.length >= 3, "the switchers and the pause: " + actions.length)
+        for (const a of actions)
+            verify(a.enabled, "live while ready: " + a.text)
+
+        // Connected, but the core doesn't answer: as on connection loss, in the same turn.
+        t.core.applyState({connection: "not_answering"})
+        verify(banner.visible, "the banner shows at once")
+        compare(banner.text, "Not answering: the core is connected but hasn't answered for a while. "
+                             + "AI and workspace actions are off until it does.")
+        compare(banner.kind, "warning")
+        verify(!banner.closable, "it goes when the state does")
+        verify(!banner.retryButton.visible && !banner.defaultButton.visible, "nothing to press: it waits")
+        for (const a of actions)
+            verify(!a.enabled, "disabled at once: " + a.text)
+        compare(t.shell.topBar.connectionIndicator.text, "Not answering")
+        compare(t.shell.topBar.connectionIndicator.kind, "warning")
+        compare(walk.report(banner), [])
+
+        t.core.applyState({connection: "ready", workspace: workspaceOne})
+        verify(!banner.visible, "gone at once")
+        compare(t.shell.topBar.connectionIndicator.text, "Connected")
+        // As after a reconnect: the switchers are back at once; the pause waits for its fresh read.
+        for (const a of actions.filter(a => a.text.indexOf("GPU work") < 0 && a.text !== "Pause"))
+            verify(a.enabled, "live again once it answers: " + a.text)
+        for (let n = 0; n < 20 && open(t.core, named("jobs.list")).length > 0; ++n)
+            answer(t.core, named("jobs.list"), Shapes.jobsPage([], []))
+        tryVerify(() => t.shell.topBar.pauseButton.enabled)
+    }
+
     function test_incompatible_says_restart_the_core_when_it_is_idle() { // spec: APP-036, ARCH-023
         // The core is older than this app (the app drains and replaces an older core itself, so this
         // is a start that failed). After `lil core stop` nothing reconnects by itself; the way is

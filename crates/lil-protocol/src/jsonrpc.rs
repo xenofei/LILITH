@@ -147,6 +147,8 @@ pub mod method {
     pub const HELLO: &str = "core/hello";
     pub const PROVE: &str = "core/prove";
     pub const DRAIN: &str = "core/drain";
+    /// The cheap read of "Not answering" (plan DF, PDF-R16), answered on the connection's reader.
+    pub const PING: &str = "core/ping";
     pub const TOOLS_LIST: &str = "tools/list";
     pub const TOOLS_CALL: &str = "tools/call";
     /// Namespace of the event methods (map row 19), a reserved prefix like [`APP_PREFIX`].
@@ -610,10 +612,17 @@ mod tests {
             [
                 method::HELLO,
                 method::DRAIN,
+                method::PING,
                 method::TOOLS_LIST,
                 method::TOOLS_CALL
             ],
-            ["core/hello", "core/drain", "tools/list", "tools/call"]
+            [
+                "core/hello",
+                "core/drain",
+                "core/ping",
+                "tools/list",
+                "tools/call"
+            ]
         );
         assert_eq!(
             [

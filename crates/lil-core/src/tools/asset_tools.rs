@@ -120,7 +120,11 @@
 //!   carries `{code: "restored", ref: "<asset_id>@<version>"}`, the trust records go on to the
 //!   new version's paths as every sign-off carries them, and once the Record stage has recorded
 //!   the sign-off (`RecordSlot::after`; never when it fails)
-//!   `{kind: "restored", version, restored_from}` goes out on the asset's topic. Unlike a plain
+//!   `{kind: "restored", version, restored_from}` goes out on the asset's topic. A restore
+//!   that fails once its asset is found, in the tool or in its Record stage
+//!   (`RecordSlot::on_failed`), publishes `{kind: "restore_failed", version, error: {code}}`
+//!   there instead (`version`: the version asked for; the code only, no paths or names), so an
+//!   app that lost the call's answer learns it (T30-restore-failed). Unlike a plain
 //!   sign-off, a restore leaves the asset's other open runs exactly as they are, neither
 //!   rejected nor pinned (`OtherRuns::Leave`, in the dry run and the sign-off alike); a run
 //!   left open signs off later by the usual rule. An unknown version is `asset.unknown`. A
@@ -2366,6 +2370,16 @@ fn restored(
     )
 }
 
+/// `{kind: "restore_failed", version, error: {code}}` on the asset's topic (T30-restore-failed):
+/// a restore of `version` (the version asked for) that started on a known asset and failed,
+/// whether in the tool or in its Record stage. No paths and no names: the code only.
+fn restore_failed(events: &crate::events::EventBus, topic: &str, version: &str, code: &str) {
+    events.publish(
+        topic,
+        json!({"kind": "restore_failed", "version": version, "error": {"code": code}}),
+    );
+}
+
 async fn restore_version(
     ctx: &CallCtx,
     services: &AssetServices,
@@ -2377,7 +2391,34 @@ async fn restore_version(
             "version names a sealed version, as major.minor.patch".to_string(),
         ));
     };
-    let a = asset_of(ctx, args.project, &args.asset_id).await?;
+    let a = asset_of(ctx, args.project.clone(), &args.asset_id).await?;
+    // From here every failure is told on the asset's topic, the Record stage's too: an app
+    // that lost the call's answer reads it there (T30-restore-failed).
+    let topic = a.topic();
+    let asked = args.version.clone();
+    match restore_asset(ctx, services, a, from, args).await {
+        Ok(done) => {
+            let (events, topic) = (ctx.events.clone(), topic);
+            ctx.record.on_failed(Box::new(move |code: &str| {
+                restore_failed(&events, &topic, &asked, code);
+            }));
+            Ok(done)
+        }
+        Err(e) => {
+            restore_failed(&ctx.events, &topic, &asked, &e.code);
+            Err(e)
+        }
+    }
+}
+
+/// `asset.restore_version` on the asset `a`, its version `from` parsed (CORE-177).
+async fn restore_asset(
+    ctx: &CallCtx,
+    services: &AssetServices,
+    a: Asset,
+    from: Version,
+    args: RestoreArgs,
+) -> Result<(RestoreResult, String), ErrorBody> {
     let store = a.store().clone();
     let error = |e: StoreError| e.to_error(&ctx.trace_id);
     let Some(m) = read_manifest(&store, &a.manifest).await.map_err(error)? else {

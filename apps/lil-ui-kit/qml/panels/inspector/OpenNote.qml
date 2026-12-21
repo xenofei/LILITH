@@ -10,7 +10,24 @@
 // line for the outcome; "Opened through its old name <name>." after a redirect; the intent when it
 // isn't `open` (nothing acts on it before documents exist); and its actions:
 //   - `asset.trashed`: "Restore from trash" (`trash.restore {entry_id}`); success sends the same
-//     open request once more, a refusal shows the core's text here;
+//     open request once more, a refusal shows the core's text here. It is off while the restore is
+//     out (a long call, PDF-R22); after `slowWaitMs` (CoreCall.SLOW_WAIT_MS) with no answer the
+//     note says "This is taking longer than usual." with "Hide" (SlowWaitLine, PDF-R23), which
+//     hides that line only: the answer is still taken. A restore never replaces what is at the
+//     asset's place now (`trash.restore_conflict`), so nothing made there meanwhile is lost. A
+//     lost connection (`core.unreachable` that may have been sent) says "The connection was lost
+//     before the answer came, so the asset may or may not be back. Opening it again will show
+//     it." The same open request is then sent once more, which shows what the restore came to
+//     (the asset, or "This asset is in the trash."), as soon as one of these says it ended: the
+//     asset's topic (its `lil://` name, from the note's `key` or its target; a `.lilref` file's
+//     target names none, so it settles only at a restart), followed from the lost connection
+//     until then, sends `untrashed` with the note's entry, or a snapshot of the asset that isn't
+//     an error (it is back; a snapshot comes for a topic first subscribed while the core was
+//     away, and a reconnect to the same core replays the events missed meanwhile); or the core
+//     is ready again in the same workspace from another instance (it restarted, so the restore
+//     ended with it). From the same core, which may still be at it, the line stays until then:
+//     a trash restore that fails, or never reached the core, publishes nothing, so it settles
+//     only at a restart. No timer;
 //   - an Inbox file: "Show the Inbox" (the Asset browser on its Inbox source);
 //   - a file outside the workspace: "Copy path" (the target as it came, to the clipboard);
 //   - an agent's asset the shell didn't select because the user works where the selection acts
@@ -52,17 +69,23 @@ Rectangle {
     // A restore is out, and the core's words when one was refused.
     readonly property bool restoring: _restoreCall !== null
     property string restoreError
+    // The restore out has waited `slowWaitMs` and its line wasn't hidden.
+    property bool restoreSlow: false
+    property int slowWaitMs: CoreCall.SLOW_WAIT_MS
 
     readonly property alias restoreButton: restoreButton
     readonly property alias inboxButton: inboxButton
     readonly property alias copyButton: copyButton
     readonly property alias showInBrowserButton: showInBrowserButton
     readonly property alias dismissButton: dismissButton
+    readonly property alias slowLine: slowLine
 
     // A control of the note that held the keyboard went: the Inspector takes it.
     signal focusLeft()
 
     property var _restoreCall: null
+    // A restore whose connection was lost, to open again once it ended: {note, instance, sub}.
+    property var _reopen: null
 
     // lil_qt::args::shown_outside (P4a-R8, P4a-R9): what came from outside, and what the core
     // repeats of it.
@@ -117,10 +140,16 @@ Rectangle {
         if (!n.workspace || n.workspace !== ws)
             return
         restoreError = ""
+        restoreSlow = false
+        _dropReopen()
+        const instance = String(panel.core.coreInstance || "")
         _restoreCall = CoreCall.call(panel.core, "trash.restore", {entry_id: n.entryId}, {
             owner: root,
+            slowAfterMs: root.slowWaitMs,
+            slow: () => root.restoreSlow = true,
             ok: () => {
                 root._restoreCall = null
+                root.restoreSlow = false
                 if (root.note !== n)
                     return
                 const hadFocus = root._holdsFocus()
@@ -131,10 +160,74 @@ Rectangle {
             },
             error: e => {
                 root._restoreCall = null
-                if (root.note === n)
-                    root.restoreError = root.shown(e && (e.message || e.code) || "the core didn't answer.", 2000)
+                root.restoreSlow = false
+                if (root.note !== n)
+                    return
+                if (e && e.code === "core.unreachable" && !(e.data && e.data.sent === false)) {
+                    root.restoreError = "The connection was lost before the answer came, so the asset may or may not "
+                                        + "be back. Opening it again will show it."
+                    root._reopen = {note: n, instance: instance, sub: root._followUntrash(n)}
+                    root._reopenWhenBack()
+                    return
+                }
+                root.restoreError = root.shown(e && (e.message || e.code) || "the core didn't answer.", 2000)
             }
         })
+    }
+
+    // The note's restore lost its connection: once the core is ready again in its workspace from
+    // another instance, its open request is sent once more (see the header).
+    function _reopenWhenBack() {
+        const r = _reopen
+        const core = panel ? panel.core : null
+        if (!r || !core || core.connection !== "ready" || note !== r.note)
+            return
+        const ws = core.workspace ? String(core.workspace.id) : ""
+        const now = String(core.coreInstance || "")
+        if (ws !== r.note.workspace || r.instance === "" || now === "" || now === r.instance)
+            return
+        _openAgain()
+    }
+
+    // Follows the note's asset's topic for its restore's end (see the header); null without one.
+    function _followUntrash(n) {
+        const key = n.key || panel.keyOf(n.target)
+        if (!key || !panel.core)
+            return null
+        return CoreCall.subscribe(panel.core, "asset:" + key, root, (kind, seq, data) => {
+            const r = root._reopen
+            if (!r || root.note !== r.note)
+                return
+            const ws = root.panel.core.workspace ? String(root.panel.core.workspace.id) : ""
+            if (ws !== r.note.workspace)
+                return
+            const ended = kind === "event" ? !!data && data.kind === "untrashed" && data.entry_id === r.note.entryId
+                        : kind === "snapshot" && !!data && typeof data === "object" && !data.error
+            if (ended)
+                root._openAgain()
+        })
+    }
+
+    // The restore ended: its open request once more, and nothing is followed for it any more.
+    function _openAgain() {
+        const r = _reopen
+        _dropReopen()
+        if (r && panel.shell)
+            panel.shell.openTarget({target: r.note.target, title: r.note.title, intent: r.note.intent, focus: false})
+    }
+
+    function _dropReopen() {
+        if (_reopen && _reopen.sub)
+            _reopen.sub.unsubscribe()
+        _reopen = null
+    }
+
+    Connections {
+        target: root.panel ? root.panel.core : null
+        ignoreUnknownSignals: true
+        function onConnectionChanged() {
+            root._reopenWhenBack()
+        }
     }
 
     function showInbox() {
@@ -163,7 +256,7 @@ Rectangle {
     }
 
     function _holdsFocus() {
-        for (const b of [restoreButton, inboxButton, copyButton, showInBrowserButton, dismissButton]) {
+        for (const b of [restoreButton, slowLine.button, inboxButton, copyButton, showInBrowserButton, dismissButton]) {
             if (b.activeFocus)
                 return true
         }
@@ -173,6 +266,8 @@ Rectangle {
     // A new note, or none: what the last one waited for is dropped.
     onNoteChanged: {
         restoreError = ""
+        restoreSlow = false
+        _dropReopen()
         if (_restoreCall) {
             _restoreCall.cancel()
             _restoreCall = null
@@ -288,6 +383,21 @@ Rectangle {
             font.pixelSize: Theme.fontSize
             Accessible.role: Accessible.StaticText
             Accessible.name: text
+        }
+
+        SlowWaitLine {
+            id: slowLine
+            objectName: "openNoteSlowLine"
+            kind: "hide"
+            shown: root.restoring && root.restoreSlow
+            buttonDescription: "Hides this line. The restore goes on, and the asset opens when it is back."
+            onChosen: {
+                // The button goes with the line: the keyboard stays in the note.
+                const had = slowLine.button.activeFocus
+                root.restoreSlow = false
+                if (had)
+                    dismissButton.forceActiveFocus(Qt.OtherFocusReason)
+            }
         }
 
         Text {

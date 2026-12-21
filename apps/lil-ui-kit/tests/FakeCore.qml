@@ -41,6 +41,8 @@ QtObject {
     property var startTimes: ({})
     readonly property string buildId: "0.0.0+fake"
     property string coreBuildId: "0.0.0+fakecore"
+    // The `instance_id` of the core's hello: another one is a restarted core.
+    property string coreInstance: "c_0000000000000001"
     // ARCH-027: the connection's core didn't prove it holds its pipe; empty when it did.
     property string proofWarning: ""
     // The build stamp (QA-097), unstamped by default; a test sets what it needs.
@@ -117,9 +119,9 @@ QtObject {
 
     // A session state as Core applies one: every field stored before any signal, `connection`
     // signalling last. A QML property signals as it is set, so here the fields it depends on are
-    // set first. `state` is {connection, coreProtocol?, coreTakesAllTopics?, workspace?,
-    // unavailable?}; `workspace` left
-    // out stays as it is, as for every state but `ready`.
+    // set first. `state` is {connection, coreProtocol?, coreTakesAllTopics?, coreInstance?,
+    // workspace?, unavailable?}; `workspace` and `coreInstance` left
+    // out stay as they are, as for every state but `ready`.
     // The gap: the real Core (crates/lil-qt/src/qt/core_object.rs, `apply`) stores every field,
     // `connection` included, before any signal, so a handler of another field's signal there sees
     // the new `connection`. Here each assignment signals at once, so a handler that fires before
@@ -129,6 +131,8 @@ QtObject {
             coreProtocol = state.coreProtocol
         if (state.coreTakesAllTopics !== undefined)
             coreTakesAllTopics = state.coreTakesAllTopics
+        if (state.coreInstance !== undefined)
+            coreInstance = state.coreInstance
         unavailable = state.unavailable || null
         if (state.workspace !== undefined)
             workspace = state.workspace

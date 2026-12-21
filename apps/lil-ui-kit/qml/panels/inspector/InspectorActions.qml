@@ -26,7 +26,11 @@
 //   - for the asset the Inspector holds (the same asset, in asset mode, not gone), whether the
 //     panel is in front, behind another tab or hidden: `on.ok(result)` gives the line's words (the
 //     tool's `structured`, or the method's result itself); a failure's words are `on.words[code]`,
-//     else the connection sentence for `core.unreachable`, else the core's message as shown;
+//     else, for `core.unreachable`, "it wasn't sent" words when its data says nothing was sent
+//     (`notSentText`: "The core isn't connected, so it wasn't sent and nothing changed.", "The
+//     workspace changed before it was sent, so it wasn't sent and nothing changed." or "It wasn't
+//     sent, so nothing changed.") and the connection sentence (`unreachableText`) otherwise, else
+//     the core's message as shown;
 //     `on.failed(error, words)` may say them itself (true) instead of the line, in the warning
 //     colour;
 //   - for another asset (the one held changed meanwhile), or for the asset held while it is gone:
@@ -36,6 +40,40 @@
 // The line is cleared when the asset held changes and when it goes; coming back to an asset whose
 // call still waits for its confirmation says "Waiting for your confirmation." again. Nothing is
 // queued or sent later. Only the keyboard (below) looks at what is visible.
+//
+// A long call (`on.long`: `asset.restore_version`, PDF-R22) that has had no outcome for
+// `slowWaitMs` (CoreCall.SLOW_WAIT_MS) sets `slow`, which the restore dialog shows as "This is
+// taking longer than usual." with "Stop waiting" (SlowWaitLine, PDF-R23). `stopWaiting()` (the
+// restore dialog closed in any way while its call is out) lets go of the wait: `busy` goes, so
+// every Inspector and Notes write comes back, and the asset is read again.
+// A call waiting for its confirmation is not let go: the Confirmations panel answers it. The call
+// itself isn't dropped: the core goes on with it. The asset's writes that take its version lock
+// (`asset.deprecate`, `asset.trash`, the repairs and the notes) wait for it there; `app/asset.trust`
+// and `app/asset.ai_edit` take no lock, but every manifest write is hash-checked and re-applied,
+// so neither overwrites the other and nothing written after it is lost. When its answer comes it
+// is said as a late one: on the line for the asset held (with its id when it is another asset,
+// in `editError` while none is held), success in `on.stopped.ok(result)`'s words ("The action you
+// stopped waiting for finished." by default) with the asset read again, a failure in
+// `on.stopped.failed(words)`'s ("The action you stopped waiting for didn't go through: <words>"
+// by default). A failure that is a lost connection (`core.unreachable` that may have been sent)
+// says nothing went or didn't go through: `on.stopped.lost()`'s words ("The connection was lost
+// before the action you stopped waiting for answered: it may have gone through." by default).
+// With `on.stopped.readBack(result, restarted)`, a lost connection is read back, whether the wait
+// was let go of or not (the restore dialog, still open, closes and says `on.failed`'s words on
+// the line): the asset is read (`asset.get`) as soon as the core is ready again in the workspace
+// the call was sent in, and the words that returns ({words, warning, open}; null keeps the line)
+// replace the line. `restarted` is true when the core's instance (`Core.coreInstance`) isn't the
+// one the call was sent to, so the call ended with it. An outcome with `open` (the same core may
+// still be at it) keeps the read-back: it is read again, and its words said again when they
+// change, on each event of the asset's topic that `on.stopped.settles(data)` accepts (true), on
+// the topic's snapshot and at each ready; an event that `settles` answers with words
+// ({words, warning}) says them and ends the read-back without a read (a restore the core says
+// failed). The topic is followed for it (CoreCall.subscribe; Core counts subscribers, so
+// AssetDetail's own following is untouched) from the lost connection until the read-back ends.
+// A reconnect to the same core replays the topic's events missed meanwhile; a snapshot comes
+// only for a topic first subscribed while the core was away. A read that meets a lost
+// connection again waits for the next ready; any other failure, or another workspace, keeps the
+// line and ends the read-back. No timer.
 //
 // The keyboard (APP-156), by a snapshot, with nothing on the window's focus changes: when an
 // action is sent from a control of the asset view that has the keyboard, that control is kept,
@@ -66,6 +104,9 @@ Column {
     // A call is out, and it waits for a confirmation.
     readonly property bool busy: _busy
     readonly property bool waiting: _waiting
+    // The long call out has waited `slowWaitMs` (CoreCall.SLOW_WAIT_MS; a test sets less).
+    readonly property bool slow: _slow
+    property int slowWaitMs: CoreCall.SLOW_WAIT_MS
     readonly property string lineText: _line
     readonly property bool lineWarning: _warning
     // The summary last read of the asset shown ({} before its first read).
@@ -86,8 +127,24 @@ Column {
                                       : _busy ? "Waiting for the answer to the last action." : ""
     readonly property string unreachableText: "The connection was lost before the answer came: it may have gone through."
 
+    // A `core.unreachable` whose data says nothing was sent (`{sent: false, reason}`), in words.
+    function notSentText(reason) {
+        if (reason === "not_connected")
+            return "The core isn't connected, so it wasn't sent and nothing changed."
+        if (reason === "workspace_changed")
+            return "The workspace changed before it was sent, so it wasn't sent and nothing changed."
+        return "It wasn't sent, so nothing changed."
+    }
+
     property bool _busy: false
     property bool _waiting: false
+    property bool _slow: false
+    // The read-backs that wait (see the header): {n, sent, decide, settles, late, topic, sub, out,
+    // again, said}.
+    property var _readBacks: []
+    // The number of the call the area waits for (0: none), and the last number given.
+    property int _out: 0
+    property int _calls: 0
     property string _line
     property bool _warning: false
     property var _summary: ({})
@@ -141,27 +198,73 @@ Column {
         _ring = !!_sender && f.visualFocus === true
         _movedTo = null
         const send = ++_sends
+        const number = ++_calls
+        // Where the call goes: the core's instance and the workspace, for a read-back.
+        const sentTo = {instance: String(panel.core.coreInstance || ""), workspace: _workspaceId()}
+        const topic = "asset:" + key
+        // The area still waits for this call: not let go by stopWaiting.
+        const mine = () => _out === number
+        _out = number
         _busy = true
         _waiting = false
+        _slow = false
         say("", false)
         if (_sender)
             Qt.callLater(() => {
                 if (_sends === send)
                     _movedTo = w.activeFocusItem
             })
+        // An answer to a call let go of: said as a late one (see the header).
+        const late = (words, warning) => {
+            if (here())
+                say(words, warning)
+            else if (held)
+                say(panel.shownText(n.asset_id, 100) + ": " + words, warning)
+            else
+                panel.editError = panel.shownText(n.asset_id, 100) + ": " + words
+        }
+        const stopped = h.stopped || {}
         const ok = result => {
+            if (!mine()) {
+                late(stopped.ok ? stopped.ok(result) : "The action you stopped waiting for finished.", false)
+                if (here())
+                    panel.detail.reload()
+                return
+            }
+            _out = 0
             _busy = false
             _waiting = false
+            _slow = false
             if (here())
                 say(h.ok ? h.ok(result) : "", false)
             _giveBack()
         }
         const failed = error => {
+            const e = error || {}
+            const notSent = e.code === "core.unreachable" && !!e.data && e.data.sent === false
+            const words = (h.words && h.words[e.code])
+                          || (notSent ? notSentText(e.data.reason)
+                              : e.code === "core.unreachable" ? unreachableText
+                              : panel.shownText(e.message || e.code || "", 300))
+            // It may have gone through.
+            const lost = e.code === "core.unreachable" && !notSent
+            if (!mine()) {
+                if (!lost) {
+                    late(stopped.failed ? stopped.failed(words)
+                                        : "The action you stopped waiting for didn't go through: " + words, true)
+                    return
+                }
+                late(stopped.lost ? stopped.lost()
+                                  : "The connection was lost before the action you stopped waiting for answered: "
+                                    + "it may have gone through.", true)
+                if (stopped.readBack)
+                    _queueReadBack(n, sentTo, stopped, late, topic)
+                return
+            }
+            _out = 0
             _busy = false
             _waiting = false
-            const e = error || {}
-            const words = (h.words && h.words[e.code]) || (e.code === "core.unreachable" ? unreachableText
-                          : panel.shownText(e.message || e.code || "", 300))
+            _slow = false
             if (!here()) {
                 const said = panel.shownText(n.asset_id, 100) + ": " + (h.late ? h.late(words) : words)
                 if (held)
@@ -172,6 +275,8 @@ Column {
                 say(words, true)
             }
             _giveBack()
+            if (lost && stopped.readBack)
+                _queueReadBack(n, sentTo, stopped, late, topic)
         }
         if (name.indexOf("app/") === 0) {
             CoreCall.appCall(panel.core, name, params, {
@@ -184,9 +289,16 @@ Column {
         } else {
             CoreCall.call(panel.core, name, params, {
                 owner: area,
+                slowAfterMs: h.long ? area.slowWaitMs : undefined,
+                slow: h.long ? () => {
+                    if (mine())
+                        _slow = true
+                } : undefined,
                 ok: result => ok(result ? result.structured : null),
                 error: failed,
                 pending: p => {
+                    if (!mine())
+                        return
                     _waiting = true
                     if (here())
                         say("Waiting for your confirmation.", false)
@@ -196,6 +308,111 @@ Column {
             })
         }
         return true
+    }
+
+    // Lets go of the call out (see the header): `busy` goes and its asset, while held, is read
+    // again. Not while the call waits for its confirmation. False when there was nothing to let go
+    // of.
+    function stopWaiting() {
+        if (!_busy || _waiting)
+            return false
+        _out = 0
+        _busy = false
+        _slow = false
+        _forget()
+        if (held && panel.keyOf(panel.assetRef) === _outKey)
+            panel.detail.reload()
+        return true
+    }
+
+    function _workspaceId() {
+        const ws = panel.core ? panel.core.workspace : null
+        return ws && ws.id !== undefined && ws.id !== null ? String(ws.id) : ""
+    }
+
+    // A lost connection's read-back (see the header): queued, its asset's topic followed when
+    // `stopped.settles` is given, and read once the core is ready.
+    function _queueReadBack(n, sentTo, stopped, late, topic) {
+        const r = {n: n, sent: sentTo, decide: stopped.readBack, settles: stopped.settles || null, late: late,
+                   topic: topic, sub: null, out: false, again: false, said: ""}
+        if (r.settles)
+            r.sub = CoreCall.subscribe(panel.core, topic, area, (kind, seq, data) => {
+                const settled = kind === "event" ? r.settles(data) : kind === "snapshot"
+                if (settled && typeof settled === "object")
+                    area._settle(r, settled)
+                else if (settled)
+                    area._readOne(r)
+            })
+        _readBacks = _readBacks.concat([r])
+        _readBack()
+    }
+
+    // The read-back is settled, or can't be: it is let go of, and its topic with it.
+    function _dropReadBack(r) {
+        if (r.sub)
+            r.sub.unsubscribe()
+        r.sub = null
+        _readBacks = _readBacks.filter(x => x !== r)
+    }
+
+    // An event said what came of `r` ({words, warning}): said, and the read-back ends.
+    function _settle(r, said) {
+        if (_readBacks.indexOf(r) < 0)
+            return
+        if (said.words !== r.said)
+            r.late(said.words, !!said.warning)
+        _dropReadBack(r)
+    }
+
+    // Reads the read-backs that wait (see the header), once the core is ready.
+    function _readBack() {
+        if (!panel.core || panel.core.connection !== "ready")
+            return
+        for (const r of _readBacks.slice())
+            _readOne(r)
+    }
+
+    // Reads `r`'s asset, one read at a time: one wanted meanwhile follows it.
+    function _readOne(r) {
+        if (_readBacks.indexOf(r) < 0 || !panel.core || panel.core.connection !== "ready")
+            return
+        // Another workspace can't be read for it: its line stays.
+        if (r.sent.workspace !== _workspaceId()) {
+            _dropReadBack(r)
+            return
+        }
+        if (r.out) {
+            r.again = true
+            return
+        }
+        r.out = true
+        r.again = false
+        CoreCall.call(panel.core, "asset.get", {project: r.n.project, asset_id: r.n.asset_id}, {
+            owner: area,
+            ok: result => {
+                r.out = false
+                if (_readBacks.indexOf(r) < 0)
+                    return
+                const now = String(panel.core.coreInstance || "")
+                const restarted = r.sent.instance !== "" && now !== "" && now !== r.sent.instance
+                const said = r.decide(result ? result.structured : null, restarted)
+                // Words said once: a read that comes to the same leaves the line as it is now.
+                if (said && said.words !== r.said) {
+                    r.said = said.words
+                    r.late(said.words, !!said.warning)
+                }
+                if (!said || !said.open)
+                    _dropReadBack(r)
+                else if (r.again)
+                    _readOne(r)
+            },
+            error: e => {
+                r.out = false
+                // A lost connection again: the next ready reads it.
+                if (!(e && e.code === "core.unreachable"))
+                    _dropReadBack(r)
+            }
+        })
     }
 
     function refresh() {
@@ -399,6 +616,15 @@ Column {
         function onGoneChanged() {
             if (area.panel.detail.gone)
                 area.say("", false)
+        }
+    }
+
+    Connections {
+        target: area.panel.core
+        ignoreUnknownSignals: true
+        function onConnectionChanged() {
+            if (area._readBacks.length > 0)
+                area._readBack()
         }
     }
 

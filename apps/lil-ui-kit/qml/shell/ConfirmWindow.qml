@@ -180,6 +180,7 @@ Window {
         text: !root.core ? ""
             : root.core.connection === "reconnecting" ? "Reconnecting… The buttons come back when the core is connected."
             : root.core.connection === "connecting" ? "Connecting to the core…"
+            : root.core.connection === "not_answering" ? "The core isn't answering. The buttons come back when it does."
             : "LILITH can't reach the core: nothing here can be answered until it can."
     }
 

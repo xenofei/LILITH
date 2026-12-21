@@ -102,9 +102,9 @@ use std::time::UNIX_EPOCH;
 use lil_platform::{Clock, IdSource};
 use lil_protocol::app::SetContextResult;
 use lil_protocol::{
-    CallerKind, CodeSpec, Detail, EffectClass, ErrorBody, Outcome, PendingConfirmation, SpanKind,
-    SpanStatus, ToolCallParams, ToolDescriptor, ToolOutput, WorkspaceInfo, args_hash, codes,
-    fits_response_result,
+    CallerKind, CodeSpec, Detail, EffectClass, ErrorBody, Outcome, PROBE_TOOL, PendingConfirmation,
+    SpanKind, SpanStatus, ToolCallParams, ToolDescriptor, ToolOutput, WorkspaceInfo, args_hash,
+    codes, fits_response_result,
 };
 use serde_json::{Value, json};
 use tokio::task::JoinError;
@@ -563,7 +563,9 @@ impl Inner {
     /// Diagnostics panel reads again on each `diagnostics` event, so recording its own refusal
     /// (`workspace.unsupported` for a session whose workspace is no longer the default) would feed
     /// itself and push every real error out of the ring. Any other outcome of it is recorded: a
-    /// failure of the handler or an arguments error is evidence like any tool's.
+    /// failure of the handler or an arguments error is evidence like any tool's. The same goes for
+    /// `caps.get` ([`PROBE_TOOL`]): the app sends it every 15 s while only long calls wait (plan
+    /// DF, PDF-R22), so its refusals would push real errors out the same way.
     fn record(&self, tool: &str, error: &ErrorBody) {
         let is_read = || {
             self.reg
@@ -572,7 +574,10 @@ impl Inner {
         };
         let refused_before_running =
             error.code.starts_with("workspace.") || error.code == codes::CORE_DRAINING.code;
-        if refused_before_running && tool.starts_with("diagnostics.") && is_read() {
+        if refused_before_running
+            && (tool.starts_with("diagnostics.") || tool == PROBE_TOOL)
+            && is_read()
+        {
             return;
         }
         self.sink_error(&error.code, tool, &error.message);

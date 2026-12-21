@@ -3,6 +3,10 @@
 // default workspace's cache. After a clear the app's thumbnails are forgotten (Thumbs.reset), so
 // every picture shown is asked for, and drawn, again. The cap is a suite.toml value with no setter
 // here, so the card says where it is edited and when the core reads it.
+//
+// A clear is a long call (PDF-R22): after `slowWaitMs` with no answer the card says "This is
+// taking longer than usual." (SlowWaitLine, PDF-R23), and "Stop waiting" drops the call (it goes
+// on in the core, harmlessly), gives "Clear" back and reads the size again.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -20,8 +24,14 @@ LCard {
     property bool clearing: false
     // Why the last clear failed, in words; "" when it didn't.
     property string clearProblem
+    // The clear has waited `slowWaitMs` (CoreCall.SLOW_WAIT_MS; a test sets less).
+    property bool slow: false
+    property int slowWaitMs: CoreCall.SLOW_WAIT_MS
 
     readonly property alias clearButton: clearButton
+    readonly property alias slowLine: slowLine
+
+    property var _clearCall: null
 
     // A size in the unit that reads: "500 B", "30 KiB", "144 MiB", "6.5 GiB".
     function sizeText(bytes) {
@@ -43,20 +53,38 @@ LCard {
 
     function clear() {
         clearing = true
+        slow = false
         clearProblem = ""
-        CoreCall.call(core, "diagnostics.clear_thumbs", {}, {
+        _clearCall = CoreCall.call(core, "diagnostics.clear_thumbs", {}, {
             owner: root,
+            slowAfterMs: root.slowWaitMs,
+            slow: () => root.slow = true,
             ok: r => {
-                root.clearing = false
+                root._ended()
                 root.read.result = r.structured
                 if (root.thumbs)
                     root.thumbs.reset()
             },
             error: e => {
-                root.clearing = false
+                root._ended()
                 root.clearProblem = "The thumbnail cache wasn't cleared: " + Words.errorText(root.core, e)
             }
         })
+    }
+
+    // "Stop waiting": the clear is dropped here and "Clear" comes back; the size is read again.
+    function stopWaiting() {
+        if (!_clearCall)
+            return
+        _clearCall.cancel()
+        _ended()
+        read.read()
+    }
+
+    function _ended() {
+        _clearCall = null
+        clearing = false
+        slow = false
     }
 
     readonly property ToolRead read: ToolRead {
@@ -90,6 +118,13 @@ LCard {
             Accessible.name: "Clear the thumbnail cache"
             enabled: !root.clearing
             onClicked: root.clear()
+        }
+        SlowWaitLine {
+            id: slowLine
+            objectName: "thumbsSlowLine"
+            shown: root.slow
+            buttonDescription: "Stops waiting for the clear. The core carries on with it; the size is read again."
+            onChosen: root.stopWaiting()
         }
     }
 }

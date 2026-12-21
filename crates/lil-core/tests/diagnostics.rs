@@ -762,7 +762,8 @@ impl NetworkGuard {
 /// PROTO-1: a session whose workspace is no longer the default has every call refused with
 /// `workspace.unsupported`. The Diagnostics panel's own `diagnostics.recent` read is one of
 /// them: recording it would publish a `diagnostics` event, which makes the panel read again,
-/// until the ring held nothing else. The same refusal of another tool is still recorded.
+/// until the ring held nothing else. So is the app's probe, `caps.get`, sent every 15 s while only
+/// long calls wait (PDF-R22). The same refusal of another tool is still recorded.
 #[test] // spec: ARCH-121, QA-083
 fn a_refused_diagnostics_read_leaves_the_ring_unchanged() {
     let env = TestEnv::new();
@@ -778,18 +779,20 @@ fn a_refused_diagnostics_read_leaves_the_ring_unchanged() {
         Some("default-1"),
     );
 
-    for _ in 0..3 {
-        let refused = stale.tool("diagnostics.recent", json!({}), None);
-        assert_eq!(
-            refused["error"]["code"], "workspace.unsupported",
-            "{refused}"
-        );
+    for tool in ["diagnostics.recent", "caps.get"] {
+        for _ in 0..3 {
+            let refused = stale.tool(tool, json!({}), None);
+            assert_eq!(
+                refused["error"]["code"], "workspace.unsupported",
+                "{tool}: {refused}"
+            );
+        }
     }
     let recent = watcher.tool_ok("diagnostics.recent", json!({}), None);
     assert_eq!(
         recent["errors"].as_array().unwrap().len(),
         0,
-        "a refused diagnostics read is not a recent error: {recent}"
+        "a refused diagnostics read or probe is not a recent error: {recent}"
     );
 
     // The refusal of any other tool is a recent error, so the check above can fail.

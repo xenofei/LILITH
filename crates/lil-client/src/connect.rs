@@ -54,9 +54,9 @@ use lil_platform::process::{
 use lil_protocol::codes::{CORE_DRAINING, PROTOCOL_INCOMPATIBLE, WORKSPACE_UNKNOWN};
 use lil_protocol::{
     ALL_TOPICS, CAPABILITIES, DrainResult, HelloParams, HelloResult, NO_WORKSPACE, Outcome,
-    ProveParams, RpcError, SubscribeParams, SubscribeResult, ToolCallParams, ToolDescriptor,
-    ToolOutput, ToolsListResult, UnsubscribeParams, UnsubscribeResult, method, rpc_code,
-    schema_hash, takes_all_topics,
+    PingResult, ProveParams, RpcError, SubscribeParams, SubscribeResult, ToolCallParams,
+    ToolDescriptor, ToolOutput, ToolsListResult, UnsubscribeParams, UnsubscribeResult, method,
+    rpc_code, schema_hash, takes_all_topics,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -227,6 +227,18 @@ impl Client {
         }
         let result = self.conn.call(method, params).await?;
         decode(result, method)
+    }
+
+    /// `core/ping` (Appendix M "`core/ping`", PDF-R16): the cheap read of "Not answering",
+    /// which the core answers on the connection's own task. Send it only to a core that shares
+    /// `diagnostics.v1`; an older one answers -32601 ([`ClientError::Protocol`]).
+    pub async fn ping(&self) -> Result<(), ClientError> {
+        let result = self.conn.call(method::PING, json!({})).await?;
+        match decode::<PingResult>(result, method::PING)? {
+            Outcome::Ok(PingResult {}) => Ok(()),
+            Outcome::Error { error } => Err(ClientError::Refused(error)),
+            Outcome::PendingConfirmation(_) => Err(unexpected_pending(method::PING)),
+        }
     }
 
     /// The connection, for the session's own event sink.

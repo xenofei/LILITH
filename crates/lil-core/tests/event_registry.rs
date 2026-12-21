@@ -268,6 +268,7 @@ const EVER_DECLARED: &[(&str, &str)] = &[
     ("asset:*", "missing"),
     ("asset:*", "notes_changed"),
     ("asset:*", "restored"),
+    ("asset:*", "restore_failed"),
     ("asset:*", "deprecated"),
     ("asset:*", "mark"),
     ("asset:*", "moved"),

@@ -10,6 +10,8 @@
 //       pending: pending => ...,  // {confirmation_id, retry_token, expires_at, covers}
 //       autoRetry: true,          // the default
 //       raw: true,                // optional: `ok` gets the JSON text as it came, unparsed
+//       slow: () => ...,          // optional: once, if no outcome came in `slowAfterMs`
+//       slowAfterMs: 15000,       // optional: SLOW_WAIT_MS, the default (a test's surface sets less)
 //   })
 //   call.cancel()                 // drops the callbacks (and Core's request); false once settled
 //
@@ -59,7 +61,16 @@
 // each subscription unsubscribes exactly once, when it is ended or its owner is destroyed, so a
 // panel can't take away another's subscription, nor keep one after it is gone.
 //
+// A long call (PDF-R22) that has had no outcome for SLOW_WAIT_MS gets `slow`, once (PDF-R23): its
+// surface then shows SlowWaitLine ("This is taking longer than usual.") and a way out. The timer
+// is a child of the call's OwnerWatch, so it goes with the owner, and it stops at the outcome, at
+// a pending confirmation (the wait is then the user's) and at `cancel()`.
+//
 // Core is anything with Core's API: the singleton, or the tests' FakeCore.
+
+// How long a long call waits before its surface says so (PDF-R23; Appendix M, Values: "slow-call
+// wait: 15 s"). The one home of the value: QML reads it as CoreCall.SLOW_WAIT_MS.
+const SLOW_WAIT_MS = 15000
 
 let watchComponent = null
 
@@ -232,6 +243,8 @@ function track(core, id, h, endsAtPending, watcher) {
         }
         if (watcher) {
             watcher.gone = null
+            watcher.slow = null
+            watcher.slowTimer.stop()
             watcher.destroy()
             watcher = null
         }
@@ -261,6 +274,9 @@ function track(core, id, h, endsAtPending, watcher) {
         } else {
             waiting = true
         }
+        // The wait is now the user's, not the core's.
+        if (watcher)
+            watcher.slowTimer.stop()
         if (h.pending)
             h.pending(pending)
     }
@@ -286,6 +302,14 @@ function track(core, id, h, endsAtPending, watcher) {
     core.callFailed.connect(owner, onFailed)
     core.callPendingConfirmation.connect(owner, onPending)
     watcher.gone = onOwnerGone
+    if (h.slow) {
+        watcher.slow = () => {
+            if (open && !waiting)
+                h.slow()
+        }
+        watcher.slowTimer.interval = h.slowAfterMs === undefined ? SLOW_WAIT_MS : h.slowAfterMs
+        watcher.slowTimer.start()
+    }
     return {
         id: id,
         cancel: function () {

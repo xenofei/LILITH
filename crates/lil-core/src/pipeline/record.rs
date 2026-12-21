@@ -136,12 +136,22 @@ impl std::fmt::Debug for RecordPlan {
 /// second `set` replaces the first. A tool may also leave work for after a successful Record
 /// stage ([`RecordSlot::after`]): the tool path's Record stage (`tools::record_stage`'s
 /// `WorkspaceRecord`) starts it once [`apply_record`] returned `Ok`, in its own task, and drops
-/// it otherwise. A job's Record step (`jobs::runner`) never takes it.
+/// it otherwise. And work for a Record stage that fails ([`RecordSlot::on_failed`]), which the
+/// same stage runs with the error's code when [`apply_record`] fails, and drops otherwise. A
+/// job's Record step (`jobs::runner`) never takes either.
 #[derive(Default)]
-pub struct RecordSlot(Mutex<Option<RecordPlan>>, Mutex<Option<AfterRecord>>);
+pub struct RecordSlot(
+    Mutex<Option<RecordPlan>>,
+    Mutex<Option<AfterRecord>>,
+    Mutex<Option<OnRecordFailed>>,
+);
 
 /// Work a tool leaves for after its Record stage (the pick log's sign-off lines, CORE-176).
 pub type AfterRecord = futures_util::future::BoxFuture<'static, ()>;
+
+/// Work a tool leaves for a Record stage that fails, given the error's code (a restore's
+/// `restore_failed` event, CORE-177).
+pub type OnRecordFailed = Box<dyn FnOnce(&str) + Send>;
 
 impl std::fmt::Debug for RecordSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -177,6 +187,17 @@ impl RecordSlot {
     /// The work left for after the Record stage, if any.
     pub fn take_after(&self) -> Option<AfterRecord> {
         self.1.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// Leaves `work` for a Record stage that fails (a second call replaces the first): only
+    /// the tool path's `WorkspaceRecord` (`tools::record_stage`) runs it, with the error's code.
+    pub fn on_failed(&self, work: OnRecordFailed) {
+        *self.2.lock().unwrap_or_else(PoisonError::into_inner) = Some(work);
+    }
+
+    /// The work left for a Record stage that fails, if any.
+    pub fn take_on_failed(&self) -> Option<OnRecordFailed> {
+        self.2.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 }
 

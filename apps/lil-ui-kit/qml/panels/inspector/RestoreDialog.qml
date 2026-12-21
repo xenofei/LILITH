@@ -7,7 +7,9 @@
 // write it is off, and the panel's reason (`writeBlock`) is its accessible description and the
 // dialog's line. A refusal's words, or why a restore wasn't sent, go in `error` and it stays open;
 // the tab closes it on success. Escape and "Cancel" close it, and the keyboard goes back to the item that
-// had it when it opened.
+// had it when it opened. Once the call out has waited long (`slow`, CoreCall.SLOW_WAIT_MS) it says
+// "This is taking longer than usual." with "Stop waiting" (SlowWaitLine, PDF-R23), which closes
+// it; the tab lets go of the wait when it closes with a restore out.
 //
 // `openFor(parentItem, version)` opens it, put in `parentItem` (the window's content item) and
 // centred there; `approved` and `nextVersions` are bound by the tab, so the preview follows a
@@ -30,6 +32,8 @@ T.Popup {
     property var nextVersions: null
     property string bump: "minor"
     property bool busy: false
+    // The call out has waited long (PDF-R23).
+    property bool slow: false
     // The panel can write, and why not in words.
     property bool canWrite: true
     property string writeBlock
@@ -44,6 +48,7 @@ T.Popup {
     readonly property alias errorItem: errorLine
     readonly property alias restoreButton: restore
     readonly property alias cancelButton: cancel
+    readonly property alias slowLine: slowLine
 
     signal restoreRequested(string version, string bump)
 
@@ -185,6 +190,15 @@ T.Popup {
                 elide: Text.ElideRight
                 Accessible.role: Accessible.StaticText
                 Accessible.name: text
+            }
+
+            SlowWaitLine {
+                id: slowLine
+                objectName: "restoreSlowLine"
+                shown: dialog.busy && dialog.slow
+                buttonDescription: "Closes this dialog and stops waiting, so the Inspector's other actions come back. "
+                                   + "The core carries on with the restore, and the Inspector says what it came to."
+                onChosen: dialog.close()
             }
 
             Row {

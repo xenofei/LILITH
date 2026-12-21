@@ -21,6 +21,11 @@
 // Under the title, the item's file name (`itemName`): plain, one line, elided in the middle, whole
 // in its tooltip and its accessible description.
 //
+// While `busy`, the caller may set `slow` once its call has waited CoreCall.SLOW_WAIT_MS (PDF-R23):
+// the dialog then shows "This is taking longer than usual." and "Hide" (SlowWaitLine), which
+// closes it as Cancel does; the call goes on and the caller says its outcome where it says
+// outcomes. `slow` clears with `busy` and at each open.
+//
 // Keep is the default (Return in a field), Cancel and Escape close it. Keep is off while `busy`,
 // while a field is wrong, with no project, and while the core isn't ready (requiresCore). The
 // refusal is the core's text as given (the caller passes it through Core.shownText), plain,
@@ -50,6 +55,8 @@ T.Popup {
     property string itemName
     // A call is out: Keep waits for it.
     property bool busy: false
+    // The call out has waited long (PDF-R23): the dialog says so, with "Hide".
+    property bool slow: false
     // The core's refusal, shown under the fields, or "".
     property string errorText
 
@@ -63,6 +70,7 @@ T.Popup {
     readonly property alias keepButton: keepButton
     readonly property alias cancelButton: cancelButton
     readonly property alias errorLine: errorLine
+    readonly property alias slowLine: slowLine
     readonly property alias errorTip: errorTip
     readonly property alias itemTip: itemTip
 
@@ -168,6 +176,11 @@ T.Popup {
         color: Theme.surface
         border.color: Theme.surfaceRaised
         radius: Theme.radius
+    }
+
+    onBusyChanged: {
+        if (!busy)
+            slow = false
     }
 
     onAboutToShow: {
@@ -360,6 +373,15 @@ T.Popup {
             font.pixelSize: Theme.fontSize - 1
             Accessible.role: Accessible.StaticText
             Accessible.name: text
+        }
+
+        SlowWaitLine {
+            id: slowLine
+            objectName: "saveSlowLine"
+            kind: "hide"
+            shown: root.busy && root.slow
+            buttonDescription: "Closes this dialog. The keep goes on, and the Asset browser says how it went."
+            onChosen: root.close()
         }
 
         // The core's refusal: wrapped, at most three lines, whole in the tooltip.

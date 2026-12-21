@@ -4303,7 +4303,58 @@ async fn restored_goes_out_after_the_version_is_recorded() {
     fx.shutdown().await;
 }
 
-/// A restore whose Record stage fails publishes no `restored`.
+/// The data of the first event of kind `kind` that reaches `rx` within `wait`, with the kinds
+/// before it.
+async fn first_of(
+    rx: &mut tokio::sync::mpsc::Receiver<String>,
+    kind: &str,
+    wait: std::time::Duration,
+) -> (Option<Value>, Vec<String>) {
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut kinds = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        while let Ok(line) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            let data = v["params"]["data"].clone();
+            let k = data["kind"].as_str().unwrap_or_default().to_string();
+            if k == kind {
+                return (Some(data), kinds);
+            }
+            kinds.push(k);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    (None, kinds)
+}
+
+/// T30-restore-failed: a restore that fails once its asset is found says so on the asset's
+/// topic, with the version asked for and the error's code only, so an app that lost the call's
+/// answer learns it. One that succeeds publishes none.
+#[tokio::test] // spec: CORE-177
+async fn a_failed_restore_publishes_restore_failed() {
+    let fx = Fx::new();
+    kite_versions(&fx).await;
+    let mut rx = kite_events(&fx).await;
+    let e = fx.err("asset.restore_version", restore_args("9.9.9")).await;
+    assert_eq!(e.code, "asset.unknown", "{e:?}");
+    let (data, kinds) =
+        first_of(&mut rx, "restore_failed", std::time::Duration::from_secs(5)).await;
+    assert_eq!(
+        data,
+        Some(
+            json!({"kind": "restore_failed", "version": "9.9.9", "error": {"code": "asset.unknown"}})
+        ),
+        "{kinds:?}"
+    );
+    fx.ok("asset.restore_version", restore_args("1.0.0")).await;
+    let kinds = kinds_until(&mut rx, "restored", std::time::Duration::from_secs(30)).await;
+    assert!(kinds.iter().any(|k| k == "restored"), "{kinds:?}");
+    assert!(!kinds.iter().any(|k| k == "restore_failed"), "{kinds:?}");
+    fx.shutdown().await;
+}
+
+/// A restore whose Record stage fails publishes no `restored`, and `restore_failed` with the
+/// Record stage's code (T30-restore-failed).
 #[tokio::test] // spec: CORE-177
 async fn a_restore_whose_record_fails_publishes_no_restored() {
     let fp = lil_core::store::FailPoints::none();
@@ -4329,6 +4380,15 @@ async fn a_restore_whose_record_fails_publishes_no_restored() {
     );
     let e = fx.err("asset.restore_version", restore_args("1.0.0")).await;
     assert_eq!(e.code, "store.hash_conflict", "{e:?}");
+    let (data, kinds) =
+        first_of(&mut rx, "restore_failed", std::time::Duration::from_secs(5)).await;
+    assert_eq!(
+        data,
+        Some(
+            json!({"kind": "restore_failed", "version": "1.0.0", "error": {"code": "store.hash_conflict"}})
+        ),
+        "{kinds:?}"
+    );
     let kinds = kinds_until(&mut rx, "restored", std::time::Duration::from_secs(2)).await;
     assert!(!kinds.iter().any(|k| k == "restored"), "{kinds:?}");
     fx.shutdown().await;

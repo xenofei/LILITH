@@ -211,6 +211,8 @@ pub fn schema_hash() -> String {
             // Protocol 1.5 (`EventParams` gained `v` and `span` above).
             schemars::schema_for!(crate::app::DiagnosticsReportParams),
             schemars::schema_for!(crate::app::DiagnosticsReportResult),
+            schemars::schema_for!(PingParams),
+            schemars::schema_for!(PingResult),
         ];
         let all = serde_json::Value::Array(
             schemas
@@ -384,6 +386,22 @@ pub struct DrainParams {}
 pub struct DrainResult {
     pub draining: bool,
 }
+
+/// `core/ping` params: none (plan DF, PDF-R16; Appendix M "`core/ping`"). Unknown fields are
+/// refused (-32602).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PingParams {}
+
+/// `core/ping` result: `{"status":"ok"}` inside the `Outcome`. The connection's own task answers
+/// it, without the dispatcher: the app's cheap read of "Not answering" (APP-034).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct PingResult {}
+
+/// The cheap read an app sends through the core's dispatcher while only long calls wait (plan
+/// DF, PDF-R22), on a core that shares `caps.v1`. The core keeps its refusals before it ran out of
+/// the recent errors; `lil_qt` sends it. One name for both.
+pub const PROBE_TOOL: &str = "caps.get";
 
 /// The frozen refusal for a major mismatch: `protocol.incompatible` with
 /// `data: {"core_protocol": "M.m"}`.
@@ -736,8 +754,10 @@ mod tests {
         // (Appendix D, Appendix M "App reports"), `5d2dc9eed5c0162e` before. Also within 1.5,
         // before its release: an app's report names its operation (`AppReport.op`) and an app
         // passes its background codes, settled or not (`AppPass`; Appendix C's
-        // `app/diagnostics.report` row, Appendix M "App reports"), `6629dc72b789d3ab` before.
-        assert_eq!(h, "ac4016782e93ee62");
+        // `app/diagnostics.report` row, Appendix M "App reports"), `6629dc72b789d3ab` before. Also
+        // within 1.5, before its release: `core/ping`'s `PingParams` and `PingResult` (Appendix
+        // M "`core/ping`", PDF-R16), `ac4016782e93ee62` before.
+        assert_eq!(h, "2fee692dfb97fe2e");
     }
 
     #[test] // spec: ARCH-029
