@@ -13,10 +13,14 @@
 //! outside one) for the guard, and leave it when restic exits.
 //!
 //! restic's `--json` lines on stdout become [`Message`]s (`status`, `summary`, `error`); its exit
-//! code becomes an [`Outcome`]. [`Outcome::Failed`]'s message is restic's last JSON error (an
-//! `error` line, or the `exit_error` it writes to stderr) with every path replaced by `<path>`
-//! ([`without_paths`]). The log names only the subcommand, its exit code and how long it took:
-//! never an argument, a path or a message.
+//! code becomes an [`Outcome`]. A failure ([`Outcome::Failed`]) is told by how it ended
+//! ([`End`], from its exit code or a stable error form of the pinned restic), which has its
+//! own plain line ([`super::run::end_line`]); restic's own text, its last JSON error (an `error`
+//! line, or the `exit_error` it writes to stderr), is only its [`Failure::details`], shown
+//! collapsed under that line: every path replaced by `<path>` ([`without_paths`]), the PC's
+//! and the Windows user's names and the lock holder taken out, and capped ([`details`]). The
+//! log names only the subcommand, its exit code and how long it took: never an argument, a path
+//! or a message.
 
 use std::ffi::{OsStr, OsString};
 use std::ops::ControlFlow;
@@ -35,10 +39,6 @@ pub const RUN_LIMIT: Duration = Duration::from_secs(7 * 24 * 3600);
 /// `backup/reconnectable`'s and `backup/reconnect`'s password checks (Appendix L).
 pub const PROBE_LIMIT: Duration = Duration::from_secs(120);
 
-/// How a call that ran past its limit ([`RUN_LIMIT`], [`PROBE_LIMIT`]) and was killed ended
-/// (Appendix L).
-pub const TIMED_OUT: &str = "restic ran past its time limit, so it was stopped.";
-
 /// The variables restic would read instead of the flags: never passed on from the core's own
 /// environment.
 const REMOVED_VARS: &[&str] = &[
@@ -51,8 +51,16 @@ const REMOVED_VARS: &[&str] = &[
     "RESTIC_KEY_HINT",
 ];
 
-/// The stand-in for a path in [`Outcome::Failed`]'s message.
+/// The stand-in for a path in a [`Failure`]'s details.
 pub const PATH_MARK: &str = "<path>";
+
+/// The stand-ins for the PC's name and the Windows user's in a [`Failure`]'s details.
+pub const PC_MARK: &str = "<pc>";
+pub const USER_MARK: &str = "<user>";
+
+/// The most characters of restic's text a [`Failure`]'s details keep; past it, they end in
+/// `…`.
+pub const DETAILS_MAX: usize = 1000;
 
 /// Where a repository is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,8 +125,197 @@ pub enum Outcome {
     WrongPassword,
     /// Stopped by its cancellation ([`Restic::cancelled_by`]) at a line it printed, and killed.
     Cancelled,
-    /// Any other end (`backup.tool`): restic's last JSON error, with no path in it.
-    Failed { message: String },
+    /// Any other end (`backup.tool`).
+    Failed(Failure),
+}
+
+/// A restic call that failed (`backup.tool`): how it ended, and what restic said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub end: End,
+    /// restic's own text, path-free and scrubbed ([`details`]), or LILITH's own about a start
+    /// that failed; empty when there is none. Only ever the error's `detail`, never its line.
+    pub details: String,
+}
+
+impl Failure {
+    pub fn new(end: End, details: impl Into<String>) -> Failure {
+        Failure {
+            end,
+            details: details.into(),
+        }
+    }
+
+    /// `outcome` where it can only be a failure: a call that can't be partial ended with exit
+    /// code 3, one that wasn't unlocked found a lock, or one was cancelled that nothing here
+    /// cancels. `None` for ok, and for the outcomes with their own codes (exit codes 10, 12).
+    pub fn of(outcome: Outcome) -> Option<Failure> {
+        match outcome {
+            Outcome::Ok | Outcome::NoRepo | Outcome::WrongPassword => None,
+            Outcome::Failed(failure) => Some(failure),
+            Outcome::Locked => Some(Failure::new(End::Locked, "")),
+            Outcome::Cancelled => Some(Failure::new(End::Interrupted, "")),
+            Outcome::Partial(_) => Some(Failure::new(
+                End::Other,
+                "restic ended with code 3: some files couldn't be read.",
+            )),
+        }
+    }
+}
+
+/// How a failed restic call ended, as LILITH tells it (Appendix L "restic's exit codes"): each
+/// has its own plain line ([`super::run::end_line`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// Exit code 1, told by none of the forms below: a fatal error.
+    Fatal,
+    /// Exit code 130, or a cancel nothing here asked for.
+    Interrupted,
+    /// Still locked after the one unlock (OPS-081), or locked where nothing unlocks.
+    Locked,
+    /// Killed for running past its limit ([`RUN_LIMIT`], [`PROBE_LIMIT`]).
+    TimedOut,
+    /// A disk ran out of space.
+    DiskFull,
+    /// Windows denied access, or the drive is write-protected.
+    Denied,
+    /// `check` found damaged data.
+    Damaged,
+    /// The repository couldn't be opened.
+    CantOpen,
+    /// restic.exe failed its pin check (OPS-049), so it never ran: its words.
+    Exe(&'static str),
+    /// LILITH couldn't start it: its password command can't be given, its cache folder can't
+    /// be made, or Windows didn't start it.
+    NotStarted,
+    /// LILITH lost the call: the thread that waited for it stopped.
+    Unexpected,
+    /// Anything else.
+    Other,
+}
+
+/// How a call that exited with `code`, saying `text`, ended. The forms are those of restic
+/// 0.20.0, the pinned version (`tools/pins/restic.toml`): check them again when the pin moves.
+/// Windows' own error texts are as Go's `syscall.Errno` gives them on an English Windows.
+fn end_of(code: i32, text: &str) -> End {
+    let text = text.to_ascii_lowercase();
+    let says = |forms: &[&str]| forms.iter().any(|f| text.contains(f));
+    // ERROR_DISK_FULL (112) "There is not enough space on the disk.", ERROR_HANDLE_DISK_FULL
+    // (39) "The disk is full.", and Go's ENOSPC text, "no space left on device", which
+    // restic's own backends use.
+    if says(&[
+        "not enough space on the disk",
+        "the disk is full",
+        "no space left on device",
+    ]) {
+        return End::DiskFull;
+    }
+    // ERROR_ACCESS_DENIED (5) "Access is denied.", ERROR_WRITE_PROTECT (19) "The media is
+    // write protected.", and Go's `os.ErrPermission` text, "permission denied".
+    if says(&[
+        "access is denied",
+        "media is write protected",
+        "permission denied",
+    ]) {
+        return End::Denied;
+    }
+    // `check`'s last word when it found damage: "Fatal: repository contains errors".
+    if says(&["repository contains errors"]) {
+        return End::Damaged;
+    }
+    // Opening the repository: "Fatal: unable to open repository at <repo>: <why>" and "Fatal:
+    // unable to open config file: <why>" (a config that doesn't exist is exit code 10).
+    if says(&["unable to open repository at", "unable to open config file"]) {
+        return End::CantOpen;
+    }
+    match code {
+        1 => End::Fatal,
+        130 => End::Interrupted,
+        _ => End::Other,
+    }
+}
+
+/// `text` (path-free already, [`without_paths`]) as a [`Failure`]'s details: the lock holder
+/// out of restic's lock errors, `names` (the PC's and the Windows user's, [`own_names`]) as
+/// [`PC_MARK`] and [`USER_MARK`] in any letter case, no control character but line ends (it is
+/// printed to a terminal), and at most [`DETAILS_MAX`] characters.
+///
+/// restic 0.20.0's lock error is "repository is already locked [exclusively ]by PID <n> on
+/// <host> by <user> (UID <n>, GID <n>)", then "lock was created at <time> (<age> ago)" and
+/// "storage ID <id>": the line is cut at " by PID", and the other two are left out.
+pub fn details(text: &str, names: &Names) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("lock was created at") || trimmed.starts_with("storage ID") {
+            continue;
+        }
+        kept.push(line.find(" by PID").map_or(line, |at| &line[..at]));
+    }
+    let mut out: String = kept
+        .join("\n")
+        .chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect();
+    let mut marks: Vec<(&str, &str)> = names
+        .pc
+        .iter()
+        .map(|n| (n.as_str(), PC_MARK))
+        .chain(names.user.iter().map(|n| (n.as_str(), USER_MARK)))
+        .filter(|(n, _)| n.chars().count() >= 2)
+        .collect();
+    // The longer first, so a DNS host name goes whole before its NetBIOS part.
+    marks.sort_by_key(|(n, _)| std::cmp::Reverse(n.len()));
+    for (name, mark) in marks {
+        out = replace_any_case(&out, name, mark);
+    }
+    if out.chars().count() > DETAILS_MAX {
+        out = out.chars().take(DETAILS_MAX).collect::<String>() + "…";
+    }
+    out
+}
+
+/// `text` with each `name`, in any ASCII letter case, made `mark`: a whole name only, not
+/// one inside a longer word (a user named "al" leaves "Fatal" whole).
+fn replace_any_case(text: &str, name: &str, mark: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let want = name.to_ascii_lowercase();
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let mut out = String::with_capacity(text.len());
+    let (mut i, mut from) = (0, 0);
+    while let Some(at) = lower[from..].find(&want) {
+        let (start, end) = (from + at, from + at + want.len());
+        if word(text[..start].chars().next_back()) || word(text[end..].chars().next()) {
+            from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        out.push_str(&text[i..start]);
+        out.push_str(mark);
+        (i, from) = (end, end);
+    }
+    out.push_str(&text[i..]);
+    out
+}
+
+/// The names a [`Failure`]'s details leave out ([`details`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Names {
+    /// The PC's: its NetBIOS name (`COMPUTERNAME`) and DNS host name, which restic writes.
+    pub pc: Vec<String>,
+    /// The Windows user's (`USERNAME`).
+    pub user: Vec<String>,
+}
+
+/// This PC's [`Names`].
+pub fn own_names() -> Names {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    Names {
+        pc: var("COMPUTERNAME")
+            .into_iter()
+            .chain(lil_platform::env::dns_host_name())
+            .collect(),
+        user: var("USERNAME").into_iter().collect(),
+    }
 }
 
 /// One of restic's `--json` messages the suite reads.
@@ -448,7 +645,7 @@ impl Restic {
 
     /// [`Restic::run`] under OPS-081: on a stale lock (exit code 11) `restic unlock`, never with
     /// `--remove-all`, then one retry of the call; a second 11 is [`Outcome::Failed`]
-    /// (`backup.tool`).
+    /// (`backup.tool`) as [`End::Locked`].
     pub fn run_unlocking<A: AsRef<OsStr>>(
         &self,
         args: &[A],
@@ -481,11 +678,7 @@ impl Restic {
             "restic met a stale lock; unlocked it, and the call runs once more"
         );
         match attempt() {
-            Outcome::Locked => Outcome::Failed {
-                message: "The backup repository is still locked after restic unlock: another \
-                          backup tool may be using it."
-                    .to_string(),
-            },
+            Outcome::Locked => Outcome::Failed(Failure::new(End::Locked, "")),
             other => other,
         }
     }
@@ -547,8 +740,12 @@ impl Restic {
             .chain(std::iter::once(self.cache_dir.as_path()))
             .chain(args.iter().map(Path::new).filter(|p| p.is_absolute()))
             .collect();
-        let failed = |message: String| Outcome::Failed {
-            message: without_paths(&message, &known),
+        let names = own_names();
+        let failed = |end: End, text: String| {
+            Outcome::Failed(Failure::new(
+                end,
+                details(&without_paths(&text, &known), &names),
+            ))
         };
         // A restic.exe that is missing, reached through a link, isn't the pinned one or can't
         // be read is never run (OPS-049); the checked file is held against writes until
@@ -567,16 +764,20 @@ impl Restic {
                     why,
                     "restic.exe failed its pin check; it isn't run"
                 );
-                return Outcome::Failed {
-                    message: format!("{words}."),
-                };
+                return Outcome::Failed(Failure::new(End::Exe(words), ""));
             }
         };
         let Some(command_line) = self.command_line(&args) else {
-            return failed("The backup tool's password command can't be given to it.".into());
+            return failed(
+                End::NotStarted,
+                "Its password command can't be given to it.".into(),
+            );
         };
         if let Err(e) = crate::store::fsops::ensure_dir(&self.cache_dir) {
-            return failed(format!("The backup tool's cache folder can't be made: {e}"));
+            return failed(
+                End::NotStarted,
+                format!("Its cache folder can't be made: {e}"),
+            );
         }
         let env: Vec<(OsString, OsString)> = self
             .extra_env
@@ -639,7 +840,7 @@ impl Restic {
             Ok(streamed) => streamed,
             Err(e) => {
                 tracing::warn!(subcommand, ms, error_kind = ?e.kind(), "restic could not start");
-                return failed(format!("The backup tool could not start: {}", e.kind()));
+                return failed(End::NotStarted, format!("It could not start: {}", e.kind()));
             }
         };
         tracing::info!(subcommand, code = ?streamed.code, ms, "restic ran");
@@ -653,9 +854,12 @@ impl Restic {
             Some(10) => Outcome::NoRepo,
             Some(11) => Outcome::Locked,
             Some(12) => Outcome::WrongPassword,
-            Some(code) => failed(last.unwrap_or_else(|| format!("restic ended with code {code}."))),
+            Some(code) => {
+                let text = last.unwrap_or_else(|| format!("restic ended with code {code}."));
+                failed(end_of(code, &text), text)
+            }
             // Killed for running past its limit: the callback's stop was handled above.
-            None => failed(TIMED_OUT.to_string()),
+            None => failed(End::TimedOut, String::new()),
         }
     }
 }
@@ -764,15 +968,11 @@ mod tests {
         assert_eq!(run("wrong"), Outcome::WrongPassword);
         assert_eq!(
             run("fatal"),
-            Outcome::Failed {
-                message: "Fatal: it broke".into()
-            }
+            Outcome::Failed(Failure::new(End::Fatal, "Fatal: it broke"))
         );
         assert_eq!(
             run("unknown"),
-            Outcome::Failed {
-                message: "restic ended with code 99.".into()
-            }
+            Outcome::Failed(Failure::new(End::Other, "restic ended with code 99."))
         );
         // The global flags come first, then the call's own arguments.
         let calls = stand_in.calls();
@@ -825,10 +1025,7 @@ mod tests {
         );
         assert_eq!(
             restic.run(&["snapshots"], |_| {}),
-            Outcome::Failed {
-                message: "restic.exe doesn't match its pin, so it won't be run; reinstall LILITH."
-                    .to_string()
-            }
+            Outcome::Failed(Failure::new(End::Exe(crate::backup::pin::MISMATCH), ""))
         );
         assert!(s.calls().is_empty(), "restic ran: {:?}", s.calls());
         let missing = Restic::new(
@@ -841,11 +1038,11 @@ mod tests {
             &s.op,
         );
         assert!(
-            matches!(missing.run(&["snapshots"], |_| {}), Outcome::Failed { message } if message.starts_with("restic.exe is missing;")),
+            matches!(missing.run(&["snapshots"], |_| {}), Outcome::Failed(Failure { end: End::Exe(words), .. }) if words.starts_with("restic.exe is missing;")),
         );
     }
 
-    /// A call that runs past its limit is killed and fails in [`TIMED_OUT`]'s words.
+    /// A call that runs past its limit is killed and fails as [`End::TimedOut`].
     #[test] // spec: OPS-049
     fn a_call_past_its_limit_is_stopped() {
         let stand_in = StandIn::new(json!([{
@@ -858,12 +1055,7 @@ mod tests {
             .restic(SecretEnv::none())
             .within(Duration::from_millis(500))
             .run(&["snapshots"], |_| {});
-        assert_eq!(
-            outcome,
-            Outcome::Failed {
-                message: TIMED_OUT.to_string()
-            }
-        );
+        assert_eq!(outcome, Outcome::Failed(Failure::new(End::TimedOut, "")));
     }
 
     #[test] // spec: OPS-049
@@ -930,8 +1122,8 @@ mod tests {
         assert!(!format!("{restic:?}").contains(key));
     }
 
-    /// `Failed.message` has no path in it, though restic's error named the repository and a
-    /// file.
+    /// A failure's details have no path in it, though restic's error named the repository and
+    /// a file.
     #[test] // spec: OPS-076
     fn a_failed_message_has_no_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -948,9 +1140,10 @@ mod tests {
         let mut restic = stand_in.restic(SecretEnv::none());
         restic.repo = RepoAddr::Folder(dir.path().join("repo"));
         match restic.run(&["check"], |_| {}) {
-            Outcome::Failed { message } => {
+            Outcome::Failed(Failure { end, details }) => {
+                assert_eq!(end, End::CantOpen);
                 assert_eq!(
-                    message,
+                    details,
                     "Fatal: unable to open config file: Stat: CreateFile <path>: denied; also <path>: gone"
                 );
             }
@@ -1152,7 +1345,97 @@ mod tests {
         assert_eq!(last_stderr_error("Fatal: not json"), None);
     }
 
-    /// `Failed.message` has no path in it: neither the call's own (the repository, the cache,
+    /// C-R132: each end restic 0.20.0 tells by its exit code or a stable error form gets its
+    /// own [`End`], and anything else is [`End::Other`].
+    #[test] // spec: OPS-076
+    fn each_recognised_end_is_told() {
+        for (code, text, end) in [
+            (1, "Fatal: it broke", End::Fatal),
+            (130, "", End::Interrupted),
+            (
+                1,
+                "Fatal: unable to save snapshot: write <path>: There is not enough space on the disk.",
+                End::DiskFull,
+            ),
+            (1, "write <path>: The disk is full.", End::DiskFull),
+            (1, "sftp: no space left on device", End::DiskFull),
+            (1, "open <path>: Access is denied.", End::Denied),
+            (
+                1,
+                "mkdir <path>: The media is write protected.",
+                End::Denied,
+            ),
+            (1, "open <path>: permission denied", End::Denied),
+            (1, "Fatal: repository contains errors", End::Damaged),
+            (
+                1,
+                "Fatal: unable to open repository at <path>: it is gone",
+                End::CantOpen,
+            ),
+            (
+                1,
+                "Fatal: unable to open config file: Stat: <path>: Access is denied.",
+                End::Denied,
+            ),
+            (
+                1,
+                "Fatal: unable to open config file: it broke",
+                End::CantOpen,
+            ),
+            (2, "panic: runtime error", End::Other),
+            (99, "restic ended with code 99.", End::Other),
+        ] {
+            assert_eq!(end_of(code, text), end, "{code} {text}");
+        }
+    }
+
+    /// C-R132: a failure's details leave out the PC's and the Windows user's names, in any
+    /// letter case, and the lock holder of restic's lock error, and are capped.
+    #[test] // spec: OPS-076
+    fn details_leave_out_the_pc_the_user_and_the_lock_holder() {
+        let names = Names {
+            pc: vec!["DESKTOP-AB12".into(), "desktop-ab12.home.example".into()],
+            user: vec!["someone".into()],
+        };
+        assert_eq!(
+            details(
+                "open \\\\desktop-ab12.home.example\\share failed on DESKTOP-ab12 for SomeOne",
+                &names
+            ),
+            "open \\\\<pc>\\share failed on <pc> for <user>"
+        );
+        let locked = "unable to create lock in backend: repository is already locked \
+                      exclusively by PID 4242 on DESKTOP-AB12 by DESKTOP-AB12\\someone (UID 0, \
+                      GID 0)\nlock was created at 2026-12-20 10:00:00 (5m0s ago)\nstorage ID \
+                      0a1b2c3d";
+        assert_eq!(
+            details(locked, &names),
+            "unable to create lock in backend: repository is already locked exclusively"
+        );
+        // A whole name only: one inside a longer word stays.
+        let short = Names {
+            pc: vec![],
+            user: vec!["al".into()],
+        };
+        assert_eq!(
+            details("Fatal: al's lock, AL-2", &short),
+            "Fatal: <user>'s lock, <user>-2"
+        );
+        let long = "x".repeat(DETAILS_MAX + 10);
+        let cut = details(&long, &names);
+        assert_eq!(cut.chars().count(), DETAILS_MAX + 1);
+        assert!(cut.ends_with('…'));
+        // This PC's own names are the ones left out.
+        let own = own_names();
+        if let Ok(pc) = std::env::var("COMPUTERNAME") {
+            assert!(own.pc.contains(&pc));
+        }
+        if let Ok(user) = std::env::var("USERNAME") {
+            assert!(own.user.contains(&user));
+        }
+    }
+
+    /// A failure's details have no path: neither the call's own (the repository, the cache,
     /// an argument, even a relative one restic printed whole) nor any other absolute path, in
     /// any of the forms restic writes them.
     #[test] // spec: OPS-076

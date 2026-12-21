@@ -12,7 +12,9 @@
 //! passes (Appendix L).
 //!
 //! **Paths** (Appendix L "Paths"): a partial run's `files_unread` is in the answer only when
-//! the caller may see paths (`ui:*` and `cli`).
+//! the caller may see paths (`ui:*` and `cli`), and so is a failed run's `detail`, restic's own
+//! text (Appendix L "restic's exit codes"), which no warning line ever holds: a line embeds a
+//! run's plain line ([`super::run::plain`]).
 //!
 //! A drive destination is never off-site: `pending_copies` 0, `monthly_cost` `null`,
 //! `protection` "this PC". No line here ever says there is no off-site copy.
@@ -21,7 +23,8 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::records::{KIND_DRIVE, Learned, Record, RunOutcome, Step};
-use super::run::{Phase, partial_message, tool_message};
+use super::restic::End;
+use super::run::{Phase, end_line, partial_message, plain};
 
 /// Seven days: a drive not seen, or no backup, for this long is a warning.
 pub const WARN_AFTER_SECS: i64 = 7 * 86_400;
@@ -71,6 +74,9 @@ pub struct LastRunStatus {
     pub outcome: RunOutcome,
     pub code: Option<String>,
     pub message: Option<String>,
+    /// restic's own text under the message, when it gave any: `ui:*` and `cli` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     pub failed_step: Option<Step>,
     pub partial_count: u64,
     /// The files restic couldn't read (at most 100), as token paths: `ui:*` and `cli` only.
@@ -182,12 +188,13 @@ fn failed_step(k: &Known) -> Option<Step> {
     k.learned.last_run.as_ref().and_then(|r| r.failed_step)
 }
 
-/// The newest run's message (its failed step's, when it has one).
+/// The newest run's message (its failed step's, when it has one), as its plain line.
 fn run_message(k: &Known) -> String {
     k.learned
         .last_run
         .as_ref()
-        .and_then(|r| r.message.clone())
+        .and_then(|r| r.message.as_deref())
+        .map(|m| plain(m).to_string())
         .unwrap_or_default()
 }
 
@@ -200,9 +207,10 @@ fn warning(known: &[Known], newest_ok: i64, now: i64) -> Option<String> {
             let message = k
                 .learned
                 .check_message
-                .clone()
+                .as_deref()
+                .map(|m| plain(m).to_string())
                 .or_else(|| (failed_step(k) == Some(Step::Check)).then(|| run_message(k)))
-                .unwrap_or_else(|| tool_message("the check failed"));
+                .unwrap_or_else(|| end_line(End::Other, &k.record.label));
             return Some(format!(
                 "The last check of {} found a problem: {message}",
                 k.record.label
@@ -272,6 +280,7 @@ fn destination(k: &Known, paths: bool) -> DestinationStatus {
                 outcome: r.outcome,
                 code: r.code.clone(),
                 message: r.message.clone(),
+                detail: paths.then(|| r.detail.clone()).flatten(),
                 failed_step: r.failed_step,
                 partial_count: r.partial_count,
                 files_unread: paths.then(|| r.files_unread.clone()),
@@ -319,6 +328,7 @@ mod tests {
             outcome,
             code: None,
             message: None,
+            detail: None,
             failed_step: None,
             partial_count: 0,
             files_unread: Vec::new(),
@@ -475,7 +485,12 @@ mod tests {
         );
         let mut retention = backed_up("dst_aaaaaaaa", "Blue", DAY);
         retention.learned.last_run = Some(LastRun {
-            message: Some("The backup tool failed: locked".into()),
+            message: Some(
+                "The backups on Blue are locked: another backup tool may be using them. Close \
+                 it, then try again. Details below."
+                    .into(),
+            ),
+            detail: Some("repository is already locked".into()),
             failed_step: Some(Step::Retention),
             ..run(RunOutcome::Ok)
         });
@@ -483,7 +498,8 @@ mod tests {
             line(&[retention]),
             (
                 State::Warning,
-                "Old backups on Blue couldn't be removed: The backup tool failed: locked"
+                "Old backups on Blue couldn't be removed: The backups on Blue are locked: \
+                 another backup tool may be using them. Close it, then try again."
                     .to_string()
             )
         );
@@ -496,17 +512,18 @@ mod tests {
         let mut k = backed_up("dst_aaaaaaaa", "Blue", 8 * DAY);
         k.learned.last_run = Some(LastRun {
             code: Some("backup.tool".into()),
-            message: Some("The backup tool failed: the second pass broke".into()),
+            message: Some("The backup tool stopped with an error. Details below.".into()),
+            detail: Some("Fatal: it broke".into()),
             failed_step: Some(Step::SecondPass),
             ..run(RunOutcome::Ok)
         });
         k.learned.check_failed = true;
-        k.learned.check_message = Some("The backup tool failed: a pack is damaged".into());
+        k.learned.check_message = Some("Some backup data on Blue is damaged.".into());
         assert_eq!(
             line(std::slice::from_ref(&k)),
             (
                 State::Warning,
-                "The last check of Blue found a problem: The backup tool failed: a pack is damaged"
+                "The last check of Blue found a problem: Some backup data on Blue is damaged."
                     .to_string()
             )
         );
@@ -515,13 +532,21 @@ mod tests {
         k.learned.check_message = None;
         k.learned.last_run = Some(LastRun {
             code: Some("backup.tool".into()),
-            message: Some("The backup tool failed: x".into()),
+            message: Some("Some backup data on Blue is damaged. Details below.".into()),
+            detail: Some("Fatal: repository contains errors".into()),
             failed_step: Some(Step::Check),
             ..run(RunOutcome::Ok)
         });
         assert_eq!(
+            line(std::slice::from_ref(&k)).1,
+            "The last check of Blue found a problem: Some backup data on Blue is damaged."
+        );
+        // A failed check with no message of its own: the plain line for an error.
+        k.learned.check_failed = true;
+        k.learned.last_run = None;
+        assert_eq!(
             line(&[k]).1,
-            "The last check of Blue found a problem: The backup tool failed: x"
+            "The last check of Blue found a problem: The backup tool stopped with an error."
         );
     }
 
@@ -543,7 +568,12 @@ mod tests {
         });
         let mut pruned = backed_up("dst_cccccccc", "Green", DAY);
         pruned.learned.last_run = Some(LastRun {
-            message: Some("The backup tool failed: no room".into()),
+            message: Some(
+                "A disk ran out of space, Green or this PC's. Free some space, then try again. \
+                 Details below."
+                    .into(),
+            ),
+            detail: Some("There is not enough space on the disk.".into()),
             failed_step: Some(Step::Prune),
             ..run(RunOutcome::Ok)
         });
@@ -558,7 +588,8 @@ mod tests {
         );
         assert_eq!(
             line(&[pruned]).1,
-            "Old backups on Green couldn't be removed: The backup tool failed: no room"
+            "Old backups on Green couldn't be removed: A disk ran out of space, Green or this \
+             PC's. Free some space, then try again."
         );
     }
 
@@ -593,5 +624,27 @@ mod tests {
         let run = without["destinations"][0]["last_run"].as_object().unwrap();
         assert!(!run.contains_key("files_unread") && !run.contains_key("files_unread_cut"));
         assert_eq!(run["partial_count"], 150);
+    }
+
+    /// C-R132: a failed run's `detail`, restic's own text, goes only to a caller that may see
+    /// paths, and the status line never holds it.
+    #[test] // spec: OPS-076, APP-134
+    fn a_runs_detail_goes_only_where_paths_do() {
+        let mut k = backed_up("dst_aaaaaaaa", "Blue", DAY);
+        k.learned.last_run = Some(LastRun {
+            code: Some("backup.tool".into()),
+            message: Some("The backup tool stopped with an error. Details below.".into()),
+            detail: Some("Fatal: it broke".into()),
+            ..run(RunOutcome::Failed)
+        });
+        let with = serde_json::to_value(status(std::slice::from_ref(&k), None, NOW, true)).unwrap();
+        assert_eq!(
+            with["destinations"][0]["last_run"]["detail"],
+            "Fatal: it broke"
+        );
+        assert!(!with["line"].as_str().unwrap().contains("broke"));
+        let without = serde_json::to_value(status(&[k], None, NOW, false)).unwrap();
+        let run = without["destinations"][0]["last_run"].as_object().unwrap();
+        assert!(!run.contains_key("detail"), "{run:?}");
     }
 }

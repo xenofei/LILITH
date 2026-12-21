@@ -2419,10 +2419,68 @@ fn a_late_acknowledgement_is_refused_and_the_add_undone() {
     fx.stop();
 }
 
+/// C-R131: with no drive away and none due, the left drives' retry reads nothing at its looks:
+/// no volume list (and no marks). Here the one left drive's backups couldn't be read, and its
+/// retry is an hour away.
+#[test] // spec: OPS-050
+fn an_idle_left_retry_reads_nothing() {
+    let mut fx = Fx::new();
+    leave_unseen(&mut fx);
+    fx.drive.script(&[row(&["snapshots"], &[], 1)]);
+    fx.left_retry = Some(Duration::from_secs(3600));
+    fx.away_poll = Some(Duration::from_millis(50));
+    fx.start();
+    let mut app = fx.app();
+    wait_until("the read has failed", || {
+        add_refused(&mut app, GUID) == FAILED_BLUE
+    });
+    let before = fx.drive.volume_calls.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(
+        fx.drive.volume_calls.load(Ordering::SeqCst),
+        before,
+        "the retry listed the volumes while nothing was due"
+    );
+    drop(app);
+    fx.stop();
+}
+
+/// C-R132 (9): marks a start can't read refuse every add till the next start, in words that say
+/// so; a later read that works (the workspaces' key retries read them again) doesn't lift the
+/// refusal, and the next start does.
+#[test] // spec: OPS-050
+fn marks_a_start_couldnt_read_refuse_an_add_till_the_next_start() {
+    let mut fx = Fx::new();
+    fx.stop();
+    let fails = Arc::new(AtomicBool::new(true));
+    erring_while(&fx, "backup.unseen_read", &fails);
+    fx.left_retry = Some(Duration::from_millis(200));
+    fx.start();
+    let mut app = fx.app();
+    assert_eq!(add_refused(&mut app, GUID), MARKS_UNREAD_WORDS);
+    fails.store(false, Ordering::SeqCst);
+    // Reads that work again, several retries over.
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(add_refused(&mut app, GUID), MARKS_UNREAD_WORDS);
+    drop(app);
+    fx.stop();
+    fx.start();
+    let mut app = fx.app();
+    let asked = app.tool(
+        "backup.destination_add",
+        json!({"kind": "drive", "volume_guid": GUID}),
+        Some(&next_key()),
+    );
+    assert_eq!(asked["status"], "pending_confirmation", "{asked}");
+    drop(app);
+    fx.stop();
+}
+
 /// C-R130: a live undo (the sheet never acknowledged) whose record can't be removed
 /// (`suite.toml` can't be written) leaves the drive hidden and marked, as a start's failed undo
-/// does: an add of another drive gets the words for a drive whose backups couldn't be read, and
-/// the left drives' retry undoes it with no restart once the record can be removed.
+/// does: an add of another drive gets that undo's words (C-R131), from the moment the undo
+/// failed, never a read failure's, and the left drives' retry undoes it with no restart once
+/// the record can be removed.
 #[test] // spec: OPS-050
 fn a_live_undo_whose_record_stays_is_finished_by_the_retry() {
     let mut fx = Fx::new();
@@ -2443,9 +2501,12 @@ fn a_live_undo_whose_record_stays_is_finished_by_the_retry() {
     let other = json!({"kind": "drive", "volume_guid": GUID2});
     wait_until("the failed undo leaves the drive", || {
         let asked = app.tool("backup.destination_add", other.clone(), Some(&next_key()));
-        asked["error"]["message"] == FAILED_BLUE
+        assert_ne!(asked["error"]["message"], FAILED_BLUE, "{asked}");
+        asked["error"]["message"] == UNREMOVED_BLUE
     });
-    assert_owner_words("the add's refusal", FAILED_BLUE);
+    assert_owner_words("the add's refusal", UNREMOVED_BLUE);
+    // Its sheet settled as undone when the undo began.
+    assert_eq!(add_state_read(&mut app, &id), ("undone".to_string(), None));
     assert!(!undone(&fx), "its record stays");
     fx.toml_fails.store(false, Ordering::SeqCst);
     wait_until("the retry undoes it", || {
@@ -2743,22 +2804,20 @@ fn a_left_add_whose_drive_is_away_reads_drive_away() {
     fx.stop();
 }
 
-/// A left add whose undo fails at the next start (here `suite.toml` can't be written):
-/// `undoing` with `unreadable`.
+/// A left add whose undo can't remove its record at the next start (here `suite.toml` can't
+/// be written): `undoing`, with no reason a waiting sheet could act on (C-R131: it is decided,
+/// only its record stays), and an add of another drive gets that undo's words.
 #[test] // spec: OPS-050
-fn a_left_add_whose_undo_failed_reads_unreadable() {
+fn a_left_add_whose_record_stays_reads_undoing() {
     let mut fx = Fx::new();
     let (id, _) = leave_unseen(&mut fx);
     fx.toml_fails.store(true, Ordering::SeqCst);
     fx.start();
     let mut app = fx.app();
     wait_until("the undo has failed", || {
-        add_state_read(&mut app, &id).1.is_some()
+        add_refused(&mut app, GUID2) == UNREMOVED_BLUE
     });
-    assert_eq!(
-        add_state_read(&mut app, &id),
-        ("undoing".to_string(), Some("unreadable".to_string()))
-    );
+    assert_eq!(add_state_read(&mut app, &id), ("undoing".to_string(), None));
     drop(app);
     fx.stop();
     fx.toml_fails.store(false, Ordering::SeqCst);
@@ -2839,12 +2898,11 @@ fn a_left_add_whose_undo_failed_is_decided_again_by_the_retry() {
     fx.start();
     let mut app = fx.app();
     wait_until("the undo has failed", || {
-        add_state_read(&mut app, &id).1.is_some()
+        add_refused(&mut app, GUID2) == UNREMOVED_BLUE
     });
     let failed = std::time::Instant::now();
-    let unreadable = ("undoing".to_string(), Some("unreadable".to_string()));
+    let unreadable = ("undoing".to_string(), None);
     assert_eq!(add_state_read(&mut app, &id), unreadable);
-    assert_eq!(add_refused(&mut app, GUID2), FAILED_BLUE);
     fx.toml_fails.store(false, Ordering::SeqCst);
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(
@@ -3955,6 +4013,9 @@ fn checking_words(out: &Value) -> String {
 }
 const FAILED_BLUE: &str = "LILITH couldn't read the backups on BLUE. It tries again every minute, \
                            or you can remove BLUE in the Backups panel.";
+/// C-R131: an undo whose record couldn't be removed (at a start, a retry or a live undo).
+const UNREMOVED_BLUE: &str = "LILITH couldn't finish undoing the add of BLUE. It tries again \
+                              every minute, or you can remove BLUE in the Backups panel.";
 
 /// Removes the record and the entry of the destination `id` while no core runs, leaving its
 /// mark and its repository.
@@ -4069,7 +4130,8 @@ fn an_unseen_add_whose_drive_is_away_is_undone_once_it_is_back() {
 
 /// An add left unseen whose record the next start can't remove (`suite.toml` can't be
 /// written): the record and its entry stay till a later start, and meanwhile it is shown as
-/// `checking` only, a run refuses it, and an add is refused in the words for a failed check.
+/// `checking` only, a run refuses it, and an add is refused in the words for an undo LILITH
+/// couldn't finish (C-R131).
 #[test] // spec: OPS-050
 fn an_unseen_add_whose_record_stays_is_never_used() {
     let mut fx = Fx::new();
@@ -4082,10 +4144,10 @@ fn an_unseen_add_whose_record_stays_is_never_used() {
     });
     assert_eq!(checking(&mut app), std::slice::from_ref(&id));
     wait_until("the undo has failed", || {
-        add_refused(&mut app, GUID2) == FAILED_BLUE
+        add_refused(&mut app, GUID2) == UNREMOVED_BLUE
     });
     let run = app.tool("backup.run", json!({"destination": id}), Some(&next_key()));
-    assert_eq!(checking_words(&run), FAILED_BLUE);
+    assert_eq!(checking_words(&run), UNREMOVED_BLUE);
     assert!(fx.store.get(&entry(&id)).unwrap().is_some());
     drop(app);
     fx.stop();
@@ -5021,6 +5083,49 @@ fn appendix_l() -> String {
     rest[..end].to_string()
 }
 
+/// The messages Appendix D's error table gives the code `code`: each quoted string of its row,
+/// empty when the row quotes none.
+fn appendix_d_messages(code: &str) -> Vec<String> {
+    let spec = repo_text("docs/superpowers/specs/2026-10-12-lilith-design.md");
+    let row = format!("| `{code}` |");
+    let Some(line) = spec.lines().find(|l| l.trim_start().starts_with(&row)) else {
+        return Vec::new();
+    };
+    line.split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_string)
+        .collect()
+}
+
+/// The code string of the `lil_protocol::codes` constant `name` (`BACKUP_TOOL`).
+fn code_of(name: &str) -> String {
+    let codes = repo_text("crates/lil-protocol/src/codes.rs");
+    let pat = format!("pub const {name}: CodeSpec =");
+    let at = codes.find(&pat).unwrap_or_else(|| panic!("no code {name}")) + pat.len();
+    literals(&codes[at..at + codes[at..].find(';').unwrap()])
+        .first()
+        .unwrap()
+        .clone()
+}
+
+/// `text` with each placeholder, a format's `{…}` or the spec's `<…>`, made one mark, so a
+/// message the code formats compares with the spec's.
+fn placeheld(text: &str) -> String {
+    let mut out = String::new();
+    let mut close = None;
+    for ch in text.chars() {
+        match (close, ch) {
+            (Some(c), _) if ch == c => close = None,
+            (Some(_), _) => {}
+            (None, '{') => (close, out) = (Some('}'), out + "\u{0}"),
+            (None, '<') => (close, out) = (Some('>'), out + "\u{0}"),
+            (None, _) => out.push(ch),
+        }
+    }
+    out
+}
+
 /// The event kinds the core's backup and integrity code publishes, read from its sources: each
 /// `.publish(` call there, by the kind its payload names, or `integrity_mismatch` for one built
 /// by `mismatch_event`. A call whose kind can't be told is listed as `?` and fails the test.
@@ -5421,6 +5526,13 @@ fn site_words(
 /// L's; each job error's words (from the failure, what it passes on, and the builders it calls)
 /// name nothing internal, but `core.bug`'s, which names the tool for the bug's report. Every
 /// job kind of the suite is listed on stderr, with those that have no words.
+///
+/// C-R131: a site that names its code (`codes::…`) and its message (a literal, a constant, or
+/// a 6c function it calls whose words are one literal), where Appendix D's row for that code
+/// quotes messages, gives one of them, placeholders aside. Unchecked here: a site whose code
+/// comes from a builder it calls (`busy`, `cancelled_error`, `folder_refused`, `state_error`)
+/// or from what a run ended with (`spec_of`), and the runtime text in a message (restic's, an
+/// io error's), which no spec can quote.
 #[test] // spec: APP-114, APP-133, OPS-109
 fn every_6c_job_kind_phase_and_error_has_owner_words() {
     let spec = appendix_l();
@@ -5507,8 +5619,11 @@ fn every_6c_job_kind_phase_and_error_has_owner_words() {
         }
     }
 
-    // Each phase 6c's jobs set: a key in Appendix L's words, or words already.
+    // Each phase 6c's jobs set: a run's and a restore's are keys (each `Phase::as_str` gives,
+    // and each `PHASE_*` constant), which must have words, Appendix L's; any other is words
+    // already, a sentence Appendix L quotes.
     let mut phases = Vec::new();
+    let mut keys = Vec::new();
     for (_, text) in &six_c {
         for pat in ["set_phase(", "set_phase_if_queued("] {
             for (at, _) in text.match_indices(pat) {
@@ -5526,35 +5641,45 @@ fn every_6c_job_kind_phase_and_error_has_owner_words() {
                         .unwrap();
                     let from = text.find("\nimpl Phase {").unwrap();
                     let body = fn_body(&[(file.clone(), text[from..].to_string())], "as_str");
-                    phases.extend(literals(&body.unwrap()));
+                    keys.extend(literals(&body.unwrap()));
                 } else if let Some(value) = const_value(&six_c, arg) {
-                    phases.push(value);
+                    if arg.starts_with("PHASE_") {
+                        keys.push(value);
+                    } else {
+                        phases.push(value);
+                    }
                 } else {
                     panic!("a phase this test can't read: {arg}");
                 }
             }
         }
     }
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), 8, "{keys:?}");
+    for key in &keys {
+        let word = lil_protocol::words::job_phase_word(key)
+            .unwrap_or_else(|| panic!("the phase {key} has no words"));
+        assert!(
+            spec.contains(&format!("`{key}` \"{word}\"")),
+            "{key} \"{word}\": not Appendix L's"
+        );
+        assert_owner_words("a job phase's words", word);
+    }
     phases.sort();
     phases.dedup();
-    assert!(phases.len() >= 10, "{phases:?}");
+    assert!(phases.len() >= 2, "{phases:?}");
     for phase in &phases {
-        match lil_protocol::words::job_phase_word(phase) {
-            Some(word) => {
-                assert!(
-                    spec.contains(&format!("`{phase}` \"{word}\"")),
-                    "{phase} \"{word}\": not Appendix L's"
-                );
-                assert_owner_words("a job phase's words", word);
-            }
-            None => {
-                assert!(
-                    spec.contains(phase.as_str()),
-                    "{phase}: not Appendix L's words"
-                );
-                assert_owner_words("a job phase that is words", phase);
-            }
-        }
+        assert_eq!(
+            lil_protocol::words::job_phase_word(phase),
+            None,
+            "{phase}: words already"
+        );
+        assert!(
+            spec.contains(&format!("\"{phase}\"")),
+            "{phase}: not quoted in Appendix L"
+        );
+        assert_owner_words("a job phase that is words", phase);
     }
 
     // Each error 6c's jobs can end with. Its builders are looked up in 6c's sources first, then
@@ -5562,6 +5687,7 @@ fn every_6c_job_kind_phase_and_error_has_owner_words() {
     let lookup: Vec<(String, String)> = six_c.iter().chain(core.iter()).cloned().collect();
     let mut sites = 0;
     let mut bugs = 0;
+    let mut matched = Vec::new();
     for (file, text) in &six_c {
         for pat in [
             "JobFailure::Final",
@@ -5599,7 +5725,41 @@ fn every_6c_job_kind_phase_and_error_has_owner_words() {
                     bugs += 1;
                     continue;
                 }
-                let words = site_words(&six_c, &lookup, site, &text[at..end]);
+                let failure = &text[at..end];
+                let (fns, consts) = called(failure);
+                for name in consts
+                    .iter()
+                    .filter(|c| failure.contains(&format!("codes::{c}")))
+                {
+                    let quoted = appendix_d_messages(&code_of(name));
+                    if quoted.is_empty() {
+                        continue;
+                    }
+                    let mut messages = literals(failure);
+                    messages.extend(
+                        consts
+                            .iter()
+                            .filter(|c| !failure.contains(&format!("codes::{c}")))
+                            .filter_map(|c| const_value(&six_c, c)),
+                    );
+                    for f in &fns {
+                        if let Some(body) = fn_body(&six_c, f)
+                            && let [one] = literals(&body).as_slice()
+                        {
+                            messages.push(one.clone());
+                        }
+                    }
+                    assert!(!messages.is_empty(), "{file}: no message read at {failure}");
+                    matched.push(name.clone());
+                    for message in &messages {
+                        assert!(
+                            quoted.iter().any(|q| placeheld(q) == placeheld(message)),
+                            "{file}: {name}'s message {message:?} isn't one Appendix D gives: \
+                             {quoted:?}"
+                        );
+                    }
+                }
+                let words = site_words(&six_c, &lookup, site, failure);
                 assert!(
                     !words.is_empty(),
                     "{file}: a job error with no words: {site}"
@@ -5613,8 +5773,14 @@ fn every_6c_job_kind_phase_and_error_has_owner_words() {
             }
         }
     }
-    eprintln!("job error sites: {sites}, of which core.bug: {bugs}");
+    eprintln!(
+        "job error sites: {sites}, of which core.bug: {bugs}; matched to Appendix D: {matched:?}"
+    );
     assert!(sites >= 20 && bugs == 3, "{sites} sites, {bugs} core.bug");
+    assert!(
+        !matched.is_empty(),
+        "no job error was matched to Appendix D"
+    );
 
     // One map: the Jobs panel, Home and `lil` all read lil-protocol's.
     let format = repo_text("crates/lil-qt/src/format.rs");
@@ -5624,6 +5790,174 @@ fn every_6c_job_kind_phase_and_error_has_owner_words() {
     assert!(panel.contains("JobText.phaseWord(phase)"));
     let lil = repo_text("crates/lil-cli/src/user/backup.rs");
     assert!(lil.contains("lil_protocol::words::job_phase_word(phase)"));
+}
+
+/// Where the statement or argument that holds `text[at]` ends: its `;`, or the bracket that
+/// closes the call or block it is in, string and char literals skipped.
+fn statement_end(text: &str, at: usize) -> usize {
+    let b = text.as_bytes();
+    let (mut depth, mut i) = (0i32, at);
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'\'' if b.get(i + 2) == Some(&b'\'') => i += 2,
+            b'(' | b'{' | b'[' => depth += 1,
+            b')' | b'}' | b']' => {
+                depth -= 1;
+                if depth < 0 {
+                    return i;
+                }
+            }
+            b';' if depth == 0 => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    b.len()
+}
+
+/// C-R132: every main line a `backup.tool` error can carry is a plain LILITH line, never
+/// restic's text (which is only the error's `detail`, out of scope here). Each way a restic call
+/// ends has its line ([`End`], every variant listed, so a new one fails to build here): owner
+/// words, quoted in Appendix L, "Details below." after it only when it has a detail. And every
+/// `backup.tool` error 6c's core builds is read from the sources: its words (the literals of the
+/// statement, of the 6c functions it calls, two calls deep, and of the constants they name) are
+/// owner words, each sentence one Appendix L quotes, placeholders aside.
+#[test] // spec: OPS-076, OPS-087
+fn every_backup_tool_line_is_plain_and_appendix_ls() {
+    use lil_core::backup::restic::{End, Failure};
+    use lil_core::backup::run::{DETAILS_BELOW, end_line, plain, tool_error, tool_message};
+    let spec = appendix_l();
+    let quoted = |line: &str| {
+        spec.split('"')
+            .skip(1)
+            .step_by(2)
+            .any(|q| placeheld(q) == placeheld(line))
+    };
+    let ends = [
+        End::Fatal,
+        End::Interrupted,
+        End::Locked,
+        End::TimedOut,
+        End::DiskFull,
+        End::Denied,
+        End::Damaged,
+        End::CantOpen,
+        End::Exe(lil_core::backup::pin::MISSING),
+        End::Exe(lil_core::backup::pin::LINKED),
+        End::Exe(lil_core::backup::pin::MISMATCH),
+        End::Exe(lil_core::backup::pin::UNREADABLE),
+        End::NotStarted,
+        End::Unexpected,
+        End::Other,
+    ];
+    for end in ends {
+        // Every variant: a new one must be added above.
+        match end {
+            End::Fatal
+            | End::Interrupted
+            | End::Locked
+            | End::TimedOut
+            | End::DiskFull
+            | End::Denied
+            | End::Damaged
+            | End::CantOpen
+            | End::Exe(_)
+            | End::NotStarted
+            | End::Unexpected
+            | End::Other => {}
+        }
+        let line = end_line(end, "<label>");
+        assert_owner_words("a backup tool line", &line);
+        assert!(quoted(&line), "{line:?}: not quoted in Appendix L");
+        assert_eq!(
+            tool_message(&Failure::new(end, ""), "<label>"),
+            line,
+            "no detail, nothing below"
+        );
+        let with = tool_error(&Failure::new(end, "Fatal: it broke"), "<label>", "t");
+        assert_eq!(with.message, format!("{line}{DETAILS_BELOW}"));
+        assert_eq!(plain(&with.message), line);
+        let detail = with.detail.expect("restic's text as the detail");
+        assert_eq!(detail.text, "Fatal: it broke");
+        assert!(detail.untrusted, "restic's text is untrusted (ARCH-060)");
+    }
+    assert!(spec.contains("Details below."));
+    assert!(quoted("The backup tool stopped with an error."));
+
+    // Every `backup.tool` error the sources build.
+    let mut core = Vec::new();
+    for file in rust_files("crates/lil-core/src") {
+        let text = repo_text(&file).replace("\r\n", "\n");
+        core.push((file, text));
+    }
+    let six_c: Vec<(String, String)> = core
+        .iter()
+        .filter(|(f, _)| six_c_sources().contains(f))
+        .cloned()
+        .collect();
+    let mut sites = 0;
+    for (file, text) in &six_c {
+        for (at, _) in text.match_indices("codes::BACKUP_TOOL") {
+            let line_start = text[..at].rfind('\n').map_or(0, |n| n + 1);
+            let line = text[line_start..at].trim_start();
+            if line.starts_with("//") || line.starts_with("use ") {
+                continue;
+            }
+            sites += 1;
+            let end = statement_end(text, at);
+            let start = ["{\n", ";\n", "}\n", "=>"]
+                .iter()
+                .filter_map(|m| text[..line_start].rfind(m).map(|n| n + m.len()))
+                .max()
+                .unwrap_or(0);
+            let site = &text[start..end];
+            let mut words = literals(site);
+            let (mut todo, mut consts) = called(site);
+            let mut seen: Vec<String> = Vec::new();
+            for _ in 0..2 {
+                let mut next = Vec::new();
+                for name in todo.drain(..) {
+                    if name == "new" || seen.contains(&name) {
+                        continue;
+                    }
+                    seen.push(name.clone());
+                    if let Some(body) = fn_body(&six_c, &name) {
+                        words.extend(literals(&body));
+                        let (f, c) = called(&body);
+                        next.extend(f);
+                        consts.extend(c);
+                    }
+                }
+                todo = next;
+            }
+            for name in consts.iter().filter(|c| *c != "BACKUP_TOOL") {
+                if let Some(value) = const_value(&six_c, name) {
+                    words.push(value);
+                }
+            }
+            for word in words
+                .iter()
+                .filter(|w| lil_testkit::owner_words::is_words(w))
+            {
+                assert_owner_words(&format!("a backup tool line in {file}"), word);
+                if word.trim() == DETAILS_BELOW.trim() || !word.ends_with('.') {
+                    continue; // the suffix, or a log or a detail's own text
+                }
+                assert!(
+                    quoted(word),
+                    "{file}: {word:?} isn't a line Appendix L quotes: {site}"
+                );
+            }
+        }
+    }
+    eprintln!("backup.tool sites: {sites}");
+    assert!(sites >= 8, "{sites} sites");
 }
 
 /// C-R129: the six warning lines of `backup.status`, each reached through the status a
@@ -5654,6 +5988,7 @@ fn every_warning_status_line_is_appendix_ls() {
                 outcome: RunOutcome::Ok,
                 code: None,
                 message: None,
+                detail: None,
                 failed_step: None,
                 partial_count: 0,
                 files_unread: Vec::new(),
@@ -5663,7 +5998,7 @@ fn every_warning_status_line_is_appendix_ls() {
         seen: true,
         checking: false,
     };
-    let message = "The backup tool failed: no room";
+    let message = "Some backup data on Blue is damaged.";
     let mut check = known("Blue", DAY);
     check.learned.check_failed = true;
     check.learned.check_message = Some(message.into());
@@ -5672,8 +6007,10 @@ fn every_warning_status_line_is_appendix_ls() {
     unseen.seen = false;
     let old = known("Blue", 9 * DAY);
     let mut second = known("Blue", 3 * 3_600);
+    // A stored message ends in "Details below." over its detail; a line embeds the plain line.
     second.learned.last_run = Some(LastRun {
-        message: Some(message.into()),
+        message: Some(format!("{message} Details below.")),
+        detail: Some("Fatal: repository contains errors".into()),
         failed_step: Some(Step::SecondPass),
         ..check.learned.last_run.clone().unwrap()
     });
@@ -5686,14 +6023,15 @@ fn every_warning_status_line_is_appendix_ls() {
     });
     let mut pruned = known("Blue", DAY);
     pruned.learned.last_run = Some(LastRun {
-        message: Some(message.into()),
+        message: Some(format!("{message} Details below.")),
+        detail: Some("Fatal: repository contains errors".into()),
         failed_step: Some(Step::Retention),
         ..check.learned.last_run.clone().unwrap()
     });
     for (k, form, filled) in [
         (
             check,
-            "The last check of <label> found a problem: <the error's message>",
+            "The last check of <label> found a problem: <the error's plain line>",
             format!("The last check of Blue found a problem: {message}"),
         ),
         (
@@ -5708,7 +6046,7 @@ fn every_warning_status_line_is_appendix_ls() {
         ),
         (
             second,
-            "Backed up <when>, but the second pass didn't finish: <the error's message>",
+            "Backed up <when>, but the second pass didn't finish: <the error's plain line>",
             format!("Backed up 3 hours ago, but the second pass didn't finish: {message}"),
         ),
         (
@@ -5718,7 +6056,7 @@ fn every_warning_status_line_is_appendix_ls() {
         ),
         (
             pruned,
-            "Old backups on <label> couldn't be removed: <the error's message>",
+            "Old backups on <label> couldn't be removed: <the error's plain line>",
             format!("Old backups on Blue couldn't be removed: {message}"),
         ),
     ] {
@@ -6819,17 +7157,17 @@ fn the_doctor_reports_a_failed_check_after_a_failed_second_pass_too() {
         .as_str()
         .unwrap()
         .to_string();
-    let damaged = restic_failure("Fatal: pack 1 is damaged");
+    let damaged = restic_failure("Fatal: repository contains errors");
     fx.drive
         .script(&[row(&["check"], std::slice::from_ref(&damaged), 1)]);
     run_backup(&mut app);
     let (_, state, detail) = drive_line(&fx, &id);
     assert_eq!(state, "problem", "{detail}");
-    assert!(
-        detail.starts_with("backup drive BLUE: its last check found a problem: ")
-            && detail.contains("pack 1 is damaged")
-            && detail.ends_with("; back up again to check it again"),
-        "{detail}"
+    // The check's plain line, never restic's text (C-R132).
+    assert_eq!(
+        detail,
+        "backup drive BLUE: its last check found a problem: Some backup data on BLUE is \
+         damaged; back up again to check it again"
     );
 
     fx.drive.script(&[
@@ -6889,7 +7227,8 @@ fn the_doctor_reports_unreadable_backups_a_missing_entry_and_an_imposter() {
         line(
             &drive,
             "problem",
-            "backup drive BLUE: its backups can't be read: The backup tool failed: Fatal: it broke"
+            "backup drive BLUE: its backups can't be read: The backup tool couldn't finish its \
+             work on BLUE"
         )
     );
     fx.drive.script(&[]);
@@ -6948,10 +7287,11 @@ fn the_doctor_warns_of_old_backups_and_leaves_a_running_drive_unopened() {
     run_backup(&mut app);
     let (_, state, detail) = drive_line(&fx, &id);
     assert_eq!(state, "warning", "{detail}");
-    assert!(
-        detail.starts_with("backup drive BLUE: old backups couldn't be removed: ")
-            && detail.contains("forget broke"),
-        "{detail}"
+    // C-R132: the plain line, never restic's text.
+    assert_eq!(
+        detail,
+        "backup drive BLUE: old backups couldn't be removed: The backup tool couldn't finish its \
+         work on BLUE"
     );
 
     let release = fx.env.root().join("release-backup");

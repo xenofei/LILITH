@@ -56,13 +56,14 @@ use std::time::{Duration, UNIX_EPOCH};
 use lil_platform::fs::SyncProvider;
 use lil_platform::volume::Volume;
 use lil_platform::{Clock, Env};
+use lil_protocol::ErrorBody;
 use lil_protocol::codes::{self, CodeSpec};
 use tokio_util::sync::CancellationToken;
 
 use super::drive::{self, Found, Location, Protected};
 use super::exclude;
 use super::records::{self, ITEMS_LISTED, LastRun, Record, RunOutcome, Step};
-use super::restic::{self, Message, Outcome, RepoAddr, Restic};
+use super::restic::{self, End, Failure, Message, Outcome, RepoAddr, Restic};
 use super::retention::{self, Retained, RetentionCtx, RetentionPhase};
 use super::secret::{SecretEnv, entry};
 use super::stage::{self, StageCtx, Staged, Tokens};
@@ -285,6 +286,8 @@ pub struct RunResult {
     /// The run's failure; else its failed step's; else `backup.partial` for a partial run.
     pub code: Option<String>,
     pub message: Option<String>,
+    /// restic's own text for a `backup.tool` failure ([`Failure::details`]), when it gave any.
+    pub detail: Option<String>,
     pub failed_step: Option<Step>,
     /// The kept snapshot (the second pass's).
     pub backup_id: Option<String>,
@@ -313,9 +316,82 @@ pub fn wrong_password_message(label: &str) -> String {
     )
 }
 
-/// `backup.tool`'s message around restic's (path-free) one.
-pub fn tool_message(message: &str) -> String {
-    format!("The backup tool failed: {message}")
+/// What follows a `backup.tool` failure's line when restic said why: its text is then the
+/// error's `detail`, shown collapsed under the line (Appendix L "restic's exit codes").
+pub const DETAILS_BELOW: &str = " Details below.";
+
+/// The plain line of a restic call that ended `end`, for the backup drive `label` (Appendix L
+/// "restic's exit codes"). restic's own text is never in it.
+pub fn end_line(end: End, label: &str) -> String {
+    match end {
+        End::Fatal => format!("The backup tool couldn't finish its work on {label}."),
+        End::Interrupted => {
+            format!("The backup tool was stopped before it finished its work on {label}.")
+        }
+        End::Locked => format!(
+            "The backups on {label} are locked: another backup tool may be using them. Close it, \
+             then try again."
+        ),
+        End::TimedOut => "The backup tool ran past its time limit, so LILITH stopped it.".into(),
+        End::DiskFull => format!(
+            "A disk ran out of space, {label} or this PC's. Free some space, then try again."
+        ),
+        End::Denied => format!(
+            "Windows denied the backup tool access to a file, or {label} is write-protected."
+        ),
+        End::Damaged => format!("Some backup data on {label} is damaged."),
+        End::CantOpen => format!("The backups on {label} couldn't be opened."),
+        End::Exe(words) => format!("The backup tool failed: {words}."),
+        End::NotStarted => "LILITH couldn't start the backup tool.".into(),
+        End::Unexpected => "The backup tool's work stopped unexpectedly. Try again.".into(),
+        End::Other => "The backup tool stopped with an error.".into(),
+    }
+}
+
+/// `backup.tool`'s message for `failure` on the drive `label`: its line, then
+/// [`DETAILS_BELOW`] when it has details.
+pub fn tool_message(failure: &Failure, label: &str) -> String {
+    let line = end_line(failure.end, label);
+    if failure.details.is_empty() {
+        line
+    } else {
+        line + DETAILS_BELOW
+    }
+}
+
+/// `failure`'s details, when it has any: the error's `detail` ([`tool_error`]).
+pub fn tool_detail(failure: &Failure) -> Option<String> {
+    (!failure.details.is_empty()).then(|| failure.details.clone())
+}
+
+/// `backup.tool`'s error for `failure` on the drive `label`: its message ([`tool_message`]),
+/// and restic's text as its `detail`, untrusted (ARCH-060).
+pub fn tool_error(failure: &Failure, label: &str, trace_id: &str) -> ErrorBody {
+    with_detail(
+        ErrorBody::new(&codes::BACKUP_TOOL, tool_message(failure, label), trace_id),
+        tool_detail(failure),
+    )
+}
+
+/// `error` with `detail` (restic's text) as its untrusted `detail` (ARCH-060), when there is
+/// one.
+pub fn with_detail(mut error: ErrorBody, detail: Option<String>) -> ErrorBody {
+    error.detail = detail.map(|text| lil_protocol::Detail {
+        text,
+        untrusted: true,
+    });
+    error
+}
+
+/// `message` without [`DETAILS_BELOW`]: the plain line a warning line or `lil doctor` embeds,
+/// where nothing is below it.
+pub fn plain(message: &str) -> &str {
+    message.strip_suffix(DETAILS_BELOW).unwrap_or(message)
+}
+
+/// `backup.tool`'s message for a backup restic ended well but named no backup for.
+pub fn no_backup_saved(label: &str) -> String {
+    format!("The backup tool ended without saving a backup on {label}.")
 }
 
 /// `backup.partial`'s message.
@@ -409,11 +485,7 @@ pub async fn backup_holding(
             tracing::error!(error = %e, "a backup run stopped unexpectedly");
             Ok(RunResult {
                 ms: 0,
-                ..refused(
-                    &asked,
-                    &codes::BACKUP_TOOL,
-                    &tool_message("the run stopped unexpectedly"),
-                )
+                ..refused(&asked, &codes::BACKUP_TOOL, &end_line(End::Unexpected, ""))
             })
         }
     }
@@ -426,6 +498,7 @@ fn refused(destination: &str, spec: &CodeSpec, message: &str) -> RunResult {
         outcome: RunOutcome::Failed,
         code: Some(spec.code.to_string()),
         message: Some(message.to_string()),
+        detail: None,
         failed_step: None,
         backup_id: None,
         bytes_added: None,
@@ -485,8 +558,15 @@ async fn run(ctx: &RunCtx, destination: &str, tag: &str) -> Result<RunResult, Ca
     let ended = attempt(ctx, &record, &suite_db, workspace_db, tag).await?;
     let now = unix_now(ctx.clock.as_ref());
     let result = match ended {
-        Attempt::Failed { spec, message } => {
-            let result = refused(destination, spec, &message);
+        Attempt::Failed {
+            spec,
+            message,
+            detail,
+        } => {
+            let result = RunResult {
+                detail,
+                ..refused(destination, spec, &message)
+            };
             record_run(&suite_db, &result, now, None).await;
             result
         }
@@ -512,6 +592,7 @@ enum SecondPassEnd {
     Failed {
         spec: &'static CodeSpec,
         message: String,
+        detail: Option<String>,
     },
     Cancelled,
 }
@@ -524,12 +605,27 @@ enum Attempt {
     Failed {
         spec: &'static CodeSpec,
         message: String,
+        /// restic's text ([`RunResult::detail`]).
+        detail: Option<String>,
     },
     Saved(Saved),
 }
 
 fn failed(spec: &'static CodeSpec, message: String) -> Attempt {
-    Attempt::Failed { spec, message }
+    Attempt::Failed {
+        spec,
+        message,
+        detail: None,
+    }
+}
+
+/// `backup.tool`'s attempt for `failure` on the drive `label` ([`tool_message`]).
+fn tool_failed(failure: &Failure, label: &str) -> Attempt {
+    Attempt::Failed {
+        spec: &codes::BACKUP_TOOL,
+        message: tool_message(failure, label),
+        detail: tool_detail(failure),
+    }
 }
 
 /// The checks, the stage and both passes.
@@ -712,9 +808,15 @@ async fn attempt(
         Pass::Cancelled | Pass::Failed(_) => {
             // A pass fails only with `Attempt::Failed`.
             let end = match second {
-                Pass::Failed(Attempt::Failed { spec, message }) => {
-                    SecondPassEnd::Failed { spec, message }
-                }
+                Pass::Failed(Attempt::Failed {
+                    spec,
+                    message,
+                    detail,
+                }) => SecondPassEnd::Failed {
+                    spec,
+                    message,
+                    detail,
+                },
                 _ => SecondPassEnd::Cancelled,
             };
             tracing::warn!(
@@ -772,14 +874,20 @@ async fn finish(
     } else {
         (RunOutcome::Ok, None, None)
     };
+    let mut detail = None;
     let mut failed_step = None;
     let mut cancelled = false;
     match saved.second_pass {
         None => {}
-        Some(SecondPassEnd::Failed { spec, message: m }) => {
+        Some(SecondPassEnd::Failed {
+            spec,
+            message: m,
+            detail: d,
+        }) => {
             failed_step = Some(Step::SecondPass);
             code = Some(spec.code.to_string());
             message = Some(m);
+            detail = d;
         }
         Some(SecondPassEnd::Cancelled) => {
             failed_step = Some(Step::SecondPass);
@@ -793,6 +901,7 @@ async fn finish(
         outcome,
         code,
         message,
+        detail,
         failed_step,
         backup_id: Some(saved.backup_id),
         bytes_added: Some(saved.bytes_added),
@@ -847,6 +956,7 @@ async fn finish(
             result.failed_step = Some(step.step);
             result.code = Some(step.code.to_string());
             result.message = Some(step.message);
+            result.detail = step.detail;
             record_run(suite_db, &result, now, None).await;
         }
     }
@@ -873,6 +983,7 @@ async fn record_run(db: &StateDb, result: &RunResult, now: i64, saved_at: Option
         outcome: result.outcome,
         code: result.code.clone(),
         message: result.message.clone(),
+        detail: result.detail.clone(),
         failed_step: result.failed_step,
         partial_count: result.partial_count,
         files_unread: result
@@ -1015,10 +1126,8 @@ async fn pass(
     let (outcome, summary) = match ran {
         Ok(ran) => ran,
         Err(e) => {
-            return Pass::Failed(failed(
-                &codes::BACKUP_TOOL,
-                tool_message(&format!("the call couldn't run ({e})")),
-            ));
+            tracing::error!(error = %e, "a backup pass's restic call stopped unexpectedly");
+            return Pass::Failed(tool_failed(&Failure::new(End::Unexpected, ""), label));
         }
     };
     let (partial, unread) = match outcome {
@@ -1045,14 +1154,9 @@ async fn pass(
                 wrong_password_message(label),
             ));
         }
-        Outcome::Failed { message } => {
-            return Pass::Failed(failed(&codes::BACKUP_TOOL, tool_message(&message)));
-        }
-        Outcome::Locked => {
-            return Pass::Failed(failed(
-                &codes::BACKUP_TOOL,
-                tool_message("the backup repository stayed locked"),
-            ));
+        other @ (Outcome::Failed(_) | Outcome::Locked) => {
+            let failure = Failure::of(other).expect("a failure");
+            return Pass::Failed(tool_failed(&failure, label));
         }
     };
     match summary.and_then(|s| s.snapshot_id.clone().map(|id| (id, s.data_added))) {
@@ -1062,10 +1166,7 @@ async fn pass(
             partial,
             unread,
         }),
-        None => Pass::Failed(failed(
-            &codes::BACKUP_TOOL,
-            tool_message("it saved no backup"),
-        )),
+        None => Pass::Failed(failed(&codes::BACKUP_TOOL, no_backup_saved(label))),
     }
 }
 
@@ -1074,8 +1175,9 @@ async fn call(restic: &Restic, args: Vec<String>) -> Outcome {
     let restic = restic.clone();
     tokio::task::spawn_blocking(move || restic.run_unlocking(&args, |_| {}))
         .await
-        .unwrap_or_else(|e| Outcome::Failed {
-            message: format!("the call couldn't run ({e})"),
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "a backup step's restic call stopped unexpectedly");
+            Outcome::Failed(Failure::new(End::Unexpected, ""))
         })
 }
 

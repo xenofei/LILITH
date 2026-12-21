@@ -230,6 +230,8 @@ Rectangle {
     // How much of each kind of outside text is shown (Core.shownText).
     readonly property int nameChars: 60
     readonly property int messageChars: 300
+    // An error's `detail` (a tool's own text), which the core caps at 1000 characters.
+    readonly property int detailChars: 1001
 
     property var _pendingLanes: ({})
     // The `jobs` events' jobs waiting for this frame's pass.

@@ -712,13 +712,17 @@ async fn a_failed_step_after_the_backup_is_a_warning_and_a_failed_check_is_due_a
     assert_eq!(result.outcome, RunOutcome::Ok, "{result:?}");
     assert_eq!(result.failed_step, Some(Step::Prune));
     assert_eq!(result.code.as_deref(), Some("backup.tool"));
+    // restic's text is only the detail, under a plain line (C-R132).
     assert_eq!(
         result.message.as_deref(),
-        Some("The backup tool failed: a pack is damaged: <path>")
+        Some("The backup tool couldn't finish its work on Blue drive. Details below.")
     );
+    assert_eq!(result.detail.as_deref(), Some("a pack is damaged: <path>"));
     let learned = f.learned().await;
     assert!(learned.last_ok.is_some());
-    assert_eq!(learned.last_run.unwrap().failed_step, Some(Step::Prune));
+    let last = learned.last_run.unwrap();
+    assert_eq!(last.failed_step, Some(Step::Prune));
+    assert_eq!(last.detail.as_deref(), Some("a pack is damaged: <path>"));
     assert!(
         !f.calls().iter().any(|c| c[0] == "check"),
         "no check after a failed prune"
@@ -726,15 +730,27 @@ async fn a_failed_step_after_the_backup_is_a_warning_and_a_failed_check_is_due_a
 
     clear(&f.log);
     f.clock.advance(DAY);
-    f.script(&[failing(&["check"])]);
+    f.script(&[json!({"args_contain": ["check"], "stdout": [], "exit": 1,
+        "stderr": [json!({"message_type": "exit_error", "code": 1,
+                          "message": "Fatal: repository contains errors"}).to_string()]})]);
     let result = f.run().await;
     assert_eq!(result.outcome, RunOutcome::Ok);
     assert_eq!(result.failed_step, Some(Step::Check));
     assert_eq!(
+        result.message.as_deref(),
+        Some("Some backup data on Blue drive is damaged. Details below.")
+    );
+    assert_eq!(
         f.calls().last().unwrap(),
         &strs(&["check", "--read-data-subset=1/12"])
     );
-    assert!(f.learned().await.check_failed);
+    let learned = f.learned().await;
+    assert!(learned.check_failed);
+    // The stored check message is the plain line the warning and `lil doctor` embed.
+    assert_eq!(
+        learned.check_message.as_deref(),
+        Some("Some backup data on Blue drive is damaged.")
+    );
 
     clear(&f.log);
     f.clock.advance(DAY);
@@ -792,8 +808,11 @@ async fn a_failed_second_pass_keeps_the_first() {
     assert_eq!(result.failed_step, Some(Step::SecondPass));
     assert_eq!(result.code.as_deref(), Some("backup.tool"));
     let message = result.message.clone().unwrap();
-    assert!(message.starts_with("The backup tool failed: "), "{message}");
-    assert!(!message.contains("prune"), "{message}");
+    assert_eq!(
+        message,
+        "The backup tool couldn't finish its work on Blue drive. Details below."
+    );
+    assert_eq!(result.detail.as_deref(), Some("restic ended with code 1."));
     assert_eq!(
         f.calls(),
         [

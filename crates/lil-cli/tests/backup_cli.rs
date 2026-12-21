@@ -902,8 +902,9 @@ fn a_partial_backup_lists_its_files_and_exits_3() {
     );
 }
 
-/// A drive whose backup fails says why, the line the status's last run holds, and the next
-/// drive is still backed up: exit 1.
+/// A drive whose backup fails says why, the line the status's last run holds (C-R132: a plain
+/// line, restic's text on the "Details: " line after it), and the next drive is still backed
+/// up: exit 1.
 #[test] // spec: OPS-078
 fn a_failed_backup_says_why_and_the_next_drive_still_runs() {
     let mut failing = row(&["backup"], &[], 1);
@@ -915,8 +916,9 @@ fn a_failed_backup_says_why_and_the_next_drive_still_runs() {
     assert_eq!(out.code, 1, "{out:?}");
     printed_words("lil backup run", &out);
     let lines = outcome_lines(&out.stdout);
-    assert_eq!(lines.len(), 2, "{out:?}");
-    assert_eq!(lines[1], "Backed up to RED: 1.5 KiB added.", "{out:?}");
+    assert_eq!(lines.len(), 3, "{out:?}");
+    assert_eq!(lines[1], "Details: restic ended with code 1.", "{out:?}");
+    assert_eq!(lines[2], "Backed up to RED: 1.5 KiB added.", "{out:?}");
 
     let out = d.env.lil(&["backup", "status", "--json"]);
     let answer: Value = serde_json::from_str(&out.stdout).unwrap();
@@ -925,7 +927,15 @@ fn a_failed_backup_says_why_and_the_next_drive_still_runs() {
     let message = blue["last_run"]["message"]
         .as_str()
         .unwrap_or_else(|| panic!("{answer}"));
+    assert_eq!(
+        message,
+        "The backup tool couldn't finish its work on BLUE. Details below."
+    );
     assert_eq!(lines[0], format!("BLUE: {message}"), "{answer}");
+    assert_eq!(
+        blue["last_run"]["detail"], "restic ended with code 1.",
+        "{answer}"
+    );
 }
 
 /// `list` prints a drive's backups newest first, one line each; an id that isn't a destination,

@@ -1191,6 +1191,56 @@ TestCase {
         run("job_000000000004", {status: "failed", error: Shapes.errorBody("store.io", why)})
         tryCompare(r.problemText, "text", why)
         verify(!r.openFolderButton.visible)
+        verify(!r.problemDetails.visible, "no detail, no Details")
+        // A restore the backup tool failed: its plain line, and restic's text under Details.
+        const tool = "The backup tool stopped with an error. Details below."
+        const failed = Shapes.errorBody("backup.tool", tool)
+        failed.detail = {text: "Fatal: it broke", untrusted: true}
+        run("job_000000000005", {status: "failed", error: failed})
+        tryCompare(r.problemText, "text", tool)
+        verify(r.problemDetails.visible)
+        verify(!r.problemDetails.expanded, "collapsed")
+        compare(r.problemDetails.detailText, "Fatal: it broke")
+    }
+
+    // C-R132: restic's own text, an error's or a run's `detail`, is never in a line: a card shows
+    // it under its lines, and the banner under the problem it says, in a "Details" section,
+    // collapsed till opened. With none, there is no such section.
+    function test_a_backup_tools_detail_is_collapsed_under_its_line() { // spec: OPS-076, APP-133
+        const line = "Some backup data on Grey drive is damaged. Details below."
+        const destinations = [
+            backedUp("dst_00000001", "Grey drive", {last_run: Shapes.backupLastRun(isoAgo(hour), "ok", {
+                code: "backup.tool", message: line, detail: "Fatal: repository contains errors",
+                failed_step: "check"})}),
+            backedUp("dst_00000002", "Blue drive"),
+        ]
+        const core = makeCore()
+        const panel = loaded(core, destinations).panel
+        tryCompare(panel.cardRepeater, "count", 2)
+        const card = panel.cardRepeater.itemAt(0)
+        verify(cardLines(card).every(l => l.indexOf("repository contains errors") < 0), "not in a line")
+        verify(card.runDetails.visible)
+        compare(card.runDetails.title, "Details")
+        compare(card.runDetails.detailText, "Fatal: repository contains errors")
+        verify(!card.runDetails.expanded, "collapsed")
+        mouseClick(card.runDetails.header)
+        verify(card.runDetails.expanded, "opened")
+        verify(!panel.cardRepeater.itemAt(1).runDetails.visible, "none without a detail")
+        // A refusal with a detail: under the banner, collapsed; one without: none.
+        panel.backUpButton.click()
+        const refused = Shapes.refusal("backup.tool", "The backup tool stopped with an error. Details below.")
+        refused.error.detail = {text: "Fatal: it broke", untrusted: true}
+        answer(core, isTool("backup.run"), refused)
+        tryVerify(() => panel.banner.visible, 2000)
+        verify(panel.bannerDetails.visible)
+        verify(!panel.bannerDetails.expanded)
+        compare(panel.bannerDetails.detailText, "Fatal: it broke")
+        panel.banner.close()
+        verify(!panel.bannerDetails.visible, "gone with the banner")
+        panel.backUpButton.click()
+        answer(core, isTool("backup.run"), Shapes.refusal("backup.busy", "A backup is already running."))
+        tryVerify(() => panel.banner.visible, 2000)
+        verify(!panel.bannerDetails.visible, "none without a detail")
     }
 
     // Diagnostics' "Restore from backup" opens Restore with the file filled in, or the whole

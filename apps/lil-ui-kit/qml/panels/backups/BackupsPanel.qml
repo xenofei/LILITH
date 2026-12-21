@@ -129,6 +129,7 @@ Rectangle {
 
     readonly property alias statusRead: statusRead
     readonly property alias banner: banner
+    readonly property alias bannerDetails: bannerDetails
     readonly property alias scroller: scroller
     readonly property alias statusText: statusText
     readonly property alias ackNoteText: ackNoteText
@@ -232,7 +233,12 @@ Rectangle {
         runPercent = null
     }
 
+    // The detail (the backup tool's own text) of the problem the banner says, under it in
+    // `bannerDetails`; "" for none.
+    property string problemDetail: ""
+
     function showProblem(error) {
+        problemDetail = error && error.detail && error.detail.text ? String(error.detail.text) : ""
         banner.kind = "danger"
         banner.show(Words.shown(core, error && error.message ? error.message : "The core didn't answer.", 400))
     }
@@ -379,6 +385,7 @@ Rectangle {
         if (sheetLoader.item) {
             sheetLoader.item.lose(words)
         } else {
+            problemDetail = ""
             banner.kind = "danger"
             banner.show(words)
         }
@@ -439,12 +446,22 @@ Rectangle {
     LBanner {
         id: banner
         width: parent.width
+        onVisibleChanged: if (!visible) root.problemDetail = ""
+    }
+
+    ErrorDetails {
+        id: bannerDetails
+        anchors.top: banner.bottom
+        x: Theme.spacing
+        width: parent.width - 2 * Theme.spacing
+        core: root.core
+        detail: banner.visible ? root.problemDetail : ""
     }
 
     Flickable {
         id: scroller
 
-        anchors.top: banner.visible ? banner.bottom : parent.top
+        anchors.top: bannerDetails.visible ? bannerDetails.bottom : banner.visible ? banner.bottom : parent.top
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom

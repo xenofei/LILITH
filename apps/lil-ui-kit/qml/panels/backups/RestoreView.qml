@@ -40,8 +40,12 @@ Column {
     property string phase: ""
     property var jobPercent: null
     property var _subscription: null
-    // The refusal of the call, or the job's failure, in the core's words.
+    // The refusal of the call, or the job's failure, in the core's words, and the error it came
+    // from (its `detail` shows under it, collapsed).
     property string problem: ""
+    property var problemError: null
+    readonly property alias problemDetails: problemDetails
+    readonly property alias listDetails: listDetails
     // The finished job's result: {folder, outcome, files, bytes, verified, mismatched, overlay}.
     property var result: null
     property string resultKind: ""
@@ -153,6 +157,7 @@ Column {
                 root._call = null
                 const job = r.structured && r.structured.job ? r.structured.job : null
                 if (!job || typeof job.job_id !== "string") {
+                    root.problemError = null
                     root.problem = "The core didn't answer."
                     return
                 }
@@ -161,6 +166,7 @@ Column {
             },
             error: e => {
                 root._call = null
+                root.problemError = e || null
                 root.problem = Words.shown(root.core, e && e.message ? e.message : "The core didn't answer.", 400)
             }
         })
@@ -201,6 +207,7 @@ Column {
                 if (id !== root.jobId)
                     return
                 root.ended()
+                root.problemError = e || null
                 root.problem = Words.shown(root.core, e && e.message ? e.message : "The core didn't answer.", 400)
             }
         })
@@ -212,6 +219,7 @@ Column {
             result = job.result.structured
             return
         }
+        problemError = job.error || null
         problem = job.error && job.error.message ? Words.shown(core, job.error.message, 400)
                                                   : "The restore didn't finish."
     }
@@ -295,6 +303,12 @@ Column {
         wrapMode: Text.Wrap
         Accessible.role: Accessible.StaticText
         Accessible.name: text
+    }
+    ErrorDetails {
+        id: listDetails
+        width: parent.width
+        core: root.core
+        detail: root.listError && root.listError.detail ? root.listError.detail.text : ""
     }
 
     // "What".
@@ -399,6 +413,14 @@ Column {
         wrapMode: Text.Wrap
         Accessible.role: Accessible.StaticText
         Accessible.name: text
+    }
+
+    ErrorDetails {
+        id: problemDetails
+        width: parent.width
+        core: root.core
+        detail: root.problem !== "" && root.problemError && root.problemError.detail
+                ? root.problemError.detail.text : ""
     }
 
     // The result.
