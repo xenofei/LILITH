@@ -102,6 +102,10 @@ pub const TOMBSTONES: usize = 4096;
 /// A client of the bus: the connection's `ConnCtx::conn_id`.
 pub type ClientId = u64;
 
+/// A client's own form of an event line ([`EventBus::attach_shaped`]): given its topic and
+/// line, the line to send instead, or `None` for the line as it is.
+pub type LineShape = Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
+
 /// Gives the current state of a topic, for a subscriber whose cursor the history no longer
 /// covers. It runs with no bus lock held (module docs).
 pub trait SnapshotProvider: Send + Sync {
@@ -396,12 +400,26 @@ impl EventBus {
     where
         L: From<String> + Send + 'static,
     {
+        self.attach_shaped(client, outbound, None);
+    }
+
+    /// [`EventBus::attach_to`], each line going through `shape` (its topic and line) first, for
+    /// a client that gets some events in another form: `shape` gives the line to send in its
+    /// place, or `None` to send it as it is. The history and every other client are untouched.
+    pub fn attach_shaped<L>(
+        &self,
+        client: ClientId,
+        outbound: mpsc::Sender<L>,
+        shape: Option<LineShape>,
+    ) where
+        L: From<String> + Send + 'static,
+    {
         let mut inner = self.lock();
         let entry = inner.clients.entry(client).or_insert_with(Client::new);
         entry.stop_forwarder();
         let stop = CancellationToken::new();
         entry.forwarder = Some(stop.clone());
-        tokio::spawn(forward(entry.pending.clone(), stop, outbound));
+        tokio::spawn(forward(entry.pending.clone(), stop, outbound, shape));
     }
 
     /// Subscribes `client` to `topics` (valid names), replaying from the cursors in `since`
@@ -876,18 +894,26 @@ fn event_line(topic: &str, seq: u64, kind: EventKind, data: Value) -> Arc<str> {
 
 /// A client's forwarder: moves its queued events into `outbound`, in order, until `stop` is
 /// cancelled or `outbound` closes. No lock is held across an `.await`.
-async fn forward<L>(pending: Arc<Pending>, stop: CancellationToken, outbound: mpsc::Sender<L>)
-where
+async fn forward<L>(
+    pending: Arc<Pending>,
+    stop: CancellationToken,
+    outbound: mpsc::Sender<L>,
+    shape: Option<LineShape>,
+) where
     L: From<String> + Send + 'static,
 {
     loop {
         let next = pending.lock().pop_front();
         match next {
             Some(item) => {
+                let line = shape
+                    .as_ref()
+                    .and_then(|s| s(&item.topic, &item.line))
+                    .unwrap_or_else(|| item.line.to_string());
                 tokio::select! {
                     biased;
                     () = stop.cancelled() => return,
-                    sent = outbound.send(item.line.to_string().into()) => {
+                    sent = outbound.send(line.into()) => {
                         if sent.is_err() {
                             return; // the connection's writer is gone
                         }

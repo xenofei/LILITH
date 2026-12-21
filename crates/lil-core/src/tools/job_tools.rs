@@ -38,7 +38,7 @@ use std::time::Duration;
 
 use lil_protocol::app::QueueState;
 use lil_protocol::estimate::Estimate;
-use lil_protocol::{EffectClass, ErrorBody, Listed, codes, listed_row};
+use lil_protocol::{CallerKind, EffectClass, ErrorBody, Listed, codes, listed_row};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +47,18 @@ use crate::jobs::{
     CancelSelector, JOB_LISTED_IDS, JOBS_MODULE, JobFilter, JobId, JobSummary, Lane, MAX_WAIT,
     MoveTo, NOTHING_CHANGED, RetryBatch,
 };
+
+/// `job` as `caller` gets it: for a caller that may not see paths (any but `ui:*` and `cli`), a
+/// plan 6c job's error is its plain line, with no detail
+/// ([`crate::backup::run::path_blind_error`]); any other job is as it is.
+fn for_caller(caller: &CallerKind, mut job: JobSummary) -> JobSummary {
+    if !super::backup_tools::is_owner(caller)
+        && let Some(error) = job.error.as_mut()
+    {
+        crate::backup::run::path_blind_error(&job.kind, error);
+    }
+    job
+}
 
 /// The retry tool's name: the dispatcher re-dispatches the call it retries.
 pub const JOB_RETRY: &str = "job.retry";
@@ -216,7 +228,9 @@ pub fn register_job_tools(reg: &mut Registry) {
                     ListResult {
                         jobs: jobs
                             .into_iter()
-                            .map(|job| listed_row(job, JOB_LISTED_IDS))
+                            .map(|job| {
+                                listed_row(for_caller(&ctx.session.caller, job), JOB_LISTED_IDS)
+                            })
                             .collect(),
                         next_cursor,
                         lanes,
@@ -241,6 +255,7 @@ pub fn register_job_tools(reg: &mut Registry) {
                     .jobs
                     .wait(&ctx.job_caller(), &JobId(args.job_id), timeout)
                     .await?;
+                let job = for_caller(&ctx.session.caller, job);
                 let summary = wait_summary(&job, done);
                 Ok((WaitResult { job, done }, summary))
             })
@@ -258,10 +273,13 @@ pub fn register_job_tools(reg: &mut Registry) {
                     .selector()
                     .map_err(|why| params_invalid(why, &ctx.trace_id))?;
                 let one = matches!(selector, CancelSelector::One(_));
-                let mut jobs = ctx
+                let mut jobs: Vec<JobSummary> = ctx
                     .jobs
                     .cancel_selected(&ctx.job_caller(), selector)
-                    .await?;
+                    .await?
+                    .into_iter()
+                    .map(|job| for_caller(&ctx.session.caller, job))
+                    .collect();
                 if one && let Some(job) = jobs.pop() {
                     let summary = format!("job {} is {}", job.job_id, job.status.wire());
                     return Ok((CancelResult::One { job: Box::new(job) }, summary));
@@ -333,6 +351,7 @@ pub fn register_job_tools(reg: &mut Registry) {
                     .jobs
                     .move_job(&ctx.job_caller(), &JobId(args.job_id), args.to)
                     .await?;
+                let job = for_caller(&ctx.session.caller, job);
                 let summary = format!("job {} moved", job.job_id);
                 Ok((JobResultOut { job }, summary))
             })

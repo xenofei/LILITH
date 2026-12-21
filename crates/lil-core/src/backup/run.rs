@@ -389,6 +389,57 @@ pub fn plain(message: &str) -> &str {
     message.strip_suffix(DETAILS_BELOW).unwrap_or(message)
 }
 
+/// The kinds of plan 6c's jobs, whose error may carry restic's own text as its `detail`.
+pub const DETAIL_KINDS: [&str; 3] = ["backup.run", "backup.restore", "integrity.run"];
+
+/// A 6c job's error as a caller that may not see paths gets it (only `ui:*` and `cli` may,
+/// Appendix L "Paths"): its plain line, never restic's text, so no `detail` and no " Details
+/// below." pointing at one. Any other kind's error is left as it is. Whether it changed.
+pub fn path_blind_error(kind: &str, error: &mut ErrorBody) -> bool {
+    if !DETAIL_KINDS.contains(&kind) {
+        return false;
+    }
+    let message = plain(&error.message).to_string();
+    let changed = error.detail.is_some() || message != error.message;
+    error.detail = None;
+    error.message = message;
+    changed
+}
+
+/// [`path_blind_error`] on a job as JSON (a `JobSummary`). Whether it changed.
+pub fn path_blind_job_value(job: &mut serde_json::Value) -> bool {
+    let Some(kind) = job.get("kind").and_then(|k| k.as_str()).map(str::to_string) else {
+        return false;
+    };
+    let Some(error) = job.get_mut("error").filter(|e| e.is_object()) else {
+        return false;
+    };
+    let Ok(mut body) = serde_json::from_value::<ErrorBody>(error.clone()) else {
+        return false;
+    };
+    if !path_blind_error(&kind, &mut body) {
+        return false;
+    }
+    *error = serde_json::to_value(body).expect("an error body serialises");
+    true
+}
+
+/// A `lil/event` line of the `jobs` or a `job:<id>` topic as a caller that may not see paths
+/// gets it: its job's error through [`path_blind_error`]; `None` when it needs no change.
+pub fn path_blind_event(topic: &str, line: &str) -> Option<String> {
+    if (topic != "jobs" && !topic.starts_with("job:")) || !line.contains("\"error\"") {
+        return None;
+    }
+    let mut event: serde_json::Value = serde_json::from_str(line.trim_end()).ok()?;
+    let job = event.get_mut("params")?.get_mut("data")?.get_mut("job")?;
+    if !path_blind_job_value(job) {
+        return None;
+    }
+    let mut out = event.to_string();
+    out.push_str(&line[line.trim_end().len()..]);
+    Some(out)
+}
+
 /// `backup.tool`'s message for a backup restic ended well but named no backup for.
 pub fn no_backup_saved(label: &str) -> String {
     format!("The backup tool ended without saving a backup on {label}.")

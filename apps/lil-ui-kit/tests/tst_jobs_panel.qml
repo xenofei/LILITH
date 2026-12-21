@@ -968,8 +968,11 @@ TestCase {
         verify(r.details.visible, "a Details section")
         compare(r.details.title, "Details")
         verify(!r.details.expanded, "collapsed")
+        // A click lands where the header is laid out: wait till the window's layout is done (a
+        // click sent before it can hit the section's old place).
+        verify(waitForPolish(t.window), "laid out")
         mouseClick(r.details.header)
-        verify(r.details.expanded, "opened")
+        tryVerify(() => r.details.expanded, 2000, "opened")
         const other = row(t.panel, "d2")
         compare(other.detailText, "")
         verify(!other.details.visible, "none without a detail")

@@ -56,9 +56,11 @@
 //!   status: `every_warning_status_line_is_appendix_ls`. An undo whose record stays (a live one,
 //!   or a start's) gets "LILITH couldn't finish undoing the add of <label>. …" till the retry
 //!   finishes it: `a_live_undo_whose_record_stays_is_finished_by_the_retry` and
-//!   `an_unseen_add_whose_record_stays_is_never_used`. An undo whose record is gone but whose
-//!   entry or folders stay gets "LILITH is still finishing undoing an earlier add of a backup
-//!   drive. …": `an_unseen_add_whose_entry_stays_is_finished_by_the_retry`. The builders of
+//!   `an_unseen_add_whose_record_stays_is_never_used`. An add of a drive whose earlier undone
+//!   add's entry or folders can't be removed first gets "LILITH is still finishing undoing an
+//!   earlier add of a backup drive. …": `an_unseen_add_whose_entry_stays_is_finished_by_the_retry`.
+//!   A left drive while the list of backup drives can't be read gets "LILITH couldn't read its
+//!   list of backup drives. …": `a_left_drive_whose_list_cant_be_read_names_no_drive`. The builders of
 //!   6c's messages, against Appendix D: `every_6c_message_builder_has_appendix_ds_words`.
 //!   Marks a start couldn't read refuse an
 //!   add till the next start: `marks_a_start_couldnt_read_refuse_an_add_till_the_next_start`.
@@ -77,7 +79,9 @@
 //!   `tst_backups.qml` `test_a_backup_tools_detail_is_collapsed_under_its_line`), and lil's
 //!   "Details: " line is `lil backup`'s (`an_errors_detail_follows_on_a_details_line`). A
 //!   caller that gets no detail gets the plain line without " Details below.":
-//!   `core/backup_tools.rs` `an_mcp_callers_status_has_the_plain_line_and_no_detail`.
+//!   `core/backup_tools.rs` `an_mcp_callers_status_has_the_plain_line_and_no_detail`, and in
+//!   jobs (`job.wait`, `jobs.list`, job events)
+//!   `an_mcp_callers_jobs_have_the_plain_line_and_no_detail`.
 //! - **Every `backups` event's owner text**: `backup_changed`'s status `line` and
 //!   `integrity_mismatch`'s `message` ("A sealed file or a database no longer matches its
 //!   record. Restore it from a backup."): `core/backup_tools.rs`

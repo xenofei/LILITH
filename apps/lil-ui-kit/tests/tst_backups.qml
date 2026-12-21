@@ -1223,8 +1223,10 @@ TestCase {
         compare(card.runDetails.title, "Details")
         compare(card.runDetails.detailText, "Fatal: repository contains errors")
         verify(!card.runDetails.expanded, "collapsed")
+        // A click lands where the header is laid out: wait till the window's layout is done.
+        verify(waitForPolish(card.Window.window), "laid out")
         mouseClick(card.runDetails.header)
-        verify(card.runDetails.expanded, "opened")
+        tryVerify(() => card.runDetails.expanded, 2000, "opened")
         verify(!panel.cardRepeater.itemAt(1).runDetails.visible, "none without a detail")
         // A refusal with a detail: under the banner, collapsed; one without: none.
         panel.backUpButton.click()

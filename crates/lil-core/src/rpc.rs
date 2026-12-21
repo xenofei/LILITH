@@ -1537,9 +1537,16 @@ impl RpcRouter {
             CallerKind::Ui(_) => lil_platform::process::open(session.client_pid).ok(),
             _ => None,
         };
+        // A caller that may not see paths gets a 6c job's error as its plain line, with no
+        // detail (Appendix L "Paths"), in events as in the job tools.
+        let shape: Option<crate::events::LineShape> =
+            (!matches!(session.caller, CallerKind::Ui(_) | CallerKind::Cli)).then(|| {
+                Arc::new(crate::backup::run::path_blind_event) as crate::events::LineShape
+            });
         self.settle_ready(conn.conn_id, session, &p.build_id, app);
         // Events can reach the connection from now on.
-        self.events.attach_to(conn.conn_id, conn.outbound.clone());
+        self.events
+            .attach_shaped(conn.conn_id, conn.outbound.clone(), shape);
         // 9. The reply.
         Some(outcome(id, Outcome::Ok(result)))
     }

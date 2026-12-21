@@ -561,7 +561,24 @@ fn path_starts_at(text: &str, i: usize) -> bool {
     let restic_form = at(0) == Some(b'/')
         && at(1).is_some_and(|c| c.is_ascii_alphabetic())
         && at(2) == Some(b'/');
-    drive || unc || slash_unc || rooted || restic_form
+    // A file URL (`file://C:/x`, `file:///C:/x`, `file://server/share`), scheme and all.
+    let file_url = b.len() >= i + 6 && b[i..i + 6].eq_ignore_ascii_case(b"file:/");
+    drive || unc || slash_unc || rooted || restic_form || file_url
+}
+
+/// Where a path that starts at byte `i` of `text` straight after a quote (`'` or `"`) ends: at
+/// its matching closing quote, the last of that quote on its line before `": "` (restic's
+/// `<op> <path>: <error>`) or the line's end, so a quote inside a name (`'Rock 'n' Roll'`) stays
+/// in the path. `None` when it doesn't follow a quote, or no closing quote is on its line.
+fn quoted_end(text: &str, i: usize) -> Option<usize> {
+    let q = *text.as_bytes().get(i.checked_sub(1)?)?;
+    if q != b'\'' && q != b'"' {
+        return None;
+    }
+    let rest = &text[i..];
+    let line = &rest[..rest.find(['\n', '\r']).unwrap_or(rest.len())];
+    let upto = &line[..line.find(": ").unwrap_or(line.len())];
+    upto.rfind(q as char).map(|at| i + at)
 }
 
 /// `text` with every path replaced by [`PATH_MARK`]: first each of `known` (the repository, the
@@ -602,7 +619,10 @@ pub fn without_paths(text: &str, known: &[&Path]) -> String {
             } else {
                 0
             };
-            let end = i + skip + path_ends_at(&out[i + skip..]);
+            let end = match quoted_end(&out, i) {
+                Some(end) => end,
+                None => i + skip + path_ends_at(&out[i + skip..]),
+            };
             scrubbed.push_str(PATH_MARK);
             i = end;
             continue;
@@ -1509,6 +1529,24 @@ mod tests {
             (r"{D:\ws\a.txt: gone", "{<path>: gone"),
             // A path rooted with no drive.
             (r"open \Users\Fake\x.txt: denied", "open <path>: denied"),
+            // A file URL, with two slashes or three.
+            (
+                "open file://C:/Users/Fake/x.txt: denied",
+                "open <path>: denied",
+            ),
+            (
+                "open file:///C:/Users/Fake/x.txt: denied",
+                "open <path>: denied",
+            ),
+            // A quoted path ends at its matching closing quote, so a quote inside it stays in.
+            (
+                r"remove 'C:\Music\Rock 'n' Roll\x.txt': denied",
+                "remove '<path>': denied",
+            ),
+            (
+                r#"open "D:\a "b" c\x.txt" failed"#,
+                r#"open "<path>" failed"#,
+            ),
             // An apostrophe inside a quoted path.
             (
                 r"remove 'C:\Users\Fake\O'Brien\notes.txt': denied",
