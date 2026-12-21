@@ -6,25 +6,32 @@
 //! **Scopes and cycles.** Each open workspace is a scope (its id): a cycle of it checks its
 //! sealed files, manifest by manifest in path order and each manifest's files in path order, then
 //! its `state.db`. The suite's own `state.db` is the scope [`SUITE_SCOPE`], with a cycle of its
-//! own. What a scope's cycle has done ([`Cycle`]: the cursor, the databases done, the counts) and
-//! its findings are kept in the suite `state.db` (suite migration 18), so a restart continues
-//! where it stopped.
+//! own. What a scope's cycle has done ([`Cycle`]: the cursor, the databases done, the counts),
+//! the file a step stopped in partway and the findings are kept in the suite `state.db` (suite
+//! migrations 18 and 19), so a restart continues where it stopped.
 //!
-//! **A step** ([`Pass::step`]) checks from the cursor until it has read [`STEP_BYTES`] (a file or
-//! database larger than that is checked alone, in a step of its own), then saves the cursor, the
-//! findings and the counts in one transaction. Its reads run on a blocking thread, through the
-//! core's [`Probe`], and a database is checked through a read-only connection of its own, so no
-//! call ever waits for a step. `stop` is asked before each file and each block of [`BLOCK`]
-//! bytes, and while a database is checked: once it says so the step ends, the file it was
-//! reading unchecked (the next step reads it again).
+//! **A step** ([`Pass::step`]) checks from the cursor until it has read [`Timing::step_bytes`] or
+//! looked at [`Timing::step_files`] files, then saves the cursor, the findings and the counts in
+//! one transaction. It stops partway through a file when its bytes run out, and keeps that
+//! file's hash state ([`Partial`]: the SHA-256 state, the offset, and what tells an empty, all-zero
+//! or LFS-pointer file) with the cursor: the next step goes on from that offset when the file is
+//! still the same one (its file id, size and last write), and reads it from the start when it
+//! changed. A database is checked whole by `quick_check`: it waits for a step of its own when it
+//! doesn't fit what is left of one. Its reads run on a blocking thread, through the core's
+//! [`Probe`], and a database is checked through a read-only connection of its own, so no call
+//! ever waits for a step. `stop` is asked before each file and each block of [`BLOCK`] bytes, and
+//! while a database is checked: once it says so the step ends, keeping the file it was reading
+//! partway.
 //!
 //! **What a check finds** ([`Kind`]): a sealed file that isn't there is `missing`; one whose
 //! SHA-256 (an LFS pointer's `oid`) isn't its manifest's is `damaged` when it is empty or all
-//! zeros (CORE-034's marks, told by the file itself) and `changed` otherwise; a database whose
-//! `quick_check` fails, or that can't be read as a database, is `database`. A file that is
+//! zeros (the part of CORE-034's mark the file itself tells) and `changed` otherwise; a database
+//! whose `quick_check` fails, or that can't be read as a database, is `database`. A file that is
 //! online-only in a synced folder (a cloud placeholder, [`FileIdentity::is_cloud_placeholder`])
 //! is never opened, so never downloaded: it is counted as skipped, and its finding, if it has
-//! one, stays.
+//! one, stays; an online-only manifest is counted apart (`skipped_manifests`), and its files'
+//! findings stay. A file, manifest or database that can't be read now (locked, denied, not
+//! parsed) is no finding either way: a finding it has stays.
 //!
 //! **Findings** are raised once: a later cycle that finds one again keeps it as it is (its
 //! `found_at` too), a check that finds the file or database matching again drops it, and a
@@ -37,17 +44,19 @@
 //! No path is ever in a log line here: paths go only into the findings, which the tools give to
 //! `ui:*` and `cli` callers alone (Appendix L "Paths").
 
-use std::io::{self, Read as _};
+use std::collections::HashSet;
+use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use lil_platform::Clock;
-use lil_platform::fs::Probe;
+use lil_platform::fs::{FileIdentity, Probe};
 use rusqlite::{OptionalExtension as _, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use sha2::digest::common::hazmat::{SerializableState as _, SerializedState};
 use sha2::{Digest as _, Sha256};
 
 use super::records::sql;
@@ -61,6 +70,9 @@ pub const SUITE_SCOPE: &str = "suite";
 
 /// The most a step reads before it saves its cursor (OPS-109).
 pub const STEP_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The most files a step looks at, so its one transaction stays small.
+pub const STEP_FILES: u64 = 1000;
 
 /// How much of a file is read between two looks at `stop`.
 pub const BLOCK: usize = 1024 * 1024;
@@ -94,6 +106,8 @@ pub struct Timing {
     pub idle_after: Duration,
     /// The most a step reads.
     pub step_bytes: u64,
+    /// The most files a step looks at.
+    pub step_files: u64,
     /// How long after a cycle ended the next one starts.
     pub cycle_every: Duration,
     /// How often the core looks whether a step may run.
@@ -105,6 +119,7 @@ impl Default for Timing {
         Timing {
             idle_after: IDLE_AFTER,
             step_bytes: STEP_BYTES,
+            step_files: STEP_FILES,
             cycle_every: CYCLE_EVERY,
             poll: POLL,
         }
@@ -168,6 +183,8 @@ pub struct Status {
     /// The online-only files skipped: by the last cycle that ended, or by the one under way
     /// while none has ended.
     pub skipped: u64,
+    /// The online-only manifests skipped, whose files weren't checked: counted as `skipped`.
+    pub skipped_manifests: u64,
     /// At most [`FINDINGS_LISTED`], oldest first.
     pub findings: Vec<Finding>,
     /// Every finding of the scopes.
@@ -184,7 +201,7 @@ pub struct Cycle {
     /// A cycle is under way.
     pub running: bool,
     /// The last file checked: its manifest's workspace-relative path and its path in the asset
-    /// folder.
+    /// folder; an empty path for a manifest whose files weren't listed (online-only, unreadable).
     pub cursor: Option<(String, String)>,
     /// The databases of the cycle checked so far.
     pub databases_done: u32,
@@ -192,6 +209,10 @@ pub struct Cycle {
     pub skipped: u64,
     /// Those the last cycle that ended skipped.
     pub last_skipped: u64,
+    /// The online-only manifests the cycle under way skipped.
+    pub skipped_manifests: u64,
+    /// Those the last cycle that ended skipped.
+    pub last_skipped_manifests: u64,
     pub percent: u8,
     /// When the last cycle ended, Unix seconds.
     pub last_full: Option<i64>,
@@ -244,16 +265,52 @@ pub enum Start {
 pub struct Report {
     /// No cycle was under way or due: the step did nothing.
     pub idle: bool,
+    /// The files whose check ended in this step (found, matched, missing, or mismatched).
     pub checked_files: u64,
     pub checked_bytes: u64,
     /// The new findings, for one event each.
     pub found: Vec<Kind>,
     /// The online-only files it skipped.
     pub skipped: u64,
+    /// The online-only manifests it skipped.
+    pub skipped_manifests: u64,
     /// The cycle ended in this step.
     pub cycle_done: bool,
     /// `stop` ended it before its budget or its cycle did.
     pub stopped: bool,
+}
+
+/// The file a step stopped in partway (module docs): which file, as it was, and its hash so far.
+#[derive(Clone)]
+pub struct Partial {
+    /// Its finding's path (workspace-relative).
+    path: String,
+    file_id: Option<[u8; 16]>,
+    size: u64,
+    last_write: i64,
+    /// The bytes hashed so far.
+    offset: u64,
+    hasher: Sha256,
+    /// Every byte so far is zero.
+    zeros: bool,
+    /// Its first bytes, up to an LFS pointer's longest.
+    head: Vec<u8>,
+}
+
+impl std::fmt::Debug for Partial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Partial")
+            .field("offset", &self.offset)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Partial {
+    /// Whether `id` is still the file this was read from.
+    fn same_file(&self, id: &FileIdentity) -> bool {
+        self.file_id == id.file_id && self.size == id.size && self.last_write == id.last_write
+    }
 }
 
 /// What a step's walk learned about one path.
@@ -263,7 +320,7 @@ enum Seen {
     Matches,
     /// It doesn't: a finding of it is made, or kept.
     Mismatch(Kind),
-    /// It wasn't read (online-only): a finding of it stays.
+    /// It wasn't read (online-only, or unreadable now): a finding of it stays.
     Kept,
 }
 
@@ -279,13 +336,19 @@ struct Look {
 #[derive(Debug, Default)]
 struct Walked {
     looks: Vec<Look>,
-    /// Folders whose findings stay: an online-only manifest's asset folder.
+    /// Folders whose findings stay: an online-only or unreadable manifest's asset folder.
     kept_under: Vec<String>,
     cursor: Option<(String, String)>,
+    /// The file the step stopped in partway, if it did.
+    partial: Option<Partial>,
     databases_done: u32,
+    /// The files whose check ended.
     files: u64,
+    /// The files looked at, for [`Timing::step_files`].
+    visited: u64,
     bytes: u64,
     skipped: u64,
+    skipped_manifests: u64,
     stopped: bool,
     /// Every file and database of the cycle is checked.
     done: bool,
@@ -367,8 +430,8 @@ impl Pass {
         }
     }
 
-    /// One step of `target`'s cycle (module docs): at most `budget` bytes read, unless one file
-    /// or database is larger, ended early once `stop` says so.
+    /// One step of `target`'s cycle (module docs): at most `timing.step_bytes` read (a database
+    /// alone excepted) and `timing.step_files` files looked at, ended early once `stop` says so.
     ///
     /// # Errors
     /// The database's errors; nothing is saved then, and the next step checks the same files.
@@ -376,10 +439,14 @@ impl Pass {
         &self,
         target: &Target,
         start: Start,
-        budget: u64,
+        timing: Timing,
         stop: Stop,
     ) -> Result<Report, StateError> {
-        let mut cycle = self.cycle(&target.scope).await?;
+        let scope = target.scope.clone();
+        let (mut cycle, mut partial) = self
+            .db
+            .call(move |conn| Ok((read_cycle(conn, &scope)?, read_partial(conn, &scope)?)))
+            .await?;
         if self.starts(&cycle, start) {
             cycle = Cycle {
                 cycle: cycle.cycle + 1,
@@ -388,9 +455,12 @@ impl Pass {
                 databases_done: 0,
                 skipped: 0,
                 last_skipped: cycle.last_skipped,
+                skipped_manifests: 0,
+                last_skipped_manifests: cycle.last_skipped_manifests,
                 percent: 0,
                 last_full: cycle.last_full,
             };
+            partial = None;
         } else if !cycle.running {
             return Ok(Report {
                 idle: true,
@@ -400,9 +470,11 @@ impl Pass {
         let walked = {
             let (target, from) = (target.clone(), cycle.clone());
             let (probe, fp) = (self.probe.clone(), self.fp.clone());
-            tokio::task::spawn_blocking(move || walk(&target, &from, budget, &*probe, &fp, &*stop))
-                .await
-                .map_err(|e| StateError::Io(format!("an integrity step's thread failed: {e}")))?
+            tokio::task::spawn_blocking(move || {
+                walk(&target, &from, partial, timing, &*probe, &fp, &*stop)
+            })
+            .await
+            .map_err(|e| StateError::Io(format!("an integrity step's thread failed: {e}")))?
         };
         let now = self.now_secs();
         let scope = target.scope.clone();
@@ -412,6 +484,7 @@ impl Pass {
             checked_bytes: walked.bytes,
             found: Vec::new(),
             skipped: walked.skipped,
+            skipped_manifests: walked.skipped_manifests,
             cycle_done: walked.done,
             stopped: walked.stopped,
         };
@@ -419,11 +492,12 @@ impl Pass {
             .db
             .call(move |conn| save(conn, &scope, &cycle, &walked, now))
             .await?;
-        tracing::info!(
+        tracing::debug!(
             files = report.checked_files,
             bytes = report.checked_bytes,
             found = found.len(),
             skipped = report.skipped,
+            skipped_manifests = report.skipped_manifests,
             cycle_done = report.cycle_done,
             stopped = report.stopped,
             "an integrity step"
@@ -475,15 +549,20 @@ impl Pass {
                     .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
                     .map_err(|e| sql(&e))?;
                 let total = u64::try_from(total).unwrap_or(0);
-                let skipped = if cycle.running && cycle.last_full.is_none() {
-                    cycle.skipped
-                } else {
-                    cycle.last_skipped
-                };
+                let under_way = cycle.running && cycle.last_full.is_none();
                 Ok(Status {
                     last_full: cycle.last_full.map(lil_schema::time::rfc3339),
                     cursor_percent: cycle.percent,
-                    skipped,
+                    skipped: if under_way {
+                        cycle.skipped
+                    } else {
+                        cycle.last_skipped
+                    },
+                    skipped_manifests: if under_way {
+                        cycle.skipped_manifests
+                    } else {
+                        cycle.last_skipped_manifests
+                    },
                     findings_cut: (total > findings.len() as u64).then_some(true),
                     findings,
                     findings_total: total,
@@ -493,11 +572,19 @@ impl Pass {
     }
 }
 
+fn count(n: i64) -> u64 {
+    u64::try_from(n).unwrap_or(0)
+}
+
+fn signed(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
 /// The kept cycle of `scope` (the default before its first).
 fn read_cycle(conn: &rusqlite::Connection, scope: &str) -> Result<Cycle, StateError> {
     conn.query_row(
         "SELECT cycle, running, cursor_manifest, cursor_file, databases_done, skipped,
-                last_skipped, percent, last_full_utc
+                last_skipped, percent, last_full_utc, skipped_manifests, last_skipped_manifests
          FROM integrity_cycles WHERE scope = ?1",
         params![scope],
         |r| {
@@ -508,10 +595,12 @@ fn read_cycle(conn: &rusqlite::Connection, scope: &str) -> Result<Cycle, StateEr
                 running: r.get::<_, i64>(1)? != 0,
                 cursor: manifest.zip(file),
                 databases_done: u32::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
-                skipped: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
-                last_skipped: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
+                skipped: count(r.get(5)?),
+                last_skipped: count(r.get(6)?),
                 percent: u8::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
                 last_full: r.get(8)?,
+                skipped_manifests: count(r.get(9)?),
+                last_skipped_manifests: count(r.get(10)?),
             })
         },
     )
@@ -520,9 +609,53 @@ fn read_cycle(conn: &rusqlite::Connection, scope: &str) -> Result<Cycle, StateEr
     .map_err(|e| sql(&e))
 }
 
+/// The file `scope`'s last step stopped in partway; none when its kept hash state doesn't read
+/// (the file is then read from its start).
+fn read_partial(conn: &rusqlite::Connection, scope: &str) -> Result<Option<Partial>, StateError> {
+    let row = conn
+        .query_row(
+            "SELECT path, file_id, size, last_write, offset, hash_state, zeros, head
+             FROM integrity_partial WHERE scope = ?1",
+            params![scope],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<Vec<u8>>>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, Vec<u8>>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Vec<u8>>(7)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| sql(&e))?;
+    Ok(row.and_then(
+        |(path, file_id, size, last_write, offset, state, zeros, head)| {
+            let file_id = match file_id {
+                Some(bytes) => Some(<[u8; 16]>::try_from(bytes.as_slice()).ok()?),
+                None => None,
+            };
+            let state = SerializedState::<Sha256>::try_from(state.as_slice()).ok()?;
+            Some(Partial {
+                path,
+                file_id,
+                size: count(size),
+                last_write,
+                offset: count(offset),
+                hasher: Sha256::deserialize(&state).ok()?,
+                zeros: zeros != 0,
+                head,
+            })
+        },
+    ))
+}
+
 /// Saves what a step of `scope` walked, in one transaction: each path's finding made, kept or
-/// dropped, the cycle's cursor and counts, and at the cycle's end the findings it didn't find
-/// again dropped. Returns the new findings' kinds.
+/// dropped, the file read partway, the cycle's cursor and counts, and at the cycle's end the
+/// findings it didn't find again dropped. Returns the new findings' kinds.
 fn save(
     conn: &mut rusqlite::Connection,
     scope: &str,
@@ -532,53 +665,118 @@ fn save(
 ) -> Result<Vec<Kind>, StateError> {
     let tx = conn.transaction().map_err(|e| sql(&e))?;
     let mut found = Vec::new();
-    for look in &walked.looks {
-        match &look.seen {
-            Seen::Matches => {
-                tx.execute(
-                    "DELETE FROM integrity_findings WHERE scope = ?1 AND path = ?2",
-                    params![scope, look.path],
-                )
-                .map_err(|e| sql(&e))?;
-            }
-            Seen::Kept => {
-                tx.execute(
-                    "UPDATE integrity_findings SET cycle = ?3 WHERE scope = ?1 AND path = ?2",
-                    params![scope, look.path, from.cycle],
-                )
-                .map_err(|e| sql(&e))?;
-            }
-            Seen::Mismatch(kind) => {
-                let made = tx
-                    .execute(
-                        "INSERT INTO integrity_findings (scope, path, kind, ref, found_utc, cycle)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                         ON CONFLICT(scope, path) DO NOTHING",
-                        params![scope, look.path, kind.as_str(), look.r#ref, now, from.cycle],
-                    )
+    // The paths that have a finding: only those are dropped or kept.
+    let have: HashSet<String> = {
+        let mut stmt = tx
+            .prepare_cached("SELECT path FROM integrity_findings WHERE scope = ?1")
+            .map_err(|e| sql(&e))?;
+        stmt.query_map(params![scope], |r| r.get::<_, String>(0))
+            .and_then(|rows| rows.collect::<rusqlite::Result<HashSet<_>>>())
+            .map_err(|e| sql(&e))?
+    };
+    {
+        let mut drop_one = tx
+            .prepare_cached("DELETE FROM integrity_findings WHERE scope = ?1 AND path = ?2")
+            .map_err(|e| sql(&e))?;
+        let mut keep = tx
+            .prepare_cached(
+                "UPDATE integrity_findings SET cycle = ?3 WHERE scope = ?1 AND path = ?2",
+            )
+            .map_err(|e| sql(&e))?;
+        let mut again = tx
+            .prepare_cached(
+                "UPDATE integrity_findings SET kind = ?3, ref = ?4, cycle = ?5
+                 WHERE scope = ?1 AND path = ?2",
+            )
+            .map_err(|e| sql(&e))?;
+        let mut make = tx
+            .prepare_cached(
+                "INSERT INTO integrity_findings (scope, path, kind, ref, found_utc, cycle)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .map_err(|e| sql(&e))?;
+        for look in &walked.looks {
+            let had = have.contains(&look.path);
+            match &look.seen {
+                Seen::Matches if had => {
+                    drop_one
+                        .execute(params![scope, look.path])
+                        .map_err(|e| sql(&e))?;
+                }
+                Seen::Kept if had => {
+                    keep.execute(params![scope, look.path, from.cycle])
+                        .map_err(|e| sql(&e))?;
+                }
+                Seen::Matches | Seen::Kept => {}
+                Seen::Mismatch(kind) if had => {
+                    again
+                        .execute(params![
+                            scope,
+                            look.path,
+                            kind.as_str(),
+                            look.r#ref,
+                            from.cycle
+                        ])
+                        .map_err(|e| sql(&e))?;
+                }
+                Seen::Mismatch(kind) => {
+                    make.execute(params![
+                        scope,
+                        look.path,
+                        kind.as_str(),
+                        look.r#ref,
+                        now,
+                        from.cycle
+                    ])
                     .map_err(|e| sql(&e))?;
-                if made == 1 {
                     found.push(*kind);
-                } else {
-                    tx.execute(
-                        "UPDATE integrity_findings SET kind = ?3, ref = ?4, cycle = ?5
-                         WHERE scope = ?1 AND path = ?2",
-                        params![scope, look.path, kind.as_str(), look.r#ref, from.cycle],
-                    )
-                    .map_err(|e| sql(&e))?;
                 }
             }
         }
+        let mut keep_under = tx
+            .prepare_cached(
+                "UPDATE integrity_findings SET cycle = ?3
+                 WHERE scope = ?1 AND substr(path, 1, length(?2) + 1) = ?2 || '/'",
+            )
+            .map_err(|e| sql(&e))?;
+        for folder in &walked.kept_under {
+            keep_under
+                .execute(params![scope, folder, from.cycle])
+                .map_err(|e| sql(&e))?;
+        }
     }
-    for folder in &walked.kept_under {
-        tx.execute(
-            "UPDATE integrity_findings SET cycle = ?3
-             WHERE scope = ?1 AND substr(path, 1, length(?2) + 1) = ?2 || '/'",
-            params![scope, folder, from.cycle],
-        )
-        .map_err(|e| sql(&e))?;
+    match &walked.partial {
+        Some(p) if !walked.done => {
+            tx.execute(
+                "INSERT INTO integrity_partial (scope, path, file_id, size, last_write, offset,
+                         hash_state, zeros, head)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(scope) DO UPDATE SET path = ?2, file_id = ?3, size = ?4,
+                     last_write = ?5, offset = ?6, hash_state = ?7, zeros = ?8, head = ?9",
+                params![
+                    scope,
+                    p.path,
+                    p.file_id.map(|id| id.to_vec()),
+                    signed(p.size),
+                    p.last_write,
+                    signed(p.offset),
+                    p.hasher.serialize().as_slice(),
+                    i64::from(p.zeros),
+                    p.head,
+                ],
+            )
+            .map_err(|e| sql(&e))?;
+        }
+        _ => {
+            tx.execute(
+                "DELETE FROM integrity_partial WHERE scope = ?1",
+                params![scope],
+            )
+            .map_err(|e| sql(&e))?;
+        }
     }
     let skipped = from.skipped + walked.skipped;
+    let skipped_manifests = from.skipped_manifests + walked.skipped_manifests;
     let (cursor_manifest, cursor_file) = walked.cursor.clone().unzip();
     if walked.done {
         tx.execute(
@@ -587,33 +785,33 @@ fn save(
         )
         .map_err(|e| sql(&e))?;
     }
+    let done = walked.done;
     tx.execute(
         "INSERT INTO integrity_cycles (scope, cycle, running, cursor_manifest, cursor_file,
-                 databases_done, skipped, last_skipped, percent, last_full_utc)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 databases_done, skipped, last_skipped, percent, last_full_utc,
+                 skipped_manifests, last_skipped_manifests)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(scope) DO UPDATE SET cycle = ?2, running = ?3, cursor_manifest = ?4,
              cursor_file = ?5, databases_done = ?6, skipped = ?7, last_skipped = ?8,
-             percent = ?9, last_full_utc = ?10",
+             percent = ?9, last_full_utc = ?10, skipped_manifests = ?11,
+             last_skipped_manifests = ?12",
         params![
             scope,
             from.cycle,
-            i64::from(!walked.done),
+            i64::from(!done),
             cursor_manifest,
             cursor_file,
             i64::from(walked.databases_done),
-            i64::try_from(skipped).unwrap_or(i64::MAX),
-            i64::try_from(if walked.done {
-                skipped
+            signed(skipped),
+            signed(if done { skipped } else { from.last_skipped }),
+            i64::from(if done { 100 } else { walked.percent }),
+            if done { Some(now) } else { from.last_full },
+            signed(skipped_manifests),
+            signed(if done {
+                skipped_manifests
             } else {
-                from.last_skipped
-            })
-            .unwrap_or(i64::MAX),
-            i64::from(if walked.done { 100 } else { walked.percent }),
-            if walked.done {
-                Some(now)
-            } else {
-                from.last_full
-            },
+                from.last_skipped_manifests
+            }),
         ],
     )
     .map_err(|e| sql(&e))?;
@@ -621,18 +819,22 @@ fn save(
     Ok(found)
 }
 
-/// The step's reads (module docs), on a blocking thread: from `from`'s cursor until `budget` is
-/// read, the cycle's files and databases are all checked, or `stop` says so.
+/// The step's reads (module docs), on a blocking thread: from `from`'s cursor (and the file
+/// `partial` stopped in) until the step's bytes or files run out, the cycle's files and databases
+/// are all checked, or `stop` says so.
 fn walk(
     target: &Target,
     from: &Cycle,
-    budget: u64,
+    partial: Option<Partial>,
+    timing: Timing,
     probe: &dyn Probe,
     fp: &FailPoints,
     stop: &(dyn Fn() -> bool + Send + Sync),
 ) -> Walked {
+    let budget = timing.step_bytes.max(1);
     let mut w = Walked {
         cursor: from.cursor.clone(),
+        partial,
         databases_done: from.databases_done,
         ..Walked::default()
     };
@@ -649,16 +851,13 @@ fn walk(
             .checked_div(units)
             .map_or(0, |p| u8::try_from(p).unwrap_or(100))
     };
-    // Whether `size` more bytes still fit the step: the first file or database always does.
-    let fits = |w: &Walked, size: u64| {
-        w.files == 0 && w.databases_done == from.databases_done
-            || w.bytes.saturating_add(size) <= budget
-    };
     if let Some(files) = &target.files
         && from.databases_done == 0
     {
         for (i, manifest) in manifests.iter().enumerate() {
             let after = match &w.cursor {
+                // A manifest whose files weren't listed (online-only, or unreadable) is done.
+                Some((m, f)) if m == manifest && f.is_empty() => continue,
                 Some((m, f)) if m == manifest => Some(f.clone()),
                 Some((m, _)) if m > manifest => continue,
                 _ => None,
@@ -671,8 +870,19 @@ fn walk(
             let Some(folder) = asset_folder(manifest) else {
                 continue;
             };
-            let Some(hashes) = sealed_files(probe, &files.root, manifest, folder, &mut w) else {
-                continue;
+            let hashes = match sealed_files(probe, &files.root, manifest) {
+                Listed::Files(hashes) => hashes,
+                Listed::Online => {
+                    w.skipped_manifests += 1;
+                    w.kept_under.push(folder.to_string());
+                    w.cursor = Some((manifest.clone(), String::new()));
+                    continue;
+                }
+                Listed::Unread => {
+                    w.kept_under.push(folder.to_string());
+                    w.cursor = Some((manifest.clone(), String::new()));
+                    continue;
+                }
             };
             for (inner, want) in hashes {
                 if after.as_ref().is_some_and(|a| inner <= *a) {
@@ -682,72 +892,81 @@ fn walk(
                 let Ok(rel) = relative(&path) else {
                     continue;
                 };
-                let abs = files.root.join(rel);
-                let size = probe.identity(&abs).map_or(0, |id| id.size);
-                if !fits(&w, size) {
+                if w.visited >= timing.step_files || w.bytes >= budget {
                     return w;
                 }
                 if stop() {
                     w.stopped = true;
                     return w;
                 }
-                let seen = match check_file(probe, &abs, &want, fp, stop) {
-                    Checked::Stopped => {
-                        w.stopped = true;
+                // The file a step stopped in is the first after the cursor; any other drops it.
+                let resume = w.partial.take().filter(|p| p.path == path);
+                let abs = files.root.join(rel);
+                let limit = budget - w.bytes;
+                w.visited += 1;
+                let seen = match check_file(probe, &abs, &path, &want, resume, limit, fp, stop) {
+                    Checked::Paused {
+                        partial,
+                        bytes,
+                        stopped,
+                    } => {
+                        w.bytes += bytes;
+                        w.partial = partial;
+                        w.stopped = stopped;
                         return w;
                     }
-                    Checked::Unread => None,
+                    Checked::Unread => Seen::Kept,
                     Checked::Skipped => {
                         w.skipped += 1;
-                        Some(Seen::Kept)
+                        Seen::Kept
                     }
-                    Checked::Missing => Some(Seen::Mismatch(Kind::Missing)),
+                    Checked::Missing => {
+                        w.files += 1;
+                        Seen::Mismatch(Kind::Missing)
+                    }
                     Checked::Read { bytes, seen } => {
+                        w.files += 1;
                         w.bytes += bytes;
-                        Some(seen)
+                        seen
                     }
                 };
-                w.files += 1;
-                if let Some(seen) = seen {
-                    w.looks.push(Look {
-                        r#ref: sealed_ref(&files.workspace_id, manifest, &inner),
-                        path,
-                        seen,
-                    });
-                }
+                w.looks.push(Look {
+                    r#ref: sealed_ref(&files.workspace_id, manifest, &inner),
+                    path,
+                    seen,
+                });
                 w.cursor = Some((manifest.clone(), inner));
             }
         }
     }
+    w.partial = None;
     let files_units = manifests.len();
     while (w.databases_done as usize) < target.databases.len() {
         let db = &target.databases[w.databases_done as usize];
         w.percent = share(files_units + w.databases_done as usize);
         let size = probe.identity(&db.file).map_or(0, |id| id.size);
-        if !fits(&w, size) {
+        // A database is checked whole: alone in a step when it doesn't fit what is left.
+        if w.bytes > 0 && w.bytes.saturating_add(size) > budget {
             return w;
         }
         if stop() {
             w.stopped = true;
             return w;
         }
-        match quick_check(&db.file, stop) {
+        let seen = match quick_check(&db.file, stop) {
             DbCheck::Stopped => {
                 w.stopped = true;
                 return w;
             }
-            DbCheck::Unread => {}
-            DbCheck::Ok => w.looks.push(Look {
-                path: db.path.clone(),
-                r#ref: None,
-                seen: Seen::Matches,
-            }),
-            DbCheck::Failed => w.looks.push(Look {
-                path: db.path.clone(),
-                r#ref: None,
-                seen: Seen::Mismatch(Kind::Database),
-            }),
-        }
+            DbCheck::Unread => Seen::Kept,
+            DbCheck::Ok => Seen::Matches,
+            DbCheck::Failed => Seen::Mismatch(Kind::Database),
+        };
+        w.looks.push(Look {
+            path: db.path.clone(),
+            r#ref: None,
+            seen,
+        });
         w.bytes += size;
         w.databases_done += 1;
     }
@@ -756,27 +975,39 @@ fn walk(
     w
 }
 
-/// The sealed files of the manifest at `manifest` (workspace-relative; its asset folder
-/// `folder`), by their path in the asset folder, in path order: `None` when the manifest can't
-/// be read (gone, or not one) and when it is online-only, whose files' findings then stay.
-fn sealed_files(
-    probe: &dyn Probe,
-    root: &Path,
-    manifest: &str,
-    folder: &str,
-    w: &mut Walked,
-) -> Option<Vec<(String, String)>> {
-    let abs = root.join(relative(manifest).ok()?);
-    let id = probe.identity(&abs).ok()?;
+/// What a manifest lists.
+enum Listed {
+    /// Its sealed files, by their path in the asset folder, in path order.
+    Files(Vec<(String, String)>),
+    /// It is online-only: never opened.
+    Online,
+    /// It can't be read or parsed now.
+    Unread,
+}
+
+/// The sealed files of the manifest at `manifest` (workspace-relative).
+fn sealed_files(probe: &dyn Probe, root: &Path, manifest: &str) -> Listed {
+    let Ok(rel) = relative(manifest) else {
+        return Listed::Unread;
+    };
+    let abs = root.join(rel);
+    let Ok(id) = probe.identity(&abs) else {
+        return Listed::Unread;
+    };
     if id.is_cloud_placeholder() {
-        w.skipped += 1;
-        w.kept_under.push(folder.to_string());
-        return None;
+        return Listed::Online;
     }
     let mut text = String::new();
-    probe.open_read(&abs).ok()?.read_to_string(&mut text).ok()?;
-    let (parsed, _) = lil_schema::Manifest::parse(&text).ok()?;
-    Some(parsed.view().hashes.into_iter().collect())
+    let read = probe
+        .open_read(&abs)
+        .and_then(|mut f| f.read_to_string(&mut text));
+    if read.is_err() {
+        return Listed::Unread;
+    }
+    match lil_schema::Manifest::parse(&text) {
+        Ok((parsed, _)) => Listed::Files(parsed.view().hashes.into_iter().collect()),
+        Err(_) => Listed::Unread,
+    }
 }
 
 /// The ref of the sealed version `inner` (a path in the asset folder) is in: its version folder
@@ -801,7 +1032,7 @@ fn sealed_ref(workspace_id: &str, manifest: &str, inner: &str) -> Option<String>
 }
 
 /// What reading one sealed file found.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum Checked {
     /// It isn't there.
     Missing,
@@ -809,20 +1040,34 @@ enum Checked {
     Skipped,
     /// It couldn't be read (locked, or denied): neither a finding nor a match.
     Unread,
-    /// `stop` ended the read.
-    Stopped,
+    /// The step's bytes ran out (`stopped` false) or `stop` said so (`stopped` true) partway:
+    /// `bytes` read, and the file's state to go on from, if any was read.
+    Paused {
+        partial: Option<Partial>,
+        bytes: u64,
+        stopped: bool,
+    },
     Read {
         bytes: u64,
         seen: Seen,
     },
 }
 
-/// Reads the file at `abs` against the SHA-256 `want` (bare hex): an LFS pointer by its `oid`,
-/// else its bytes, [`BLOCK`] at a time with `stop` asked before each (module docs).
+/// Reads the file at `abs` (its finding's path `path`) against the SHA-256 `want` (bare hex):
+/// an LFS pointer by its `oid`, else its bytes, [`BLOCK`] at a time with `stop` asked before
+/// each, at most `limit` bytes, going on from `resume` when it is still the same file (module
+/// docs).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the file, its record, where to go on from and the step's limits"
+)]
 fn check_file(
     probe: &dyn Probe,
     abs: &Path,
+    path: &str,
     want: &str,
+    resume: Option<Partial>,
+    limit: u64,
     fp: &FailPoints,
     stop: &(dyn Fn() -> bool + Send + Sync),
 ) -> Checked {
@@ -837,15 +1082,45 @@ fn check_file(
     let Ok(mut file) = probe.open_read(abs) else {
         return Checked::Unread;
     };
-    let mut hasher = Sha256::new();
+    let mut p = match resume.filter(|p| p.same_file(&id)) {
+        Some(p) => {
+            if file.seek(SeekFrom::Start(p.offset)).is_err() {
+                return Checked::Unread;
+            }
+            p
+        }
+        None => Partial {
+            path: path.to_string(),
+            file_id: id.file_id,
+            size: id.size,
+            last_write: id.last_write,
+            offset: 0,
+            hasher: Sha256::new(),
+            zeros: true,
+            head: Vec::new(),
+        },
+    };
     let mut buf = vec![0u8; BLOCK];
-    let (mut bytes, mut zeros, mut first) = (0u64, true, true);
-    let mut head: Vec<u8> = Vec::new();
+    let mut bytes = 0u64;
+    let paused = |p: Partial, bytes: u64, stopped: bool| Checked::Paused {
+        partial: (p.offset > 0).then_some(p),
+        bytes,
+        stopped,
+    };
     loop {
         if stop() {
-            return Checked::Stopped;
+            return paused(p, bytes, true);
         }
-        let n = match file.read(&mut buf) {
+        if bytes >= limit {
+            // At its recorded end, a file that has nothing more ends here, not in the next step.
+            let mut more = [0u8; 1];
+            if p.offset >= p.size && matches!(file.read(&mut more), Ok(0)) {
+                break;
+            }
+            return paused(p, bytes, false);
+        }
+        let want_now = usize::try_from(limit - bytes).map_or(BLOCK, |left| left.min(BLOCK));
+        let n = match file.read(&mut buf[..want_now]) {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return Checked::Unread,
@@ -854,26 +1129,27 @@ fn check_file(
             break;
         }
         let block = &buf[..n];
-        hasher.update(block);
-        zeros &= block.iter().all(|&b| b == 0);
-        if head.len() < crate::store::write::LFS_POINTER_MAX {
-            head.extend_from_slice(block);
+        p.hasher.update(block);
+        p.zeros &= block.iter().all(|&b| b == 0);
+        if p.head.len() < crate::store::write::LFS_POINTER_MAX {
+            p.head.extend_from_slice(block);
         }
+        let first = p.offset == 0;
+        p.offset += n as u64;
         bytes += n as u64;
         if first {
-            first = false;
             hold(fp);
         }
     }
-    let got = if bytes < crate::store::write::LFS_POINTER_MAX as u64 {
-        crate::store::lfs_pointer_oid(&head)
+    let got = if p.offset < crate::store::write::LFS_POINTER_MAX as u64 {
+        crate::store::lfs_pointer_oid(&p.head)
     } else {
         None
     }
-    .unwrap_or_else(|| hex(&hasher.finalize()));
+    .unwrap_or_else(|| hex(&p.hasher.finalize()));
     let seen = if got.eq_ignore_ascii_case(want) {
         Seen::Matches
-    } else if zeros {
+    } else if p.zeros {
         Seen::Mismatch(Kind::Damaged)
     } else {
         Seen::Mismatch(Kind::Changed)
@@ -881,8 +1157,8 @@ fn check_file(
     Checked::Read { bytes, seen }
 }
 
-/// A test may hold a step here, mid-hash: it waits while `integrity.mid_hash` errs, for at most
-/// [`HOLD_AT_MOST`].
+/// A test may hold a step here, after a file's first block: it waits while `integrity.mid_hash`
+/// errs, for at most [`HOLD_AT_MOST`].
 fn hold(fp: &FailPoints) {
     let until = std::time::Instant::now() + HOLD_AT_MOST;
     while fp.hit("integrity.mid_hash").is_err() && std::time::Instant::now() < until {
@@ -1057,10 +1333,12 @@ mod tests {
 
     use super::*;
 
-    /// A probe that says the files named are online-only and panics when one is opened.
-    #[derive(Debug)]
+    /// A probe that says the files named are online-only and panics when one is opened, and
+    /// fails to open those `unreadable` names.
+    #[derive(Debug, Default)]
     struct Cloud {
         placeholders: Vec<PathBuf>,
+        unreadable: Mutex<Vec<PathBuf>>,
         opened: Mutex<Vec<PathBuf>>,
     }
 
@@ -1082,6 +1360,9 @@ mod tests {
                 !self.placeholders.iter().any(|p| p == path),
                 "an online-only file was opened"
             );
+            if self.unreadable.lock().unwrap().iter().any(|p| p == path) {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
             self.opened.lock().unwrap().push(path.to_path_buf());
             SystemProbe.open_read(path)
         }
@@ -1175,6 +1456,21 @@ mod tests {
         Arc::new(|| false)
     }
 
+    /// The default timing, with steps of at most `n` bytes.
+    fn bytes(n: u64) -> Timing {
+        Timing {
+            step_bytes: n,
+            ..Timing::default()
+        }
+    }
+
+    /// Bytes no file of zeros or LFS pointer looks like.
+    fn pattern(n: usize, seed: u8) -> Vec<u8> {
+        (0..n)
+            .map(|i| u8::try_from(i % 251).unwrap().wrapping_add(seed) | 1)
+            .collect()
+    }
+
     fn target(ws: &Ws, databases: Vec<Database>) -> Target {
         Target {
             scope: "0123456789abcdef".into(),
@@ -1215,11 +1511,15 @@ mod tests {
         let mut total = Report::default();
         let mut start = start;
         loop {
-            let r = pass.step(target, start, STEP_BYTES, never()).await.unwrap();
+            let r = pass
+                .step(target, start, Timing::default(), never())
+                .await
+                .unwrap();
             start = Start::Continue;
             total.checked_files += r.checked_files;
             total.found.extend(r.found);
             total.skipped += r.skipped;
+            total.skipped_manifests += r.skipped_manifests;
             if r.cycle_done || r.idle {
                 total.cycle_done = r.cycle_done;
                 return total;
@@ -1387,21 +1687,16 @@ mod tests {
         };
         let clock = lil_testkit::FakeClock::new();
         let fp = FailPoints::none();
-        let first = Arc::new(Cloud {
-            placeholders: Vec::new(),
-            opened: Mutex::new(Vec::new()),
-        });
+        let first = Arc::new(Cloud::default());
         {
             let states =
                 crate::state::StateRegistry::open(&env.env, Arc::new(|_: &str| {})).unwrap();
             let pass = Pass::new(states.suite_db(), first.clone(), fp.clone(), clock.clone());
-            let r = pass.step(&t, Start::Begin, 150, never()).await.unwrap();
-            assert_eq!((r.checked_files, r.cycle_done), (1, false), "{r:?}");
             let r = pass
-                .step(&t, Start::IfDue { every: CYCLE_EVERY }, 150, never())
+                .step(&t, Start::Begin, bytes(200), never())
                 .await
                 .unwrap();
-            assert_eq!((r.checked_files, r.cycle_done), (1, false), "{r:?}");
+            assert_eq!((r.checked_files, r.cycle_done), (2, false), "{r:?}");
             let cycle = pass.cycle(&t.scope).await.unwrap();
             assert_eq!(
                 cycle.cursor,
@@ -1412,10 +1707,7 @@ mod tests {
             states.close();
         }
         assert_eq!(read(&first), ["1.png", "2.png"]);
-        let second = Arc::new(Cloud {
-            placeholders: Vec::new(),
-            opened: Mutex::new(Vec::new()),
-        });
+        let second = Arc::new(Cloud::default());
         let states = crate::state::StateRegistry::open(&env.env, Arc::new(|_: &str| {})).unwrap();
         let pass = Pass::new(states.suite_db(), second.clone(), fp, clock.clone());
         let status = pass
@@ -1424,14 +1716,19 @@ mod tests {
             .unwrap();
         assert_eq!((status.cursor_percent, status.last_full), (50, None));
         let r = pass
-            .step(&t, Start::Continue, STEP_BYTES, never())
+            .step(&t, Start::Continue, Timing::default(), never())
             .await
             .unwrap();
         assert!(r.cycle_done && r.checked_files == 2, "{r:?}");
         assert_eq!(read(&second), ["3.png", "4.png"]);
         // Ended, the cycle isn't due again for 30 days; then it is.
         let idle = pass
-            .step(&t, Start::IfDue { every: CYCLE_EVERY }, STEP_BYTES, never())
+            .step(
+                &t,
+                Start::IfDue { every: CYCLE_EVERY },
+                Timing::default(),
+                never(),
+            )
             .await
             .unwrap();
         assert!(idle.idle, "{idle:?}");
@@ -1471,7 +1768,7 @@ mod tests {
         );
         let probe = Arc::new(Cloud {
             placeholders: vec![cloud.clone()],
-            opened: Mutex::new(Vec::new()),
+            ..Cloud::default()
         });
         let pass = fx.pass(probe.clone());
         let r = run_cycle(&pass, &t, Start::Begin).await;
@@ -1486,11 +1783,34 @@ mod tests {
             (1, 1),
             "{status:?}"
         );
+        // An online-only manifest: never opened, counted apart, its files' findings kept.
+        let manifest = ws.root.join(relative(&ws.manifests[0]).unwrap());
+        let probe = Arc::new(Cloud {
+            placeholders: vec![manifest.clone()],
+            ..Cloud::default()
+        });
+        let pass = fx.pass(probe.clone());
+        let r = run_cycle(&pass, &t, Start::Begin).await;
+        assert_eq!((r.skipped, r.checked_files), (0, 0), "{r:?}");
+        assert!(probe.opened.lock().unwrap().is_empty());
+        let status = pass
+            .status(&t.scope, std::slice::from_ref(&t.scope), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                status.skipped,
+                status.skipped_manifests,
+                status.findings_total
+            ),
+            (0, 1, 1),
+            "{status:?}"
+        );
         fx.states.close();
     }
 
-    /// `stop` ends a step between two blocks of a file: the file is read again by the next
-    /// step, and the cursor stays before it.
+    /// `stop` ends a step between two blocks of a file: the cursor stays before it, and the next
+    /// step goes on from where it stopped, reading no byte twice.
     #[tokio::test] // spec: OPS-109
     async fn a_step_yields_between_two_blocks() {
         let fx = fx();
@@ -1505,20 +1825,219 @@ mod tests {
             let asked = asked.clone();
             Arc::new(move || asked.fetch_add(1, Ordering::SeqCst) >= 6)
         };
-        let r = pass.step(&t, Start::Begin, STEP_BYTES, stop).await.unwrap();
+        let r = pass
+            .step(&t, Start::Begin, Timing::default(), stop)
+            .await
+            .unwrap();
         assert!(r.stopped && !r.cycle_done, "{r:?}");
         assert_eq!(r.checked_files, 1);
+        assert_eq!(r.checked_bytes, 3 + BLOCK as u64);
         let cycle = pass.cycle(&t.scope).await.unwrap();
         assert_eq!(
             cycle.cursor,
             Some((ws.manifests[0].clone(), "v1.0.0/1.png".into()))
         );
         let r = pass
-            .step(&t, Start::Continue, STEP_BYTES, never())
+            .step(&t, Start::Continue, Timing::default(), never())
             .await
             .unwrap();
         assert!(r.cycle_done && r.checked_files == 1, "{r:?}");
-        assert_eq!(r.checked_bytes, big.len() as u64);
+        assert_eq!(r.checked_bytes, big.len() as u64 - BLOCK as u64);
+        assert_eq!(r.found, [], "it matches");
+        fx.states.close();
+    }
+
+    /// A file larger than a step is read across steps, some ended by their bytes, some by
+    /// `stop`, and across restarts (its hash state kept in the database): every byte is read
+    /// once, no step reads more than its bytes, and the verdicts are right.
+    #[tokio::test] // spec: OPS-109
+    async fn a_file_larger_than_a_step_is_hashed_once_across_interruptions() {
+        let env = lil_testkit::TestEnv::new();
+        let good = pattern(2 * BLOCK + 4321, 3);
+        let bad = pattern(BLOCK + 999, 7);
+        let ws = workspace(&[
+            ("a", "v1.0.0/good.bin", &good),
+            ("a", "v1.0.0/bad.bin", &bad),
+        ]);
+        let mut changed = bad.clone();
+        changed[10] ^= 0xff;
+        put(
+            &ws.root.join("projects/p/assets/a/v1.0.0/bad.bin"),
+            &changed,
+        );
+        let t = target(&ws, Vec::new());
+        let (clock, fp) = (lil_testkit::FakeClock::new(), FailPoints::none());
+        let limit = 700_001;
+        let (mut read, mut steps, mut found) = (0u64, 0u32, Vec::new());
+        let mut start = Start::Begin;
+        'cycle: loop {
+            // Three steps on a registry, then a restart.
+            let states =
+                crate::state::StateRegistry::open(&env.env, Arc::new(|_: &str| {})).unwrap();
+            let pass = Pass::new(
+                states.suite_db(),
+                Arc::new(SystemProbe),
+                fp.clone(),
+                clock.clone(),
+            );
+            for k in 0..3 {
+                // The middle one is stopped after its first block.
+                let stop: Stop = if k == 1 {
+                    let asked = Arc::new(AtomicUsize::new(0));
+                    Arc::new(move || asked.fetch_add(1, Ordering::SeqCst) >= 3)
+                } else {
+                    never()
+                };
+                let r = pass.step(&t, start, bytes(limit), stop).await.unwrap();
+                start = Start::Continue;
+                steps += 1;
+                assert!(r.checked_bytes <= limit, "{r:?}");
+                read += r.checked_bytes;
+                found.extend(r.found);
+                if r.cycle_done {
+                    states.close();
+                    break 'cycle;
+                }
+            }
+            states.close();
+            assert!(steps < 60, "it never ends");
+        }
+        assert_eq!(
+            read,
+            (good.len() + bad.len()) as u64,
+            "every byte read once"
+        );
+        assert!(steps >= 5, "{steps} steps");
+        assert_eq!(found, [Kind::Changed]);
+    }
+
+    /// A file that changed since a step stopped in it is read again from its start.
+    #[tokio::test] // spec: OPS-109
+    async fn a_file_changed_since_a_step_stopped_in_it_is_read_from_its_start() {
+        let fx = fx();
+        let first = pattern(2 * BLOCK, 5);
+        let ws = workspace(&[("a", "v1.0.0/f.bin", &first)]);
+        let t = target(&ws, Vec::new());
+        let pass = fx.pass(Arc::new(SystemProbe));
+        let r = pass
+            .step(&t, Start::Begin, bytes(BLOCK as u64), never())
+            .await
+            .unwrap();
+        assert_eq!(
+            (r.checked_bytes, r.checked_files),
+            (BLOCK as u64, 0),
+            "{r:?}"
+        );
+        let other = pattern(2 * BLOCK + 10, 9);
+        put(&ws.root.join("projects/p/assets/a/v1.0.0/f.bin"), &other);
+        let r = pass
+            .step(&t, Start::Continue, Timing::default(), never())
+            .await
+            .unwrap();
+        assert_eq!(r.checked_bytes, other.len() as u64, "{r:?}");
+        assert_eq!(r.found, [Kind::Changed]);
+        fx.states.close();
+    }
+
+    /// A file or a manifest that can't be read now keeps the finding it has, through a cycle's
+    /// end, and raises nothing again once it reads again.
+    #[tokio::test] // spec: OPS-109
+    async fn what_cant_be_read_keeps_its_finding() {
+        let fx = fx();
+        let ws = workspace(&[("a", "v1.0.0/x.png", b"before")]);
+        let file = ws.root.join("projects/p/assets/a/v1.0.0/x.png");
+        put(&file, b"after");
+        let t = target(&ws, Vec::new());
+        let probe = Arc::new(Cloud::default());
+        let pass = fx.pass(probe.clone());
+        assert_eq!(
+            run_cycle(&pass, &t, Start::Begin).await.found,
+            [Kind::Changed]
+        );
+        let manifest = ws.root.join(relative(&ws.manifests[0]).unwrap());
+        for unreadable in [&file, &manifest] {
+            *probe.unreadable.lock().unwrap() = vec![unreadable.clone()];
+            let r = run_cycle(&pass, &t, Start::Begin).await;
+            assert!(r.cycle_done && r.found.is_empty(), "{r:?}");
+            assert_eq!(r.checked_files, 0, "{r:?}");
+            let status = pass
+                .status(&t.scope, std::slice::from_ref(&t.scope), true)
+                .await
+                .unwrap();
+            assert_eq!(status.findings_total, 1, "{}", unreadable.display());
+        }
+        probe.unreadable.lock().unwrap().clear();
+        let r = run_cycle(&pass, &t, Start::Begin).await;
+        assert_eq!((r.checked_files, r.found.len()), (1, 0), "{r:?}");
+        fx.states.close();
+    }
+
+    /// An online-only manifest is counted once in its cycle, however the steps fall around it.
+    #[tokio::test] // spec: OPS-109
+    async fn an_online_only_manifest_is_counted_once_a_cycle() {
+        let fx = fx();
+        let ws = workspace(&[
+            ("a", "v1.0.0/1.png", b"1"),
+            ("b", "v1.0.0/2.png", b"2"),
+            ("c", "v1.0.0/3.png", b"3"),
+        ]);
+        let t = target(&ws, Vec::new());
+        let b = ws.root.join(relative(&ws.manifests[1]).unwrap());
+        let pass = fx.pass(Arc::new(Cloud {
+            placeholders: vec![b],
+            ..Cloud::default()
+        }));
+        let one = Timing {
+            step_files: 1,
+            ..Timing::default()
+        };
+        let mut start = Start::Begin;
+        let mut each = Vec::new();
+        loop {
+            let r = pass.step(&t, start, one, never()).await.unwrap();
+            start = Start::Continue;
+            each.push((r.checked_files, r.skipped_manifests));
+            if r.cycle_done {
+                break;
+            }
+        }
+        assert_eq!(each, [(1, 1), (1, 0)]);
+        let status = pass
+            .status(&t.scope, std::slice::from_ref(&t.scope), true)
+            .await
+            .unwrap();
+        assert_eq!(status.skipped_manifests, 1, "{status:?}");
+        fx.states.close();
+    }
+
+    /// A step looks at no more files than its cap.
+    #[tokio::test] // spec: OPS-109
+    async fn a_step_looks_at_no_more_files_than_its_cap() {
+        let fx = fx();
+        let ws = workspace(&[
+            ("a", "v1.0.0/1.png", b"1"),
+            ("a", "v1.0.0/2.png", b"2"),
+            ("a", "v1.0.0/3.png", b"3"),
+            ("a", "v1.0.0/4.png", b"4"),
+            ("a", "v1.0.0/5.png", b"5"),
+        ]);
+        let t = target(&ws, Vec::new());
+        let pass = fx.pass(Arc::new(SystemProbe));
+        let two = Timing {
+            step_files: 2,
+            ..Timing::default()
+        };
+        let mut start = Start::Begin;
+        let mut each = Vec::new();
+        loop {
+            let r = pass.step(&t, start, two, never()).await.unwrap();
+            start = Start::Continue;
+            each.push(r.checked_files);
+            if r.cycle_done {
+                break;
+            }
+        }
+        assert_eq!(each, [2, 2, 1]);
         fx.states.close();
     }
 
@@ -1559,7 +2078,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             serde_json::to_value(&fewer).unwrap(),
-            json!({"last_full": null, "cursor_percent": 0, "skipped": 0, "findings": [],
+            json!({"last_full": null, "cursor_percent": 0, "skipped": 0, "skipped_manifests": 0,
+                   "findings": [],
                    "findings_total": 0})
         );
         fx.states.close();

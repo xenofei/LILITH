@@ -241,7 +241,8 @@ TestCase {
 
     // What `integrity.status` answers; `over` replaces its fields.
     function integrity(over) {
-        return Object.assign({last_full: null, cursor_percent: 0, skipped: 0, findings: [], findings_total: 0}, over || {})
+        return Object.assign({last_full: null, cursor_percent: 0, skipped: 0, skipped_manifests: 0, findings: [],
+                              findings_total: 0}, over || {})
     }
 
     // The visible texts under `item`.
@@ -1289,7 +1290,8 @@ TestCase {
     }
 
     // The line is the first that applies: mismatches (a warning), the last full check's local date,
-    // the round's percent, else not checked yet; the online-only files skipped get a line of their own.
+    // the round's percent, else not checked yet; the online-only files skipped get a line of their own,
+    // and so do the online-only records whose files weren't checked.
     function test_the_integrity_line_in_each_state() { // spec: OPS-109
         for (const [given, line, warns] of [
                  [integrity(), "Integrity: not checked yet", false],
@@ -1316,6 +1318,13 @@ TestCase {
             answered = {}
             const panel = makePanel(makeCore())
             load(panel.core, {"integrity.status": ok(integrity({skipped: skipped}))})
+            tryVerify(() => shows(panel.status, line), 5000, texts(panel.status).join(" | "))
+        }
+        for (const [manifests, line] of [[1, "1 asset's record is online-only, so its files weren't checked"],
+                                         [2, "2 assets' records are online-only, so their files weren't checked"]]) {
+            answered = {}
+            const panel = makePanel(makeCore())
+            load(panel.core, {"integrity.status": ok(integrity({skipped_manifests: manifests}))})
             tryVerify(() => shows(panel.status, line), 5000, texts(panel.status).join(" | "))
         }
     }

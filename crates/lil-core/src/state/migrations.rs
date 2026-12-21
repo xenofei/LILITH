@@ -431,6 +431,23 @@ CREATE TABLE integrity_findings (
     PRIMARY KEY (scope, path)
 );";
 
+/// Suite migration 19: the integrity pass's file read partway (OPS-109): the hash state of the
+/// one file a step stopped in, so the next step goes on from where it stopped, after a restart
+/// too; and the online-only manifests a cycle couldn't read.
+const INTEGRITY_PARTIAL: &str = "CREATE TABLE integrity_partial (
+    scope TEXT PRIMARY KEY,
+    path TEXT NOT NULL,
+    file_id BLOB,
+    size INTEGER NOT NULL,
+    last_write INTEGER NOT NULL,
+    offset INTEGER NOT NULL,
+    hash_state BLOB NOT NULL,
+    zeros INTEGER NOT NULL,
+    head BLOB NOT NULL
+);
+ALTER TABLE integrity_cycles ADD COLUMN skipped_manifests INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE integrity_cycles ADD COLUMN last_skipped_manifests INTEGER NOT NULL DEFAULT 0;";
+
 /// The suite `state.db` (`Env::local_dir()\state.db`).
 pub const SUITE_MIGRATIONS: &[&str] = &[
     IDEMPOTENCY_V1,
@@ -451,6 +468,7 @@ pub const SUITE_MIGRATIONS: &[&str] = &[
     BACKUP_UNSEEN_SHEETS,
     BACKUP_UNSEEN_REMOVED,
     INTEGRITY,
+    INTEGRITY_PARTIAL,
 ];
 
 /// A workspace's `state.db` (`Env::workspace_local_dir(ws)\state.db`).
@@ -540,7 +558,11 @@ mod tests {
             columns("generated_pending"),
             ["key", "path", "old_sha256", "new_sha256", "started_utc"]
         );
-        assert_eq!(SUITE_MIGRATIONS.len(), 18);
+        assert_eq!(SUITE_MIGRATIONS.len(), 19);
+        assert_eq!(
+            SUITE_MIGRATIONS[18], INTEGRITY_PARTIAL,
+            "appended, never inserted"
+        );
         assert_eq!(SUITE_MIGRATIONS[17], INTEGRITY, "appended, never inserted");
         assert_eq!(
             SUITE_MIGRATIONS[15], BACKUP_UNSEEN_SHEETS,

@@ -16,11 +16,38 @@ use std::time::Duration;
 
 use lil_core::backup::Shared;
 use lil_core::backup::integrity::{IDLE_AFTER, Timing};
+use lil_core::identity::{MCP_EXE, TrustedDirs};
 use lil_core::store::FailPoints;
+use lil_core::tools::integrity_tools::{CHECKING, WAITING};
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
+use lil_platform::process::{ProcessInfo, ProcessInspector, SystemInspector};
 use lil_testkit::files::write_file;
 use lil_testkit::{FakeClock, RawPipe, TestEnv};
 use serde_json::{Value, json};
+
+/// Says this test process is the MCP server under Claude Code, so a session that says it is
+/// `mcp` is one.
+#[derive(Debug)]
+struct McpHere {
+    dir: PathBuf,
+}
+
+impl ProcessInspector for McpHere {
+    fn inspect(&self, pid: u32) -> std::io::Result<ProcessInfo> {
+        let mut info = SystemInspector.inspect(pid)?;
+        let me = SystemInspector.inspect(std::process::id())?;
+        if pid == me.pid {
+            info.image = self.dir.join(MCP_EXE);
+        } else if Some(pid) == me.parent_pid {
+            info.image = self.dir.join("claude.exe");
+        }
+        Ok(info)
+    }
+
+    fn started(&self, pid: u32) -> std::io::Result<u64> {
+        SystemInspector.started(pid)
+    }
+}
 
 /// A failure deadline only (QA-031).
 const DEADLINE: Duration = Duration::from_secs(60);
@@ -73,7 +100,16 @@ impl Fx {
         }
         let clock = FakeClock::new();
         let shared = base.backup.clone();
+        let mcp_dir = env.root().join("mcp bin");
         let core = start_in_thread(CoreConfig {
+            inspector: Arc::new(McpHere {
+                dir: mcp_dir.clone(),
+            }),
+            trusted: TrustedDirs {
+                app_dirs: base.trusted.app_dirs.clone(),
+                mcp_dirs: vec![mcp_dir],
+                test_app: base.trusted.test_app,
+            },
             failpoints: fp,
             clock: clock.clone(),
             backup: shared.clone(),
@@ -98,9 +134,16 @@ impl Fx {
 
     /// A `cli` connection to the workspace, subscribed to `backups`, its first reconcile done.
     fn cli(&self) -> RawPipe {
+        self.session("cli")
+    }
+
+    /// A connection of `caller` to the workspace, subscribed to `backups`, its first reconcile
+    /// done.
+    fn session(&self, caller: &str) -> RawPipe {
         let mut pipe = RawPipe::connect(&self.env);
-        let hello = pipe.hello(json!({"workspace": self.env.workspace_id(&self.ws)}));
-        assert_eq!(hello["result"]["caller_kind"], "cli", "{hello}");
+        let hello = pipe
+            .hello(json!({"workspace": self.env.workspace_id(&self.ws), "caller_kind": caller}));
+        assert_eq!(hello["result"]["caller_kind"], caller, "{hello}");
         let subscribed = pipe.call("lil/subscribe", json!({"topics": ["backups"]}));
         assert!(subscribed.get("result").is_some(), "{subscribed}");
         pipe.fence(&self.ws);
@@ -299,8 +342,9 @@ fn each_finding_raises_one_event_and_nothing_is_repaired() {
 }
 
 /// After 5 minutes with no counted call, an idle step runs; a call that starts while it is held
-/// mid-hash makes it yield before its next block, the file unchecked; the next idle time's step
-/// checks that file again and ends the cycle. An app-less read (`cli`) counts as a call.
+/// mid-hash makes it yield before its next read, keeping the file partway; the next idle time's
+/// step goes on from there and ends the cycle, reading no file twice. An app-less read (`cli`)
+/// counts as a call.
 #[test] // spec: OPS-109
 fn an_idle_step_yields_to_a_call() {
     let fx = Fx::new();
@@ -318,23 +362,22 @@ fn an_idle_step_yields_to_a_call() {
     let status = pipe.tool_ok("integrity.status", json!({}), None);
     assert_eq!(status["last_full"], Value::Null, "{status}");
     fx.hold.store(false, Ordering::SeqCst);
-    // The yielded step read its first file's first block only (one pass), and saved nothing:
-    // the cycle under way starts at that file again once the core is idle again.
+    // The yielded step read its first file's first block (one pass) and kept it partway: the
+    // cycle under way goes on from there once the core is idle again.
     fx.clock.advance(IDLE_AFTER);
-    wait_until("the next idle step ends the cycle", || fx.passes() > SEALED);
-    std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(
-        fx.passes(),
-        1 + SEALED,
-        "the held file is read again, the rest once"
-    );
+    wait_until("the next idle step reads the rest", || {
+        fx.passes() >= SEALED
+    });
+    // Its databases, then the cycle's end.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(fx.passes(), SEALED, "no file read twice");
     let status = pipe.tool_ok("integrity.status", json!({}), None);
     assert_eq!(status["cursor_percent"], 100, "{status}");
     assert!(status["last_full"].is_string(), "{status}");
     // Ended, no cycle is due for 30 days: idle time runs no step.
     fx.clock.advance(IDLE_AFTER * 2);
     std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(fx.passes(), 1 + SEALED);
+    assert_eq!(fx.passes(), SEALED);
 }
 
 /// While a backup holds the backup lock, no idle step runs, however long the core is idle, and
@@ -355,4 +398,77 @@ fn nothing_runs_during_a_backup() {
     let job = wait_job(&mut pipe, &id);
     assert_eq!(job["status"], "succeeded", "{job}");
     assert_eq!(fx.passes(), SEALED);
+}
+
+/// A finding's path goes to `cli` (and `ui:*`) callers only: an agent's `integrity.status` has
+/// no `path` key, and no `integrity_mismatch` event has one; an agent may run the pass, and its
+/// job's result names no path either.
+#[test] // spec: OPS-109
+fn an_agent_runs_the_pass_and_never_sees_a_path() {
+    let fx = Fx::new();
+    let lamp = fx
+        .ws
+        .join("projects")
+        .join("sketchbook")
+        .join("assets")
+        .join("prop_signal_lamp")
+        .join("v1.0.0");
+    write_file(&lamp.join("notes.txt"), b"not the sealed notes");
+    let mut agent = fx.session("mcp");
+    let id = run(&mut agent, json!({}), "ir-agent");
+    let job = wait_job(&mut agent, &id);
+    assert_eq!(job["status"], "succeeded", "{job}");
+    assert_eq!(job["result"]["structured"]["found"], 1, "{job}");
+    assert!(!job.to_string().contains("notes.txt"), "a path: {job}");
+    let events = mismatches(&mut agent, Duration::from_millis(500));
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0].get("path").is_none(), "{events:?}");
+    assert!(!events[0].to_string().contains("notes.txt"), "{events:?}");
+    let seen = agent.tool_ok("integrity.status", json!({}), None);
+    let finding = &seen["findings"][0];
+    assert!(finding.get("path").is_none(), "{seen}");
+    assert_eq!(finding["kind"], "changed", "{seen}");
+    assert!(finding["ref"].is_string(), "{seen}");
+    let mut cli = fx.cli();
+    let owner = cli.tool_ok("integrity.status", json!({}), None);
+    assert_eq!(
+        owner["findings"][0]["path"],
+        "projects/sketchbook/assets/prop_signal_lamp/v1.0.0/notes.txt",
+        "{owner}"
+    );
+}
+
+/// A second `integrity.run` while a check runs answers at once; its job says it waits for the
+/// first, then checks once the first ends.
+#[test] // spec: OPS-109
+fn a_second_run_waits_for_the_first_and_says_so() {
+    let fx = Fx::new();
+    let mut pipe = fx.cli();
+    fx.hold.store(true, Ordering::SeqCst);
+    let first = run(&mut pipe, json!({}), "ir-1");
+    wait_until("the first is held mid-hash", || {
+        fx.held.load(Ordering::SeqCst)
+    });
+    let second = run(&mut pipe, json!({}), "ir-2");
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let waited = pipe.tool_ok("job.wait", json!({"job_id": second, "timeout_s": 1}), None);
+        if waited["job"]["phase"] == WAITING {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "the second never says it waits: {waited}"
+        );
+    }
+    // A running job holds the idle steps off, however long the core is idle.
+    fx.clock.advance(IDLE_AFTER * 3);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(fx.passes(), 0, "an idle step ran beside a job");
+    fx.hold.store(false, Ordering::SeqCst);
+    assert_eq!(wait_job(&mut pipe, &first)["status"], "succeeded");
+    let job = wait_job(&mut pipe, &second);
+    assert_eq!(job["status"], "succeeded", "{job}");
+    assert_eq!(job["phase"], CHECKING, "{job}");
+    assert_eq!(fx.passes(), SEALED * 2, "each run read every file once");
 }

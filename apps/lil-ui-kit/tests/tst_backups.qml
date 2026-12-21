@@ -940,6 +940,31 @@ TestCase {
         compare(r.refField.text, "")
     }
 
+    // "Restore from backup" does nothing while an add awaits its confirmation or the recovery
+    // sheet is open: neither may be left for Restore.
+    function test_restore_from_backup_waits_for_the_add_and_its_sheet() { // spec: OPS-109, OPS-087
+        const core = makeCore()
+        const shell = fakeShellComponent.createObject(tc)
+        const panel = loaded(core, [], {shell: shell}).panel
+        const path = "projects/sketchbook/assets/prop_signal_lamp/v1.0.0/notes.txt"
+        openAdd(core, panel, [Shapes.backupCandidate(guidA, "X:\\", "Blue drive", 500 * 1073741824, null)])
+        const drive = panel.addDrive
+        drive.candidateRepeater.itemAt(0).pickButton.click()
+        drive.nameField.text = "Blue drive"
+        drive.addButton.click()
+        const call = nextCall(core, isTool("backup.destination_add"))
+        verify(core.respond(call.id, Shapes.pendingConfirmation("cf_00000000000000c1", "rt_c1")))
+        tryVerify(() => panel.sheetAwaited, 5000)
+        panel.showRestore({kind: "file", path: path}, true)
+        compare(panel.view, "add", "the add awaiting its confirmation stays")
+        verify(core.respond(call.id, Shapes.backupAdded(Shapes.backupRecord(blue, "Blue drive", "5f1e", guidA),
+                                                        {password: "unused here", text: "the sheet"})))
+        tryCompare(panel, "view", "sheet")
+        panel.showRestore({kind: "file", path: path}, true)
+        compare(panel.view, "sheet", "the open sheet stays")
+        verify(panel.sheetLoader.item, "still open")
+    }
+
     function test_a_list_that_fails_says_why() { // spec: OPS-087
         const core = makeCore()
         const panel = loaded(core, [backedUp(blue, "Blue drive")]).panel

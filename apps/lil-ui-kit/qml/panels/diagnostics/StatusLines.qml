@@ -92,6 +92,9 @@ LCard {
     readonly property string skippedText: !integrity || !integrity.skipped ? ""
                                           : integrity.skipped === 1 ? "1 online-only file wasn't checked"
                                           : integrity.skipped + " online-only files weren't checked"
+    readonly property string skippedManifestsText: !integrity || !integrity.skipped_manifests ? ""
+        : integrity.skipped_manifests === 1 ? "1 asset's record is online-only, so its files weren't checked"
+        : integrity.skipped_manifests + " assets' records are online-only, so their files weren't checked"
 
     readonly property var findings: integrity && integrity.findings ? integrity.findings : []
 
@@ -180,6 +183,11 @@ LCard {
             objectName: "integritySkipped"
             visible: text !== ""
             text: root.skippedText
+        }
+        LineText {
+            objectName: "integritySkippedManifests"
+            visible: text !== ""
+            text: root.skippedManifestsText
         }
         Repeater {
             id: findingRepeater

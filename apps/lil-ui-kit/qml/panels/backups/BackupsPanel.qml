@@ -251,8 +251,11 @@ Rectangle {
     }
 
     // Restore, with `what` ({kind: "file", path} or {kind: "workspace"}) filled in: Diagnostics'
-    // "Restore from backup" (the shell's openPanelOn).
+    // "Restore from backup" (the shell's openPanelOn). Nothing while the recovery sheet is open or
+    // an add that may make it is out: those keep the panel.
     function showRestore(what, focus) {
+        if (sheetPending)
+            return
         showView("restore")
         restoreView.fill(what && what.kind, what && what.path)
     }
