@@ -40,7 +40,7 @@ pub const NAMES: &[&str] = &[
     // Plan 6c: in the dispatcher, before a tool's `finished` hook, and at the line cap (an
     // error makes an `ok` too large to send); in `backup.run`, after its job was submitted;
     // before the undo of a new drive whose sheet didn't reach the app (an error skips it), and
-    // after an acknowledged one's sheet, before it lets go of its lock (it waits while it errs).
+    // after an acknowledged one's sheet, before it drops its entry (it waits while it errs).
     "tools.before_finished",
     "tools.result_too_large",
     // Before the release of a call's row when it ended before its tool's hook (it waits while
@@ -54,6 +54,8 @@ pub const NAMES: &[&str] = &[
     "backup.before_unseen_clear",
     // A sheet's acknowledgement counts as late: refused, and the add undone.
     "backup.sheet_late",
+    // An acknowledgement taken, its answer lost: the core closes the connection instead.
+    "backup.sheet_answer_lost",
     "backup.unseen_clear",
     "backup.unseen_flag",
     "backup.key_release",
@@ -128,7 +130,7 @@ mod tests {
             "store.between_renames=abort,watch.start=unsupported,store.write_temp=disk_full"
         );
         // Every name and action of the closed lists is accepted.
-        assert_eq!((NAMES.len(), ACTIONS.len()), (49, 5));
+        assert_eq!((NAMES.len(), ACTIONS.len()), (50, 5));
         for name in NAMES {
             for action in ACTIONS {
                 assert_eq!(spec(&[(name, action)]), format!("{name}={action}"));

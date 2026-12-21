@@ -296,7 +296,18 @@ fn lil_call_acknowledges_the_sheet_it_printed() {
     let d = Drives::plugged(&["BLUE"], &[], &[]);
     let (out, mut app) = cli_add(&d, "cli-add-1");
     assert_eq!(out.code, 0, "{out:?}");
-    assert!(out.stderr.is_empty(), "{out:?}");
+    let lines: Vec<&str> = out.stderr.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "This sheet counts only once LILITH says below that BLUE was added.",
+            "Added BLUE as a backup drive.",
+        ],
+        "{out:?}"
+    );
+    for line in lines {
+        lil_testkit::owner_words::assert_owner_words("lil call's sheet lines", line);
+    }
     let printed: Value = serde_json::from_str(&out.stdout).unwrap();
     assert!(
         printed["structured"]["recovery_sheet"].is_object(),
@@ -329,6 +340,7 @@ fn a_refused_acknowledgement_says_the_drive_wasnt_added() {
     assert_eq!(
         lines,
         [
+            "This sheet counts only once LILITH says below that BLUE was added.",
             "LILITH didn't hear back in time, so BLUE wasn't added. Add it again.",
             "Throw away the sheet above.",
         ],
@@ -342,6 +354,43 @@ fn a_refused_acknowledgement_says_the_drive_wasnt_added() {
         assert!(std::time::Instant::now() < deadline, "the add is undone");
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+}
+
+/// When `lil call`'s acknowledgement gets no answer (here the core took it, then closed the
+/// connection instead of answering), the core may have heard it: `lil` never says the drive
+/// wasn't added, nor to throw the sheet away; it says it couldn't confirm the add and exits 1.
+/// The drive is listed: the add stood.
+#[test] // spec: OPS-050
+fn an_unanswered_acknowledgement_keeps_the_sheet() {
+    let d = Drives::plugged(
+        &["BLUE"],
+        &[],
+        &[("LIL_TEST_FAILPOINTS", "backup.sheet_answer_lost=io")],
+    );
+    let (out, mut app) = cli_add(&d, "cli-add-1");
+    assert_eq!(out.code, 1, "{out:?}");
+    let printed: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert!(
+        printed["structured"]["recovery_sheet"].is_object(),
+        "{printed}"
+    );
+    let lines: Vec<&str> = out.stderr.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "This sheet counts only once LILITH says below that BLUE was added.",
+            "LILITH couldn't confirm that BLUE was added. Keep the sheet above until `lil backup \
+             status` lists it.",
+        ],
+        "{out:?}"
+    );
+    for line in lines {
+        lil_testkit::owner_words::assert_owner_words("lil call's unconfirmed add", line);
+    }
+    let id = printed["structured"]["destination"]["id"].clone();
+    let now = listed(&mut app);
+    assert_eq!(now[0]["id"], id, "the add stood: {now}");
+    assert_ne!(now[0]["checking"], json!(true), "{now}");
 }
 
 // ---------------------------------------------------------------------------------------------

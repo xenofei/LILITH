@@ -77,7 +77,13 @@
 //!   `a_late_acknowledgement_is_refused_and_the_add_undone`. What the panel shows and `lil call`
 //!   prints when it is refused: `tst_backups.qml`
 //!   `test_a_refused_acknowledgement_replaces_the_sheet`, and `cli/backup_cli.rs`
-//!   `a_refused_acknowledgement_says_the_drive_wasnt_added`.
+//!   `a_refused_acknowledgement_says_the_drive_wasnt_added`. What `lil call` prints above the
+//!   sheet and once it is acknowledged: `lil_call_acknowledges_the_sheet_it_printed`; when the
+//!   acknowledgement gets no answer: `an_unanswered_acknowledgement_keeps_the_sheet`.
+//! - **The refusals while an add waits for its sheet** (`backup.busy`): an add of another drive
+//!   at its ask, `backup/reconnectable` and `backup/reconnect`, `core/backup_tools.rs`
+//!   `while_an_add_waits_for_its_sheet_others_are_refused_and_a_remove_goes_ahead`; an add
+//!   approved, `two_adds_at_once_make_one_password`.
 //! - **`backup/password`'s refusals** (the guard's, and an id that isn't one):
 //!   `core/backup_password.rs` `the_guard_comes_before_the_destination_is_looked_up`.
 //! - **The integrity lines**: the give-way line, `core/integrity.rs`
@@ -213,7 +219,7 @@ fn sources() -> Vec<Source> {
         },
         whole("crates/lil-cli/src/user/backup.rs", true),
         Source {
-            part: Some(("pub(crate) fn sheet_lost", "fn sheet_shown(")),
+            part: Some(("pub(crate) fn sheet_counts_once", "fn sheet_shown(")),
             ..whole("crates/lil-cli/src/user/call.rs", true)
         },
         Source {

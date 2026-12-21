@@ -29,7 +29,8 @@ use lil_core::session::Session;
 use lil_core::state::{StateDb, StateRegistry, StateScope};
 use lil_core::store::FailPoints;
 use lil_core::tools::backup_tools::{
-    BackupParts, Backups, NOT_ALLOWED, SHEET_NOT_YOURS, SHEET_UNKNOWN, register_backup_tools,
+    BackupParts, Backups, NOT_ALLOWED, SHEET_NOT_YOURS, SHEET_UNKNOWN, SHEET_WAITING,
+    register_backup_tools,
 };
 use lil_core::tools::{Dispatcher, PipelineHooks, Registry};
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
@@ -950,9 +951,10 @@ fn each_later_failure_of_an_add_undoes_the_earlier_steps() {
 }
 
 /// Two adds at once, from the app and from `lil`: the app's waits in `restic init` while the
-/// cli's checks that it makes the password, as it was told, and waits its turn. One password
-/// covers both destinations, and only one add gives a recovery sheet (Appendix L "The
-/// password").
+/// cli's, told it makes the password too, is refused once approved: the app's holds the new
+/// password, and nothing is added till its sheet is acknowledged. Once the
+/// app's stands, the cli's adds its drive normally: one password covers both destinations, and
+/// only one add gives a recovery sheet (Appendix L "The password", "The recovery sheet").
 #[test] // spec: OPS-050
 fn two_adds_at_once_make_one_password() {
     let mut fx = Fx::new();
@@ -998,8 +1000,8 @@ fn two_adds_at_once_make_one_password() {
         );
         assert_eq!(answered["result"]["status"], "ok", "{answered}");
     }
-    let (by_app, by_cli) = std::thread::scope(|scope| {
-        // Each shows the sheet its answer has, so the other's add, waiting for the lock, goes on.
+    let (by_app, refused) = std::thread::scope(|scope| {
+        // The app shows the sheet its answer has.
         let from_app = scope.spawn(|| {
             let added = app.tool("backup.destination_add", first_args, Some(&app_key));
             settle(&mut app, &added);
@@ -1008,27 +1010,38 @@ fn two_adds_at_once_make_one_password() {
         wait_until("the app's add is in restic init", || {
             restic_calls(&fx.drive, "init") == 1
         });
-        // The app's add holds the lock; the cli's checks its facts (listing the volumes once
-        // the destinations are read), then waits for the lock.
+        // The app's add holds the new password: the cli's, approved, is refused at once when
+        // its checks run again, before it reads a volume or waits for the lock.
         let listed = fx.drive.volume_calls.load(Ordering::SeqCst);
-        let from_cli = scope.spawn(|| {
-            let added = cli.tool("backup.destination_add", second_args, Some(&cli_key));
-            settle(&mut cli, &added);
-            added
-        });
-        wait_until("the cli's add checked its facts", || {
-            fx.drive.volume_calls.load(Ordering::SeqCst) > listed
-        });
+        let refused = cli.tool(
+            "backup.destination_add",
+            second_args.clone(),
+            Some(&cli_key),
+        );
+        assert_eq!(fx.drive.volume_calls.load(Ordering::SeqCst), listed);
         write_file(&release, b"");
-        (from_app.join().unwrap(), from_cli.join().unwrap())
+        (from_app.join().unwrap(), refused)
     });
     assert_eq!(by_app["status"], "ok", "{by_app}");
+    // Past its approval, the cli's add finds the app's holding the password: refused, nothing
+    // made.
+    assert_eq!(refused["error"]["code"], "backup.busy", "{refused}");
+    assert_eq!(refused["error"]["message"], SHEET_WAITING, "{refused}");
+    assert_owner_words("an add while another waits for its sheet", SHEET_WAITING);
+    // Once the app's stands, the cli's adds its drive with the same password, and no sheet.
+    let again = next_key();
+    approve_from(&mut app, &mut cli, &second_args, &again);
+    let by_cli = cli.tool("backup.destination_add", second_args, Some(&again));
     assert_eq!(by_cli["status"], "ok", "{by_cli}");
     let sheets: Vec<&Value> = [&by_app, &by_cli]
         .into_iter()
         .filter(|a| !a["structured"]["recovery_sheet"].is_null())
         .collect();
     assert_eq!(sheets.len(), 1, "one sheet: {by_app} {by_cli}");
+    assert!(
+        by_app["structured"]["recovery_sheet"].is_object(),
+        "{by_app}"
+    );
     let shown = sheets[0]["structured"]["recovery_sheet"]["password"]
         .as_str()
         .unwrap()
@@ -2507,6 +2520,91 @@ fn a_core_that_stops_before_the_acknowledgement_undoes_the_add_at_its_next_start
     fx.stop();
 }
 
+/// While an add that made the password waits for its sheet to be acknowledged, it holds no
+/// lock: an add of another drive (at its ask), `backup/reconnectable` and `backup/reconnect`
+/// are refused at once with `backup.busy` in words that say why, and a remove of another drive
+/// goes ahead. Once the sheet is acknowledged, an add of another drive asks as usual and takes
+/// the one password.
+#[test] // spec: OPS-050
+fn while_an_add_waits_for_its_sheet_others_are_refused_and_a_remove_goes_ahead() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let mut cli = fx.cli();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    approve_from(&mut app, &mut cli, &args, &key);
+    let added = cli.tool("backup.destination_add", args, Some(&key));
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+
+    let second = json!({"kind": "drive", "volume_guid": GUID2});
+    let asked = app.tool("backup.destination_add", second.clone(), Some(&next_key()));
+    assert_eq!(asked["error"]["code"], "backup.busy", "{asked}");
+    assert_eq!(asked["error"]["message"], SHEET_WAITING, "{asked}");
+    let listed = reconnectable(&mut cli);
+    assert_eq!(listed["error"]["code"], "backup.busy", "{listed}");
+    assert_eq!(listed["error"]["message"], SHEET_WAITING, "{listed}");
+    let reconnected = reconnect(
+        &mut cli,
+        GUID2,
+        "cccc3333",
+        "ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567 ABCD EFGH IJKL MNOP QRST",
+    );
+    assert_eq!(reconnected["error"]["code"], "backup.busy", "{reconnected}");
+    assert_eq!(
+        reconnected["error"]["message"], SHEET_WAITING,
+        "{reconnected}"
+    );
+    assert_owner_words("a refusal while an add waits for its sheet", SHEET_WAITING);
+
+    // Another destination (written here by hand: no add or reconnect can make one now) is
+    // removed without waiting for the add.
+    let saved = lil_core::backup::records::load(&fx.env.env).unwrap();
+    let other = lil_core::backup::records::Record {
+        id: "dst_3333cccc".into(),
+        label: "Other".into(),
+        volume_guid: GUID2.into(),
+        ..saved[0].clone()
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    rt.block_on(lil_core::backup::records::add(
+        &fx.env.env,
+        &other,
+        &FailPoints::none(),
+    ))
+    .unwrap();
+    let (removed, _) = approved(
+        &mut app,
+        "backup.destination_remove",
+        json!({"id": "dst_3333cccc"}),
+    );
+    assert_eq!(removed["status"], "ok", "{removed}");
+    let left = lil_core::backup::records::load(&fx.env.env).unwrap();
+    assert_eq!(left.len(), 1, "only the add's record: {left:?}");
+
+    // Acknowledged: the add stands, and the next drive takes its password, with no sheet.
+    shown(&mut cli, &added);
+    let id = added["structured"]["destination"]["id"].as_str().unwrap();
+    let (by_app, _) = approved(&mut app, "backup.destination_add", second);
+    assert_eq!(by_app["status"], "ok", "{by_app}");
+    assert!(by_app["structured"]["recovery_sheet"].is_null(), "{by_app}");
+    let next = by_app["structured"]["destination"]["id"].as_str().unwrap();
+    let password = |id: &str| {
+        fx.shared
+            .secrets
+            .get(&entry(id))
+            .unwrap()
+            .expect("the entry")
+            .expose()
+            .to_string()
+    };
+    assert_eq!(password(next), password(id), "one password");
+    assert_eq!(destination_ids(&mut app).len(), 2);
+    drop((app, cli));
+    fx.stop();
+}
+
 /// A core that stops right after an add's sheet was acknowledged: the add stands at its next
 /// start, listed and not checked, with no mark left.
 #[test] // spec: OPS-050
@@ -3295,20 +3393,15 @@ fn a_drive_being_added_is_hidden_till_its_sheet_is_acknowledged() {
     }
     let list = app.tool("backup.list", json!({"destination": id}), None);
     assert_eq!(list["error"]["code"], "params.invalid", "{list}");
-    // Hidden, its drive is still taken: another add there is refused when it asks.
+    // Hidden, its drive is still taken: another add there is refused when it asks, as every
+    // add is while this one waits for its sheet.
     let again = app.tool(
         "backup.destination_add",
         json!({"kind": "drive", "volume_guid": GUID}),
         Some(&next_key()),
     );
-    assert_eq!(again["error"]["code"], "params.invalid", "{again}");
-    assert!(
-        again["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("already holds a backup destination"),
-        "{again}"
-    );
+    assert_eq!(again["error"]["code"], "backup.busy", "{again}");
+    assert_eq!(again["error"]["message"], SHEET_WAITING, "{again}");
     assert_eq!(status(&mut app)["destinations"], json!([]));
     assert_eq!(restic_calls(&fx.drive, "backup"), 0);
     assert_eq!(restic_calls(&fx.drive, "snapshots"), 0);
