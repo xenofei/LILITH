@@ -642,10 +642,16 @@ fn still_checking_message(label: &str, left: Left, adding: bool) -> String {
              remove {label} in the Backups panel."
         ),
         Left::Held => format!(
-            "LILITH is still checking the backup drive {label}. Start LILITH again, or remove \
-             {label} in the Backups panel."
+            "LILITH is still checking the backup drive {label}. It tries again every minute, or \
+             you can remove {label} in the Backups panel."
         ),
     }
+}
+
+/// Whether the drive destination `drive` is connected now, by its volume and marker
+/// ([`drive::find`], never a letter); `None` (no record) is not.
+fn drive_here(drive: Option<&drive::DriveRecord>, volumes: &[Volume]) -> bool {
+    drive.is_some_and(|d| matches!(drive::find(d, volumes), Found::Here(_)))
 }
 
 /// `backup.destination_add`'s refusal when this start couldn't read which new drives a stopped
@@ -2473,10 +2479,7 @@ impl Backups {
                     .find(|r| r.id == destination)
                     .map(Record::drive);
                 let volumes = self.volumes().await;
-                let here = blocking(move || {
-                    drive.is_some_and(|d| matches!(drive::find(&d, &volumes), Found::Here(_)))
-                })
-                .await;
+                let here = blocking(move || drive_here(drive.as_ref(), &volumes)).await;
                 (!here).then_some(AddStateReason::DriveAway)
             }
             Some((_, Left::Failed)) => Some(AddStateReason::Unreadable),
@@ -3461,16 +3464,25 @@ impl Backups {
     /// The refusal ([`still_checking_message`], `backup.destination_missing`) for a new drive a
     /// stopped core left marked that this start hasn't undone or kept yet: `id`, or else the
     /// first; `None` when there is none. It names the drive by its record's label, else the
-    /// default label.
+    /// default label. One found away whose drive is connected now (its volume and marker, read
+    /// now, as `backup/add_state` reads them) is said to be checked, as it is at the next retry
+    /// ([`Backups::retry_left`]), never to be connected.
     fn still_checking(&self, id: Option<&str>, adding: bool, trace_id: &str) -> Option<ErrorBody> {
         let (id, left) = self
             .left()
             .into_iter()
             .find(|(l, _)| id.is_none_or(|id| id == l))?;
-        let label = records::find(&self.env, &id)
-            .ok()
-            .flatten()
-            .map_or_else(|| DEFAULT_LABEL.to_string(), |r| r.label);
+        let record = records::find(&self.env, &id).ok().flatten();
+        let left = if left == Left::Away
+            && drive_here(
+                record.as_ref().map(Record::drive).as_ref(),
+                &(self.setup.facts.volumes)(),
+            ) {
+            Left::Checking
+        } else {
+            left
+        };
+        let label = record.map_or_else(|| DEFAULT_LABEL.to_string(), |r| r.label);
         Some(ErrorBody::new(
             &codes::BACKUP_DESTINATION_MISSING,
             still_checking_message(&label, left, adding),
@@ -3479,9 +3491,9 @@ impl Backups {
     }
 
     /// Releases the idempotency key of the add `mark` names, in the database it is in: the
-    /// suite's, or its registered workspace's, the default's too, through that `state.db` alone
-    /// ([`WorkspaceHub::forget_key_unopened`]) before the core serves, or once it serves through
-    /// the workspace's open `state.db` when this core has it open read-write. A workspace no longer
+    /// suite's, or its registered workspace's, the default's too ([`WorkspaceHub::forget_key`]:
+    /// through that `state.db` alone while the workspace isn't open here, an open of it waiting
+    /// meanwhile, or through its open `state.db` when this core has it open read-write). A workspace no longer
     /// registered can't be reached by a call: its key is left to expire. Whether it is released
     /// (else the next start tries again): not when the fail point `backup.key_release` errs.
     async fn release_key(&self, hub: &WorkspaceHub, mark: &records::Unseen) -> bool {
@@ -3498,17 +3510,8 @@ impl Backups {
                 return true;
             };
             // Once the core serves (a retry, [`Backups::retry_left`]), the workspace may be open
-            // here: its key goes through its open `state.db`.
-            match hub.opened().into_iter().find(|o| o.ws.id == ws.id) {
-                Some(open) => {
-                    open.access == crate::store::Access::ReadWrite
-                        && open.state.idem_forget(&mark.scope, &mark.key).await.is_ok()
-                }
-                None => matches!(
-                    hub.forget_key_unopened(&ws, &mark.scope, &mark.key).await,
-                    Ok(true)
-                ),
-            }
+            // here, or opened meanwhile: the hub keeps the two apart.
+            matches!(hub.forget_key(&ws, &mark.scope, &mark.key).await, Ok(true))
         };
         if !forgot {
             tracing::warn!(destination = %mark.id, "an undone add's key can't be released yet; it is tried again soon");

@@ -103,6 +103,10 @@ pub const NAMES: &[&str] = &[
     // Plan 6c: in a retry of the new drives a start left, with the destinations' lock held and
     // before anything is decided (a test runs code here; an error changes nothing).
     "backup.before_left_retry",
+    // Plan 6c: in the hub's release of a key in a workspace not open here, once its locks are
+    // taken and before its `state.db` is closed (a test runs code here; an error changes
+    // nothing).
+    "workspace.forget_key_locked",
     // Plan 6c: an error makes a new backup drive's mark fail to clear (as a database that
     // can't be written would).
     "backup.unseen_clear",

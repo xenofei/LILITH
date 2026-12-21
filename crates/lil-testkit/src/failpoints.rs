@@ -64,6 +64,8 @@ pub const NAMES: &[&str] = &[
     "backup.before_add_state_records",
     // A retry of the new drives a start left, with the destinations' lock held, before it decides.
     "backup.before_left_retry",
+    // The hub's release of a key in a workspace not open here, with its locks taken.
+    "workspace.forget_key_locked",
     "backup.unseen_clear",
     "backup.unseen_flag",
     "backup.key_release",
@@ -138,7 +140,7 @@ mod tests {
             "store.between_renames=abort,watch.start=unsupported,store.write_temp=disk_full"
         );
         // Every name and action of the closed lists is accepted.
-        assert_eq!((NAMES.len(), ACTIONS.len()), (54, 5));
+        assert_eq!((NAMES.len(), ACTIONS.len()), (55, 5));
         for name in NAMES {
             for action in ACTIONS {
                 assert_eq!(spec(&[(name, action)]), format!("{name}={action}"));
