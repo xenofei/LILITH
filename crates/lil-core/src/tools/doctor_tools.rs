@@ -101,6 +101,7 @@ use lil_platform::names::{
     LEGACY_WORKSPACE_DIR, LEGACY_WORKSPACE_FILE, WORKSPACE_DIR, WORKSPACE_FILE,
 };
 use lil_protocol::lowering::mcp_name;
+use lil_protocol::words::{counted, is_are};
 use lil_protocol::{CallerKind, EffectClass, ErrorBody, ToolDescriptor, codes};
 use lil_schema::{AssetRef, LEGACY_SCHEME, Manifest, SCHEME, Version, bare_sha256};
 use schemars::JsonSchema;
@@ -1493,14 +1494,18 @@ async fn listed_checks(open: &OpenWorkspace) -> Vec<DoctorCheck> {
                 open.store.diagnostics().report(
                     &codes::STORE_ORPHAN,
                     Op::of("doctor.list_orphans"),
-                    &format!("{} orphan(s) are listed for review", found.len()),
+                    &format!(
+                        "{} {} listed for review",
+                        counted(found.len(), "orphan", "orphans"),
+                        is_are(found.len())
+                    ),
                     json!({ "orphans": paths }),
                 );
             }
             listed(
                 "workspace.orphans",
                 "no orphans",
-                "orphan(s), never deleted",
+                ("orphan, never deleted", "orphans, never deleted"),
                 found.iter().map(|o| o.as_str().to_string()).collect(),
                 "put them back or move them to the trash from Diagnostics",
             )
@@ -1572,14 +1577,17 @@ async fn listed_checks(open: &OpenWorkspace) -> Vec<DoctorCheck> {
         listed(
             "workspace.needs_repair",
             "no manifest or file needs repair",
-            "manifest(s) or file(s) need repair",
+            (
+                "manifest or file needs repair",
+                "manifests or files need repair",
+            ),
             needs_repair,
             "fix them by hand; LILITH never rewrites them",
         ),
         listed(
             "workspace.missing",
             "no expected file is missing",
-            "expected file(s) are missing",
+            ("expected file is missing", "expected files are missing"),
             missing,
             "put them back (the same bytes are recognised) or record their removal",
         ),
@@ -1587,14 +1595,20 @@ async fn listed_checks(open: &OpenWorkspace) -> Vec<DoctorCheck> {
 }
 
 /// `ok` with `none` when `paths` is empty, else a `problem` listing them.
-fn listed(id: &str, none: &str, what: &str, paths: Vec<String>, todo: &str) -> DoctorCheck {
+/// `what` is the noun phrase for one and for several: `("orphan, never deleted", "orphans,
+/// never deleted")`.
+fn listed(id: &str, none: &str, what: (&str, &str), paths: Vec<String>, todo: &str) -> DoctorCheck {
     if paths.is_empty() {
         return DoctorCheck::new(id, OK, none);
     }
     DoctorCheck::new(
         id,
         PROBLEM,
-        format!("{} {what}: {} — {todo}", paths.len(), paths.join(", ")),
+        format!(
+            "{}: {} — {todo}",
+            counted(paths.len(), what.0, what.1),
+            paths.join(", ")
+        ),
     )
 }
 

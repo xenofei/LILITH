@@ -812,7 +812,11 @@ impl WorkspaceHub {
                 store.diagnostics().report(
                     &STORE_ORPHAN,
                     Op::of("workspace.list_orphans"),
-                    &format!("{} orphan(s) are listed for review", paths.len()),
+                    &format!(
+                        "{} {} listed for review",
+                        lil_protocol::words::counted(paths.len(), "orphan", "orphans"),
+                        lil_protocol::words::is_are(paths.len())
+                    ),
                     json!({ "orphans": paths }),
                 );
             }

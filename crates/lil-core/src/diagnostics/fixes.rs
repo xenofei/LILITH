@@ -106,7 +106,7 @@ use crate::telemetry::{format_ts, parse_ts};
 use crate::tools::{
     DoctorOffer, OrphanFix, OrphanFixRuns, OrphanRun, OrphanWork, offers_allowed, recovery_undo,
 };
-use lil_protocol::words::elapsed_text;
+use lil_protocol::words::{counted, elapsed_text, is_are};
 
 /// The fixes of a finding of `code` at `place`: its code's (`codes_meta`), except that a late
 /// heartbeat (`diagnostics.heartbeat_missed`) at an app's place (`process:lil-<app>`) has none.
@@ -480,10 +480,10 @@ impl FixWork for OrphanTrash {
             }
             let ws_named = named_workspace(d, Some(ws.to_string())).await;
             let mut text = format!(
-                "It moves {} orphan(s) of {} to the workspace trash, from where each can be \
-                 restored: {}.",
-                will.len(),
+                "It moves {} of {} to the workspace trash, from where {} can be restored: {}.",
+                counted(will.len(), "orphan", "orphans"),
                 workspace_words("the workspace", ws_named.as_ref()),
+                if will.len() == 1 { "it" } else { "each" },
                 named(will.iter().map(String::as_str))
             );
             if !left.is_empty() {
@@ -1303,7 +1303,11 @@ impl Diagnostics {
             Ok((ws, listed)) => self.report(
                 &codes::STORE_ORPHAN,
                 Place::new(Component::Workspace, ws),
-                &format!("{} orphan(s) are still listed for review", listed.len()),
+                &format!(
+                    "{} {} still listed for review",
+                    counted(listed.len(), "orphan", "orphans"),
+                    is_are(listed.len())
+                ),
                 json!({ "orphans": listed }),
             ),
             Err(why) => {
@@ -1617,8 +1621,8 @@ impl Diagnostics {
         let (finding, key) = self.orphan_finding(
             ws_id,
             &format!(
-                "{} orphan(s) were put back at the workspace's open",
-                names.len()
+                "{} put back at the workspace's open",
+                counted(names.len(), "orphan was", "orphans were")
             ),
             json!({ "put_back": names }),
             true,

@@ -403,14 +403,14 @@ fn trash_asks_first_and_restores() {
     // its name and folder; no code name, no place and no finding id.
     let ws_name = ws.file_name().unwrap().to_string_lossy().into_owned();
     let text = will
-        .strip_prefix("Move the orphan to the trash. It moves 1 orphan(s) of the workspace \"")
+        .strip_prefix("Move the orphan to the trash. It moves 1 orphan of the workspace \"")
         .unwrap_or_else(|| panic!("{will}"));
     assert!(
         text.contains("\" in the folder ") && text.contains(&ws_name),
         "{will}"
     );
     assert!(
-        text.contains("to the workspace trash, from where each can be restored:"),
+        text.contains("to the workspace trash, from where it can be restored:"),
         "{will}"
     );
     assert!(!will.contains(finding["id"].as_str().unwrap()), "{will}");
