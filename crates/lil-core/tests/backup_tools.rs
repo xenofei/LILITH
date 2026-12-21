@@ -2918,15 +2918,36 @@ fn a_retry_and_a_remove_never_decide_one_drive_at_once() {
     fx.stop();
 }
 
-/// The words for a drive found away are said only while it is away now. Connected
-/// again, before a retry has decided the add (none comes within the test), an add, a run and
-/// a list are told it is being checked, never to connect it; away again, to connect it.
+/// The words for a drive found away are said only while the core's last look
+/// at it (every `Setup::away_poll`) found it away. Connected again, the next look finds it
+/// (the retry that then decides it is held at `backup.before_left_retry`): an add, a run and a
+/// list are told it is being checked, never to connect it. Away again when that retry decides,
+/// the next look finds it away: told to connect it.
 #[test] // spec: OPS-050
 fn a_connected_drive_is_never_told_to_be_connected() {
     let mut fx = Fx::new();
     let (id, _) = leave_unseen(&mut fx);
+    let (hold, entered) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    {
+        let (hold, entered) = (hold.clone(), entered.clone());
+        fx.fp.on(
+            "backup.before_left_retry",
+            Box::new(move || {
+                entered.store(true, Ordering::SeqCst);
+                tokio::task::block_in_place(|| {
+                    while hold.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                });
+                Ok(())
+            }),
+        );
+    }
     fx.drive.mounted.store(false, Ordering::SeqCst);
-    fx.away_poll = Some(Duration::from_secs(3600));
+    fx.away_poll = Some(Duration::from_millis(100));
     fx.start();
     let mut app = fx.app();
     wait_until("the pass finds the drive away", || {
@@ -2946,8 +2967,12 @@ fn a_connected_drive_is_never_told_to_be_connected() {
         AWAY_BLUE_USE.to_string(),
         AWAY_BLUE_USE.to_string(),
     );
+    std::thread::sleep(Duration::from_millis(300));
     assert_eq!(words(&mut app), away);
     fx.drive.mounted.store(true, Ordering::SeqCst);
+    wait_until("a look finds the drive and its retry holds", || {
+        entered.load(Ordering::SeqCst)
+    });
     let checking = (
         CHECKING_BLUE.to_string(),
         CHECKING_BLUE.to_string(),
@@ -2955,7 +2980,205 @@ fn a_connected_drive_is_never_told_to_be_connected() {
     );
     assert_eq!(words(&mut app), checking);
     fx.drive.mounted.store(false, Ordering::SeqCst);
-    assert_eq!(words(&mut app), away);
+    hold.store(false, Ordering::SeqCst);
+    wait_until("the next look finds the drive away", || {
+        words(&mut app) == away
+    });
+    assert_eq!(unseen_marks(&fx.env), std::slice::from_ref(&id));
+    drop(app);
+    fx.stop();
+}
+
+/// A refusal for a drive left checking reads no volume; only the retries' look does,
+/// on the blocking pool. With no look due (the away poll an hour), an add, a run and a list
+/// refused for a drive found away enumerate no volume.
+#[test] // spec: OPS-050
+fn a_refusal_for_a_left_drive_reads_no_volume() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    fx.drive.mounted.store(false, Ordering::SeqCst);
+    fx.away_poll = Some(Duration::from_secs(3600));
+    fx.start();
+    let mut app = fx.app();
+    wait_until("the pass finds the drive away", || {
+        add_state_read(&mut app, &id).1.is_some()
+    });
+    let before = fx.drive.volume_calls.load(Ordering::SeqCst);
+    assert_eq!(add_refused(&mut app, GUID2), AWAY_BLUE);
+    let run = app.tool("backup.run", json!({"destination": id}), Some(&next_key()));
+    assert_eq!(checking_words(&run), AWAY_BLUE_USE);
+    let list = app.tool("backup.list", json!({"destination": id}), None);
+    assert_eq!(checking_words(&list), AWAY_BLUE_USE);
+    assert_eq!(fx.drive.volume_calls.load(Ordering::SeqCst), before);
+    drop(app);
+    fx.stop();
+}
+
+/// A held key in a workspace the hub let go of (`w2`, the default at the start, then
+/// `workspace.set_default` switched to `w`), its last holder gone, is released at the next
+/// retry: the release takes the let-go entry out and awaits its close, then releases the key
+/// through `w2`'s `state.db` alone, and the drive is decided.
+#[test] // spec: OPS-050
+fn a_held_key_in_a_workspace_let_go_of_is_released_at_the_next_retry() {
+    let mut fx = Fx::new();
+    let other = fx.env.make_workspace("w2");
+    fx.env.register_workspace(&other, true);
+    let (id, _) = leave_unseen_in(&mut fx, &other);
+    let fails = Arc::new(AtomicBool::new(true));
+    {
+        let fails = fails.clone();
+        fx.fp.on(
+            "backup.key_release",
+            Box::new(move || {
+                if fails.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test fails the release"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    fx.left_retry = Some(Duration::from_millis(300));
+    fx.start();
+    assert_eq!(unseen_released(&fx.env), [(id.clone(), false)]);
+    {
+        let mut cli = fx.cli_in(&other);
+        let wrote = cli.tool("test.write", json!({"label": "open"}), Some(&next_key()));
+        assert_eq!(wrote["status"], "ok", "w2 is open here: {wrote}");
+        let path = fx.ws.display().to_string();
+        let switched = cli.tool(
+            "workspace.set_default",
+            json!({"path": path}),
+            Some(&next_key()),
+        );
+        assert_eq!(switched["status"], "ok", "{switched}");
+    }
+    // Let go of and closed: its locks are free.
+    wait_until("w2 is closed", || {
+        lil_core::workspace::take_core_locks(&other, &lil_platform::fs::SystemProbe)
+            .unwrap()
+            .is_some()
+    });
+    fails.store(false, Ordering::SeqCst);
+    wait_unmarked(&fx.env);
+    let mut app = fx.app();
+    assert_eq!(add_state_read(&mut app, &id), ("undone".to_string(), None));
+    drop(app);
+    fx.stop();
+}
+
+/// A release that starts while an open of the workspace is under way (held in the
+/// open at `watch.start`) waits for that open, then forgets the key through the open
+/// workspace's own `state.db` (never the release through `state.db` alone, at
+/// `workspace.forget_key_locked`), and the workspace stays served read-write.
+#[test] // spec: OPS-050
+fn a_release_during_an_open_waits_and_uses_the_open_workspace() {
+    let mut fx = Fx::new();
+    let other = fx.env.make_workspace("w2");
+    fx.env.register_workspace(&other, true);
+    let (id, _) = leave_unseen_in(&mut fx, &other);
+    fx.env.register_workspace(&fx.ws, true);
+    let (fails, attempts) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let (arm, entered, hold, unopened) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    {
+        let (fails, attempts) = (fails.clone(), attempts.clone());
+        fx.fp.on(
+            "backup.key_release",
+            Box::new(move || {
+                if fails.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test fails the release"))
+                } else {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            }),
+        );
+        let (arm, entered, hold) = (arm.clone(), entered.clone(), hold.clone());
+        fx.fp.on(
+            "watch.start",
+            Box::new(move || {
+                if arm.swap(false, Ordering::SeqCst) {
+                    entered.store(true, Ordering::SeqCst);
+                    tokio::task::block_in_place(|| {
+                        while hold.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    });
+                }
+                Ok(())
+            }),
+        );
+        let unopened = unopened.clone();
+        fx.fp.on(
+            "workspace.forget_key_locked",
+            Box::new(move || {
+                unopened.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+    }
+    fx.left_retry = Some(Duration::from_millis(300));
+    fx.away_poll = Some(Duration::from_millis(300));
+    fx.start();
+    assert_eq!(unseen_released(&fx.env), [(id.clone(), false)]);
+    // `w` (the default) is open before the hold is armed.
+    let wrote = fx
+        .cli()
+        .tool("test.write", json!({"label": "w"}), Some(&next_key()));
+    assert_eq!(wrote["status"], "ok", "{wrote}");
+    arm.store(true, Ordering::SeqCst);
+    fx.env.register_workspace(&other, true);
+    let opener = {
+        let mut cli = fx.cli_in(&other);
+        std::thread::spawn(move || {
+            let wrote = cli.tool("test.write", json!({"label": "w2"}), Some("k-w2"));
+            let again = cli.tool("test.write", json!({"label": "w2"}), Some("k-w2"));
+            (wrote, again)
+        })
+    };
+    wait_until("the open of w2 is held", || entered.load(Ordering::SeqCst));
+    fails.store(false, Ordering::SeqCst);
+    wait_until("a release starts", || attempts.load(Ordering::SeqCst) > 0);
+    // Retries come every 300 ms: one release that waits for the open is the only one.
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "the release waits for the open"
+    );
+    assert_eq!(unseen_released(&fx.env), [(id.clone(), false)]);
+    hold.store(false, Ordering::SeqCst);
+    let (wrote, again) = opener.join().unwrap();
+    assert_eq!(wrote["status"], "ok", "served read-write: {wrote}");
+    assert_eq!(again, wrote, "replayed from its state.db");
+    wait_unmarked(&fx.env);
+    assert_eq!(
+        unopened.load(Ordering::SeqCst),
+        0,
+        "released through the open workspace, never its state.db alone"
+    );
+    let after = fx.cli_in(&other).tool(
+        "test.write",
+        json!({"label": "w2 after"}),
+        Some(&next_key()),
+    );
+    assert_eq!(after["status"], "ok", "still served read-write: {after}");
+    assert!(
+        lil_core::workspace::take_core_locks(&other, &lil_platform::fs::SystemProbe)
+            .unwrap()
+            .is_none(),
+        "this core holds w2's locks"
+    );
+    let mut app = fx.app_in(&other);
+    assert_eq!(add_state_read(&mut app, &id), ("undone".to_string(), None));
     drop(app);
     fx.stop();
 }

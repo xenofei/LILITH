@@ -985,8 +985,9 @@ impl WorkspaceHub {
     /// whole of it, so an [`WorkspaceHub::open`] of it meanwhile waits till the release is done
     /// (its locks let go of and its `state.db` closed) and then opens it as usual. A cell this
     /// call made and nobody else took is dropped again; no cell or database it didn't make is
-    /// closed. `Ok(false)` too while the workspace is being let go of ([`WorkspaceHub::close`])
-    /// or the hub has closed.
+    /// closed. A workspace let go of ([`WorkspaceHub::close`]) is released once its last holder
+    /// has closed it (awaited as an open awaits it); `Ok(false)` while a call still holds it,
+    /// or once the hub has closed.
     ///
     /// # Errors
     /// As [`WorkspaceHub::forget_key_unopened`]'s, and an open `state.db` that can't forget
@@ -997,18 +998,33 @@ impl WorkspaceHub {
         scope_key: &str,
         key: &str,
     ) -> Result<bool, String> {
-        let (cell, made) = {
+        let (cell, made, wait) = {
             let mut opens = lock(&self.opens);
-            if opens.closed || opens.closing.contains_key(&ws.id) {
+            if opens.closed {
                 return Ok(false);
             }
             let made = !opens.cells.contains_key(&ws.id);
-            (opens.cells.entry(ws.id.clone()).or_default().clone(), made)
+            // As [`WorkspaceHub::open`] does: one let go of that a call still holds is left as
+            // it is (tried again later); one whose last holder has dropped it is taken out, its
+            // close awaited inside the init, so an open meanwhile waits for that too.
+            let mut wait = None;
+            if made && let Some(closing) = opens.closing.get(&ws.id) {
+                if closing.open.strong_count() > 0 {
+                    return Ok(false);
+                }
+                wait = opens.closing.remove(&ws.id).map(|c| c.gone);
+            }
+            let cell = opens.cells.entry(ws.id.clone()).or_default().clone();
+            (cell, made, wait)
         };
         let mut unopened = None;
         let slot = &mut unopened;
         let open = cell
             .get_or_try_init(|| async move {
+                if let Some(mut gone) = wait {
+                    // Ends (with an error) once the last holder's drop has closed everything.
+                    let _ = gone.changed().await;
+                }
                 *slot = Some(self.forget_key_unopened(ws, scope_key, key).await);
                 // The cell stays empty: an open waiting on it opens the workspace anew.
                 Err(())

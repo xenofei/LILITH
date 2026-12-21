@@ -518,6 +518,10 @@ pub struct Backups {
     /// as `(scope, key, destination id, label)`: a retry with one is never answered with its
     /// stored `ok` ([`Backups::refuse_replay`]).
     held_keys: Mutex<Vec<(String, String, String, String)>>,
+    /// The left drives found away whose drive (its volume and marker) was connected at the last
+    /// look of [`Backups::retry_left`], at most [`Setup::away_poll`] ago: the words for them
+    /// ([`Backups::still_checking`]) read this, never the volumes.
+    away_here: Mutex<Vec<String>>,
     /// By destination id: each add that made the password whose entry left `open_adds`, for a
     /// late `backup/sheet_shown` ([`Backups::sheet_shown`]).
     settled_sheets: Mutex<std::collections::HashMap<String, SettledSheet>>,
@@ -996,6 +1000,7 @@ impl Backups {
             unseen_left: Mutex::new(Vec::new()),
             marks_unread: AtomicBool::new(false),
             held_keys: Mutex::new(Vec::new()),
+            away_here: Mutex::new(Vec::new()),
             settled_sheets: Mutex::new(std::collections::HashMap::new()),
             open_adds: Mutex::new(Vec::new()),
             fresh_adds: Arc::new(AtomicUsize::new(0)),
@@ -2749,6 +2754,30 @@ impl Backups {
     async fn decide_left(&self, hub: &WorkspaceHub, due: bool) {
         let left = self.left();
         let volumes = self.volumes().await;
+        // Which drives found away are connected now, for their words, read on the blocking
+        // pool.
+        let away: Vec<(String, Option<drive::DriveRecord>)> = left
+            .iter()
+            .filter(|(_, l)| *l == Left::Away)
+            .map(|(id, _)| {
+                let record = records::find(&self.env, id).ok().flatten();
+                (id.clone(), record.as_ref().map(Record::drive))
+            })
+            .collect();
+        let here = {
+            let volumes = volumes.clone();
+            blocking(move || {
+                away.into_iter()
+                    .filter(|(_, d)| drive_here(d.as_ref(), &volumes))
+                    .map(|(id, _)| id)
+                    .collect::<Vec<_>>()
+            })
+            .await
+        };
+        *self
+            .away_here
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = here;
         let Ok(marks) = records::unseen(self.states.suite()).await else {
             tracing::warn!("the new backup drives left checking can't be read; tried again soon");
             return;
@@ -3464,25 +3493,28 @@ impl Backups {
     /// The refusal ([`still_checking_message`], `backup.destination_missing`) for a new drive a
     /// stopped core left marked that this start hasn't undone or kept yet: `id`, or else the
     /// first; `None` when there is none. It names the drive by its record's label, else the
-    /// default label. One found away whose drive is connected now (its volume and marker, read
-    /// now, as `backup/add_state` reads them) is said to be checked, as it is at the next retry
-    /// ([`Backups::retry_left`]), never to be connected.
+    /// default label. One found away whose drive was connected at the retries' last look
+    /// ([`Backups::away_here`], at most [`Setup::away_poll`] ago) is said to be checked, as it
+    /// is at that retry, never to be connected. Nothing here reads the volumes.
     fn still_checking(&self, id: Option<&str>, adding: bool, trace_id: &str) -> Option<ErrorBody> {
         let (id, left) = self
             .left()
             .into_iter()
             .find(|(l, _)| id.is_none_or(|id| id == l))?;
-        let record = records::find(&self.env, &id).ok().flatten();
-        let left = if left == Left::Away
-            && drive_here(
-                record.as_ref().map(Record::drive).as_ref(),
-                &(self.setup.facts.volumes)(),
-            ) {
+        let here = self
+            .away_here
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&id);
+        let left = if left == Left::Away && here {
             Left::Checking
         } else {
             left
         };
-        let label = record.map_or_else(|| DEFAULT_LABEL.to_string(), |r| r.label);
+        let label = records::find(&self.env, &id)
+            .ok()
+            .flatten()
+            .map_or_else(|| DEFAULT_LABEL.to_string(), |r| r.label);
         Some(ErrorBody::new(
             &codes::BACKUP_DESTINATION_MISSING,
             still_checking_message(&label, left, adding),
