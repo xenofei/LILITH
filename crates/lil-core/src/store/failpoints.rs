@@ -67,6 +67,10 @@ pub const NAMES: &[&str] = &[
     // its stored idempotency row is released: the release waits while it errs, a minute at
     // most (a test retries the key meanwhile).
     "tools.before_unsettled_release",
+    // Plan 6c: in the dispatcher, when a retry's key finds a stored `ok` whose tool has a
+    // `replay` hook, after the row was read and before the hook is asked: the replay waits
+    // while it errs, a minute at most.
+    "tools.before_replay_hook",
     // Plan 6c: an error makes the release of an undone call's idempotency row fail (as a
     // database that can't be written would), in the dispatcher and in a tool's later release.
     "tools.row_release",

@@ -44,7 +44,9 @@
 //!   in a workspace whose open couldn't release that key (`state.unavailable`), and of any
 //!   stored add in a workspace opened while the new drives' marks couldn't be read
 //!   (`state.unavailable`): `a_pending_key_that_cant_be_released_is_refused_till_a_retry_releases_it`
-//!   and `while_the_marks_are_unreadable_an_adds_replay_is_refused`.
+//!   and `while_the_marks_are_unreadable_an_adds_replay_is_refused`. A retry with its key of
+//!   an add whose destination has no record now, undone or removed since
+//!   (`state.unavailable`): `a_replay_read_before_its_key_was_released_is_refused_by_content`.
 //! - **Restoring from a backup whose record of where its local data goes is damaged**: an item
 //!   naming a folder LILITH doesn't know, one naming no folder, a path that leads out of its
 //!   folder, a copy with no checksum, an item that doesn't say clearly where its copy is, and a
