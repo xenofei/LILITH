@@ -140,8 +140,9 @@ fn guid(n: usize) -> String {
 
 /// A test core with fake drives plugged in and added as backup drives.
 struct Drives {
-    /// Dropped first: the core stops before its test's folder goes.
-    _core: CoreFixture,
+    /// Dropped first: the core stops before its test's folder goes. `None` only between
+    /// [`Drives::kill_core`] and [`Drives::start_core`].
+    core: Option<CoreFixture>,
     env: TestEnv,
     ws: PathBuf,
     volumes: PathBuf,
@@ -217,7 +218,7 @@ impl Drives {
         vars.extend_from_slice(extra);
         let core = CoreFixture::start_with_env(&env, &vars);
         Drives {
-            _core: core,
+            core: Some(core),
             env,
             ws,
             volumes,
@@ -234,6 +235,32 @@ impl Drives {
     /// Unplugs every drive.
     fn unplug_all(&self) {
         write_file(&self.volumes, b"[]");
+    }
+
+    /// Kills the core, as a crash would stop it: an add it holds is neither kept nor undone.
+    fn kill_core(&mut self) {
+        self.core.take().expect("a core runs").kill();
+    }
+
+    /// Starts a core again, with the stand-ins' variables alone.
+    fn start_core(&mut self) {
+        assert!(self.core.is_none());
+        let log = self.env.root().join("restic-calls.jsonl");
+        let (volumes, restic, script, log) = (
+            self.volumes.display().to_string(),
+            ensure_built().test_restic.display().to_string(),
+            self.script.display().to_string(),
+            log.display().to_string(),
+        );
+        self.core = Some(CoreFixture::start_with_env(
+            &self.env,
+            &[
+                ("LIL_TEST_FAKE_VOLUMES", volumes.as_str()),
+                ("LIL_TEST_RESTIC_EXE", restic.as_str()),
+                ("LIL_TEST_RESTIC_SCRIPT", script.as_str()),
+                ("LIL_TEST_RESTIC_LOG", log.as_str()),
+            ],
+        ));
     }
 }
 
@@ -416,6 +443,149 @@ fn an_unanswered_acknowledgement_that_was_lost_says_not_added() {
         lil_testkit::owner_words::assert_owner_words("lil call's undone add", line);
     }
     assert_eq!(listed(&mut app), json!([]));
+}
+
+/// The lines of the test cores' logs that name a backup drive, for a failure's message.
+fn core_log(env: &TestEnv) -> String {
+    let mut out = String::new();
+    for entry in std::fs::read_dir(env.env.logs_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+        for line in text.lines().filter(|l| l.contains("backup")) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The core holds the add (`backup.before_delivery_wait`) and loses the acknowledgement before
+/// it weighs it, so the add stays `waiting`: `lil` asks till its wait ends (shortened on this
+/// test channel with `LIL_TEST_SETTLE_SECS`), says it couldn't confirm the add and to keep
+/// the sheet, and exits 1, never that the drive wasn't added.
+#[test] // spec: OPS-050
+fn an_add_still_undecided_when_lil_stops_asking_says_unconfirmed() {
+    let d = Drives::plugged(
+        &["BLUE"],
+        &[],
+        &[(
+            "LIL_TEST_FAILPOINTS",
+            "backup.sheet_request_lost=io,backup.before_delivery_wait=io",
+        )],
+    );
+    let mut app = d.app();
+    let args = json!({"kind": "drive", "volume_guid": guid(1)}).to_string();
+    let call = [
+        "call",
+        "backup.destination_add",
+        &args,
+        "--idempotency-key",
+        "k1",
+    ];
+    let first = d.env.lil(&call);
+    assert_eq!(first.code, 4, "pending: {first:?}");
+    approve(&mut app, &serde_json::from_str(&first.stdout).unwrap());
+    let root = d.env.root().to_path_buf();
+    let out = d
+        .env
+        .lil_in_with(&root, &call, &[("LIL_TEST_SETTLE_SECS", "3".into())], None);
+    assert_eq!(out.code, 1, "{out:?}");
+    let lines: Vec<&str> = out.stderr.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "This sheet counts only once LILITH says below that BLUE was added.",
+            "LILITH couldn't confirm that BLUE was added. Keep the sheet above until `lil backup \
+             status` lists it.",
+        ],
+        "{out:?}"
+    );
+    for line in lines {
+        lil_testkit::owner_words::assert_owner_words("lil call's unconfirmed add", line);
+    }
+    let printed: Value = serde_json::from_str(&out.stdout).unwrap();
+    let id = printed["structured"]["destination"]["id"].clone();
+    let read = app.call("backup/add_state", json!({"destination": id}));
+    assert_eq!(read["result"]["state"], "waiting", "{read}");
+}
+
+/// The core stops (killed) while `lil` waits to hear whether its add stood, and the next core
+/// finds the drive away: `lil` asks that core, prints the line for a drive away once while it
+/// waits, and, the add still undecided when its wait ends, says it couldn't confirm it.
+#[test] // spec: OPS-050
+fn lil_says_to_plug_the_drive_back_in_while_it_waits() {
+    let mut d = Drives::plugged(
+        &["BLUE"],
+        &[],
+        &[(
+            "LIL_TEST_FAILPOINTS",
+            "backup.sheet_request_lost=io,backup.before_delivery_wait=io",
+        )],
+    );
+    let mut app = d.app();
+    let args = json!({"kind": "drive", "volume_guid": guid(1)}).to_string();
+    let call = [
+        "call",
+        "backup.destination_add",
+        &args,
+        "--idempotency-key",
+        "k1",
+    ];
+    let first = d.env.lil(&call);
+    assert_eq!(first.code, 4, "pending: {first:?}");
+    approve(&mut app, &serde_json::from_str(&first.stdout).unwrap());
+    drop(app);
+    let mut asking = ["--no-start"].to_vec();
+    asking.extend_from_slice(&call);
+    let mut lil = d
+        .env
+        .lil_spawn_with(&asking, &[("LIL_TEST_SETTLE_SECS", "45".into())]);
+    // The answer is printed, so `lil` acknowledges it next; the core loses that, and holds
+    // the add.
+    let lines = lil.stdout_lines();
+    let printed = loop {
+        match lines.next() {
+            Some(line) if line.contains("recovery_sheet") => break true,
+            Some(_) => {}
+            None => break false,
+        }
+    };
+    assert!(printed, "{}", lil.stderr_so_far());
+    d.kill_core();
+    d.unplug_all();
+    d.start_core();
+    let away = "Plug BLUE back in so LILITH can tell whether it was added.";
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    while !lil.stderr_so_far().contains(away) {
+        assert!(
+            std::time::Instant::now() < until,
+            "no line for a drive away:\n{}\ncore log:\n{}",
+            lil.stderr_so_far(),
+            core_log(&d.env)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let code = lil.wait(std::time::Duration::from_secs(60));
+    assert_eq!(code, Some(1), "{}", lil.stderr_so_far());
+    let stderr = lil.stderr_so_far();
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "This sheet counts only once LILITH says below that BLUE was added.",
+            "Plug BLUE back in so LILITH can tell whether it was added. Keep this sheet until \
+             then.",
+            "LILITH couldn't confirm that BLUE was added. Keep the sheet above until `lil backup \
+             status` lists it.",
+        ],
+        "{stderr}"
+    );
+    for line in lines {
+        lil_testkit::owner_words::assert_owner_words("lil call's wait for a drive away", line);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

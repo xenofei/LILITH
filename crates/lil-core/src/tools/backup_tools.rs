@@ -121,7 +121,8 @@ use lil_platform::volume::Volume;
 use lil_platform::{Clock, Env};
 use lil_protocol::app::{BackupAddFacts, BackupRemoveFacts, ConfirmFacts, SheetTo};
 use lil_protocol::backup::{
-    AddState, BackupReconnectResult, BackupReconnectableResult, ReconnectableDrive,
+    AddState, AddStateReason, BackupAddStateResult, BackupReconnectResult,
+    BackupReconnectableResult, ReconnectableDrive,
 };
 use lil_protocol::codes::{self, CodeSpec};
 use lil_protocol::{CallerKind, EffectClass, ErrorBody, Listed, Outcome, ToolOutput};
@@ -2394,13 +2395,26 @@ impl Backups {
     /// knows whether it stood when its acknowledgement got no answer. Read only: it never
     /// acknowledges, settles or changes anything.
     ///
-    /// An add still open is `waiting` till its sheet is acknowledged (`stood`) or its undo
-    /// begins (`undoing`); one this core settled is `stood` or `undone`. Else the records
-    /// answer (another core's add, or one this core never made): no record is `undone`; a
-    /// record a stopped core left marked, which this start's pass hasn't kept or undone yet, or
-    /// one hidden for an undo that couldn't finish, is `undoing`; any other record is `stood`.
-    /// An id that isn't a destination id is `params.invalid`.
-    pub fn add_state(&self, destination: &str, trace_id: &str) -> Result<AddState, ErrorBody> {
+    /// An add still open is `waiting` till its undo begins (`undoing`), and also once its sheet
+    /// is acknowledged, till its mark is cleared and its entry gone; one this core settled is
+    /// `stood` or `undone`. Else the records answer (another core's add, or one this core
+    /// never made): no record is `undone`; while this start couldn't read the marks, any
+    /// record is `undoing`, and so is one a stopped core left marked, which this start's pass
+    /// hasn't kept or undone yet, or one hidden for an undo that couldn't finish; any other
+    /// record is `stood`. Which drives are hidden is read before the records, so a record the
+    /// pass keeps or undoes in between is never read as `stood` while it was hidden. A left
+    /// drive the pass found away carries `drive_away`, and one whose backups it couldn't read,
+    /// or whose undo failed, `unreadable`. An id that isn't a destination id is
+    /// `params.invalid`.
+    pub fn add_state(
+        &self,
+        destination: &str,
+        trace_id: &str,
+    ) -> Result<BackupAddStateResult, ErrorBody> {
+        let read = |state| BackupAddStateResult {
+            state,
+            reason: None,
+        };
         if !crate::backup::secret::is_destination_id(destination) {
             return Err(ErrorBody::new(
                 &codes::PARAMS_INVALID,
@@ -2415,12 +2429,13 @@ impl Backups {
                 .unwrap_or_else(PoisonError::into_inner);
             if let Some(add) = adds.iter().find(|a| a.id == destination) {
                 let state = *add.ack.state();
-                return Ok(match state {
-                    Ack::Shown => AddState::Stood,
+                // Shown, it still reads `waiting`: it stands once its mark is cleared and its
+                // entry gone, and the settled sheet says so.
+                return Ok(read(match state {
                     Ack::Missed => AddState::Undoing,
                     Ack::Waiting if add.undoing() => AddState::Undoing,
-                    Ack::Waiting => AddState::Waiting,
-                });
+                    Ack::Waiting | Ack::Shown => AddState::Waiting,
+                }));
             }
         }
         if let Some(settled) = self
@@ -2429,19 +2444,35 @@ impl Backups {
             .unwrap_or_else(PoisonError::into_inner)
             .get(destination)
         {
-            return Ok(if settled.stood {
+            return Ok(read(if settled.stood {
                 AddState::Stood
             } else {
                 AddState::Undone
-            });
+            }));
         }
+        let hidden = self.hidden().iter().any(|h| h == destination);
+        let left = self.left();
+        let unread = self.marks_unread.load(Ordering::SeqCst);
+        // A test may run code here, between the two reads; an error changes nothing.
+        let _ = self.fp.hit("backup.before_add_state_records");
         let records = self.all_records(trace_id)?;
-        Ok(if !records.iter().any(|r| r.id == destination) {
-            AddState::Undone
-        } else if self.hidden().iter().any(|h| h == destination) {
-            AddState::Undoing
-        } else {
-            AddState::Stood
+        if !records.iter().any(|r| r.id == destination) {
+            return Ok(read(AddState::Undone));
+        }
+        if !hidden && !unread {
+            return Ok(read(AddState::Stood));
+        }
+        let reason =
+            left.iter()
+                .find(|(id, _)| id == destination)
+                .and_then(|(_, left)| match left {
+                    Left::Away => Some(AddStateReason::DriveAway),
+                    Left::Failed => Some(AddStateReason::Unreadable),
+                    Left::Checking | Left::Held => None,
+                });
+        Ok(BackupAddStateResult {
+            state: AddState::Undoing,
+            reason,
         })
     }
 

@@ -9,9 +9,9 @@
 //!
 //! The words also hold no run of two or more spaces ([`space_runs`]), the mark of a lost `\`
 //! continuation in a Rust literal. Two layouts are spaced on purpose, and the rule leaves them
-//! alone: a line's leading indentation, and a line laid out in columns through a formatter's
-//! widths (a placeholder with a width, `{name:<12}` or `{:>w$}`), whose gaps between columns
-//! are part of the layout.
+//! alone: a line's leading indentation, and in a line laid out in columns through a formatter's
+//! widths (a placeholder with a width, `{name:<12}` or `{:>w$}`), the gaps between its columns,
+//! each a run with a placeholder on both sides. Any other run in such a line still counts.
 
 /// Command and file names the words may hold.
 pub const ALLOWED: &[&str] = &[
@@ -256,13 +256,31 @@ pub fn is_columns(line: &str) -> bool {
 }
 
 /// The lines of `text` that hold a run of two or more spaces, past their leading indentation;
-/// a line in columns ([`is_columns`]) isn't one of them (module docs).
+/// in a line in columns ([`is_columns`]), a run between two placeholders (a gap between
+/// columns) doesn't count (module docs).
 pub fn space_runs(text: &str) -> Vec<String> {
     text.split('\n')
-        .filter(|line| !is_columns(line))
-        .filter(|line| line.trim_start_matches(' ').contains("  "))
+        .filter(|line| has_loose_run(line))
         .map(str::to_string)
         .collect()
+}
+
+/// Whether `line`, past its leading indentation, holds a run of two or more spaces that isn't
+/// a gap between two placeholders of a line in columns.
+fn has_loose_run(line: &str) -> bool {
+    let body = line.trim_start_matches(' ');
+    let columns = is_columns(body);
+    let mut from = 0;
+    while let Some(at) = body[from..].find("  ") {
+        let start = from + at;
+        let end = body.len() - body[start..].trim_start_matches(' ').len();
+        let gap = columns && body[..start].ends_with('}') && body[end..].starts_with('{');
+        if !gap {
+            return true;
+        }
+        from = end;
+    }
+    false
 }
 
 /// Panics, naming `what`, when `message` holds an internal name or a run of spaces

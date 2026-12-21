@@ -94,10 +94,24 @@ pub enum AddState {
     Undone,
 }
 
+/// Why an add that isn't decided yet waits, when the core knows (Appendix L "The recovery
+/// sheet").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AddStateReason {
+    /// Its drive isn't connected.
+    DriveAway,
+    /// Its drive is here, but its backups can't be read.
+    Unreadable,
+}
+
 /// `backup/add_state` result, inside the `Outcome`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BackupAddStateResult {
     pub state: AddState,
+    /// With `undoing` only, when the core knows why it isn't decided yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<AddStateReason>,
 }
 
 /// `backup/reconnectable` params: none.
@@ -230,10 +244,42 @@ mod tests {
             (AddState::Undone, "undone"),
         ] {
             assert_eq!(
-                serde_json::to_value(Outcome::Ok(BackupAddStateResult { state })).unwrap(),
+                serde_json::to_value(Outcome::Ok(BackupAddStateResult {
+                    state,
+                    reason: None
+                }))
+                .unwrap(),
                 json!({"status": "ok", "state": wire})
             );
         }
+        for (reason, wire) in [
+            (AddStateReason::DriveAway, "drive_away"),
+            (AddStateReason::Unreadable, "unreadable"),
+        ] {
+            let read = BackupAddStateResult {
+                state: AddState::Undoing,
+                reason: Some(reason),
+            };
+            let value = serde_json::to_value(Outcome::Ok(read.clone())).unwrap();
+            assert_eq!(
+                value,
+                json!({"status": "ok", "state": "undoing", "reason": wire})
+            );
+            assert_eq!(
+                serde_json::from_value::<BackupAddStateResult>(
+                    json!({"state": "undoing", "reason": wire})
+                )
+                .unwrap(),
+                read
+            );
+        }
+        // Without a reason, as a core before it answers.
+        assert_eq!(
+            serde_json::from_value::<BackupAddStateResult>(json!({"state": "waiting"}))
+                .unwrap()
+                .reason,
+            None
+        );
         let listed = Outcome::Ok(BackupReconnectableResult {
             drives: vec![ReconnectableDrive {
                 volume_guid: "{g}".into(),

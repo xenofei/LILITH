@@ -1143,7 +1143,7 @@ impl RpcRouter {
             ));
         };
         match backups.add_state(&p.destination, &trace_id) {
-            Ok(state) => outcome(id, Outcome::Ok(BackupAddStateResult { state })),
+            Ok(read) => outcome(id, Outcome::Ok(read)),
             Err(error) => refused(error),
         }
     }

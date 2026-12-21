@@ -9,7 +9,8 @@
 //
 // When the core refuses the panel's word that the sheet is on screen (`backup/sheet_shown`), the add
 // was undone: `lose(words)` clears the text at once and shows only `words` and "Close", so the
-// password is never shown again.
+// password is never shown again. While the panel can't tell whether the add stood, `note` (the
+// panel's) says why under the sheet.
 //
 // Printing and saving go through `sheetOut`, the panel's (Lilith.Shim's SheetOut in the app, a fake
 // in the tests): `print(text, window)`, true when the page went to the printer (false for a cancel
@@ -33,6 +34,8 @@ Column {
     property string outcome: ""
     // Set by `lose()`: why the sheet is gone, "" while it is shown.
     property string lostText: ""
+    // Under the sheet: why it isn't known yet whether the add stood, "" for nothing.
+    property string note: ""
 
     signal closed()
 
@@ -49,6 +52,7 @@ Column {
     readonly property alias closeButton: closeButton
     readonly property alias outcomeText: outcomeText
     readonly property alias lostLine: lostLine
+    readonly property alias noteLine: noteLine
     readonly property alias saveDialog: saveDialog
 
     spacing: Theme.spacing
@@ -150,6 +154,19 @@ Column {
             Accessible.role: Accessible.StaticText
             Accessible.name: text
         }
+    }
+
+    Text {
+        id: noteLine
+        width: parent.width
+        visible: !root.lost && text !== ""
+        text: root.note
+        textFormat: Text.PlainText
+        color: Theme.warning
+        font.pixelSize: Theme.fontSize
+        wrapMode: Text.Wrap
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
     }
 
     Flow {
