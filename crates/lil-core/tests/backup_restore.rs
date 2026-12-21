@@ -1104,7 +1104,7 @@ fn a_restore_and_a_backup_exclude_each_other_in_their_own_words() {
 /// An integrity check never keeps a backup or a restore waiting (OPS-109): they take the backup
 /// lock first and then queue their job on the cpu lane the check's job holds, so the check gives
 /// way, whether held mid-hash or as a database's check starts, and ends with its place saved and
-/// "Stopped for a backup…"; the backup or restore then runs and both finish.
+/// "Stopped while LILITH works on its backups…"; the backup or restore then runs and both finish.
 #[test] // spec: OPS-109, OPS-075
 fn an_integrity_check_gives_way_to_a_backup_and_a_restore() {
     let fx = Fx::stand_in();

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use lil_core::backup::Shared;
-use lil_core::backup::integrity::{IDLE_AFTER, Timing};
+use lil_core::backup::integrity::{DB_OVERDUE, IDLE_AFTER, Timing};
 use lil_core::identity::{MCP_EXE, TrustedDirs};
 use lil_core::store::FailPoints;
 use lil_core::tools::integrity_tools::{CHECKING, STOPPED_FOR_BACKUP, WAITING};
@@ -411,6 +411,85 @@ fn nothing_runs_during_a_backup() {
     assert_eq!(fx.passes(), SEALED);
     let status = pipe.tool_ok("integrity.status", json!({}), None);
     assert_eq!(status["cursor_percent"], 100, "{status}");
+}
+
+/// `integrity.run {full: true}` starts its new cycle before it can give way: a full run made
+/// while a backup holds the lock leaves the cycle under way from the start, so the idle pass
+/// reads the file the earlier cycle had already checked again.
+#[test] // spec: OPS-109
+fn a_full_run_that_gives_way_keeps_its_new_cycle() {
+    let fx = Fx::new();
+    let mut pipe = fx.cli();
+    // A cycle under way: a run checks its first file, then gives way to a backup.
+    fx.hold.store(true, Ordering::SeqCst);
+    let first = run(&mut pipe, json!({}), "ir-1");
+    wait_until("the first run is held mid-hash", || {
+        fx.held.load(Ordering::SeqCst)
+    });
+    let guard = fx.shared.lock.try_take().expect("the lock is free");
+    fx.hold.store(false, Ordering::SeqCst);
+    let job = wait_job(&mut pipe, &first);
+    assert_eq!(
+        job["result"]["structured"]["line"], STOPPED_FOR_BACKUP,
+        "{job}"
+    );
+    assert_eq!(fx.passes(), 1, "{job}");
+    // A full run while the lock is still held gives way at once, its new cycle saved.
+    let full = run(&mut pipe, json!({"full": true}), "ir-2");
+    let job = wait_job(&mut pipe, &full);
+    assert_eq!(job["status"], "succeeded", "{job}");
+    assert_eq!(
+        job["result"]["structured"]["line"], STOPPED_FOR_BACKUP,
+        "{job}"
+    );
+    assert_eq!(fx.passes(), 1, "the full run read during a backup");
+    // Once the lock is free, the idle pass carries the new cycle on from its start: every
+    // file, the one the first cycle checked included.
+    drop(guard);
+    std::thread::sleep(Duration::from_millis(200));
+    fx.clock.advance(IDLE_AFTER);
+    wait_until("the idle pass reads every file", || fx.passes() > SEALED);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(fx.passes(), SEALED + 1, "the new cycle began at its start");
+    let status = pipe.tool_ok("integrity.status", json!({}), None);
+    assert_eq!(status["cursor_percent"], 100, "{status}");
+}
+
+/// A database's 14 days count from when the core knew it, the suite's from the core's start and
+/// a workspace's from its opening: one that no step has ever reached is overdue once more than
+/// that has passed, with no step run.
+#[test] // spec: OPS-109
+fn a_database_no_step_reached_becomes_overdue() {
+    let fx = Fx::new();
+    // A backup holds the lock throughout, so no step runs, however long the core is idle.
+    let _guard = fx.shared.lock.try_take().expect("the lock is free");
+    let mut pipe = fx.cli();
+    let databases =
+        |pipe: &mut RawPipe| pipe.tool_ok("integrity.status", json!({}), None)["databases"].clone();
+    let unchecked = |overdue: bool| {
+        json!([
+            {"role": "workspace state", "last_checked": null, "overdue": overdue},
+            {"role": "suite state", "last_checked": null, "overdue": overdue},
+        ])
+    };
+    let until = std::time::Instant::now() + DEADLINE;
+    while databases(&mut pipe) != unchecked(false) {
+        assert!(
+            std::time::Instant::now() < until,
+            "both databases known: {}",
+            databases(&mut pipe)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fx.clock.advance(DB_OVERDUE);
+    assert_eq!(
+        databases(&mut pipe),
+        unchecked(false),
+        "overdue only past the age"
+    );
+    fx.clock.advance(Duration::from_secs(1));
+    assert_eq!(databases(&mut pipe), unchecked(true));
+    assert_eq!(fx.passes(), 0, "no step ran");
 }
 
 /// A finding's path goes to `cli` (and `ui:*`) callers only: an agent's `integrity.status` has

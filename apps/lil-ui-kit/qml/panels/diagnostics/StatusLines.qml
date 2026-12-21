@@ -14,9 +14,10 @@
 // The integrity line and its list (Appendix L "Words", the integrity pass) are read each time the
 // panel is shown and again on each `integrity_mismatch` on `backups`. "Restore from backup" asks the
 // panel to open Restore with the file filled in (`openRestore`), or the whole workspace for a
-// database. The line also names the oldest of the databases' last whole checks; a database not
-// checked whole for 14 days (`overdue`) gets a quiet note with "Check now", which starts
-// `integrity.run` (a job, which doesn't yield to calls, so it finishes the check).
+// database. The line also names the oldest of the databases' last whole checks, or says that not
+// every database has had one yet; a database not checked whole for 14 days (`overdue`) gets a quiet
+// note with "Check now", which starts `integrity.run` (a job, which doesn't yield to calls, so it
+// finishes the check) and stays disabled until that job ends (`job:<id>`).
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -72,11 +73,13 @@ LCard {
 
     readonly property var databases: integrity && integrity.databases ? integrity.databases : []
 
-    // The oldest of the databases' last whole checks, "" for none.
+    // The oldest of the databases' last whole checks, "" for none or while one has none yet.
     readonly property string oldestDatabaseCheck: {
         let oldest = ""
         for (const d of databases) {
-            if (d.last_checked && (oldest === "" || new Date(d.last_checked) < new Date(oldest)))
+            if (!d.last_checked)
+                return ""
+            if (oldest === "" || new Date(d.last_checked) < new Date(oldest))
                 oldest = d.last_checked
         }
         return oldest
@@ -84,8 +87,10 @@ LCard {
 
     readonly property var overdueDatabases: databases.filter(d => d.overdue)
 
-    // `integrity.run`, started by "Check now", is out.
+    // `integrity.run`, started by "Check now", is out, or its job hasn't ended: "Check now" waits.
     property var checkCall: null
+    property string checkJob: ""
+    property var _checkSubscription: null
     property string checkProblem: ""
 
     function day(iso) {
@@ -98,13 +103,16 @@ LCard {
     }
 
     function checkNow() {
-        if (checkCall)
+        if (checkCall || checkJob)
             return
         checkProblem = ""
         checkCall = CoreCall.call(core, "integrity.run", {}, {
             owner: root,
-            ok: () => {
+            ok: r => {
                 root.checkCall = null
+                const job = r.structured && r.structured.job ? r.structured.job.job_id : ""
+                if (typeof job === "string" && job !== "")
+                    root.followCheck(job)
                 root.integrityRead.request()
             },
             error: e => {
@@ -114,13 +122,41 @@ LCard {
         })
     }
 
+    // Follows the check's job until it ends; then the line is read again, and a failure's message
+    // shows.
+    function followCheck(job) {
+        checkJob = job
+        _checkSubscription = CoreCall.subscribe(core, "job:" + job, root, (kind, seq, data) => {
+            if ((kind !== "event" && kind !== "snapshot") || !data || job !== root.checkJob)
+                return
+            const j = data.kind === "status" ? data.job : kind === "snapshot" ? data : null
+            if (!j || ["succeeded", "failed", "cancelled", "interrupted_unknown"].indexOf(j.status) < 0)
+                return
+            root.endCheck()
+            if (j.status !== "succeeded")
+                root.checkProblem = j.error && j.error.message ? Words.shown(core, j.error.message, 400)
+                                                               : "The core didn't answer."
+            root.integrityRead.request()
+        })
+    }
+
+    function endCheck() {
+        if (_checkSubscription) {
+            _checkSubscription.unsubscribe()
+            _checkSubscription = null
+        }
+        checkJob = ""
+    }
+
     readonly property string integrityText: {
         const s = integrity
         if (!s)
             return !integrityRead.error ? ""
                    : integrityRead.error.message ? Words.shown(core, integrityRead.error.message, 400)
                    : "The core didn't answer."
-        const databases = oldestDatabaseCheck ? "databases fully checked " + day(oldestDatabaseCheck) : ""
+        const databases = root.databases.length === 0 ? ""
+                          : oldestDatabaseCheck ? "databases fully checked " + day(oldestDatabaseCheck)
+                          : "not every database fully checked yet"
         const withDatabases = line => databases ? line + " (" + databases + ")" : line
         if (s.findings_total > 0)
             return withDatabases(s.findings_total === 1 ? "Integrity: 1 mismatch found"
@@ -274,7 +310,7 @@ LCard {
                 }
                 LButton {
                     text: "Check now"
-                    enabled: !root.checkCall
+                    enabled: !root.checkCall && !root.checkJob
                     onClicked: root.checkNow()
                 }
             }

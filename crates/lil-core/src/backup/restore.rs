@@ -172,29 +172,33 @@ impl What {
                     project: p.to_string(),
                     asset: a.to_string(),
                 }),
-                _ => Err("what.ref: an asset is <project slug>/<asset id>.".to_string()),
+                _ => Err("Name an asset as <project slug>/<asset id>.".to_string()),
             },
             ("file", None, Some(path)) => {
                 let path = path.replace('\\', "/");
                 let path = path.trim_matches('/');
                 if path.is_empty() || stage::relative(path).is_err() {
-                    return Err(
-                        "what.path: give the file's path relative to the workspace, \
+                    return Err("Give the file's path inside the workspace, \
                                 such as projects/<slug>/notes.md."
-                            .to_string(),
-                    );
+                        .to_string());
                 }
                 Ok(What::File {
                     path: path.to_string(),
                 })
             }
-            ("project", _, _) => Err("what: a project takes its slug as ref, and no path.".into()),
-            ("asset", _, _) => {
-                Err("what: an asset takes <project slug>/<asset id> as ref, and no path.".into())
+            ("project", _, _) => {
+                Err("To restore a project, give its slug and no file path.".into())
             }
-            ("file", _, _) => Err("what: a file takes its path, and no ref.".into()),
-            ("workspace", _, _) => Err("what: the whole workspace takes no ref or path.".into()),
-            _ => Err("what.kind: one of workspace, project, asset and file.".into()),
+            ("asset", _, _) => {
+                Err("To restore an asset, give <project slug>/<asset id> and no file path.".into())
+            }
+            ("file", _, _) => Err("To restore a file, give its path alone.".into()),
+            ("workspace", _, _) => {
+                Err("To restore the whole workspace, give no project, asset or file.".into())
+            }
+            _ => Err(
+                "Pick what to restore: the whole workspace, a project, an asset or a file.".into(),
+            ),
         }
     }
 
@@ -430,9 +434,7 @@ impl Refusal {
     /// Its words (Appendix L), or this module's for the two it doesn't word.
     pub fn message(&self) -> String {
         match self {
-            Refusal::NotAbsolute => {
-                "to: give the folder to restore into as an absolute path.".to_string()
-            }
+            Refusal::NotAbsolute => "Give the full path of the folder to restore into.".to_string(),
             Refusal::NotAFolder => {
                 "That is a file, not a folder. Pick an empty or new folder.".to_string()
             }

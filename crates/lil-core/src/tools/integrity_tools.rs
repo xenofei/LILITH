@@ -77,8 +77,10 @@ impl Drop for Checking<'_> {
 pub const WAITING: &str = "A check is already running; this one will start after it.";
 
 /// The result line of a job that gave way to the backup lock (Appendix L).
-pub const STOPPED_FOR_BACKUP: &str =
-    "Stopped for a backup; the check carries on by itself when LILITH is idle.";
+pub const STOPPED_FOR_BACKUP: &str = concat!(
+    "Stopped while LILITH works on its backups; ",
+    "the check carries on by itself when LILITH is idle."
+);
 
 /// Its phase while it checks (Appendix L).
 pub const CHECKING: &str = "Checking sealed files and databases";
@@ -268,10 +270,25 @@ impl Integrity {
         }
     }
 
-    /// Looks every [`Timing::poll`] whether an idle step may run, until `until` (module docs).
+    /// Looks every [`Timing::poll`] whether an idle step may run, until `until` (module docs);
+    /// first it notes the suite's database, and from here each workspace's as it opens.
     pub fn spawn_idle(self: &Arc<Self>, until: CancellationToken) {
+        // Each database's clock starts when the pass first knows it: the suite's now, each
+        // workspace's as it opens (those open already, now).
+        let weak = Arc::downgrade(self);
+        self.hub
+            .set_opened_hook(Arc::new(move |open: &OpenWorkspace| {
+                if let Some(me) = weak.upgrade() {
+                    let scope = open.ws.id.clone();
+                    tokio::spawn(async move { me.know(&scope, WORKSPACE_DB_PATH).await });
+                }
+            }));
         let me = self.clone();
         tokio::spawn(async move {
+            me.know(SUITE_SCOPE, SUITE_DB_PATH).await;
+            for open in me.hub.opened() {
+                me.know(&open.ws.id, WORKSPACE_DB_PATH).await;
+            }
             loop {
                 tokio::select! {
                     () = until.cancelled() => return,
@@ -280,6 +297,14 @@ impl Integrity {
                 me.idle_step(&until).await;
             }
         });
+    }
+
+    /// Notes a database of `scope` ([`Pass::know`]).
+    async fn know(&self, scope: &str, path: &str) {
+        if self.pass.know(scope, path).await.is_err() {
+            // No error text: a database error may name a path (module docs).
+            tracing::warn!("the integrity pass couldn't note a database; its first step will");
+        }
     }
 
     /// One idle step, when the core has been idle for the pass long enough and one is due.
@@ -431,13 +456,20 @@ impl Integrity {
             ..RunResult::default()
         };
         let workspace = job.workspace.clone();
+        // A full run's new cycles start before anything can stop it: one that gives way at
+        // once leaves them under way, and the idle pass carries them on from the start.
+        if args.full {
+            let scopes = workspace.iter().map(|o| o.ws.id.as_str());
+            for scope in scopes.chain([SUITE_SCOPE]) {
+                self.pass
+                    .restart(scope)
+                    .await
+                    .map_err(|e| JobFailure::Final(state_error(&e, trace)))?;
+            }
+        }
         let parts = usize::from(workspace.is_some()) + 1;
         for part in 0..parts {
-            let mut start = if args.full {
-                Start::Restart
-            } else {
-                Start::Begin
-            };
+            let mut start = Start::Begin;
             loop {
                 if *job.cancel.borrow() {
                     return Err(JobFailure::Final(cancelled_error(trace)));

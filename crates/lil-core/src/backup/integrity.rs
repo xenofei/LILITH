@@ -209,8 +209,8 @@ pub struct DatabaseCheck {
     pub role: String,
     /// When its `quick_check` last ran to its end, RFC 3339 in UTC; `null` before the first.
     pub last_checked: Option<String>,
-    /// It hasn't been checked whole for [`Timing::db_overdue`] (since the pass first knew it,
-    /// when it never was).
+    /// It hasn't been checked whole for more than [`Timing::db_overdue`] (since the pass first
+    /// knew it, when it never was).
     pub overdue: bool,
 }
 
@@ -237,6 +237,25 @@ pub struct Cycle {
     pub percent: u8,
     /// When the last cycle ended, Unix seconds.
     pub last_full: Option<i64>,
+}
+
+impl Cycle {
+    /// The cycle that starts after this one: under way, from the start, with the last ended
+    /// cycle's counts kept.
+    fn next(&self) -> Cycle {
+        Cycle {
+            cycle: self.cycle + 1,
+            running: true,
+            cursor: None,
+            databases_done: 0,
+            skipped: 0,
+            last_skipped: self.last_skipped,
+            skipped_manifests: 0,
+            last_skipped_manifests: self.last_skipped_manifests,
+            percent: 0,
+            last_full: self.last_full,
+        }
+    }
 }
 
 /// What a scope's step checks (module docs).
@@ -275,10 +294,9 @@ pub enum Start {
     /// Go on with the cycle under way, or start one when none ran yet or the last ended `every`
     /// ago or more (the idle pass).
     IfDue { every: Duration },
-    /// Go on with the cycle under way, or start one (`integrity.run`).
+    /// Go on with the cycle under way, or start one (`integrity.run`; with `full: true` it
+    /// starts one first, with [`Pass::restart`]).
     Begin,
-    /// Start a cycle from the start, even one under way (`integrity.run {full: true}`).
-    Restart,
 }
 
 /// What one step did.
@@ -472,7 +490,6 @@ impl Pass {
     fn starts(&self, cycle: &Cycle, start: Start) -> bool {
         match start {
             Start::Continue => false,
-            Start::Restart => true,
             Start::Begin => !cycle.running,
             Start::IfDue { every } => {
                 !cycle.running
@@ -482,6 +499,67 @@ impl Pass {
                     })
             }
         }
+    }
+
+    /// Notes the database `path` of `scope`, if the pass doesn't know it yet: its time without
+    /// a whole check counts from now (the core's start for the suite's, a workspace's opening
+    /// for its own).
+    ///
+    /// # Errors
+    /// The database's errors.
+    pub async fn know(&self, scope: &str, path: &str) -> Result<(), StateError> {
+        let (scope, path, now) = (scope.to_string(), path.to_string(), self.now_secs());
+        self.db
+            .call(move |conn| {
+                conn.execute(
+                    "INSERT INTO integrity_databases (scope, path, since_utc) VALUES (?1, ?2, ?3)
+                     ON CONFLICT DO NOTHING",
+                    params![scope, path, now],
+                )
+                .map(|_| ())
+                .map_err(|e| sql(&e))
+            })
+            .await
+    }
+
+    /// Starts a new cycle of `scope` from the start, even one under way, and saves it at once,
+    /// with no file read: `integrity.run {full: true}` does this before anything can stop it,
+    /// so a run that gives way at once still leaves its new cycle for the idle pass.
+    ///
+    /// # Errors
+    /// The database's errors.
+    pub async fn restart(&self, scope: &str) -> Result<(), StateError> {
+        let scope = scope.to_string();
+        self.db
+            .call(move |conn| {
+                let tx = conn.transaction().map_err(|e| sql(&e))?;
+                let next = read_cycle(&tx, &scope)?.next();
+                tx.execute(
+                    "DELETE FROM integrity_partial WHERE scope = ?1",
+                    params![scope],
+                )
+                .map_err(|e| sql(&e))?;
+                tx.execute(
+                    "INSERT INTO integrity_cycles (scope, cycle, running, cursor_manifest,
+                             cursor_file, databases_done, skipped, last_skipped, percent,
+                             last_full_utc, skipped_manifests, last_skipped_manifests)
+                     VALUES (?1, ?2, 1, NULL, NULL, 0, 0, ?3, 0, ?4, 0, ?5)
+                     ON CONFLICT(scope) DO UPDATE SET cycle = ?2, running = 1,
+                         cursor_manifest = NULL, cursor_file = NULL, databases_done = 0,
+                         skipped = 0, last_skipped = ?3, percent = 0, last_full_utc = ?4,
+                         skipped_manifests = 0, last_skipped_manifests = ?5",
+                    params![
+                        scope,
+                        next.cycle,
+                        signed(next.last_skipped),
+                        next.last_full,
+                        signed(next.last_skipped_manifests),
+                    ],
+                )
+                .map_err(|e| sql(&e))?;
+                tx.commit().map_err(|e| sql(&e))
+            })
+            .await
     }
 
     /// One step of `target`'s cycle (module docs): at most `timing.step_bytes` read (a database
@@ -502,18 +580,7 @@ impl Pass {
             .call(move |conn| Ok((read_cycle(conn, &scope)?, read_partial(conn, &scope)?)))
             .await?;
         if self.starts(&cycle, start) {
-            cycle = Cycle {
-                cycle: cycle.cycle + 1,
-                running: true,
-                cursor: None,
-                databases_done: 0,
-                skipped: 0,
-                last_skipped: cycle.last_skipped,
-                skipped_manifests: 0,
-                last_skipped_manifests: cycle.last_skipped_manifests,
-                percent: 0,
-                last_full: cycle.last_full,
-            };
+            cycle = cycle.next();
             partial = None;
         } else if !cycle.running {
             return Ok(Report {
@@ -625,7 +692,7 @@ impl Pass {
                             }
                             .to_string(),
                             last_checked: checked.map(lil_schema::time::rfc3339),
-                            overdue: now.saturating_sub(checked.unwrap_or(since)) >= overdue_after,
+                            overdue: now.saturating_sub(checked.unwrap_or(since)) > overdue_after,
                         })
                     })
                     .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
@@ -1500,9 +1567,8 @@ mod tests {
     }
 
     /// Removes a file of the test's own folder.
-    #[allow(clippy::disallowed_methods)]
     fn remove(path: &Path) {
-        std::fs::remove_file(path).unwrap();
+        lil_testkit::files::remove_file(path);
     }
 
     /// A workspace of two assets whose manifests record `files` (asset id, path in the asset
@@ -2282,7 +2348,12 @@ mod tests {
             }]
         );
         fx.clock.advance(age);
-        assert!(status().await[0].overdue, "never checked for the whole age");
+        assert!(!status().await[0].overdue, "overdue only past the age");
+        fx.clock.advance(Duration::from_secs(1));
+        assert!(
+            status().await[0].overdue,
+            "never checked for more than the age"
+        );
         let checked_at = lil_schema::time::rfc3339(pass.now_secs());
         let r = pass
             .step(&t, Start::Continue, Timing::default(), never())
@@ -2292,9 +2363,41 @@ mod tests {
         let after = status().await;
         assert_eq!(after[0].last_checked.as_deref(), Some(checked_at.as_str()));
         assert!(!after[0].overdue);
-        fx.clock.advance(age);
+        fx.clock.advance(age + Duration::from_secs(1));
         assert!(status().await[0].overdue, "the age passed since its check");
         fx.states.close();
+    }
+
+    /// A `stop` that turns true while `quick_check` runs interrupts it: the check says so, and
+    /// ends long before a whole one would.
+    #[test] // spec: OPS-109
+    fn a_stop_during_quick_check_interrupts_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.db");
+        rusqlite::Connection::open(&file)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE t (a INTEGER, b BLOB, c TEXT);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600000)
+                 INSERT INTO t SELECT i, randomblob(64), hex(randomblob(16)) FROM n;
+                 CREATE INDEX t_b ON t (b);
+                 CREATE INDEX t_c ON t (c);
+                 CREATE INDEX t_ac ON t (a, c);",
+            )
+            .unwrap();
+        let fp = FailPoints::none();
+        let started = std::time::Instant::now();
+        assert_eq!(quick_check(&file, &fp, &|| false), DbCheck::Ok);
+        let whole = started.elapsed();
+        // It turns true a tenth of the way into the check, never at its start.
+        let started = std::time::Instant::now();
+        let stop = move || started.elapsed() >= whole / 10;
+        assert_eq!(quick_check(&file, &fp, &stop), DbCheck::Stopped);
+        let stopped = started.elapsed();
+        assert!(
+            stopped < whole / 2,
+            "stopped after {stopped:?}; a whole check took {whole:?}"
+        );
     }
 
     /// A step looks at no more files than its cap.

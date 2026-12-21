@@ -2676,7 +2676,7 @@ fn a_drive_being_added_is_hidden_till_its_sheet_is_delivered() {
         again["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("holds a backup destination already"),
+            .contains("already holds a backup destination"),
         "{again}"
     );
     assert_eq!(status(&mut app)["destinations"], json!([]));
@@ -3732,7 +3732,7 @@ fn a_drive_that_holds_a_destination_offers_only_its_own_repository() {
     assert_eq!(refused["error"]["code"], "params.invalid", "{refused}");
     assert_eq!(
         refused["error"]["message"],
-        "volume_guid: that drive holds a backup destination already."
+        "That drive already holds a backup destination."
     );
 
     fx.drive.script(&[row(&["snapshots"], &[], 11)]);
