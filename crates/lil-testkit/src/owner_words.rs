@@ -127,17 +127,18 @@ pub fn is_sql(text: &str) -> bool {
     first || words.iter().filter(|w| SQL.contains(w)).count() >= 2
 }
 
-/// Whether a literal of a source is checked: every one that has a space and isn't SQL.
+/// Whether a literal of a source is checked: every one that has a space and isn't SQL, and
+/// one that is only a label (`"destination: "`).
 pub fn is_words(text: &str) -> bool {
     let t = text.trim();
-    t.contains(' ') && !is_sql(t)
+    (t.contains(' ') && !is_sql(t)) || label(text.trim_start()).is_some()
 }
 
 /// The internal names `text` holds (module docs), placeholders and allowed names not yet taken
 /// out.
 pub fn internal_names(text: &str) -> Vec<String> {
     let mut found = Vec::new();
-    if let Some(word) = label(text.trim())
+    if let Some(word) = label(text.trim_start())
         && (FIELDS.contains(&word) || word.contains('_') || word.contains('.'))
     {
         found.push(format!("{word}: "));
@@ -162,17 +163,33 @@ pub fn internal_names(text: &str) -> Vec<String> {
     found
 }
 
-/// `text` with each absolute Windows path (`C:\…`, to the next space or `)`) taken out: a
-/// path is a value given back, not a name LILITH made up.
+/// `text` with each absolute Windows path (`C:\…`) and each path under a folder's token
+/// (`<workspace>/…`), to the next space or `)`, taken out: a path is a value given back, not a
+/// name LILITH made up.
 pub fn without_paths(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::new();
     let mut i = 0;
+    // `<token>` followed by `/` or `\`.
+    let token_path = |i: usize| {
+        chars[i] == '<'
+            && chars[i + 1..]
+                .iter()
+                .position(|&c| c == '>')
+                .is_some_and(|n| {
+                    n > 0
+                        && chars[i + 1..=i + n]
+                            .iter()
+                            .all(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                        && matches!(chars.get(i + n + 2), Some('/' | '\\'))
+                })
+    };
     while i < chars.len() {
-        let starts = chars[i].is_ascii_alphabetic()
+        let starts = (chars[i].is_ascii_alphabetic()
             && chars.get(i + 1) == Some(&':')
             && chars.get(i + 2) == Some(&'\\')
-            && (i == 0 || !chars[i - 1].is_ascii_alphanumeric());
+            && (i == 0 || !chars[i - 1].is_ascii_alphanumeric()))
+            || token_path(i);
         if starts {
             while i < chars.len() && !chars[i].is_whitespace() && chars[i] != ')' {
                 i += 1;
@@ -185,9 +202,9 @@ pub fn without_paths(text: &str) -> String {
     out
 }
 
-/// `text` with its placeholders, absolute paths and allowed command and file names taken out.
+/// `text` with its paths, placeholders and allowed command and file names taken out.
 pub fn plain(text: &str) -> String {
-    let mut words = without_paths(&without(&without(text, '{', '}'), '<', '>'));
+    let mut words = without(&without(&without_paths(text), '{', '}'), '<', '>');
     for allowed in ALLOWED {
         words = words.replace(allowed, "");
     }

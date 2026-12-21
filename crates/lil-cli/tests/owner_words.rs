@@ -6,7 +6,8 @@
 //! `integrity.mismatch` codes, which live in `lil-core`'s backup modules and tools).
 //!
 //! The test reads those sources and checks every string literal that has a space and isn't
-//! SQL, and in `lil backup`'s `--help` every doc comment, with the one check
+//! SQL, or is only a label (`"destination: "`), and in `lil backup`'s `--help` every doc
+//! comment, with the one check
 //! (`lil_testkit::owner_words`) that the tests of the messages given at run time use too.
 //! Comments, log calls (`tracing::…!(…)`, to the parenthesis that closes the one it opens) and
 //! test modules are not read. A literal that must name something internal (a message only for
@@ -71,8 +72,16 @@
 //!   `core/integrity.rs` `a_second_run_waits_for_the_first_and_says_so`.
 //! - **`job.retry` of a restore** (`job.not_retryable`): `core/backup_restore.rs`
 //!   `a_restore_queued_at_a_restart_ends_interrupted`, through `refusal`.
-//! - **`suite.toml`'s backup drives that can't be read**, as `lil doctor`'s line:
-//!   `core/backup_tools.rs` `the_doctor_reports_records_it_cant_read`.
+//! - **`suite.toml`'s backup drives that can't be read**, as `lil doctor`'s line (damaged,
+//!   with and without the line the parse error points at): `core/backup_tools.rs`
+//!   `the_doctor_reports_records_it_cant_read`.
+//! - **A backup run's message**: every run `core/backup_run.rs` waits for, through `words`
+//!   (busy, a stale lock, a partial backup, the checks before restic, a failed step or second
+//!   pass, an unknown id, a tag that isn't `manual`, a workspace this core doesn't hold).
+//! - **What `lil backup run`, `list` and `restore` print**, on stdout and stderr, through
+//!   `printed_words` in `cli/backup_cli.rs`: no core, no destination, each drive's phases and
+//!   outcome, a partial backup's files, a failed drive, an unknown id, the human status, a
+//!   drive's backups, a drive not connected, a restore's result and a folder that isn't empty.
 //! - Besides, every refusal `core/backup_tools.rs` reads through `code`, `add_refused` and
 //!   `checking_words`, and every ended job's error and line `core/backup_restore.rs` waits for.
 //!
@@ -244,35 +253,6 @@ fn script_pieces(text: &str) -> Vec<Piece> {
     out
 }
 
-/// Rust `text` with each string continued by `\` at a line's end joined as Rust reads it; the
-/// lines it took stay as empty lines, so the line numbers hold.
-fn joined(text: &str) -> String {
-    let mut out = String::new();
-    let mut lines = text.split('\n');
-    while let Some(line) = lines.next() {
-        if let Some(head) = line.strip_suffix('\\') {
-            out.push_str(head);
-            let mut taken = 0;
-            for next in lines.by_ref() {
-                taken += 1;
-                let next = next.trim_start();
-                if let Some(more) = next.strip_suffix('\\') {
-                    out.push_str(more);
-                } else {
-                    out.push_str(next);
-                    break;
-                }
-            }
-            out.push('\n');
-            out.push_str(&"\n".repeat(taken));
-        } else {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out
-}
-
 /// The string literals of Rust `text` outside comments and log calls, and, with `docs`, each
 /// run of `///` doc lines as one piece. A log call is skipped from `tracing::` to the
 /// parenthesis that closes the one it opens.
@@ -375,6 +355,18 @@ fn rust_pieces(text: &str, docs: bool) -> Vec<Piece> {
             let mut s = String::new();
             let mut j = i + 1;
             while j < c.len() && c[j] != '"' {
+                // A `\` at a line's end continues the literal on the next line, as Rust reads
+                // it: the line break and the next line's leading whitespace aren't in it.
+                if c[j] == '\\' && c.get(j + 1) == Some(&'\n') {
+                    j += 1;
+                    while j < c.len() && c[j].is_whitespace() {
+                        if c[j] == '\n' {
+                            line += 1;
+                        }
+                        j += 1;
+                    }
+                    continue;
+                }
                 if c[j] == '\\' && j + 1 < c.len() {
                     j += 1;
                 }
@@ -452,7 +444,7 @@ fn pieces(source: &Source) -> Vec<Piece> {
     let text = text.replace("\r\n", "\n");
     let all = if source.rust {
         let code = text.split("\n#[cfg(test)]").next().unwrap_or_default();
-        rust_pieces(&joined(code), source.docs)
+        rust_pieces(code, source.docs)
     } else {
         script_pieces(&text)
     };
@@ -532,6 +524,8 @@ fn the_scan_finds_each_kind_of_internal_name() {
             "integrity_cycles",
         ),
         ("a backup_id that names no backup", "backup_id"),
+        // A literal that is only a label.
+        ("destination: ", "destination: "),
     ] {
         assert!(is_words(&plain(words)), "{words}");
         let found = names_in(words);
@@ -539,6 +533,10 @@ fn the_scan_finds_each_kind_of_internal_name() {
     }
     let words = "Run lil backup reconnect, then open <folder>\\LILITH-Backups in suite.toml.";
     assert!(names_in(words).is_empty(), "{:?}", names_in(words));
+    // A path under a folder's token is a value given back, whatever its file's extension.
+    let words = "Couldn't read <workspace>/notes/held.psd (C:\\w\\a_b.psd).";
+    assert!(names_in(words).is_empty(), "{:?}", names_in(words));
+    assert_eq!(names_in("<workspace> holds a_b"), vec!["a_b".to_string()]);
     assert!(!is_words("backup.status"));
     assert!(!is_words(
         "SELECT path FROM integrity_findings WHERE scope = ?1"
@@ -558,6 +556,20 @@ fn the_scan_finds_each_kind_of_internal_name() {
     // A log call over several lines is skipped whole, and what follows it is read.
     let code = "tracing::warn!(\n    why = \"x_y z\",\n    \"a b_c\"\n);\nlet e = \"c d_e\";\n";
     assert_eq!(read(code, false), vec!["c d_e".to_string()]);
+    // A `\` at a line's end continues a literal, not a comment: the literal after the comment
+    // is read, and a continued literal is one piece on its first line, the lines after it
+    // still counted.
+    let code = "// a comment that ends in \\\nlet e = \"destination: no id.\";\n";
+    assert_eq!(read(code, false), vec!["destination: no id.".to_string()]);
+    let code = "let e = \"a b \\\n    c_d\";\nlet f = \"e f\";\n";
+    let found: Vec<(usize, String)> = rust_pieces(code, false)
+        .into_iter()
+        .map(|p| (p.line, p.text))
+        .collect();
+    assert_eq!(
+        found,
+        vec![(1, "a b c_d".to_string()), (3, "e f".to_string())]
+    );
     // Doc comments, when read, are one piece per run of lines.
     let code = "/// Print the backup.status answer\n/// as JSON.\n#[arg(long)]\njson: bool,\n";
     assert_eq!(

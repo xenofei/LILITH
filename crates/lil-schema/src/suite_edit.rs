@@ -498,6 +498,29 @@ const DESTINATIONS: &str = "destinations";
 /// One destination table: its id and its string keys with their values, in the table's order.
 pub type DestinationTable = (String, Vec<(String, String)>);
 
+/// Why [`backup_destinations`] can't read the text: `message` for the log, and `line`, the
+/// 1-based line the TOML parse error points at, when it points at one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestinationsError {
+    pub message: String,
+    pub line: Option<usize>,
+}
+
+impl std::fmt::Display for DestinationsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<String> for DestinationsError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            line: None,
+        }
+    }
+}
+
 /// The destination tables `[backup.destinations.<id>]` of `text` (Appendix L "Destination
 /// record"), in the file's order: each id with its string keys and their values, in the
 /// table's order. A key whose value isn't a string is left out, and so is an entry of
@@ -505,12 +528,19 @@ pub type DestinationTable = (String, Vec<(String, String)>);
 /// destination.
 ///
 /// # Errors
-/// The text isn't TOML, or `backup` or `backup.destinations` isn't a table.
-pub fn backup_destinations(text: &str) -> Result<Vec<DestinationTable>, String> {
+/// The text isn't TOML (with the line its parse error points at), or `backup` or
+/// `backup.destinations` isn't a table.
+pub fn backup_destinations(text: &str) -> Result<Vec<DestinationTable>, DestinationsError> {
     let body = text.strip_prefix(BOM).unwrap_or(text);
     let doc: DocumentMut = body
         .parse()
-        .map_err(|e| format!("suite.toml is not valid TOML: {e}"))?;
+        .map_err(|e: toml_edit::TomlError| DestinationsError {
+            message: format!("suite.toml is not valid TOML: {e}"),
+            line: e.span().map(|span| {
+                let before = &body.as_bytes()[..span.start.min(body.len())];
+                before.iter().filter(|&&b| b == b'\n').count() + 1
+            }),
+        })?;
     let Some(backup) = doc.get(BACKUP) else {
         return Ok(Vec::new());
     };
@@ -972,12 +1002,22 @@ monthly_usd = 50\n";
         );
     }
 
+    /// Text that isn't TOML is an error that names the line its parse error points at, a
+    /// byte-order mark before it not counted.
+    #[test] // spec: CORE-007
+    fn backup_destinations_name_the_line_a_parse_error_points_at() {
+        let text = "x = 1\n\n[backup.destinations.dst_0a1b2c3d\nkind = 'drive'\n";
+        assert_eq!(backup_destinations(text).unwrap_err().line, Some(3));
+        let marked = format!("{BOM}{text}");
+        assert_eq!(backup_destinations(&marked).unwrap_err().line, Some(3));
+    }
+
     /// No `backup` table is no destination; a `backup` that isn't a table is an error, and a
     /// destination entry that isn't a table is left out.
     #[test] // spec: CORE-007
     fn backup_destinations_read_what_is_there() {
         assert!(backup_destinations("x = 1\n").unwrap().is_empty());
-        assert!(backup_destinations("backup = 3\n").is_err());
+        assert_eq!(backup_destinations("backup = 3\n").unwrap_err().line, None);
         assert!(set_backup_destination("backup = 3\n", DST_A, &[]).is_err());
         let read = backup_destinations(
             "[backup.destinations]\nodd = 1\n[backup.destinations.dst_0a1b2c3d]\nkind = 'b2'\ninclude_models = true\n",

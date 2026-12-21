@@ -185,6 +185,33 @@ fn unreadable(why: impl std::fmt::Display) -> StoreError {
     }
 }
 
+/// Why `suite.toml`'s backup drives can't be read ([`read`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unreadable {
+    /// The file can't be read.
+    File(std::io::ErrorKind),
+    /// The part that lists the backup drives is damaged: near `line` when the TOML parse error
+    /// points at one.
+    Damaged(Option<usize>),
+}
+
+impl Unreadable {
+    /// What `lil doctor` says of it after "backups: " (Appendix L): only what is damaged and
+    /// where, never the parse error's own words, which name the TOML's keys and may quote the
+    /// file.
+    pub fn words(&self) -> String {
+        match self {
+            Unreadable::File(_) => "suite.toml can't be read".to_string(),
+            Unreadable::Damaged(Some(line)) => {
+                format!("the list of backup drives in suite.toml is damaged near line {line}")
+            }
+            Unreadable::Damaged(None) => {
+                "the list of backup drives in suite.toml is damaged".to_string()
+            }
+        }
+    }
+}
+
 /// The drive destinations of `env`'s `suite.toml`, in the file's order (module docs). No file
 /// is no destination.
 ///
@@ -192,16 +219,27 @@ fn unreadable(why: impl std::fmt::Display) -> StoreError {
 /// `store.io` when the file can't be read, isn't UTF-8 or TOML, or `backup` or
 /// `backup.destinations` isn't a table.
 pub fn load(env: &Env) -> Result<Vec<Record>, StoreError> {
+    read(env).map_err(|why| match why {
+        Unreadable::File(kind) => unreadable(kind),
+        Unreadable::Damaged(_) => unreadable("the part that lists the backup drives is damaged"),
+    })
+}
+
+/// As [`load`], with why the drives can't be read for `lil doctor`.
+///
+/// # Errors
+/// The file can't be read, or the part that lists the backup drives is damaged.
+pub fn read(env: &Env) -> Result<Vec<Record>, Unreadable> {
     let text = match env.read_suite_toml() {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(unreadable(e.kind())),
+        Err(e) => return Err(Unreadable::File(e.kind())),
     };
     // The parse error names the TOML's own keys and may quote the file: it goes to the log, and
-    // the words say only what is damaged.
+    // the words say only what is damaged and where.
     let tables = lil_schema::suite_edit::backup_destinations(&text).map_err(|e| {
         tracing::warn!(error = %e, "suite.toml's backup destinations can't be read");
-        unreadable("the part that lists the backup drives is damaged")
+        Unreadable::Damaged(e.line)
     })?;
     Ok(tables
         .iter()

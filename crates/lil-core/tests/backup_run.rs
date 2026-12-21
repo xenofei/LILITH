@@ -28,6 +28,7 @@ use lil_platform::Env;
 use lil_platform::fs::SyncProvider;
 use lil_platform::volume::Volume;
 use lil_testkit::files::write_file;
+use lil_testkit::owner_words::assert_owner_words;
 use lil_testkit::{FakeClock, TestEnv};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -256,9 +257,11 @@ impl Fixture {
     }
 
     async fn run(&self) -> RunResult {
-        run::backup(self.ctx(), DST, run::TAG_MANUAL)
-            .await
-            .expect("not cancelled")
+        words(
+            run::backup(self.ctx(), DST, run::TAG_MANUAL)
+                .await
+                .expect("not cancelled"),
+        )
     }
 
     async fn learned(&self) -> Learned {
@@ -345,6 +348,14 @@ impl Fixture {
         }
         args
     }
+}
+
+/// `result`, its message checked for internal names (Appendix L "Words").
+fn words(result: RunResult) -> RunResult {
+    if let Some(message) = &result.message {
+        assert_owner_words("a backup run's message", message);
+    }
+    result
 }
 
 fn strs(args: &[&str]) -> Vec<String> {
@@ -827,11 +838,13 @@ async fn a_cancelled_second_pass_keeps_the_first() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     cancel.cancel();
-    let result = tokio::time::timeout(DEADLINE, running)
-        .await
-        .unwrap()
-        .unwrap()
-        .expect("the first pass's backup is kept, not a cancelled run");
+    let result = words(
+        tokio::time::timeout(DEADLINE, running)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("the first pass's backup is kept, not a cancelled run"),
+    );
     assert_eq!(result.outcome, RunOutcome::Ok, "{result:?}");
     assert_eq!(result.backup_id.as_deref(), Some(FIRST));
     assert_eq!(result.failed_step, Some(Step::SecondPass));
@@ -889,26 +902,30 @@ async fn exit_code_3_is_partial_even_with_no_file_named() {
 async fn a_run_is_refused_before_anything_when_it_cant_be_made() {
     let _one = serial().await;
     let f = Fixture::new().await;
-    let unknown = run::backup(f.ctx(), "dst_ffffffff", run::TAG_MANUAL)
-        .await
-        .unwrap();
+    let unknown = words(
+        run::backup(f.ctx(), "dst_ffffffff", run::TAG_MANUAL)
+            .await
+            .unwrap(),
+    );
     assert_eq!(unknown.code.as_deref(), Some("params.invalid"));
-    let tagged = run::backup(f.ctx(), DST, "scheduled").await.unwrap();
+    let tagged = words(run::backup(f.ctx(), DST, "scheduled").await.unwrap());
     assert_eq!(tagged.code.as_deref(), Some("params.invalid"));
     let other = WorkspaceRef {
         id: "0123456789abcdef".into(),
         ..f.ws.clone()
     };
-    let not_held = run::backup(
-        RunCtx {
-            workspace: other,
-            ..f.ctx()
-        },
-        DST,
-        run::TAG_MANUAL,
-    )
-    .await
-    .unwrap();
+    let not_held = words(
+        run::backup(
+            RunCtx {
+                workspace: other,
+                ..f.ctx()
+            },
+            DST,
+            run::TAG_MANUAL,
+        )
+        .await
+        .unwrap(),
+    );
     assert_eq!(not_held.code.as_deref(), Some("state.unavailable"));
     assert!(f.calls().is_empty());
     assert_eq!(f.learned().await, Learned::default());

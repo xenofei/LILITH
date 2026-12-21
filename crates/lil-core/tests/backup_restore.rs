@@ -1319,7 +1319,7 @@ fn a_damaged_record_of_where_local_data_goes_fails_in_plain_words() {
             item("<workspace>/notes.md"),
             "store.io",
             "The restored local data couldn't be put in place: a file of the workspace couldn't \
-             be put in place (entity already exists)"
+             be put in place (a file is already there)"
                 .to_string(),
         ),
     ];
