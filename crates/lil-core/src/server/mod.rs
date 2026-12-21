@@ -805,6 +805,15 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         fp: cfg.failpoints.clone(),
     });
     register_backup_tools(&mut registry, &backups);
+    // Each workspace opened read-write releases the keys pending there before it serves
+    // (Appendix L "The recovery sheet"); those it can't are refused, and tried again.
+    {
+        let backups = backups.clone();
+        hub.set_keys_hook(Arc::new(move |workspace, state| {
+            let backups = backups.clone();
+            Box::pin(async move { backups.release_pending(&workspace, &state).await })
+        }));
+    }
     crate::tools::register_backup_snapshot(&events, &backups);
     // The integrity pass (OPS-109): its tools here; below, once the dispatcher and the jobs
     // exist, the calls it hears of, its job and its idle-time steps.
@@ -1027,8 +1036,9 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     // A new backup drive whose recovery sheet an earlier core never knew to reach the app that
     // asked is hidden before any call can back up to it, list or restore from it, and its add's
     // key released here when it is in the suite state.db; a workspace's key waits for that
-    // workspace's read-write open, which releases it before the workspace serves anything, so
-    // no retry replays the add's stored `ok`. Once the core serves, the drive is checked, as
+    // workspace's read-write open, which releases it before the workspace serves anything (the
+    // keys hook above, tried again every minute by `retry_keys`), so no retry replays the
+    // add's stored `ok`. Once the core serves, the drive is checked, as
     // restic's password command asks the core (Appendix L "The recovery sheet").
     let unseen = backups.hide_unseen(&hub).await;
     let stats = Arc::new(ServerStats::default());
@@ -1040,6 +1050,10 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         stop.clone(),
         cfg.pipe_instance_fault.clone(),
     ));
+    {
+        let (backups, hub, until) = (backups.clone(), hub.clone(), lifecycle.drain_token());
+        tokio::spawn(async move { backups.retry_keys(&hub, &until).await });
+    }
     if !unseen.is_empty() {
         let (backups, hub, until) = (backups.clone(), hub.clone(), lifecycle.drain_token());
         tokio::spawn(async move {

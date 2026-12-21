@@ -154,7 +154,7 @@ use crate::jobs::{
     JobCompletion, JobCtx, JobDone, JobFailure, JobFuture, JobHandler, JobSpec, JobSummary, Lane,
     Priority, cancelled_error,
 };
-use crate::state::{StateError, StateRegistry, WorkspaceRef};
+use crate::state::{StateDb, StateError, StateRegistry, WorkspaceRef};
 use crate::store::{Access, FailPoints, fsops};
 use crate::workspace::WorkspaceHub;
 
@@ -522,6 +522,10 @@ pub struct Backups {
     /// as `(scope, key, destination id, label)`: a retry with one is never answered with its
     /// stored `ok` ([`Backups::refuse_replay`]).
     held_keys: Mutex<Vec<(String, String, String, String)>>,
+    /// The workspaces opened read-write while the new drives' marks couldn't be read
+    /// ([`Backups::release_pending`]): which keys are pending there is unknown, so every
+    /// replay of a stored `backup.destination_add` there is refused till a read succeeds.
+    blind: Mutex<Vec<String>>,
     /// The left drives found away whose drive (its volume and marker) was connected at the last
     /// look of [`Backups::retry_left`], at most [`Setup::away_poll`] ago: the words for them
     /// ([`Backups::still_checking`]) read this, never the volumes.
@@ -712,6 +716,11 @@ const ADD_SETTLING: &str = "A backup drive is still being added. Try again in a 
 /// add with its key (Appendix L "The recovery sheet").
 const ADD_UNDOING: &str =
     "LILITH is still undoing the last add on that drive. Try again in a moment.";
+/// `state.unavailable` for a retry with its key of any stored `backup.destination_add` in a
+/// workspace opened while the new drives' marks couldn't be read ([`Backups::refuse_replay`];
+/// Appendix L "The recovery sheet").
+const KEYS_UNKNOWN: &str = "LILITH can't tell yet whether that backup drive was added. Check the \
+                            Backups panel before you add it again.";
 /// `backup.busy` for any add (at its ask, and in its body), `backup/reconnectable` and
 /// `backup/reconnect` while an add that made the password waits for its sheet to be
 /// acknowledged (Appendix L "The recovery sheet").
@@ -1017,6 +1026,7 @@ impl Backups {
             unseen_left: Mutex::new(Vec::new()),
             marks_unread: AtomicBool::new(false),
             held_keys: Mutex::new(Vec::new()),
+            blind: Mutex::new(Vec::new()),
             away_here: Mutex::new(Vec::new()),
             settled_sheets: Mutex::new(std::collections::HashMap::new()),
             open_adds: Mutex::new(Vec::new()),
@@ -2657,9 +2667,10 @@ impl Backups {
     /// [`ToolMeta::replay`] of `backup.destination_add`: a retry whose add isn't settled yet
     /// ([`Backups::open_adds`]) is refused with [`ADD_UNDOING`] while it is being undone (its
     /// stored `ok` would name a drive about to go), else with [`ADD_SETTLING`]; one whose key
-    /// couldn't be released, at this start ([`Backups::hide_unseen`]) or by an undo
-    /// ([`Backups::undo_add`]), is refused in the words for its drive while it is left, else
-    /// "Nothing was added.".
+    /// couldn't be released, at this start ([`Backups::hide_unseen`]), by an undo
+    /// ([`Backups::undo_add`]) or by its workspace's open ([`Backups::release_pending`]), is
+    /// refused in the words for its drive while it is left, else "Nothing was added."; and
+    /// any, in a workspace opened while the marks couldn't be read, with [`KEYS_UNKNOWN`].
     fn refuse_replay(&self, scope: &str, key: &str, trace_id: &str) -> Option<ErrorBody> {
         let open = self
             .open_adds
@@ -2672,13 +2683,25 @@ impl Backups {
             let words = if undoing { ADD_UNDOING } else { ADD_SETTLING };
             return Some(ErrorBody::new(&codes::BACKUP_BUSY, words, trace_id));
         }
-        let (id, label) = self
+        let held = self
             .held_keys
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .find(|(s, k, _, _)| s == scope && k == key)
-            .map(|(_, _, id, label)| (id.clone(), label.clone()))?;
+            .map(|(_, _, id, label)| (id.clone(), label.clone()));
+        let Some((id, label)) = held else {
+            // The scope is `<caller kind>|<workspace id or none>` (CORE-016).
+            let workspace = scope.rsplit_once('|').map_or("", |(_, ws)| ws);
+            let blind = self
+                .blind
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .any(|b| b == workspace);
+            return blind
+                .then(|| ErrorBody::new(&codes::STATE_UNAVAILABLE, KEYS_UNKNOWN, trace_id));
+        };
         Some(
             self.still_checking(Some(&id), false, trace_id)
                 .unwrap_or_else(|| {
@@ -3608,6 +3631,105 @@ impl Backups {
         } else {
             tracing::warn!(destination = %mark.id, "an undone add's key can't be released yet; it is tried again soon");
             Release::Failed
+        }
+    }
+
+    /// The keys hook of the workspace hub ([`crate::workspace::KeysHook`]), as a read-write
+    /// open of the workspace `workspace` starts, before it serves anything, and again every
+    /// [`Setup::left_retry`] while it is open ([`Backups::retry_keys`]): releases, through its
+    /// own `state.db`, each key still pending there of a new drive's add undone while it wasn't
+    /// open read-write here, and records it released, which drops a mark whose drive is done
+    /// with. A key that can't be released (the fail point `backup.key_release` erring too) is
+    /// held: a retry with it is refused ([`Backups::refuse_replay`]). Marks that can't be read
+    /// (the fail point `backup.unseen_read` too) leave every stored add's replay in that
+    /// workspace refused, with [`KEYS_UNKNOWN`], till a read succeeds. Nothing here fails the
+    /// open.
+    pub async fn release_pending(&self, workspace: &str, state: &StateDb) {
+        let suite = self.states.suite();
+        let read = match self.fp.hit("backup.unseen_read") {
+            Ok(()) => records::unseen(suite).await.ok(),
+            Err(_) => None,
+        };
+        let Some(marks) = read else {
+            tracing::error!(
+                workspace,
+                "the new backup drives' marks can't be read as a workspace opens; a retry of an add there is refused till they can"
+            );
+            let mut blind = self.blind.lock().unwrap_or_else(PoisonError::into_inner);
+            if !blind.iter().any(|b| b == workspace) {
+                blind.push(workspace.to_string());
+            }
+            return;
+        };
+        for mark in marks
+            .iter()
+            .filter(|m| m.workspace == workspace && !m.key_released)
+        {
+            let forgot = self.fp.hit("backup.key_release").is_ok()
+                && state.idem_forget(&mark.scope, &mark.key).await.is_ok();
+            if !forgot {
+                tracing::warn!(destination = %mark.id, "an undone add's key can't be released as its workspace opens; a retry with it is refused, and it is tried again soon");
+                let label = records::find(&self.env, &mark.id)
+                    .ok()
+                    .flatten()
+                    .map_or_else(|| DEFAULT_LABEL.to_string(), |r| r.label);
+                let mut held = self
+                    .held_keys
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if !held
+                    .iter()
+                    .any(|(s, k, _, _)| *s == mark.scope && *k == mark.key)
+                {
+                    held.push((mark.scope.clone(), mark.key.clone(), mark.id.clone(), label));
+                }
+                continue;
+            }
+            if let Err(e) = records::set_key_released(suite, &mark.id).await {
+                tracing::warn!(destination = %mark.id, error = %e, "an undone add's released key can't be recorded");
+            }
+            self.held_keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|(s, k, _, _)| !(*s == mark.scope && *k == mark.key));
+            tracing::info!(destination = %mark.id, "a new backup drive's add key is released in its workspace");
+        }
+        // Each key that couldn't be released is held by now: the blanket refusal can go.
+        self.blind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|b| b != workspace);
+    }
+
+    /// For as long as the core serves, every [`Setup::left_retry`] (as the left drives' retry
+    /// of a held key, [`Backups::retry_left`]): while a key is held or a workspace was opened
+    /// with the marks unread, each workspace open read-write here is given
+    /// [`Backups::release_pending`] again, through its own `state.db`. It ends when `stop` (the
+    /// core's drain) is cancelled.
+    pub async fn retry_keys(&self, hub: &WorkspaceHub, stop: &CancellationToken) {
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(self.setup.left_retry) => {}
+            }
+            let pending = !self
+                .held_keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+                || !self
+                    .blind
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_empty();
+            if !pending {
+                continue;
+            }
+            for open in hub.opened() {
+                if open.access == Access::ReadWrite {
+                    self.release_pending(&open.ws.id, &open.state).await;
+                }
+            }
         }
     }
 

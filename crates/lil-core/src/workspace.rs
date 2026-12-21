@@ -445,7 +445,18 @@ pub struct WorkspaceHub {
     purged_assets_hook: Arc<Mutex<Option<PurgedAssetsHook>>>,
     /// Given each workspace once it is open (`set_opened_hook`).
     opened_hook: Mutex<Option<OpenedHook>>,
+    /// Given each workspace opened read-write, before it serves anything (`set_keys_hook`).
+    keys_hook: Mutex<Option<KeysHook>>,
 }
+
+/// Given each workspace the hub opens read-write, with its own open `state.db`, at step 3a of
+/// the open, before the workspace serves anything: the backups release there the keys still
+/// pending of new drives' adds undone while it wasn't open read-write here
+/// (`Backups::release_pending`, Appendix L "The recovery sheet"). The open waits for its
+/// future; nothing it does fails or changes the open. The server sets it
+/// (`WorkspaceHub::set_keys_hook`).
+pub type KeysHook =
+    Arc<dyn Fn(String, Arc<StateDb>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// Given each workspace the hub opens, once it is open: the integrity pass notes its database,
 /// whose 14 days without a whole check count from then (OPS-109). The server sets it
@@ -500,6 +511,7 @@ impl WorkspaceHub {
             opens: Mutex::new(Opens::default()),
             purged_assets_hook: Arc::new(Mutex::new(None)),
             opened_hook: Mutex::new(None),
+            keys_hook: Mutex::new(None),
         });
         hub.refresh_default();
         hub
@@ -513,6 +525,12 @@ impl WorkspaceHub {
     /// Sets the hook given each workspace once it is open; it doesn't see those already open.
     pub fn set_opened_hook(&self, hook: OpenedHook) {
         *lock(&self.opened_hook) = Some(hook);
+    }
+
+    /// Sets the hook given each workspace opened read-write before it serves; it doesn't see
+    /// those already open.
+    pub fn set_keys_hook(&self, hook: KeysHook) {
+        *lock(&self.keys_hook) = Some(hook);
     }
 
     /// The core's paths.
@@ -591,14 +609,11 @@ impl WorkspaceHub {
     ///    lock, copies a legacy `state.db` forward (D3);
     ///    3a. read-write only, the keys still pending of new backup drives' adds made in this
     ///    workspace and undone while it wasn't open read-write here (Appendix L "The recovery
-    ///    sheet"): each is released through this `state.db` and recorded as released in the
-    ///    suite's, which drops a mark whose drive is done with
-    ///    ([`crate::backup::records::set_key_released`]). So no call is ever answered with an
-    ///    undone add's stored `ok`. Marks that can't be read, or a key that can't be released,
-    ///    fail the open (`state.unavailable`): nothing is served, and the next call opens it
-    ///    again. Read-only, they stay pending. The fail point `workspace.pending_keys_released`
-    ///    comes after this step, either access (a test runs code there; an error changes
-    ///    nothing);
+    ///    sheet"): the keys hook ([`KeysHook`]) releases them through this `state.db`, or,
+    ///    where it can't, refuses their replays, so no call is ever answered with an undone
+    ///    add's stored `ok`. Nothing it does fails or degrades the open. Read-only, they stay
+    ///    pending. The fail point `workspace.pending_keys_released` comes after this step,
+    ///    either access (a test runs code there; an error changes nothing);
     /// 4. the store, and its `recover()` (read-write only); its `maintenance()` then starts in
     ///    the background and runs every [`MAINTENANCE_PERIOD`] while the workspace stays open;
     ///    4a. the workspace id (QA-038, [`WorkspaceHub::record_id`]): read-write, a
@@ -703,14 +718,11 @@ impl WorkspaceHub {
             .await
             .map_err(|e| state_unavailable(ws, &e))?;
         // 3a.
+        let keys = lock(&self.keys_hook).clone();
         if access == Access::ReadWrite
-            && let Err(e) = self.release_pending_keys(ws, &state).await
+            && let Some(keys) = keys
         {
-            tracing::error!(workspace = %ws.path.display(), error = %e, "the keys pending here of undone backup drive adds can't be released; the workspace isn't opened");
-            // Closed before its locks are let go of, as the hub's close does.
-            let (states, id) = (self.states.clone(), ws.id.clone());
-            let _ = tokio::task::spawn_blocking(move || states.close_workspace(&id)).await;
-            return Err(state_unavailable(ws, &e));
+            keys(ws.id.clone(), state.clone()).await;
         }
         let _ = self.failpoints.hit("workspace.pending_keys_released");
         // 4.
@@ -830,27 +842,6 @@ impl WorkspaceHub {
             hook(&open);
         }
         Ok(open)
-    }
-
-    /// Step 3a: releases, through the workspace's own read-write `state.db`, each key still
-    /// pending of a new backup drive's add made in `ws`, and records it as released in the
-    /// suite `state.db`.
-    async fn release_pending_keys(
-        &self,
-        ws: &WorkspaceRef,
-        state: &StateDb,
-    ) -> Result<(), StateError> {
-        let suite = self.states.suite();
-        let marks = crate::backup::records::unseen(suite).await?;
-        for mark in marks
-            .iter()
-            .filter(|m| m.workspace == ws.id && !m.key_released)
-        {
-            state.idem_forget(&mark.scope, &mark.key).await?;
-            crate::backup::records::set_key_released(suite, &mark.id).await?;
-            tracing::info!(destination = %mark.id, "a new backup drive's add key is released as its workspace opens");
-        }
-        Ok(())
     }
 
     /// Step 6a: names the sources of old trust records (`Store::name_trust_refs`), once per
