@@ -91,6 +91,12 @@ pub const NAMES: &[&str] = &[
     // Plan 6c: an error makes the core close the connection of a `backup/sheet_shown` it took
     // instead of answering it, so the app can't tell whether it was heard.
     "backup.sheet_answer_lost",
+    // Plan 6c: an error makes the core close the connection of a `backup/sheet_shown` before it
+    // weighs it, so the add's wait ends as for a caller that left.
+    "backup.sheet_request_lost",
+    // Plan 6c: in `backup/sheet_shown`, before the acknowledgement is weighed against the end
+    // of the add's wait: it waits while it errs, a minute at most.
+    "backup.before_sheet_decision",
     // Plan 6c: an error makes a new backup drive's mark fail to clear (as a database that
     // can't be written would).
     "backup.unseen_clear",

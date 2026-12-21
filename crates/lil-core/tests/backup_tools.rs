@@ -29,8 +29,8 @@ use lil_core::session::Session;
 use lil_core::state::{StateDb, StateRegistry, StateScope};
 use lil_core::store::FailPoints;
 use lil_core::tools::backup_tools::{
-    BackupParts, Backups, NOT_ALLOWED, SHEET_NOT_YOURS, SHEET_UNKNOWN, SHEET_WAITING,
-    register_backup_tools,
+    ADD_STATE_NOT_ALLOWED, BackupParts, Backups, NOT_ALLOWED, SHEET_NOT_YOURS, SHEET_UNKNOWN,
+    SHEET_WAITING, register_backup_tools,
 };
 use lil_core::tools::{Dispatcher, PipelineHooks, Registry};
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
@@ -2410,6 +2410,186 @@ fn an_acknowledgement_while_the_add_is_undone_is_refused() {
     fx.stop();
 }
 
+/// `backup/add_state` for `id`, read by `caller`: its state.
+fn add_state(caller: &mut impl Caller, id: &str) -> String {
+    let read = caller.method("backup/add_state", json!({"destination": id}));
+    read["result"]["state"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{read}"))
+        .to_string()
+}
+
+/// Holds `backup/sheet_shown` before it is weighed (`backup.before_sheet_decision`) while the
+/// returned flag is set; the second flag says an acknowledgement reached the hold.
+fn hold_decisions(fx: &mut Fx) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
+    let (hold, reached) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    {
+        let (hold, reached) = (hold.clone(), reached.clone());
+        fx.fp.on(
+            "backup.before_sheet_decision",
+            Box::new(move || {
+                reached.store(true, Ordering::SeqCst);
+                if hold.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test holds the decision"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    (hold, reached)
+}
+
+/// The core is slow to settle: the acknowledgement is held before it is weighed, and
+/// `backup/add_state`, read by another session, says `waiting`; once it is weighed, `stood`.
+/// Reading it changes nothing: the add waits on, and stands only through its acknowledgement.
+#[test] // spec: OPS-050
+fn an_add_slow_to_settle_reads_waiting_then_stood() {
+    let mut fx = Fx::new();
+    let (hold, reached) = hold_decisions(&mut fx);
+    let mut app = fx.app();
+    let mut cli = fx.cli();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    approve_from(&mut app, &mut cli, &args, &key);
+    let added = cli.tool("backup.destination_add", args, Some(&key));
+    let id = added["structured"]["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for _ in 0..3 {
+        assert_eq!(add_state(&mut app, &id), "waiting");
+    }
+    assert_eq!(destination_ids(&mut app), Vec::<String>::new(), "unchanged");
+    let ok = std::thread::scope(|scope| {
+        let ack = scope.spawn(|| sheet_shown(&mut cli, &added));
+        wait_until("the acknowledgement is held", || {
+            reached.load(Ordering::SeqCst)
+        });
+        assert_eq!(add_state(&mut app, &id), "waiting");
+        hold.store(false, Ordering::SeqCst);
+        ack.join().unwrap()
+    });
+    assert_eq!(ok["result"]["status"], "ok", "{ok}");
+    assert_eq!(add_state(&mut app, &id), "stood");
+    assert_eq!(add_state(&mut cli, &id), "stood");
+    assert_eq!(destination_ids(&mut app), vec![id]);
+    drop((app, cli));
+    fx.stop();
+}
+
+/// The same, but the caller's connection closes while its acknowledgement is held: the add's
+/// wait ends first, so it is undone, and `backup/add_state` goes from `waiting` (through
+/// `undoing`) to `undone`; the held acknowledgement is then refused.
+#[test] // spec: OPS-050
+fn an_add_slow_to_settle_whose_caller_left_reads_undone() {
+    let mut fx = Fx::new();
+    let (hold, reached) = hold_decisions(&mut fx);
+    let mut app = fx.app();
+    let mut cli = fx.cli();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    approve_from(&mut app, &mut cli, &args, &key);
+    let added = cli.tool("backup.destination_add", args, Some(&key));
+    let id = added["structured"]["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let request = json!({"jsonrpc": "2.0", "id": 901, "method": "backup/sheet_shown",
+                         "params": {"destination": id}});
+    cli.send_line(&request.to_string());
+    wait_until("the acknowledgement is held", || {
+        reached.load(Ordering::SeqCst)
+    });
+    assert_eq!(add_state(&mut app, &id), "waiting");
+    drop(cli);
+    let mut seen = Vec::new();
+    wait_until("the add is undone", || {
+        let now = add_state(&mut app, &id);
+        if seen.last() != Some(&now) {
+            seen.push(now.clone());
+        }
+        now == "undone"
+    });
+    assert!(
+        seen.iter()
+            .all(|s| ["waiting", "undoing", "undone"].contains(&s.as_str())),
+        "{seen:?}"
+    );
+    hold.store(false, Ordering::SeqCst);
+    wait_until("the add is undone", || undone(&fx));
+    assert_eq!(add_state(&mut app, &id), "undone");
+    drop(app);
+    fx.stop();
+}
+
+/// A core that stops before it decides (its undo skipped, as by a stop): at the next start the
+/// drive's add is `undoing` while the start's pass hasn't reached it, which isn't decided at
+/// serve, and `undone` once the pass undid it.
+#[test] // spec: OPS-050
+fn after_a_restart_an_unsettled_add_reads_undoing_then_undone() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    let pass = Arc::new(AtomicBool::new(true));
+    {
+        let pass = pass.clone();
+        fx.fp.on(
+            "backup.before_unseen_pass",
+            Box::new(move || {
+                if pass.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test holds the pass"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    fx.start();
+    let mut app = fx.app();
+    assert_eq!(add_state(&mut app, &id), "undoing");
+    pass.store(false, Ordering::SeqCst);
+    wait_unmarked(&fx.env);
+    assert_eq!(add_state(&mut app, &id), "undone");
+    drop(app);
+    fx.stop();
+}
+
+/// An id no add ever had is `undone`: after a restart the core can't tell it from an add it
+/// undid, and either way nothing stands. One that isn't a destination id is `params.invalid`,
+/// and a session that doesn't share `backups.v1` is refused, both in plain words.
+#[test] // spec: OPS-050, OPS-103
+fn add_state_of_an_id_never_added_is_undone() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let mut cli = fx.cli();
+    assert_eq!(add_state(&mut app, "dst_0000abcd"), "undone");
+    assert_eq!(add_state(&mut cli, "dst_0000abcd"), "undone");
+    let bad = app.call("backup/add_state", json!({"destination": "x"}));
+    assert_eq!(bad["result"]["error"]["code"], "params.invalid", "{bad}");
+    assert_eq!(bad["result"]["error"]["message"], SHEET_UNKNOWN, "{bad}");
+    let mut plain = TestApp::start_with_capabilities(
+        &fx.env,
+        Some(&fx.ws),
+        &[],
+        lil_testkit::TEST_APP_CAPABILITIES,
+    );
+    let refused = plain.call("backup/add_state", json!({"destination": "dst_0000abcd"}));
+    assert_eq!(
+        refused["result"]["error"]["code"], "caller.not_allowed",
+        "{refused}"
+    );
+    assert_eq!(
+        refused["result"]["error"]["message"], ADD_STATE_NOT_ALLOWED,
+        "{refused}"
+    );
+    assert_owner_words("backup/add_state's refusal", ADD_STATE_NOT_ALLOWED);
+    drop((app, cli, plain));
+    fx.stop();
+}
+
 /// An add whose caller's connection closes before it acknowledges the sheet is undone at once,
 /// without waiting out the 2 minutes.
 #[test] // spec: OPS-050
@@ -2518,6 +2698,30 @@ fn a_core_that_stops_before_the_acknowledgement_undoes_the_add_at_its_next_start
     );
     drop(app);
     fx.stop();
+}
+
+/// The waiting refusal's words are Appendix L's sentence, character for character (a lost `\`
+/// continuation once left a run of spaces in them).
+#[test] // spec: OPS-050
+fn the_waiting_refusal_is_appendix_ls_sentence() {
+    let spec = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/superpowers/specs/2026-10-12-lilith-design.md"),
+    )
+    .unwrap();
+    let sheet = spec
+        .lines()
+        .find(|l| l.starts_with("- **The recovery sheet**"))
+        .expect("Appendix L's recovery sheet bullet");
+    assert!(
+        sheet.contains(&format!("\"{SHEET_WAITING}\"")),
+        "{SHEET_WAITING:?} isn't Appendix L's sentence"
+    );
+    assert_eq!(
+        SHEET_WAITING,
+        "LILITH is waiting for the recovery sheet of the drive you just added to be shown. Try \
+         again once it's on screen."
+    );
 }
 
 /// While an add that made the password waits for its sheet to be acknowledged, it holds no
@@ -4234,6 +4438,53 @@ fn reconnect_adds_the_drive_with_the_sheets_password() {
     );
     drop(app);
     drop(cli);
+    fx.stop();
+}
+
+/// A drive whose add is left hidden (its undo skipped by `backup.before_unseen_undo`, as by a
+/// core that stops first) holds a password that may never stand: a reconnect isn't held to it,
+/// and adds its drive with the sheet's password.
+#[test] // spec: OPS-050
+fn a_reconnect_isnt_held_to_a_hidden_adds_password() {
+    let mut fx = Fx::new();
+    put_repository(&fx.drive.root2, "cccc3333", "2026-12-01T10:00:00Z");
+    let skipped = Arc::new(AtomicBool::new(false));
+    {
+        let skipped = skipped.clone();
+        fx.fp.on(
+            "backup.before_unseen_undo",
+            Box::new(move || {
+                skipped.store(true, Ordering::SeqCst);
+                Err(std::io::Error::other("the test skips the undo"))
+            }),
+        );
+    }
+    let mut app = fx.app();
+    let mut gone = fx.cli();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    approve_from(&mut app, &mut gone, &args, &key);
+    let added = gone.tool("backup.destination_add", args, Some(&key));
+    let hidden = added["structured"]["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    drop(gone);
+    wait_until("the undo is skipped", || skipped.load(Ordering::SeqCst));
+    let held = fx.store.get(&entry(&hidden)).unwrap().expect("its entry");
+    assert_ne!(held.expose(), SHEET_RESTIC);
+    assert_eq!(destination_ids(&mut app), Vec::<String>::new());
+
+    let mut cli = fx.cli();
+    let done = reconnect(&mut cli, GUID2, "cccc3333", SHEET);
+    assert_eq!(done["status"], "ok", "{done}");
+    let id = done["destination"].as_str().unwrap().to_string();
+    assert_eq!(
+        fx.store.get(&entry(&id)).unwrap().unwrap().expose(),
+        SHEET_RESTIC
+    );
+    assert_eq!(destination_ids(&mut app), vec![id]);
+    drop((app, cli));
     fx.stop();
 }
 

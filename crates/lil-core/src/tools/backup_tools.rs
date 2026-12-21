@@ -120,7 +120,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use lil_platform::volume::Volume;
 use lil_platform::{Clock, Env};
 use lil_protocol::app::{BackupAddFacts, BackupRemoveFacts, ConfirmFacts, SheetTo};
-use lil_protocol::backup::{BackupReconnectResult, BackupReconnectableResult, ReconnectableDrive};
+use lil_protocol::backup::{
+    AddState, BackupReconnectResult, BackupReconnectableResult, ReconnectableDrive,
+};
 use lil_protocol::codes::{self, CodeSpec};
 use lil_protocol::{CallerKind, EffectClass, ErrorBody, Listed, Outcome, ToolOutput};
 use schemars::JsonSchema;
@@ -684,7 +686,8 @@ const ADD_UNDOING: &str =
 /// `backup.busy` for any add (at its ask, and in its body), `backup/reconnectable` and
 /// `backup/reconnect` while an add that made the password waits for its sheet to be
 /// acknowledged (Appendix L "The recovery sheet").
-pub const SHEET_WAITING: &str = "LILITH is waiting for the recovery sheet of the drive you just                                  added to be shown. Try again once it's on screen.";
+pub const SHEET_WAITING: &str = "LILITH is waiting for the recovery sheet of the drive you just \
+                                 added to be shown. Try again once it's on screen.";
 
 /// `backup/sheet_shown`'s `caller.not_allowed`: from any session but the one that got the
 /// add's answer (Appendix L "The recovery sheet").
@@ -693,6 +696,10 @@ pub const SHEET_NOT_YOURS: &str =
 /// `backup/sheet_shown`'s `params.invalid`: no add that made the password has that id
 /// (Appendix L "The recovery sheet").
 pub const SHEET_UNKNOWN: &str = "LILITH isn't adding that backup drive.";
+/// `backup/add_state`'s `caller.not_allowed`: a session that isn't LILITH's app or `lil`, or
+/// doesn't share `backups.v1` (Appendix L "The recovery sheet").
+pub const ADD_STATE_NOT_ALLOWED: &str =
+    "Only LILITH's apps and lil can ask whether a backup drive was added.";
 
 /// A reconnected drive's label: its volume's, else [`DEFAULT_LABEL`].
 fn volume_label(volume: &Volume) -> String {
@@ -2255,6 +2262,12 @@ impl Backups {
     /// (`caller.not_allowed`, [`SHEET_NOT_YOURS`]); for an id that is no such add
     /// (`params.invalid`, [`SHEET_UNKNOWN`]); late, while the add is undone (`backup.busy`,
     /// [`ADD_UNDOING`]) or once it is (`state.unavailable`).
+    /// The fail point `backup.sheet_request_lost`: an error makes the core close the
+    /// connection of a `backup/sheet_shown` before it weighs it, as if it never came.
+    pub fn sheet_request_lost(&self) -> bool {
+        self.fp.hit("backup.sheet_request_lost").is_err()
+    }
+
     /// The fail point `backup.sheet_answer_lost`: an error makes the core close the connection
     /// of a `backup/sheet_shown` it took, instead of answering it.
     pub fn sheet_answer_lost(&self) -> bool {
@@ -2275,6 +2288,14 @@ impl Backups {
             NotYours,
             Unknown,
         }
+        // A test may hold the acknowledgement here, before it is weighed against the end of the
+        // add's wait: it waits while the fail point errs, a minute at most.
+        let _ = tokio::time::timeout(SUBMITTED_HOLD, async {
+            while self.fp.hit("backup.before_sheet_decision").is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
         let late = self.fp.hit("backup.sheet_late").is_err();
         let heard = {
             let adds = self
@@ -2366,6 +2387,62 @@ impl Backups {
                 trace_id,
             )),
         }
+    }
+
+    /// `backup/add_state` (Appendix L "The recovery sheet"): where the add that made the
+    /// destination `destination` is, for any session, so the app or `lil` that got its answer
+    /// knows whether it stood when its acknowledgement got no answer. Read only: it never
+    /// acknowledges, settles or changes anything.
+    ///
+    /// An add still open is `waiting` till its sheet is acknowledged (`stood`) or its undo
+    /// begins (`undoing`); one this core settled is `stood` or `undone`. Else the records
+    /// answer (another core's add, or one this core never made): no record is `undone`; a
+    /// record a stopped core left marked, which this start's pass hasn't kept or undone yet, or
+    /// one hidden for an undo that couldn't finish, is `undoing`; any other record is `stood`.
+    /// An id that isn't a destination id is `params.invalid`.
+    pub fn add_state(&self, destination: &str, trace_id: &str) -> Result<AddState, ErrorBody> {
+        if !crate::backup::secret::is_destination_id(destination) {
+            return Err(ErrorBody::new(
+                &codes::PARAMS_INVALID,
+                SHEET_UNKNOWN,
+                trace_id,
+            ));
+        }
+        {
+            let adds = self
+                .open_adds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(add) = adds.iter().find(|a| a.id == destination) {
+                let state = *add.ack.state();
+                return Ok(match state {
+                    Ack::Shown => AddState::Stood,
+                    Ack::Missed => AddState::Undoing,
+                    Ack::Waiting if add.undoing() => AddState::Undoing,
+                    Ack::Waiting => AddState::Waiting,
+                });
+            }
+        }
+        if let Some(settled) = self
+            .settled_sheets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(destination)
+        {
+            return Ok(if settled.stood {
+                AddState::Stood
+            } else {
+                AddState::Undone
+            });
+        }
+        let records = self.all_records(trace_id)?;
+        Ok(if !records.iter().any(|r| r.id == destination) {
+            AddState::Undone
+        } else if self.hidden().iter().any(|h| h == destination) {
+            AddState::Undoing
+        } else {
+            AddState::Stood
+        })
     }
 
     /// An undone add whose key couldn't be released: a retry with the key is refused till a
@@ -2963,8 +3040,13 @@ impl Backups {
             }
         }
         // One password for every repository: the other destinations' (the first in
-        // `suite.toml`'s order whose password this PC holds).
-        for other in records.iter().filter(|r| r.id != id) {
+        // `suite.toml`'s order whose password this PC holds). A hidden one (an add not yet
+        // acknowledged, or being undone) isn't one of them: its password may never stand.
+        let hidden = self.hidden();
+        for other in records
+            .iter()
+            .filter(|r| r.id != id && !hidden.contains(&r.id))
+        {
             match self.shared.secrets.get(&entry(&other.id)) {
                 Ok(Some(held)) if held == password => break,
                 Ok(Some(_)) => {

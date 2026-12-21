@@ -64,7 +64,8 @@
 //!   logged. `backup/sheet_shown` (Appendix L "The recovery sheet") goes to the backup services
 //!   for a `ui:*` or `cli` session that shares `backups.v1` (else `caller.not_allowed`), with an
 //!   in-flight permit, outside the call journal and idempotency: they answer it only for the
-//!   session that got the add's answer.
+//!   session that got the add's answer. `backup/add_state` goes to them the same way, for any
+//!   such session, and changes nothing.
 //!   `core/drain` and `lil/*` run on the connection's reader ([`Router::runs_inline`]): they
 //!   are cheap and take no in-flight permit, so they are not refused or delayed for want of
 //!   one. Reading stays in order, though: one read after a request that waits for a permit
@@ -169,7 +170,7 @@ use crate::lifecycle::{DrainReason, Lifecycle};
 use crate::meter::Caps;
 use crate::session::Session;
 use crate::store::WsPath;
-use crate::tools::backup_tools::{Backups, SHEET_NOT_YOURS};
+use crate::tools::backup_tools::{ADD_STATE_NOT_ALLOWED, Backups, SHEET_NOT_YOURS};
 use crate::tools::{Dispatcher, ThumbState, Thumbnails, thumbs_request_px};
 use crate::transport::{ConnCtx, ConnObserver, Router};
 use crate::workspace::{WorkspaceRef, resolve_workspace};
@@ -647,6 +648,9 @@ impl RpcRouter {
                     .backup_sheet_shown(conn, id, &session, req.params)
                     .await;
             }
+            (ConnState::Ready(session), lil_protocol::backup::ADD_STATE) => {
+                self.backup_add_state(conn, id, &session, req.params).await
+            }
             (ConnState::Ready(_), _) => not_found(id),
         };
         Some(response)
@@ -1063,6 +1067,13 @@ impl RpcRouter {
                 trace_id,
             )));
         };
+        // A test may lose the acknowledgement itself: the connection closes before the core
+        // weighs it, so the add's wait ends as for a caller that left.
+        if backups.sheet_request_lost() {
+            tracing::warn!(conn_id = conn.conn_id, destination = %p.destination, "the fail point closes the connection instead of taking backup/sheet_shown");
+            conn.close.cancel();
+            return None;
+        }
         match backups
             .sheet_shown(&session.id, &p.destination, &trace_id)
             .await
@@ -1076,6 +1087,64 @@ impl RpcRouter {
             }
             Ok(()) => Some(outcome(id, Outcome::Ok(BackupSheetShownResult {}))),
             Err(error) => Some(refused(error)),
+        }
+    }
+
+    /// `backup/add_state` (Appendix D; Appendix L "The recovery sheet"): where the add that made
+    /// a destination is, read only. For a `ui:*` or `cli` session that shares `backups.v1`, any
+    /// such session (the app reads it on a new connection), else `caller.not_allowed` with
+    /// [`ADD_STATE_NOT_ALLOWED`]. It counts as a call in flight until it is answered, and a
+    /// draining core answers `core.draining`. Outside the call journal and idempotency.
+    async fn backup_add_state(
+        &self,
+        conn: &ConnCtx,
+        id: Id,
+        session: &Session,
+        params: Option<Value>,
+    ) -> Response {
+        use lil_protocol::backup::{
+            BACKUPS_CAPABILITY, BackupAddStateParams, BackupAddStateResult,
+        };
+        let Some(backups) = self.backups.clone() else {
+            return not_found(id);
+        };
+        let p: BackupAddStateParams = match parse_params(params) {
+            Ok(p) => p,
+            Err(error) => {
+                return Response::Error {
+                    id: Some(id),
+                    error,
+                };
+            }
+        };
+        let trace_id = self.ids.id("t");
+        let refused = |error: ErrorBody| {
+            outcome::<BackupAddStateResult>(id.clone(), Outcome::Error { error })
+        };
+        let owner = matches!(session.caller, CallerKind::Ui(_) | CallerKind::Cli);
+        if !owner || !session.capabilities.iter().any(|c| c == BACKUPS_CAPABILITY) {
+            tracing::warn!(conn_id = conn.conn_id, caller = %session.caller, destination = %p.destination, trace_id, "backup/add_state refused: the caller can't read it");
+            return refused(ErrorBody::new(
+                &codes::CALLER_NOT_ALLOWED,
+                ADD_STATE_NOT_ALLOWED,
+                trace_id,
+            ));
+        }
+        let Some(_in_flight) = self.lifecycle.try_call_started() else {
+            tracing::info!(
+                conn_id = conn.conn_id,
+                trace_id,
+                "backup/add_state refused: the core is draining"
+            );
+            return refused(ErrorBody::new(
+                &codes::CORE_DRAINING,
+                "The core is shutting down, so this was not done. Call it again once a core runs.",
+                trace_id,
+            ));
+        };
+        match backups.add_state(&p.destination, &trace_id) {
+            Ok(state) => outcome(id, Outcome::Ok(BackupAddStateResult { state })),
+            Err(error) => refused(error),
         }
     }
 

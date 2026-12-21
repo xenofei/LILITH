@@ -262,6 +262,23 @@ impl Client {
         decode(result, method)
     }
 
+    /// `backup/add_state` (protocol 1.5, Appendix L "The recovery sheet"): where the add that
+    /// made `destination` is (`waiting`, `undoing`, `stood` or `undone`), read only: for any
+    /// connection, so a caller whose acknowledgement got no answer reads it on a new one. A
+    /// refusal is an error outcome. Needs `backups.v1` in the shared capabilities, which this
+    /// client offers.
+    pub async fn backup_add_state(
+        &self,
+        destination: &str,
+    ) -> Result<Outcome<lil_protocol::backup::BackupAddStateResult>, ClientError> {
+        let params = lil_protocol::backup::BackupAddStateParams {
+            destination: destination.to_string(),
+        };
+        let method = lil_protocol::backup::ADD_STATE;
+        let result = self.conn.call(method, to_value(&params)).await?;
+        decode(result, method)
+    }
+
     /// `backup/reconnectable` (protocol 1.5, Appendix L): the repositories on connected drives
     /// that `lil backup reconnect` can add, one entry each. For a `cli` session whose hello said
     /// `non_interactive: false` and that shares `backups.v1`; a refusal is an error outcome.

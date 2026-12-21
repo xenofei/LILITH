@@ -6,6 +6,12 @@
 //! command and file names of [`ALLOWED`] out of the text first. What is left must hold no
 //! `snake_case` word, no dotted code (`backup.tool`; a file name such as `suite.toml` is
 //! allowed), no `camelCase` word and no argument name used as a label (`destination: `).
+//!
+//! The words also hold no run of two or more spaces ([`space_runs`]), the mark of a lost `\`
+//! continuation in a Rust literal. Two layouts are spaced on purpose, and the rule leaves them
+//! alone: a line's leading indentation, and a line laid out in columns through a formatter's
+//! widths (a placeholder with a width, `{name:<12}` or `{:>w$}`), whose gaps between columns
+//! are part of the layout.
 
 /// Command and file names the words may hold.
 pub const ALLOWED: &[&str] = &[
@@ -216,9 +222,83 @@ pub fn names_in(message: &str) -> Vec<String> {
     internal_names(&plain(message))
 }
 
-/// Panics, naming `what`, when `message` holds an internal name.
+/// Whether `line` is laid out in columns through a formatter's widths: it holds a placeholder
+/// with a width (`{x:<12}`, `{:>8}`, `{:^w$}`, `{:10}`).
+pub fn is_columns(line: &str) -> bool {
+    let mut rest = line;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            return false;
+        };
+        if let Some((_, spec)) = after[..close].split_once(':') {
+            // [[fill]align][sign]['#']['0'][width]...: past the fill and the alignment, the
+            // sign and the flags, a width is digits or a name followed by `$`.
+            let mut chars = spec.chars();
+            let spec = match (chars.next(), chars.next()) {
+                (Some(_), Some('<' | '^' | '>')) => {
+                    &spec[spec.char_indices().nth(2).map_or(spec.len(), |(i, _)| i)..]
+                }
+                (Some('<' | '^' | '>'), _) => &spec[1..],
+                _ => spec,
+            };
+            let spec = spec.trim_start_matches(['+', '-', '#', '0']);
+            let name = spec.split_once('$').is_some_and(|(w, _)| {
+                !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+            if spec.starts_with(|c: char| c.is_ascii_digit()) || name {
+                return true;
+            }
+        }
+        rest = &after[close + 1..];
+    }
+    false
+}
+
+/// The lines of `text` that hold a run of two or more spaces, past their leading indentation;
+/// a line in columns ([`is_columns`]) isn't one of them (module docs).
+pub fn space_runs(text: &str) -> Vec<String> {
+    text.split('\n')
+        .filter(|line| !is_columns(line))
+        .filter(|line| line.trim_start_matches(' ').contains("  "))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Panics, naming `what`, when `message` holds an internal name or a run of spaces
+/// ([`space_runs`]). A message shown in columns is checked line by line with
+/// [`assert_owner_columns`].
 #[track_caller]
 pub fn assert_owner_words(what: &str, message: &str) {
     let names = names_in(message);
     assert!(names.is_empty(), "{what}: {message:?} names {names:?}");
+    let runs = space_runs(message);
+    assert!(
+        runs.is_empty(),
+        "{what}: {message:?} has a run of spaces in {runs:?}"
+    );
+}
+
+/// [`assert_owner_words`] for a line a formatter laid out in columns, through `format` (the
+/// format string it was printed with), which gives its widths ([`is_columns`]): its gaps
+/// between columns aren't runs of spaces, but a run inside a column is. So the line, cut at its
+/// runs of two or more spaces, has no more pieces than `format` has placeholders, and each
+/// piece holds no internal name. Panics when `format` lays out no columns.
+#[track_caller]
+pub fn assert_owner_columns(what: &str, format: &str, line: &str) {
+    assert!(is_columns(format), "{what}: {format:?} lays out no columns");
+    let columns = format.matches('{').count() - 2 * format.matches("{{").count();
+    let pieces: Vec<&str> = line
+        .split("  ")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    assert!(
+        pieces.len() <= columns,
+        "{what}: {line:?} has a run of spaces inside a column of {format:?}"
+    );
+    for piece in pieces {
+        let names = names_in(piece);
+        assert!(names.is_empty(), "{what}: {line:?} names {names:?}");
+    }
 }
