@@ -4,7 +4,7 @@
 //! | Tool | Effect | Arguments | Answer |
 //! |---|---|---|---|
 //! | `integrity.status` | read | `{}` | the session workspace's cycle (the suite's with no workspace) and the findings of it and of the suite's database ([`Status`]) |
-//! | `integrity.run` | write, a job | `{full?}` | `{job}`; the job's result `{checked_files, checked_bytes, found, skipped, cycle_done}` |
+//! | `integrity.run` | write, a job | `{full?}` | `{job}`; the job's result `{checked_files, checked_bytes, found, skipped, skipped_manifests, cycle_done}` |
 //!
 //! Both declare the module `backup` and are for every caller; a finding's `path` goes only to
 //! `ui:*` and `cli` callers (Appendix L "Paths"). `integrity.status` reads only what the pass
@@ -22,12 +22,14 @@
 //! **`integrity.run`'s job** runs the session workspace's cycle, then the suite's, step after
 //! step, from the cursor (a cycle under way goes on, else one starts) or from the start with
 //! `full: true`; while a backup, a restore or a reconnect holds the backup lock it waits, and
-//! goes on once the lock is free. One step runs at a time: the job waits for an idle-time step,
-//! which yields to it.
+//! goes on once the lock is free. One check runs at a time: a run that comes while another check
+//! runs answers at once all the same, and its job's phase reads [`WAITING`] until it starts
+//! ([`CHECKING`] then); an idle-time step yields to it.
 //!
 //! **Events.** Each new finding raises one `integrity_mismatch` `{kind, code:
 //! "integrity.mismatch", mismatch, at}` on `backups`, with no path. Nothing is ever repaired.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -60,6 +62,21 @@ use crate::workspace::{OpenWorkspace, WorkspaceHub};
 /// The kind of `integrity.run`'s job.
 pub const RUN_KIND: &str = "integrity.run";
 
+/// Clears [`Integrity::checking`] when a job's check ends, however it ends.
+struct Checking<'a>(&'a AtomicBool);
+
+impl Drop for Checking<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The phase of an `integrity.run` job while another check runs (Appendix L).
+pub const WAITING: &str = "A check is already running; this one will start after it.";
+
+/// Its phase while it checks (Appendix L).
+pub const CHECKING: &str = "Checking sealed files and databases";
+
 /// How often a job waiting for the backup lock looks again.
 const LOCK_POLL: Duration = Duration::from_millis(250);
 
@@ -87,6 +104,8 @@ pub struct Integrity {
     activity: Arc<Activity>,
     /// Held by the step that runs: one at a time.
     stepping: tokio::sync::Mutex<()>,
+    /// An `integrity.run` job is checking.
+    checking: AtomicBool,
     /// The core's jobs, once they exist: a job running holds the idle steps off.
     jobs: Arc<OnceLock<Weak<Jobs>>>,
 }
@@ -99,12 +118,12 @@ impl std::fmt::Debug for Integrity {
 
 /// The dispatcher tells the idle time of every call.
 impl CallObserver for Activity {
-    fn call_started(&self, counted: bool) {
-        Activity::call_started(self, counted);
+    fn call_started(&self, caller: &CallerKind, effect: Option<EffectClass>) {
+        Activity::call_started(self, counted(caller, effect));
     }
 
-    fn call_ended(&self, counted: bool) {
-        Activity::call_ended(self, counted);
+    fn call_ended(&self, caller: &CallerKind, effect: Option<EffectClass>) {
+        Activity::call_ended(self, counted(caller, effect));
     }
 }
 
@@ -135,6 +154,8 @@ pub struct RunResult {
     /// The new findings.
     pub found: u64,
     pub skipped: u64,
+    /// The online-only manifests skipped, whose files weren't checked.
+    pub skipped_manifests: u64,
     /// Every cycle the job ran ended.
     pub cycle_done: bool,
 }
@@ -167,6 +188,7 @@ impl Integrity {
             lock: parts.lock,
             timing: parts.timing,
             stepping: tokio::sync::Mutex::new(()),
+            checking: AtomicBool::new(false),
             jobs,
         })
     }
@@ -256,6 +278,8 @@ impl Integrity {
 
     /// One idle step, when the core has been idle for the pass long enough and one is due.
     async fn idle_step(&self, until: &CancellationToken) {
+        // Taken before the idle check, so a call that starts after it stops the step.
+        let calls = self.activity.calls();
         match self.activity.idle_for() {
             Some(idle) if idle >= self.timing.idle_after => {}
             _ => return,
@@ -263,7 +287,6 @@ impl Integrity {
         let Ok(_stepping) = self.stepping.try_lock() else {
             return;
         };
-        let calls = self.activity.calls();
         let stop: Stop = {
             let (activity, until) = (self.activity.clone(), until.clone());
             Arc::new(move || activity.calls() != calls || activity.busy() || until.is_cancelled())
@@ -271,23 +294,32 @@ impl Integrity {
         let start = Start::IfDue {
             every: self.timing.cycle_every,
         };
-        let mut targets = Vec::new();
-        for open in self.hub.opened() {
+        let mut scopes: Vec<Option<Arc<OpenWorkspace>>> =
+            self.hub.opened().into_iter().map(Some).collect();
+        scopes.push(None);
+        for open in scopes {
             if stop() {
                 return;
             }
-            if let Some(target) = Self::workspace_target(&open).await {
-                targets.push(target);
+            let scope = open.as_ref().map_or(SUITE_SCOPE, |o| o.ws.id.as_str());
+            match self.pass.due(scope, start).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    tracing::warn!(error = %e, "the integrity pass couldn't read its state; the next step tries again");
+                    return;
+                }
             }
-        }
-        targets.push(self.suite_target());
-        for target in targets {
-            if stop() {
-                return;
-            }
+            let target = match &open {
+                Some(open) => match Self::workspace_target(open).await {
+                    Some(target) => target,
+                    None => continue,
+                },
+                None => self.suite_target(),
+            };
             match self
                 .pass
-                .step(&target, start, self.timing.step_bytes, stop.clone())
+                .step(&target, start, self.timing, stop.clone())
                 .await
             {
                 Ok(report) => {
@@ -343,6 +375,11 @@ impl Integrity {
             external_side_effects: false,
         };
         let job = ctx.jobs.submit(&ctx.job_caller(), spec).await?;
+        // The cpu lane runs one job at a time: this one waits for the check under way.
+        if self.checking.load(Ordering::SeqCst) {
+            ctx.jobs
+                .set_phase(&crate::jobs::JobId(job.job_id.clone()), WAITING);
+        }
         let summary = format!("integrity job {} is {}", job.job_id, job.status.wire());
         Ok((RunSubmitted { job }, summary))
     }
@@ -372,7 +409,23 @@ impl Integrity {
                 trace,
             ))
         })?;
-        let _stepping = self.stepping.lock().await;
+        // One check at a time: a run that comes while another runs says so, and waits.
+        let _stepping = match self.stepping.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                job.set_phase(WAITING);
+                let mut cancel = job.cancel.clone();
+                tokio::select! {
+                    guard = self.stepping.lock() => guard,
+                    _ = cancel.wait_for(|c| *c) => {
+                        return Err(JobFailure::Final(cancelled_error(trace)));
+                    }
+                }
+            }
+        };
+        job.set_phase(CHECKING);
+        self.checking.store(true, Ordering::SeqCst);
+        let _checking = Checking(&self.checking);
         let stop: Stop = {
             let (cancel, lock) = (job.cancel.clone(), self.lock.clone());
             Arc::new(move || *cancel.borrow() || lock.is_held())
@@ -408,7 +461,7 @@ impl Integrity {
                 };
                 let report: Report = self
                     .pass
-                    .step(&target, start, self.timing.step_bytes, stop.clone())
+                    .step(&target, start, self.timing, stop.clone())
                     .await
                     .map_err(|e| JobFailure::Final(state_error(&e, trace)))?;
                 start = Start::Continue;
@@ -417,6 +470,7 @@ impl Integrity {
                 result.checked_bytes += report.checked_bytes;
                 result.found += report.found.len() as u64;
                 result.skipped += report.skipped;
+                result.skipped_manifests += report.skipped_manifests;
                 if let Ok(cycle) = self.pass.cycle(&target.scope).await {
                     job.progress(u64::from(cycle.percent), 100, None);
                 }

@@ -131,23 +131,24 @@ pub trait ErrorSink: Send + Sync + 'static {
     fn record_error(&self, code: &str, tool: Option<&str>, message: &str, at_ms: i64);
 }
 
-/// Hears of every `tools/call` as it starts and ends: the integrity pass's idle time (OPS-109).
-/// `counted` is false for a `read` from a `ui:*` session, which doesn't hold the pass off.
-/// `tools` defines it so that the dispatcher names no pass.
+/// Hears of every `tools/call` as it starts and ends, with its caller and its tool's effect
+/// (`None` for a tool this core doesn't have): the integrity pass's idle time (OPS-109), which
+/// judges which calls hold it off.
 pub trait CallObserver: Send + Sync + 'static {
-    fn call_started(&self, counted: bool);
-    fn call_ended(&self, counted: bool);
+    fn call_started(&self, caller: &CallerKind, effect: Option<EffectClass>);
+    fn call_ended(&self, caller: &CallerKind, effect: Option<EffectClass>);
 }
 
 /// A call [`CallObserver::call_started`] was told of: its end is told when this is dropped.
 struct Observed {
     observer: Arc<dyn CallObserver>,
-    counted: bool,
+    caller: CallerKind,
+    effect: Option<EffectClass>,
 }
 
 impl Drop for Observed {
     fn drop(&mut self) {
-        self.observer.call_ended(self.counted);
+        self.observer.call_ended(&self.caller, self.effect);
     }
 }
 
@@ -527,11 +528,11 @@ impl Dispatcher {
         };
         let observed = self.inner.calls.get().map(|observer| {
             let effect = self.inner.reg.get(&p.name).map(|t| t.descriptor().effect);
-            let counted = super::integrity_tools::counted(&session.caller, effect);
-            observer.call_started(counted);
+            observer.call_started(&session.caller, effect);
             Observed {
                 observer: observer.clone(),
-                counted,
+                caller: session.caller.clone(),
+                effect,
             }
         });
         let (name, inner, trace) = (p.name.clone(), self.inner.clone(), trace_id.clone());

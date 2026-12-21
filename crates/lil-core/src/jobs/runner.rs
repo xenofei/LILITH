@@ -4113,6 +4113,12 @@ impl Jobs {
         self.shared.changed.subscribe()
     }
 
+    /// Sets the phase of job `id`, queued or running, as [`super::JobCtx::set_phase`] does: a
+    /// handler's note on a job that hasn't started (the integrity pass's waiting run).
+    pub(crate) fn set_phase(&self, id: &JobId, phase: &str) {
+        self.shared.set_phase(id, phase);
+    }
+
     /// Whether a job of `lane` is `running` now (ARCH-127): an attempt of it is under way and
     /// its row's status is `running`. A job whose outcome is unknown (`interrupted_unknown`)
     /// waits for you, not for the GPU, so it doesn't count.
