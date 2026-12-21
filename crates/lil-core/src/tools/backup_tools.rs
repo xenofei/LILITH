@@ -193,11 +193,17 @@ const SUBMITTED_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
 /// hold ([`CallHold`](crate::tools::CallHold)), then [`Backups::finish_add`]'s. Dropped armed
 /// (the call ended before its hook, or the hook itself stopped: a panic, a dropped future), it
 /// releases the add's key (or, for a call that ended before its hook, finds the dispatcher's
-/// release) and undoes the add, and lets `changing` go only once that is done. Disarmed
-/// ([`UnsavedAdd::disarm`]) once the add stands or its undo has run.
+/// release; or keeps what [`UnsavedAdd::release_key`] found) and undoes the add, and lets
+/// `changing` go only once that is done. Dropped once its answer is known to have reached the
+/// app that asked ([`UnsavedAdd::stand`]), it lists the drive instead: the sheet was seen.
+/// Disarmed ([`UnsavedAdd::disarm`]) once the add is listed or its undo has run.
 struct UnsavedAdd {
     backups: Arc<Backups>,
     undo: Option<AddUndo>,
+    /// The answer reached the app that asked: the add stands, whatever stops it now.
+    stands: bool,
+    /// What [`UnsavedAdd::release_key`] found, once it ran.
+    released: Option<bool>,
     /// The call's row, once the hook has it ([`FinishedCall::release`]).
     release: Option<KeyRelease>,
 }
@@ -275,12 +281,19 @@ impl UnsavedAdd {
     }
 
     /// Releases the add's key, through the call's row the hook was given. Whether the key is
-    /// free.
+    /// free; kept, so a drop after it doesn't release (or count as released) again.
     async fn release_key(&mut self) -> bool {
-        match self.release.take() {
+        let released = match self.release.take() {
             Some(release) => release.release().await,
-            None => true,
-        }
+            None => self.released.unwrap_or(true),
+        };
+        self.released = Some(released);
+        released
+    }
+
+    /// The add's answer reached the app that asked: from now on it stands.
+    fn stand(&mut self) {
+        self.stands = true;
     }
 
     /// The add stands, or its undo has run: nothing is undone on drop, and its entry and lock
@@ -295,15 +308,26 @@ impl Drop for UnsavedAdd {
         let Some(undo) = self.undo.take() else {
             return;
         };
-        tracing::error!(destination = %undo.id, "a new backup drive's add stopped before it was settled; the add is undone");
+        if self.stands {
+            tracing::error!(destination = %undo.id, "a new backup drive's add stopped after its sheet was seen; the drive is listed");
+        } else {
+            tracing::error!(destination = %undo.id, "a new backup drive's add stopped before it was settled; the add is undone");
+        }
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
                 let (backups, release) = (self.backups.clone(), self.release.take());
-                // Not armed again: a fault in this undo leaves the add to the next start.
+                let (stands, released) = (self.stands, self.released);
+                // Not armed again: a fault in this task leaves the add to the next start.
                 rt.spawn(async move {
-                    let released = match release {
-                        Some(release) => release.release().await,
-                        None => !undo.open.ended.row_kept(),
+                    if stands {
+                        backups.list_standing(&undo.id).await;
+                        drop(undo);
+                        return;
+                    }
+                    let released = match (released, release) {
+                        (Some(released), _) => released,
+                        (None, Some(release)) => release.release().await,
+                        (None, None) => !undo.open.ended.row_kept(),
                     };
                     backups.undo_add(&undo, released).await;
                     drop(undo);
@@ -1890,6 +1914,8 @@ impl Backups {
                     _changing: changing,
                 }),
                 release: None,
+                stands: false,
+                released: None,
             });
         } else {
             drop(changing);
@@ -1950,6 +1976,8 @@ impl Backups {
                 })
                 .await;
                 if delivery.delivered().await {
+                    // The sheet was seen: whatever stops this task now, the add stands.
+                    unsaved.stand();
                     // A test may hold the add here, its answer written and its destination
                     // still hidden: it waits while the fail point errs, a minute at most.
                     let _ = tokio::time::timeout(SUBMITTED_HOLD, async {
@@ -1958,10 +1986,7 @@ impl Backups {
                         }
                     })
                     .await;
-                    // Listed first, so the app that asked finds it at once; then the mark goes.
-                    backups.unhide(&id);
-                    backups.forget_unseen(&id).await;
-                    backups.changed(Some(&id), None, None).await;
+                    backups.list_standing(&id).await;
                     unsaved.disarm();
                     return;
                 }
@@ -2012,6 +2037,26 @@ impl Backups {
         })
     }
 
+    /// Lists the new drive `id` whose answer with its sheet reached the app that asked: listed
+    /// first, so that app finds it at once; then its mark goes and the change is sent.
+    async fn list_standing(&self, id: &str) {
+        self.unhide(id);
+        self.forget_unseen(id).await;
+        self.changed(Some(id), None, None).await;
+    }
+
+    /// An undone add whose key couldn't be released: a retry with the key is refused till a
+    /// later start releases it ([`Backups::refuse_replay`]), never answered with its stored
+    /// `ok`.
+    fn keep_key_refused(&self, undo: &AddUndo) {
+        tracing::warn!(destination = %undo.id, "an undone add's key couldn't be released; a retry with it is refused till a later start releases it");
+        let (scope, key) = undo.open.call.clone();
+        self.held_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((scope, key, undo.id.clone(), undo.label.clone()));
+    }
+
     /// Undoes an add that made the password: its record, then its entry and folders (a record
     /// that can't be removed keeps its entry too); whether it was undone. Unlike a start's undo
     /// ([`Backups::undo_unseen`]), it reads no `snapshots` first: from its mark until this undo
@@ -2025,6 +2070,9 @@ impl Backups {
         let id = undo.id.as_str();
         if let Err(e) = records::remove(&self.env, id, &self.fp).await {
             tracing::error!(destination = %id, error = %e, "the add whose sheet would never be seen couldn't be undone: its record stays");
+            if !released {
+                self.keep_key_refused(undo);
+            }
             return false;
         }
         if let Err(e) = self.shared.secrets.remove(&entry(id)) {
@@ -2035,11 +2083,7 @@ impl Backups {
         if released {
             self.forget_unseen(id).await;
         } else {
-            let (scope, key) = undo.open.call.clone();
-            self.held_keys
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((scope, key, id.to_string(), undo.label.clone()));
+            self.keep_key_refused(undo);
             if let Err(e) = records::flag_removed(self.states.suite(), id).await {
                 tracing::error!(destination = %id, error = %e, "an undone add's mark can't be recorded as removed; the next start checks it again");
             }

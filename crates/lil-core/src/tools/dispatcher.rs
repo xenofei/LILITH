@@ -876,7 +876,7 @@ impl Inner {
         if let (Some(db), Some(key)) = (db, &key)
             && let Err(e) = db.get().idem_forget(&scope, key).await
         {
-            tracing::warn!(tool = %p.name, trace_id, error = %e, "an undone call's idempotency row couldn't be released; a retry with its key waits for the core to restart");
+            tracing::warn!(tool = %p.name, trace_id, error = %e, "an undone call's idempotency row couldn't be released; a retry with its key finds that row as it is (the tool's replay hook may refuse it)");
         }
         replaced
     }
@@ -1671,7 +1671,7 @@ impl KeyRelease {
             Err(e) => Err(e.to_string()),
         };
         if let Err(e) = &forgot {
-            tracing::warn!(scope, key, error = %e, "an undone call's idempotency row couldn't be released; a retry with its key waits for the core to restart");
+            tracing::warn!(scope, key, error = %e, "an undone call's idempotency row couldn't be released; its tool is told, to keep the key refused");
         }
         forgot.is_ok()
     }
@@ -1727,7 +1727,7 @@ impl Drop for Unsettled {
                     Err(e) => Err(e.to_string()),
                 };
                 if let Err(e) = forgot {
-                    tracing::warn!(scope, key, error = %e, "the idempotency row of an unsettled call couldn't be released; a retry with its key waits for the core to restart");
+                    tracing::warn!(scope, key, error = %e, "the idempotency row of an unsettled call couldn't be released; its tool is told through what it held, to keep the key refused");
                     hold.keep_row();
                 }
                 drop(held);
