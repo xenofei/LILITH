@@ -15,7 +15,7 @@
 use lil_protocol::codes;
 
 use super::records::{self, Learned, Step};
-use super::restic::{Outcome, Restic};
+use super::restic::{End, Failure, Outcome, Restic};
 use super::run;
 use crate::state::StateDb;
 
@@ -94,6 +94,8 @@ pub struct StepFailed {
     pub step: Step,
     pub code: &'static str,
     pub message: String,
+    /// restic's text for a `backup.tool` failure ([`run::tool_detail`]).
+    pub detail: Option<String>,
 }
 
 /// How retention ended.
@@ -156,7 +158,8 @@ pub async fn run(ctx: &RetentionCtx<'_>, destination: &str) -> Retained {
     let recorded = match &result {
         Ok(()) => records::set_check_passed(ctx.db, destination, ctx.now, round).await,
         Err(Retained::Failed(failed)) => {
-            records::set_check_failed(ctx.db, destination, &failed.message).await
+            // Its plain line: the warning line and `lil doctor` embed it, with nothing below.
+            records::set_check_failed(ctx.db, destination, run::plain(&failed.message)).await
         }
         Err(_) => Ok(()),
     };
@@ -177,8 +180,9 @@ async fn call(restic: &Restic, args: Vec<String>) -> Outcome {
     let restic = restic.clone();
     tokio::task::spawn_blocking(move || restic.run_unlocking(&args, |_| {}))
         .await
-        .unwrap_or_else(|e| Outcome::Failed {
-            message: format!("the call couldn't run ({e})"),
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "a retention step's restic call stopped unexpectedly");
+            Outcome::Failed(Failure::new(End::Unexpected, ""))
         })
 }
 
@@ -189,6 +193,7 @@ fn ended(step: Step, outcome: Outcome, label: &str) -> Result<(), Retained> {
             step,
             code,
             message,
+            detail: None,
         }))
     };
     match outcome {
@@ -202,12 +207,16 @@ fn ended(step: Step, outcome: Outcome, label: &str) -> Result<(), Retained> {
             codes::BACKUP_WRONG_PASSWORD.code,
             run::wrong_password_message(label),
         ),
-        Outcome::Failed { message } => failed(codes::BACKUP_TOOL.code, run::tool_message(&message)),
         // Exit codes 3 and 11 (after the retry) mean nothing here but a failure.
-        Outcome::Partial(_) | Outcome::Locked => failed(
-            codes::BACKUP_TOOL.code,
-            run::tool_message("it ended with an exit code it shouldn't have here"),
-        ),
+        other @ (Outcome::Failed(_) | Outcome::Partial(_) | Outcome::Locked) => {
+            let failure = Failure::of(other).expect("a failure");
+            Err(Retained::Failed(StepFailed {
+                step,
+                code: codes::BACKUP_TOOL.code,
+                message: run::tool_message(&failure, label),
+                detail: run::tool_detail(&failure),
+            }))
+        }
     }
 }
 

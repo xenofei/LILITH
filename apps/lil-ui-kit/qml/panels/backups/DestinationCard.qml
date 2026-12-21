@@ -31,6 +31,7 @@ LCard {
     readonly property var unread: partial && run.files_unread ? run.files_unread : []
     readonly property int unreadMore: partial ? Math.max(0, Math.max(1, run.partial_count || 0) - unread.length) : 0
     readonly property alias lineRepeater: lineRepeater
+    readonly property alias runDetails: runDetails
     readonly property alias removeButton: removeButton
     readonly property alias filesButton: filesButton
     readonly property alias fileRepeater: fileRepeater
@@ -56,6 +57,14 @@ LCard {
                 Accessible.role: Accessible.StaticText
                 Accessible.name: text
             }
+        }
+
+        // The last run's detail (the backup tool's own text), under its lines.
+        ErrorDetails {
+            id: runDetails
+            width: body.width
+            core: root.core
+            detail: root.run ? root.run.detail : ""
         }
 
         LButton {

@@ -286,7 +286,7 @@ pub(crate) fn reconnect_with(
     err: &mut dyn Write,
 ) -> i32 {
     let refused = |error: &lil_protocol::ErrorBody, err: &mut dyn Write| {
-        say(err, &error.message);
+        say(err, &error_text(error));
         if error.code == CALLER_NOT_ALLOWED.code {
             EXIT_CANNOT_RUN
         } else {
@@ -566,10 +566,38 @@ fn say(out: &mut dyn Write, text: &str) {
     let _ = writeln!(out, "{text}").and_then(|()| out.flush());
 }
 
-/// The message of an outcome that isn't `ok`.
+/// What follows an error's message, on a line of its own, when it carries restic's own text
+/// (Appendix L "restic's exit codes").
+const DETAILS: &str = "Details: ";
+
+/// `message`, then a [`DETAILS`] line with `detail` when there is one.
+fn with_details(message: &str, detail: Option<&str>) -> String {
+    match detail.filter(|d| !d.is_empty()) {
+        Some(detail) => format!("{message}\n{DETAILS}{detail}"),
+        None => message.to_string(),
+    }
+}
+
+/// `error`'s message, with its detail ([`with_details`]).
+fn error_text(error: &lil_protocol::ErrorBody) -> String {
+    with_details(
+        &error.message,
+        error.detail.as_ref().map(|d| d.text.as_str()),
+    )
+}
+
+/// A finished job's error message, with its detail ([`with_details`]).
+fn job_error(job: &Value) -> String {
+    with_details(
+        text(&job["error"]["message"]),
+        job["error"]["detail"]["text"].as_str(),
+    )
+}
+
+/// The message of an outcome that isn't `ok`, with its detail ([`with_details`]).
 fn refusal(outcome: &Outcome<ToolOutput>) -> String {
     match outcome {
-        Outcome::Error { error } => error.message.clone(),
+        Outcome::Error { error } => error_text(error),
         Outcome::PendingConfirmation(_) => {
             "The core asked for a confirmation, which lil backup doesn't give.".to_string()
         }
@@ -944,7 +972,7 @@ fn ended(
     label: &str,
     out: &mut dyn Write,
 ) -> Result<Part, Exit> {
-    let error = text(&job["error"]["message"]);
+    let error = job_error(job);
     match job["status"].as_str() {
         Some("succeeded") => {}
         Some("cancelled") => {
@@ -1010,7 +1038,8 @@ fn every_outcome(
                     .as_str()
                     .or_else(|| last_run["code"].as_str())
                     .unwrap_or_default();
-                say(out, &format!("{}: {message}", text(&d["label"])));
+                let line = format!("{}: {message}", text(&d["label"]));
+                say(out, &with_details(&line, last_run["detail"].as_str()));
             }
             return Ok(vec![Part::Failed; covered.len()]);
         }
@@ -1044,7 +1073,7 @@ pub(crate) fn restore_backup(
     };
     let job = follow(core, &job_id, "Restoring", None, interrupted, out, err)?;
     if job["status"] != "succeeded" {
-        say(err, text(&job["error"]["message"]));
+        say(err, &job_error(&job));
         return Ok(EXIT_ERROR_RESULT);
     }
     let result = &job["result"]["structured"];
@@ -1166,7 +1195,8 @@ fn row_ended(
                 .as_str()
                 .or_else(|| row["code"].as_str())
                 .unwrap_or_default();
-            say(out, &format!("{label}: {message}"));
+            let line = format!("{label}: {message}");
+            say(out, &with_details(&line, last_run["detail"].as_str()));
             Ok(Part::Failed)
         }
     }
@@ -1814,6 +1844,54 @@ mod tests {
             err.ends_with("That backup isn't on BLUE any more.\n"),
             "{err}"
         );
+    }
+
+    /// Restic's own text, an error's `detail`, follows its plain line on a "Details: "
+    /// line, for a failed job and for a refusal; with none, there is no such line.
+    #[test] // spec: OPS-076
+    fn an_errors_detail_follows_on_a_details_line() {
+        let mut failed = unfinished(
+            "restore",
+            "failed",
+            "The backup tool stopped with an error. Details below.",
+        );
+        let detail = json!({ "text": "Fatal: it broke", "untrusted": true });
+        failed.end["error"]["detail"] = detail.clone();
+        for e in &mut failed.events {
+            if e["job"]["error"].is_object() {
+                e["job"]["error"]["detail"] = detail.clone();
+            }
+        }
+        let fake = Fake::with(&[], vec![failed]);
+        let (code, _, err) = restore_with(&fake, None);
+        assert_eq!(code, EXIT_ERROR_RESULT);
+        assert!(
+            err.ends_with(
+                "The backup tool stopped with an error. Details below.\nDetails: Fatal: it broke\n"
+            ),
+            "{err}"
+        );
+
+        let fake = Fake::with(&[], Vec::new());
+        let mut refused = ErrorBody::new(
+            &codes::BACKUP_TOOL,
+            "Some backup data on BLUE is damaged.",
+            "t",
+        );
+        refused.detail = Some(lil_protocol::Detail {
+            text: "Fatal: repository contains errors".into(),
+            untrusted: true,
+        });
+        fake.refuse
+            .borrow_mut()
+            .push(("dst_00000001".into(), Outcome::Error { error: refused }));
+        let (_, _, err) = restore_with(&fake, None);
+        assert_eq!(
+            err,
+            "Some backup data on BLUE is damaged.\nDetails: Fatal: repository contains errors\n"
+        );
+        assert_eq!(with_details("A line.", None), "A line.");
+        assert_eq!(with_details("A line.", Some("")), "A line.");
     }
 
     // -----------------------------------------------------------------------------------------

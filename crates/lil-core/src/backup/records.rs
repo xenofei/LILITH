@@ -349,6 +349,10 @@ pub struct LastRun {
     pub code: Option<String>,
     /// The same error's message.
     pub message: Option<String>,
+    /// restic's own text for a `backup.tool` failure, path-free and scrubbed, when it gave any
+    /// (Appendix L "restic's exit codes"): shown collapsed under the message, never in a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     pub failed_step: Option<Step>,
     /// How many files restic couldn't read.
     pub partial_count: u64,
@@ -787,6 +791,7 @@ mod tests {
             outcome: RunOutcome::Partial,
             code: Some("backup.partial".into()),
             message: Some("Partial backup: 1 file could not be read".into()),
+            detail: None,
             failed_step: None,
             partial_count: 1,
             files_unread: vec!["<workspace>/a.txt".into()],
@@ -868,6 +873,7 @@ mod tests {
             outcome: RunOutcome::Ok,
             code: None,
             message: None,
+            detail: None,
             failed_step: None,
             partial_count: 0,
             files_unread: Vec::new(),
@@ -881,7 +887,7 @@ mod tests {
         set_run(db, id, &failed, None).await.unwrap();
         set_size(db, id, 4096).await.unwrap();
         set_check_passed(db, id, 30, 3).await.unwrap();
-        set_check_failed(db, id, "The backup tool failed: a pack is damaged")
+        set_check_failed(db, id, "Some backup data on Blue is damaged.")
             .await
             .unwrap();
         let got = learned(db, id).await.unwrap();
@@ -895,7 +901,7 @@ mod tests {
                 check_ok: Some(30),
                 check_failed: true,
                 check_round: 3,
-                check_message: Some("The backup tool failed: a pack is damaged".into()),
+                check_message: Some("Some backup data on Blue is damaged.".into()),
             }
         );
         // A check that passes clears the failure and its message.

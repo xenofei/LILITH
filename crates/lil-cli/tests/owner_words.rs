@@ -53,9 +53,25 @@
 //!   `core/backup_tools.rs` `every_6c_job_kind_phase_and_error_has_owner_words`; as the Jobs
 //!   panel shows them, `tst_jobs_panel.qml`
 //!   `test_backup_restore_and_integrity_jobs_read_as_words`. The six warning lines of the
-//!   status: `every_warning_status_line_is_appendix_ls`. A live undo whose record stays gets the
-//!   words for a drive whose backups couldn't be read till the retry finishes it:
-//!   `a_live_undo_whose_record_stays_is_finished_by_the_retry`.
+//!   status: `every_warning_status_line_is_appendix_ls`. An undo whose record stays (a live one,
+//!   or a start's) gets "LILITH couldn't finish undoing the add of <label>. …" till the retry
+//!   finishes it: `a_live_undo_whose_record_stays_is_finished_by_the_retry` and
+//!   `an_unseen_add_whose_record_stays_is_never_used`. Marks a start couldn't read refuse an
+//!   add till the next start: `marks_a_start_couldnt_read_refuse_an_add_till_the_next_start`.
+//! - **Every `backup.tool` main line**: one plain line for each way a restic call ends
+//!   (`restic::End`, through `run::end_line`), " Details below." after it when restic said why,
+//!   and LILITH's own lines (no backup saved, no repository named, a folder a restore has no
+//!   place for), read from every `backup.tool` site of 6c's sources: `core/backup_tools.rs`
+//!   `every_backup_tool_line_is_plain_and_appendix_ls`. As runs, checks and `lil doctor` give
+//!   them: `core/backup_run.rs`
+//!   `a_failed_step_after_the_backup_is_a_warning_and_a_failed_check_is_due_again` and
+//!   `a_failed_second_pass_keeps_the_first`; `core/backup_tools.rs`
+//!   `the_doctor_reports_unreadable_backups_a_missing_entry_and_an_imposter` and
+//!   `the_doctor_reports_a_failed_check_after_a_failed_second_pass_too`. restic's own text, the
+//!   error's `detail`, isn't owner words and is out of scope; the "Details" heading over it is
+//!   the panels' (`tst_jobs_panel.qml` `test_a_failed_jobs_detail_is_collapsed_under_its_message`,
+//!   `tst_backups.qml` `test_a_backup_tools_detail_is_collapsed_under_its_line`), and lil's
+//!   "Details: " line is `lil backup`'s (`an_errors_detail_follows_on_a_details_line`).
 //! - **Every `backups` event's owner text**: `backup_changed`'s status `line` and
 //!   `integrity_mismatch`'s `message` ("A sealed file or a database no longer matches its
 //!   record. Restore it from a backup."): `core/backup_tools.rs`

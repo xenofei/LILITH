@@ -712,28 +712,7 @@ impl Env {
     /// longer host name is another spelling a diagnostics bundle replaces (ARCH-121). `None`
     /// when Windows doesn't give one.
     pub fn dns_host_name(&self) -> Option<String> {
-        use windows::Win32::System::SystemInformation::{
-            ComputerNamePhysicalDnsHostname, GetComputerNameExW,
-        };
-        use windows::core::PWSTR;
-        let mut len = 0u32;
-        // SAFETY: a null buffer with length 0 asks for the length needed, written to `len`.
-        let _ = unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, None, &mut len) };
-        if len == 0 {
-            return None;
-        }
-        let mut buf = vec![0u16; len as usize];
-        // SAFETY: `buf` holds `len` UTF-16 units, as `len` says; the call writes at most that.
-        unsafe {
-            GetComputerNameExW(
-                ComputerNamePhysicalDnsHostname,
-                Some(PWSTR(buf.as_mut_ptr())),
-                &mut len,
-            )
-        }
-        .ok()?;
-        buf.truncate(len as usize);
-        Some(String::from_utf16_lossy(&buf)).filter(|n| !n.is_empty())
+        dns_host_name()
     }
 
     /// `<user_profile>`: the user-profile folder (on a test channel `<test root>\profile`),
@@ -775,6 +754,33 @@ fn is_valid_app(app: &str) -> bool {
         && app
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The computer's DNS host name (`GetComputerNameExW(ComputerNamePhysicalDnsHostname)`), on
+/// every channel; `None` when Windows doesn't give one ([`Env::dns_host_name`]).
+pub fn dns_host_name() -> Option<String> {
+    use windows::Win32::System::SystemInformation::{
+        ComputerNamePhysicalDnsHostname, GetComputerNameExW,
+    };
+    use windows::core::PWSTR;
+    let mut len = 0u32;
+    // SAFETY: a null buffer with length 0 asks for the length needed, written to `len`.
+    let _ = unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, None, &mut len) };
+    if len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; len as usize];
+    // SAFETY: `buf` holds `len` UTF-16 units, as `len` says; the call writes at most that.
+    unsafe {
+        GetComputerNameExW(
+            ComputerNamePhysicalDnsHostname,
+            Some(PWSTR(buf.as_mut_ptr())),
+            &mut len,
+        )
+    }
+    .ok()?;
+    buf.truncate(len as usize);
+    Some(String::from_utf16_lossy(&buf)).filter(|n| !n.is_empty())
 }
 
 /// The machine id of append-log names (ARCH-081): `computer_name` lowercased, with every

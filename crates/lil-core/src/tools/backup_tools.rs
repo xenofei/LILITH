@@ -143,7 +143,7 @@ use super::registry::{
 use crate::backup::drive::{self, BACKUPS_FOLDER, Found, MARKER_FILE, Marker, Protected, WhyNot};
 use crate::backup::pin;
 use crate::backup::records::{self, DEFAULT_LABEL, KIND_DRIVE, Record, RunOutcome};
-use crate::backup::restic::{self, Message, RepoAddr, Restic};
+use crate::backup::restic::{self, End, Message, RepoAddr, Restic};
 use crate::backup::run::{self, Cancelled, Phase, RunCtx, RunResult, Setup, TAG_MANUAL};
 use crate::backup::secret::{self, Secret, entry};
 use crate::backup::stage::StageMap;
@@ -568,9 +568,12 @@ enum Left {
     Checking,
     /// Its drive wasn't connected: decided once it is.
     Away,
-    /// Its drive is here, but its backups couldn't be read or a step of its undo failed:
-    /// decided again every [`Setup::left_retry`].
+    /// Its drive is here, but its backups couldn't be read or a step of its undo after its
+    /// record's removal failed: decided again every [`Setup::left_retry`].
     Failed,
+    /// Its undo couldn't remove its record (at a start's pass or a retry, or in a live undo,
+    /// [`Backups::undo_add`]): decided again every [`Setup::left_retry`], in its own words.
+    Unremoved,
     /// Its add's idempotency key, which this core releases at once ([`Release`]), couldn't be
     /// released (its database couldn't be written): it stays as it is, unchecked, till the key
     /// is released, tried again every [`Setup::left_retry`].
@@ -666,6 +669,10 @@ fn still_checking_message(label: &str, left: Left, adding: bool) -> String {
             "LILITH couldn't read the backups on {label}. It tries again every minute, or you can \
              remove {label} in the Backups panel."
         ),
+        Left::Unremoved => format!(
+            "LILITH couldn't finish undoing the add of {label}. It tries again every minute, or \
+             you can remove {label} in the Backups panel."
+        ),
         Left::Held => format!(
             "LILITH is still checking the backup drive {label}. It tries again every minute, or \
              you can remove {label} in the Backups panel."
@@ -695,6 +702,12 @@ pub const RECONNECT_WRONG_PASSWORD: &str =
 pub const RECONNECT_PASSWORD_DIFFERS: &str = "These backups use another password than \
     LILITH's other backups on this PC, and LILITH keeps one password for all of them. Nothing \
     was changed.";
+/// A failure's message inside a `lil doctor` line: its plain line ([`run::plain`]; restic's
+/// text is never in a doctor line), with no full stop, as the line goes on after it.
+fn doctor_words(message: &str) -> String {
+    run::plain(message).trim_end_matches('.').to_string()
+}
+
 /// `lil doctor`'s line for a drive whose password here doesn't open its backups.
 const DOCTOR_WRONG_PASSWORD: &str =
     "the password on this PC doesn't open its backups; run lil backup reconnect";
@@ -1742,10 +1755,13 @@ impl Backups {
             && let Some(first) = results.first()
         {
             let code = first.code.as_deref().unwrap_or(codes::BACKUP_TOOL.code);
-            return Err(JobFailure::Final(ErrorBody::new(
-                spec_of(code),
-                first.message.clone().unwrap_or_default(),
-                trace,
+            return Err(JobFailure::Final(run::with_detail(
+                ErrorBody::new(
+                    spec_of(code),
+                    first.message.clone().unwrap_or_default(),
+                    trace,
+                ),
+                first.detail.clone(),
             )));
         }
         let rows: Vec<RunRow> = results.iter().map(RunRow::from).collect();
@@ -2515,7 +2531,9 @@ impl Backups {
                 (!here).then_some(AddStateReason::DriveAway)
             }
             Some((_, Left::Failed)) => Some(AddStateReason::Unreadable),
-            Some((_, Left::Checking | Left::Held)) | None => None,
+            // Decided (undone), only its record's removal failed: no reason a waiting sheet
+            // could act on.
+            Some((_, Left::Checking | Left::Held | Left::Unremoved)) | None => None,
         };
         Ok(BackupAddStateResult {
             state: AddState::Undoing,
@@ -2560,15 +2578,15 @@ impl Backups {
             if !released {
                 self.keep_key_refused(undo);
             }
-            // Still hidden, and marked: left as a start's failed undo is, so the left drives'
-            // retry ([`Backups::retry_left`]) finishes it with no restart, and till then it gets
-            // the words for a drive whose backups couldn't be read.
+            // Still hidden, and marked: left as a start's undo whose removal failed is, so the
+            // left drives' retry ([`Backups::retry_left`]) finishes it with no restart, and till
+            // then it gets that undo's words.
             let mut left = self
                 .unseen_left
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if !left.iter().any(|(l, _)| l == id) {
-                left.push((id.to_string(), Left::Failed));
+                left.push((id.to_string(), Left::Unremoved));
             }
             return false;
         }
@@ -2849,7 +2867,7 @@ impl Backups {
     /// undo failed or whose add's key couldn't be released is decided again every
     /// [`Setup::left_retry`] ([`Backups::decide_left`]). It runs for as long as the core
     /// serves, so a drive left later (a live undo whose record couldn't be removed,
-    /// [`Backups::undo_add`]) is retried too, a whole [`Setup::left_retry`] after it was left;
+    /// [`Backups::undo_add`]) is retried too, within [`Setup::left_retry`] after it was left;
     /// it ends when `stop` (the core's drain) is cancelled.
     pub async fn retry_left(&self, hub: &WorkspaceHub, stop: &CancellationToken) {
         let mut since = tokio::time::Instant::now();
@@ -2875,9 +2893,15 @@ impl Backups {
     /// pass decides them, one change of the destinations at a time under the same lock, with
     /// their marks read again under it (a remove meanwhile took its drive off the left ones). A
     /// held one is decided once its key is released ([`Backups::release_key`]); one whose key
-    /// is pending is decided without it.
+    /// is pending is decided without it. With no away one, and none due, it reads nothing.
     async fn decide_left(&self, hub: &WorkspaceHub, due: bool) {
         let left = self.left();
+        if !left
+            .iter()
+            .any(|(_, l)| *l == Left::Away || (due && *l != Left::Checking))
+        {
+            return;
+        }
         let volumes = self.volumes().await;
         // Which drives found away are connected now, for their words, read on the blocking
         // pool.
@@ -2911,7 +2935,7 @@ impl Backups {
             Some((_, Left::Away)) => volumes
                 .iter()
                 .any(|v| v.guid.eq_ignore_ascii_case(&mark.volume_guid)),
-            Some((_, Left::Failed | Left::Held)) => due,
+            Some((_, Left::Failed | Left::Unremoved | Left::Held)) => due,
             Some((_, Left::Checking)) | None => false,
         };
         let wanted: Vec<String> = marks
@@ -3030,7 +3054,7 @@ impl Backups {
                         destination = id,
                         "an add whose sheet nobody saw keeps its record till it is checked again"
                     );
-                    return Err(Left::Failed);
+                    return Err(Left::Unremoved);
                 }
                 true
             }
@@ -3347,11 +3371,7 @@ impl Backups {
                     .as_ref()
                     .map_or_else(|| volume_label(&volume), |r| r.label.clone());
                 return Err(restic_error(other, &label, trace_id).unwrap_or_else(|| {
-                    ErrorBody::new(
-                        &codes::BACKUP_TOOL,
-                        run::tool_message("it ended with an exit code it shouldn't have here"),
-                        trace_id,
-                    )
+                    run::tool_error(&restic::Failure::new(End::Other, ""), &label, trace_id)
                 }));
             }
         }
@@ -3569,8 +3589,9 @@ impl Backups {
         let check_failed = || {
             let message = learned
                 .check_message
-                .clone()
-                .or_else(|| learned.last_run.as_ref().and_then(|r| r.message.clone()))
+                .as_deref()
+                .or_else(|| learned.last_run.as_ref().and_then(|r| r.message.as_deref()))
+                .map(doctor_words)
                 .unwrap_or_default();
             (
                 "problem",
@@ -3613,7 +3634,7 @@ impl Backups {
             }
             other => {
                 let message = restic_error(other, &record.label, "")
-                    .map(|e| e.message)
+                    .map(|e| doctor_words(&e.message))
                     .unwrap_or_default();
                 return ("problem", format!("its backups can't be read: {message}"));
             }
@@ -3632,7 +3653,7 @@ impl Backups {
                 "warning",
                 format!(
                     "old backups couldn't be removed: {}",
-                    run.message.clone().unwrap_or_default()
+                    doctor_words(run.message.as_deref().unwrap_or_default())
                 ),
             );
         }
@@ -3893,7 +3914,7 @@ impl Backups {
             self.undo(&root, None, id, existed).await;
             return Err(ErrorBody::new(
                 &codes::BACKUP_TOOL,
-                run::tool_message("it didn't report the new repository's id"),
+                no_repo_id(&plan.label),
                 trace,
             ));
         };
@@ -4387,13 +4408,7 @@ impl Backups {
             .iter()
             .map(|inc| restore_args(&p.backup_id, inc, &p.map, &p.to))
             .collect::<Option<_>>()
-            .ok_or_else(|| {
-                final_error(
-                    &codes::BACKUP_TOOL,
-                    run::tool_message("the backup names a folder this PC can't restore from"),
-                    trace,
-                )
-            })?;
+            .ok_or_else(|| final_error(&codes::BACKUP_TOOL, RESTORE_UNMAPPED, trace))?;
         let ran = {
             let restic = restic.clone();
             let cancel = cancel.clone();
@@ -4420,8 +4435,9 @@ impl Backups {
         tokio::pin!(ran);
         let outcome = loop {
             tokio::select! {
-                ended = &mut ran => break ended.unwrap_or_else(|e| restic::Outcome::Failed {
-                    message: format!("the restore stopped ({e})"),
+                ended = &mut ran => break ended.unwrap_or_else(|e| {
+                    tracing::error!(error = %e, "a restore's restic call stopped unexpectedly");
+                    restic::Outcome::Failed(restic::Failure::new(End::Unexpected, ""))
                 }),
                 Some(percent) = rx.recv() => job.progress(percent.min(100), 100, None),
                 changed = watch.changed(), if !cancel.is_cancelled() => {
@@ -4741,6 +4757,17 @@ fn refusal(why: &WhyNot, trace_id: &str) -> ErrorBody {
     }
 }
 
+/// `backup.destination_add`'s `backup.tool` when restic made the backups on `label` but didn't
+/// say which (Appendix L "restic's exit codes").
+fn no_repo_id(label: &str) -> String {
+    format!("The backup tool didn't say which backups it set up on {label}, so it wasn't added.")
+}
+
+/// A restore's `backup.tool` when the backup names a folder this PC has no place for
+/// (Appendix L "restic's exit codes").
+const RESTORE_UNMAPPED: &str =
+    "That backup holds a folder LILITH can't restore on this PC, so nothing was restored.";
+
 /// The error a restic call's `outcome` is, if it is one (Appendix L "restic's exit codes").
 fn restic_error(outcome: restic::Outcome, label: &str, trace_id: &str) -> Option<ErrorBody> {
     let (spec, message) = match outcome {
@@ -4753,11 +4780,11 @@ fn restic_error(outcome: restic::Outcome, label: &str, trace_id: &str) -> Option
             &codes::BACKUP_WRONG_PASSWORD,
             run::wrong_password_message(label),
         ),
-        restic::Outcome::Failed { message } => (&codes::BACKUP_TOOL, run::tool_message(&message)),
-        restic::Outcome::Cancelled | restic::Outcome::Partial(_) | restic::Outcome::Locked => (
-            &codes::BACKUP_TOOL,
-            run::tool_message("it ended with an exit code it shouldn't have here"),
-        ),
+        // A cancel nothing here asked for, exit code 3 where nothing is partial, or a lock
+        // where nothing unlocks: each a failure (`restic::Failure::of`).
+        other => {
+            return restic::Failure::of(other).map(|f| run::tool_error(&f, label, trace_id));
+        }
     };
     Some(ErrorBody::new(spec, message, trace_id))
 }

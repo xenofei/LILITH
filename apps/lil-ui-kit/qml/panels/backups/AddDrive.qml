@@ -48,8 +48,12 @@ Column {
     readonly property string addingText: !adding ? ""
                                          : awaitedConfirmation !== "" ? "Waiting for your answer in Confirmations."
                                          : "Adding " + addingName + "\u2026"
-    // The last add's refusal, in the core's words.
+    // The last add's refusal, in the core's words, and the error it came from (its `detail`
+    // shows under it, collapsed).
     property string problem: ""
+    property var problemError: null
+    readonly property alias problemDetails: problemDetails
+    readonly property alias readDetails: readDetails
 
     readonly property var candidates: answer && answer.candidates ? answer.candidates : []
     readonly property alias candidateRepeater: candidateRepeater
@@ -113,6 +117,7 @@ Column {
             },
             error: e => {
                 root.addEnded()
+                root.problemError = e || null
                 root.problem = Words.shown(root.core, e && e.message ? e.message : "The core didn't answer.", 400)
             }
         })
@@ -194,6 +199,13 @@ Column {
         wrapMode: Text.Wrap
         Accessible.role: Accessible.StaticText
         Accessible.name: text
+    }
+
+    ErrorDetails {
+        id: readDetails
+        width: parent.width
+        core: root.core
+        detail: root.readError && root.readError.detail ? root.readError.detail.text : ""
     }
 
     Repeater {
@@ -306,6 +318,14 @@ Column {
         wrapMode: Text.Wrap
         Accessible.role: Accessible.StaticText
         Accessible.name: text
+    }
+
+    ErrorDetails {
+        id: problemDetails
+        width: parent.width
+        core: root.core
+        detail: root.problem !== "" && root.problemError && root.problemError.detail
+                ? root.problemError.detail.text : ""
     }
 
     Flow {

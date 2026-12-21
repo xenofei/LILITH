@@ -22,7 +22,9 @@
 //   same, which "Nothing changed" would have got wrong, CP-16), failed with its message
 //   and its fix (`retry_job`: the Retry button, labelled by the fix, with the cost and time chip
 //   from the job's own estimate; `show_job`: "Show the job", which selects it; any other: its
-//   label, which does nothing), or cancelled, with Retry.
+//   label, which does nothing), and under them its error's `detail` (a tool's own text, restic's
+//   say: Appendix L "restic's exit codes") in a "Details" section, collapsed till opened; or
+//   cancelled, with Retry.
 // - A batch with more than one live job is cancelled from its header (BatchHeader, the owner's
 //   choice): its rows have no batch cancel of their own. A batch of one has no header and none.
 // - **Energy** (HW-03c, APP-131): an ended row shows its job's whole-system energy once the panel
@@ -55,6 +57,10 @@ Rectangle {
     readonly property bool outcomeUnknown: running && substatus === "interrupted_unknown"
     readonly property var error: model.error || null
     readonly property var fixAction: error && error.fix && error.fix.ui_action ? error.fix.ui_action : null
+    // A failed job's error `detail`, as shown: "" for none.
+    readonly property string detailText: status === "failed" && error && error.detail && error.detail.text
+                                         ? panel.shown(error.detail.text, panel.detailChars) : ""
+    readonly property alias details: details
     // A job a restart holds: the queue read lists it with no place.
     readonly property bool restartHeld: queued && (model.pause_reasons || []).indexOf("restart") >= 0
                                         && (model.place === undefined || model.place === null)
@@ -334,6 +340,23 @@ Rectangle {
             color: root.status === "failed" ? Theme.danger : Theme.textMuted
             font.pixelSize: Theme.fontSize
             wrapMode: Text.Wrap
+        }
+
+        // The error's detail, collapsed under its message till opened.
+        LSection {
+            id: details
+            visible: root.detailText !== ""
+            width: parent.width
+            title: "Details"
+            expanded: false
+            Text {
+                width: details.width
+                textFormat: Text.PlainText
+                text: root.detailText
+                color: Theme.textMuted
+                font.pixelSize: Theme.fontSize
+                wrapMode: Text.Wrap
+            }
         }
 
         // The progress bar, while it runs with measurable progress.
