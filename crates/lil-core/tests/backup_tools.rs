@@ -511,17 +511,27 @@ impl Fx {
     /// A `ui:test` app that shares `backups.v1`, as the Backups panel's app does, so it can
     /// acknowledge a recovery sheet (`backup/sheet_shown`).
     fn app(&self) -> TestApp {
+        self.app_in(&self.ws)
+    }
+
+    /// The app, in the workspace `ws`.
+    fn app_in(&self, ws: &Path) -> TestApp {
         TestApp::start_with_capabilities(
             &self.env,
-            Some(&self.ws),
+            Some(ws),
             &["backups", "confirmations"],
             &backup_app_capabilities(),
         )
     }
 
     fn cli(&self) -> RawPipe {
+        self.cli_in(&self.ws)
+    }
+
+    /// A `cli` session in the workspace `ws`.
+    fn cli_in(&self, ws: &Path) -> RawPipe {
         let mut pipe = RawPipe::connect(&self.env);
-        let hello = pipe.hello(json!({"workspace": self.env.workspace_id(&self.ws)}));
+        let hello = pipe.hello(json!({"workspace": self.env.workspace_id(ws)}));
         assert_eq!(hello["result"]["caller_kind"], "cli", "{hello}");
         pipe
     }
@@ -2908,6 +2918,133 @@ fn a_retry_and_a_remove_never_decide_one_drive_at_once() {
     fx.stop();
 }
 
+/// C-R120: the words for a drive found away are said only while it is away now. Connected
+/// again, before a retry has decided the add (none comes within the test), an add, a run and
+/// a list are told it is being checked, never to connect it; away again, to connect it.
+#[test] // spec: OPS-050
+fn a_connected_drive_is_never_told_to_be_connected() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    fx.drive.mounted.store(false, Ordering::SeqCst);
+    fx.away_poll = Some(Duration::from_secs(3600));
+    fx.start();
+    let mut app = fx.app();
+    wait_until("the pass finds the drive away", || {
+        add_state_read(&mut app, &id).1.is_some()
+    });
+    let words = |app: &mut TestApp| {
+        let run = app.tool("backup.run", json!({"destination": id}), Some(&next_key()));
+        let list = app.tool("backup.list", json!({"destination": id}), None);
+        (
+            add_refused(app, GUID2),
+            checking_words(&run),
+            checking_words(&list),
+        )
+    };
+    let away = (
+        AWAY_BLUE.to_string(),
+        AWAY_BLUE_USE.to_string(),
+        AWAY_BLUE_USE.to_string(),
+    );
+    assert_eq!(words(&mut app), away);
+    fx.drive.mounted.store(true, Ordering::SeqCst);
+    let checking = (
+        CHECKING_BLUE.to_string(),
+        CHECKING_BLUE.to_string(),
+        CHECKING_BLUE.to_string(),
+    );
+    assert_eq!(words(&mut app), checking);
+    fx.drive.mounted.store(false, Ordering::SeqCst);
+    assert_eq!(words(&mut app), away);
+    drop(app);
+    fx.stop();
+}
+
+/// C-R120: the add was made in `w2`, then the default; at the next start `w` is the default,
+/// so `w2` isn't open here. A retry's release of the add's held key in `w2` (its locks taken,
+/// held at `workspace.forget_key_locked`) keeps an open of `w2` out till it is done: `w2` made
+/// the default meanwhile (outside the core) and opened by a session's call, that call waits,
+/// then gets `w2` read-write, its `state.db` working (a write and its replay), and this core
+/// holds its locks.
+#[test] // spec: OPS-050
+fn a_workspace_opened_during_a_key_release_is_served_read_write() {
+    let mut fx = Fx::new();
+    let other = fx.env.make_workspace("w2");
+    fx.env.register_workspace(&other, true);
+    let (id, _) = leave_unseen_in(&mut fx, &other);
+    fx.env.register_workspace(&fx.ws, true);
+    let fails = Arc::new(AtomicBool::new(true));
+    let (hold, entered) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    {
+        let fails = fails.clone();
+        fx.fp.on(
+            "backup.key_release",
+            Box::new(move || {
+                if fails.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test fails the release"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+        let (hold, entered) = (hold.clone(), entered.clone());
+        fx.fp.on(
+            "workspace.forget_key_locked",
+            Box::new(move || {
+                entered.store(true, Ordering::SeqCst);
+                tokio::task::block_in_place(|| {
+                    while hold.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                });
+                Ok(())
+            }),
+        );
+    }
+    fx.left_retry = Some(Duration::from_millis(300));
+    fx.start();
+    assert_eq!(unseen_released(&fx.env), [(id.clone(), false)]);
+    fails.store(false, Ordering::SeqCst);
+    wait_until("a retry holds the workspace's locks", || {
+        entered.load(Ordering::SeqCst)
+    });
+    fx.env.register_workspace(&other, true);
+    let done = Arc::new(AtomicBool::new(false));
+    let opener = {
+        let done = done.clone();
+        let mut cli = fx.cli_in(&other);
+        std::thread::spawn(move || {
+            let wrote = cli.tool("test.write", json!({"label": "after"}), Some("k-after"));
+            done.store(true, Ordering::SeqCst);
+            let again = cli.tool("test.write", json!({"label": "after"}), Some("k-after"));
+            (wrote, again)
+        })
+    };
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(
+        !done.load(Ordering::SeqCst),
+        "the open waits for the release"
+    );
+    hold.store(false, Ordering::SeqCst);
+    let (wrote, again) = opener.join().unwrap();
+    assert_eq!(wrote["status"], "ok", "served read-write: {wrote}");
+    assert_eq!(again, wrote, "replayed from its state.db");
+    assert!(
+        lil_core::workspace::take_core_locks(&other, &lil_platform::fs::SystemProbe)
+            .unwrap()
+            .is_none(),
+        "this core holds the workspace's locks"
+    );
+    wait_unmarked(&fx.env);
+    let mut app = fx.app_in(&other);
+    assert_eq!(add_state_read(&mut app, &id), ("undone".to_string(), None));
+    drop(app);
+    fx.stop();
+}
+
 /// `backup/add_state` reads which drives are hidden before the records: a left add the
 /// start's pass undoes between the two reads (run at `backup.before_add_state_records`) reads
 /// `undone`, never `stood`.
@@ -3626,6 +3763,12 @@ fn unseen_marks(env: &TestEnv) -> Vec<String> {
 /// record, its entry and its folder stay, hidden, and so does its mark once the core is
 /// stopped. The destination's id and the add's key.
 fn leave_unseen(fx: &mut Fx) -> (String, String) {
+    let ws = fx.ws.clone();
+    leave_unseen_in(fx, &ws)
+}
+
+/// [`leave_unseen`], with the add made in the workspace `ws`.
+fn leave_unseen_in(fx: &mut Fx, ws: &Path) -> (String, String) {
     let skipped = Arc::new(AtomicBool::new(false));
     {
         let skipped = skipped.clone();
@@ -3639,8 +3782,8 @@ fn leave_unseen(fx: &mut Fx) -> (String, String) {
     }
     let release = fx.env.root().join("release-init");
     fx.drive.script(&[held_init(&release)]);
-    let mut app = fx.app();
-    let mut gone = fx.cli();
+    let mut app = fx.app_in(ws);
+    let mut gone = fx.cli_in(ws);
     let args = json!({"kind": "drive", "volume_guid": GUID});
     let key = next_key();
     approve_from(&mut app, &mut gone, &args, &key);
@@ -3739,8 +3882,8 @@ const CHECKING_BLUE: &str = "LILITH is checking the backup drive BLUE. Try again
 const AWAY_BLUE: &str = "LILITH is still checking the backup drive BLUE. Connect it before adding \
                          another drive, or remove BLUE in the Backups panel.";
 /// The words for a drive whose add's key a start couldn't release.
-const HELD_BLUE: &str = "LILITH is still checking the backup drive BLUE. Start LILITH again, or \
-                         remove BLUE in the Backups panel.";
+const HELD_BLUE: &str = "LILITH is still checking the backup drive BLUE. It tries again every \
+                         minute, or you can remove BLUE in the Backups panel.";
 /// The words for a drive away, to a run or a list.
 const AWAY_BLUE_USE: &str = "LILITH is still checking the backup drive BLUE. Connect it, or \
                              remove BLUE in the Backups panel.";

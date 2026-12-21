@@ -98,7 +98,9 @@
 //!   the retries leave them: `core/backup_tools.rs`
 //!   `a_left_add_is_decided_once_its_drive_is_back_with_no_restart`,
 //!   `a_left_add_whose_undo_failed_is_decided_again_by_the_retry` and
-//!   `a_left_add_whose_key_was_held_is_decided_once_the_key_is_released`, through `add_refused`.
+//!   `a_left_add_whose_key_was_held_is_decided_once_the_key_is_released`, through `add_refused`;
+//!   a drive connected again before its retry, to an add, a run and a list:
+//!   `a_connected_drive_is_never_told_to_be_connected`.
 //! - **`backup/add_state`'s refusals** (an id that isn't one, a session without `backups.v1`):
 //!   `core/backup_tools.rs` `add_state_of_an_id_never_added_is_undone`.
 //! - **The refusals while an add waits for its sheet** (`backup.busy`): an add of another drive

@@ -978,18 +978,82 @@ impl WorkspaceHub {
         Arc::new(index)
     }
 
+    /// Forgets the idempotency row `scope_key`/`key` in the workspace `ws`, before the core
+    /// serves or while it serves. Open here read-write: through its open `state.db`; open here
+    /// read-only: `Ok(false)`, nothing done. Not open here: through its `state.db` alone
+    /// ([`WorkspaceHub::forget_key_unopened`]), with the workspace's once-cell held for the
+    /// whole of it, so an [`WorkspaceHub::open`] of it meanwhile waits till the release is done
+    /// (its locks let go of and its `state.db` closed) and then opens it as usual. A cell this
+    /// call made and nobody else took is dropped again; no cell or database it didn't make is
+    /// closed. `Ok(false)` too while the workspace is being let go of ([`WorkspaceHub::close`])
+    /// or the hub has closed.
+    ///
+    /// # Errors
+    /// As [`WorkspaceHub::forget_key_unopened`]'s, and an open `state.db` that can't forget
+    /// the row.
+    pub async fn forget_key(
+        &self,
+        ws: &WorkspaceRef,
+        scope_key: &str,
+        key: &str,
+    ) -> Result<bool, String> {
+        let (cell, made) = {
+            let mut opens = lock(&self.opens);
+            if opens.closed || opens.closing.contains_key(&ws.id) {
+                return Ok(false);
+            }
+            let made = !opens.cells.contains_key(&ws.id);
+            (opens.cells.entry(ws.id.clone()).or_default().clone(), made)
+        };
+        let mut unopened = None;
+        let slot = &mut unopened;
+        let open = cell
+            .get_or_try_init(|| async move {
+                *slot = Some(self.forget_key_unopened(ws, scope_key, key).await);
+                // The cell stays empty: an open waiting on it opens the workspace anew.
+                Err(())
+            })
+            .await;
+        let forgot = match open {
+            Ok(open) if open.access == Access::ReadWrite => open
+                .state
+                .idem_forget(scope_key, key)
+                .await
+                .map(|()| true)
+                .map_err(|e| e.to_string()),
+            Ok(_) => Ok(false),
+            Err(()) => unopened.unwrap_or(Ok(false)),
+        };
+        if made {
+            let mut opens = lock(&self.opens);
+            // Only the cell this call made, still empty, and held by nothing but the map and
+            // this call (an open takes its clone under this lock).
+            if opens
+                .cells
+                .get(&ws.id)
+                .is_some_and(|c| Arc::ptr_eq(c, &cell) && c.get().is_none())
+                && Arc::strong_count(&cell) == 2
+            {
+                opens.cells.remove(&ws.id);
+            }
+        }
+        forgot
+    }
+
     /// Forgets the idempotency row `scope_key`/`key` in the workspace `ws`, which this hub
-    /// hasn't opened (the default too, before the core serves), through its `state.db` alone:
-    /// its locks taken as an open takes them (D4,
+    /// hasn't opened, through its `state.db` alone: its locks taken as an open takes them (D4,
     /// [`take_core_locks`]), the database opened read-write, the row forgotten, then the
     /// database closed and the locks released. Nothing else of the workspace is opened (no
     /// recovery, index or watcher). `Ok(false)`: a lock is held elsewhere (another core, or
-    /// this hub serving it), and nothing was done.
+    /// this hub serving it), and nothing was done. Only through [`WorkspaceHub::forget_key`],
+    /// which keeps an open of the workspace out meanwhile. The fail point
+    /// `workspace.forget_key_locked` comes once the locks are taken (a test runs code there;
+    /// an error changes nothing).
     ///
     /// # Errors
     /// What went wrong, as text: a lock file or the database that can't be opened, or the
     /// row that can't be forgotten.
-    pub async fn forget_key_unopened(
+    async fn forget_key_unopened(
         &self,
         ws: &WorkspaceRef,
         scope_key: &str,
@@ -1005,6 +1069,7 @@ impl WorkspaceHub {
         let Some(locks) = taken else {
             return Ok(false);
         };
+        let _ = self.failpoints.hit("workspace.forget_key_locked");
         let forgot = match self.states.for_workspace(ws, Access::ReadWrite).await {
             Ok(db) => db
                 .idem_forget(scope_key, key)
