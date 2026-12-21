@@ -242,7 +242,7 @@ TestCase {
     // What `integrity.status` answers; `over` replaces its fields.
     function integrity(over) {
         return Object.assign({last_full: null, cursor_percent: 0, skipped: 0, skipped_manifests: 0, findings: [],
-                              findings_total: 0}, over || {})
+                              findings_total: 0, databases: []}, over || {})
     }
 
     // The visible texts under `item`.
@@ -1327,6 +1327,45 @@ TestCase {
             load(panel.core, {"integrity.status": ok(integrity({skipped_manifests: manifests}))})
             tryVerify(() => shows(panel.status, line), 5000, texts(panel.status).join(" | "))
         }
+    }
+
+    // The line names the oldest of the databases' last whole checks; a database not checked whole
+    // for 14 days gets a quiet note with "Check now", which starts `integrity.run`; none otherwise.
+    function test_an_overdue_database_gets_a_note_and_check_now() { // spec: OPS-109
+        const fresh = [{role: "workspace state", last_checked: "2026-12-18T12:00:00Z", overdue: false},
+                       {role: "suite state", last_checked: "2026-12-10T12:00:00Z", overdue: false}]
+        answered = {}
+        let panel = makePanel(makeCore())
+        load(panel.core, {"integrity.status": ok(integrity({cursor_percent: 100, last_full: "2026-12-19T12:00:00Z",
+                                                            databases: fresh}))})
+        tryCompare(integrityLine(panel), "text",
+                   "Integrity: everything matches its record (checked 19 December 2026; "
+                   + "databases fully checked 10 December 2026)", 5000)
+        verify(!shows(panel.status, "hasn't been fully checked"), texts(panel.status).join(" | "))
+        verify(!button(panel.status, "Check now"), "no button while nothing is overdue")
+
+        answered = {}
+        panel = makePanel(makeCore())
+        const overdue = [{role: "workspace state", last_checked: "2026-12-18T12:00:00Z", overdue: false},
+                         {role: "suite state", last_checked: null, overdue: true}]
+        load(panel.core, {"integrity.status": ok(integrity({cursor_percent: 30, databases: overdue}))})
+        tryCompare(integrityLine(panel), "text",
+                   "Integrity: checking, 30% of this round done (databases fully checked 18 December 2026)", 5000)
+        tryVerify(() => shows(panel.status, "The suite's state database hasn't been fully checked for 14 days; "
+                                            + "LILITH checks it when the PC is quiet."), 5000,
+                  texts(panel.status).join(" | "))
+        verify(!shows(panel.status, "This workspace's state database hasn't"))
+        const check = button(panel.status, "Check now")
+        verify(check, "Check now")
+        check.click()
+        const call = nextCall(panel.core, isTool("integrity.run"))
+        compare(call.args, {})
+        verify(!button(panel.status, "Check now").enabled, "one at a time")
+        answered[call.id] = true
+        verify(panel.core.respond(call.id, ok({job: {job_id: "j_0000000000000001", status: "queued"}})))
+        tryVerify(() => button(panel.status, "Check now").enabled, 5000)
+        // The status is read again.
+        answer(panel.core, isTool("integrity.status"), ok(integrity({cursor_percent: 30, databases: overdue})))
     }
 
     // Each finding in words with "Restore from backup", which opens Restore with its file, or the

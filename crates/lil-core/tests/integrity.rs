@@ -18,7 +18,7 @@ use lil_core::backup::Shared;
 use lil_core::backup::integrity::{IDLE_AFTER, Timing};
 use lil_core::identity::{MCP_EXE, TrustedDirs};
 use lil_core::store::FailPoints;
-use lil_core::tools::integrity_tools::{CHECKING, WAITING};
+use lil_core::tools::integrity_tools::{CHECKING, STOPPED_FOR_BACKUP, WAITING};
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
 use lil_platform::process::{ProcessInfo, ProcessInspector, SystemInspector};
 use lil_testkit::files::write_file;
@@ -381,7 +381,8 @@ fn an_idle_step_yields_to_a_call() {
 }
 
 /// While a backup holds the backup lock, no idle step runs, however long the core is idle, and
-/// `integrity.run`'s job waits; once the lock is free the job checks everything.
+/// `integrity.run`'s job gives way at once, saying so; once the lock is free the idle pass
+/// checks everything.
 #[test] // spec: OPS-109
 fn nothing_runs_during_a_backup() {
     let fx = Fx::new();
@@ -391,13 +392,25 @@ fn nothing_runs_during_a_backup() {
     // The one window in which nothing may happen: 40 of the core's looks.
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(fx.passes(), 0, "a step ran during a backup");
+    // The job gives way at once: a backup that holds the lock waits for the cpu lane.
     let id = run(&mut pipe, json!({}), "ir-1");
-    std::thread::sleep(Duration::from_millis(400));
-    assert_eq!(fx.passes(), 0, "the job ran during a backup");
-    drop(guard);
     let job = wait_job(&mut pipe, &id);
     assert_eq!(job["status"], "succeeded", "{job}");
+    let result = &job["result"]["structured"];
+    assert_eq!(result["cycle_done"], false, "{job}");
+    assert_eq!(result["line"], STOPPED_FOR_BACKUP, "{job}");
+    assert_eq!(fx.passes(), 0, "the job read during a backup");
+    // Once the lock is free, the idle pass checks everything.
+    drop(guard);
+    // The core sees the lock free (its looks are 10 ms apart) before the idle time passes; a
+    // call would hold the pass off again, so none is made until it has read everything.
+    std::thread::sleep(Duration::from_millis(200));
+    fx.clock.advance(IDLE_AFTER);
+    wait_until("the idle pass reads every file", || fx.passes() >= SEALED);
+    std::thread::sleep(Duration::from_millis(500));
     assert_eq!(fx.passes(), SEALED);
+    let status = pipe.tool_ok("integrity.status", json!({}), None);
+    assert_eq!(status["cursor_percent"], 100, "{status}");
 }
 
 /// A finding's path goes to `cli` (and `ui:*`) callers only: an agent's `integrity.status` has

@@ -2600,12 +2600,17 @@ impl Shared {
     /// `JobCtx::set_phase` (Appendix G "Phase"): a new phase is added to the job's subtasks;
     /// the one before it keeps only its name.
     pub(crate) fn set_phase(self: &Arc<Self>, id: &JobId, phase: &str) {
+        self.set_phase_where(id, phase, |_| true);
+    }
+
+    /// [`Shared::set_phase`] while `when` holds for the job, judged under the queue's lock.
+    fn set_phase_where(self: &Arc<Self>, id: &JobId, phase: &str, when: impl Fn(&Active) -> bool) {
         let scope = {
             let mut q = self.queue();
             let Some(a) = q.jobs.get_mut(id.as_str()) else {
                 return;
             };
-            if a.report.phase.as_deref() == Some(phase) {
+            if !when(a) || a.report.phase.as_deref() == Some(phase) {
                 return;
             }
             if let Some(before) = a.report.subtasks.last_mut() {
@@ -4113,10 +4118,12 @@ impl Jobs {
         self.shared.changed.subscribe()
     }
 
-    /// Sets the phase of job `id`, queued or running, as [`super::JobCtx::set_phase`] does: a
-    /// handler's note on a job that hasn't started (the integrity pass's waiting run).
-    pub(crate) fn set_phase(&self, id: &JobId, phase: &str) {
-        self.shared.set_phase(id, phase);
+    /// Sets the phase of job `id` as [`super::JobCtx::set_phase`] does, only while it is still
+    /// queued (not yet dispatched), so it can't overwrite the phase its run sets: a handler's
+    /// note on a job that hasn't started (the integrity pass's waiting run).
+    pub(crate) fn set_phase_if_queued(&self, id: &JobId, phase: &str) {
+        self.shared
+            .set_phase_where(id, phase, |a| !a.running && !a.completing);
     }
 
     /// Whether a job of `lane` is `running` now (ARCH-127): an attempt of it is under way and

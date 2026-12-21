@@ -14,7 +14,9 @@
 // The integrity line and its list (Appendix L "Words", the integrity pass) are read each time the
 // panel is shown and again on each `integrity_mismatch` on `backups`. "Restore from backup" asks the
 // panel to open Restore with the file filled in (`openRestore`), or the whole workspace for a
-// database.
+// database. The line also names the oldest of the databases' last whole checks; a database not
+// checked whole for 14 days (`overdue`) gets a quiet note with "Check now", which starts
+// `integrity.run` (a job, which doesn't yield to calls, so it finishes the check).
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -68,23 +70,67 @@ LCard {
 
     readonly property var integrity: integrityRead.result
 
+    readonly property var databases: integrity && integrity.databases ? integrity.databases : []
+
+    // The oldest of the databases' last whole checks, "" for none.
+    readonly property string oldestDatabaseCheck: {
+        let oldest = ""
+        for (const d of databases) {
+            if (d.last_checked && (oldest === "" || new Date(d.last_checked) < new Date(oldest)))
+                oldest = d.last_checked
+        }
+        return oldest
+    }
+
+    readonly property var overdueDatabases: databases.filter(d => d.overdue)
+
+    // `integrity.run`, started by "Check now", is out.
+    property var checkCall: null
+    property string checkProblem: ""
+
+    function day(iso) {
+        const date = new Date(iso)
+        return isNaN(date.getTime()) ? Words.shown(core, iso, 40) : Qt.formatDate(date, "d MMMM yyyy")
+    }
+
+    function databaseName(d) {
+        return d.role === "suite state" ? "The suite's state database" : "This workspace's state database"
+    }
+
+    function checkNow() {
+        if (checkCall)
+            return
+        checkProblem = ""
+        checkCall = CoreCall.call(core, "integrity.run", {}, {
+            owner: root,
+            ok: () => {
+                root.checkCall = null
+                root.integrityRead.request()
+            },
+            error: e => {
+                root.checkCall = null
+                root.checkProblem = e && e.message ? Words.shown(core, e.message, 400) : "The core didn't answer."
+            }
+        })
+    }
+
     readonly property string integrityText: {
         const s = integrity
         if (!s)
             return !integrityRead.error ? ""
                    : integrityRead.error.message ? Words.shown(core, integrityRead.error.message, 400)
                    : "The core didn't answer."
+        const databases = oldestDatabaseCheck ? "databases fully checked " + day(oldestDatabaseCheck) : ""
+        const withDatabases = line => databases ? line + " (" + databases + ")" : line
         if (s.findings_total > 0)
-            return s.findings_total === 1 ? "Integrity: 1 mismatch found"
-                                          : "Integrity: " + s.findings_total + " mismatches found"
-        if (s.last_full) {
-            const date = new Date(s.last_full)
-            const day = isNaN(date.getTime()) ? Words.shown(core, s.last_full, 40) : Qt.formatDate(date, "d MMMM yyyy")
-            return "Integrity: everything matches its record (checked " + day + ")"
-        }
+            return withDatabases(s.findings_total === 1 ? "Integrity: 1 mismatch found"
+                                                        : "Integrity: " + s.findings_total + " mismatches found")
+        if (s.last_full)
+            return "Integrity: everything matches its record (checked " + day(s.last_full)
+                   + (databases ? "; " + databases : "") + ")"
         if (s.cursor_percent > 0)
-            return "Integrity: checking, " + s.cursor_percent + "% of this round done"
-        return "Integrity: not checked yet"
+            return withDatabases("Integrity: checking, " + s.cursor_percent + "% of this round done")
+        return withDatabases("Integrity: not checked yet")
     }
 
     readonly property bool integrityWarns: integrity ? integrity.findings_total > 0 : !!integrityRead.error
@@ -213,6 +259,31 @@ LCard {
             objectName: "integrityMore"
             visible: text !== ""
             text: root.moreText
+        }
+        Repeater {
+            objectName: "overdueDatabases"
+            model: root.overdueDatabases
+            delegate: Column {
+                id: overdue
+                required property var modelData
+                width: parent ? parent.width : 0
+                spacing: Theme.spacing / 2
+                LineText {
+                    text: root.databaseName(overdue.modelData)
+                          + " hasn't been fully checked for 14 days; LILITH checks it when the PC is quiet."
+                }
+                LButton {
+                    text: "Check now"
+                    enabled: !root.checkCall
+                    onClicked: root.checkNow()
+                }
+            }
+        }
+        LineText {
+            objectName: "checkProblem"
+            visible: text !== ""
+            tone: "warning"
+            text: root.checkProblem
         }
         LineText { text: root.keepAwakeText }
         LineText { text: root.startText }

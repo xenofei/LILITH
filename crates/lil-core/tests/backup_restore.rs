@@ -21,6 +21,8 @@ use lil_core::backup::drive::Location;
 use lil_core::backup::run::{Facts, Setup};
 use lil_core::backup::secret::{MemoryStore, Secret, SecretEnv};
 use lil_core::identity::{MCP_EXE, TrustedDirs};
+use lil_core::store::FailPoints;
+use lil_core::tools::integrity_tools::STOPPED_FOR_BACKUP;
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
 use lil_platform::fs::SyncProvider;
 use lil_platform::process::{ProcessInfo, ProcessInspector, SystemInspector};
@@ -151,6 +153,8 @@ struct Fx {
     knobs: Knobs,
     shared: Shared,
     setup: Setup,
+    /// The core's fail points, for a test's own hooks.
+    fp: Arc<FailPoints>,
     script: PathBuf,
     log: PathBuf,
     ws: PathBuf,
@@ -212,6 +216,7 @@ impl Fx {
             knobs,
             shared,
             setup,
+            fp: FailPoints::none(),
             script: PathBuf::new(),
             log: PathBuf::new(),
             ws,
@@ -226,6 +231,7 @@ impl Fx {
         let base = CoreConfig::for_env(self.env.env.clone()).expect("core config");
         self.core = Some(start_in_thread(CoreConfig {
             backup: self.shared.clone(),
+            failpoints: self.fp.clone(),
             ids: Arc::new(SeqIds::new()),
             test_parent_pid: None,
             inspector: Arc::new(McpHere {
@@ -1093,6 +1099,92 @@ fn a_restore_and_a_backup_exclude_each_other_in_their_own_words() {
         run["structured"]["job"]["job_id"].as_str().unwrap(),
         60,
     );
+}
+
+/// An integrity check never keeps a backup or a restore waiting (OPS-109): they take the backup
+/// lock first and then queue their job on the cpu lane the check's job holds, so the check gives
+/// way, whether held mid-hash or as a database's check starts, and ends with its place saved and
+/// "Stopped for a backup…"; the backup or restore then runs and both finish.
+#[test] // spec: OPS-109, OPS-075
+fn an_integrity_check_gives_way_to_a_backup_and_a_restore() {
+    let fx = Fx::stand_in();
+    let hold: Arc<Mutex<Option<&'static str>>> = Arc::default();
+    let held: Arc<Mutex<Option<&'static str>>> = Arc::default();
+    for point in ["integrity.mid_hash", "integrity.mid_check"] {
+        let (hold, held) = (hold.clone(), held.clone());
+        fx.fp.on(
+            point,
+            Box::new(move || {
+                if *hold.lock().unwrap() == Some(point) {
+                    *held.lock().unwrap() = Some(point);
+                    Err(std::io::Error::other("the test holds the step"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    let summary =
+        json!({"message_type": "summary", "snapshot_id": SNAP, "data_added": 1}).to_string();
+    let root = in_backup(&fx.ws);
+    let mut rows = vec![
+        row(&["backup"], &[summary]),
+        row(&["forget"], &[]),
+        row(&["prune"], &[]),
+        row(&["check"], &[]),
+    ];
+    rows.extend(backup_rows(
+        &fx,
+        &map_of(&fx, json!([])),
+        &[format!("{root}/notes.md")],
+    ));
+    rows.push(row(&["restore"], &[]));
+    fx.script(&rows);
+    let mut app = fx.app();
+    let dst = add_drive(&mut app);
+    let mut cli = fx.cli_in(&fx.ws);
+    let job_of = |out: &Value| {
+        assert_eq!(out["status"], "ok", "{out}");
+        out["structured"]["job"]["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    for (n, (point, other)) in [
+        ("integrity.mid_hash", "backup"),
+        ("integrity.mid_check", "backup"),
+        ("integrity.mid_hash", "restore"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *hold.lock().unwrap() = Some(point);
+        let check = job_of(&cli.tool("integrity.run", json!({"full": true}), Some(&next_key())));
+        let until = std::time::Instant::now() + DEADLINE;
+        while *held.lock().unwrap() != Some(point) {
+            assert!(std::time::Instant::now() < until, "never held at {point}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let other_job = if other == "backup" {
+            job_of(&cli.tool("backup.run", json!({}), Some(&next_key())))
+        } else {
+            start_restore(
+                &mut cli,
+                &dst,
+                json!({"kind": "file", "path": "notes.md"}),
+                &fx.env.root().join(format!("restored-{n}")),
+            )
+        };
+        *hold.lock().unwrap() = None;
+        *held.lock().unwrap() = None;
+        let checked = wait_job(&mut cli, &check, 60);
+        assert_eq!(checked["status"], "succeeded", "{point}: {checked}");
+        let result = &checked["result"]["structured"];
+        assert_eq!(result["cycle_done"], false, "{point}: {checked}");
+        assert_eq!(result["line"], STOPPED_FOR_BACKUP, "{point}: {checked}");
+        let ended = wait_job(&mut cli, &other_job, 60);
+        assert_eq!(ended["status"], "succeeded", "{point}, {other}: {ended}");
+    }
 }
 
 /// A restore whose job is still queued when LILITH stops is never held for after the restart:

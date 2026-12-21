@@ -83,6 +83,9 @@ pub const IDLE_AFTER: Duration = Duration::from_secs(5 * 60);
 /// How long after a cycle ended the next one starts (OPS-109).
 pub const CYCLE_EVERY: Duration = Duration::from_secs(30 * 24 * 3600);
 
+/// How long a database may go without a whole check before Diagnostics says so.
+pub const DB_OVERDUE: Duration = Duration::from_secs(14 * 24 * 3600);
+
 /// How often the core looks whether a step may run.
 pub const POLL: Duration = Duration::from_secs(1);
 
@@ -112,6 +115,8 @@ pub struct Timing {
     pub cycle_every: Duration,
     /// How often the core looks whether a step may run.
     pub poll: Duration,
+    /// How long a database may go without a whole check before it is overdue.
+    pub db_overdue: Duration,
 }
 
 impl Default for Timing {
@@ -122,6 +127,7 @@ impl Default for Timing {
             step_files: STEP_FILES,
             cycle_every: CYCLE_EVERY,
             poll: POLL,
+            db_overdue: DB_OVERDUE,
         }
     }
 }
@@ -183,14 +189,29 @@ pub struct Status {
     /// The online-only files skipped: by the last cycle that ended, or by the one under way
     /// while none has ended.
     pub skipped: u64,
-    /// The online-only manifests skipped, whose files weren't checked: counted as `skipped`.
+    /// The online-only manifests skipped, whose files weren't checked, counted apart from
+    /// `skipped` and by the same rule.
     pub skipped_manifests: u64,
     /// At most [`FINDINGS_LISTED`], oldest first.
     pub findings: Vec<Finding>,
     /// Every finding of the scopes.
     pub findings_total: u64,
+    /// The scopes' databases, each with when it was last checked whole.
+    pub databases: Vec<DatabaseCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub findings_cut: Option<bool>,
+}
+
+/// A database of `integrity.status` (Appendix L): named by its role, never by a path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DatabaseCheck {
+    /// `suite state` or `workspace state`.
+    pub role: String,
+    /// When its `quick_check` last ran to its end, RFC 3339 in UTC; `null` before the first.
+    pub last_checked: Option<String>,
+    /// It hasn't been checked whole for [`Timing::db_overdue`] (since the pass first knew it,
+    /// when it never was).
+    pub overdue: bool,
 }
 
 /// A scope's cycle, as the suite `state.db` keeps it (module docs).
@@ -288,6 +309,7 @@ pub struct Partial {
     file_id: Option<[u8; 16]>,
     size: u64,
     last_write: i64,
+    change_time: Option<i64>,
     /// The bytes hashed so far.
     offset: u64,
     hasher: Sha256,
@@ -309,9 +331,41 @@ impl std::fmt::Debug for Partial {
 impl Partial {
     /// Whether `id` is still the file this was read from.
     fn same_file(&self, id: &FileIdentity) -> bool {
-        self.file_id == id.file_id && self.size == id.size && self.last_write == id.last_write
+        self.file_id == id.file_id
+            && self.size == id.size
+            && self.last_write == id.last_write
+            && self.change_time == id.change_time
+    }
+
+    /// The `hash_state` blob: [`STATE_TAG`], the change time (a byte saying whether there is
+    /// one, then 8 bytes little-endian) and the SHA-256 state.
+    fn state_blob(&self) -> Vec<u8> {
+        let mut blob = STATE_TAG.to_vec();
+        blob.push(u8::from(self.change_time.is_some()));
+        blob.extend_from_slice(&self.change_time.unwrap_or(0).to_le_bytes());
+        blob.extend_from_slice(self.hasher.serialize().as_slice());
+        blob
+    }
+
+    /// The change time and the SHA-256 state of a `hash_state` blob; none when its tag isn't
+    /// [`STATE_TAG`] (another format, or another sha2) or it doesn't read.
+    fn from_blob(blob: &[u8]) -> Option<(Option<i64>, Sha256)> {
+        let rest = blob.strip_prefix(STATE_TAG)?;
+        let (&has, rest) = rest.split_first()?;
+        let (time, state) = rest.split_at_checked(8)?;
+        let time = i64::from_le_bytes(time.try_into().ok()?);
+        let state = SerializedState::<Sha256>::try_from(state).ok()?;
+        Some((
+            (has != 0).then_some(time),
+            Sha256::deserialize(&state).ok()?,
+        ))
     }
 }
+
+/// The format tag of a saved hash state: this format, and the sha2 whose state it holds (a test
+/// checks it against `Cargo.lock`). A state saved under another tag is dropped, and its file is
+/// read from its start.
+const STATE_TAG: &[u8] = b"lil-integrity-v1 sha2-0.11.1:";
 
 /// What a step's walk learned about one path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -344,7 +398,7 @@ struct Walked {
     databases_done: u32,
     /// The files whose check ended.
     files: u64,
-    /// The files looked at, for [`Timing::step_files`].
+    /// The files and the unlisted manifests looked at, for [`Timing::step_files`].
     visited: u64,
     bytes: u64,
     skipped: u64,
@@ -488,9 +542,10 @@ impl Pass {
             cycle_done: walked.done,
             stopped: walked.stopped,
         };
+        let databases: Vec<String> = target.databases.iter().map(|d| d.path.clone()).collect();
         let found = self
             .db
-            .call(move |conn| save(conn, &scope, &cycle, &walked, now))
+            .call(move |conn| save(conn, &scope, &cycle, &walked, &databases, now))
             .await?;
         tracing::debug!(
             files = report.checked_files,
@@ -515,8 +570,11 @@ impl Pass {
         scope: &str,
         scopes: &[String],
         paths: bool,
+        overdue_after: Duration,
     ) -> Result<Status, StateError> {
         let (scope, scopes) = (scope.to_string(), scopes.to_vec());
+        let now = self.now_secs();
+        let overdue_after = i64::try_from(overdue_after.as_secs()).unwrap_or(i64::MAX);
         self.db
             .call(move |conn| {
                 let cycle = read_cycle(conn, &scope)?;
@@ -548,6 +606,30 @@ impl Pass {
                     })
                     .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
                     .map_err(|e| sql(&e))?;
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT path, since_utc, checked_utc FROM integrity_databases
+                         WHERE scope IN ({marks}) ORDER BY path DESC, scope"
+                    ))
+                    .map_err(|e| sql(&e))?;
+                let databases = stmt
+                    .query_map(rusqlite::params_from_iter(scopes.iter()), |r| {
+                        let path: String = r.get(0)?;
+                        let since: i64 = r.get(1)?;
+                        let checked: Option<i64> = r.get(2)?;
+                        Ok(DatabaseCheck {
+                            role: if path == SUITE_DB_PATH {
+                                "suite state"
+                            } else {
+                                "workspace state"
+                            }
+                            .to_string(),
+                            last_checked: checked.map(lil_schema::time::rfc3339),
+                            overdue: now.saturating_sub(checked.unwrap_or(since)) >= overdue_after,
+                        })
+                    })
+                    .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+                    .map_err(|e| sql(&e))?;
                 let total = u64::try_from(total).unwrap_or(0);
                 let under_way = cycle.running && cycle.last_full.is_none();
                 Ok(Status {
@@ -566,6 +648,7 @@ impl Pass {
                     findings_cut: (total > findings.len() as u64).then_some(true),
                     findings,
                     findings_total: total,
+                    databases,
                 })
             })
             .await
@@ -638,14 +721,15 @@ fn read_partial(conn: &rusqlite::Connection, scope: &str) -> Result<Option<Parti
                 Some(bytes) => Some(<[u8; 16]>::try_from(bytes.as_slice()).ok()?),
                 None => None,
             };
-            let state = SerializedState::<Sha256>::try_from(state.as_slice()).ok()?;
+            let (change_time, hasher) = Partial::from_blob(&state)?;
             Some(Partial {
                 path,
                 file_id,
                 size: count(size),
                 last_write,
+                change_time,
                 offset: count(offset),
-                hasher: Sha256::deserialize(&state).ok()?,
+                hasher,
                 zeros: zeros != 0,
                 head,
             })
@@ -661,12 +745,13 @@ fn save(
     scope: &str,
     from: &Cycle,
     walked: &Walked,
+    databases: &[String],
     now: i64,
 ) -> Result<Vec<Kind>, StateError> {
     let tx = conn.transaction().map_err(|e| sql(&e))?;
     let mut found = Vec::new();
     // The paths that have a finding: only those are dropped or kept.
-    let have: HashSet<String> = {
+    let mut have: HashSet<String> = {
         let mut stmt = tx
             .prepare_cached("SELECT path FROM integrity_findings WHERE scope = ?1")
             .map_err(|e| sql(&e))?;
@@ -692,7 +777,7 @@ fn save(
         let mut make = tx
             .prepare_cached(
                 "INSERT INTO integrity_findings (scope, path, kind, ref, found_utc, cycle)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
             )
             .map_err(|e| sql(&e))?;
         for look in &walked.looks {
@@ -702,6 +787,7 @@ fn save(
                     drop_one
                         .execute(params![scope, look.path])
                         .map_err(|e| sql(&e))?;
+                    have.remove(&look.path);
                 }
                 Seen::Kept if had => {
                     keep.execute(params![scope, look.path, from.cycle])
@@ -720,16 +806,21 @@ fn save(
                         .map_err(|e| sql(&e))?;
                 }
                 Seen::Mismatch(kind) => {
-                    make.execute(params![
-                        scope,
-                        look.path,
-                        kind.as_str(),
-                        look.r#ref,
-                        now,
-                        from.cycle
-                    ])
-                    .map_err(|e| sql(&e))?;
-                    found.push(*kind);
+                    // A second look at the path in this step finds the finding made.
+                    have.insert(look.path.clone());
+                    let made = make
+                        .execute(params![
+                            scope,
+                            look.path,
+                            kind.as_str(),
+                            look.r#ref,
+                            now,
+                            from.cycle
+                        ])
+                        .map_err(|e| sql(&e))?;
+                    if made == 1 {
+                        found.push(*kind);
+                    }
                 }
             }
         }
@@ -743,6 +834,30 @@ fn save(
             keep_under
                 .execute(params![scope, folder, from.cycle])
                 .map_err(|e| sql(&e))?;
+        }
+        // Each database the pass knows, and when its check last ran to its end.
+        let mut known = tx
+            .prepare_cached(
+                "INSERT INTO integrity_databases (scope, path, since_utc) VALUES (?1, ?2, ?3)
+                 ON CONFLICT DO NOTHING",
+            )
+            .map_err(|e| sql(&e))?;
+        for path in databases {
+            known
+                .execute(params![scope, path, now])
+                .map_err(|e| sql(&e))?;
+        }
+        let mut checked = tx
+            .prepare_cached(
+                "UPDATE integrity_databases SET checked_utc = ?3 WHERE scope = ?1 AND path = ?2",
+            )
+            .map_err(|e| sql(&e))?;
+        for look in &walked.looks {
+            if databases.contains(&look.path) && look.seen != Seen::Kept {
+                checked
+                    .execute(params![scope, look.path, now])
+                    .map_err(|e| sql(&e))?;
+            }
         }
     }
     match &walked.partial {
@@ -760,7 +875,7 @@ fn save(
                     signed(p.size),
                     p.last_write,
                     signed(p.offset),
-                    p.hasher.serialize().as_slice(),
+                    p.state_blob(),
                     i64::from(p.zeros),
                     p.head,
                 ],
@@ -863,6 +978,9 @@ fn walk(
                 _ => None,
             };
             w.percent = share(i);
+            if w.visited >= timing.step_files || w.bytes >= budget {
+                return w;
+            }
             if stop() {
                 w.stopped = true;
                 return w;
@@ -873,12 +991,14 @@ fn walk(
             let hashes = match sealed_files(probe, &files.root, manifest) {
                 Listed::Files(hashes) => hashes,
                 Listed::Online => {
+                    w.visited += 1;
                     w.skipped_manifests += 1;
                     w.kept_under.push(folder.to_string());
                     w.cursor = Some((manifest.clone(), String::new()));
                     continue;
                 }
                 Listed::Unread => {
+                    w.visited += 1;
                     w.kept_under.push(folder.to_string());
                     w.cursor = Some((manifest.clone(), String::new()));
                     continue;
@@ -911,7 +1031,7 @@ fn walk(
                         stopped,
                     } => {
                         w.bytes += bytes;
-                        w.partial = partial;
+                        w.partial = partial.map(|p| *p);
                         w.stopped = stopped;
                         return w;
                     }
@@ -953,7 +1073,7 @@ fn walk(
             w.stopped = true;
             return w;
         }
-        let seen = match quick_check(&db.file, stop) {
+        let seen = match quick_check(&db.file, fp, stop) {
             DbCheck::Stopped => {
                 w.stopped = true;
                 return w;
@@ -1043,7 +1163,7 @@ enum Checked {
     /// The step's bytes ran out (`stopped` false) or `stop` said so (`stopped` true) partway:
     /// `bytes` read, and the file's state to go on from, if any was read.
     Paused {
-        partial: Option<Partial>,
+        partial: Option<Box<Partial>>,
         bytes: u64,
         stopped: bool,
     },
@@ -1094,6 +1214,7 @@ fn check_file(
             file_id: id.file_id,
             size: id.size,
             last_write: id.last_write,
+            change_time: id.change_time,
             offset: 0,
             hasher: Sha256::new(),
             zeros: true,
@@ -1103,7 +1224,7 @@ fn check_file(
     let mut buf = vec![0u8; BLOCK];
     let mut bytes = 0u64;
     let paused = |p: Partial, bytes: u64, stopped: bool| Checked::Paused {
-        partial: (p.offset > 0).then_some(p),
+        partial: (p.offset > 0).then(|| Box::new(p)),
         bytes,
         stopped,
     };
@@ -1138,7 +1259,7 @@ fn check_file(
         p.offset += n as u64;
         bytes += n as u64;
         if first {
-            hold(fp);
+            hold(fp, "integrity.mid_hash");
         }
     }
     let got = if p.offset < crate::store::write::LFS_POINTER_MAX as u64 {
@@ -1157,11 +1278,12 @@ fn check_file(
     Checked::Read { bytes, seen }
 }
 
-/// A test may hold a step here, after a file's first block: it waits while `integrity.mid_hash`
-/// errs, for at most [`HOLD_AT_MOST`].
-fn hold(fp: &FailPoints) {
+/// A test may hold a step here: after a file's first block (`integrity.mid_hash`), or as a
+/// database's check starts (`integrity.mid_check`). It waits while the fail point `name` errs,
+/// for at most [`HOLD_AT_MOST`].
+fn hold(fp: &FailPoints, name: &str) {
     let until = std::time::Instant::now() + HOLD_AT_MOST;
-    while fp.hit("integrity.mid_hash").is_err() && std::time::Instant::now() < until {
+    while fp.hit(name).is_err() && std::time::Instant::now() < until {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -1184,7 +1306,7 @@ enum DbCheck {
 
 /// `PRAGMA quick_check` on `file` through a read-only connection of its own, interrupted once
 /// `stop` says so.
-fn quick_check(file: &Path, stop: &(dyn Fn() -> bool + Send + Sync)) -> DbCheck {
+fn quick_check(file: &Path, fp: &FailPoints, stop: &(dyn Fn() -> bool + Send + Sync)) -> DbCheck {
     use rusqlite::OpenFlags;
     if !file.is_file() {
         return DbCheck::Unread;
@@ -1203,6 +1325,7 @@ fn quick_check(file: &Path, stop: &(dyn Fn() -> bool + Send + Sync)) -> DbCheck 
         Err(e) if corrupt(&e) => return DbCheck::Failed,
         Err(_) => return DbCheck::Unread,
     };
+    hold(fp, "integrity.mid_check");
     let interrupt = conn.get_interrupt_handle();
     let finished = std::sync::atomic::AtomicBool::new(false);
     let stopped = std::sync::atomic::AtomicBool::new(false);
@@ -1575,7 +1698,7 @@ mod tests {
             [Kind::Changed, Kind::Damaged, Kind::Database, Kind::Missing]
         );
         let status = pass
-            .status(&t.scope, std::slice::from_ref(&t.scope), true)
+            .status(&t.scope, std::slice::from_ref(&t.scope), true, DB_OVERDUE)
             .await
             .unwrap();
         let mut found: Vec<(Option<String>, Kind, Option<String>)> = status
@@ -1613,7 +1736,7 @@ mod tests {
         let second = run_cycle(&pass, &t, Start::Begin).await;
         assert!(second.cycle_done && second.found.is_empty(), "{second:?}");
         let again = pass
-            .status(&t.scope, std::slice::from_ref(&t.scope), false)
+            .status(&t.scope, std::slice::from_ref(&t.scope), false, DB_OVERDUE)
             .await
             .unwrap();
         assert_eq!(again.findings_total, 4);
@@ -1650,7 +1773,7 @@ mod tests {
         gone.databases.truncate(1);
         run_cycle(&pass, &gone, Start::Begin).await;
         let left = pass
-            .status(&t.scope, std::slice::from_ref(&t.scope), true)
+            .status(&t.scope, std::slice::from_ref(&t.scope), true, DB_OVERDUE)
             .await
             .unwrap();
         assert_eq!(
@@ -1711,7 +1834,7 @@ mod tests {
         let states = crate::state::StateRegistry::open(&env.env, Arc::new(|_: &str| {})).unwrap();
         let pass = Pass::new(states.suite_db(), second.clone(), fp, clock.clone());
         let status = pass
-            .status(&t.scope, std::slice::from_ref(&t.scope), true)
+            .status(&t.scope, std::slice::from_ref(&t.scope), true, DB_OVERDUE)
             .await
             .unwrap();
         assert_eq!((status.cursor_percent, status.last_full), (50, None));
@@ -1775,7 +1898,7 @@ mod tests {
         assert_eq!((r.skipped, r.found.len()), (1, 0), "{r:?}");
         assert!(!probe.opened.lock().unwrap().contains(&cloud));
         let status = pass
-            .status(&t.scope, std::slice::from_ref(&t.scope), true)
+            .status(&t.scope, std::slice::from_ref(&t.scope), true, DB_OVERDUE)
             .await
             .unwrap();
         assert_eq!(
@@ -1794,7 +1917,7 @@ mod tests {
         assert_eq!((r.skipped, r.checked_files), (0, 0), "{r:?}");
         assert!(probe.opened.lock().unwrap().is_empty());
         let status = pass
-            .status(&t.scope, std::slice::from_ref(&t.scope), true)
+            .status(&t.scope, std::slice::from_ref(&t.scope), true, DB_OVERDUE)
             .await
             .unwrap();
         assert_eq!(
@@ -1961,7 +2084,7 @@ mod tests {
             assert!(r.cycle_done && r.found.is_empty(), "{r:?}");
             assert_eq!(r.checked_files, 0, "{r:?}");
             let status = pass
-                .status(&t.scope, std::slice::from_ref(&t.scope), true)
+                .status(&t.scope, std::slice::from_ref(&t.scope), true, DB_OVERDUE)
                 .await
                 .unwrap();
             assert_eq!(status.findings_total, 1, "{}", unreadable.display());
@@ -1972,7 +2095,8 @@ mod tests {
         fx.states.close();
     }
 
-    /// An online-only manifest is counted once in its cycle, however the steps fall around it.
+    /// An online-only manifest is counted once in its cycle, however the steps fall around it,
+    /// and counts toward a step's files.
     #[tokio::test] // spec: OPS-109
     async fn an_online_only_manifest_is_counted_once_a_cycle() {
         let fx = fx();
@@ -2001,12 +2125,175 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(each, [(1, 1), (1, 0)]);
+        assert_eq!(each, [(1, 0), (0, 1), (1, 0)]);
         let status = pass
-            .status(&t.scope, std::slice::from_ref(&t.scope), true)
+            .status(&t.scope, std::slice::from_ref(&t.scope), true, DB_OVERDUE)
             .await
             .unwrap();
         assert_eq!(status.skipped_manifests, 1, "{status:?}");
+        fx.states.close();
+    }
+
+    /// The saved hash state carries the sha2 that wrote it: the tag names the sha2 `lil-core`
+    /// builds with, so a new sha2 can't read an old state as its own.
+    #[test]
+    fn the_hash_state_tag_names_this_sha2() {
+        let lock =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"))
+                .unwrap();
+        let core = lock
+            .split("[[package]]")
+            .find(|p| p.contains("name = \"lil-core\""))
+            .unwrap();
+        let named = core
+            .lines()
+            .map(|l| l.trim().trim_matches(|c| c == '"' || c == ','))
+            .find(|l| *l == "sha2" || l.starts_with("sha2 "))
+            .unwrap();
+        let version = match named.strip_prefix("sha2 ") {
+            Some(v) => v.to_string(),
+            None => lock
+                .split("[[package]]")
+                .find(|p| p.contains("name = \"sha2\""))
+                .and_then(|p| p.lines().find_map(|l| l.strip_prefix("version = ")))
+                .unwrap()
+                .trim_matches('"')
+                .to_string(),
+        };
+        let tag = String::from_utf8(STATE_TAG.to_vec()).unwrap();
+        assert!(
+            tag.ends_with(&format!(" sha2-{version}:")),
+            "{tag} vs {version}"
+        );
+    }
+
+    /// A saved hash state under another tag isn't used: the file is read from its start, and
+    /// its verdict is right.
+    #[tokio::test] // spec: OPS-109
+    async fn a_hash_state_of_another_format_reads_the_file_again() {
+        let fx = fx();
+        let file = pattern(2 * BLOCK, 4);
+        let ws = workspace(&[("a", "v1.0.0/f.bin", &file)]);
+        let t = target(&ws, Vec::new());
+        let pass = fx.pass(Arc::new(SystemProbe));
+        let r = pass
+            .step(&t, Start::Begin, bytes(BLOCK as u64), never())
+            .await
+            .unwrap();
+        assert_eq!(r.checked_bytes, BLOCK as u64, "{r:?}");
+        let scope = t.scope.clone();
+        fx.states
+            .suite_db()
+            .call(move |conn| {
+                let state: Vec<u8> = conn
+                    .query_row(
+                        "SELECT hash_state FROM integrity_partial WHERE scope = ?1",
+                        params![scope],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| sql(&e))?;
+                let other = [
+                    b"lil-integrity-v0 sha2-0.0.0:".as_slice(),
+                    &state[STATE_TAG.len()..],
+                ]
+                .concat();
+                conn.execute(
+                    "UPDATE integrity_partial SET hash_state = ?2 WHERE scope = ?1",
+                    params![scope, other],
+                )
+                .map_err(|e| sql(&e))
+            })
+            .await
+            .unwrap();
+        let r = pass
+            .step(&t, Start::Continue, Timing::default(), never())
+            .await
+            .unwrap();
+        assert!(r.cycle_done, "{r:?}");
+        assert_eq!(r.checked_bytes, file.len() as u64, "read from its start");
+        assert_eq!(r.found, [], "it matches");
+        fx.states.close();
+    }
+
+    /// Two looks at one path in one step make one finding, and the step saves.
+    #[tokio::test] // spec: OPS-109
+    async fn two_looks_at_one_path_in_a_step_make_one_finding() {
+        let fx = fx();
+        let ws = workspace(&[("a", "v1.0.0/1.png", b"1")]);
+        let db = ws.root.parent().unwrap().join("broken.db");
+        broken_db(&db);
+        let twice = || Database {
+            path: WORKSPACE_DB_PATH.into(),
+            file: db.clone(),
+        };
+        let t = target(&ws, vec![twice(), twice()]);
+        let pass = fx.pass(Arc::new(SystemProbe));
+        let r = run_cycle(&pass, &t, Start::Begin).await;
+        assert!(r.cycle_done, "{r:?}");
+        assert_eq!(r.found, [Kind::Database]);
+        fx.states.close();
+    }
+
+    /// The status gives each database's last whole check, by its role; a database not checked
+    /// whole for the overdue age is overdue, one never checked counting from when the pass
+    /// first knew it, and a check that is stopped partway doesn't count.
+    #[tokio::test] // spec: OPS-109
+    async fn each_database_says_when_it_was_last_checked_whole() {
+        let fx = fx();
+        let ws = workspace(&[("a", "v1.0.0/1.png", b"1")]);
+        let good = ws.root.parent().unwrap().join("good.db");
+        rusqlite::Connection::open(&good)
+            .unwrap()
+            .execute_batch("CREATE TABLE t (a);")
+            .unwrap();
+        let t = target(
+            &ws,
+            vec![Database {
+                path: SUITE_DB_PATH.into(),
+                file: good,
+            }],
+        );
+        let pass = fx.pass(Arc::new(SystemProbe));
+        let age = Duration::from_secs(3600);
+        let status = || async {
+            pass.status(&t.scope, std::slice::from_ref(&t.scope), false, age)
+                .await
+                .unwrap()
+                .databases
+        };
+        // Stopped before its database: known, never checked, not overdue yet.
+        let asked = Arc::new(AtomicUsize::new(0));
+        let stop: Stop = {
+            let asked = asked.clone();
+            Arc::new(move || asked.fetch_add(1, Ordering::SeqCst) >= 4)
+        };
+        let r = pass
+            .step(&t, Start::Begin, Timing::default(), stop)
+            .await
+            .unwrap();
+        assert!(r.stopped && !r.cycle_done, "{r:?}");
+        let before = status().await;
+        assert_eq!(
+            before,
+            [DatabaseCheck {
+                role: "suite state".into(),
+                last_checked: None,
+                overdue: false,
+            }]
+        );
+        fx.clock.advance(age);
+        assert!(status().await[0].overdue, "never checked for the whole age");
+        let checked_at = lil_schema::time::rfc3339(pass.now_secs());
+        let r = pass
+            .step(&t, Start::Continue, Timing::default(), never())
+            .await
+            .unwrap();
+        assert!(r.cycle_done, "{r:?}");
+        let after = status().await;
+        assert_eq!(after[0].last_checked.as_deref(), Some(checked_at.as_str()));
+        assert!(!after[0].overdue);
+        fx.clock.advance(age);
+        assert!(status().await[0].overdue, "the age passed since its check");
         fx.states.close();
     }
 
@@ -2064,7 +2351,7 @@ mod tests {
         let pass = fx.pass(Arc::new(SystemProbe));
         assert_eq!(run_cycle(&pass, &t, Start::Begin).await.found.len(), 105);
         let status = pass
-            .status(&t.scope, std::slice::from_ref(&t.scope), true)
+            .status(&t.scope, std::slice::from_ref(&t.scope), true, DB_OVERDUE)
             .await
             .unwrap();
         assert_eq!(status.findings.len(), 100);
@@ -2073,14 +2360,14 @@ mod tests {
         let shown = serde_json::to_value(&status).unwrap();
         assert_eq!(shown["findings_cut"], true);
         let fewer = pass
-            .status("other", &["other".to_string()], true)
+            .status("other", &["other".to_string()], true, DB_OVERDUE)
             .await
             .unwrap();
         assert_eq!(
             serde_json::to_value(&fewer).unwrap(),
             json!({"last_full": null, "cursor_percent": 0, "skipped": 0, "skipped_manifests": 0,
                    "findings": [],
-                   "findings_total": 0})
+                   "findings_total": 0, "databases": []})
         );
         fx.states.close();
     }
