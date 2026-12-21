@@ -100,13 +100,6 @@ engine.claude_code.not_signed_in, quota.plan_limit
 
 [[allow]]
 check = "background-warning"
-file = "crates/lil-core/src/diagnostics/bundle.rs"
-count = 4
-plan = "plan DF Task 26"
-reason = "plan DF Task 26: 4"
-
-[[allow]]
-check = "background-warning"
 file = "crates/lil-core/src/docs/holds.rs"
 count = 3
 plan = "plan 5a"

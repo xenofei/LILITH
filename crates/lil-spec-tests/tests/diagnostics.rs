@@ -18,7 +18,7 @@ const SECRET: &str = "spec-canary-secret-5c1d";
 const LABEL: &str = "Spec Canary Label 7e2a";
 const EMAIL: &str = "spec.canary@example.com";
 
-/// The entries Appendix G allows in a bundle.
+/// The entries Appendix G and Appendix M allow in a bundle (`job_full.json` only in the full form).
 fn allowed_entry(name: &str) -> bool {
     let name = name.replace('\\', "/");
     [
@@ -29,6 +29,9 @@ fn allowed_entry(name: &str) -> bool {
         "hardware.json",
         "engines.json",
         "job.json",
+        "job_full.json",
+        "health.json",
+        "finding.json",
     ]
     .contains(&name.as_str())
         || (name.starts_with("logs/") && !name[5..].contains('/'))
