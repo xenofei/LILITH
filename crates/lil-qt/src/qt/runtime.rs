@@ -2913,7 +2913,7 @@ mod tests {
         });
     }
 
-    /// PDF-R22, T25-long-check: a diagnostics check is a long call, by `diagnostics.check_run`
+    /// PDF-R22: a diagnostics check is a long call, by `diagnostics.check_run`
     /// or by `diagnostics.fix` with `run_check_again`, keyed by the call's `fix` argument: with
     /// its probes answered it never shows "Not answering". Any other fix keeps the oldest call's
     /// age: no probe goes, and past the limit the core isn't answering.

@@ -124,7 +124,7 @@
 //!   that fails once its asset is found, in the tool or in its Record stage
 //!   (`RecordSlot::on_failed`), publishes `{kind: "restore_failed", version, error: {code}}`
 //!   there instead (`version`: the version asked for; the code only, no paths or names), so an
-//!   app that lost the call's answer learns it (T30-restore-failed). Unlike a plain
+//!   app that lost the call's answer learns it. Unlike a plain
 //!   sign-off, a restore leaves the asset's other open runs exactly as they are, neither
 //!   rejected nor pinned (`OtherRuns::Leave`, in the dry run and the sign-off alike); a run
 //!   left open signs off later by the usual rule. An unknown version is `asset.unknown`. A
@@ -2370,7 +2370,7 @@ fn restored(
     )
 }
 
-/// `{kind: "restore_failed", version, error: {code}}` on the asset's topic (T30-restore-failed):
+/// `{kind: "restore_failed", version, error: {code}}` on the asset's topic:
 /// a restore of `version` (the version asked for) that started on a known asset and failed,
 /// whether in the tool or in its Record stage. No paths and no names: the code only.
 fn restore_failed(events: &crate::events::EventBus, topic: &str, version: &str, code: &str) {
@@ -2393,7 +2393,7 @@ async fn restore_version(
     };
     let a = asset_of(ctx, args.project.clone(), &args.asset_id).await?;
     // From here every failure is told on the asset's topic, the Record stage's too: an app
-    // that lost the call's answer reads it there (T30-restore-failed).
+    // that lost the call's answer reads it there.
     let topic = a.topic();
     let asked = args.version.clone();
     match restore_asset(ctx, services, a, from, args).await {

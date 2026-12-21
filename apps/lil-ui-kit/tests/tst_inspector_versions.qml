@@ -1335,7 +1335,7 @@ TestCase {
                            candidate_runs: base.candidate_runs.concat([run]), approved_version: "1.2.0", version: "1.2.0"})
     }
 
-    // PDF-R23 (T30-late-readback): a stopped restore whose connection was lost says it may or may
+    // PDF-R23: a stopped restore whose connection was lost says it may or may
     // not be restored, and where to look; once the core is ready again the asset is read once and
     // the line says what came of it. A restarted core ended the restore: it landed, or it didn't.
     function test_a_lost_restore_is_read_back_once_the_core_is_back() { // spec: CORE-177, APP-034
@@ -1403,7 +1403,7 @@ TestCase {
         compare(line(panel).text, "Version 1.0.0 is restored as version 1.2.0. It is the approved version.")
         compare(core.subscriberCount(topic), 1)
 
-        // Failed on the same core (T30-restore-failed): its `restore_failed` event settles it at
+        // Failed on the same core: its `restore_failed` event settles it at
         // once, in plain words for its code; another version's says nothing of this one.
         core = makeCore()
         panel = lostRestore(core).panel
@@ -1422,7 +1422,7 @@ TestCase {
         answerGets(core, dockResult(), () => true, "the panel's own read")
     }
 
-    // T30-late-readback: the connection lost while the restore dialog still waits. The dialog
+    // The connection lost while the restore dialog still waits. The dialog
     // closes, the line says it may or may not be restored, and the read-back replaces it.
     function test_a_restore_that_loses_its_connection_with_its_dialog_open_is_read_back() { // spec: CORE-177, APP-034
         const core = makeCore()

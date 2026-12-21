@@ -855,7 +855,7 @@ TestCase {
         verify(!sources.restoreSlowLine.visible)
     }
 
-    // PDF-R23 (T30-late-readback): a restore whose connection was lost may have gone through, so
+    // PDF-R23: a restore whose connection was lost may have gone through, so
     // it isn't said to have failed: the line says it may or may not be back. A list a save
     // replaced says where to look, until that source is shown or the line's entry changes. A
     // deleted list is read back by its id: listed, it is back; not listed once the core restarted,

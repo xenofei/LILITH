@@ -4327,7 +4327,7 @@ async fn first_of(
     (None, kinds)
 }
 
-/// T30-restore-failed: a restore that fails once its asset is found says so on the asset's
+/// A restore that fails once its asset is found says so on the asset's
 /// topic, with the version asked for and the error's code only, so an app that lost the call's
 /// answer learns it. One that succeeds publishes none.
 #[tokio::test] // spec: CORE-177
@@ -4354,7 +4354,7 @@ async fn a_failed_restore_publishes_restore_failed() {
 }
 
 /// A restore whose Record stage fails publishes no `restored`, and `restore_failed` with the
-/// Record stage's code (T30-restore-failed).
+/// Record stage's code.
 #[tokio::test] // spec: CORE-177
 async fn a_restore_whose_record_fails_publishes_no_restored() {
     let fp = lil_core::store::FailPoints::none();
