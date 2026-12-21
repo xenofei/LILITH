@@ -72,9 +72,13 @@
 //! kept from runs, lists and restores before anything is served (shown only as `checking`, and
 //! removable), and undone unless its repository holds a backup already or another destination
 //! names it ([`Backups::hide_unseen`], [`Backups::undo_unseen`]). Its add's key is released
-//! before anything is served, so no retry is answered with its stored `ok`; one that can't be
-//! released yet leaves the drive as it is and refuses that retry ([`ToolMeta::replay`]). A
-//! remove of a destination with a mark flags the mark first, so a later start only clears it.
+//! before anything is served that could replay it, so no retry is answered with its stored
+//! `ok`: a key in the suite `state.db` at the start, a workspace's by that workspace's own
+//! read-write open, before the workspace serves ([`WorkspaceHub::open`]); till then it is
+//! pending in the mark, and the drive is decided without it. The core never touches the
+//! `state.db` of a workspace it doesn't have open. A key that can't be released yet leaves the
+//! drive as it is and refuses that retry ([`ToolMeta::replay`]). A remove of a destination
+//! with a mark flags the mark first, so a later start only clears it.
 //! That answer not in the pipe within 30 seconds of being ready (lines queued before it
 //! included) counts as not written, and is never written: the router's deadline
 //! (`CoreConfig::deliver_within`). A client that never reads is caught only once the pipe's
@@ -151,7 +155,7 @@ use crate::jobs::{
     Priority, cancelled_error,
 };
 use crate::state::{StateError, StateRegistry, WorkspaceRef};
-use crate::store::{FailPoints, fsops};
+use crate::store::{Access, FailPoints, fsops};
 use crate::workspace::WorkspaceHub;
 
 /// The module every backup tool declares.
@@ -563,10 +567,23 @@ enum Left {
     /// Its drive is here, but its backups couldn't be read or a step of its undo failed:
     /// decided again every [`Setup::left_retry`].
     Failed,
-    /// Its add's idempotency key couldn't be released at this start (its workspace's locks are
-    /// held elsewhere, or its database couldn't be written): it stays as it is, unchecked, till
-    /// the key is released, tried again every [`Setup::left_retry`].
+    /// Its add's idempotency key, which this core releases at once ([`Release`]), couldn't be
+    /// released (its database couldn't be written): it stays as it is, unchecked, till the key
+    /// is released, tried again every [`Setup::left_retry`].
     Held,
+}
+
+/// What [`Backups::release_key`] did with an add's idempotency key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Release {
+    /// Released (or, its workspace no longer registered, left to expire).
+    Done,
+    /// Its workspace isn't open read-write here: the key stays pending in the add's mark, and
+    /// that workspace's next read-write open releases it before it serves anything
+    /// ([`WorkspaceHub::open`]). The drive is decided without it.
+    Pending,
+    /// The release failed: the drive is held ([`Left::Held`]).
+    Failed,
 }
 
 impl fmt::Debug for Backups {
@@ -2497,8 +2514,8 @@ impl Backups {
     }
 
     /// An undone add whose key couldn't be released: a retry with the key is refused till a
-    /// later start releases it ([`Backups::refuse_replay`]), never answered with its stored
-    /// `ok`.
+    /// later start, or its workspace's next open, releases it ([`Backups::refuse_replay`]),
+    /// never answered with its stored `ok`.
     fn keep_key_refused(&self, undo: &AddUndo) {
         tracing::warn!(destination = %undo.id, "an undone add's key couldn't be released; a retry with it is refused till a later start releases it");
         let (scope, key) = undo.open.call.clone();
@@ -2513,9 +2530,10 @@ impl Backups {
     /// ([`Backups::undo_unseen`]), it reads no `snapshots` first: from its mark until this undo
     /// the destination is hidden from `backup.run`, `backup.list` and `backup.status`
     /// ([`Backups::records`]), so no run can have used its repository. `released`: its key was
-    /// released before. Else its mark stays, recorded as removed, so a later start releases the
-    /// key and drops the mark without touching the drive, and till then a retry with the key is
-    /// refused ([`Backups::refuse_replay`]), never answered with the add's stored `ok`.
+    /// released before. Else its mark stays, recorded as removed, so a later start (a suite
+    /// key) or its workspace's next open releases the key and drops the mark without touching
+    /// the drive, and till then a retry with the key is refused ([`Backups::refuse_replay`]),
+    /// never answered with the add's stored `ok`.
     async fn undo_add(&self, undo: &AddUndo, released: bool) -> bool {
         let id = undo.id.as_str();
         if !undo.open.begin_undo() {
@@ -2571,12 +2589,13 @@ impl Backups {
     /// At the core's start, before anything is served: hides each new drive whose add made the
     /// password and whose sheet a stopped core never heard acknowledged by the app that asked
     /// ([`records::Unseen`]), so nothing backs up to it, lists or restores from it (it is shown
-    /// as `checking`); one removed since is left alone. Then releases, once, each add's
-    /// idempotency key ([`Backups::release_key`]): a workspace's `state.db`, the default's too,
-    /// is opened alone and closed again, its locks let go of before any call can open it, so
-    /// no retry with the key can be answered with its stored `ok`. A key that can't be released
-    /// leaves its drive as it is, unchecked and shown as `checking`, till a retry
-    /// ([`Backups::retry_left`]) or a later start releases it, and a retry with it is refused ([`Backups::refuse_replay`]). Marks that
+    /// as `checking`); one removed since is left alone. Then releases each add's idempotency key
+    /// in the suite `state.db` ([`Backups::release_key`]), so no retry with it can be answered
+    /// with its stored `ok`. A workspace's key stays pending: no workspace is open yet, and the
+    /// workspace's first read-write open releases it before it serves anything (the default's
+    /// as the core starts). A key that can't be released leaves its drive as it is, unchecked
+    /// and shown as `checking`, till a retry ([`Backups::retry_left`]) or a later start
+    /// releases it, and a retry with it is refused ([`Backups::refuse_replay`]). Marks that
     /// can't be read refuse every add till the next start. What it returns is for
     /// [`Backups::undo_unseen`], once the core serves. Its log lines name the destination only.
     pub async fn hide_unseen(&self, hub: &WorkspaceHub) -> Vec<records::Unseen> {
@@ -2609,12 +2628,16 @@ impl Backups {
                 .push((mark.id.clone(), Left::Checking));
         }
         for mark in marks.iter_mut().filter(|m| !m.key_released) {
-            if self.release_key(hub, mark).await {
-                mark.key_released = true;
-                if records::set_key_released(db, &mark.id).await.is_err() {
-                    tracing::warn!(destination = %mark.id, "an undone add's released key can't be recorded");
+            match self.release_key(hub, mark).await {
+                Release::Done => {
+                    mark.key_released = true;
+                    if records::set_key_released(db, &mark.id).await.is_err() {
+                        tracing::warn!(destination = %mark.id, "an undone add's released key can't be recorded");
+                    }
+                    continue;
                 }
-                continue;
+                Release::Pending => continue,
+                Release::Failed => {}
             }
             let label = records::find(&self.env, &mark.id)
                 .ok()
@@ -2669,13 +2692,15 @@ impl Backups {
     }
 
     /// Once the core serves (restic's password command asks it), with the marks
-    /// [`Backups::hide_unseen`] read, under the destinations' lock: a mark whose add's key
-    /// couldn't be released is left as it is (held), one whose destination was removed is
-    /// cleared without touching its drive, one removed once the core served (no longer left:
-    /// the remove dealt with its mark) is skipped, and each other is checked in turn
-    /// ([`Backups::undo_left`]): kept, undone as a failed add is, or left marked. One kept or
-    /// undone is announced and unhidden, and its mark cleared. Those left are decided again
-    /// with no restart ([`Backups::retry_left`]), or at the next start.
+    /// [`Backups::hide_unseen`] read, under the destinations' lock: one whose drive is done
+    /// with (removed, or undone at an earlier start) is cleared without touching its drive once
+    /// its add's key is released, and else left for the open that releases the key; one whose
+    /// key couldn't be released is left as it is (held); one removed once the core served (no
+    /// longer left: the remove dealt with its mark) is skipped; and each other is checked in
+    /// turn ([`Backups::undo_left`]), whether its key is released or pending: kept, undone as a
+    /// failed add is, or left marked. One kept or undone is announced and unhidden
+    /// ([`Backups::decided`]). Those left are decided again with no restart
+    /// ([`Backups::retry_left`]), or at the next start.
     pub async fn undo_unseen(&self, marks: Vec<records::Unseen>) {
         if marks.is_empty() {
             return;
@@ -2692,34 +2717,41 @@ impl Backups {
         let volumes = self.volumes().await;
         for mark in marks {
             let id = mark.id.as_str();
-            if !mark.key_released {
-                // Its key could still answer a retry with the stored `ok` at a later start: the
-                // mark stays, and its drive as it is, till a start releases the key.
-                tracing::warn!(
-                    destination = id,
-                    "a new backup drive whose add's key isn't released is left as it is till a later start"
-                );
-                continue;
-            }
             if mark.removed {
-                self.forget_unseen(id).await;
+                if mark.key_released {
+                    self.forget_unseen(id).await;
+                } else {
+                    tracing::info!(
+                        destination = id,
+                        "a new backup drive done with keeps its mark till its add's key is released"
+                    );
+                }
                 continue;
             }
-            // Removed since the start read the marks (a remove takes this lock too, and drops
-            // the destination from the left ones): its record, entry and mark were the remove's
-            // to handle, and its drive is left as it is.
-            if !self.left().iter().any(|(l, _)| l == id) {
-                tracing::info!(
-                    destination = id,
-                    "a new backup drive removed once the core served isn't checked"
-                );
-                continue;
+            match self.left().iter().find(|(l, _)| l == id) {
+                // Removed since the start read the marks (a remove takes this lock too, and
+                // drops the destination from the left ones): its record, entry and mark were
+                // the remove's to handle, and its drive is left as it is.
+                None => {
+                    tracing::info!(
+                        destination = id,
+                        "a new backup drive removed once the core served isn't checked"
+                    );
+                    continue;
+                }
+                // Its key could still answer a retry with the stored `ok`: the mark stays, and
+                // its drive as it is, till the key is released.
+                Some((_, Left::Held)) => {
+                    tracing::warn!(
+                        destination = id,
+                        "a new backup drive whose add's key isn't released is left as it is till it is"
+                    );
+                    continue;
+                }
+                Some(_) => {}
             }
             match self.undo_left(&mark, &volumes).await {
-                Ok(()) => {
-                    self.forget_unseen(id).await;
-                    self.changed(Some(id), None, None).await;
-                }
+                Ok(undone) => self.decided(id, undone).await,
                 Err(left) => self.set_left(id, left),
             }
         }
@@ -2750,7 +2782,8 @@ impl Backups {
     /// is connected; when `due`, each one that failed or is held too) are decided as the start's
     /// pass decides them, one change of the destinations at a time under the same lock, with
     /// their marks read again under it (a remove meanwhile took its drive off the left ones). A
-    /// held one is decided once its key is released ([`Backups::release_key`]).
+    /// held one is decided once its key is released ([`Backups::release_key`]); one whose key
+    /// is pending is decided without it.
     async fn decide_left(&self, hub: &WorkspaceHub, due: bool) {
         let left = self.left();
         let volumes = self.volumes().await;
@@ -2811,42 +2844,44 @@ impl Backups {
                 continue;
             }
             if !mark.key_released {
-                if !self.release_key(hub, &mark).await {
-                    continue;
+                match self.release_key(hub, &mark).await {
+                    Release::Failed => continue,
+                    Release::Pending => {}
+                    Release::Done => {
+                        mark.key_released = true;
+                        if records::set_key_released(self.states.suite(), &id)
+                            .await
+                            .is_err()
+                        {
+                            tracing::warn!(destination = %id, "an undone add's released key can't be recorded");
+                        }
+                        self.held_keys
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .retain(|(_, _, held, _)| *held != id);
+                    }
                 }
-                mark.key_released = true;
-                if records::set_key_released(self.states.suite(), &id)
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!(destination = %id, "an undone add's released key can't be recorded");
-                }
-                self.held_keys
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .retain(|(_, _, held, _)| *held != id);
             }
             if mark.removed {
-                self.forget_unseen(&id).await;
+                if mark.key_released {
+                    self.forget_unseen(&id).await;
+                }
                 continue;
             }
             match self.undo_left(&mark, &volumes).await {
-                Ok(()) => {
-                    self.forget_unseen(&id).await;
-                    self.changed(Some(&id), None, None).await;
-                }
+                Ok(undone) => self.decided(&id, undone).await,
                 Err(left) => self.set_left(&id, left),
             }
         }
     }
 
-    /// One new drive a stopped core left marked ([`Backups::undo_unseen`]). Kept (`Ok`) when
-    /// another destination names its repository, or when its repository holds a backup
-    /// ([`Backups::holds_a_backup`]). Else, its drive here, undone (`Ok`): its record if it is
-    /// still the add's (the same repository), then its password's entry, then the folders it
+    /// One new drive a stopped core left marked ([`Backups::undo_unseen`]). Kept (`Ok(false)`)
+    /// when another destination names its repository, or when its repository holds a backup
+    /// ([`Backups::holds_a_backup`]). Else, its drive here, undone (`Ok(true)`): its record if it
+    /// is still the add's (the same repository), then its password's entry, then the folders it
     /// made. Left marked (`Err`, with why) when its drive is away, its backups can't be read or
     /// a step fails. Its log lines name the destination only.
-    async fn undo_left(&self, mark: &records::Unseen, volumes: &[Volume]) -> Result<(), Left> {
+    async fn undo_left(&self, mark: &records::Unseen, volumes: &[Volume]) -> Result<bool, Left> {
         let id = mark.id.as_str();
         let Ok(saved) = records::load(&self.env) else {
             tracing::error!(
@@ -2863,7 +2898,7 @@ impl Backups {
                 destination = id,
                 "a new backup drive whose sheet wasn't known to be seen shares its repository with another destination: it is kept"
             );
-            return Ok(());
+            return Ok(false);
         }
         let Some(volume) = volumes
             .iter()
@@ -2888,7 +2923,7 @@ impl Backups {
                     destination = id,
                     "a new backup drive whose sheet wasn't known to be seen holds a backup: it is kept"
                 );
-                return Ok(());
+                return Ok(false);
             }
             Some(false) => {}
         }
@@ -2925,7 +2960,24 @@ impl Backups {
             );
             return Err(Left::Failed);
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// A new drive a stopped core left marked, decided ([`Backups::undo_left`]): kept, its mark
+    /// goes, a key still pending with it (the add stood, so its stored `ok` is its answer);
+    /// undone, its mark goes once its add's key is released, else it stays, flagged as done
+    /// with, for the workspace's open that releases the key ([`records::drive_undone`]). Either
+    /// way it is unhidden and announced.
+    async fn decided(&self, id: &str, undone: bool) {
+        if undone {
+            if let Err(e) = records::drive_undone(self.states.suite(), id).await {
+                tracing::error!(destination = id, error = %e, "an undone add's mark can't be recorded as done with; the next start checks it again");
+            }
+            self.unhide(id);
+        } else {
+            self.forget_unseen(id).await;
+        }
+        self.changed(Some(id), None, None).await;
     }
 
     /// Whether the repository the add `mark` made on the drive at `root` holds a backup, `None`
@@ -3522,33 +3574,41 @@ impl Backups {
         ))
     }
 
-    /// Releases the idempotency key of the add `mark` names, in the database it is in: the
-    /// suite's, or its registered workspace's, the default's too ([`WorkspaceHub::forget_key`]:
-    /// through that `state.db` alone while the workspace isn't open here, an open of it waiting
-    /// meanwhile, or through its open `state.db` when this core has it open read-write). A workspace no longer
-    /// registered can't be reached by a call: its key is left to expire. Whether it is released
-    /// (else the next start tries again): not when the fail point `backup.key_release` errs.
-    async fn release_key(&self, hub: &WorkspaceHub, mark: &records::Unseen) -> bool {
-        let forgot = if self.fp.hit("backup.key_release").is_err() {
-            false
-        } else if mark.workspace == lil_protocol::NO_WORKSPACE {
-            self.states
-                .suite()
-                .idem_forget(&mark.scope, &mark.key)
-                .await
-                .is_ok()
+    /// Releases the idempotency key of the add `mark` names, where this core can do it at once:
+    /// in the suite `state.db`, or through the open `state.db` of its workspace while this core
+    /// has that workspace open read-write. Any other workspace's key is [`Release::Pending`]:
+    /// this core never touches the `state.db` of a workspace it doesn't have open read-write.
+    /// A workspace no longer registered can't be reached by a call: its key is left to expire.
+    /// [`Release::Failed`] when the database can't forget the row, or the fail point
+    /// `backup.key_release` errs.
+    async fn release_key(&self, hub: &WorkspaceHub, mark: &records::Unseen) -> Release {
+        let state = if mark.workspace == lil_protocol::NO_WORKSPACE {
+            None
+        } else if crate::workspace::registered_ref(&self.env, &mark.workspace).is_none() {
+            return Release::Done;
         } else {
-            let Some(ws) = crate::workspace::registered_ref(&self.env, &mark.workspace) else {
-                return true;
+            let open = hub
+                .opened()
+                .into_iter()
+                .find(|o| o.ws.id == mark.workspace && o.access == Access::ReadWrite);
+            let Some(open) = open else {
+                return Release::Pending;
             };
-            // Once the core serves (a retry, [`Backups::retry_left`]), the workspace may be open
-            // here, or opened meanwhile: the hub keeps the two apart.
-            matches!(hub.forget_key(&ws, &mark.scope, &mark.key).await, Ok(true))
+            Some(open.state.clone())
         };
-        if !forgot {
+        let forgot = self.fp.hit("backup.key_release").is_ok()
+            && match &state {
+                None => self.states.suite().idem_forget(&mark.scope, &mark.key),
+                Some(state) => state.idem_forget(&mark.scope, &mark.key),
+            }
+            .await
+            .is_ok();
+        if forgot {
+            Release::Done
+        } else {
             tracing::warn!(destination = %mark.id, "an undone add's key can't be released yet; it is tried again soon");
+            Release::Failed
         }
-        forgot
     }
 
     /// "19 December 2026": today's local date.

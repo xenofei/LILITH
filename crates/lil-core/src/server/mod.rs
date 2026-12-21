@@ -1026,10 +1026,10 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     let router: Arc<dyn Router> = Arc::new(router);
     // A new backup drive whose recovery sheet an earlier core never knew to reach the app that
     // asked is hidden before any call can back up to it, list or restore from it, and its add's
-    // key released here, through its workspace's state.db alone (the default's too), its locks
-    // let go of before any call can open it, so no retry replays the add's stored `ok`. Once
-    // the core serves, the drive is checked, as restic's password command asks the core
-    // (Appendix L "The recovery sheet").
+    // key released here when it is in the suite state.db; a workspace's key waits for that
+    // workspace's read-write open, which releases it before the workspace serves anything, so
+    // no retry replays the add's stored `ok`. Once the core serves, the drive is checked, as
+    // restic's password command asks the core (Appendix L "The recovery sheet").
     let unseen = backups.hide_unseen(&hub).await;
     let stats = Arc::new(ServerStats::default());
     let stop = CancellationToken::new();

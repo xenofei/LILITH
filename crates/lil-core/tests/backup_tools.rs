@@ -516,9 +516,14 @@ impl Fx {
 
     /// The app, in the workspace `ws`.
     fn app_in(&self, ws: &Path) -> TestApp {
+        self.app_at(Some(ws))
+    }
+
+    /// The app, in the workspace `ws`, or in none.
+    fn app_at(&self, ws: Option<&Path>) -> TestApp {
         TestApp::start_with_capabilities(
             &self.env,
-            Some(ws),
+            ws,
             &["backups", "confirmations"],
             &backup_app_capabilities(),
         )
@@ -530,8 +535,17 @@ impl Fx {
 
     /// A `cli` session in the workspace `ws`.
     fn cli_in(&self, ws: &Path) -> RawPipe {
+        self.cli_at(Some(ws))
+    }
+
+    /// A `cli` session in the workspace `ws`, or in none.
+    fn cli_at(&self, ws: Option<&Path>) -> RawPipe {
+        let workspace = ws.map_or_else(
+            || lil_protocol::NO_WORKSPACE.to_string(),
+            |ws| self.env.workspace_id(ws),
+        );
         let mut pipe = RawPipe::connect(&self.env);
-        let hello = pipe.hello(json!({"workspace": self.env.workspace_id(ws)}));
+        let hello = pipe.hello(json!({"workspace": workspace}));
         assert_eq!(hello["result"]["caller_kind"], "cli", "{hello}");
         pipe
     }
@@ -2811,13 +2825,13 @@ fn a_left_add_whose_undo_failed_is_decided_again_by_the_retry() {
     fx.stop();
 }
 
-/// C-R118: a left add whose key the start couldn't release is tried again every
-/// `Setup::left_retry` with no restart (its workspace is open in this core by then): held while
+/// C-R118: a left add whose key (in the suite `state.db`, which the core releases at once) the
+/// start couldn't release is tried again every `Setup::left_retry` with no restart: held while
 /// the release fails, then released, and its drive decided.
 #[test] // spec: OPS-050
 fn a_left_add_whose_key_was_held_is_decided_once_the_key_is_released() {
     let mut fx = Fx::new();
-    let (id, _) = leave_unseen(&mut fx);
+    let (id, _) = leave_unseen_at(&mut fx, None);
     let fails = Arc::new(AtomicBool::new(true));
     {
         let fails = fails.clone();
@@ -3010,260 +3024,6 @@ fn a_refusal_for_a_left_drive_reads_no_volume() {
     let list = app.tool("backup.list", json!({"destination": id}), None);
     assert_eq!(checking_words(&list), AWAY_BLUE_USE);
     assert_eq!(fx.drive.volume_calls.load(Ordering::SeqCst), before);
-    drop(app);
-    fx.stop();
-}
-
-/// C-R121: a held key in a workspace the hub let go of (`w2`, the default at the start, then
-/// `workspace.set_default` switched to `w`), its last holder gone, is released at the next
-/// retry: the release takes the let-go entry out and awaits its close, then releases the key
-/// through `w2`'s `state.db` alone, and the drive is decided.
-#[test] // spec: OPS-050
-fn a_held_key_in_a_workspace_let_go_of_is_released_at_the_next_retry() {
-    let mut fx = Fx::new();
-    let other = fx.env.make_workspace("w2");
-    fx.env.register_workspace(&other, true);
-    let (id, _) = leave_unseen_in(&mut fx, &other);
-    let fails = Arc::new(AtomicBool::new(true));
-    {
-        let fails = fails.clone();
-        fx.fp.on(
-            "backup.key_release",
-            Box::new(move || {
-                if fails.load(Ordering::SeqCst) {
-                    Err(std::io::Error::other("the test fails the release"))
-                } else {
-                    Ok(())
-                }
-            }),
-        );
-    }
-    fx.left_retry = Some(Duration::from_millis(300));
-    fx.start();
-    assert_eq!(unseen_released(&fx.env), [(id.clone(), false)]);
-    {
-        let mut cli = fx.cli_in(&other);
-        let wrote = cli.tool("test.write", json!({"label": "open"}), Some(&next_key()));
-        assert_eq!(wrote["status"], "ok", "w2 is open here: {wrote}");
-        let path = fx.ws.display().to_string();
-        let switched = cli.tool(
-            "workspace.set_default",
-            json!({"path": path}),
-            Some(&next_key()),
-        );
-        assert_eq!(switched["status"], "ok", "{switched}");
-    }
-    // Let go of and closed: its locks are free.
-    wait_until("w2 is closed", || {
-        lil_core::workspace::take_core_locks(&other, &lil_platform::fs::SystemProbe)
-            .unwrap()
-            .is_some()
-    });
-    fails.store(false, Ordering::SeqCst);
-    wait_unmarked(&fx.env);
-    let mut app = fx.app();
-    assert_eq!(add_state_read(&mut app, &id), ("undone".to_string(), None));
-    drop(app);
-    fx.stop();
-}
-
-/// C-R121: a release that starts while an open of the workspace is under way (held in the
-/// open at `watch.start`) waits for that open, then forgets the key through the open
-/// workspace's own `state.db` (never the release through `state.db` alone, at
-/// `workspace.forget_key_locked`), and the workspace stays served read-write.
-#[test] // spec: OPS-050
-fn a_release_during_an_open_waits_and_uses_the_open_workspace() {
-    let mut fx = Fx::new();
-    let other = fx.env.make_workspace("w2");
-    fx.env.register_workspace(&other, true);
-    let (id, _) = leave_unseen_in(&mut fx, &other);
-    fx.env.register_workspace(&fx.ws, true);
-    let (fails, attempts) = (
-        Arc::new(AtomicBool::new(true)),
-        Arc::new(AtomicUsize::new(0)),
-    );
-    let (arm, entered, hold, unopened) = (
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(true)),
-        Arc::new(AtomicUsize::new(0)),
-    );
-    {
-        let (fails, attempts) = (fails.clone(), attempts.clone());
-        fx.fp.on(
-            "backup.key_release",
-            Box::new(move || {
-                if fails.load(Ordering::SeqCst) {
-                    Err(std::io::Error::other("the test fails the release"))
-                } else {
-                    attempts.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                }
-            }),
-        );
-        let (arm, entered, hold) = (arm.clone(), entered.clone(), hold.clone());
-        fx.fp.on(
-            "watch.start",
-            Box::new(move || {
-                if arm.swap(false, Ordering::SeqCst) {
-                    entered.store(true, Ordering::SeqCst);
-                    tokio::task::block_in_place(|| {
-                        while hold.load(Ordering::SeqCst) {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                    });
-                }
-                Ok(())
-            }),
-        );
-        let unopened = unopened.clone();
-        fx.fp.on(
-            "workspace.forget_key_locked",
-            Box::new(move || {
-                unopened.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }),
-        );
-    }
-    fx.left_retry = Some(Duration::from_millis(300));
-    fx.away_poll = Some(Duration::from_millis(300));
-    fx.start();
-    assert_eq!(unseen_released(&fx.env), [(id.clone(), false)]);
-    // `w` (the default) is open before the hold is armed.
-    let wrote = fx
-        .cli()
-        .tool("test.write", json!({"label": "w"}), Some(&next_key()));
-    assert_eq!(wrote["status"], "ok", "{wrote}");
-    arm.store(true, Ordering::SeqCst);
-    fx.env.register_workspace(&other, true);
-    let opener = {
-        let mut cli = fx.cli_in(&other);
-        std::thread::spawn(move || {
-            let wrote = cli.tool("test.write", json!({"label": "w2"}), Some("k-w2"));
-            let again = cli.tool("test.write", json!({"label": "w2"}), Some("k-w2"));
-            (wrote, again)
-        })
-    };
-    wait_until("the open of w2 is held", || entered.load(Ordering::SeqCst));
-    fails.store(false, Ordering::SeqCst);
-    wait_until("a release starts", || attempts.load(Ordering::SeqCst) > 0);
-    // Retries come every 300 ms: one release that waits for the open is the only one.
-    std::thread::sleep(Duration::from_millis(1200));
-    assert_eq!(
-        attempts.load(Ordering::SeqCst),
-        1,
-        "the release waits for the open"
-    );
-    assert_eq!(unseen_released(&fx.env), [(id.clone(), false)]);
-    hold.store(false, Ordering::SeqCst);
-    let (wrote, again) = opener.join().unwrap();
-    assert_eq!(wrote["status"], "ok", "served read-write: {wrote}");
-    assert_eq!(again, wrote, "replayed from its state.db");
-    wait_unmarked(&fx.env);
-    assert_eq!(
-        unopened.load(Ordering::SeqCst),
-        0,
-        "released through the open workspace, never its state.db alone"
-    );
-    let after = fx.cli_in(&other).tool(
-        "test.write",
-        json!({"label": "w2 after"}),
-        Some(&next_key()),
-    );
-    assert_eq!(after["status"], "ok", "still served read-write: {after}");
-    assert!(
-        lil_core::workspace::take_core_locks(&other, &lil_platform::fs::SystemProbe)
-            .unwrap()
-            .is_none(),
-        "this core holds w2's locks"
-    );
-    let mut app = fx.app_in(&other);
-    assert_eq!(add_state_read(&mut app, &id), ("undone".to_string(), None));
-    drop(app);
-    fx.stop();
-}
-
-/// C-R120: the add was made in `w2`, then the default; at the next start `w` is the default,
-/// so `w2` isn't open here. A retry's release of the add's held key in `w2` (its locks taken,
-/// held at `workspace.forget_key_locked`) keeps an open of `w2` out till it is done: `w2` made
-/// the default meanwhile (outside the core) and opened by a session's call, that call waits,
-/// then gets `w2` read-write, its `state.db` working (a write and its replay), and this core
-/// holds its locks.
-#[test] // spec: OPS-050
-fn a_workspace_opened_during_a_key_release_is_served_read_write() {
-    let mut fx = Fx::new();
-    let other = fx.env.make_workspace("w2");
-    fx.env.register_workspace(&other, true);
-    let (id, _) = leave_unseen_in(&mut fx, &other);
-    fx.env.register_workspace(&fx.ws, true);
-    let fails = Arc::new(AtomicBool::new(true));
-    let (hold, entered) = (
-        Arc::new(AtomicBool::new(true)),
-        Arc::new(AtomicBool::new(false)),
-    );
-    {
-        let fails = fails.clone();
-        fx.fp.on(
-            "backup.key_release",
-            Box::new(move || {
-                if fails.load(Ordering::SeqCst) {
-                    Err(std::io::Error::other("the test fails the release"))
-                } else {
-                    Ok(())
-                }
-            }),
-        );
-        let (hold, entered) = (hold.clone(), entered.clone());
-        fx.fp.on(
-            "workspace.forget_key_locked",
-            Box::new(move || {
-                entered.store(true, Ordering::SeqCst);
-                tokio::task::block_in_place(|| {
-                    while hold.load(Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                });
-                Ok(())
-            }),
-        );
-    }
-    fx.left_retry = Some(Duration::from_millis(300));
-    fx.start();
-    assert_eq!(unseen_released(&fx.env), [(id.clone(), false)]);
-    fails.store(false, Ordering::SeqCst);
-    wait_until("a retry holds the workspace's locks", || {
-        entered.load(Ordering::SeqCst)
-    });
-    fx.env.register_workspace(&other, true);
-    let done = Arc::new(AtomicBool::new(false));
-    let opener = {
-        let done = done.clone();
-        let mut cli = fx.cli_in(&other);
-        std::thread::spawn(move || {
-            let wrote = cli.tool("test.write", json!({"label": "after"}), Some("k-after"));
-            done.store(true, Ordering::SeqCst);
-            let again = cli.tool("test.write", json!({"label": "after"}), Some("k-after"));
-            (wrote, again)
-        })
-    };
-    std::thread::sleep(Duration::from_secs(1));
-    assert!(
-        !done.load(Ordering::SeqCst),
-        "the open waits for the release"
-    );
-    hold.store(false, Ordering::SeqCst);
-    let (wrote, again) = opener.join().unwrap();
-    assert_eq!(wrote["status"], "ok", "served read-write: {wrote}");
-    assert_eq!(again, wrote, "replayed from its state.db");
-    assert!(
-        lil_core::workspace::take_core_locks(&other, &lil_platform::fs::SystemProbe)
-            .unwrap()
-            .is_none(),
-        "this core holds the workspace's locks"
-    );
-    wait_unmarked(&fx.env);
-    let mut app = fx.app_in(&other);
-    assert_eq!(add_state_read(&mut app, &id), ("undone".to_string(), None));
     drop(app);
     fx.stop();
 }
@@ -3987,11 +3747,12 @@ fn unseen_marks(env: &TestEnv) -> Vec<String> {
 /// stopped. The destination's id and the add's key.
 fn leave_unseen(fx: &mut Fx) -> (String, String) {
     let ws = fx.ws.clone();
-    leave_unseen_in(fx, &ws)
+    leave_unseen_at(fx, Some(&ws))
 }
 
-/// [`leave_unseen`], with the add made in the workspace `ws`.
-fn leave_unseen_in(fx: &mut Fx, ws: &Path) -> (String, String) {
+/// [`leave_unseen`], with the add made in the workspace `ws`, or in none: its key is then in
+/// the suite `state.db`.
+fn leave_unseen_at(fx: &mut Fx, ws: Option<&Path>) -> (String, String) {
     let skipped = Arc::new(AtomicBool::new(false));
     {
         let skipped = skipped.clone();
@@ -4005,8 +3766,8 @@ fn leave_unseen_in(fx: &mut Fx, ws: &Path) -> (String, String) {
     }
     let release = fx.env.root().join("release-init");
     fx.drive.script(&[held_init(&release)]);
-    let mut app = fx.app_in(ws);
-    let mut gone = fx.cli_in(ws);
+    let mut app = fx.app_at(ws);
+    let mut gone = fx.cli_at(ws);
     let args = json!({"kind": "drive", "volume_guid": GUID});
     let key = next_key();
     approve_from(&mut app, &mut gone, &args, &key);
@@ -4061,6 +3822,38 @@ fn unseen_removed(env: &TestEnv) -> Vec<(String, bool)> {
     let marks = rt.block_on(lil_core::backup::records::unseen(&db)).unwrap();
     db.close();
     marks.into_iter().map(|m| (m.id, m.removed)).collect()
+}
+
+/// How many idempotency rows hold the key `key`, in every state database (read-only: a core
+/// may be running).
+fn key_rows(env: &TestEnv, key: &str) -> usize {
+    let mut files = Vec::new();
+    files_under(env.root(), &mut files);
+    let mut rows = 0;
+    for (path, _) in files.iter().filter(|(p, _)| p.ends_with("state.db")) {
+        let db =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        db.busy_timeout(DEADLINE).unwrap();
+        let has_table: bool = db
+            .query_row(
+                "SELECT count(*) > 0 FROM sqlite_master WHERE name = 'idempotency'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if has_table {
+            let found: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM idempotency WHERE key = ?1",
+                    [key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            rows += usize::try_from(found).unwrap();
+        }
+    }
+    rows
 }
 
 /// Waits until the suite database holds no new drive as unseen.
@@ -4692,11 +4485,12 @@ fn an_add_whose_answer_waits_behind_an_unread_backlog_is_undone() {
     fx.stop();
 }
 
-/// An add left unseen in the default workspace: its key is released before the core serves,
-/// so a retry with it straight after the start runs as a new call (refused while the drive is
+/// An add left unseen in the default workspace: the start leaves its key pending, and the
+/// workspace's open, as the core starts, releases it before the workspace serves anything, so
+/// a retry with it straight after the start runs as a new call (refused while the drive is
 /// checked) instead of replaying the stored `ok`.
 #[test] // spec: OPS-050
-fn a_default_workspace_key_is_released_before_the_core_serves() {
+fn a_default_workspace_key_is_released_by_its_open_before_it_serves() {
     let mut fx = Fx::new();
     let (id, key) = leave_unseen(&mut fx);
     let holding = Arc::new(AtomicBool::new(true));
@@ -4714,8 +4508,43 @@ fn a_default_workspace_key_is_released_before_the_core_serves() {
         );
     }
     fx.start();
-    assert_eq!(unseen_released(&fx.env), [(id, true)]);
     let mut cli = fx.cli();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let retry = cli.tool("backup.destination_add", args, Some(&key));
+    assert_eq!(checking_words(&retry), CHECKING_BLUE);
+    assert_eq!(unseen_released(&fx.env), [(id, true)]);
+    drop(cli);
+    holding.store(false, Ordering::SeqCst);
+    wait_unmarked(&fx.env);
+    fx.stop();
+}
+
+/// C-R123: an add left unseen from a session in no workspace keeps its key in the suite
+/// `state.db`: the start releases it at once, before the core serves, so a retry with it runs
+/// as a new call (refused while the drive is checked).
+#[test] // spec: OPS-050
+fn a_suite_key_is_released_before_the_core_serves() {
+    let mut fx = Fx::new();
+    let (id, key) = leave_unseen_at(&mut fx, None);
+    let holding = Arc::new(AtomicBool::new(true));
+    {
+        let holding = holding.clone();
+        fx.fp.on(
+            "backup.before_unseen_pass",
+            Box::new(move || {
+                if holding.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test holds the pass"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    assert_eq!(key_rows(&fx.env, &key), 1);
+    fx.start();
+    assert_eq!(unseen_released(&fx.env), [(id, true)]);
+    assert_eq!(key_rows(&fx.env, &key), 0);
+    let mut cli = fx.cli_at(None);
     let args = json!({"kind": "drive", "volume_guid": GUID});
     let retry = cli.tool("backup.destination_add", args, Some(&key));
     assert_eq!(checking_words(&retry), CHECKING_BLUE);
@@ -4858,14 +4687,15 @@ fn a_retry_while_the_default_workspace_is_read_only_is_refused() {
     drop(locks);
 }
 
-/// An add left unseen whose key a start can't release: its drive is left as it is, unchecked
-/// and shown as `checking`; every add is refused, a retry with its key too (never its stored
-/// `ok`), also once it is removed; its mark stays, flagged, till a start releases the key and
-/// drops it without touching the drive.
+/// An add left unseen whose key (in the suite `state.db`, which a start releases at once) the
+/// start can't release: its drive is left as it is, unchecked and shown as `checking`; every
+/// add is refused, a retry with its key too (never its stored `ok`), also once it is removed;
+/// its mark stays, flagged, till a start releases the key and drops it without touching the
+/// drive.
 #[test] // spec: OPS-050
 fn a_key_that_cant_be_released_leaves_its_drive_for_the_next_start() {
     let mut fx = Fx::new();
-    let (id, key) = leave_unseen(&mut fx);
+    let (id, key) = leave_unseen_at(&mut fx, None);
     let (fails, passed) = (
         Arc::new(AtomicBool::new(true)),
         Arc::new(AtomicBool::new(false)),
@@ -4896,7 +4726,7 @@ fn a_key_that_cant_be_released_leaves_its_drive_for_the_next_start() {
     let mut app = fx.app();
     assert_eq!(checking(&mut app), std::slice::from_ref(&id));
     assert_eq!(add_refused(&mut app, GUID2), HELD_BLUE);
-    let mut cli = fx.cli();
+    let mut cli = fx.cli_at(None);
     let args = json!({"kind": "drive", "volume_guid": GUID});
     let retry = cli.tool("backup.destination_add", args.clone(), Some(&key));
     assert_eq!(checking_words(&retry), HELD_BLUE);
@@ -4923,38 +4753,45 @@ fn a_key_that_cant_be_released_leaves_its_drive_for_the_next_start() {
     fx.stop();
 }
 
-/// An add left unseen in a workspace whose locks something else holds at the start: its key
-/// stays unreleased and its drive as it is, and the next start, with the locks free, releases
-/// it and checks the drive.
+/// C-R123: an add left unseen in the default workspace while another core holds that
+/// workspace's locks: it is opened read-only here, so its key stays pending (its `state.db`
+/// untouched) while the drive is undone without it, and `backup/add_state` reads `undone`. A
+/// retry with the key is refused as a write there. The next start, with the locks free, opens
+/// it read-write, which releases the key and drops the mark before it serves: the same key then
+/// runs as a new call.
 #[test] // spec: OPS-050
-fn a_key_whose_workspace_is_locked_is_released_at_the_next_start() {
-    let logs = captured();
+fn a_pending_key_waits_for_a_read_write_open_of_its_workspace() {
     let mut fx = Fx::new();
-    let (id, _) = leave_unseen(&mut fx);
+    let (id, key) = leave_unseen(&mut fx);
     let locks = lil_core::workspace::take_core_locks(&fx.ws, &lil_platform::fs::SystemProbe)
         .unwrap()
         .expect("the workspace's locks");
     fx.start();
-    assert_eq!(unseen_released(&fx.env), [(id.clone(), false)]);
-    // The pass leaves it alone: its record, entry, folder and mark stay for the next start.
-    wait_until("the pass leaves it", || {
-        logs.0
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|l| l.contains("key isn't released") && l.contains(&id))
-    });
     let mut app = fx.app();
-    assert_eq!(checking(&mut app), std::slice::from_ref(&id));
-    drop(app);
+    wait_until("the add is undone", || {
+        add_state_read(&mut app, &id) == ("undone".to_string(), None)
+    });
+    // The mark is flagged once the folders are gone too.
+    wait_until("its drive is done with", || {
+        unseen_removed(&fx.env) == [(id.clone(), true)]
+    });
+    assert!(!fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).exists());
     assert_eq!(unseen_released(&fx.env), [(id.clone(), false)]);
-    assert!(fx.store.get(&entry(&id)).unwrap().is_some());
-    assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
+    assert_eq!(unseen_removed(&fx.env), [(id.clone(), true)]);
+    assert_eq!(key_rows(&fx.env, &key), 1);
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let retry = app.tool("backup.destination_add", args.clone(), Some(&key));
+    assert_eq!(retry["error"]["code"], "workspace.read_only", "{retry}");
+    drop(app);
     fx.stop();
+    assert_eq!(unseen_released(&fx.env), [(id, false)]);
     drop(locks);
     fx.start();
-    wait_unmarked(&fx.env);
-    assert!(fx.store.get(&entry(&id)).unwrap().is_none());
+    let mut app = fx.app();
+    let again = app.tool("backup.destination_add", args, Some(&key));
+    assert_eq!(again["status"], "pending_confirmation", "{again}");
+    assert!(unseen_marks(&fx.env).is_empty());
+    drop(app);
     fx.stop();
 }
 
@@ -5025,55 +4862,129 @@ fn marks_that_cant_be_read_hold_every_add_back() {
     fx.stop();
 }
 
-/// An add left unseen in a workspace that is no longer the default: its key is released in
-/// that workspace's own database before the core serves, without opening the workspace, and
-/// no lock of it is held once the core serves: another opener straight after the start takes
-/// them. Once it is the default again the same key adds the drive as a new call.
+/// C-R123: an add left unseen in `w` while `w2` is the default: the core never opens `w` or
+/// touches its `state.db` (no lock of it held, its key's row still there), the drive is undone
+/// without the key, which stays pending in the mark (flagged as done with), and
+/// `backup/add_state` reads `undone`. Made the default again and opened by a call, `w` releases
+/// the key and drops the mark before it serves anything (held at
+/// `workspace.pending_keys_released`), and that call, the first with the key, runs as a new
+/// call.
 #[test] // spec: OPS-050
-fn an_unseen_add_of_another_workspace_releases_its_key_there() {
+fn a_pending_key_is_released_by_its_workspaces_open_before_it_serves() {
+    let mut fx = Fx::new();
+    let (id, key) = leave_unseen(&mut fx);
+    let other = fx.env.make_workspace("w2");
+    fx.env.register_workspace(&other, true);
+    let (armed, hold, entered) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    {
+        let (armed, hold, entered) = (armed.clone(), hold.clone(), entered.clone());
+        fx.fp.on(
+            "workspace.pending_keys_released",
+            Box::new(move || {
+                if armed.load(Ordering::SeqCst) {
+                    entered.store(true, Ordering::SeqCst);
+                    tokio::task::block_in_place(|| {
+                        while hold.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    });
+                }
+                Ok(())
+            }),
+        );
+    }
+    fx.start();
+    let mut app = fx.app_in(&other);
+    wait_until("the add is undone", || {
+        add_state_read(&mut app, &id) == ("undone".to_string(), None)
+    });
+    // The mark is flagged once the folders are gone too.
+    wait_until("its drive is done with", || {
+        unseen_removed(&fx.env) == [(id.clone(), true)]
+    });
+    drop(app);
+    assert!(!fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).exists());
+    assert_eq!(unseen_released(&fx.env), [(id.clone(), false)]);
+    assert_eq!(unseen_removed(&fx.env), [(id.clone(), true)]);
+    assert_eq!(key_rows(&fx.env, &key), 1);
+    let locks =
+        lil_core::workspace::take_core_locks(&fx.ws, &lil_platform::fs::SystemProbe).unwrap();
+    assert!(locks.is_some(), "no lock of w is held here");
+    drop(locks);
+    armed.store(true, Ordering::SeqCst);
+    fx.env.register_workspace(&fx.ws, true);
+    let opener = {
+        let mut app = fx.app();
+        let key = key.clone();
+        std::thread::spawn(move || {
+            let args = json!({"kind": "drive", "volume_guid": GUID});
+            app.tool("backup.destination_add", args, Some(&key))
+        })
+    };
+    wait_until("w's open is held after its keys", || {
+        entered.load(Ordering::SeqCst)
+    });
+    // Before `w` serves anything: the key is gone and the mark dropped.
+    assert_eq!(key_rows(&fx.env, &key), 0);
+    assert!(unseen_marks(&fx.env).is_empty());
+    hold.store(false, Ordering::SeqCst);
+    let again = opener.join().unwrap();
+    assert_eq!(
+        again["status"], "pending_confirmation",
+        "a new call: {again}"
+    );
+    fx.stop();
+}
+
+/// C-R123: a key left pending (its add undone in `w` while `w2` is the default) stays pending
+/// across a restart with `w2` still the default: the next start neither drops the mark nor
+/// touches `w`'s `state.db`. Made the default again, `w`'s open by a call releases it, and that
+/// call runs as a new one.
+#[test] // spec: OPS-050
+fn a_pending_key_stays_pending_across_a_restart_till_its_workspace_opens() {
     let logs = captured();
     let mut fx = Fx::new();
     let (id, key) = leave_unseen(&mut fx);
-    let other = fx.env.make_workspace("other");
+    let other = fx.env.make_workspace("w2");
     fx.env.register_workspace(&other, true);
+    fx.start();
+    let mut app = fx.app_in(&other);
+    wait_until("the add is undone", || {
+        add_state_read(&mut app, &id) == ("undone".to_string(), None)
+    });
+    // The mark is flagged once the folders are gone too.
+    wait_until("its drive is done with", || {
+        unseen_removed(&fx.env) == [(id.clone(), true)]
+    });
+    drop(app);
+    fx.stop();
+    assert_eq!(unseen_released(&fx.env), [(id.clone(), false)]);
     let before = logs.0.lock().unwrap().len();
     fx.start();
-    let served = logs.0.lock().unwrap().len();
-    assert_eq!(
-        unseen_released(&fx.env),
-        [(id.clone(), true)],
-        "released before the core serves"
-    );
-    let path = fx.ws.display().to_string();
-    assert!(
-        !logs.0.lock().unwrap()[before..served]
+    wait_until("the start's pass keeps the mark", || {
+        logs.0.lock().unwrap()[before..]
             .iter()
-            .any(|l| l.contains("workspace open") && l.contains(&path)),
-        "the workspace isn't opened"
-    );
-    let locks =
-        lil_core::workspace::take_core_locks(&fx.ws, &lil_platform::fs::SystemProbe).unwrap();
-    assert!(
-        locks.is_some(),
-        "no lock of it is held once the core serves"
-    );
-    drop(locks);
-    wait_unmarked(&fx.env);
-    fx.stop();
-    assert!(fx.store.get(&entry(&id)).unwrap().is_none());
+            .any(|l| l.contains("keeps its mark till its add's key is released") && l.contains(&id))
+    });
+    assert_eq!(unseen_released(&fx.env), [(id.clone(), false)]);
+    assert_eq!(unseen_removed(&fx.env), [(id.clone(), true)]);
+    assert_eq!(key_rows(&fx.env, &key), 1);
+    let mut app = fx.app_in(&other);
+    assert_eq!(add_state_read(&mut app, &id), ("undone".to_string(), None));
+    drop(app);
     fx.env.register_workspace(&fx.ws, true);
-    fx.start();
     let mut app = fx.app();
-    let mut cli = fx.cli();
     let args = json!({"kind": "drive", "volume_guid": GUID});
-    approve_from(&mut app, &mut cli, &args, &key);
-    let added = cli.tool("backup.destination_add", args, Some(&key));
-    assert_eq!(added["status"], "ok", "{added}");
+    let again = app.tool("backup.destination_add", args, Some(&key));
     assert_eq!(
-        lil_core::backup::records::load(&fx.env.env).unwrap().len(),
-        1
+        again["status"], "pending_confirmation",
+        "a new call: {again}"
     );
-    drop(cli);
+    assert!(unseen_marks(&fx.env).is_empty());
     drop(app);
     fx.stop();
 }

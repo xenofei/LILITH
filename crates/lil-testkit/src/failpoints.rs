@@ -64,8 +64,8 @@ pub const NAMES: &[&str] = &[
     "backup.before_add_state_records",
     // A retry of the new drives a start left, with the destinations' lock held, before it decides.
     "backup.before_left_retry",
-    // The hub's release of a key in a workspace not open here, with its locks taken.
-    "workspace.forget_key_locked",
+    // The hub's open of a workspace, once the keys pending there of undone adds are released.
+    "workspace.pending_keys_released",
     "backup.unseen_clear",
     "backup.unseen_flag",
     "backup.key_release",
