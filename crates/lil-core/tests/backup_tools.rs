@@ -6823,9 +6823,22 @@ fn a_replay_while_its_drive_is_kept_gets_the_stored_ok() {
         set: vec![reached.clone(), gone_held.clone(), gone_release.clone()],
         clear: vec![holding.clone()],
     };
-    // The replay is let go only once the round that released its key has dropped the held key
-    // (`Backups::decide_left`, on `Release::Done`): else it would be refused as a held key's,
+    // The replay is let go only once its key is released and no longer held, by whichever path
+    // released it: a retry round (`Backups::decide_left`, on `Release::Done`) or the workspace's
+    // key retry (`Backups::release_pending`). Each drops the held key after it records the key
+    // released, then hits `backup.key_unheld`. Else the replay would be refused as a held key's,
     // never reaching the check by content this test is about.
+    let unheld = Arc::new(AtomicBool::new(false));
+    {
+        let unheld = unheld.clone();
+        fx.fp.on(
+            "backup.key_unheld",
+            Box::new(move || {
+                unheld.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+    }
     fx.left_retry = Some(Duration::from_millis(300));
     fx.start();
     let mut app = fx.app();
@@ -6837,8 +6850,8 @@ fn a_replay_while_its_drive_is_kept_gets_the_stored_ok() {
         reached.load(Ordering::SeqCst)
     });
     fails.store(false, Ordering::SeqCst);
-    wait_until("the retry released the key", || {
-        key_rows(&fx.env, &key) == 0
+    wait_until("the key is released and no longer held", || {
+        unheld.load(Ordering::SeqCst) && unseen_released(&fx.env) == [(id.clone(), true)]
     });
     // A retry round waits, with the lock, till the replay is held; then it keeps the drive.
     gate.store(true, Ordering::SeqCst);

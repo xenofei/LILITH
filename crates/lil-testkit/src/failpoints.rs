@@ -73,6 +73,8 @@ pub const NAMES: &[&str] = &[
     "backup.unseen_clear",
     "backup.unseen_flag",
     "backup.key_release",
+    // Once an unseen add's released key is no longer held (a retry, or a workspace's release).
+    "backup.key_unheld",
     "backup.unseen_read",
     "backup.before_unseen_pass",
     "backup.learned_read",
@@ -144,7 +146,7 @@ mod tests {
             "store.between_renames=abort,watch.start=unsupported,store.write_temp=disk_full"
         );
         // Every name and action of the closed lists is accepted.
-        assert_eq!((NAMES.len(), ACTIONS.len()), (57, 5));
+        assert_eq!((NAMES.len(), ACTIONS.len()), (58, 5));
         for name in NAMES {
             for action in ACTIONS {
                 assert_eq!(spec(&[(name, action)]), format!("{name}={action}"));
