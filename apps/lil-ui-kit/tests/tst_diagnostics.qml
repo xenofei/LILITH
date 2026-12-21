@@ -1329,8 +1329,9 @@ TestCase {
         }
     }
 
-    // The line names the oldest of the databases' last whole checks; a database not checked whole
-    // for 14 days gets a quiet note with "Check now", which starts `integrity.run`; none otherwise.
+    // The line names the oldest of the databases' last whole checks, or says not every database has
+    // had one yet; a database not checked whole for 14 days gets a quiet note with "Check now", which
+    // starts `integrity.run` and stays disabled until its job ends; none otherwise.
     function test_an_overdue_database_gets_a_note_and_check_now() { // spec: OPS-109
         const fresh = [{role: "workspace state", last_checked: "2026-12-18T12:00:00Z", overdue: false},
                        {role: "suite state", last_checked: "2026-12-10T12:00:00Z", overdue: false}]
@@ -1344,13 +1345,25 @@ TestCase {
         verify(!shows(panel.status, "hasn't been fully checked"), texts(panel.status).join(" | "))
         verify(!button(panel.status, "Check now"), "no button while nothing is overdue")
 
+        // One never checked whole: the line says so rather than name the other's date.
+        const unchecked = [{role: "workspace state", last_checked: "2026-12-18T12:00:00Z", overdue: false},
+                           {role: "suite state", last_checked: null, overdue: false}]
         answered = {}
         panel = makePanel(makeCore())
+        load(panel.core, {"integrity.status": ok(integrity({cursor_percent: 100, last_full: "2026-12-19T12:00:00Z",
+                                                            databases: unchecked}))})
+        tryCompare(integrityLine(panel), "text",
+                   "Integrity: everything matches its record (checked 19 December 2026; "
+                   + "not every database fully checked yet)", 5000)
+
+        answered = {}
+        const core = makeCore()
+        panel = makePanel(core)
         const overdue = [{role: "workspace state", last_checked: "2026-12-18T12:00:00Z", overdue: false},
                          {role: "suite state", last_checked: null, overdue: true}]
-        load(panel.core, {"integrity.status": ok(integrity({cursor_percent: 30, databases: overdue}))})
+        load(core, {"integrity.status": ok(integrity({cursor_percent: 30, databases: overdue}))})
         tryCompare(integrityLine(panel), "text",
-                   "Integrity: checking, 30% of this round done (databases fully checked 18 December 2026)", 5000)
+                   "Integrity: checking, 30% of this round done (not every database fully checked yet)", 5000)
         tryVerify(() => shows(panel.status, "The suite's state database hasn't been fully checked for 14 days; "
                                             + "LILITH checks it when the PC is quiet."), 5000,
                   texts(panel.status).join(" | "))
@@ -1358,14 +1371,47 @@ TestCase {
         const check = button(panel.status, "Check now")
         verify(check, "Check now")
         check.click()
-        const call = nextCall(panel.core, isTool("integrity.run"))
+        const call = nextCall(core, isTool("integrity.run"))
         compare(call.args, {})
         verify(!button(panel.status, "Check now").enabled, "one at a time")
         answered[call.id] = true
-        verify(panel.core.respond(call.id, ok({job: {job_id: "j_0000000000000001", status: "queued"}})))
+        const job = "j_0000000000000001"
+        verify(core.respond(call.id, ok({job: {job_id: job, status: "queued"}})))
+        // The job is followed: "Check now" waits while it runs.
+        tryVerify(() => core.subscribed.indexOf("job:" + job) >= 0, 5000, "the job is followed")
+        answer(core, isTool("integrity.status"), ok(integrity({cursor_percent: 30, databases: overdue})))
+        core.emit("job:" + job, "event", Shapes.jobStatusEvent({job_id: job, status: "running"}))
+        wait(50)
+        verify(!button(panel.status, "Check now").enabled, "disabled while its job runs")
+        // Its end reads the line again and frees the button.
+        const reads = callsOf(core, "integrity.status").length
+        core.emit("job:" + job, "event", Shapes.jobStatusEvent({job_id: job, status: "succeeded"}))
         tryVerify(() => button(panel.status, "Check now").enabled, 5000)
-        // The status is read again.
-        answer(panel.core, isTool("integrity.status"), ok(integrity({cursor_percent: 30, databases: overdue})))
+        compare(core.subscriberCount("job:" + job), 0, "the job is no longer followed")
+        tryVerify(() => callsOf(core, "integrity.status").length === reads + 1, 5000, "read again at the end")
+        answer(core, isTool("integrity.status"), ok(integrity({cursor_percent: 100, last_full: "2026-12-20T12:00:00Z",
+                                                                databases: fresh})))
+        tryCompare(integrityLine(panel), "text",
+                   "Integrity: everything matches its record (checked 20 December 2026; "
+                   + "databases fully checked 10 December 2026)", 5000)
+
+        // A job that fails says why, and frees the button.
+        answered = {}
+        const failing = makeCore()
+        panel = makePanel(failing)
+        load(failing, {"integrity.status": ok(integrity({cursor_percent: 30, databases: overdue}))})
+        tryVerify(() => button(panel.status, "Check now"), 5000)
+        button(panel.status, "Check now").click()
+        const again = nextCall(failing, isTool("integrity.run"))
+        answered[again.id] = true
+        const other = "j_0000000000000002"
+        verify(failing.respond(again.id, ok({job: {job_id: other, status: "queued"}})))
+        tryVerify(() => failing.subscribed.indexOf("job:" + other) >= 0, 5000)
+        failing.emit("job:" + other, "event", Shapes.jobStatusEvent({job_id: other, status: "failed",
+            error: {code: "state.unavailable", message: "The suite's state database can't be read: locked"}}))
+        tryVerify(() => button(panel.status, "Check now").enabled, 5000)
+        tryVerify(() => shows(panel.status, "The suite's state database can't be read: locked"), 5000,
+                  texts(panel.status).join(" | "))
     }
 
     // Each finding in words with "Restore from backup", which opens Restore with its file, or the

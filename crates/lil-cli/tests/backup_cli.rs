@@ -27,7 +27,7 @@ const BLUE: &str = "dst_bbbb0002";
 const RED: &str = "dst_aaaa0001";
 
 const NO_DESTINATION: &str = "There is no backup drive yet. Add one in the Backups panel.";
-const UNKNOWN_ID: &str = "destination: no backup destination has this id.";
+const UNKNOWN_ID: &str = "That backup drive isn't set up here any more.";
 
 /// The phases' words (Appendix L "Words").
 const PHASES: [&str; 5] = [

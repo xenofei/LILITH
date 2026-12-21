@@ -429,7 +429,7 @@ pub const RECONNECT_NOT_A_SHEET_PASSWORD: &str = "That isn't a recovery sheet's 
     has 52 letters and digits in groups of four. Nothing was changed.";
 /// `backup/add`'s, and `backup/reconnect`'s, refusal of a drive that holds a destination here
 /// already (Appendix L).
-const DRIVE_TAKEN: &str = "volume_guid: that drive holds a backup destination already.";
+const DRIVE_TAKEN: &str = "That drive already holds a backup destination.";
 
 /// A reconnected drive's label: its volume's, else [`DEFAULT_LABEL`].
 fn volume_label(volume: &Volume) -> String {
@@ -1097,7 +1097,7 @@ impl Backups {
             .find(|r| r.id == args.destination)
         else {
             return Err(invalid(
-                "destination: no backup destination has this id.",
+                "That backup drive isn't set up here any more.",
                 trace_id,
             ));
         };
@@ -1287,7 +1287,10 @@ impl Backups {
         owner_only(&ctx.session.caller, trace)?;
         let tag = args.tag.unwrap_or_else(|| TAG_MANUAL.to_string());
         if tag != TAG_MANUAL {
-            return Err(invalid("tag: only manual can be given.", trace));
+            return Err(invalid(
+                "Only a manual backup can be started this way.",
+                trace,
+            ));
         }
         let records = self.records(trace)?;
         // A destination LILITH is still checking, named, or the only kind there is.
@@ -1310,7 +1313,7 @@ impl Backups {
             Some(d) if records.iter().any(|r| r.id == d) => vec![d],
             Some(_) => {
                 return Err(invalid(
-                    "destination: no backup destination has this id.",
+                    "That backup drive isn't set up here any more.",
                     trace,
                 ));
             }
@@ -1545,13 +1548,16 @@ impl Backups {
             return Err(refused);
         }
         if args.kind != KIND_DRIVE {
-            return Err(invalid("kind: only drive can be given.", trace_id));
+            return Err(invalid(
+                "Only a drive can be added as a backup destination.",
+                trace_id,
+            ));
         }
         if let Some(label) = &args.label
             && !records::valid_label(label)
         {
             return Err(invalid(
-                "label: 1 to 64 characters, with no control character.",
+                "A drive's name has 1 to 64 characters, and no control characters.",
                 trace_id,
             ));
         }
@@ -1569,7 +1575,7 @@ impl Backups {
             .find(|v| v.guid.eq_ignore_ascii_case(&args.volume_guid))
         else {
             return Err(invalid(
-                "volume_guid: no connected drive has this volume GUID.",
+                "That drive isn't connected. Connect it, then try again.",
                 trace_id,
             ));
         };
@@ -1822,8 +1828,8 @@ impl Backups {
                     return;
                 }
                 // The key first, so a retry never replays the answer of an add undone. A retry
-                // in the few milliseconds till the record goes is refused at its ask ("that
-                // drive holds a backup destination already": the ask doesn't wait for the
+                // in the few milliseconds till the record goes is refused at its ask ("That
+                // drive already holds a backup destination.": the ask doesn't wait for the
                 // lock); the refusal writes nothing and frees its key, so the same key can be
                 // sent again. A retry past the ask waits for the lock, held till the undo is done.
                 release.release().await;
@@ -2889,7 +2895,7 @@ impl Backups {
             .into_iter()
             .map(|(r, _)| r)
             .find(|r| r.id == id)
-            .ok_or_else(|| invalid("id: no backup destination has this id.", trace_id))
+            .ok_or_else(|| invalid("That backup drive isn't set up here any more.", trace_id))
     }
 
     async fn remove(
@@ -2940,7 +2946,10 @@ impl Backups {
             .await
             .map_err(|e| e.to_error(trace))?;
         if !removed {
-            return Err(invalid("id: no backup destination has this id.", trace));
+            return Err(invalid(
+                "That backup drive isn't set up here any more.",
+                trace,
+            ));
         }
         if let Err(e) = self.shared.secrets.remove(&entry(&record.id)) {
             tracing::warn!(destination = %record.id, error = %e.0, "a removed backup destination's password entry couldn't be removed");
@@ -3097,7 +3106,7 @@ impl Backups {
             .find(|r| r.id == args.destination)
         else {
             return Err(invalid(
-                "destination: no backup destination has this id.",
+                "That backup drive isn't set up here any more.",
                 trace,
             ));
         };
@@ -3267,7 +3276,7 @@ impl Backups {
         else {
             return Err(final_error(
                 &codes::PARAMS_INVALID,
-                "destination: no backup destination has this id.",
+                "That backup drive isn't set up here any more.",
                 trace,
             ));
         };

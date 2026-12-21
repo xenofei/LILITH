@@ -443,7 +443,14 @@ pub struct WorkspaceHub {
     /// Given the deleted assets each maintenance pass purged (`set_purged_assets_hook`); read
     /// at purge time, so it applies to workspaces opened before it was set too.
     purged_assets_hook: Arc<Mutex<Option<PurgedAssetsHook>>>,
+    /// Given each workspace once it is open (`set_opened_hook`).
+    opened_hook: Mutex<Option<OpenedHook>>,
 }
+
+/// Given each workspace the hub opens, once it is open: the integrity pass notes its database,
+/// whose 14 days without a whole check count from then (OPS-109). The server sets it
+/// (`WorkspaceHub::set_opened_hook`); it must not block.
+pub type OpenedHook = Arc<dyn Fn(&OpenWorkspace) + Send + Sync>;
 
 /// Given, after a maintenance pass of a read-write workspace purged deleted assets
 /// ([`MaintenanceReport::purged_assets`](crate::store::MaintenanceReport)), the workspace's
@@ -492,6 +499,7 @@ impl WorkspaceHub {
             default: Mutex::new(None),
             opens: Mutex::new(Opens::default()),
             purged_assets_hook: Arc::new(Mutex::new(None)),
+            opened_hook: Mutex::new(None),
         });
         hub.refresh_default();
         hub
@@ -500,6 +508,11 @@ impl WorkspaceHub {
     /// Sets the hook each maintenance pass hands the deleted assets it purged to.
     pub fn set_purged_assets_hook(&self, hook: PurgedAssetsHook) {
         *lock(&self.purged_assets_hook) = Some(hook);
+    }
+
+    /// Sets the hook given each workspace once it is open; it doesn't see those already open.
+    pub fn set_opened_hook(&self, hook: OpenedHook) {
+        *lock(&self.opened_hook) = Some(hook);
     }
 
     /// The core's paths.
@@ -791,6 +804,10 @@ impl WorkspaceHub {
             spawn_daily_maintenance(&open, self.purged_assets_hook.clone());
         }
         spawn_verify_ticks(&open);
+        let opened = lock(&self.opened_hook).clone();
+        if let Some(hook) = opened {
+            hook(&open);
+        }
         Ok(open)
     }
 

@@ -422,7 +422,7 @@ async fn run(ctx: &RunCtx, destination: &str, tag: &str) -> Result<RunResult, Ca
         return Ok(refused(
             destination,
             &codes::PARAMS_INVALID,
-            "tag: only manual can be given.",
+            "Only a manual backup can be started this way.",
         ));
     }
     let record = match records::find(&ctx.env, destination) {
@@ -431,7 +431,7 @@ async fn run(ctx: &RunCtx, destination: &str, tag: &str) -> Result<RunResult, Ca
             return Ok(refused(
                 destination,
                 &codes::PARAMS_INVALID,
-                "destination: no backup destination has this id.",
+                "That backup drive isn't set up here any more.",
             ));
         }
         Err(e) => {
