@@ -64,7 +64,8 @@
 //!
 //! The app's one reporting path to Diagnostics: [`diagnostics`] (its reports and passes, and the
 //! offline queue that keeps reports while there is no core link; Appendix M "App reports"), sent
-//! by the bridge's runtime.
+//! by the bridge's runtime; and [`answering`] ("Not answering": a core that is connected but
+//! doesn't answer, APP-034), which the runtime feeds its calls and pings.
 //!
 //! Point and note's build stamp: [`build_stamp`] (the commit, dirty flag and plan branch the app
 //! was built from, QA-097), served to QML by `Core`; and its capture, [`notes_capture`] (a
@@ -79,6 +80,7 @@ extern crate cxx_qt_lib;
 pub mod qt;
 
 pub mod answer_gate;
+pub mod answering;
 pub mod app_state;
 pub mod args;
 pub mod asset_detail;

@@ -15,11 +15,13 @@
 //   "Spend —" stands for it.
 // - **GPU** ("GPU 63 % · 9.5 / 16 GiB · 71 °C"): the `telemetry` topic's samples, whose throttle is
 //   Core's (APP-027).
-// - **Connection:** `Core.connection` in words. While connected, the core can still refuse this
-//   session: another client moved the default (`lil workspace use`, an agent), and it serves only
+// - **Connection:** `Core.connection` in words; "Not answering" while the core is connected but
+//   doesn't answer (APP-034), which the bar treats as having no connection. While connected, the
+//   core can still refuse this session: another client moved the default (`lil workspace use`, an agent), and it serves only
 //   the default. `movedReason` says so, from the `workspace` topic's `default_changed`, or from any
 //   read here refused with `workspace.unsupported` (a hand-edited suite.toml publishes nothing); the
-//   connection banner and both switchers then offer "Use the default workspace". A new hello ends it,
+//   connection banner and both switchers then offer "Use the default workspace". A new hello ends it
+//   (not a spell of "Not answering": that is the same connection, whose refusal stands),
 //   and so does a read made after the refusal and served again (suite.toml edited back by hand, which
 //   publishes nothing): while it stands the bar asks again with a backoff. A "Make this the default"
 //   whose own hello then fails is such a refusal too (`defaultSwitchFailed`), and the notice it
@@ -123,6 +125,8 @@ Rectangle {
     property string _pauseNotice
     // See the header. Shown text; empty while the core serves this session.
     property string movedReason
+    // `core.connection` as the bar last saw it: ready <-> not_answering is the same connection.
+    property string _connectionSeen
     // How many refusals the bar has been told of: a read made before the last one doesn't speak for
     // the core as it is now, and doesn't end the refusal.
     property int _refusals: 0
@@ -182,6 +186,8 @@ Rectangle {
         case "ready": return movedReason !== "" ? "Workspace refused" : "Connected"
         case "connecting": return "Connecting…"
         case "reconnecting": return "Reconnecting…"
+        // Connected, but the core hasn't answered for a while (APP-034, runtime.rs `NOT_ANSWERING`).
+        case "not_answering": return "Not answering"
         case "incompatible": return "Core incompatible"
         // The core words its own states (runtime.rs `unavailable_json`), the bar's and the banner's alike.
         case "unavailable": return core.unavailable && core.unavailable.label ? core.unavailable.label : "Core unavailable"
@@ -398,6 +404,7 @@ Rectangle {
     Component.onCompleted: {
         if (!core)
             return
+        _connectionSeen = core.connection
         CoreCall.subscribe(core, "telemetry", root, (kind, seq, data) => root.onTelemetry(kind, data))
         CoreCall.subscribe(core, "caps", root, () => root.requestCapsRead())
         CoreCall.subscribe(core, "usage", root, () => root.requestCapsRead())
@@ -412,7 +419,10 @@ Rectangle {
             root.movedReason = ""
         }
         function onConnectionChanged() {
-            root.movedReason = ""
+            const same = c => c === "ready" || c === "not_answering"
+            if (!same(root._connectionSeen) || !same(root.core.connection))
+                root.movedReason = ""
+            root._connectionSeen = root.core.connection
             capsRetry.stop()
             if (root.coreReady && (root._capsFailed || !root.capsView)) {
                 root._capsRetryMs = 0
@@ -596,7 +606,8 @@ Rectangle {
                 text: root.connectionText()
                 name: "Core connection: " + text
                 kind: state_ === "ready" ? (root.movedReason !== "" ? "danger" : "ok")
-                      : state_ === "reconnecting" || state_ === "connecting" ? "warning" : "danger"
+                      : state_ === "reconnecting" || state_ === "connecting" || state_ === "not_answering"
+                        ? "warning" : "danger"
             }
 
             LIconButton {

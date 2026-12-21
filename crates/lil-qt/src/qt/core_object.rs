@@ -1,7 +1,8 @@
 //! `Core`, the QML singleton of module `Lilith.Core` (APP-028): the app's one connection to the
 //! core.
 //!
-//! - **Properties:** `connection` (`connecting`, `ready`, `reconnecting`, `incompatible` or
+//! - **Properties:** `connection` (`connecting`, `ready`, `not_answering` (ready, but the core
+//!   doesn't answer: the runtime's "Not answering", APP-034), `reconnecting`, `incompatible` or
 //!   `unavailable`), `coreProtocol`, `coreTakesAllTopics` (the connection is ready and its core
 //!   takes the topic `*`, from its hello's protocol and `lil_protocol::ALL_TOPICS_SINCE`; false
 //!   otherwise), `workspace` (`{id, path}`, or null), `project` (the
@@ -14,7 +15,8 @@
 //!   workspace, else "Core unavailable" and "The core isn't available"; else null),
 //!   `channelScheme`, `startTimes` (`{firstFrameMs, interactiveMs}` of this start, APP-136, as
 //!   they become known), `buildId` (this app's own) and `coreBuildId` (the `build_id` of the core's
-//!   hello; empty until one is in), `proofWarning` (ARCH-027: the connection's core didn't prove
+//!   hello; empty until one is in), `coreInstance` (its `instance_id`, the same way: another one
+//!   is a restarted core), `proofWarning` (ARCH-027: the connection's core didn't prove
 //!   it holds its pipe and the session carried on with it, in words; set at each `ready`, empty
 //!   when the core proved it), and the build stamp (`build_stamp`, QA-097): `sourceCommit`
 //!   (the commit this app was built from, empty when unstamped), `sourceDirty`, `planBranch` (its
@@ -102,6 +104,7 @@ pub mod qobject {
         #[qproperty(QString, core_protocol, READ, NOTIFY)]
         #[qproperty(bool, core_takes_all_topics, READ, NOTIFY)]
         #[qproperty(QString, core_build_id, READ, NOTIFY)]
+        #[qproperty(QString, core_instance, READ, NOTIFY)]
         #[qproperty(QString, proof_warning, READ, NOTIFY)]
         #[qproperty(QVariant, workspace, READ, NOTIFY)]
         #[qproperty(QString, project, READ, NOTIFY)]
@@ -222,6 +225,7 @@ pub struct CoreRust {
     core_protocol: QString,
     core_takes_all_topics: bool,
     core_build_id: QString,
+    core_instance: QString,
     proof_warning: QString,
     workspace: QVariant,
     /// The id of `workspace`, which each `call` and `app_call` is bound to.
@@ -250,6 +254,7 @@ impl Default for CoreRust {
             core_protocol: QString::default(),
             core_takes_all_topics: false,
             core_build_id: QString::default(),
+            core_instance: QString::default(),
             proof_warning: QString::default(),
             workspace: QVariant::default(),
             shown_workspace: ShownWorkspace::default(),
@@ -334,6 +339,11 @@ fn apply(mut core: Pin<&mut Core>, batch: Vec<Delivery>) {
                 if let (true, Some(build_id)) = (build_id_changed, build_id) {
                     core.as_mut().rust_mut().core_build_id = build_id;
                 }
+                let instance = view.core_instance.map(|i| QString::from(i.as_str()));
+                let instance_changed = instance.as_ref().is_some_and(|i| core.core_instance != *i);
+                if let (true, Some(instance)) = (instance_changed, instance) {
+                    core.as_mut().rust_mut().core_instance = instance;
+                }
                 let warning = view.proof_warning.map(|w| QString::from(w.as_str()));
                 let warning_changed = warning.as_ref().is_some_and(|w| core.proof_warning != *w);
                 if let (true, Some(warning)) = (warning_changed, warning) {
@@ -362,6 +372,9 @@ fn apply(mut core: Pin<&mut Core>, batch: Vec<Delivery>) {
                 }
                 if build_id_changed {
                     core.as_mut().core_build_id_changed();
+                }
+                if instance_changed {
+                    core.as_mut().core_instance_changed();
                 }
                 if warning_changed {
                     core.as_mut().proof_warning_changed();

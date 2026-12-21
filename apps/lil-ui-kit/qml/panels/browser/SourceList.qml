@@ -37,6 +37,31 @@
 // disk): the trash entry a delete answered, or one a save replaced (`replaced_entry_id` in its
 // answer or in the `workspace` event). It goes when its restore succeeds (the keyboard, if on
 // Restore, goes to the list) or another entry takes its place. Its restore's refusal is said on it.
+// While an entry's restore is out (a long call, PDF-R22) its Restore is off, so one click sends
+// one `trash.restore`; after `slowWaitMs` (CoreCall.SLOW_WAIT_MS) with no answer the line says
+// "This is taking longer than usual." with "Hide" (SlowWaitLine, PDF-R23), which hides that line
+// only: the restore stays out and its answer is taken as any other. A restore never replaces what
+// a list holds now (`trash.restore_conflict`), except the earlier list of a save, which swaps and
+// leaves the list it replaced in the trash (its entry becomes this line), so nothing changed
+// meanwhile is lost. A lost connection (`core.unreachable` that may have been sent) says it may or
+// may not be back:
+// - a deleted list: "“<name>” may or may not be back: the connection was lost before the answer
+//   came. The sources list will show it if it is." It is read back by its id (kept from the
+//   delete; a restore merges the entry back under it): each collections read that lands after,
+//   in the same workspace, says "“<name>” is back." when the id is listed (the line goes, as
+//   after a success), and, once the core's instance (`Core.coreInstance`) isn't the one the
+//   restore was sent to (it restarted, so the restore ended with it), "“<name>” wasn't brought
+//   back." when it isn't (the line stays, to restore it again). The collections are read again
+//   at each ready while it waits, and on the `collection` event a restore publishes on
+//   `workspace`; from the same core, which may still be at it, the words stay until a read lists
+//   it. A restore the same core refuses, or that never reached it, publishes nothing, so its
+//   words stay until the core restarts. No timer;
+// - a list a save replaced: "The earlier list of “<name>” may or may not be back: the connection
+//   was lost before the answer came. Open “<holder>” under Collections (or Saved searches) to see
+//   which list it holds.", `<holder>` the name of the row that holds its id now. It isn't read
+//   back: the swap keeps the id, so the collections list holds that id either way, and no tool
+//   reads one trash entry's contents. The words go once that source is chosen (when it is shown
+//   already too) or the line's entry changes (a swap that went through names its own).
 //
 // One tab stop for the list (role List, its rows ListItem): the arrow keys move, Space or Return
 // (or a click) chooses the row's source (`sourceChosen(key)`). Whenever the source shown changes,
@@ -69,10 +94,24 @@ Column {
     // Each list has been read once in this workspace.
     property bool projectsRead: false
     property bool collectionsRead: false
-    // The latest deleted or replaced list of this session: {entryId, name, replaced}, or null.
+    // The latest deleted or replaced list of this session: {entryId, name, replaced, id}, or null
+    // (`id`: the list's).
     property var recentlyDeleted: null
     // What went wrong with the last write or read, in words; "" when nothing.
     property string message
+    // How long a restore waits before the line says so (CoreCall.SLOW_WAIT_MS). A test may lower it.
+    property int slowWaitMs: CoreCall.SLOW_WAIT_MS
+    // The trash entries whose restore is out, and those of them that have waited long and whose
+    // line wasn't hidden ({entry_id: true}).
+    property var _restoring: ({})
+    property var _slowRestores: ({})
+    // A restore that lost its connection (see the header): {recent, instance, workspace, words,
+    // key}; `key` set for a replaced list (the source to open), else it is read back.
+    property var _lostRestore: null
+    // The recently deleted entry's restore is out, and has waited long.
+    readonly property bool restoring: !!recentlyDeleted && _restoring[recentlyDeleted.entryId] === true
+    readonly property bool restoreSlow: !!recentlyDeleted && _slowRestores[recentlyDeleted.entryId] === true
+    readonly property alias restoreSlowLine: restoreSlowLine
 
     readonly property alias view: view
     readonly property alias dialog: dialog
@@ -261,6 +300,7 @@ Column {
                     if (!all.some(c => c.id === id))
                         sourceDeleted("collection:" + id)
                 }
+                _readBackRestore(all)
             } else {
                 inboxCount = s.count
                 inboxMore = s.more
@@ -350,7 +390,7 @@ Column {
             if (typeof data.replaced_entry_id === "string" && data.replaced_entry_id !== "") {
                 const name = data.previous && typeof data.previous.name === "string" ? data.previous.name
                            : (collections.find(c => c.id === data.id) || {}).name || ""
-                recentlyDeleted = {entryId: data.replaced_entry_id, name: name, replaced: true}
+                recentlyDeleted = {entryId: data.replaced_entry_id, name: name, replaced: true, id: data.id}
             }
             break
         case "rescan":
@@ -394,6 +434,7 @@ Column {
         collectionsRead = false
         _named = {}
         recentlyDeleted = null
+        _lostRestore = null
         message = ""
         dialog.close()
         reread("all")
@@ -432,7 +473,7 @@ Column {
             if (!root.connected)
                 return
             for (const w of ["projects", "collections", "inbox"]) {
-                if (root._failed[w])
+                if (root._failed[w] || (w === "collections" && root._lostRestore && root._lostRestore.key === ""))
                     root.reread(w)
             }
         }
@@ -487,7 +528,8 @@ Column {
                 const s = (r && r.structured) || {}
                 dialog.close()
                 if (typeof s.replaced_entry_id === "string" && s.replaced_entry_id !== "")
-                    root.recentlyDeleted = {entryId: s.replaced_entry_id, name: s.collection ? s.collection.name : name, replaced: true}
+                    root.recentlyDeleted = {entryId: s.replaced_entry_id, name: s.collection ? s.collection.name : name, replaced: true,
+                                            id: s.collection && typeof s.collection.id === "string" ? s.collection.id : String(args.id || "")}
                 root.reread("collections")
             },
             error: e => dialog.refuse(root.refusalText(e, name))
@@ -506,7 +548,7 @@ Column {
             ok: r => {
                 const s = (r && r.structured) || {}
                 if (typeof s.entry_id === "string" && s.entry_id !== "")
-                    root.recentlyDeleted = {entryId: s.entry_id, name: name, replaced: false}
+                    root.recentlyDeleted = {entryId: s.entry_id, name: name, replaced: false, id: id}
                 root.sourceDeleted("collection:" + id)
                 // The button goes off once the source shown falls back: the keyboard to the list.
                 if (deleteButton.activeFocus)
@@ -517,14 +559,76 @@ Column {
         })
     }
 
+    // A deleted list's restore that lost its connection, read back from the collections read
+    // `all` (see the header).
+    function _readBackRestore(all) {
+        const r = _lostRestore
+        if (!r || r.key !== "" || r.workspace !== workspaceId())
+            return
+        const name = "“" + shown(r.recent.name, 80) + "”"
+        const said = message === r.words
+        if (all.some(c => c.id === r.recent.id)) {
+            _lostRestore = null
+            if (restoreButton.activeFocus)
+                view.forceActiveFocus(Qt.OtherFocusReason)
+            if (recentlyDeleted === r.recent)
+                recentlyDeleted = null
+            if (said)
+                message = name + " is back."
+            return
+        }
+        const now = String(core.coreInstance || "")
+        if (r.instance !== "" && now !== "" && now !== r.instance && connected) {
+            _lostRestore = null
+            if (said)
+                message = name + " wasn't brought back."
+        }
+    }
+
+    // A replaced list's words go once its source is shown or the line's entry changes.
+    // `opened`: a source just chosen, the one shown already included (`choose`); else `chosen`.
+    function _lookedAt(opened) {
+        const r = _lostRestore
+        const at = opened === undefined ? chosen : opened
+        if (!r || r.key === "" || (at !== r.key && recentlyDeleted === r.recent))
+            return
+        _lostRestore = null
+        if (message === r.words)
+            message = ""
+    }
+
+    onRecentlyDeletedChanged: _lookedAt()
+
+    // `map` with `id` on or off, a new object (a binding sees it).
+    function _marked(map, id, on) {
+        const m = Object.assign({}, map)
+        if (on)
+            m[id] = true
+        else
+            delete m[id]
+        return m
+    }
+
     function restoreRecent() {
         const recent = recentlyDeleted
-        if (!connected || !recent)
+        if (!connected || !recent || _restoring[recent.entryId] === true)
             return
+        const id = recent.entryId
+        _restoring = _marked(_restoring, id, true)
         message = ""
-        CoreCall.call(core, "trash.restore", {entry_id: recent.entryId}, {
+        _lostRestore = null
+        const instance = String(core.coreInstance || "")
+        const ws = workspaceId()
+        const ended = () => {
+            root._restoring = root._marked(root._restoring, id, false)
+            root._slowRestores = root._marked(root._slowRestores, id, false)
+        }
+        CoreCall.call(core, "trash.restore", {entry_id: id}, {
             owner: root,
+            slowAfterMs: root.slowWaitMs,
+            slow: () => root._slowRestores = root._marked(root._slowRestores, id, true),
             ok: () => {
+                ended()
                 // The button goes with its line: the keyboard to the list.
                 if (restoreButton.activeFocus)
                     view.forceActiveFocus(Qt.OtherFocusReason)
@@ -532,8 +636,31 @@ Column {
                     root.recentlyDeleted = null
                 root.reread("collections")
             },
-            error: e => root.message = "“" + root.shown(recent.name, 80) + "” wasn't brought back: "
-                                       + root.shown(e && e.message ? e.message : "the core didn't answer.", 200)
+            error: e => {
+                ended()
+                const name = "“" + root.shown(recent.name, 80) + "”"
+                if (e && e.code === "core.unreachable" && !(e.data && e.data.sent === false)) {
+                    if (recent.replaced) {
+                        // The row that holds its id now: what to open, by its name there.
+                        const c = root.collections.find(c => c.id === recent.id)
+                        const holder = c ? "“" + root.shown(c.name, 80) + "”" : name
+                        root.message = "The earlier list of " + name + " may or may not be back: the connection was lost "
+                                       + "before the answer came. Open " + holder + " under "
+                                       + (c && c.kind === "search" ? "Saved searches" : "Collections")
+                                       + " to see which list it holds."
+                    } else {
+                        root.message = name + " may or may not be back: the connection was lost before the answer "
+                                       + "came. The sources list will show it if it is."
+                    }
+                    root._lostRestore = {recent: recent, instance: instance, workspace: ws, words: root.message,
+                                         key: recent.replaced ? "collection:" + String(recent.id || "") : ""}
+                    if (!recent.replaced && root.connected)
+                        root.reread("collections")
+                    return
+                }
+                root.message = name + " wasn't brought back: "
+                               + root.shown(e && e.message ? e.message : "the core didn't answer.", 200)
+            }
         })
     }
 
@@ -563,11 +690,18 @@ Column {
 
     onRowsChanged: place()
     // The current row follows the source shown.
-    onChosenChanged: view.currentIndex = rows.findIndex(r => r.key === chosen)
+    onChosenChanged: {
+        view.currentIndex = rows.findIndex(r => r.key === chosen)
+        _lookedAt()
+    }
 
     function choose(index) {
-        if (index >= 0 && index < sourceModel.count)
-            sourceChosen(sourceModel.get(index).key)
+        if (index < 0 || index >= sourceModel.count)
+            return
+        const key = sourceModel.get(index).key
+        sourceChosen(key)
+        // Chosen while already shown: `chosen` doesn't change, and the words still go.
+        _lookedAt(key)
     }
 
     spacing: Theme.spacing / 2
@@ -827,7 +961,23 @@ Column {
             core: root.core
             requiresCore: true
             Accessible.name: "Restore " + recentText.text.replace(/^Recently deleted: /, "")
+            Accessible.description: root.restoring ? "Its restore is out." : ""
+            enabled: !root.restoring
             onClicked: root.restoreRecent()
+        }
+
+        SlowWaitLine {
+            id: restoreSlowLine
+            objectName: "restoreSlowLine"
+            kind: "hide"
+            shown: root.restoreSlow
+            buttonDescription: "Hides this line. The restore goes on, and this list shows what it came to."
+            onChosen: {
+                // The button goes with the line: the keyboard to the list.
+                if (restoreSlowLine.button.activeFocus)
+                    view.forceActiveFocus(Qt.OtherFocusReason)
+                root._slowRestores = root._marked(root._slowRestores, root.recentlyDeleted.entryId, false)
+            }
         }
     }
 

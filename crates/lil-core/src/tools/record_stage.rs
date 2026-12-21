@@ -12,7 +12,8 @@
 //! stay as listed orphans, ARCH-075); nothing after the manifest edit does. A plan left by a
 //! call that didn't end `ok` is dropped unwritten, and with it any version-lock guard. Once
 //! [`apply_record`] returns `Ok`, the work the tool left with `RecordSlot::after` starts in its
-//! own task; otherwise it is dropped.
+//! own task; otherwise it is dropped, and the work left with `RecordSlot::on_failed` runs with
+//! the error's code.
 //! Repairs and QA (CORE-025's middle steps) are the empty stages between ingest (Execute) and
 //! this one.
 
@@ -104,9 +105,11 @@ impl RecordStage for WorkspaceRecord {
                 }
                 Err(e) => {
                     tracing::warn!(answered = true, tool = %d.name, trace_id = %ctx.trace_id, error = %e, "the Record stage failed");
-                    *out = Outcome::Error {
-                        error: e.to_error(&ctx.trace_id),
-                    };
+                    let error = e.to_error(&ctx.trace_id);
+                    if let Some(failed) = ctx.record.take_on_failed() {
+                        failed(&error.code);
+                    }
+                    *out = Outcome::Error { error };
                 }
             }
         })

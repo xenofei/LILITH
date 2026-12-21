@@ -815,6 +815,161 @@ TestCase {
         compare(open(core, "trash.restore")[0].args, {entry_id: "tr_4"})
     }
 
+    // PDF-R23: while an entry's restore is out one click has sent the one restore; after the
+    // slow-call wait the line says so, and "Hide" hides that line only. A restore that ends late is
+    // taken as any other: a swap leaves the list it replaced (one saved meanwhile) as the recently
+    // deleted entry, so nothing saved meanwhile is lost.
+    function test_a_slow_restore_is_sent_once_and_can_be_hidden() { // spec: APP-157, CORE-155, APP-034
+        const core = makeCore()
+        const panel = makePanel(core)
+        ready(core, panel, plain("p", 3))
+        const sources = panel.sources
+        sources.slowWaitMs = 2000
+        core.emit("workspace", "event", Shapes.collectionEvent(c1, {id: c1, name: "Moodboard", kind: "collection", refs: ["p/p_000"]}, "tr_1"))
+        tryVerify(() => sources.recentLine.visible, 2000)
+        answerLists(core)
+        clickRow(panel, sources.restoreButton)
+        // Before anything runs the event loop: the timer can't have fired.
+        verify(!sources.restoreSlowLine.visible, "no line before the slow-call wait")
+        tryVerify(() => open(core, "trash.restore").length === 1, 2000)
+        const r = open(core, "trash.restore")[0]
+        verify(!sources.restoreButton.enabled, "off while its restore is out")
+        sources.restoreRecent()
+        mouseClick(sources.restoreButton)
+        compare(core.calls.filter(c => c.name === "trash.restore").length, 1, "a second click sends nothing")
+        tryVerify(() => sources.restoreSlowLine.visible, 5000)
+        compare(sources.restoreSlowLine.text, "This is taking longer than usual.")
+        compare(sources.restoreSlowLine.button.text, "Hide")
+        clickRow(panel, sources.restoreSlowLine.button)
+        tryVerify(() => !sources.restoreSlowLine.visible, 2000, "hidden")
+        verify(!sources.restoreButton.enabled, "the restore is still out")
+        compare(core.cancelled.indexOf(r.id), -1, "and goes on")
+        compare(core.calls.filter(c => c.name === "trash.restore").length, 1)
+
+        // Moodboard was saved again meanwhile; the restore then ends, swapping the lists.
+        answer(core, r, Shapes.trashRestored())
+        core.emit("workspace", "event", Shapes.collectionEvent(c1, {id: c1, name: "Moodboard", kind: "collection", refs: ["p/p_000"]}, "tr_2"))
+        tryVerify(() => sources.recentlyDeleted !== null && sources.recentlyDeleted.entryId === "tr_2", 2000)
+        compare(find(sources.recentLine, "recentlyDeletedText").text, "Recently deleted: the earlier list of “Moodboard”")
+        verify(sources.restoreButton.enabled, "the list saved meanwhile can be brought back")
+        verify(!sources.restoreSlowLine.visible)
+    }
+
+    // PDF-R23 (T30-late-readback): a restore whose connection was lost may have gone through, so
+    // it isn't said to have failed: the line says it may or may not be back. A list a save
+    // replaced says where to look, until that source is shown or the line's entry changes. A
+    // deleted list is read back by its id: listed, it is back; not listed once the core restarted,
+    // it wasn't brought back; not listed by the same core, the words stay.
+    function test_a_restore_that_lost_its_connection_may_be_back() { // spec: APP-157, CORE-155, APP-034
+        const core = makeCore()
+        const panel = makePanel(core)
+        ready(core, panel, plain("p", 3))
+        const sources = panel.sources
+        // The earlier list was called "Old board"; the row that holds its id now, "Moodboard".
+        const lostReplaced = "The earlier list of “Old board” may or may not be back: the connection was lost before "
+                             + "the answer came. Open “Moodboard” under Collections to see which list it holds."
+        const loseRestore = () => {
+            clickRow(panel, sources.restoreButton)
+            tryVerify(() => open(core, "trash.restore").length === 1, 2000)
+            core.applyState({connection: "reconnecting"})
+            answer(core, open(core, "trash.restore")[0], {status: "error", error: Shapes.unreachable("closed")})
+            tryVerify(() => sources.message !== "", 2000)
+        }
+        core.emit("workspace", "event", Shapes.collectionEvent(c1, {id: c1, name: "Old board", kind: "collection", refs: ["p/p_000"]}, "tr_1"))
+        tryVerify(() => sources.recentLine.visible, 2000)
+        answerLists(core)
+        // A replaced list: where to look, until it is shown.
+        loseRestore()
+        compare(sources.message, lostReplaced)
+        verify(sources.recentLine.visible)
+        core.applyState({connection: "ready"})
+        answerLists(core)
+        compare(sources.message, lostReplaced, "not read back")
+        clickRow(panel, sourceRow(panel, "collection:" + c1))
+        tryCompare(sources, "message", "", 2000, "gone once that source is shown")
+        // ...also when it is shown already: chosen again.
+        compare(sources.chosen, "collection:" + c1)
+        loseRestore()
+        compare(sources.message, lostReplaced)
+        core.applyState({connection: "ready"})
+        clickRow(panel, sourceRow(panel, "collection:" + c1))
+        tryCompare(sources, "message", "", 2000, "gone once the source shown is chosen again")
+        // ...or until the line's entry changes.
+        clickRow(panel, sourceRow(panel, "all"))
+        loseRestore()
+        compare(sources.message, lostReplaced)
+        core.applyState({connection: "ready"})
+        core.emit("workspace", "event", Shapes.collectionEvent(c1, {id: c1, name: "Moodboard", kind: "collection", refs: ["p/p_001"]}, "tr_2"))
+        tryVerify(() => sources.recentlyDeleted.entryId === "tr_2", 2000)
+        compare(sources.message, "", "gone once the line's entry changes")
+        answerLists(core)
+
+        // A deleted list.
+        const without = collectionRows().filter(c => c.id !== s1)
+        clickRow(panel, sourceRow(panel, "collection:" + s1))
+        clickRow(panel, sources.deleteButton)
+        tryVerify(() => open(core, "collection.delete").length === 1, 2000)
+        answer(core, open(core, "collection.delete")[0], Shapes.collectionDeleted("tr_3"))
+        tryVerify(() => find(sources.recentLine, "recentlyDeletedText").text === "Recently deleted: “Approved heroes”", 2000)
+        answerLists(core, {collections: without})
+        const lostDeleted = "“Approved heroes” may or may not be back: the connection was lost before the answer came. "
+                            + "The sources list will show it if it is."
+        // Not back: the same core doesn't list it (it may still be at it), then a restarted one doesn't.
+        loseRestore()
+        compare(sources.message, lostDeleted)
+        core.applyState({connection: "ready"})
+        tryVerify(() => open(core, "collections.list").length === 1, 2000, "read again at the ready")
+        answerLists(core, {collections: without})
+        compare(sources.message, lostDeleted, "the same core may still be at it")
+        core.applyState({connection: "reconnecting"})
+        core.applyState({connection: "ready", coreInstance: "c_0000000000000002"})
+        tryVerify(() => open(core, "collections.list").length === 1, 2000, "read again at the restart")
+        answerLists(core, {collections: without})
+        tryCompare(sources, "message", "“Approved heroes” wasn't brought back.")
+        verify(sources.recentLine.visible, "it can be restored again")
+        // Back, said by the core's own event: the restore's `collection` event reads the
+        // collections again, and they list its id.
+        loseRestore()
+        compare(sources.message, lostDeleted)
+        core.applyState({connection: "ready"})
+        tryVerify(() => open(core, "collections.list").length === 1, 2000, "read again at the ready")
+        answerLists(core, {collections: without})
+        compare(sources.message, lostDeleted, "not yet")
+        core.emit("workspace", "event", Shapes.collectionEvent(s1))
+        tryVerify(() => open(core, "collections.list").length === 1, 2000, "read again on the event")
+        answerLists(core)
+        tryCompare(sources, "message", "“Approved heroes” is back.")
+        verify(!sources.recentLine.visible, "its line goes, as after a success")
+        const deleteAgain = entry => {
+            clickRow(panel, sourceRow(panel, "collection:" + s1))
+            clickRow(panel, sources.deleteButton)
+            tryVerify(() => open(core, "collection.delete").length === 1, 2000)
+            answer(core, open(core, "collection.delete")[0], Shapes.collectionDeleted(entry))
+            tryVerify(() => sources.recentLine.visible, 2000)
+            answerLists(core, {collections: without})
+        }
+        // Back, found by the read at the ready.
+        deleteAgain("tr_4")
+        loseRestore()
+        core.applyState({connection: "ready"})
+        tryVerify(() => open(core, "collections.list").length === 1, 2000, "read again at the ready")
+        answerLists(core)
+        tryCompare(sources, "message", "“Approved heroes” is back.")
+
+        // Nothing was sent: it wasn't brought back.
+        clickRow(panel, sourceRow(panel, "collection:" + s1))
+        clickRow(panel, sources.deleteButton)
+        tryVerify(() => open(core, "collection.delete").length === 1, 2000)
+        answer(core, open(core, "collection.delete")[0], Shapes.collectionDeleted("tr_5"))
+        tryVerify(() => sources.recentLine.visible, 2000)
+        answerLists(core, {collections: without})
+        clickRow(panel, sources.restoreButton)
+        tryVerify(() => open(core, "trash.restore").length === 1, 2000)
+        answer(core, open(core, "trash.restore")[0], {status: "error", error: Shapes.unreachable("notConnected")})
+        tryCompare(sources, "message", "“Approved heroes” wasn't brought back: The core isn't connected, so nothing was sent. "
+                                       + "Try again once it is.")
+    }
+
     function test_chips_remove_filters() { // spec: APP-157, APP-156
         const core = makeCore()
         const panel = makePanel(core)

@@ -137,7 +137,7 @@ use lil_protocol::codes::{CORE_DRAINING, PARAMS_INVALID};
 use lil_protocol::events_registry::left_out_of_event_log;
 use lil_protocol::{
     ALL_TOPICS, CLIENT_QUEUE, ErrorBody, EventKind, EventParams, HelloResult, Outcome, RetryPolicy,
-    ToolOutput, TopicState, is_subscribable_topic,
+    ToolDescriptor, ToolOutput, TopicState, is_subscribable_topic,
 };
 use serde_json::Value;
 use tokio::sync::mpsc::error::TrySendError;
@@ -332,6 +332,18 @@ impl Session {
         params: Value,
     ) -> Result<Outcome<Value>, ClientError> {
         self.client()?.app_call(method, params).await
+    }
+
+    /// `core/ping` on the current connection ([`Client::ping`]): the app's cheap read of "Not
+    /// answering". [`ClientError::NotConnected`] with no connection.
+    pub async fn ping(&self) -> Result<(), ClientError> {
+        self.client()?.ping().await
+    }
+
+    /// `tools/list` on the current connection ([`Client::list_tools`]): the tools the caller
+    /// may call. [`ClientError::NotConnected`] with no connection.
+    pub async fn list_tools(&self) -> Result<Vec<ToolDescriptor>, ClientError> {
+        self.client()?.list_tools().await
     }
 
     /// [`Session::call_tool`], bound to the workspace `workspace` (module docs, "Bound calls"):

@@ -65,7 +65,7 @@ TestCase {
         fake.calls = []
         fake.cancelled = []
         fake.project = "sketchbook"
-        fake.applyState({connection: "ready", workspace: {id: wsId, path: "D:/art/harbor"}})
+        fake.applyState({connection: "ready", coreInstance: "c_0000000000000001", workspace: {id: wsId, path: "D:/art/harbor"}})
     }
 
     function makeShell() {
@@ -334,6 +334,133 @@ TestCase {
         openWith(shell, "ref", sealed, Shapes.assetTrashed("te_0123456789abcdef"))
         fake.applyState({connection: "reconnecting"})
         verify(!note.restoreButton.enabled, "off without the core")
+    }
+
+    // PDF-R23: "Restore from trash" is off while its restore is out, so a second click sends
+    // nothing; after the slow-call wait the note says so, and "Hide" hides that line only. The
+    // restore's late answer is taken as any other: a refusal (the core never replaces what is at
+    // the asset's place now) is said in the note, a success opens the asset again.
+    function test_a_slow_restore_from_the_note() { // spec: APP-019, APP-034
+        const shell = makeShell()
+        openWith(shell, "ref", sealed, Shapes.assetTrashed("te_0123456789abcdef"))
+        const note = noteOf(shell)
+        note.slowWaitMs = 2000
+        note.restoreButton.clicked()
+        // Before anything runs the event loop: the timer can't have fired.
+        verify(!note.slowLine.visible, "no line before the slow-call wait")
+        let restore = fake.calls.filter(c => c.name === "trash.restore")
+        compare(restore.length, 1)
+        verify(!note.restoreButton.enabled, "off while it is out")
+        note.restore()
+        compare(fake.calls.filter(c => c.name === "trash.restore").length, 1, "a second click sends nothing")
+        tryVerify(() => note.slowLine.visible, 5000)
+        compare(note.slowLine.text, "This is taking longer than usual.")
+        compare(note.slowLine.button.text, "Hide")
+        note.slowLine.button.clicked()
+        verify(!note.slowLine.visible, "hidden")
+        verify(!note.restoreButton.enabled, "the restore is still out")
+        compare(fake.cancelled.indexOf(restore[0].id), -1, "and goes on")
+        // Something was put at the asset's place meanwhile: the late refusal is said.
+        fake.respond(restore[0].id, Shapes.refusal("trash.restore_conflict", "Something is already at projects/sketchbook/assets/chr_paper_crane."))
+        compare(note.restoreError, "Something is already at projects/sketchbook/assets/chr_paper_crane.")
+        verify(note.restoreButton.enabled)
+        // A late success opens the asset again.
+        note.restoreButton.clicked()
+        tryVerify(() => note.slowLine.visible, 5000)
+        restore = fake.calls.filter(c => c.name === "trash.restore")
+        fake.respond(restore[1].id, Shapes.restored("projects/sketchbook/assets/chr_paper_crane"))
+        verify(!note.slowLine.visible)
+        answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        compare(noteOf(shell).outcomeText, "Version 1.0.0, read-only.")
+    }
+
+    // PDF-R23 (T30-late-readback): a restore from the note whose connection was lost says the
+    // asset may or may not be back. The same core may still be at it: the line stays. Once the core
+    // has restarted (the restore ended with it), the note's link is opened again, which shows what
+    // it came to: still in the trash, or back.
+    function test_a_restore_that_lost_its_connection_is_read_back_after_a_restart() { // spec: APP-019, APP-034
+        const shell = makeShell()
+        openWith(shell, "ref", sealed, Shapes.assetTrashed("te_0123456789abcdef"))
+        const lost = "The connection was lost before the answer came, so the asset may or may not be back. "
+                     + "Opening it again will show it."
+        const loseOne = instance => {
+            const note = noteOf(shell)
+            note.restoreButton.clicked()
+            const restore = fake.calls.filter(c => c.name === "trash.restore")
+            fake.applyState({connection: "reconnecting"})
+            fake.respond(restore[restore.length - 1].id, {status: "error", error: Shapes.unreachable("closed")})
+            compare(note.restoreError, lost)
+            const before = allResolves().length
+            fake.applyState({connection: "ready"})
+            compare(allResolves().length, before, "not opened again while the same core may still be at it")
+            compare(note.restoreError, lost)
+            fake.applyState({connection: "reconnecting"})
+            fake.applyState({connection: "ready", coreInstance: instance})
+            tryVerify(() => allResolves().length === before + 1, 2000, "opened again once the core restarted")
+        }
+        // It didn't land.
+        loseOne("c_0000000000000002")
+        answerResolve(Shapes.assetTrashed("te_0123456789abcdef"))
+        tryCompare(noteOf(shell), "outcomeText", "This asset is in the trash.")
+        compare(noteOf(shell).restoreError, "")
+        // It landed.
+        loseOne("c_0000000000000003")
+        answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        tryCompare(noteOf(shell), "outcomeText", "Version 1.0.0, read-only.")
+    }
+
+    // The same core, still at it: the line stays, and the asset's topic is followed until the
+    // restore ends. Its `untrashed` event with the note's entry opens the link again (back); an
+    // event for another entry doesn't, and a core that restarted opens it again too (above).
+    function test_a_lost_restore_on_the_same_core_is_settled_by_its_untrashed_event() { // spec: APP-019, APP-034
+        const shell = makeShell()
+        openWith(shell, "ref", sealed, Shapes.assetTrashed("te_0123456789abcdef"))
+        const note = noteOf(shell)
+        const topic = "asset:" + key
+        const followers = fake.subscriberCount(topic)
+        note.restoreButton.clicked()
+        const restore = fake.calls.filter(c => c.name === "trash.restore")
+        fake.applyState({connection: "reconnecting"})
+        fake.respond(restore[0].id, {status: "error", error: Shapes.unreachable("closed")})
+        compare(fake.subscriberCount(topic), followers + 1, "the asset's topic is followed for it")
+        const before = allResolves().length
+        fake.applyState({connection: "ready"})
+        fake.emit(topic, "event", {kind: "untrashed", entry_id: "te_00000000000000ff"})
+        wait(50)
+        compare(allResolves().length, before, "another entry's restore says nothing of this one")
+        compare(note.restoreError, "The connection was lost before the answer came, so the asset may or may not be back. "
+                                   + "Opening it again will show it.")
+        fake.emit(topic, "event", {kind: "untrashed", entry_id: "te_0123456789abcdef"})
+        tryVerify(() => allResolves().length === before + 1, 2000, "opened again once it is back")
+        compare(fake.subscriberCount(topic), followers, "settled: its topic let go of")
+        answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        tryCompare(noteOf(shell), "outcomeText", "Version 1.0.0, read-only.")
+    }
+
+    // A snapshot of the asset's topic (one first subscribed while the core was away) in the
+    // core's shape: `{error}` for an asset still in the trash opens nothing; the asset's detail
+    // (the `asset.get` value) means it is back, and opens the link again.
+    function test_a_lost_restore_is_settled_by_a_snapshot_of_its_asset() { // spec: APP-019, APP-034
+        const shell = makeShell()
+        openWith(shell, "ref", sealed, Shapes.assetTrashed("te_0123456789abcdef"))
+        const note = noteOf(shell)
+        const topic = "asset:" + key
+        const followers = fake.subscriberCount(topic)
+        note.restoreButton.clicked()
+        const restore = fake.calls.filter(c => c.name === "trash.restore")
+        fake.applyState({connection: "reconnecting"})
+        fake.respond(restore[0].id, {status: "error", error: Shapes.unreachable("closed")})
+        const before = allResolves().length
+        fake.applyState({connection: "ready"})
+        fake.emit(topic, "snapshot", {error: Shapes.assetTrashed("te_0123456789abcdef").error})
+        wait(50)
+        compare(allResolves().length, before, "still in the trash: nothing is opened")
+        compare(fake.subscriberCount(topic), followers + 1, "still followed")
+        fake.emit(topic, "snapshot", Shapes.assetGetResult("sketchbook", "chr_paper_crane"))
+        tryVerify(() => allResolves().length === before + 1, 2000, "back: opened again")
+        compare(fake.subscriberCount(topic), followers, "settled: its topic let go of")
+        answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        tryCompare(noteOf(shell), "outcomeText", "Version 1.0.0, read-only.")
     }
 
     function test_outside_offers_copy_path_only() { // spec: APP-019

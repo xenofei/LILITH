@@ -67,6 +67,25 @@
 //!   frozen-interface detector's heartbeat ([`frozen_heartbeat`]) is queued on this runtime
 //!   itself ([`queue_report`]), and one queued before the connection is ready is sent once it
 //!   is (one at most waits); with no runtime it is dropped and counted.
+//! - **Not answering** (APP-034; Appendix M "Values", "App reports"; [`crate::answering`]). Each
+//!   QML call (`Core.call`, its resend, `Core.appCall`), and the confirmation read a call waiting
+//!   for its confirmation makes, counts from when it is sent until the core answers it
+//!   ([`Waiting`]); a long call ([`crate::answering::LONG_CALLS`]) doesn't count for the age.
+//!   While only long calls wait past [`crate::answering::OLDEST_CALL`], a probe goes every
+//!   [`crate::answering::OLDEST_CALL`] ([`probe_once`], PDF-R22), counted as a call: `caps.get`
+//!   ([`PROBE_TOOL`], lil-protocol's, which the core knows too) through the core's dispatcher,
+//!   or `tools/list` on a core without `caps.v1`, which the connection's request task answers
+//!   from the registry, outside the dispatcher.
+//!   While one waits, and while the core doesn't answer, a task on this runtime
+//!   ([`watch_answers`]) pings the core (`core/ping`, only to a core that shares
+//!   `diagnostics.v1`) every 5 s, one at a time, each given 3 s. The oldest call waiting 15 s, or
+//!   2 pings in a row missed, is "Not answering": the connection reads `not_answering`
+//!   ([`NOT_ANSWERING`]) while the session stays ready, so everything that waits for `ready`
+//!   (the controls that need the core, the models, the banner and the top bar) acts as on
+//!   connection loss, and the calls already sent keep waiting for their answers. Once the core
+//!   answers again it reads `ready`, and `core.not_answering` is queued on the reporting path
+//!   ([`not_answering_report`]), so it goes to the core that answered. A connection that ends
+//!   first (lost, left, or another core's) ends the silence: the app's log has it, no report.
 //! - **Shutdown.** Dropping the runtime (`Core.endSession`) first gives the reports queued, when
 //!   it is their link and its connection takes them, at most [`CLOSE_FLUSH`] to go
 //!   ([`flush_before_end`]); then its tasks get 100 ms to end, and the session is dropped with
@@ -83,16 +102,21 @@ use std::time::{Duration, Instant};
 
 use lil_client::session::{Session, SessionState, UnavailableCause};
 use lil_client::{ClientConfig, ClientError};
-use lil_protocol::app::{DIAGNOSTICS_CAPABILITY, DIAGNOSTICS_REPORT, FROZEN_INTERFACE_HEARTBEAT};
-use lil_protocol::codes::{APP_CORE_CALL_FAILED, CONFIRM_EXPIRED, PARAMS_INVALID, UI_FROZEN};
+use lil_protocol::app::{
+    CAPS_CAPABILITY, DIAGNOSTICS_CAPABILITY, DIAGNOSTICS_REPORT, FROZEN_INTERFACE_HEARTBEAT,
+};
+use lil_protocol::codes::{
+    APP_CORE_CALL_FAILED, CONFIRM_EXPIRED, CORE_NOT_ANSWERING, PARAMS_INVALID, UI_FROZEN,
+};
 use lil_protocol::{
     ALL_TOPICS, CLIENT_QUEUE, ErrorBody, EventKind, EventParams, HelloResult, NO_WORKSPACE,
-    Outcome, ToolOutput,
+    Outcome, PROBE_TOOL, ToolOutput,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::task::AbortHandle;
 
+use crate::answering::{Answering, By, Change, Limits, Unanswered, is_long};
 use crate::requests::client_error;
 use crate::retry::{CONFIRMATIONS, PendingCall, PendingStep};
 use crate::throttle::Coalescer;
@@ -151,17 +175,23 @@ pub const REFUSED_WORKSPACE_LEAD: &str = "The core refused this workspace";
 /// The same words for every other cause.
 pub const UNAVAILABLE_LABEL: &str = "Core unavailable";
 pub const UNAVAILABLE_LEAD: &str = "The core isn't available";
+/// The connection while it is ready and its core doesn't answer (module docs, "Not answering").
+pub const NOT_ANSWERING: &str = "not_answering";
 
 /// The `Core` properties a session state sets; `None` leaves one as it is.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StateView {
-    /// `connecting`, `ready`, `reconnecting`, `incompatible` or `unavailable`.
+    /// `connecting`, `ready`, `not_answering` (ready, its core not answering: module docs),
+    /// `reconnecting`, `incompatible` or `unavailable`.
     pub connection: &'static str,
     pub core_protocol: Option<String>,
     /// The connection is ready and its core takes the topic `*` (`takes_all_topics`).
     pub takes_all_topics: bool,
     /// The `build_id` of the core's hello.
     pub core_build_id: Option<String>,
+    /// The `instance_id` of the core's hello: another one is a restarted core, whose calls
+    /// still open on the one before ended with it.
+    pub core_instance: Option<String>,
     /// The hello's workspace as JSON (`None` inside: no workspace).
     pub workspace: Option<Option<String>>,
     /// While unavailable, why as JSON: `{reason, cause, code?, retry?, label, lead}`.
@@ -178,6 +208,7 @@ impl StateView {
             core_protocol: None,
             takes_all_topics: false,
             core_build_id: None,
+            core_instance: None,
             workspace: None,
             unavailable: None,
             proof_warning: None,
@@ -195,6 +226,7 @@ impl StateView {
                 takes_all_topics: false,
                 // No hello: the build of the core before this one is no longer the core's.
                 core_build_id: Some(String::new()),
+                core_instance: Some(String::new()),
                 workspace: None,
                 unavailable: None,
                 proof_warning: None,
@@ -204,6 +236,7 @@ impl StateView {
                 core_protocol: Some(hello.protocol.clone()),
                 takes_all_topics: lil_protocol::takes_all_topics(&hello.protocol),
                 core_build_id: Some(hello.build_id.clone()),
+                core_instance: Some(hello.instance_id.clone()),
                 workspace: Some(hello.workspace.as_ref().map(to_json)),
                 unavailable: None,
                 // The session's, set by `watch_state`.
@@ -369,6 +402,24 @@ struct Shared {
     forgotten: mpsc::UnboundedSender<String>,
     /// The `confirmations` events, for the pending calls.
     confirmations: broadcast::Sender<EventParams>,
+    /// Whether the core answers (module docs, "Not answering").
+    answers: Answers,
+}
+
+/// The calls and pings "Not answering" is told by, and the wake of their watcher.
+struct Answers {
+    state: Mutex<Answering>,
+    /// A call started or a ping ended: [`watch_answers`] looks again.
+    wake: Notify,
+}
+
+impl Answers {
+    fn new(limits: Limits) -> Answers {
+        Answers {
+            state: Mutex::new(Answering::new(limits)),
+            wake: Notify::new(),
+        }
+    }
 }
 
 impl Shared {
@@ -420,10 +471,12 @@ impl Runtime {
             edits,
             forgotten,
             confirmations,
+            answers: Answers::new(Limits::SPEC),
         });
         match &shared.session {
             Some(session) => {
                 rt.spawn(watch_state(shared.clone(), session.state()));
+                rt.spawn(watch_answers(shared.clone()));
                 rt.spawn(pump(shared.clone(), session.events(), forgotten_rx));
                 rt.spawn(edit_topics(shared.clone(), edits_rx));
                 link_reports(rt.handle().clone(), &shared);
@@ -433,6 +486,7 @@ impl Runtime {
                 core_protocol: None,
                 takes_all_topics: false,
                 core_build_id: None,
+                core_instance: None,
                 workspace: Some(None),
                 unavailable: Some(
                     json!({"reason": "This process has no core session.", "cause": "other",
@@ -1151,8 +1205,10 @@ async fn flusher(shared: Arc<Shared>) {
 async fn watch_state(shared: Arc<Shared>, mut state: tokio::sync::watch::Receiver<SessionState>) {
     /// The most of a reason the log keeps: it can hold a server's words.
     const REASON_LOGGED: usize = 2000;
+    // The session of the connection last seen ready: another one is a new connection.
+    let mut last_session: Option<String> = None;
     loop {
-        let (view, ready) = {
+        let st = {
             let st = state.borrow_and_update();
             // Once per change, so the app's log says why. A session's connection carries no deny
             // token (`single_instance::send_deny` has its own), and the cut holds if that changes.
@@ -1160,20 +1216,21 @@ async fn watch_state(shared: Arc<Shared>, mut state: tokio::sync::watch::Receive
                 let reason = crate::args::shown_outside(reason, REASON_LOGGED);
                 tracing::warn!(reason, "the core isn't available");
             }
-            (StateView::of(&st), matches!(*st, SessionState::Ready(_)))
+            st.clone()
         };
-        let mut view = view;
-        if ready {
-            // The session holds the connection before it says it is ready.
-            view.proof_warning = Some(
-                shared
-                    .session
-                    .as_ref()
-                    .and_then(Session::proof_warning)
-                    .unwrap_or_default(),
-            );
+        let session = match &st {
+            SessionState::Ready(hello) => Some(hello.session_id.clone()),
+            _ => None,
+        };
+        // Leaving a ready connection, or one replaced by another: a connection that becomes
+        // ready after one that wasn't ended its predecessor when that one left, and the calls
+        // QML made on it since must count.
+        if last_session.is_some() && session != last_session {
+            connection_ended(&shared);
         }
-        shared.gui.push(Delivery::State(view));
+        last_session = session;
+        let ready = last_session.is_some();
+        push_state(&shared, &st);
         if ready {
             // A new connection: the reports that waited for one go (module docs, "App reports").
             kick_reports();
@@ -1189,6 +1246,232 @@ async fn watch_state(shared: Arc<Shared>, mut state: tokio::sync::watch::Receive
             return;
         }
     }
+}
+
+/// Hands the GUI the view of `st`: `not_answering` while it is ready and its core doesn't answer
+/// (module docs, "Not answering"). Under the answers' lock, so the views reach the GUI in the
+/// order of what they read.
+fn push_state(shared: &Shared, st: &SessionState) {
+    let answers = lock(&shared.answers.state);
+    let mut view = StateView::of(st);
+    if matches!(st, SessionState::Ready(_)) {
+        // The session holds the connection before it says it is ready.
+        view.proof_warning = Some(
+            shared
+                .session
+                .as_ref()
+                .and_then(Session::proof_warning)
+                .unwrap_or_default(),
+        );
+        if answers.not_answering() {
+            view.connection = NOT_ANSWERING;
+        }
+    }
+    shared.gui.push(Delivery::State(view));
+}
+
+/// The session's connection ended (lost, left, or replaced by another): its calls and pings
+/// count no more, and a silence its core never answered goes to the app's log, not to the next
+/// core (Appendix M "App reports").
+fn connection_ended(shared: &Shared) {
+    let unanswered = lock(&shared.answers.state).lost(Instant::now());
+    if let Some(u) = unanswered {
+        log_unanswered(
+            u,
+            "the core didn't answer before its connection ended; not reported",
+        );
+    }
+}
+
+/// A silence that ended with no answer from the core: the app's log has it, no report.
+fn log_unanswered(u: Unanswered, why: &'static str) {
+    tracing::info!(
+        ms = u64::try_from(u.silent.as_millis()).unwrap_or(u64::MAX),
+        by = u.by.as_str(),
+        "{why}"
+    );
+}
+
+/// One of QML's calls on its way to the core (module docs, "Not answering"), from when it is
+/// sent until [`Waiting::ended`]; one dropped first (the call cancelled) had no answer.
+struct Waiting<'a> {
+    shared: &'a Shared,
+    id: Option<u64>,
+}
+
+impl<'a> Waiting<'a> {
+    /// `long`: a call of one of [`LONG_CALLS`](crate::answering::LONG_CALLS).
+    fn start(shared: &'a Shared, long: bool) -> Waiting<'a> {
+        let id = lock(&shared.answers.state).call_started(Instant::now(), long);
+        shared.answers.wake.notify_one();
+        Waiting {
+            shared,
+            id: Some(id),
+        }
+    }
+
+    /// The call ended with `outcome`: answered when the core sent a response, an error outcome
+    /// or a protocol fault among them; not when nothing was sent or the connection ended.
+    fn ended<T>(mut self, outcome: &Result<T, ClientError>) {
+        let Some(id) = self.id.take() else { return };
+        let answered = matches!(
+            outcome,
+            Ok(_) | Err(ClientError::Refused(_) | ClientError::Protocol(_))
+        );
+        let change = {
+            let mut answers = lock(&self.shared.answers.state);
+            if answered {
+                answers.call_answered(id, Instant::now())
+            } else {
+                answers.call_dropped(id);
+                None
+            }
+        };
+        answers_changed(self.shared, change);
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            lock(&self.shared.answers.state).call_dropped(id);
+        }
+    }
+}
+
+/// Watches the calls in flight and pings the core while one waits (module docs, "Not
+/// answering"). Ends with the runtime.
+async fn watch_answers(shared: Arc<Shared>) {
+    loop {
+        let next = lock(&shared.answers.state).next_wake();
+        let woken = shared.answers.wake.notified();
+        match next {
+            Some(at) => {
+                tokio::select! {
+                    () = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {}
+                    () = woken => {}
+                }
+            }
+            None => woken.await,
+        }
+        let now = Instant::now();
+        let pings = reporting_session(&shared).is_some();
+        let mut unanswered = None;
+        let (change, ping, probe) = {
+            let mut answers = lock(&shared.answers.state);
+            let change = answers.tick(now);
+            let ping = if !answers.ping_due(now) {
+                None
+            } else if pings {
+                Some(answers.ping_sent(now))
+            } else {
+                // A core without `diagnostics.v1` isn't pinged: its oldest call's age tells.
+                unanswered = answers.ping_skipped(now);
+                None
+            };
+            let probe = answers.probe_due(now);
+            if probe {
+                answers.probe_sent(now);
+            }
+            (change, ping, probe)
+        };
+        if let Some(u) = unanswered {
+            log_unanswered(u, "the core isn't pinged and no call waits; not reported");
+            if let Some(session) = &shared.session {
+                let st = session.state().borrow().clone();
+                push_state(&shared, &st);
+            }
+        }
+        answers_changed(&shared, change);
+        if let Some(epoch) = ping {
+            tokio::spawn(ping_once(shared.clone(), epoch));
+        }
+        if probe {
+            tokio::spawn(probe_once(shared.clone()));
+        }
+    }
+}
+
+/// One probe (module docs, "Not answering"; PDF-R22): a cheap read, counted as a call that isn't
+/// long. `caps.get` through the dispatcher on a core that shares `caps.v1`, else `tools/list`,
+/// which every core answers in the connection's request task, outside the dispatcher.
+async fn probe_once(shared: Arc<Shared>) {
+    let Ok(session) = shared.session() else {
+        return;
+    };
+    let caps = matches!(
+        &*session.state().borrow(),
+        SessionState::Ready(hello) if hello.capabilities.iter().any(|c| c == CAPS_CAPABILITY)
+    );
+    let waiting = Waiting::start(&shared, false);
+    if caps {
+        let outcome = session.call_tool(PROBE_TOOL, Map::new(), None, None).await;
+        waiting.ended(&outcome);
+    } else {
+        let outcome = session.list_tools().await;
+        waiting.ended(&outcome);
+    }
+}
+
+/// One `core/ping`, given [`Limits::ping_within`] for its answer.
+async fn ping_once(shared: Arc<Shared>, epoch: u64) {
+    let within = lock(&shared.answers.state).limits().ping_within;
+    let got = match shared.session() {
+        Ok(session) => tokio::time::timeout(within, session.ping()).await,
+        Err(e) => Ok(Err(e)),
+    };
+    let now = Instant::now();
+    let change = {
+        let mut answers = lock(&shared.answers.state);
+        match got {
+            Err(_) => answers.ping_missed(epoch, now),
+            Ok(Ok(()) | Err(ClientError::Refused(_) | ClientError::Protocol(_))) => {
+                answers.ping_answered(epoch, now)
+            }
+            Ok(Err(_)) => {
+                answers.ping_failed(epoch);
+                None
+            }
+        }
+    };
+    answers_changed(&shared, change);
+    shared.answers.wake.notify_one();
+}
+
+/// Acts on a change of whether the core answers: the connection's view, and the report once it
+/// answers again (module docs, "Not answering").
+fn answers_changed(shared: &Shared, change: Option<Change>) {
+    let Some(change) = change else { return };
+    match change {
+        Change::Stopped(by) => {
+            tracing::info!(by = by.as_str(), "the core is connected but doesn't answer");
+        }
+        Change::Answered { silent, by } => {
+            tracing::info!(
+                ms = u64::try_from(silent.as_millis()).unwrap_or(u64::MAX),
+                by = by.as_str(),
+                "the core answers again"
+            );
+            queue_report(not_answering_report(silent, by));
+        }
+    }
+    if let Some(session) = &shared.session {
+        let st = session.state().borrow().clone();
+        push_state(shared, &st);
+    }
+}
+
+/// "Not answering"'s report (Appendix M "App reports"): `core.not_answering` at the app's
+/// process, `process:lil-image`, sent once the core answers again; `data` `{ms, by}`, how long
+/// it hadn't and which rule told it (`oldest_call` or `ping`). Its message names no path.
+pub fn not_answering_report(silent: Duration, by: By) -> Value {
+    let ms = u64::try_from(silent.as_millis()).unwrap_or(u64::MAX);
+    json!({
+        "code": CORE_NOT_ANSWERING.code,
+        "place": format!("process:{}", crate::QT_ARGV0),
+        "message": format!("The core didn't answer the app for {} s.", ms / 1000),
+        "data": {"ms": ms, "by": by.as_str()},
+    })
 }
 
 /// The event pump: every session event to the pending calls (`confirmations`) and, through
@@ -1255,9 +1538,12 @@ async fn app_call(
     let trace = lil_client::mint_id("t");
     let outcome = match shared.session() {
         Ok(session) => {
-            session
+            let waiting = Waiting::start(&shared, false);
+            let outcome = session
                 .app_call_in(expected.as_deref(), &method, params)
-                .await
+                .await;
+            waiting.ended(&outcome);
+            outcome
         }
         Err(e) => Err(e),
     };
@@ -1306,6 +1592,10 @@ async fn tool_call(
     // Subscribed before the call, so no answer to its confirmation can be missed.
     let mut confirmations = shared.confirmations.subscribe();
     let workspace = ready_workspace(&session.state().borrow());
+    let waiting = Waiting::start(
+        &shared,
+        is_long(&tool, args.get("fix").and_then(Value::as_str)),
+    );
     let mut outcome = session
         .call_tool_in(
             expected.as_deref(),
@@ -1315,6 +1605,7 @@ async fn tool_call(
             Some(trace.clone()),
         )
         .await;
+    waiting.ended(&outcome);
     let mut resent: BTreeSet<String> = BTreeSet::new();
     loop {
         let pending = match outcome {
@@ -1353,10 +1644,23 @@ async fn tool_call(
         };
         let call = PendingCall::new(pending.confirmation_id.clone(), pending.retry_token)
             .traced(trace.clone());
-        match wait_for_answer(session, &mut confirmations, call, &workspace, &trace).await {
+        match wait_for_answer(
+            &shared,
+            session,
+            &mut confirmations,
+            call,
+            &workspace,
+            &trace,
+        )
+        .await
+        {
             PendingStep::Resend { retry_token } => {
                 resent.insert(pending.confirmation_id);
                 tracing::info!(request = %id, tool, trace_id = %trace, "the confirmation was approved: the call is sent again with its retry token");
+                let waiting = Waiting::start(
+                    &shared,
+                    is_long(&tool, args.get("fix").and_then(Value::as_str)),
+                );
                 outcome = resend(
                     session,
                     &tool,
@@ -1367,6 +1671,7 @@ async fn tool_call(
                     expected.as_deref(),
                 )
                 .await;
+                waiting.ended(&outcome);
             }
             step @ (PendingStep::Settle(_) | PendingStep::Wait) => {
                 shared.gui.push(settled(id, step, &trace));
@@ -1436,6 +1741,7 @@ fn left_workspace(trace: &str) -> PendingStep {
 
 /// Waits until `call`'s confirmation is answered (or the session leaves `workspace`).
 async fn wait_for_answer(
+    shared: &Shared,
     session: &Session,
     confirmations: &mut broadcast::Receiver<EventParams>,
     mut call: PendingCall,
@@ -1453,7 +1759,11 @@ async fn wait_for_answer(
             Some(_) if need_snapshot => {
                 let id = call.confirmation_id().to_string();
                 let read = |method: &'static str, params: Value| session.app_call(method, params);
-                match after_snapshot(&mut call, confirmation_state(read, &id).await, trace) {
+                // A read inside the user's call: it counts for "Not answering" as QML's do.
+                let waiting = Waiting::start(shared, false);
+                let state = confirmation_state(read, &id).await;
+                waiting.ended(&state);
+                match after_snapshot(&mut call, state, trace) {
                     AfterSnapshot::End(step) => return step,
                     AfterSnapshot::Read => {
                         need_snapshot = false;
@@ -1705,7 +2015,7 @@ mod tests {
         assert!(!StateView::of(&incompatible).takes_all_topics);
     }
 
-    #[test] // spec: ARCH-121, ARCH-027
+    #[test] // spec: ARCH-121, ARCH-027, APP-034
     fn the_core_build_id_is_the_hello_s_and_goes_with_an_incompatible_core() {
         let hello = HelloResult {
             session_id: "s_0000000000000001".into(),
@@ -1724,6 +2034,9 @@ mod tests {
         };
         let ready = StateView::of(&SessionState::Ready(Box::new(hello)));
         assert_eq!(ready.core_build_id.as_deref(), Some("9.9.9+another-build"));
+        // The core's instance, which a restart changes (PDF-R23: a restore whose connection was
+        // lost is read back by it).
+        assert_eq!(ready.core_instance.as_deref(), Some("i_1"));
         // A new connection sets the proof warning (`watch_state` fills it in), so an earlier
         // connection's never stays; no other state touches it (ARCH-027).
         assert_eq!(ready.proof_warning.as_deref(), Some(""));
@@ -1731,8 +2044,10 @@ mod tests {
             core_protocol: "2.0".into(),
         });
         assert_eq!(other.core_build_id.as_deref(), Some(""));
+        assert_eq!(other.core_instance.as_deref(), Some(""));
         assert_eq!(other.proof_warning, None);
         assert_eq!(StateView::of(&SessionState::Connecting).core_build_id, None);
+        assert_eq!(StateView::of(&SessionState::Connecting).core_instance, None);
     }
 
     fn event(topic: &str, seq: u64, bytes: usize) -> Delivery {
@@ -2023,6 +2338,15 @@ mod tests {
         /// Accepts the connection: proves itself, answers the hello as a core serving
         /// `workspace`, and the subscribe of `confirmations`.
         async fn accept(server: NamedPipeServer, workspace: &str) -> FakeCore {
+            FakeCore::accept_with(server, workspace, FAKE_CAPABILITIES).await
+        }
+
+        /// [`FakeCore::accept`], its hello sharing `capabilities`.
+        async fn accept_with(
+            server: NamedPipeServer,
+            workspace: &str,
+            capabilities: &[&str],
+        ) -> FakeCore {
             server.connect().await.expect("accept");
             let (read, write) = tokio::io::split(server);
             let mut fake = FakeCore {
@@ -2035,7 +2359,11 @@ mod tests {
             let proved = lil_protocol::ProveResult { proved: true };
             fake.reply(&prove, &Outcome::Ok(proved)).await;
             let hello = fake.request("core/hello").await;
-            fake.reply(&hello, &Outcome::Ok(hello_in(workspace))).await;
+            let answer = HelloResult {
+                capabilities: capabilities.iter().map(|c| (*c).to_string()).collect(),
+                ..hello_in(workspace)
+            };
+            fake.reply(&hello, &Outcome::Ok(answer)).await;
             let subscribe = fake.request("lil/subscribe").await;
             let subscribed = lil_protocol::SubscribeResult {
                 topics: vec![lil_protocol::TopicState {
@@ -2076,6 +2404,15 @@ mod tests {
             request
         }
 
+        /// The next request, if one comes within `within`.
+        async fn next_within(&mut self, within: Duration) -> Option<Value> {
+            let line = tokio::time::timeout(within, self.lines.next_line())
+                .await
+                .ok()?
+                .unwrap()?;
+            Some(serde_json::from_str(&line).unwrap())
+        }
+
         /// Whether the session sends nothing for `within`.
         async fn quiet_for(&mut self, within: Duration) -> bool {
             tokio::time::timeout(within, self.lines.next_line())
@@ -2084,6 +2421,10 @@ mod tests {
         }
     }
 
+    /// What the fake core's hello shares unless a test says otherwise: `diagnostics.v1`, since
+    /// the app reports' test sends one.
+    const FAKE_CAPABILITIES: &[&str] = &["events.v1", "diagnostics.v1"];
+
     fn hello_in(workspace: &str) -> HelloResult {
         HelloResult {
             session_id: "s_0000000000000001".into(),
@@ -2091,8 +2432,7 @@ mod tests {
             protocol: lil_protocol::PROTOCOL.to_string(),
             build_id: "fake".into(),
             schema_hash: lil_protocol::schema_hash(),
-            // `diagnostics.v1`: the app reports' test sends one.
-            capabilities: vec!["events.v1".into(), "diagnostics.v1".into()],
+            capabilities: FAKE_CAPABILITIES.iter().map(|c| (*c).to_string()).collect(),
             caller_kind: "cli".into(),
             workspace: Some(lil_protocol::WorkspaceInfo {
                 id: workspace.into(),
@@ -2120,6 +2460,25 @@ mod tests {
         env: &lil_testkit::TestEnv,
         workspace: &str,
     ) -> (Arc<Shared>, FakeCore, Arc<Mutex<Vec<Delivery>>>) {
+        on_fake_core_with(env, workspace, Limits::SPEC).await
+    }
+
+    /// [`on_fake_core`], "Not answering" told by `limits`.
+    async fn on_fake_core_with(
+        env: &lil_testkit::TestEnv,
+        workspace: &str,
+        limits: Limits,
+    ) -> (Arc<Shared>, FakeCore, Arc<Mutex<Vec<Delivery>>>) {
+        on_fake_core_sharing(env, workspace, limits, FAKE_CAPABILITIES).await
+    }
+
+    /// [`on_fake_core_with`], the core's hello sharing `capabilities`.
+    async fn on_fake_core_sharing(
+        env: &lil_testkit::TestEnv,
+        workspace: &str,
+        limits: Limits,
+        capabilities: &[&str],
+    ) -> (Arc<Shared>, FakeCore, Arc<Mutex<Vec<Delivery>>>) {
         let (server, session) = unready_session(env, workspace);
         let mut state = session.state();
         let ready = async {
@@ -2132,8 +2491,11 @@ mod tests {
             .map(|_| ())
             .expect("the session ended");
         };
-        let (fake, ()) = tokio::join!(FakeCore::accept(server, workspace), ready);
-        let (shared, posted) = shared_for(session);
+        let (fake, ()) = tokio::join!(
+            FakeCore::accept_with(server, workspace, capabilities),
+            ready
+        );
+        let (shared, posted) = shared_with(session, limits);
         (shared, fake, posted)
     }
 
@@ -2154,6 +2516,11 @@ mod tests {
 
     /// The runtime's shared state around `session`, and what it posts to the GUI.
     fn shared_for(session: Session) -> (Arc<Shared>, Arc<Mutex<Vec<Delivery>>>) {
+        shared_with(session, Limits::SPEC)
+    }
+
+    /// [`shared_for`], "Not answering" told by `limits`.
+    fn shared_with(session: Session, limits: Limits) -> (Arc<Shared>, Arc<Mutex<Vec<Delivery>>>) {
         let posted: Arc<Mutex<Vec<Delivery>>> = Arc::default();
         let sink = posted.clone();
         let (edits, _) = mpsc::unbounded_channel();
@@ -2173,6 +2540,7 @@ mod tests {
             edits,
             forgotten,
             confirmations,
+            answers: Answers::new(limits),
         });
         (shared, posted)
     }
@@ -2323,6 +2691,379 @@ mod tests {
             );
         }
         params
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Not answering (APP-034), on a fake core and short times.
+    // -----------------------------------------------------------------------------------------
+
+    /// "Not answering" told by an oldest call of `oldest_call_ms` and pings every 100 ms, each
+    /// given `ping_within_ms`.
+    fn quick(oldest_call_ms: u64, ping_within_ms: u64) -> Limits {
+        Limits {
+            oldest_call: Duration::from_millis(oldest_call_ms),
+            ping_every: Duration::from_millis(100),
+            ping_within: Duration::from_millis(ping_within_ms),
+        }
+    }
+
+    /// The connections of the views among `got`, in order.
+    fn connections(got: &[Delivery]) -> Vec<&'static str> {
+        got.iter()
+            .filter_map(|d| match d {
+                Delivery::State(view) => Some(view.connection),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// APP-034 (Appendix M "Values"): a core that is connected but answers neither the app's
+    /// call nor its pings is "Not answering" after 2 pings missed in a row: the connection reads
+    /// `not_answering`, which isn't `ready`, so all that waits for `ready` acts as on connection
+    /// loss, while the session stays connected and the call already sent keeps waiting. Its
+    /// answer brings `ready` back.
+    #[test] // spec: APP-034
+    fn not_answering_acts_as_connection_loss() {
+        let env = lil_testkit::TestEnv::new();
+        current_thread().block_on(async {
+            let (shared, mut fake, posted) =
+                on_fake_core_with(&env, WS_NEW, quick(60_000, 100)).await;
+            tokio::spawn(watch_answers(shared.clone()));
+            let call = tokio::spawn(tool_call(
+                shared.clone(),
+                "rq_1".into(),
+                "test.echo".into(),
+                Map::new(),
+                Some(WS_NEW.to_string()),
+            ));
+            let request = fake.request("tools/call").await;
+            let deadline = Instant::now() + PROMPT;
+            let (mut pings, mut seen) = (0, Vec::new());
+            while !seen.contains(&NOT_ANSWERING) {
+                assert!(Instant::now() < deadline, "still answering: {seen:?}");
+                if let Some(ping) = fake.next_within(Duration::from_millis(20)).await {
+                    assert_eq!(ping["method"], "core/ping", "{ping}");
+                    pings += 1;
+                }
+                seen.extend(connections(&delivered(&shared, &posted)));
+            }
+            assert!(pings >= 2, "{pings} pings");
+            assert_eq!(seen, [NOT_ANSWERING], "nothing else meanwhile");
+            assert!(
+                matches!(
+                    &*shared.session().unwrap().state().borrow(),
+                    SessionState::Ready(_)
+                ),
+                "the session stays connected"
+            );
+            assert!(!call.is_finished(), "the call keeps waiting");
+
+            fake.reply(&request, &Outcome::Ok(tool_output())).await;
+            tokio::time::timeout(PROMPT, call)
+                .await
+                .expect("the call ends with its answer")
+                .unwrap();
+            let got = delivered(&shared, &posted);
+            assert!(
+                got.iter()
+                    .any(|d| matches!(d, Delivery::Finished { id, .. } if id == "rq_1")),
+                "{got:?}"
+            );
+            assert_eq!(connections(&got), ["ready"], "{got:?}");
+        });
+    }
+
+    /// Appendix M "App reports" (APP-034): while the core doesn't answer, here a call that waits
+    /// past its limit though the pings are answered (a stuck dispatcher), the app keeps the
+    /// report; once the core answers the call it is sent, `core.not_answering` at the app's
+    /// process with how long the core was silent and which rule told it.
+    #[test] // spec: APP-034, QA-118
+    fn report_is_sent_once_the_core_answers() {
+        let _global = global_reports();
+        let env = lil_testkit::TestEnv::new();
+        current_thread().block_on(async {
+            // This thread runs the runtime: its reports go on to the process's queue.
+            crate::diagnostics::test_route::send_globally();
+            let (shared, mut fake, posted) =
+                on_fake_core_with(&env, WS_NEW, quick(300, 2_000)).await;
+            link_reports(tokio::runtime::Handle::current(), &shared);
+            tokio::spawn(watch_answers(shared.clone()));
+            let call = tokio::spawn(app_call(
+                shared.clone(),
+                "rq_1".into(),
+                "app/confirmations.list".into(),
+                json!({}),
+                Some(WS_NEW.to_string()),
+            ));
+            let request = fake.request("app/confirmations.list").await;
+            let pong = || Outcome::Ok(lil_protocol::PingResult {});
+            // Every ping answered; nothing but pings reaches the core while it is silent, also for
+            // a while after it is told.
+            let deadline = Instant::now() + PROMPT;
+            let mut seen = Vec::new();
+            let mut stopped_at = None;
+            while stopped_at.is_none_or(|at: Instant| at.elapsed() < QUIET) {
+                assert!(Instant::now() < deadline, "still answering: {seen:?}");
+                if let Some(ping) = fake.next_within(Duration::from_millis(20)).await {
+                    assert_eq!(ping["method"], "core/ping", "kept while silent: {ping}");
+                    fake.reply(&ping, &pong()).await;
+                }
+                seen.extend(connections(&delivered(&shared, &posted)));
+                if stopped_at.is_none() && seen.contains(&NOT_ANSWERING) {
+                    stopped_at = Some(Instant::now());
+                }
+            }
+            assert_eq!(seen, [NOT_ANSWERING], "pings answered don't end it");
+
+            fake.reply(&request, &Outcome::Ok(json!({}))).await;
+            tokio::time::timeout(PROMPT, call)
+                .await
+                .expect("the call ends with its answer")
+                .unwrap();
+            let report = loop {
+                let next = fake
+                    .next_within(PROMPT)
+                    .await
+                    .expect("the report reaches the core");
+                if next["method"] == "core/ping" {
+                    fake.reply(&next, &pong()).await;
+                    continue;
+                }
+                assert_eq!(next["method"], "app/diagnostics.report", "{next}");
+                fake.reply(&next, &Outcome::Ok(json!({}))).await;
+                break made(&next["params"]);
+            };
+            assert_eq!(report["code"], "core.not_answering", "{report}");
+            assert_eq!(report["place"], "process:lil-image", "{report}");
+            assert_eq!(report["data"]["by"], "oldest_call", "{report}");
+            let ms = report["data"]["ms"].as_u64().expect("its silence");
+            assert!(ms >= 300, "{report}");
+            assert_eq!(
+                report["message"],
+                format!("The core didn't answer the app for {} s.", ms / 1000),
+                "{report}"
+            );
+            assert!(report.get("op").is_none(), "{report}");
+            let got = delivered(&shared, &posted);
+            assert_eq!(connections(&got), ["ready"], "{got:?}");
+            let deadline = Instant::now() + PROMPT;
+            while crate::diagnostics::waiting() {
+                assert!(Instant::now() < deadline, "a report still waits");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            unlink_reports(&shared);
+        });
+    }
+
+    /// PDF-R22 (APP-034): a long call (`LONG_CALLS`), here the thumbnail cache's clear, may
+    /// wait past the oldest call's limit: its probes (`caps.get`, on a core that shares
+    /// `caps.v1`) and pings answered, the connection stays ready, and nothing offers a restart.
+    #[test] // spec: APP-034, PDF-R22
+    fn a_long_call_past_the_limit_is_still_answering() {
+        let env = lil_testkit::TestEnv::new();
+        current_thread().block_on(async {
+            let caps = &["events.v1", "caps.v1", "diagnostics.v1"];
+            let (shared, mut fake, posted) =
+                on_fake_core_sharing(&env, WS_NEW, quick(300, 2_000), caps).await;
+            tokio::spawn(watch_answers(shared.clone()));
+            let call = tokio::spawn(tool_call(
+                shared.clone(),
+                "rq_1".into(),
+                "diagnostics.clear_thumbs".into(),
+                Map::new(),
+                Some(WS_NEW.to_string()),
+            ));
+            let request = fake.request("tools/call").await;
+            assert_eq!(request["params"]["name"], "diagnostics.clear_thumbs");
+            // Four times the limit, every ping and probe answered.
+            let until = Instant::now() + Duration::from_millis(1_200);
+            let (mut pings, mut probes, mut seen) = (0, 0, Vec::new());
+            while Instant::now() < until {
+                if let Some(next) = fake.next_within(Duration::from_millis(20)).await {
+                    if next["method"] == "core/ping" {
+                        fake.reply(&next, &Outcome::Ok(lil_protocol::PingResult {}))
+                            .await;
+                        pings += 1;
+                    } else {
+                        assert_eq!(next["method"], "tools/call", "{next}");
+                        assert_eq!(next["params"]["name"], PROBE_TOOL, "{next}");
+                        fake.reply(&next, &Outcome::Ok(tool_output())).await;
+                        probes += 1;
+                    }
+                }
+                seen.extend(connections(&delivered(&shared, &posted)));
+            }
+            assert!(pings >= 3, "its pings go as for any call: {pings}");
+            assert!((2..=4).contains(&probes), "a probe every 300 ms: {probes}");
+            assert!(seen.is_empty(), "still answering: {seen:?}");
+            assert!(!lock(&shared.answers.state).not_answering());
+
+            fake.reply(&request, &Outcome::Ok(tool_output())).await;
+            tokio::time::timeout(PROMPT, call)
+                .await
+                .expect("the call ends with its answer")
+                .unwrap();
+            let got = delivered(&shared, &posted);
+            assert!(
+                got.iter()
+                    .any(|d| matches!(d, Delivery::Finished { id, .. } if id == "rq_1")),
+                "{got:?}"
+            );
+            assert!(connections(&got).is_empty(), "{got:?}");
+        });
+    }
+
+    /// PDF-R22, T25-long-check: a diagnostics check is a long call, by `diagnostics.check_run`
+    /// or by `diagnostics.fix` with `run_check_again`, keyed by the call's `fix` argument: with
+    /// its probes answered it never shows "Not answering". Any other fix keeps the oldest call's
+    /// age: no probe goes, and past the limit the core isn't answering.
+    #[test] // spec: APP-034, PDF-R22
+    fn a_check_is_long_and_a_quick_fix_is_aged() {
+        let env = lil_testkit::TestEnv::new();
+        current_thread().block_on(async {
+            let caps = &["events.v1", "caps.v1", "diagnostics.v1"];
+            let (shared, mut fake, posted) =
+                on_fake_core_sharing(&env, WS_NEW, quick(300, 2_000), caps).await;
+            tokio::spawn(watch_answers(shared.clone()));
+            let checks = [
+                ("diagnostics.check_run", json!({"check": "check.example"})),
+                (
+                    "diagnostics.fix",
+                    json!({"finding": "f_1", "fix": "run_check_again"}),
+                ),
+            ];
+            for (n, (tool, args)) in checks.into_iter().enumerate() {
+                let id = format!("rq_{n}");
+                let call = tokio::spawn(tool_call(
+                    shared.clone(),
+                    id.clone(),
+                    tool.into(),
+                    args.as_object().unwrap().clone(),
+                    Some(WS_NEW.to_string()),
+                ));
+                let request = fake.request("tools/call").await;
+                assert_eq!(request["params"]["name"], tool);
+                let until = Instant::now() + Duration::from_millis(900);
+                let (mut probes, mut seen) = (0, Vec::new());
+                while Instant::now() < until {
+                    if let Some(next) = fake.next_within(Duration::from_millis(20)).await {
+                        if next["method"] == "core/ping" {
+                            fake.reply(&next, &Outcome::Ok(lil_protocol::PingResult {}))
+                                .await;
+                        } else {
+                            assert_eq!(next["params"]["name"], PROBE_TOOL, "{next}");
+                            fake.reply(&next, &Outcome::Ok(tool_output())).await;
+                            probes += 1;
+                        }
+                    }
+                    seen.extend(connections(&delivered(&shared, &posted)));
+                }
+                assert!(probes >= 1, "{tool}: probed");
+                assert!(seen.is_empty(), "{tool}: still answering: {seen:?}");
+                fake.reply(&request, &Outcome::Ok(tool_output())).await;
+                tokio::time::timeout(PROMPT, call)
+                    .await
+                    .expect("the call ends with its answer")
+                    .unwrap();
+                // A ping or probe sent just before that answer is answered too, so the next
+                // call starts on a quiet connection.
+                while let Some(next) = fake.next_within(Duration::from_millis(100)).await {
+                    if next["method"] == "core/ping" {
+                        fake.reply(&next, &Outcome::Ok(lil_protocol::PingResult {}))
+                            .await;
+                    } else {
+                        assert_eq!(next["params"]["name"], PROBE_TOOL, "{next}");
+                        fake.reply(&next, &Outcome::Ok(tool_output())).await;
+                    }
+                }
+            }
+
+            // A quick fix: aged as any call, and never probed.
+            let quick_fix = json!({"finding": "f_1", "fix": "restart_core"});
+            let call = tokio::spawn(tool_call(
+                shared.clone(),
+                "rq_quick".into(),
+                "diagnostics.fix".into(),
+                quick_fix.as_object().unwrap().clone(),
+                Some(WS_NEW.to_string()),
+            ));
+            let request = fake.request("tools/call").await;
+            assert_eq!(request["params"]["fix"], json!(null));
+            assert_eq!(request["params"]["arguments"]["fix"], "restart_core");
+            let deadline = Instant::now() + PROMPT;
+            let mut seen = Vec::new();
+            while !seen.contains(&NOT_ANSWERING) {
+                assert!(Instant::now() < deadline, "still answering: {seen:?}");
+                if let Some(next) = fake.next_within(Duration::from_millis(20)).await {
+                    assert_eq!(next["method"], "core/ping", "no probe: {next}");
+                    fake.reply(&next, &Outcome::Ok(lil_protocol::PingResult {}))
+                        .await;
+                }
+                seen.extend(connections(&delivered(&shared, &posted)));
+            }
+            fake.reply(&request, &Outcome::Ok(tool_output())).await;
+            tokio::time::timeout(PROMPT, call)
+                .await
+                .expect("the call ends with its answer")
+                .unwrap();
+        });
+    }
+
+    /// PDF-R22 (APP-034): behind a long call, a stuck dispatcher is told by its probe's age. On
+    /// a core that shares neither `diagnostics.v1` nor `caps.v1` nothing is pinged, and the probe
+    /// is `tools/list`: unanswered past the limit, the connection reads `not_answering`; its
+    /// answer brings `ready` back.
+    #[test] // spec: APP-034, PDF-R22
+    fn a_stuck_dispatcher_behind_a_long_call_is_not_answering() {
+        let env = lil_testkit::TestEnv::new();
+        current_thread().block_on(async {
+            let (shared, mut fake, posted) =
+                on_fake_core_sharing(&env, WS_NEW, quick(300, 2_000), &["events.v1"]).await;
+            tokio::spawn(watch_answers(shared.clone()));
+            let call = tokio::spawn(tool_call(
+                shared.clone(),
+                "rq_1".into(),
+                "trash.restore".into(),
+                Map::new(),
+                Some(WS_NEW.to_string()),
+            ));
+            let request = fake.request("tools/call").await;
+            let started = Instant::now();
+            let probe = fake.request("tools/list").await;
+            assert!(
+                started.elapsed() >= Duration::from_millis(250),
+                "not before the limit: {:?}",
+                started.elapsed()
+            );
+            // Unanswered: the oldest call's rule tells, 300 ms after the probe went.
+            let deadline = Instant::now() + PROMPT;
+            let mut seen = Vec::new();
+            while !seen.contains(&NOT_ANSWERING) {
+                assert!(Instant::now() < deadline, "still answering: {seen:?}");
+                if let Some(next) = fake.next_within(Duration::from_millis(20)).await {
+                    panic!("one probe at a time, and no ping: {next}");
+                }
+                seen.extend(connections(&delivered(&shared, &posted)));
+            }
+            assert_eq!(seen, [NOT_ANSWERING]);
+            assert!(!call.is_finished(), "the long call keeps waiting");
+
+            let none = lil_protocol::ToolsListResult { tools: Vec::new() };
+            fake.reply(&probe, &Outcome::Ok(none)).await;
+            let deadline = Instant::now() + PROMPT;
+            let mut seen = Vec::new();
+            while !seen.contains(&"ready") {
+                assert!(Instant::now() < deadline, "not back: {seen:?}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                seen.extend(connections(&delivered(&shared, &posted)));
+            }
+            assert_eq!(seen, ["ready"]);
+            fake.reply(&request, &Outcome::Ok(tool_output())).await;
+            tokio::time::timeout(PROMPT, call)
+                .await
+                .expect("the call ends with its answer")
+                .unwrap();
+        });
     }
 
     /// The tests that use the process's one reporting path (its queue, kept passes and link)

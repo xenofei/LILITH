@@ -55,9 +55,11 @@
 //!   outcome goes to the dispatcher's error sink (the recent errors) with the method as its
 //!   tool. A verified `ui:*` session that can answer confirmations counts in the
 //!   [`crate::confirm::UiPresence`] while its connection is open.
-//!   `core/drain` and `lil/*` run on the connection's reader ([`Router::runs_inline`]): they
-//!   are cheap and take no in-flight permit, so they are not refused or delayed for want of
-//!   one. Reading stays in order, though: one read after a request that waits for a permit
+//!   Protocol 1.5's `core/ping` answers `{"status":"ok"}` for every caller kind (Appendix M
+//!   "`core/ping`", PDF-R16): the app's cheap read of "Not answering" (APP-034).
+//!   `core/drain`, `core/ping` and `lil/*` run on the connection's reader
+//!   ([`Router::runs_inline`]): they are cheap and take no in-flight permit, so they are not
+//!   refused or delayed for want of one. Reading stays in order, though: one read after a request that waits for a permit
 //!   (the connection has [`crate::MAX_IN_FLIGHT_PER_CONN`] requests running) waits with it. A
 //!   request handler that panics in its own task is answered with `core.bug`
 //!   ([`Router::panicked`]).
@@ -120,8 +122,8 @@ use lil_protocol::app;
 use lil_protocol::{
     BUILD_ID, CAPABILITIES, CallerKind, CodeSpec, CoreInfo, Cover, DrainParams, DrainResult,
     ErrorBody, HelloParams, HelloResult, Id, NO_WORKSPACE, Negotiation, Outcome, PROTOCOL,
-    ProtocolVersion, ProveParams, ProveResult, Request, Response, RpcError, SubscribeParams,
-    SubscribeResult, ToolCallParams, ToolOutput, ToolsListParams, ToolsListResult,
+    PingParams, PingResult, ProtocolVersion, ProveParams, ProveResult, Request, Response, RpcError,
+    SubscribeParams, SubscribeResult, ToolCallParams, ToolOutput, ToolsListParams, ToolsListResult,
     UnsubscribeParams, UnsubscribeResult, WorkspaceInfo, codes, codes_meta, incompatible_refusal,
     is_subscribable_topic, method, negotiate, peek_protocol, rpc_code, schema_hash,
     shared_capabilities,
@@ -1055,6 +1057,7 @@ impl RpcRouter {
             (ConnState::Ready(session), method::DRAIN) => {
                 return self.drain(conn, id, req.params, Some(&session)).await;
             }
+            (ConnState::Ready(_), method::PING) => ping(id, req.params),
             (ConnState::Ready(_), method::SUBSCRIBE) => self.subscribe(conn, id, req.params).await,
             (ConnState::Ready(_), method::UNSUBSCRIBE) => self.unsubscribe(conn, id, req.params),
             (ConnState::Ready(session), m) if m.starts_with(method::APP_PREFIX) => {
@@ -1979,7 +1982,9 @@ impl Router for RpcRouter {
     }
 
     fn runs_inline(&self, req: &Request) -> bool {
-        req.method == method::DRAIN || req.method.starts_with(method::PREFIX)
+        req.method == method::DRAIN
+            || req.method == method::PING
+            || req.method.starts_with(method::PREFIX)
     }
 
     fn handle<'a>(
@@ -2082,6 +2087,18 @@ fn prove(id: Id, params: Option<Value>) -> Response {
     });
     match set {
         Ok(()) => outcome(id, Outcome::Ok(ProveResult { proved: true })),
+        Err(error) => Response::Error {
+            id: Some(id),
+            error,
+        },
+    }
+}
+
+/// `core/ping` (APP-034, PDF-R16): `{"status":"ok"}`, from the connection's reader, never the
+/// dispatcher, so a stuck dispatcher still answers it (the app's oldest call's age catches that).
+fn ping(id: Id, params: Option<Value>) -> Response {
+    match parse_params::<PingParams>(params) {
+        Ok(PingParams {}) => outcome(id, Outcome::Ok(PingResult {})),
         Err(error) => Response::Error {
             id: Some(id),
             error,
@@ -2718,6 +2735,57 @@ mod panic_tests {
         let mut fresh = RawPipe::connect(&env);
         let again = fresh.hello(json!({}));
         assert_eq!(again["result"]["status"], "ok", "{again}");
+    }
+
+    /// APP-034, PDF-R16: `core/ping` is answered on the connection's reader, never waiting for
+    /// the dispatcher: with every one of the connection's in-flight permits held by a call that
+    /// waits, it is still answered `{"status":"ok"}` (a ping that took a permit would wait for one
+    /// of them). Before a hello it is -32001, and unknown params are -32602.
+    #[test] // spec: APP-034
+    fn core_ping_is_answered_while_every_permit_is_taken() {
+        let env = TestEnv::new();
+        let core = start_in_thread(CoreConfig {
+            clock: FakeClock::new(),
+            ids: Arc::new(SeqIds::new()),
+            test_parent_pid: None,
+            ..CoreConfig::for_env(env.env.clone()).expect("core config")
+        });
+        let mut pipe = RawPipe::connect(&env);
+        let early = pipe.call(method::PING, json!({}));
+        assert_eq!(
+            early["error"]["code"],
+            rpc_code::HANDSHAKE_REQUIRED,
+            "{early}"
+        );
+        let hello = pipe.hello(json!({}));
+        assert_eq!(hello["result"]["status"], "ok", "{hello}");
+
+        let calls = u64::try_from(crate::MAX_IN_FLIGHT_PER_CONN).unwrap();
+        for n in 0..calls {
+            let request = json!({
+                "jsonrpc": "2.0", "id": 100 + n, "method": method::TOOLS_CALL,
+                "params": {"name": "test.block", "arguments": {"gate": "held"},
+                           "idempotency_key": format!("k{n}")},
+            });
+            pipe.send_line(&request.to_string());
+        }
+        let pong = pipe.call(method::PING, json!({}));
+        assert_eq!(pong["result"], json!({"status": "ok"}), "{pong}");
+        let bad = pipe.call(method::PING, json!({"extra": 1}));
+        assert_eq!(bad["error"]["code"], rpc_code::INVALID_PARAMS, "{bad}");
+
+        // The calls still answer once their gate opens.
+        core.core().test_gates().open("held");
+        let mut answered = 0;
+        let deadline = Instant::now() + DEADLINE;
+        while answered < calls {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = pipe.read_line(left).expect("every held call answers");
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            if reply["result"]["status"] == "ok" {
+                answered += 1;
+            }
+        }
     }
 
     #[test] // spec: QA-010, QA-012

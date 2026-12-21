@@ -279,6 +279,24 @@ TestCase {
         verify(line.text.indexOf("still waiting") >= 0, line.text)
     }
 
+    // Connected, but the core doesn't answer: its words say so, not that it can't be reached.
+    function test_a_core_not_answering_says_so() { // spec: APP-034
+        const w = makeWindow([first])
+        launch(w, {kind: "confirm", id: first.id})
+        const dialog = w.dialogOf(first.id)
+        const line = dialog.bar.reasonLine
+        fake.connection = "not_answering"
+        tryVerify(() => !dialog.bar.live, 1000)
+        verify(!dialog.denyButton.enabled && !dialog.approveButton.enabled, "the buttons are off")
+        verify(w.banner.visible)
+        compare(w.banner.text, "The core isn't answering. The buttons come back when it does.")
+        tryVerify(() => line.text !== "", 1000)
+        compare(line.text, "The core isn't answering: the buttons come back when it does. It is still waiting.")
+        fake.connection = "ready"
+        verify(!w.banner.visible)
+        tryVerify(() => dialog.bar.live, 1000)
+    }
+
     function test_reconnect_keeps_the_dialog_and_its_state() { // spec: APP-033, APP-048
         const w = makeWindow([first])
         launch(w, {kind: "confirm", id: first.id})

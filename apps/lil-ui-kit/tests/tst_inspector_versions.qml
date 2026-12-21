@@ -1204,7 +1204,9 @@ TestCase {
         tryVerify(() => !dialog.visible, 2000)
     }
 
-    function test_late_restore_answers() { // spec: CORE-177
+    // PDF-R23: the dialog closed while its restore is out lets go of the wait (the Inspector's
+    // writes come back, the asset is read again); the restore goes on, and its late answer is said.
+    function test_late_restore_answers() { // spec: CORE-177, APP-034
         const core = makeCore()
         const host = makePanel(core)
         const panel = showAsset(host, "img_dock", dockResult())
@@ -1216,26 +1218,234 @@ TestCase {
         let c = nextCall(core, "asset.restore_version")
         keyClick(Qt.Key_Escape)
         tryVerify(() => !dialog.visible, 2000)
+        verify(!actions(panel).busy, "closing the dialog lets go of the wait")
+        compare(core.cancelled.indexOf(c.id), -1, "the restore goes on in the core")
+        answer(core, nextCall(core, "asset.get"), Shapes.tool(dockResult()))
         answer(core, c, Shapes.restoreVersionExists("img_dock", "1.2.0"))
-        tryCompare(line(panel), "text", "img_dock: Version 1.0.0 wasn't restored: Version 1.2.0 of `img_dock` has a folder already "
+        tryCompare(line(panel), "text", "Version 1.0.0 wasn't restored: Version 1.2.0 of `img_dock` has a folder already "
                                         + "(`v1.2.0/`); confirm another bump.")
         compare(dialog.error, "")
-        // While it is out, "Restore as new version" is off: the dialog can't be opened again for
-        // another version before the answer.
+        // "Restore as new version" is on again once the dialog closed.
         dialog = openRestore(tab)
         clickItem(dialog.restoreButton)
         c = nextCall(core, "asset.restore_version")
         keyClick(Qt.Key_Escape)
         tryVerify(() => !dialog.visible, 2000)
+        answer(core, nextCall(core, "asset.get"), Shapes.tool(dockResult()))
         tab.setCurrent(2)
-        verify(!tab.restoreButton.enabled, "off while the restore is out")
-        tab.openRestore()
-        verify(!dialog.visible, "nothing opens")
-        // A late success after the dialog closed: said on the line, the dialog stays closed.
+        verify(tab.restoreButton.enabled, "on: the Inspector doesn't wait for the restore")
+        // A late success after the dialog closed: said on the line, the asset read again.
         answer(core, c, Shapes.restoreResult("sketchbook", "img_dock", "1.2.0", "1.0.0"))
-        tryCompare(line(panel), "text", "Restored version 1.0.0 as version 1.2.0.")
+        tryCompare(line(panel), "text", "The restore you stopped waiting for finished: version 1.0.0 is restored as "
+                                        + "version 1.2.0. The restore made it the approved version.")
         verify(!dialog.visible)
-        verify(tab.restoreButton.enabled, "on again")
+        answer(core, nextCall(core, "asset.get"), Shapes.tool(dockResult()))
+    }
+
+    // PDF-R23: a restore with no answer after the slow-call wait says so in the dialog. "Stop
+    // waiting" closes it and gives the Inspector's and Notes' writes back. An edit made then is
+    // sent (the core holds it behind the restore, on the asset's version lock), and the restore's
+    // late answer is said with the asset read again, the edit still out.
+    function test_a_slow_restore_can_be_stopped_and_an_edit_made_meanwhile() { // spec: CORE-177, APP-034
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        const a = actions(panel)
+        a.slowWaitMs = 2000
+        const tab = versionsTab(panel)
+        tab.setCurrent(1)
+        const dialog = openRestore(tab)
+        clickItem(dialog.restoreButton)
+        // Before anything runs the event loop: the timer can't have fired.
+        verify(!dialog.slowLine.visible, "no line before the slow-call wait")
+        const c = nextCall(core, "asset.restore_version")
+        tryVerify(() => dialog.slowLine.visible, 5000)
+        compare(dialog.slowLine.text, "This is taking longer than usual.")
+        compare(dialog.slowLine.button.text, "Stop waiting")
+        verify(dialog.slowLine.button.enabled, "the way out is on while everything else waits")
+        compare(a.blockText, "Waiting for the answer to the last action.")
+
+        clickItem(dialog.slowLine.button)
+        tryVerify(() => !dialog.visible, 2000, "Stop waiting closes the dialog")
+        verify(!a.busy && !a.slow)
+        compare(a.blockText, "", "the Inspector's and Notes' writes are back")
+        compare(core.cancelled.indexOf(c.id), -1, "the restore goes on in the core")
+        answer(core, nextCall(core, "asset.get"), Shapes.tool(dockResult()))
+        const deprecate = find(a, "deprecateButton")
+        tryVerify(() => deprecate.enabled, 2000)
+
+        // An edit made meanwhile; the restore finishes first.
+        clickItem(deprecate)
+        const d = nextCall(core, "asset.deprecate")
+        answer(core, c, Shapes.restoreResult("sketchbook", "img_dock", "1.2.0", "1.0.0"))
+        tryCompare(line(panel), "text", "The restore you stopped waiting for finished: version 1.0.0 is restored as "
+                                        + "version 1.2.0. The restore made it the approved version.")
+        verify(a.busy, "the edit is still out")
+        answer(core, nextCall(core, "asset.get"), Shapes.tool(dockResult()))
+        answer(core, d, Shapes.deprecated("deprecated"))
+        tryCompare(line(panel), "text", "Deprecated.")
+        verify(!a.busy)
+        compare(core.calls.filter(x => x.name === "asset.restore_version").length, 1, "one restore sent")
+    }
+
+    // Every open asset.get answered with `result` until `done()`; the panel's own read and the
+    // read-back ask alike.
+    function answerGets(core, result, done, why) {
+        tryVerify(() => {
+            for (const g of open(core, "asset.get"))
+                answer(core, g, Shapes.tool(result))
+            return done()
+        }, 5000, why)
+    }
+
+    // A restore of version 1.0.0 sent, then let go of by "Stop waiting" (Escape), on a core that is
+    // then lost: its connection fails the restore with `core.unreachable`. The host.
+    function lostRestore(core) {
+        // A new core numbers its requests from 1 again.
+        answered = {}
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        const tab = versionsTab(panel)
+        tab.setCurrent(1)
+        const dialog = openRestore(tab)
+        clickItem(dialog.restoreButton)
+        const c = nextCall(core, "asset.restore_version")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !dialog.visible, 2000)
+        answer(core, nextCall(core, "asset.get"), Shapes.tool(dockResult()))
+        core.applyState({connection: "reconnecting"})
+        answer(core, c, {status: "error", error: Shapes.unreachable("closed")})
+        tryCompare(line(panel), "text", "Version 1.0.0: the connection was lost before the answer came, so it may or may "
+                                        + "not be restored. The asset's versions will show it.")
+        verify(line(panel).warning)
+        compare(open(core, "asset.get").length, 0, "nothing is read while the core is away")
+        return host
+    }
+
+    // img_dock after the restore of 1.0.0 landed as 1.2.0 (approved). 1.1.0 was restored from
+    // 1.0.0 before the send: not this restore's.
+    function restoredResult() {
+        const base = dockResult()
+        const run = Shapes.candidateRun("r_20261220_0900", "selected", "2026-12-20T09:00:00Z",
+                                        [Shapes.runFile("r_20261220_0900", "a.png")],
+                                        {target_version: "1.2.0", selected: ["a.png"], restored_from: "1.0.0",
+                                         signed_off: {by: "user", date: "2026-12-20", version: "1.2.0"}})
+        return dockResult({versions: versionsOf(base, [{version: "1.2.0", ref: ref("img_dock") + "@1.2.0#sha256=" + "e".repeat(64),
+                                                        legacy: false}]),
+                           candidate_runs: base.candidate_runs.concat([run]), approved_version: "1.2.0", version: "1.2.0"})
+    }
+
+    // PDF-R23 (T30-late-readback): a stopped restore whose connection was lost says it may or may
+    // not be restored, and where to look; once the core is ready again the asset is read once and
+    // the line says what came of it. A restarted core ended the restore: it landed, or it didn't.
+    function test_a_lost_restore_is_read_back_once_the_core_is_back() { // spec: CORE-177, APP-034
+        // It landed: restored as 1.2.0, now the approved version.
+        let core = makeCore()
+        let panel = lostRestore(core).panel
+        core.applyState({connection: "ready", coreInstance: "c_0000000000000002"})
+        answerGets(core, restoredResult(), () => line(panel).text.indexOf("is restored") >= 0, "read back")
+        compare(line(panel).text, "Version 1.0.0 is restored as version 1.2.0. It is the approved version.")
+        verify(!line(panel).warning)
+
+        // It didn't: the restart ended it.
+        core = makeCore()
+        panel = lostRestore(core).panel
+        core.applyState({connection: "ready", coreInstance: "c_0000000000000002"})
+        answerGets(core, dockResult(), () => line(panel).text.indexOf("wasn't") >= 0, "read back")
+        compare(line(panel).text, "Version 1.0.0 wasn't restored.")
+        verify(line(panel).warning)
+        compare(actions(panel)._readBacks.length, 0, "read back once: nothing waits for the core any more")
+    }
+
+    // The same core may still be at it: a read that finds no new version says so, and that isn't
+    // the last word: the asset's topic is followed until the restore ends. Its `restored` event
+    // reads it again (landed); a core that restarted since is read again at its ready (it didn't).
+    // A read that finds it at once says it landed.
+    function test_a_lost_restore_on_the_same_core_may_still_be_running() { // spec: CORE-177, APP-034
+        const yet = "Version 1.0.0 isn't restored yet, and the core may still be working on it. "
+                    + "The asset's versions will show it."
+        const topic = "asset:" + ref("img_dock")
+        // Landed later: the `restored` event settles it.
+        let core = makeCore()
+        let panel = lostRestore(core).panel
+        compare(core.subscriberCount(topic), 2, "the read-back follows the asset's topic as AssetDetail does")
+        core.applyState({connection: "ready"})
+        answerGets(core, dockResult(), () => line(panel).text.indexOf("yet") >= 0, "read back")
+        compare(line(panel).text, yet)
+        verify(line(panel).warning)
+        compare(actions(panel)._readBacks.length, 1, "kept open")
+        core.emit(topic, "event", {kind: "restored", version: "1.2.0", restored_from: "1.0.0"})
+        answerGets(core, restoredResult(), () => line(panel).text.indexOf("is restored") >= 0, "settled by the event")
+        compare(line(panel).text, "Version 1.0.0 is restored as version 1.2.0. It is the approved version.")
+        verify(!line(panel).warning)
+        compare(actions(panel)._readBacks.length, 0, "settled: dropped")
+        compare(core.subscriberCount(topic), 1, "and its topic let go of")
+
+        // Never landed: the core restarted, and its ready reads it again.
+        core = makeCore()
+        panel = lostRestore(core).panel
+        core.applyState({connection: "ready"})
+        answerGets(core, dockResult(), () => line(panel).text.indexOf("yet") >= 0, "read back")
+        compare(line(panel).text, yet)
+        core.applyState({connection: "reconnecting"})
+        core.applyState({connection: "ready", coreInstance: "c_0000000000000002"})
+        answerGets(core, dockResult(), () => line(panel).text.indexOf("wasn't") >= 0, "read back at the restart")
+        compare(line(panel).text, "Version 1.0.0 wasn't restored.")
+        verify(line(panel).warning)
+        compare(actions(panel)._readBacks.length, 0, "settled: dropped")
+        compare(core.subscriberCount(topic), 1, "and its topic let go of")
+
+        // Found at once.
+        core = makeCore()
+        panel = lostRestore(core).panel
+        core.applyState({connection: "ready"})
+        answerGets(core, restoredResult(), () => line(panel).text.indexOf("is restored") >= 0, "read back")
+        compare(line(panel).text, "Version 1.0.0 is restored as version 1.2.0. It is the approved version.")
+        compare(core.subscriberCount(topic), 1)
+
+        // Failed on the same core (T30-restore-failed): its `restore_failed` event settles it at
+        // once, in plain words for its code; another version's says nothing of this one.
+        core = makeCore()
+        panel = lostRestore(core).panel
+        core.applyState({connection: "ready"})
+        answerGets(core, dockResult(), () => line(panel).text.indexOf("yet") >= 0, "read back")
+        core.emit(topic, "event", {kind: "restore_failed", version: "1.1.0", error: {code: "version.exists"}})
+        answerGets(core, dockResult(), () => true, "the panel's own read")
+        wait(50)
+        compare(line(panel).text, yet, "another version's failure")
+        compare(actions(panel)._readBacks.length, 1)
+        core.emit(topic, "event", {kind: "restore_failed", version: "1.0.0", error: {code: "store.hash_conflict"}})
+        tryCompare(line(panel), "text", "Version 1.0.0 wasn't restored: its files were changed outside LILITH.")
+        verify(line(panel).warning)
+        compare(actions(panel)._readBacks.length, 0, "settled: dropped")
+        compare(core.subscriberCount(topic), 1, "and its topic let go of")
+        answerGets(core, dockResult(), () => true, "the panel's own read")
+    }
+
+    // T30-late-readback: the connection lost while the restore dialog still waits. The dialog
+    // closes, the line says it may or may not be restored, and the read-back replaces it.
+    function test_a_restore_that_loses_its_connection_with_its_dialog_open_is_read_back() { // spec: CORE-177, APP-034
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        const tab = versionsTab(panel)
+        tab.setCurrent(1)
+        const dialog = openRestore(tab)
+        clickItem(dialog.restoreButton)
+        const c = nextCall(core, "asset.restore_version")
+        core.applyState({connection: "reconnecting"})
+        answer(core, c, {status: "error", error: Shapes.unreachable("closed")})
+        tryVerify(() => !dialog.visible, 2000, "the dialog closes")
+        compare(dialog.error, "")
+        compare(line(panel).text, "Version 1.0.0: the connection was lost before the answer came, so it may or may "
+                                  + "not be restored. The asset's versions will show it.")
+        verify(line(panel).warning)
+        verify(!actions(panel).busy)
+        compare(open(core, "asset.get").length, 0, "nothing is read while the core is away")
+        core.applyState({connection: "ready", coreInstance: "c_0000000000000002"})
+        answerGets(core, restoredResult(), () => line(panel).text.indexOf("is restored") >= 0, "read back")
+        compare(line(panel).text, "Version 1.0.0 is restored as version 1.2.0. It is the approved version.")
+        compare(actions(panel)._readBacks.length, 0)
     }
 
     function test_repair_by_kind() { // spec: CORE-154; Appendix H "Moved and copied folders"
@@ -1481,6 +1691,25 @@ TestCase {
         answer(core, nextCall(core, "asset.deprecate"), {status: "error", error: Shapes.unreachable("closed")})
         tryCompare(line(panel), "text", "The connection was lost before the answer came: it may have gone through.")
         verify(line(panel).warning)
+        // Nothing was sent: said plainly, from the error's data.
+        clickItem(find(actions(panel), "deprecateButton"))
+        answer(core, nextCall(core, "asset.deprecate"), {status: "error", error: Shapes.unreachable("notConnected")})
+        tryCompare(line(panel), "text", "The core isn't connected, so it wasn't sent and nothing changed.")
+        verify(line(panel).warning)
+        clickItem(find(actions(panel), "deprecateButton"))
+        answer(core, nextCall(core, "asset.deprecate"), {status: "error", error: Shapes.unreachable("workspaceChanged")})
+        tryCompare(line(panel), "text", "The workspace changed before it was sent, so it wasn't sent and nothing changed.")
+        // A restore that wasn't sent says so in its dialog, and nothing is read back.
+        const tab = versionsTab(panel)
+        tab.setCurrent(1)
+        const dialog = openRestore(tab)
+        clickItem(dialog.restoreButton)
+        answer(core, nextCall(core, "asset.restore_version"), {status: "error", error: Shapes.unreachable("notConnected")})
+        tryCompare(dialog, "error", "The core isn't connected, so it wasn't sent and nothing changed.")
+        verify(dialog.visible)
+        compare(actions(panel)._readBacks.length, 0)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !dialog.visible, 2000)
     }
 
     function test_failure_after_the_shown_asset_changed() { // spec: APP-145

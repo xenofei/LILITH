@@ -1031,6 +1031,33 @@ TestCase {
         compare(forgot.count, 1)
     }
 
+    // PDF-R23: a clear with no answer after the slow-call wait says so, and "Stop waiting" drops it,
+    // gives Clear back and reads the size again.
+    function test_a_slow_clear_can_be_stopped() { // spec: APP-038, APP-034
+        const core = makeCore()
+        const panel = makePanel(core)
+        const card = panel.thumbCache
+        card.slowWaitMs = 2000
+        answer(core, isTool("diagnostics.thumbs"), ok({bytes: 144 * 1048576, entries: 1200, cap_bytes: 4096 * 1048576}))
+        tryVerify(() => shows(card, "Size: 144 MiB"), 5000, texts(card).join(" | "))
+        mouseClick(card.clearButton)
+        // Before anything runs the event loop: the timer can't have fired.
+        verify(!card.slowLine.visible, "no line before the slow-call wait")
+        const clear = nextCall(core, isTool("diagnostics.clear_thumbs"))
+        verify(!card.clearButton.enabled, "Clear waits for its answer")
+        tryVerify(() => card.slowLine.visible, 5000)
+        compare(card.slowLine.text, "This is taking longer than usual.")
+        compare(card.slowLine.button.text, "Stop waiting")
+        verify(shows(card, "This is taking longer than usual."), texts(card).join(" | "))
+
+        mouseClick(card.slowLine.button)
+        verify(core.cancelled.indexOf(clear.id) >= 0, "the clear is dropped here")
+        verify(!card.clearing && card.clearButton.enabled, "Clear is back")
+        verify(!card.slowLine.visible)
+        answer(core, isTool("diagnostics.thumbs"), ok({bytes: 0, entries: 0, cap_bytes: 4096 * 1048576}))
+        tryVerify(() => shows(card, "Size: 0 B in 0 thumbnails"), 5000, texts(card).join(" | "))
+    }
+
     function test_no_configured_comfyui_means_no_report_read() { // spec: CORE-164
         const core = makeCore()
         const panel = makePanel(core)

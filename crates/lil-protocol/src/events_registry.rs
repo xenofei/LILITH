@@ -24,8 +24,8 @@
 use crate::events::SpanKind;
 
 /// The registry's version: raised by each change to [`EVENTS`]. 2 added `slow_operation`, `failure`,
-/// `finding_changed`, `check_ran`, `fix_ran`, `clock_jump` and `health`.
-pub const REGISTRY_VERSION: u32 = 2;
+/// `finding_changed`, `check_ran`, `fix_ran`, `clock_jump` and `health`; 3 added `restore_failed`.
+pub const REGISTRY_VERSION: u32 = 3;
 
 /// The kind of a topic whose events carry no `kind` (module docs).
 pub const NO_KIND: &str = "";
@@ -138,6 +138,17 @@ pub const EVENTS: &[EventKind] = &[
         "restored",
         &["version", "restored_from"],
         "CORE-177",
+    ),
+    // A restore as new version that failed (T30-restore-failed): the version asked for and the
+    // error's code only.
+    since(
+        3,
+        kind(
+            "asset:*",
+            "restore_failed",
+            &["version", "error"],
+            "CORE-177",
+        ),
     ),
     kind(
         "asset:*",

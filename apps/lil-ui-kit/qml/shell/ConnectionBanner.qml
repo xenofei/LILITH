@@ -1,6 +1,10 @@
 // The core connection's banner (APP-034, APP-036, ARCH-100), from `Core.connection`:
 //
 // - `reconnecting`: "Reconnecting…", with AI and workspace actions off meanwhile.
+// - `not_answering`: the core is connected but hasn't answered for a while (APP-034: its oldest call
+//   waited 15 s, or two pings went unanswered). The app acts as on connection loss, so the same
+//   actions are off; the calls already made keep waiting. Diagnostics records it once the core
+//   answers, with "Restart the core" as its fix.
 // - `incompatible`: by direction, as the core's protocol major is above this app's or not. A newer core
 //   can't be drained by this app's own `lil` (an older client never drains, ARCH-023), so the way is to
 //   restart LILITH on its newer build. An older core is one this app failed to replace itself (a start
@@ -50,13 +54,15 @@ LBanner {
     property int retryShownMs: 65000
 
     closable: false
-    kind: connection === "reconnecting" ? "warning" : "danger"
+    kind: connection === "reconnecting" || connection === "not_answering" ? "warning" : "danger"
     visible: text !== ""
     text: {
         const reason = cause && cause.reason ? core.shownText(String(cause.reason), 300) : ""
         switch (connection) {
         case "reconnecting":
             return "Reconnecting… AI and workspace actions are off until the core is back."
+        case "not_answering":
+            return "Not answering: the core is connected but hasn't answered for a while. AI and workspace actions are off until it does."
         case "incompatible":
             if (coreIsNewer)
                 return "This app is older than the running core" + protocolWords + ". Restart LILITH to use it."

@@ -117,6 +117,35 @@ TestCase {
         compare(core.resends.length, 1)
     }
 
+    // PDF-R23: `slow` runs once, only when no outcome came within `slowAfterMs`; never after an
+    // outcome, a cancel, a pending confirmation or the owner's end. The default is SLOW_WAIT_MS.
+    function test_slow_runs_once_only_while_nothing_came() { // spec: APP-034
+        compare(CoreCall.SLOW_WAIT_MS, 15000)
+        const core = fake()
+        const slow = {waits: 0, answered: 0, cancelled: 0, pending: 0, gone: 0}
+        const handlers = (key, extra) => Object.assign({owner: tc, slowAfterMs: 1500, slow: () => slow[key] += 1}, extra || {})
+        CoreCall.call(core, "test.echo", {}, handlers("waits"))
+        const answered = CoreCall.call(core, "test.echo", {}, handlers("answered"))
+        const cancelled = CoreCall.call(core, "test.echo", {}, handlers("cancelled"))
+        const pending = CoreCall.call(core, "test.write", {}, handlers("pending"))
+        const owner = ownerComponent.createObject(tc)
+        CoreCall.call(core, "test.echo", {}, handlers("gone", {owner: owner}))
+        core.respond(answered.id, {status: "ok", structured: {}, artifacts: [], summary_text: ""})
+        verify(cancelled.cancel())
+        core.respond(pending.id, pendingOutcome)
+        owner.destroy()
+        // Nothing has run the event loop yet, so no timer can have fired.
+        compare(slow.waits, 0, "not before slowAfterMs")
+        // Not before slowAfterMs, with a margin of 1.4 s.
+        wait(100)
+        compare(slow.waits, 0, "not before slowAfterMs")
+        tryVerify(() => slow.waits === 1, 5000)
+        // Long enough for a timer that wasn't stopped to fire too.
+        wait(1000)
+        compare(JSON.stringify(slow), JSON.stringify({waits: 1, answered: 0, cancelled: 0, pending: 0, gone: 0}),
+                "once, and only for the call nothing came to")
+    }
+
     function test_cancel_drops_the_callback() {
         const core = fake()
         const got = recorder()

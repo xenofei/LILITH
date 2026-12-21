@@ -240,6 +240,18 @@ TestCase {
         compare(t.bar.connectionIndicator.text, "Connected")
     }
 
+    function test_not_answering_is_said_in_the_bar() { // spec: APP-034
+        const t = load()
+        compare(t.bar.connectionIndicator.text, "Connected")
+        compare(t.bar.connectionIndicator.kind, "ok")
+        t.core.applyState({connection: "not_answering"})
+        compare(t.bar.connectionIndicator.text, "Not answering")
+        compare(t.bar.connectionIndicator.kind, "warning")
+        compare(t.bar.connectionIndicator.name, "Core connection: Not answering")
+        t.core.applyState({connection: "ready", workspace: workspaceOne})
+        compare(t.bar.connectionIndicator.text, "Connected")
+    }
+
     function test_a_dispatched_job_counts_once() { // spec: APP-006, CORE-117
         // Status `queued`, substatus `submitting` or `queued_in_engine`: not in `status: "running"`,
         // and the one listing that holds every queued job is what the bar reads. It reads no queue.
@@ -932,6 +944,26 @@ TestCase {
         verify(t.bar.movedReason !== "")
         t.core.emit("workspace", "event", Shapes.defaultChanged(quay.id, quay.path))
         compare(t.bar.movedReason, "", "this session's own workspace is the default again")
+    }
+
+    function test_not_answering_keeps_a_standing_refusal() { // spec: APP-034, ARCH-090
+        // "Not answering" and back is the same connection, with no new hello: a workspace the core
+        // refuses is still refused once it answers again.
+        const t = load()
+        const quay = {id: "ws2", path: "D:/art/quay"}
+        t.core.emit("workspace", "event", Shapes.defaultChanged(quay.id, quay.path))
+        const reason = t.bar.movedReason
+        verify(reason.indexOf("quay became the default workspace") >= 0, reason)
+        t.core.applyState({connection: "not_answering"})
+        compare(t.bar.connectionIndicator.text, "Not answering")
+        compare(t.bar.movedReason, reason, "the refusal stands while the core doesn't answer")
+        t.core.applyState({connection: "ready"})
+        compare(t.bar.movedReason, reason, "and once it answers again")
+        compare(t.bar.connectionIndicator.text, "Workspace refused")
+        compare(t.bar.connectionIndicator.kind, "danger")
+        // A connection lost is another connection, and a new hello: that ends it, as before.
+        t.core.applyState({connection: "reconnecting"})
+        compare(t.bar.movedReason, "")
     }
 
     function test_a_list_left_open_as_a_refusal_ends_closes() { // spec: ARCH-100, APP-006

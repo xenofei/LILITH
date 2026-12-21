@@ -1537,6 +1537,34 @@ TestCase {
         d.close()
     }
 
+    // PDF-R23: a keep with no answer after the slow-call wait says so in the dialog; "Hide" closes
+    // it, the keep goes on, and its answer is still said on the line.
+    function test_a_slow_keep_can_be_hidden() { // spec: APP-010, CORE-179, APP-034
+        const core = makeCore()
+        const panel = makePanel(core)
+        panel.slowWaitMs = 2000
+        const w = world({list: [entry(1, "first.png")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1)
+        panel.grid.selectRow(0, "only")
+        const d = openKeep(core, panel, w)
+        mouseClick(d.keepButton)
+        // Before anything runs the event loop: the timer can't have fired.
+        verify(!d.slowLine.visible, "no line before the slow-call wait")
+        const k = open(core, "inbox.keep")[0]
+        tryVerify(() => d.slowLine.visible, 5000)
+        compare(d.slowLine.text, "This is taking longer than usual.")
+        compare(d.slowLine.button.text, "Hide")
+        verify(d.busy && !d.keepButton.enabled)
+
+        mouseClick(d.slowLine.button)
+        tryVerify(() => !d.visible, 2000, "Hide closes the dialog")
+        compare(core.cancelled.indexOf(k.id), -1, "the keep goes on")
+        const r = keptRef("sketchbook", "first", "first.png")
+        core.respond(k.id, Shapes.inboxKept(r, "first.png"))
+        compare(line(panel), "Kept first.png as " + r + ".")
+    }
+
     // The way the real Core switches: not ready first, then ready with the other workspace.
     function switchWorkspace(core, id) {
         core.applyState({connection: "connecting"})

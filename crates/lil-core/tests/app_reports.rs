@@ -294,6 +294,102 @@ fn a_heartbeat_is_recorded_for_its_caller() {
     assert!(findings(&mut app).is_empty(), "{:?}", findings(&mut app));
 }
 
+/// APP-034, QA-112 (Appendix M "Fixes"): "Not answering", reported by the app once the core
+/// answers again, is a finding whose button is "Restart the core". It asks first, its words naming
+/// its cost, which is what the core is running when you ask: nothing while it is idle, its jobs
+/// once one runs. Nothing restarts before you answer, and a deny restarts nothing.
+#[test] // spec: APP-034, QA-112
+fn restart_names_its_cost_and_asks() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let core = core(&env, &clock);
+    let lifecycle = core.core().lifecycle().clone();
+    let mut app = app(&env);
+
+    let place = "process:lil-test";
+    let answer = app.call(
+        "app/diagnostics.report",
+        json!({
+            "code": "core.not_answering",
+            "place": place,
+            "message": "The core didn't answer the app for 21 s.",
+            "data": {"ms": 21_000, "by": "oldest_call"},
+        }),
+    );
+    assert_eq!(answer["result"], json!({"status": "ok"}), "{answer}");
+    let detail = finding_at(&mut app, place);
+    assert_eq!(detail["finding"]["code"], "core.not_answering", "{detail}");
+    let id = detail["finding"]["id"].clone();
+
+    // Asked while the core is idle, then denied; asked again while a job runs, then denied.
+    let cost = "What the core is running is interrupted and not run again: ";
+    let (idle, will) = ask_restart(&mut app, &id, "k_restart_idle");
+    assert!(
+        will.ends_with(&format!(
+            "{cost}nothing, since no job is queued or running."
+        )),
+        "{will}"
+    );
+    deny(&mut app, &idle);
+    assert!(!lifecycle.is_draining(), "a deny restarts nothing");
+
+    let job = app.tool(
+        "test.job",
+        json!({"lane": "cpu", "gated": true}),
+        Some("gated"),
+    );
+    assert_eq!(job["status"], "ok", "{job}");
+    let (busy, will) = ask_restart(&mut app, &id, "k_restart_busy");
+    assert!(
+        will.ends_with(&format!("{cost}the queued and running jobs.")),
+        "{will}"
+    );
+    assert!(!lifecycle.is_draining(), "not before you answer");
+    deny(&mut app, &busy);
+    let echo = app.tool("test.echo", json!({"text": "still here"}), None);
+    assert_eq!(echo["status"], "ok", "{echo}");
+    assert!(!lifecycle.is_draining(), "a deny restarts nothing");
+}
+
+/// `diagnostics.fix restart_core` on `finding`: it asks first. The confirmation's id and the
+/// words of what it will do, as the pending list shows them.
+fn ask_restart(app: &mut TestApp, finding: &Value, key: &str) -> (Value, String) {
+    let asked = app.tool(
+        "diagnostics.fix",
+        json!({"finding": finding, "fix": "restart_core"}),
+        Some(key),
+    );
+    assert_eq!(asked["status"], "ok", "{asked}");
+    let confirmation = asked["structured"]["pending_confirmation"]["confirmation_id"].clone();
+    assert!(confirmation.is_string(), "it asks first: {asked}");
+    let pending = app.call("app/confirmations.list", json!({"state": "pending"}));
+    let listed = pending["result"]["confirmations"]
+        .as_array()
+        .expect("the pending confirmations")
+        .clone();
+    let ask = listed
+        .iter()
+        .find(|c| c["id"] == confirmation)
+        .unwrap_or_else(|| panic!("not listed: {pending}"));
+    assert_eq!(ask["arguments"]["fix"], "restart_core", "{ask}");
+    let will = ask["arguments"]["will"]
+        .as_str()
+        .expect("what it will do")
+        .to_string();
+    // Plain words only: no code name, no place and no id (Appendix M "Asking").
+    assert!(will.starts_with("Restart the core. "), "{will}");
+    (confirmation, will)
+}
+
+/// Denies the confirmation `confirmation`.
+fn deny(app: &mut TestApp, confirmation: &Value) {
+    let denied = app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": confirmation, "answer": "deny"}),
+    );
+    assert_eq!(denied["result"]["status"], "ok", "{denied}");
+}
+
 /// A frozen interface's report at `place`, sent; it is answered `{}`.
 fn report(app: &mut TestApp, place: &str) {
     let answer = app.call("app/diagnostics.report", frozen(place));
