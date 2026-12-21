@@ -2007,6 +2007,200 @@ fn an_add_being_undone_is_never_replayed_and_its_drive_waits() {
     fx.stop();
 }
 
+/// The words for a retry of an add whose answer isn't settled yet.
+const ADD_SETTLING: &str = "A backup drive is still being added. Try again in a moment.";
+
+/// Approves an add of the drive from `app` with `key`; the call's answer.
+fn add_approved(app: &mut TestApp, args: &Value, key: &str) -> Value {
+    let pending = app.tool("backup.destination_add", args.clone(), Some(key));
+    let id = pending["confirmation_id"].as_str().unwrap().to_string();
+    app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": id, "answer": "approve"}),
+    );
+    app.tool("backup.destination_add", args.clone(), Some(key))
+}
+
+/// A call that panics before its add's hook, whose key can't be released: the add is undone,
+/// and a retry with the key is refused (never its stored `ok`) till a start releases the key
+/// and drops the add's mark, recorded as removed, without touching the drive.
+#[test] // spec: OPS-050
+fn an_undone_adds_key_that_cant_be_released_stays_refused() {
+    let mut fx = Fx::new();
+    let (panics, kept) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(true)),
+    );
+    {
+        let panics = panics.clone();
+        fx.fp.on(
+            "tools.before_finished",
+            Box::new(move || {
+                assert!(
+                    !panics.swap(false, Ordering::SeqCst),
+                    "the test panics before the finished hook"
+                );
+                Ok(())
+            }),
+        );
+        let kept = kept.clone();
+        fx.fp.on(
+            "tools.row_release",
+            Box::new(move || {
+                if kept.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test fails the release"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    let mut app = fx.app();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    let pending = app.tool("backup.destination_add", args.clone(), Some(&key));
+    let confirmation = pending["confirmation_id"].as_str().unwrap().to_string();
+    app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": confirmation, "answer": "approve"}),
+    );
+    panics.store(true, Ordering::SeqCst);
+    let out = app.call(
+        "tools/call",
+        json!({"name": "backup.destination_add", "arguments": args, "idempotency_key": key}),
+    );
+    assert_eq!(out["result"]["error"]["code"], "core.bug", "{out}");
+    let id = fx.store.saved.lock().unwrap()[0].clone();
+    let mut retry = Value::Null;
+    wait_until("the undo keeps the key refused", || {
+        retry = app.tool("backup.destination_add", args.clone(), Some(&key));
+        if retry["error"]["code"] == "state.unavailable" {
+            return true;
+        }
+        assert_eq!(retry["error"]["message"], ADD_UNDOING, "{retry}");
+        false
+    });
+    let message = retry["error"]["message"].as_str().unwrap();
+    assert_eq!(
+        message,
+        "Nothing was added. Add BLUE as a backup drive again."
+    );
+    assert_owner_words("the retry of an undone add whose key stays", message);
+    assert!(
+        lil_core::backup::records::load(&fx.env.env)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!fx.drive.root.join(BACKUPS_FOLDER).exists());
+    let mark = id.trim_start_matches(&*entry(""));
+    assert_eq!(unseen_removed(&fx.env), [(mark.to_string(), true)]);
+    assert_eq!(unseen_released(&fx.env), [(mark.to_string(), false)]);
+    drop(app);
+    fx.stop();
+    kept.store(false, Ordering::SeqCst);
+    fx.start();
+    wait_unmarked(&fx.env);
+    let mut app = fx.app();
+    let again = app.tool("backup.destination_add", args, Some(&key));
+    assert_eq!(again["status"], "pending_confirmation", "{again}");
+    drop(app);
+    fx.stop();
+}
+
+/// A retry with an add's key while the add waits to know its answer reached the app: refused
+/// in plain words, never its stored `ok`, till the add stands; then it replays the stored
+/// answer, which holds no sheet.
+#[test] // spec: OPS-050
+fn a_retry_while_an_adds_answer_is_unsettled_is_refused() {
+    let mut fx = Fx::new();
+    let (holding, reached) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    {
+        let (holding, reached) = (holding.clone(), reached.clone());
+        fx.fp.on(
+            "backup.before_delivery_wait",
+            Box::new(move || {
+                reached.store(true, Ordering::SeqCst);
+                if holding.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test holds the add"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    let mut app = fx.app();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    let added = add_approved(&mut app, &args, &key);
+    assert_eq!(added["status"], "ok", "{added}");
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    wait_until("the add waits for its delivery", || {
+        reached.load(Ordering::SeqCst)
+    });
+    let retry = app.tool("backup.destination_add", args.clone(), Some(&key));
+    assert_eq!(retry["error"]["code"], "backup.busy", "{retry}");
+    assert_eq!(retry["error"]["message"], ADD_SETTLING, "{retry}");
+    assert_owner_words("the retry of an add not settled yet", ADD_SETTLING);
+    holding.store(false, Ordering::SeqCst);
+    let mut replayed = Value::Null;
+    wait_until("the add stands", || {
+        replayed = app.tool("backup.destination_add", args.clone(), Some(&key));
+        if replayed["status"] == "ok" {
+            return true;
+        }
+        assert_eq!(replayed["error"]["message"], ADD_SETTLING, "{replayed}");
+        false
+    });
+    assert_eq!(
+        replayed["structured"]["recovery_sheet"],
+        Value::Null,
+        "{replayed}"
+    );
+    assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
+    drop(app);
+    fx.stop();
+}
+
+/// A fault in an add's hook after it took the add (here, a panic before it waits for its
+/// delivery): the add is still undone, its key first, so the same key adds the drive again.
+#[test] // spec: OPS-050
+fn a_fault_while_an_add_is_settled_still_undoes_it() {
+    let mut fx = Fx::new();
+    let panics = Arc::new(AtomicBool::new(true));
+    {
+        let panics = panics.clone();
+        fx.fp.on(
+            "backup.before_delivery_wait",
+            Box::new(move || {
+                assert!(
+                    !panics.swap(false, Ordering::SeqCst),
+                    "the test panics while the add is settled"
+                );
+                Ok(())
+            }),
+        );
+    }
+    let mut app = fx.app();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    let added = add_approved(&mut app, &args, &key);
+    assert_eq!(added["status"], "ok", "{added}");
+    wait_until("the add is undone", || {
+        lil_core::backup::records::load(&fx.env.env)
+            .unwrap()
+            .is_empty()
+            && !fx.drive.root.join(BACKUPS_FOLDER).exists()
+    });
+    wait_unmarked(&fx.env);
+    let again = asked_once_undone(&mut app, &args, &key);
+    assert_eq!(again["status"], "pending_confirmation", "{again}");
+    drop(app);
+    fx.stop();
+}
+
 /// A run of one destination that fails its checks at once (its drive is gone) still sends its
 /// announcement, (destination, staging, job), before its end.
 #[test] // spec: OPS-078, ARCH-032

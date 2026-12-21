@@ -67,6 +67,12 @@ pub const NAMES: &[&str] = &[
     // its stored idempotency row is released: the release waits while it errs, a minute at
     // most (a test retries the key meanwhile).
     "tools.before_unsettled_release",
+    // Plan 6c: an error makes the release of an undone call's idempotency row fail (as a
+    // database that can't be written would), in the dispatcher and in a tool's later release.
+    "tools.row_release",
+    // Plan 6c: in an add that made the password, after its answer was stored and before it
+    // waits to know the answer reached the app: the add waits while it errs, a minute at most.
+    "backup.before_delivery_wait",
     // Plan 6c: in `backup.run`, after its job was submitted and before the call announces it:
     // the call waits while it errs, a minute at most (a test holds it here until the job has
     // ended).
