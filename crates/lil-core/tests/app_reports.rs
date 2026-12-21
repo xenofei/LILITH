@@ -323,10 +323,12 @@ fn restart_names_its_cost_and_asks() {
 
     // Asked while the core is idle, then denied; asked again while a job runs, then denied.
     let cost = "What the core is running is interrupted and not run again: ";
+    let after = " Open documents keep working and keep autosaving; AI and workspace actions wait \
+                 until the core is back.";
     let (idle, will) = ask_restart(&mut app, &id, "k_restart_idle");
     assert!(
         will.ends_with(&format!(
-            "{cost}nothing, since no job is queued or running."
+            "{cost}nothing, since no job is queued or running.{after}"
         )),
         "{will}"
     );
@@ -341,7 +343,7 @@ fn restart_names_its_cost_and_asks() {
     assert_eq!(job["status"], "ok", "{job}");
     let (busy, will) = ask_restart(&mut app, &id, "k_restart_busy");
     assert!(
-        will.ends_with(&format!("{cost}the queued and running jobs.")),
+        will.ends_with(&format!("{cost}the queued and running jobs.{after}")),
         "{will}"
     );
     assert!(!lifecycle.is_draining(), "not before you answer");
