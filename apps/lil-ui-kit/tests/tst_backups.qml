@@ -1311,6 +1311,141 @@ TestCase {
         compare(panel.view, "main")
     }
 
+    // --- Slow calls -----------------------------------------------------------------------------
+
+    // A call's answer as the bridge would deliver it, even after the app stopped waiting for it.
+    function deliverLate(core, id, outcome) {
+        const rest = Object.assign({}, outcome)
+        delete rest.status
+        core.callFinished(id, JSON.stringify(rest))
+    }
+
+    // A slow wait (SlowWait) shows only once `slowAfter` has passed: held at a minute it doesn't,
+    // and made short it does, with its line and its button.
+    function becomesSlow(panel, wait, action) {
+        waitForPolish(wait)
+        verify(!wait.visible, "not slow yet")
+        panel.slowAfter = 1
+        tryVerify(() => wait.visible, 2000, "the slow line")
+        compare(wait.line.text, "This is taking longer than usual.")
+        compare(wait.button.text, action)
+        compare(wait.button.Accessible.name, action)
+        tryVerify(() => wait.button.width > 0 && wait.button.height > 0, 2000)
+    }
+
+    // The backups' read: after 15 s "Stop waiting", which drops it; its late answer shows nothing,
+    // and a read made again shows only its own answer, never an older read's.
+    function test_a_slow_list_of_backups_can_stop_being_waited_on() { // spec: OPS-087
+        const core = makeCore()
+        const panel = loaded(core, [backedUp(blue, "Blue drive")]).panel
+        const r = panel.restoreView
+        panel.slowAfter = 60000
+        panel.restoreButton.click()
+        const first = nextCall(core, isTool("backup.list"))
+        answered[first.id] = true
+        verify(r.listing)
+        becomesSlow(panel, r.listWait, "Stop waiting")
+        r.listWait.button.click()
+        verify(!r.listWait.visible, "no longer waited on")
+        verify(!r.listing)
+        verify(core.cancelled.indexOf(first.id) >= 0, "the read is dropped")
+        const old = [Shapes.backupRow("aaaaaaaa11111111", isoAgo(hour), "ws_0123456789abcdef")]
+        deliverLate(core, first.id, Shapes.backupList(blue, old))
+        wait(0)
+        compare(r.backups, null, "a late answer is ignored")
+        compare(r.backupBox.count, 0)
+        verify(!r.restoreButton.enabled)
+        // Read again: a read still out when the view opens again is dropped too.
+        r.backButton.click()
+        panel.slowAfter = 60000
+        panel.restoreButton.click()
+        const second = nextCall(core, isTool("backup.list"))
+        answered[second.id] = true
+        r.backButton.click()
+        panel.restoreButton.click()
+        verify(core.cancelled.indexOf(second.id) >= 0, "the older read is dropped")
+        const rows = [Shapes.backupRow("bbbbbbbb22222222", isoAgo(2 * hour), "ws_0123456789abcdef")]
+        answer(core, isTool("backup.list"), Shapes.backupList(blue, rows))
+        tryCompare(r.backupBox, "count", 1)
+        deliverLate(core, second.id, Shapes.backupList(blue, old))
+        wait(0)
+        compare(r.backups.length, 1)
+        compare(r.backups[0].id, "bbbbbbbb22222222", "only the newest read's answer shows")
+        verify(!r.listWait.visible)
+    }
+
+    // A restore's call before it answers with its job: after 15 s "Stop waiting", which drops it
+    // and says where a restore that starts anyway shows; its late answer starts nothing here.
+    function test_a_slow_restore_can_stop_being_waited_on() { // spec: OPS-087
+        const core = makeCore()
+        const panel = loaded(core, [backedUp(blue, "Blue drive")]).panel
+        openRestore(core, panel, [Shapes.backupRow("aaaaaaaa11111111", isoAgo(hour), "ws_0123456789abcdef")])
+        const r = panel.restoreView
+        r.intoField.text = "X:\\restored"
+        panel.slowAfter = 60000
+        r.restoreButton.click()
+        const call = nextCall(core, isTool("backup.restore"))
+        answered[call.id] = true
+        verify(r.running)
+        verify(!r.intoField.enabled, "the steps wait")
+        becomesSlow(panel, r.restoreWait, "Stop waiting")
+        r.restoreWait.button.click()
+        verify(!r.restoreWait.visible, "no longer waited on")
+        verify(!r.running)
+        verify(core.cancelled.indexOf(call.id) >= 0, "the call is dropped")
+        compare(r.problemText.text,
+                "LILITH stopped waiting. If the restore starts after all, it shows in Jobs like any other restore.")
+        compare(r.problemText.textFormat, Text.PlainText)
+        verify(r.restoreButton.enabled && r.intoField.enabled, "the steps can be used again")
+        const job = "job_000000000003"
+        deliverLate(core, call.id, Shapes.backupJobSubmitted(Shapes.job(job, "queued", {kind: "backup.restore", lane: "cpu"})))
+        wait(0)
+        compare(r.jobId, "", "a late answer is ignored")
+        verify(!r.progressText.visible)
+        compare(core.calls.filter(c => c.name === "job.wait").length, 0, "its job isn't waited on here")
+        compare(core.subscriberCount("job:" + job), 0)
+    }
+
+    // An add past its confirmation: after 15 s "Hide", never a stop. Hidden, the add goes on and the
+    // quit stays held; its answer still shows the recovery sheet, which is acknowledged once drawn.
+    function test_a_slow_add_can_be_hidden_and_still_shows_its_sheet() { // spec: OPS-050, OPS-084
+        const core = makeCore()
+        const shell = fakeShellComponent.createObject(tc)
+        const panel = loaded(core, [], {shell: shell}).panel
+        openAdd(core, panel, [Shapes.backupCandidate(guidA, "X:\\", "Blue drive", 500 * 1073741824, null)])
+        const drive = panel.addDrive
+        drive.candidateRepeater.itemAt(0).pickButton.click()
+        drive.nameField.text = "Blue drive"
+        panel.slowAfter = 1
+        drive.addButton.click()
+        const call = nextCall(core, isTool("backup.destination_add"))
+        answered[call.id] = true
+        verify(core.respond(call.id, Shapes.pendingConfirmation("cf_00000000000000c1", "rt_c1")))
+        compare(drive.addingLine.text, "Waiting for your answer in Confirmations.")
+        verify(!drive.addWait.waiting, "the owner's answer is awaited, not the core")
+        waitForPolish(drive)
+        verify(!drive.addWait.visible)
+        panel.slowAfter = 60000
+        core.emit("confirmations", "event", Shapes.confirmationEvent("answered",
+            Shapes.confirmation("cf_00000000000000c1", "backup.destination_add", "2026-12-07T00:00:00Z", {state: "approved"})))
+        tryCompare(drive.addingLine, "text", "Adding Blue drive\u2026")
+        verify(drive.addWait.waiting, "now the core is awaited")
+        becomesSlow(panel, drive.addWait, "Hide")
+        verify(!texts(drive).some(t => t.indexOf("Stop") >= 0), "an add is never stopped")
+        drive.addWait.button.click()
+        compare(panel.view, "main", "hidden")
+        verify(panel.sheetPending, "the quit stays held while the add is out")
+        compare(core.cancelled.indexOf(call.id), -1, "the add goes on")
+        verify(core.respond(call.id, Shapes.backupAdded(Shapes.backupRecord(blue, "Blue drive", "5f1e", guidA),
+                                                        {password: "unused here", text: sheet})))
+        tryCompare(panel, "view", "sheet")
+        verify(panel.sheetLoader.item, "the sheet")
+        compare(panel.sheetLoader.item.sheetText.text, sheet)
+        tryVerify(() => sheetAcks(core).length === 1, 5000, "acknowledged once drawn")
+        compare(sheetAcks(core)[0].args, {destination: blue})
+        verify(!drive.addWait.visible)
+    }
+
     // --- The keyboard and accessible names (APP-156) --------------------------------------------
 
     // Tab from `start` until the focus comes round again: the items it reached.

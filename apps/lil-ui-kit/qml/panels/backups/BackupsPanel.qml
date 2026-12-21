@@ -45,6 +45,9 @@ Rectangle {
     // fake.
     property var sheetOut: SheetOut
 
+    // How long a slow call is waited on before the add and restore views say so (SlowWait): 15 s.
+    property int slowAfter: 15000
+
     // "main", "add", "restore" or "sheet".
     property string view: "main"
 
@@ -654,6 +657,7 @@ Rectangle {
                 width: parent.width
                 visible: root.view === "add"
                 core: root.core
+                slowAfter: root.slowAfter
                 onConfirmationAsked: id => root.askConfirmation(id)
                 onAdded: (destination, sheetText) => root.added(destination, sheetText)
                 onBack: root.showView("main")
@@ -664,6 +668,7 @@ Rectangle {
                 width: parent.width
                 visible: root.view === "restore"
                 core: root.core
+                slowAfter: root.slowAfter
                 destinations: root.usable
                 openExternally: root.openExternally
                 onBack: root.showView("main")

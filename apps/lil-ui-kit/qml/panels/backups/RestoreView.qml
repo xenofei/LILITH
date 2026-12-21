@@ -9,6 +9,11 @@
 // event's `phase`, a progress event's `value`/`max`); its end is read with `job.wait`, whose answer
 // to this app holds the result's `folder` and `mismatched` (Appendix L "Paths"). A path is shown here
 // and nowhere else: nothing here logs one.
+//
+// A read of the backups, or a restore's call before it answers with its job, that takes 15 s
+// says so, with "Stop waiting" (SlowWait): the app drops the call (its answer, if it comes, is
+// ignored) and the core's call finishes by itself. A restore that then starts anyway shows in
+// Jobs like any other, and the words after "Stop waiting" say so.
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Dialogs
@@ -30,10 +35,16 @@ Column {
 
     signal back()
 
+    // How long a call is waited on before it is said to be slow (SlowWait).
+    property int slowAfter: 15000
+    // The words once the restore's call is no longer waited on.
+    readonly property string stoppedWords: "LILITH stopped waiting. If the restore starts after all, it shows in Jobs like any other restore."
+
     // The backups of the destination picked: `backup.list`'s rows, null until read.
     property var backups: null
     property var listError: null
     property bool listing: false
+    property var _listCall: null
     // The restore's call, then its job.
     property var _call: null
     property string jobId: ""
@@ -75,6 +86,8 @@ Column {
     readonly property alias nextStepText: nextStepText
     readonly property alias mismatchRepeater: mismatchRepeater
     readonly property alias folderDialog: folderLoader
+    readonly property alias listWait: listWait
+    readonly property alias restoreWait: restoreWait
 
     spacing: Theme.spacing
 
@@ -105,28 +118,52 @@ Column {
         refField.text = kind === "workspace" ? "" : (text || "")
     }
 
+    // Reads the backups of the destination picked; a read still out is dropped first, so only the
+    // newest one's answer is shown.
     function listBackups() {
+        dropList()
         const id = destinationId
         backups = null
         listError = null
         if (id === "")
             return
         listing = true
-        CoreCall.callPages(core, "backup.list", {destination: id}, "backups", b => b.id, {
+        _listCall = CoreCall.callPages(core, "backup.list", {destination: id}, "backups", b => b.id, {
             owner: root,
             ok: r => {
+                root._listCall = null
                 if (id !== root.destinationId)
                     return
                 root.listing = false
                 root.backups = (r.structured && r.structured.backups || []).filter(b => typeof b.id === "string")
             },
             error: e => {
+                root._listCall = null
                 if (id !== root.destinationId)
                     return
                 root.listing = false
                 root.listError = e
             }
         })
+    }
+
+    // The read of the backups that is out is no longer waited on: its answer is ignored.
+    function dropList() {
+        if (_listCall)
+            _listCall.cancel()
+        _listCall = null
+        listing = false
+    }
+
+    // The restore's call is no longer waited on: its answer is ignored, and the words say where a
+    // restore that starts anyway shows.
+    function stopRestoreWait() {
+        if (!_call)
+            return
+        _call.cancel()
+        _call = null
+        problemError = null
+        problem = stoppedWords
     }
 
     // A file: URL as a path: "file:///X:/a" is "X:/a", "file://server/share" is "//server/share".
@@ -293,6 +330,14 @@ Column {
         model: (root.backups || []).map(b => typeof b.time === "string" ? Words.backupName(b.time, Date.now())
                                                                          : Words.shown(root.core, b.id, 64))
     }
+    SlowWait {
+        id: listWait
+        width: parent.width
+        waiting: root.listing
+        after: root.slowAfter
+        action: "Stop waiting"
+        onActed: root.dropList()
+    }
     Text {
         width: parent.width
         visible: !!root.listError || (!!root.backups && root.backups.length === 0)
@@ -388,6 +433,15 @@ Column {
         text: "Restore"
         enabled: root.ready
         onClicked: root.restore()
+    }
+
+    SlowWait {
+        id: restoreWait
+        width: parent.width
+        waiting: root._call !== null
+        after: root.slowAfter
+        action: "Stop waiting"
+        onActed: root.stopRestoreWait()
     }
 
     Text {

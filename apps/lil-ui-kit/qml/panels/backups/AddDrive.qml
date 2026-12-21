@@ -17,6 +17,11 @@
 // (events may have been missed) reads the confirmation again (`app/confirmation.get`): the wait
 // ends only when it answers a state other than `pending`; any error, `confirm.unknown` included,
 // keeps it (as the app's Core keeps waiting on an unknown one), and the call settling ends it.
+//
+// An add that takes 15 s past its confirmation says so, with "Hide" (SlowWait), which goes back
+// to the panel; the add is never stopped (its answer carries the recovery sheet, and a sheet
+// that isn't shown undoes the add): its answer still comes here, and the panel shows the sheet
+// when it does.
 pragma ComponentBehavior: Bound
 import QtQuick
 import Lilith.UiKit
@@ -30,6 +35,9 @@ Column {
     signal confirmationAsked(string confirmationId)
     signal added(var destination, string sheetText)
     signal back()
+
+    // How long the add is waited on before it is said to be slow (SlowWait).
+    property int slowAfter: 15000
 
     // `backup.destinations`' answer, null until it is read.
     property var answer: null
@@ -63,6 +71,7 @@ Column {
     readonly property alias backButton: backButton
     readonly property alias problemText: problemText
     readonly property alias addingLine: addingLine
+    readonly property alias addWait: addWait
 
     spacing: Theme.spacing
 
@@ -305,6 +314,15 @@ Column {
         wrapMode: Text.Wrap
         Accessible.role: Accessible.StaticText
         Accessible.name: text
+    }
+
+    SlowWait {
+        id: addWait
+        width: parent.width
+        waiting: root.adding && root.awaitedConfirmation === ""
+        after: root.slowAfter
+        action: "Hide"
+        onActed: root.back()
     }
 
     Text {
