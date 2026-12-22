@@ -53,6 +53,10 @@ Rectangle {
     property bool exporting: false
     // The button that asked for the preview open now, which gets the focus back as it closes.
     property Item _bundleOpener: null
+    // The window's last focus item, which it gives the keyboard back to once it is active again
+    // (mayMoveFocus); null once that item is destroyed. The panel keeps its own: the shell's
+    // record of the app's focus is its private state, and the panel also runs with no shell.
+    property Item _lastFocus: null
 
     // Whether the cards are live. A flicker (floating and re-docking moves the item) isn't a hide.
     property bool shown: false
@@ -153,12 +157,20 @@ Rectangle {
     // in another panel, docked beside this one or in front of it, stays there: what you type
     // there is never taken. A preview that opened meanwhile doesn't take it later; Tab or a click
     // reaches it.
+    // A window that isn't the active one has no focus item (Qt says none, also for the main window
+    // while a floating window of the app is active), and gives the keyboard back to the item it had
+    // when it is active again: so its last focus item is judged instead (_lastFocus). That one is
+    // nowhere when it is gone (destroyed), hidden, or in another window now, since this window has
+    // nothing to give the keyboard back to then.
     function mayMoveFocus() {
         if (!isOnScreen)
             return false
-        const item = Window.activeFocusItem
-        if (!item)
-            return true
+        let item = Window.activeFocusItem
+        if (!item) {
+            item = _lastFocus
+            if (!item || !item.visible || item.Window.window !== Window.window)
+                return true
+        }
         for (let i = item; i; i = i.parent) {
             if (i === root)
                 return true
@@ -418,7 +430,10 @@ Rectangle {
         Connections {
             target: root.Window.window
             function onActiveFocusItemChanged() {
-                scroller.reveal(root.Window.window.activeFocusItem)
+                const item = root.Window.window.activeFocusItem
+                if (item)
+                    root._lastFocus = item
+                scroller.reveal(item)
             }
         }
 
