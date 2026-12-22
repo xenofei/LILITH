@@ -276,6 +276,22 @@ const ALLOW: &[Allow] = &[
         why: "plugin 1.2.0's skills and subagents, carried as they are (owner question 2)",
         until: "the skills port",
     },
+    // Plan DF: the diagnostics bundle shows the suite's own file names as they are, the legacy
+    // workspace file among them, and the Claude Code check reads both rule prefixes.
+    Allow {
+        globs: &["crates/lil-core/src/diagnostics/bundle.rs"],
+        lines_with: &["\"worldwright.yaml\","],
+        why: "a workspace from before the rename still has its legacy workspace file, a \
+              suite file name the shareable bundle shows as it is, not numbered",
+        until: "the legacy workspace readers go",
+    },
+    Allow {
+        globs: &["crates/lil-core/tests/diagnostics_checks.rs"],
+        lines_with: &["\"mcp__plugin_worldwright_lil__\""],
+        why: "the rule prefix Claude Code gives the plugin's tools while the plugin id stays \
+              `worldwright` (AI-110); the Claude Code check's test reads it",
+        until: "plugin rename",
+    },
     Allow {
         globs: &["crates/lil-testkit/tests/no_stale_names.rs"],
         lines_with: &[],
