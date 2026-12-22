@@ -7850,10 +7850,10 @@ fn an_undone_adds_replay_after_a_re_add_is_refused_by_content() {
         reached.load(Ordering::SeqCst)
     });
     fails.store(false, Ordering::SeqCst);
-    wait_until("the retry released the key", || {
-        key_rows(&fx.env, &key) == 0
+    // The key goes first, then the record of its release drops the mark: wait for both.
+    wait_until("the retry released the key and dropped the mark", || {
+        key_rows(&fx.env, &key) == 0 && unseen_marks(&fx.env).is_empty()
     });
-    assert!(unseen_marks(&fx.env).is_empty());
     // The same drive, added again: a new id.
     fx.drive.script(&[]);
     let mut app = fx.app();
