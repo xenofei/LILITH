@@ -1747,7 +1747,10 @@ impl Diagnostics {
             }
         };
         if self.change(|f, _, _| f.by_key(&recorded.key)).is_none() {
-            return Err(unknown(trace_id));
+            return Err(error(
+                &codes::DIAGNOSTICS_FINDING_UNKNOWN,
+                "Diagnostics no longer holds the finding this fix was for".to_string(),
+            ));
         }
         fix.run
             .undo(self, recorded.run.undo.as_ref())
@@ -1989,7 +1992,7 @@ impl OrphanFixRuns for Diagnostics {
                 return Err(ErrorBody::new(
                     &codes::PARAMS_INVALID,
                     format!(
-                        "\"{}\" is already running for this finding; wait for it to end",
+                        "\"{}\" is already running; wait for it to end",
                         chosen.label
                     ),
                     trace_id,
