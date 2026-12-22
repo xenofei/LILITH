@@ -5973,6 +5973,8 @@ fn a_pending_key_is_released_by_its_workspaces_open_before_it_serves() {
     );
     // Let go however the test ends, a failed assertion included, so the core can stop.
     let _let_go = ClearOnDrop(hold.clone());
+    // Every open's pass of the point, `w2`'s at the start included.
+    let passed = fx.count("workspace.pending_keys_released");
     {
         let (armed, hold, entered) = (armed.clone(), hold.clone(), entered.clone());
         fx.fp.on(
@@ -6008,6 +6010,11 @@ fn a_pending_key_is_released_by_its_workspaces_open_before_it_serves() {
         lil_core::workspace::take_core_locks(&fx.ws, &lil_platform::fs::SystemProbe).unwrap();
     assert!(locks.is_some(), "no lock of w is held here");
     drop(locks);
+    // `w2`, the default at the start, opens in the background: armed only once its open has
+    // passed the point, so the hold catches `w`'s open and no other.
+    wait_until("w2's open passed the point", || {
+        passed.load(Ordering::SeqCst) >= 1
+    });
     armed.store(true, Ordering::SeqCst);
     fx.env.register_workspace(&fx.ws, true);
     let opener = {
