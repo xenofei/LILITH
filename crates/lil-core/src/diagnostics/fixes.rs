@@ -321,7 +321,7 @@ impl FixWork for RunCheckAgain {
             let id = finding
                 .place
                 .strip_prefix("check:")
-                .ok_or_else(|| format!("{} is no diagnostics check's finding", finding.id))?;
+                .ok_or("this is no diagnostics check's finding")?;
             d.run_check(id)
                 .await
                 .ok_or_else(|| format!("Diagnostics has no check {id}"))?;
@@ -395,7 +395,7 @@ fn orphans_of<'a>(d: &Diagnostics, finding: &'a Finding) -> Result<(&'a str, Orp
     let ws = finding
         .place
         .strip_prefix("workspace:")
-        .ok_or_else(|| format!("finding {} is at no workspace", finding.id))?;
+        .ok_or("this finding is at no workspace")?;
     let doctor = d.doctor().ok_or("this core runs no workspace checks")?;
     Ok((ws, doctor.orphans()))
 }
@@ -581,7 +581,7 @@ fn stale_lock_of(
     let ws = finding
         .place
         .strip_prefix("workspace:")
-        .ok_or_else(|| format!("finding {} is at no workspace", finding.id))?;
+        .ok_or("this finding is at no workspace")?;
     let git = (sources.git_locks)()
         .into_iter()
         .find(|w| w.id == ws)
@@ -1358,7 +1358,7 @@ impl Diagnostics {
         let error = |code: &CodeSpec, message: String| ErrorBody::new(code, message, trace_id);
         let (found, key) = self
             .change(|f, _, _| f.get(finding))
-            .ok_or_else(|| unknown(finding, trace_id))?;
+            .ok_or_else(|| unknown(trace_id))?;
         let fixes = self.fixes.set.get().ok_or_else(|| {
             error(
                 &codes::DIAGNOSTICS_FIX_FAILED,
@@ -1371,8 +1371,7 @@ impl Diagnostics {
             return Err(error(
                 &codes::PARAMS_INVALID,
                 format!(
-                    "{fix} is no fix of finding {} ({}); its fixes: {}",
-                    found.id,
+                    "{fix} is no fix of this finding ({}); its fixes: {}",
                     found.code,
                     if names.is_empty() {
                         "none".to_string()
@@ -1395,10 +1394,8 @@ impl Diagnostics {
         if !found.state.is_open() {
             return Err(error(
                 &codes::PARAMS_INVALID,
-                format!(
-                    "finding {} is closed (verified fixed or dismissed); only an open one is fixed",
-                    found.id
-                ),
+                "this finding is closed (verified fixed or dismissed); only an open one is fixed"
+                    .to_string(),
             ));
         }
         if chosen.asks && session.non_interactive {
@@ -1419,8 +1416,8 @@ impl Diagnostics {
                 return Err(error(
                     &codes::PARAMS_INVALID,
                     format!(
-                        "\"{}\" is already running for finding {}; wait for it to end",
-                        chosen.label, found.id
+                        "\"{}\" is already running for this finding; wait for it to end",
+                        chosen.label
                     ),
                 ));
             };
@@ -1750,7 +1747,7 @@ impl Diagnostics {
             }
         };
         if self.change(|f, _, _| f.by_key(&recorded.key)).is_none() {
-            return Err(unknown(&recorded.run.finding, trace_id));
+            return Err(unknown(trace_id));
         }
         fix.run
             .undo(self, recorded.run.undo.as_ref())
@@ -1992,8 +1989,8 @@ impl OrphanFixRuns for Diagnostics {
                 return Err(ErrorBody::new(
                     &codes::PARAMS_INVALID,
                     format!(
-                        "\"{}\" is already running for finding {}; wait for it to end",
-                        chosen.label, finding.id
+                        "\"{}\" is already running for this finding; wait for it to end",
+                        chosen.label
                     ),
                     trace_id,
                 ));
@@ -2017,11 +2014,11 @@ impl OrphanFixRuns for Diagnostics {
     }
 }
 
-/// `diagnostics.finding_unknown` for finding `id`.
-fn unknown(id: &str, trace_id: &str) -> ErrorBody {
+/// `diagnostics.finding_unknown` for a finding that isn't held.
+fn unknown(trace_id: &str) -> ErrorBody {
     ErrorBody::new(
         &codes::DIAGNOSTICS_FINDING_UNKNOWN,
-        format!("Diagnostics holds no finding {id}"),
+        "Diagnostics holds no finding with that id",
         trace_id,
     )
 }

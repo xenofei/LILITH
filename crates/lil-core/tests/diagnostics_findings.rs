@@ -730,6 +730,65 @@ fn the_findings_tools_read_and_change_a_finding() {
     set_readonly(&path, false);
 }
 
+/// A finding's id is a detail (Appendix M "The panel"): a call refused over a finding, one no
+/// longer held or one that is there, never puts the id in its message, which "Recent errors"
+/// shows.
+#[test] // spec: QA-113
+fn a_refusal_over_a_finding_never_names_its_id() {
+    let env = TestEnv::new();
+    let path = store_path(&env);
+    write_file(&path, b"");
+    set_readonly(&path, true);
+    {
+        let _core = CoreFixture::start(&env);
+        let mut pipe = session(&env);
+        let listed = pipe.tool_ok("diagnostics.findings", json!({}), None);
+        let id = listed["findings"][0]["id"].as_str().unwrap().to_string();
+        let gone = "F-000000";
+        let read = pipe.tool("diagnostics.finding", json!({"id": gone}), None);
+        assert_eq!(
+            read["error"]["code"], "diagnostics.finding_unknown",
+            "{read}"
+        );
+        let recent = pipe.tool_ok("diagnostics.recent", json!({}), None);
+        let shown = recent["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["code"] == "diagnostics.finding_unknown")
+            .unwrap_or_else(|| panic!("{recent}"));
+        assert_eq!(
+            shown["last_message"], "Diagnostics holds no finding with that id",
+            "{recent}"
+        );
+
+        pipe.tool_ok("diagnostics.dismiss", json!({"id": id}), Some("k-dismiss"));
+        let later = "2999-01-01T00:00:00Z";
+        let calls = [
+            ("diagnostics.dismiss", json!({"id": gone})),
+            ("diagnostics.bundle", json!({"finding": gone})),
+            (
+                "diagnostics.fix",
+                json!({"finding": gone, "fix": "show_job"}),
+            ),
+            ("diagnostics.snooze", json!({"id": id, "until": later})),
+            ("diagnostics.fix", json!({"finding": id, "fix": "show_job"})),
+            (
+                "diagnostics.fix",
+                json!({"finding": id, "fix": "restart_core"}),
+            ),
+        ];
+        for (n, (tool, args)) in calls.into_iter().enumerate() {
+            let refused = pipe.tool(tool, args.clone(), Some(&format!("k-{n}")));
+            let message = refused["error"]["message"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{tool} {args}: {refused}"));
+            assert!(!message.contains("F-"), "{tool} {args}: {message}");
+        }
+    }
+    set_readonly(&path, false);
+}
+
 /// The personal folder at `env`'s data dir, reporting through `bus`'s route at the core's
 /// place, with one trash entry whose `restore.json` doesn't parse.
 fn personal_with_a_broken_trash_entry(env: &TestEnv, bus: &EventBus) -> Personal {

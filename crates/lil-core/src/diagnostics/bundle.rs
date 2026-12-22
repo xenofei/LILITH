@@ -692,10 +692,10 @@ impl Diagnostics {
         })
         .await?;
         let incident = match (incident, finding) {
-            (Some(None), Some(id)) => {
+            (Some(None), Some(_)) => {
                 return Err(ErrorBody::new(
                     &codes::DIAGNOSTICS_FINDING_UNKNOWN,
-                    format!("Diagnostics holds no finding {id}"),
+                    "Diagnostics holds no finding with that id",
                     ctx.trace_id.clone(),
                 ));
             }
