@@ -1660,11 +1660,18 @@ fn hard_deletes_happen_only_in_purge_temp_cleanup_and_index_rebuild() {
                 | "store/staging.rs"
         )
     };
+    // Whole-tree deletes of the diagnostics bundle preview's own folders, each under
+    // `<local dir>\diagnostics\previews\` and never a link followed: a discarded preview, a
+    // half-written one, and one past its age (PDF-R17, QA-121).
+    let tree_deletes = |rel: &str| deletes(rel) || rel == "diagnostics/bundle.rs";
+    // The stale `index.lock` alone, through one unshared handle after its checks, and the open
+    // that tells whether it is held, which deletes nothing (ARCH-083, `remove_stale_lock`).
+    let lock_delete = |rel: &str| checked(rel) || rel == "store/git_gate.rs";
     type Allowed<'a> = &'a dyn Fn(&str) -> bool;
     let tokens: [(&str, Allowed); 4] = [
         ("remove_file(", &deletes),
-        ("remove_dir_all(", &deletes),
-        ("remove_if(", &checked),
+        ("remove_dir_all(", &tree_deletes),
+        ("remove_if(", &lock_delete),
         ("remove_if_hash(", &checked),
     ];
     let mut found = Vec::new();
