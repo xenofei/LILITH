@@ -2221,6 +2221,62 @@ TestCase {
         verify(!detail.slowLine.visible)
     }
 
+    // A check left running on finding A, then B opened and A again: the old call is its own.
+    // Its slow wait shows no line on A, the buttons work, and its late answer changes nothing:
+    // it neither ends a newer check started on A nor says its outcome. The newer check's line
+    // and its "Stop waiting" are that check's.
+    function test_a_check_left_running_belongs_to_its_own_call() { // spec: APP-034, QA-114
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const detail = panel.findingDetail
+        const a = Shapes.finding({code: "check.git_floor", place: "check:git_floor", state: "ongoing"})
+        const b = Shapes.finding({id: "F-0a1b2d", code: "comfyui.out_of_memory", place: "engine:comfyui", state: "ongoing"})
+        loadDiagnostics(core, [a, b])
+        tryVerify(() => panel.findingsList.repeater.count === 2, 5000)
+        const fixes = [Shapes.fixOffer("run_check_again", "Run the check again", false, "nothing")]
+        const checks = () => core.calls.filter(c => c.name === "diagnostics.fix" && c.args.fix === "run_check_again")
+
+        panel.findingsList.selected(a.id)
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(a, fixes)))
+        tryVerify(() => detail.fixRepeater.count === 1, 5000)
+        detail.slowWaitMs = 4000
+        detail.fixRepeater.itemAt(0).click()
+        tryVerify(() => checks().length === 1, 2000)
+        const first = checks()[0]
+
+        // B, then A again, well inside the first check's slow wait.
+        panel.findingsList.selected(b.id)
+        answer(core, c => c.name === "diagnostics.finding" && c.args.id === b.id, ok(Shapes.findingDetail(b, [])))
+        panel.findingsList.selected(a.id)
+        answer(core, c => c.name === "diagnostics.finding" && c.args.id === a.id, ok(Shapes.findingDetail(a, fixes)))
+        tryVerify(() => detail.answer !== null && detail.fixRepeater.count === 1, 5000)
+        verify(!detail.running && detail.fixRepeater.itemAt(0).enabled, "the buttons work")
+        // Past the first check's slow wait: no line for a call this page no longer waits for.
+        wait(4000 + 1000)
+        verify(!detail.slow && !detail.slowLine.visible, "no slow line for the old call")
+        compare(core.cancelled.indexOf(first.id), -1, "the old check goes on in the core")
+
+        // A newer check on A.
+        detail.slowWaitMs = 300
+        detail.fixRepeater.itemAt(0).click()
+        tryVerify(() => checks().length === 2, 2000)
+        const second = checks()[1]
+        verify(detail.running)
+        // The old call's late answer: nothing changes.
+        answered[first.id] = true
+        verify(core.respond(first.id, ok({result: "done"})))
+        wait(200)
+        verify(detail.running, "the newer check still waits")
+        verify(!shows(detail, "Done: Run the check again."), texts(detail).join(" | "))
+        // The newer check's own line, and its Stop waiting drops it.
+        tryVerify(() => detail.slowLine.visible, 300 + 2000)
+        verify(waitForPolish(detail.Window.window), "laid out")
+        mouseClick(detail.slowLine.button)
+        verify(core.cancelled.indexOf(second.id) >= 0, "Stop waiting drops the newer check")
+        verify(!detail.running && !detail.slowLine.visible)
+    }
+
     // QA-120: the finding page makes a bundle from its finding: "Make a bundle for this finding"
     // (a tab stop, named) asks for a preview with the finding's id and opens it as the export
     // does; a switch to the full form asks again with the same finding. The panel's own export
