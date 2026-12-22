@@ -1623,6 +1623,52 @@ TestCase {
         wait(100)
     }
 
+    // The first visible item under `item` whose accessible name starts with `prefix`, as
+    // UI Automation finds it, or null.
+    function namedStarting(item, prefix) {
+        if (!item || !item.visible)
+            return null
+        if (item.Accessible && String(item.Accessible.name || "").startsWith(prefix))
+            return item
+        for (let n = 0; n < item.children.length; ++n) {
+            const found = namedStarting(item.children[n], prefix)
+            if (found)
+                return found
+        }
+        return null
+    }
+
+    // The Sandbox runner's check of the panel in the real app (tools/sandbox/diagnostics-check.ps1,
+    // Open-DiagnosticsPanel), offscreen: Diagnostics brought in front through its dock tab reads
+    // `desktop.get` only then, and its keep-awake line is there by its accessible name, "Keep-awake
+    // is …", or "This PC doesn't let LILITH …" where this PC can't hold it.
+    function test_the_keep_awake_line_is_named_once_diagnostics_is_opened() { // spec: ARCH-127, ARCH-121
+        for (const available of [true, false]) {
+            answered = {}
+            const core = makeCore()
+            const shell = createTemporaryObject(shellComponent, tc, {core: core})
+            shell.visible = true
+            tryVerify(() => shell.layoutSettled, 5000, "the docks are laid out")
+            const dock = shell.docks.diagnostics
+            const panel = dock.content
+            verify(!panel.visible, "a tab behind")
+            const fresh = c => c.name === "desktop.get" && c.args.fresh === true
+            compare(core.calls.filter(fresh), [], "not read behind a tab")
+            verify(namedStarting(shell.contentItem, "Keep-awake is ") === null, "no line behind a tab")
+
+            dock.setAsCurrentTab()
+            tryVerify(() => panel.visible && panel.width > 0, 5000)
+            answer(core, fresh, ok(desktop({keep_awake_available: available})))
+            const prefix = available ? "Keep-awake is " : "This PC doesn't let LILITH"
+            tryVerify(() => namedStarting(shell.contentItem, prefix) !== null, 5000,
+                      "the keep-awake line: " + texts(panel.status).join(" | "))
+            const line = namedStarting(shell.contentItem, prefix)
+            compare(line.Accessible.name, line.text, "named as it reads")
+            shell.destroy()
+            wait(100)
+        }
+    }
+
     function test_shown_again_it_reads_afresh() { // spec: APP-146, CORE-164
         const core = makeCore()
         const panel = makePanel(core)
