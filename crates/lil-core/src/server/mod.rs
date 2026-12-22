@@ -1435,8 +1435,6 @@ async fn start_telemetry(cfg: &CoreConfig, events: &Arc<EventBus>) -> Arc<Teleme
     .expect("starting the telemetry does not panic")
 }
 
-/// Opens the suite `state.db` and maps its failures to the core's exit codes (5, 6, 7 or 2),
-/// logging each with the path.
 /// Test channels only ([`crate::config::ENV_TEST_START_GATE`]): its pipe claimed and its suite
 /// `state.db` not yet opened, the core makes `<gate>.reached` and waits until `<gate>` exists,
 /// so a test holds a core mid-start. Elsewhere nothing.
@@ -1462,6 +1460,8 @@ async fn test_start_gate(env: &Env) {
     }
 }
 
+/// Opens the suite `state.db` and maps its failures to the core's exit codes (5, 6, 7 or 2),
+/// logging each with the path.
 fn open_suite_state(env: &Env, on_fatal: OnFatal) -> Result<StateRegistry, CoreExit> {
     let path = env.suite_state_db();
     StateRegistry::open(env, on_fatal).map_err(|e| match e {
