@@ -8130,7 +8130,8 @@ fn the_doctor_reports_a_failed_check_after_a_failed_second_pass_too() {
     fx.stop();
 }
 
-/// Backups restic can't read for another reason than the password, a missing entry, and a
+/// Backups restic can't read for another reason than the password or for a lock that stays
+/// (in at most [`lil_protocol::backup::PROBE_CALLS`] restic calls), a missing entry, and a
 /// drive whose marker isn't the one added each have their line.
 #[test] // spec: OPS-103, OPS-051
 fn the_doctor_reports_unreadable_backups_a_missing_entry_and_an_imposter() {
@@ -8151,6 +8152,17 @@ fn the_doctor_reports_unreadable_backups_a_missing_entry_and_an_imposter() {
             "backup drive BLUE: its backups can't be read: The backup tool couldn't finish its \
              work on BLUE"
         )
+    );
+
+    // A lock that stays: `snapshots`, `unlock`, then `snapshots` once more, each within its
+    // limit, and no more calls, so `lil doctor`'s minutes per drive hold.
+    fx.drive.script(&[row(&["snapshots"], &[], 11)]);
+    let calls = || restic_calls(&fx.drive, "snapshots") + restic_calls(&fx.drive, "unlock");
+    let before = calls();
+    assert_eq!(drive_line(&fx, &id).1, "problem");
+    assert_eq!(
+        u64::try_from(calls() - before).unwrap(),
+        lil_protocol::backup::PROBE_CALLS
     );
     fx.drive.script(&[]);
 
