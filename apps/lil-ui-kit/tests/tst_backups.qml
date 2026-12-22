@@ -1183,7 +1183,7 @@ TestCase {
         const wait2 = nextCall(core, isTool("job.wait"))
         answered[wait2.id] = true
         core.respond(wait2.id, Shapes.jobWaited(Object.assign({}, summary, {status: "succeeded", result: {
-            structured: Shapes.restored("X:\\restored", {outcome: "partial", files: 3, bytes: 2048, verified: 2,
+            structured: Shapes.backupRestored("X:\\restored", {outcome: "partial", files: 3, bytes: 2048, verified: 2,
                                                          mismatched: ["workspace/projects/sketchbook/a.png"]}),
             artifacts: []}}), true))
         tryVerify(() => shows(r, "Restored 3 files (2 KiB) into X:\\restored."), 2000, texts(r).join(" | "))
@@ -1216,7 +1216,7 @@ TestCase {
             core.respond(w.id, Shapes.jobWaited(Object.assign({}, summary, waited), true))
         }
         run("job_000000000003", {status: "succeeded", result: {
-            structured: Shapes.restored("X:\\whole", {files: 1, bytes: 512, verified: 1, overlay: true}), artifacts: []}})
+            structured: Shapes.backupRestored("X:\\whole", {files: 1, bytes: 512, verified: 1, overlay: true}), artifacts: []}})
         tryVerify(() => shows(r, "Restored 1 file (512 B) into X:\\whole."), 2000, texts(r).join(" | "))
         verify(shows(r, "1 sealed file matches its record."))
         verify(!shows(r, "match its record:") && !shows(r, "match their records:"), "nothing mismatched")

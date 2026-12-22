@@ -975,7 +975,7 @@ function jobWaited(job, done) {
 }
 
 // A restore job's result (backup_tools.rs Restored), as a `ui:*` caller reads it.
-function restored(folder, over) {
+function backupRestored(folder, over) {
     return Object.assign({folder: folder, outcome: "ok", files: 3, bytes: 2048, verified: 2, mismatched: [],
                           overlay: false}, over || {})
 }

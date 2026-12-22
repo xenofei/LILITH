@@ -203,7 +203,7 @@ TestCase {
         const job = Shapes.job("job_000000000002", "queued", {kind: "backup.restore", lane: "cpu"})
         answer(core, "backup.restore", Shapes.backupJobSubmitted(job))
         answer(core, "job.wait", Shapes.jobWaited(Object.assign({}, job, {status: "succeeded", result: {
-            structured: Shapes.restored("X:\\restored", {outcome: "partial", files: 42, bytes: 7340032, verified: 40,
+            structured: Shapes.backupRestored("X:\\restored", {outcome: "partial", files: 42, bytes: 7340032, verified: 40,
                                                          mismatched: ["workspace/projects/sketchbook/assets/a1/v2.png"]}),
             artifacts: []}}), true))
         tryVerify(() => r.openFolderButton.visible, 5000)
