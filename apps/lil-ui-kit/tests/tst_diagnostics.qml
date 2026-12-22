@@ -2219,6 +2219,56 @@ TestCase {
         verify(!detail.slowLine.visible)
     }
 
+    // QA-120: the finding page makes a bundle from its finding: "Make a bundle for this finding"
+    // (a tab stop, named) asks for a preview with the finding's id and opens it as the export
+    // does; a switch to the full form asks again with the same finding. The panel's own export
+    // names no finding, even after one.
+    function test_a_finding_makes_a_bundle_of_its_own() { // spec: QA-120, QA-121
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const f = Shapes.finding()
+        loadDiagnostics(core, [f])
+        tryVerify(() => panel.findingsList.repeater.count === 1, 5000)
+        panel.findingsList.selected(f.id)
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.quietDetail(f)))
+        const action = panel.findingDetail.bundleButton
+        tryVerify(() => action.visible, 5000)
+        compare(action.text, Words.findingBundleLabel)
+        compare(action.Accessible.name, "Make a bundle for this finding")
+        compare(action.focusPolicy, Qt.StrongFocus, "a tab stop")
+        verify(action.enabled)
+
+        const win = action.Window.window
+        win.requestActivate()
+        action.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => win.active && action.activeFocus, 2000, "the action has the focus")
+        keyClick(Qt.Key_Space)
+        const dir = TestFiles.newDir("bundle-finding")
+        const made = answer(core, isTool("diagnostics.bundle"), ok(previewOf(dir)))
+        compare(made.args, {preview: true, finding: f.id})
+        const preview = panel.bundlePreview
+        tryVerify(() => preview.visible && preview.lineView.count > 0, 5000)
+        verify(!action.enabled, "one bundle at a time")
+
+        preview.fullForm.click()
+        const full = answer(core, isTool("diagnostics.bundle"),
+                            ok(previewOf(dir, {preview: "bp_fedcba9876543210", form: "full"})))
+        compare(full.args, {preview: true, form: "full", finding: f.id}, "the full form keeps the finding")
+        answer(core, isTool("diagnostics.bundle_discard"), ok({}))
+        tryVerify(() => preview.form === "full", 5000)
+        preview.discardButton.click()
+        answer(core, isTool("diagnostics.bundle_discard"), ok({}))
+        tryVerify(() => !preview.visible && action.enabled, 5000)
+
+        // The panel's export: no finding.
+        previewed(core, panel, previewOf(dir))
+        preview.fullForm.click()
+        compare(answer(core, isTool("diagnostics.bundle"),
+                       ok(previewOf(dir, {preview: "bp_fedcba9876543210", form: "full"}))).args,
+                {preview: true, form: "full"})
+    }
+
     function test_no_score_anywhere() { // spec: QA-116
         const core = makeCore()
         const panel = makePanel(core)

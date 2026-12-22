@@ -376,10 +376,13 @@ TestCase {
         answer(core, isTool("diagnostics.finding"), Shapes.quietDetail(f))
         tryVerify(() => host.panel.findingDetail.fixRepeater.count === 2 && host.panel.findingDetail.actionRepeater.count === 5, 5000)
         save(host, "finding-open")
-        // Snooze, Dismiss and Mark as fixed: in the window in the grab of the opened finding.
+        // Snooze, Dismiss, Mark as fixed and the finding's bundle: in the window in the grab of the
+        // opened finding.
         const actions = host.panel.findingDetail.actionRepeater
-        for (let i = 0; i < actions.count; ++i) {
-            const b = actions.itemAt(i)
+        const buttons = [host.panel.findingDetail.bundleButton]
+        for (let i = 0; i < actions.count; ++i)
+            buttons.push(actions.itemAt(i))
+        for (const b of buttons) {
             const at = b.mapToItem(host.contentItem, 0, 0)
             verify(b.visible && at.y >= 0 && at.y + b.height <= host.height, b.text + " is in the grab: " + at.y)
         }

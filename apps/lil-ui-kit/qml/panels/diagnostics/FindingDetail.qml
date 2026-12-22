@@ -12,6 +12,8 @@
 // buttons back and reads the finding again; the check goes on in the core. Snooze
 // (`diagnostics.snooze` for an hour, a day or a week), Dismiss (`diagnostics.dismiss`) and Mark as
 // fixed (`diagnostics.mark_fixed`) are offered while it is open, and each says what it did.
+// "Make a bundle for this finding" asks the panel (`bundleAsked`) for a bundle made from it
+// (QA-120: `diagnostics.bundle` with `finding`), previewed as the panel's export is.
 // Messages and values come from outside: shown as untrusted text. No code, raw place or id is
 // shown.
 pragma ComponentBehavior: Bound
@@ -31,6 +33,11 @@ LCard {
     property var workspaceNames: ({})
 
     signal showJob(string jobId)
+    // "Make a bundle for this finding": the panel makes its preview.
+    signal bundleAsked(string findingId)
+
+    // Whether a bundle can be asked for now (none is being made or previewed): the panel's.
+    property bool bundleEnabled: true
 
     readonly property var answer: detailRead.result && detailRead.result.finding
                                   && String(detailRead.result.finding.id) === findingId ? detailRead.result : null
@@ -40,6 +47,7 @@ LCard {
     readonly property alias fixRepeater: fixRepeater
     readonly property alias undoRepeater: undoRepeater
     readonly property alias actionRepeater: actionRepeater
+    readonly property alias bundleButton: bundleButton
     readonly property alias fixError: fixError
     readonly property bool findingOpen: !!finding && Words.openStates.indexOf(finding.state) >= 0
 
@@ -411,6 +419,15 @@ LCard {
                     onClicked: modelData.run()
                 }
             }
+        }
+        LButton {
+            id: bundleButton
+            objectName: "findingBundle"
+            visible: root.finding !== null
+            text: Words.findingBundleLabel
+            Accessible.description: Words.findingBundleDescription
+            enabled: root.bundleEnabled
+            onClicked: root.bundleAsked(root.findingId)
         }
         LineText {
             objectName: "fixOutcome"

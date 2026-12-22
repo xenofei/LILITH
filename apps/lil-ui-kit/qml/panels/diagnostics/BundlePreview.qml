@@ -31,6 +31,8 @@ Rectangle {
 
     // The core's preview answer ({preview, dir, form, warning?, files}), or null while closed.
     property var preview: null
+    // The finding the bundle is made from (QA-120), or "": a preview of the other form keeps it.
+    property string finding
     // The file opened, by its index in `preview.files`.
     property int selected: 0
     // The file opened as BundleReader read it: [{text, marks: [{start, len, kind}], differs}].
@@ -182,7 +184,10 @@ Rectangle {
             return
         busy = true
         const old = String(preview.preview)
-        CoreCall.call(core, "diagnostics.bundle", {preview: true, form: wanted}, {
+        const args = {preview: true, form: wanted}
+        if (finding !== "")
+            args.finding = finding
+        CoreCall.call(core, "diagnostics.bundle", args, {
             owner: root,
             ok: r => {
                 root.busy = false

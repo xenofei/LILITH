@@ -16,7 +16,8 @@
 // The export (QA-121): "Export diagnostics bundle" makes a preview (`diagnostics.bundle` with
 // `preview: true`, nothing written outside the diagnostics folder) and opens it over the panel
 // (BundlePreview), where you look through each file, search it, and save it where you pick or
-// discard it. Nothing is sent anywhere (ARCH-122). "Show in Explorer" shows the zip saved. Paths
+// discard it. The finding opened offers the same for a bundle made from it (QA-120: with its
+// `finding`), which a switch to the full form keeps. Nothing is sent anywhere (ARCH-122). "Show in Explorer" shows the zip saved. Paths
 // can name your files: they are shown as untrusted text and logged nowhere new.
 pragma ComponentBehavior: Bound
 import QtQuick
@@ -110,15 +111,21 @@ Rectangle {
                         + ": it has moved since, it isn't a .zip file, or Explorer didn't start.")
     }
 
-    // Makes a preview of a new bundle and opens it (QA-121).
-    function exportBundle() {
+    // Makes a preview of a new bundle and opens it (QA-121); with `findingId`, a bundle made from
+    // that finding (QA-120).
+    function exportBundle(findingId) {
+        const finding = findingId || ""
         exporting = true
         fixJobId = ""
         panelBanner.close()
-        CoreCall.call(core, "diagnostics.bundle", {preview: true}, {
+        const args = {preview: true}
+        if (finding !== "")
+            args.finding = finding
+        CoreCall.call(core, "diagnostics.bundle", args, {
             owner: root,
             ok: r => {
                 root.exporting = false
+                bundlePreview.finding = finding
                 bundlePreview.open(r.structured)
             },
             error: e => {
@@ -397,6 +404,8 @@ Rectangle {
                 findingId: root.selectedFinding
                 workspaceNames: root.workspaceNames
                 onShowJob: jobId => root.showJob(jobId)
+                bundleEnabled: !root.exporting && !bundlePreview.opened
+                onBundleAsked: findingId => root.exportBundle(findingId)
             }
 
             HealthCard {
