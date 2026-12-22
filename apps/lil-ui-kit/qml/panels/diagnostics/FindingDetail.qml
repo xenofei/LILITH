@@ -406,7 +406,7 @@ LCard {
             onChosen: root.stopWaiting()
         }
         LineText {
-            visible: root.findingOpen
+            visible: root.findingOpen || bundleButton.visible
             text: "Other actions"
             font.bold: true
         }
