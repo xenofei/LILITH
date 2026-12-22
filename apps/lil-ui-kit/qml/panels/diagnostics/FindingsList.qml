@@ -5,7 +5,7 @@
 // with its cause (its accessible description names the cause: "Comes from: <its cause's title>").
 // Each row says where, its state, how often and when, in words. A row is a tab stop: Enter,
 // Return, Space or a click opens it (`selected`). Until the list's first answer a line says it
-// isn't there yet. No code, raw place or id is shown.
+// isn't there yet; `gone` says the finding opened last is no longer kept. No code, raw place or id is shown.
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Templates as T
@@ -20,6 +20,8 @@ LCard {
     property var findings: null
     // Reading the list failed (the status line says why, with its page).
     property bool readFailed: false
+    // The finding opened last isn't one Diagnostics holds.
+    property bool gone: false
     // The open finding's id, or "".
     property string selectedId
     // Each workspace's name by its id, for the places.
@@ -82,6 +84,12 @@ LCard {
         width: parent.width
         spacing: Theme.spacing / 2
 
+        LineText {
+            objectName: "goneLine"
+            visible: root.gone
+            tone: "warning"
+            text: Words.findingGoneLine
+        }
         LineText {
             visible: root.findings !== null && root.rows.length === 0
             tone: "muted"

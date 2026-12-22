@@ -13,6 +13,10 @@
 // makes the dock (ShellWindow.createDock): with no shell the buttons that open another panel do
 // nothing, and with no `eventLog` the panel keeps its own EventLogModel.
 //
+// A `diagnostics/` link (APP-020: a notification's click, or any program's) opens a finding or the
+// list (showFinding), scrolled into view until you scroll. It marks nothing seen (FindingDetail);
+// a finding Diagnostics doesn't hold leaves the list with a line that says so.
+//
 // The export (QA-121): "Export diagnostics bundle" makes a preview (`diagnostics.bundle` with
 // `preview: true`, nothing written outside the diagnostics folder) and opens it over the panel
 // (BundlePreview), where you look through each file, search it, and save it where you pick or
@@ -90,6 +94,10 @@ Rectangle {
 
     // The finding opened in the list, or "".
     property string selectedFinding
+    onSelectedFindingChanged: {
+        if (selectedFinding !== "")
+            findingsList.gone = false
+    }
     // Diagnostics' own health: the last read, or a newer `health` event's.
     property var health: null
 
@@ -111,6 +119,21 @@ Rectangle {
     function showJob(jobId) {
         if (shell)
             shell.openPanelOn("jobs", "showJob", jobId, true)
+    }
+
+    // Opens the finding a link names, or the list for "". A finding open already stays open under
+    // the list, and is then as one the link opened.
+    function showFinding(findingId) {
+        findingDetail.fromLink = true
+        findingsList.gone = false
+        if (findingId === "") {
+            scroller.follow(findingsList)
+            return
+        }
+        if (findingId === selectedFinding)
+            findingDetail.read.request()
+        selectedFinding = findingId
+        scroller.follow(findingDetail)
     }
 
     // Selects the bundle in Explorer, or says why it can't.
@@ -391,6 +414,31 @@ Rectangle {
         Accessible.role: Accessible.Pane
         Accessible.name: root.title + " figures"
 
+        // The section a link opened, kept at the top of the view as the sections over it fill,
+        // until the view is scrolled any other way.
+        property Item _followed: null
+        property bool _following: false
+        readonly property real _followedY: _followed ? Math.max(0, Math.min(_followed.y, contentHeight - height)) : -1
+
+        function follow(section) {
+            _followed = section
+            _toFollowed()
+        }
+
+        function _toFollowed() {
+            if (!_followed)
+                return
+            _following = true
+            contentY = _followedY
+            _following = false
+        }
+
+        on_FollowedYChanged: _toFollowed()
+        onContentYChanged: {
+            if (!_following)
+                _followed = null
+        }
+
         function scrollBy(dy) {
             contentY = Math.max(0, Math.min(contentHeight - height, contentY + dy))
         }
@@ -460,7 +508,10 @@ Rectangle {
                 readFailed: !!root.findingsRead.error
                 selectedId: root.selectedFinding
                 workspaceNames: root.workspaceNames
-                onSelected: findingId => root.selectedFinding = findingId
+                onSelected: findingId => {
+                    root.selectedFinding = findingId
+                    findingDetail.used()
+                }
             }
 
             FindingDetail {
@@ -468,11 +519,19 @@ Rectangle {
                 width: parent.width
                 core: root.core
                 active: root.shown
+                onScreen: root.isOnScreen && root.Window.window.visibility !== Window.Minimized
+                          && !bundlePreview.opened
                 findingId: root.selectedFinding
                 workspaceNames: root.workspaceNames
                 onShowJob: jobId => root.showJob(jobId)
                 bundleEnabled: !root.exporting && !bundlePreview.opened
                 onBundleAsked: findingId => root.exportBundle(findingId)
+                onUnknown: {
+                    root.selectedFinding = ""
+                    findingsList.gone = true
+                    if (fromLink)
+                        scroller.follow(findingsList)
+                }
             }
 
             HealthCard {

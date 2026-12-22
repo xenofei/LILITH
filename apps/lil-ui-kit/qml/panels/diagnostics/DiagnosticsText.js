@@ -324,6 +324,9 @@ function removedKind(kind) {
     return (removedKinds[kind] || [kind])[0]
 }
 
+// The findings list's line for a finding opened that Diagnostics no longer holds, or never did.
+const findingGoneLine = "The finding you opened is no longer kept."
+
 // The finding page's last line, its id with "Copy": the only words that hold an id.
 function findingIdLine(id) {
     return "Finding ID: " + id

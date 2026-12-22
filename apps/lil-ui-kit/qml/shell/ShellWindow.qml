@@ -48,7 +48,8 @@
 // opened (`showOpened`, OpenNote). A refused link's message shows in Home's Opened card, with Home
 // opened and brought to the front, or with no `focus` only where that covers no panel holding the
 // keyboard (showWithoutFocus); `task` opens Jobs on that job (`shownJob`, and
-// the panel's showJob(id) when it has one); `confirm` opens Confirmations on that confirmation
+// the panel's showJob(id) when it has one); `diagnostics` opens Diagnostics on a finding, or on its
+// list (showFinding(id), "" for the list); `confirm` opens Confirmations on that confirmation
 // (`shownConfirmation`, and the panel's showConfirmation(id)). The window comes forward through
 // `shim.activate(window, focus)` (LilShim; the tests pass a fake): an agent's request, or a launch
 // with --no-activate, only flashes the taskbar button.
@@ -1000,9 +1001,11 @@ Window {
         if (typeof launch.pipe_notice === "string" && launch.pipe_notice !== "")
             instanceBanner.show(launch.pipe_notice)
         // A dialog opened before the layout has settled would close as the panel moves into its
-        // place, with nothing said: the link waits.
-        if (launch.kind === "confirm" && !layoutSettled) {
-            shownConfirmation = launch.id
+        // place, with nothing said: the link waits. One to a finding waits too, for its panel to be
+        // in its place.
+        if ((launch.kind === "confirm" || launch.kind === "diagnostics") && !layoutSettled) {
+            if (launch.kind === "confirm")
+                shownConfirmation = launch.id
             _heldLaunches = _heldLaunches.concat([launch])
             return
         }
@@ -1033,6 +1036,8 @@ Window {
         } else if (launch.kind === "task") {
             shownJob = launch.job
             openPanelOn("jobs", "showJob", launch.job, focus)
+        } else if (launch.kind === "diagnostics") {
+            openPanelOn("diagnostics", "showFinding", launch.finding || "", focus)
         } else if (launch.kind === "confirm") {
             shownConfirmation = launch.id
             // Its dialog takes the keyboard whatever the link asked (P4a-R10), and opens only in an open
