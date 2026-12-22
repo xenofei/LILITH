@@ -210,20 +210,30 @@ TestCase {
         verify(s.box.sizeChip.visible)
     }
 
+    // Esc sent to the box: a key goes to the window that has the focus, so the box's window is
+    // made the active one and the box's text holds the focus first (in a full run another test's
+    // window can still have it for a moment).
+    function pressEscape(t) {
+        t.host.requestActivate()
+        tryVerify(() => t.host.active && t.box.textField.activeFocus, 2000, "the box has the focus")
+        keyClick(Qt.Key_Escape)
+    }
+
     // Esc and Close save a draft's text, kind and size; when that save fails the box stays open
     // with its words, and nothing typed is lost.
     function test_closing_keeps_the_draft_or_stays_open() { // spec: QA-092
         const t = make()
         let id = openOn(t)
         t.box.chooseKind("idea")
-        keyClick(Qt.Key_Escape)
-        verify(!t.box.visible)
+        pressEscape(t)
+        tryVerify(() => !t.box.visible, 2000, "Esc closes it")
         compare(saved(t, id).note.kind, "idea", "a new kind alone is saved")
         t.box.open(id, null)
+        verify(t.box.visible)
         const size = saved(t, id).state.size
         t.box.flipSize()
-        keyClick(Qt.Key_Escape)
-        verify(!t.box.visible)
+        pressEscape(t)
+        tryVerify(() => !t.box.visible, 2000, "Esc closes it")
         verify(saved(t, id).state.size !== size, "a new size alone is saved")
 
         id = openOn(t)
@@ -232,15 +242,16 @@ TestCase {
         t.box.save()
         verify(t.notes.send(id), t.notes.error)
         t.box.textField.text = "Make it say Keep, in bold"
-        keyClick(Qt.Key_Escape)
+        pressEscape(t)
+        tryVerify(() => t.box.unsaved, 2000, "the refused save is noticed")
         verify(t.box.visible, "the box stays open while its text isn't saved")
         compare(t.box.textField.text, "Make it say Keep, in bold")
         verify(t.box.message !== "", "and says why")
         // L-1: a way out, offered once the save was refused: the text stays to copy until then.
         compare(t.box.closeWithoutSavingButton.text, "Close without saving")
         verify(t.box.closeWithoutSavingButton.visible)
-        keyClick(Qt.Key_Escape)
-        verify(!t.box.visible, "a second Esc closes it")
+        pressEscape(t)
+        tryVerify(() => !t.box.visible, 2000, "a second Esc closes it")
         compare(saved(t, id).note.text, "Make it say Keep", "what was sent stays as it was")
 
         // The button too; and a box opened again starts without the offer.
@@ -249,10 +260,16 @@ TestCase {
         t.box.textField.text = "Something"
         verify(t.notes.send(id), t.notes.error)
         t.box.textField.text = "Something else"
-        keyClick(Qt.Key_Escape)
+        pressEscape(t)
+        tryVerify(() => t.box.unsaved, 2000, "the refused save is noticed")
         verify(t.box.visible)
+        // A click lands where the button is laid out: wait till it is placed and sized.
+        verify(waitForPolish(t.host), "laid out")
+        waitForRendering(t.host.contentItem)
+        tryVerify(() => t.box.closeWithoutSavingButton.width > 0
+                  && t.box.closeWithoutSavingButton.height > 0, 2000, "the button is sized")
         mouseClick(t.box.closeWithoutSavingButton)
-        verify(!t.box.visible)
+        tryVerify(() => !t.box.visible, 2000, "the button closes it")
     }
 
     // A reply is sent as typed: its spaces and line breaks are kept.
