@@ -4,7 +4,10 @@ mod common;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use lil_parse::{LilUrl, confirm_url, deny_url, open_url, parse_lil_url, strip_argument, task_url};
+use lil_parse::{
+    LilUrl, confirm_url, deny_url, finding_url, findings_url, open_url, parse_lil_url,
+    strip_argument, task_url,
+};
 use lil_schema::AssetRef;
 use proptest::prelude::*;
 
@@ -12,6 +15,7 @@ const SCHEME: &str = "lil-dev";
 const CONFIRM: &str = "cf_0123456789abcdef";
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const JOB: &str = "j_fedcba9876543210";
+const FINDING: &str = "F-0a1b2c";
 const REF: &str = "lil://0123456789abcdef/sketchbook/chr_paper_crane@1.0.0";
 
 fn b64(bytes: &[u8]) -> String {
@@ -75,6 +79,81 @@ fn confirm_deny_task_open_and_ref_parse() {
     );
     assert_eq!(task_url(SCHEME, JOB), format!("{SCHEME}:task/{JOB}"));
     assert_eq!(open_url("lil", "ab?"), format!("lil:open/{}", b64(b"ab?")));
+}
+
+/// `diagnostics/<finding id>` and `diagnostics/findings`, built and read back, under the
+/// channel's own scheme alone.
+#[test] // spec: APP-020, QA-050
+fn diagnostics_links_name_a_finding_or_the_list() {
+    assert_eq!(
+        finding_url(SCHEME, FINDING),
+        format!("{SCHEME}:diagnostics/{FINDING}")
+    );
+    assert_eq!(
+        findings_url(SCHEME),
+        format!("{SCHEME}:diagnostics/findings")
+    );
+    for scheme in [SCHEME, "LIL-DEV"] {
+        for end in ["", "/"] {
+            assert_eq!(
+                ok(&format!("{}{end}", finding_url(scheme, FINDING))),
+                LilUrl::Finding(FINDING.into())
+            );
+            assert_eq!(
+                ok(&format!("{}{end}", findings_url(scheme))),
+                LilUrl::Findings
+            );
+        }
+    }
+    for other in ["lil", "lil-test-abc", "lil-dev2", "https"] {
+        refused(&finding_url(other, FINDING));
+        refused(&findings_url(other));
+    }
+    assert_eq!(
+        parse_lil_url(&finding_url("lil", FINDING), "lil"),
+        Ok(LilUrl::Finding(FINDING.into()))
+    );
+}
+
+#[test] // spec: APP-020, QA-050
+fn anything_else_after_diagnostics_is_refused() {
+    for tail in [
+        "",
+        "/",
+        "F-",
+        "F-0a1b2",
+        "F-0a1b2cd",
+        "F-0A1B2C",
+        "f-0a1b2c",
+        "F-0a1b2g",
+        "F_0a1b2c",
+        "0a1b2c",
+        "F-0a1b2c//",
+        "F-0a1b2c/x",
+        "/F-0a1b2c",
+        "F-0a1b2c?x=1",
+        "F-0a1b2c#x",
+        "F-0a1b2c ",
+        " F-0a1b2c",
+        "F-%30a1b2c",
+        "%46-0a1b2c",
+        "F-0a1b2\u{0441}",
+        "F-0a1b2c\u{0}",
+        "Findings",
+        "FINDINGS",
+        "finding",
+        "findings//",
+        "findings/x",
+        "findings/F-0a1b2c",
+        "findings?x",
+        "finding%73",
+    ] {
+        refused(&format!("{SCHEME}:diagnostics/{tail}"));
+    }
+    refused(&format!("{SCHEME}:diagnostics"));
+    refused(&format!("{SCHEME}:Diagnostics/{FINDING}"));
+    refused(&format!("{SCHEME}://diagnostics/{FINDING}"));
+    refused(&format!("lil://diagnostics/{FINDING}"));
 }
 
 #[test] // spec: APP-020, QA-050
@@ -327,6 +406,8 @@ fn argument() -> impl Strategy<Value = String> {
         Just("lil-dev:confirm/"),
         Just("lil-dev:confirm/cf_"),
         Just("lil-dev:task/j_"),
+        Just("lil-dev:diagnostics/"),
+        Just("lil-dev:diagnostics/F-"),
         Just("lil://"),
         Just("lil://0123456789abcdef/sketchbook/"),
     ];
@@ -336,6 +417,7 @@ fn argument() -> impl Strategy<Value = String> {
         "[A-Za-z0-9_%/@.#=:-]{0,200}",
         // Near-valid ids and tokens, so the accepting branches are reached.
         "[0-9a-fA/]{14,36}",
+        "[0-9a-fA/]{5,8}",
         "[a-z_]{1,20}@[0-9.]{1,8}",
     ];
     (prefix, body).prop_map(|(p, b)| {
@@ -355,6 +437,15 @@ proptest! {
         let url = open_url(SCHEME, &target);
         prop_assert_eq!(&url, &format!("{SCHEME}:open/{}", b64(target.as_bytes())));
         prop_assert_eq!(parse_lil_url(&url, SCHEME), Ok(LilUrl::Open(target)));
+    }
+
+    #[test] // spec: APP-020, QA-050
+    fn finding_url_round_trips(hex in "[0-9a-f]{6}") {
+        let id = format!("F-{hex}");
+        prop_assert_eq!(
+            parse_lil_url(&finding_url(SCHEME, &id), SCHEME),
+            Ok(LilUrl::Finding(id))
+        );
     }
 
     #[test] // spec: QA-050
@@ -378,6 +469,11 @@ proptest! {
                 prop_assert!(is_id(&token, "", 32));
             }
             Ok(LilUrl::Task(id)) => prop_assert!(is_id(&id, "j_", 16)),
+            Ok(LilUrl::Finding(id)) => prop_assert!(is_id(&id, "F-", 6)),
+            Ok(LilUrl::Findings) => {
+                let named = arg.to_ascii_lowercase();
+                prop_assert_eq!(named.trim_end_matches('/'), "lil-dev:diagnostics/findings");
+            }
             Err(r) => {
                 prop_assert!(r.shown.chars().count() <= 80);
                 prop_assert!(!r.shown.chars().any(char::is_control));
