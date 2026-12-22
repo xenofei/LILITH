@@ -164,6 +164,7 @@ fn while_the_checked_handle_is_held_the_exe_cant_be_written_swapped_or_deleted()
     assert!(remove_file(&exe).is_err());
     assert_eq!(pin::check(&exe, &pin), ExeState::Matches);
     drop(held);
-    write_file(&exe, b"swapped");
+    // Let go, the same swap goes through, and the check then catches it.
+    rename_over(&exe, &other, &dir.path().join("old.exe")).unwrap();
     assert_eq!(pin::check(&exe, &pin), ExeState::Mismatch);
 }
