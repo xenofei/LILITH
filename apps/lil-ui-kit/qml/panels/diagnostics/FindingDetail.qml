@@ -14,11 +14,14 @@
 // fixed (`diagnostics.mark_fixed`) are offered while it is open, and each says what it did.
 // "Make a bundle for this finding" asks the panel (`bundleAsked`) for a bundle made from it
 // (QA-120: `diagnostics.bundle` with `finding`), previewed as the panel's export is.
-// Messages and values come from outside: shown as untrusted text. No code, raw place or id is
-// shown.
+// The last line is the finding's id with "Copy", which puts the id alone on the clipboard, for a
+// `Fixes:` trailer (QA-114): the one place an id is shown.
+// Messages and values come from outside: shown as untrusted text. No code, raw place or other id
+// is shown.
 pragma ComponentBehavior: Bound
 import QtQuick
 import Lilith.Core
+import Lilith.Shim
 import Lilith.UiKit
 import "DiagnosticsText.js" as Words
 
@@ -49,6 +52,8 @@ LCard {
     readonly property alias actionRepeater: actionRepeater
     readonly property alias bundleButton: bundleButton
     readonly property alias fixError: fixError
+    readonly property alias idLine: idLine
+    readonly property alias copyIdButton: copyIdButton
     readonly property bool findingOpen: !!finding && Words.openStates.indexOf(finding.state) >= 0
 
     // What the last button did, and its error (an ErrorBody) after `outcomePrefix`, if it failed.
@@ -284,6 +289,11 @@ LCard {
         })
     }
 
+    function copyId() {
+        Clipboard.copyText(String(finding.id))
+        said(Words.copiedIdLine)
+    }
+
     // The runs Undo can be offered for: done, of a fix that can be undone.
     readonly property var undoable: {
         const runs = answer && answer.fix_runs ? answer.fix_runs : []
@@ -463,6 +473,26 @@ LCard {
                 tone: "muted"
                 text: Words.when(root.core, modelData.at) + ": " + Words.shown(root.core, modelData.message, 600)
                       + (modelData.repeats > 1 ? " (" + Words.grouped(modelData.repeats) + " times)" : "")
+            }
+        }
+
+        Row {
+            visible: root.finding !== null
+            spacing: Theme.spacing
+            LineText {
+                id: idLine
+                objectName: "findingId"
+                width: implicitWidth
+                anchors.verticalCenter: parent.verticalCenter
+                tone: "muted"
+                text: root.finding ? Words.findingIdLine(root.finding.id) : ""
+            }
+            LButton {
+                id: copyIdButton
+                objectName: "copyFindingId"
+                text: "Copy"
+                Accessible.name: Words.copyIdName
+                onClicked: root.copyId()
             }
         }
     }
