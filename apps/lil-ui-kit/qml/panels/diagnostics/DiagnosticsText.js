@@ -63,8 +63,17 @@ function page(core, code) {
     return p && p.happened !== undefined ? p : null
 }
 
-// A finding's title: the first sentence of its page's "what happened".
+// The codes whose title is a short one of the app's, not their page's first sentence (Appendix M
+// "Explanation pages"): the workspace check's orphans, which read apart from the orphan finding
+// that causes them (the owner's choice, 2026-12-21). The page keeps its whole sentence.
+const ownTitles = {"check.workspace.orphans": "Orphans in the workspace: files no asset uses."}
+
+// A finding's title: its own short one, else the first sentence of its page's "what happened".
+// Every place that names a finding uses it: its row, its page's heading, "Comes from: …", the
+// recent errors and the accessible names.
 function findingTitle(core, code) {
+    if (ownTitles[code] !== undefined)
+        return ownTitles[code]
     const p = page(core, code)
     if (!p)
         return "A problem Diagnostics found"
