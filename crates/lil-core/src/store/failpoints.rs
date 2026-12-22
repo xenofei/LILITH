@@ -81,6 +81,12 @@ pub const NAMES: &[&str] = &[
     // the call waits while it errs, a minute at most (a test holds it here until the job has
     // ended).
     "backup.run_submitted",
+    // Plan 6c: in a `backup.run` job, after it claimed the run and before its first
+    // destination: the job waits while it errs, a minute at most (a test cancels it here).
+    "backup.run_claimed",
+    // Plan 6c: in a `backup.run` job, after it released the run and before its end change is
+    // queued: the job waits while it errs, a minute at most (a test starts a run here).
+    "backup.run_ended",
     // Plan 6c: when a new backup drive's sheet wasn't acknowledged by the app that asked,
     // before the core undoes the add: an error skips that undo, as if the core had stopped
     // there (its next start undoes the add).

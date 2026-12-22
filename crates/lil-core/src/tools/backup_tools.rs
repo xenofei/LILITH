@@ -196,7 +196,8 @@ fn new_token() -> u64 {
 /// tells calls apart.
 type CallKey = (String, String);
 
-/// The longest the fail point `backup.run_submitted` holds a `backup.run` call.
+/// The longest the fail points `backup.run_submitted`, `backup.run_claimed` and
+/// `backup.run_ended` hold a `backup.run` call or its job.
 const SUBMITTED_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// An add that made the password, from its body until it stands or is undone: in its call's
@@ -1216,6 +1217,27 @@ impl Backups {
         let _ = heard.await;
     }
 
+    /// [`Backups::changed`] for a run's end, once its slot was released: queued with no run
+    /// out, so its state and line are the ones the run left, read when it is sent from what the
+    /// runs recorded, never from the slot, which a run started since may hold by then.
+    async fn ended(&self, destination: Option<&str>, job: Option<&str>) {
+        let (sent, heard) = tokio::sync::oneshot::channel();
+        self.queue_change(destination, None, job, None, Some(sent));
+        // A sender gone (the core stopping) tells nothing more: nothing to wait for.
+        let _ = heard.await;
+    }
+
+    /// Waits while the fail point `name` errs, for at most [`SUBMITTED_HOLD`], then goes on: a
+    /// test holds a run there (an armed action that always errs never stalls it).
+    async fn held_at(&self, name: &str) {
+        let _ = tokio::time::timeout(SUBMITTED_HOLD, async {
+            while self.fp.hit(name).is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    }
+
     /// Queues a `backup_changed` for the task that sends them, in the order queued, with
     /// `running`, the run out now (module docs, "Sending the changes"). Never waits.
     fn queue_change(
@@ -1746,7 +1768,7 @@ impl Backups {
             Err(e) => {
                 if self.release(token) {
                     // No job: the run is of none.
-                    self.changed(about.as_deref(), None, None).await;
+                    self.ended(about.as_deref(), None).await;
                 }
                 Err(e)
             }
@@ -1775,13 +1797,19 @@ impl Backups {
         let Some(guard) = self.claim(args.token, &first) else {
             return Err(JobFailure::Final(self.busy(trace)));
         };
-        // Announced here too, so a job whose call's announcement comes late (it ended first)
-        // still gives its first change before its others and its end.
+        // A test may hold the job here, between its claim and its first destination.
+        self.held_at("backup.run_claimed").await;
+        // Every phase the run reports announces it first, so this matters only for a run
+        // cancelled before its first destination, which reports none: while its call's
+        // announcement comes late (the job ended first), its first change still comes before
+        // its end.
         self.announce(args.token, job.id.as_str());
         let ended = self.each_destination(job, &args, &workspace, &guard).await;
         drop(guard);
         self.release(args.token);
-        self.changed(only(&args.destinations), None, Some(job.id.as_str()))
+        // A test may hold the job here, after the release and before its end change is queued.
+        self.held_at("backup.run_ended").await;
+        self.ended(only(&args.destinations), Some(job.id.as_str()))
             .await;
         let results = match ended {
             Ok(results) => results,
