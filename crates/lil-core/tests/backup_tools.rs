@@ -6316,6 +6316,9 @@ fn a_failed_add_whose_record_stays_keeps_its_mark_till_the_retry() {
     fx.away_poll = Some(Duration::from_millis(50));
     fx.start();
     let mut app = fx.app();
+    // The default workspace's open records its id in suite.toml, after the app has connected:
+    // that write comes first, so the add's are the only ones counted below.
+    wait_id_recorded(&fx);
     fx.store.refuse_set.store(true, Ordering::SeqCst);
     // The add's record is written; the write that would forget it fails.
     let (writes, failing) = (
@@ -6364,6 +6367,16 @@ fn a_failed_add_whose_record_stays_keeps_its_mark_till_the_retry() {
     fx.retry_until("the retry finishes the undo", || undone(&fx));
     drop(app);
     fx.stop();
+}
+
+/// Waits until the default workspace's open has recorded its id in `suite.toml` (a write the
+/// open makes once, after the app connected): a test that counts `suite.toml`'s writes starts
+/// counting after it.
+fn wait_id_recorded(fx: &Fx) {
+    let id = fx.env.workspace_id(&fx.ws);
+    wait_until("the workspace's open records its id", || {
+        fx.env.env.read_suite_toml().is_ok_and(|t| t.contains(&id))
+    });
 }
 
 /// The stand-in's `init` answers `repo_id` from now on (each add then makes its own folder).
@@ -6473,6 +6486,8 @@ fn a_failed_add_of_a_second_drive_whose_record_stays_says_how_to_fix_it() {
     let mut fx = Fx::new();
     let mut app = fx.app();
     add_drive(&mut app);
+    // As above: the open's write of the workspace id comes before the counted ones.
+    wait_id_recorded(&fx);
     fx.store.refuse_set.store(true, Ordering::SeqCst);
     // The second add's record is written; the write that would forget it fails.
     let writes = Arc::new(AtomicUsize::new(0));
