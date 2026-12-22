@@ -1,9 +1,9 @@
 # Diagnostics compared with the reference products
 
-The side-by-side comparison of plan DF (Diagnostics foundation) that QA-104 asks for, for the register's Diagnostics row (`reference-products.md`). It sets what plan DF built beside three products that keep, group, explain and fix the problems of a desktop app on one PC, step by step, and ends with the gaps as questions and proposed backlog rows. You judge it; nothing here starts work.
+The side-by-side comparison of plan DF (Diagnostics foundation) that QA-104 asks for, for the register's Diagnostics row (`reference-products.md`). It sets what plan DF built beside three products that keep, group, explain and fix the problems of a desktop app on one PC, step by step, and ends with the gaps as questions, each with its answer of 2026-12-21 and what was decided.
 
 - **The products** come from their public documentation, read on 2026-12-21 (Sources, at the end). Nothing is copied from them: what each does is said in this file's own words. Where the documentation leaves something out, this file says so and doesn't guess.
-- **Plan DF** is described from the spec (§6.12, QA-105 to QA-125, with QA-084 and QA-098), the plan (`docs/superpowers/plans/2026-12-19-plan-df-diagnostics-foundation.md`), the code on the plan's branch at the commit this comparison started from (`crates/lil-core/src/diagnostics/`, `apps/lil-ui-kit/qml/panels/diagnostics/`) and the panel's grabs (Task 25 and Task 27, made with fixture data). Parts that come with later plans (QA-123) are named as later, not as built.
+- **Plan DF** is described from the spec (§6.12, QA-105 to QA-125, with QA-084 and QA-098), the plan (`docs/superpowers/plans/2026-12-19-plan-df-diagnostics-foundation.md`), the code on the plan's branch at the commit this comparison started from (`crates/lil-core/src/diagnostics/`, `apps/lil-ui-kit/qml/panels/diagnostics/`) and the panel's grabs (Task 25 and Task 27, made with fixture data). Three gaps it named were closed in plan DF afterwards (the finding id on its page, a notification that opens its finding, a bundle from the finding's page) and are described as they are now. Parts that come with later plans (QA-123) are named as later, not as built.
 
 ## The products, and why these three
 
@@ -45,12 +45,11 @@ Every event the core publishes is also kept in the store, so the event log shows
 
 **JetBrains IDEs.** The internal-errors indicator in the status bar opens a dialog with each error's stack trace and attachments; for a third-party plugin it offers to report the error to the plugin's author or to disable the plugin. Freeze reports sent through JetBrains Marketplace are grouped there into piles of similar freezes for the plugin's author (the plugin documentation), not on the PC.
 
-**Plan DF.** A finding is one code at one place (QA-113, PDF-R7). A repeat is an occurrence of it, never a new finding, so 10,000 identical reports in a second make one finding with 10,000 occurrences. Its id, `F-` and six hex digits from its code and place, is the same on every channel. It is new until you see it, then ongoing; it came back if it happens after it was closed; you can snooze it for an hour, a day or a week, dismiss it, or mark it fixed. The panel opens with one status line ("All checks pass", "<n> things need you", or "Diagnostics itself has a problem", QA-116) and lists findings by code and place, those that need you first; a finding another one caused is listed under its cause (QA-115). The finding's page shows its place, state and counts, its code's explanation in three parts (what happened, why it matters, what to do), a matching known issue with its fix and state (QA-119), what changed (step 3), its fixes and other actions (step 4) and its newest occurrences. The 136 explanation pages ship with the suite, are read with no network and are checked by a test against written wording rules (QA-111). Findings, occurrences, error outcomes and events are kept 90 days and at most 100 MB; an open finding's evidence is kept outside that pruning, under 50 MB, until 14 days after it is verified fixed (QA-105). A card shows Diagnostics' own health (QA-117).
+**Plan DF.** A finding is one code at one place (QA-113, PDF-R7). A repeat is an occurrence of it, never a new finding, so 10,000 identical reports in a second make one finding with 10,000 occurrences. Its id, `F-` and six hex digits from its code and place, is the same on every channel. It is new until you see it, then ongoing; it came back if it happens after it was closed; you can snooze it for an hour, a day or a week, dismiss it, or mark it fixed. The panel opens with one status line ("All checks pass", "<n> things need you", or "Diagnostics itself has a problem", QA-116) and lists findings by code and place, those that need you first; a finding another one caused is listed under its cause (QA-115). The finding's page shows its place, state and counts, its code's explanation in three parts (what happened, why it matters, what to do), a matching known issue with its fix and state (QA-119), what changed (step 3), its fixes and other actions (step 4) and its newest occurrences; its last line is the finding's id with a "Copy" button, for a commit's `Fixes: F-<id>` trailer (QA-114). The 136 explanation pages ship with the suite, are read with no network and are checked by a test against written wording rules (QA-111). Findings, occurrences, error outcomes and events are kept 90 days and at most 100 MB; an open finding's evidence is kept outside that pruning, under 50 MB, until 14 days after it is verified fixed (QA-105). A card shows Diagnostics' own health (QA-117).
 
 **What plan DF offers that they lack.** A plain-words page for every code, on this PC, tested; known issues with states; a finding that causes others holds them under itself; findings that need you are sorted first and counted in one line, with no score; Diagnostics reports its own drops, failed writes and late detectors; open findings keep their evidence past the store's cap. Nothing in it needs a service: Windows' solutions come from Microsoft's service, and Sentry's pages from a Sentry server.
 
 **What they offer that plan DF lacks.**
-- **The finding id where you can copy it.** A Sentry issue carries a short id, the one a commit or pull request names to resolve it. On this branch the panel shows no finding id: this comparison found no place in `FindingDetail.qml` or `FindingsList.qml` that shows `F-<id>` as text. The id is in the bundle's `finding.json` and in the `diagnostics.findings` answer, so writing a `Fixes: F-<id>` trailer (QA-114) means opening a bundle or calling the tool.
 - **A spread across occurrences.** Sentry shows, for an issue, how its events spread over each tag (an OS version, a release). Plan DF keeps each occurrence's environment record (the bundle shows them) and shows the "what changed" diff of the first occurrence, but no spread across occurrences.
 - **Snoozing until it happens again.** Sentry can archive an issue until it happens a number of times or gets worse; plan DF's snooze ends only at a time.
 - **Merging.** Sentry can merge two issues by hand. Plan DF groups by code and place only (QA-125 leaves out AI grouping; manual merging isn't decided either way).
@@ -85,7 +84,7 @@ Every event the core publishes is also kept in the store, so the event log shows
 **What they offer that plan DF lacks.**
 - **A guided repair.** Repair IDE's sequence, with "does it work now?" after each step, fits a problem with no single known cause. Plan DF's fixes are one button per finding.
 - **Disable the cause.** The IDE disables the plugin an error came from; plan DF's matching safe mode for ComfyUI's node packs comes with plan 6a (QA-123).
-- **Noted, not from a product:** plan DF's page offers "Undo" for a fix run, but none for "Mark as fixed" or "Dismiss" (an occurrence reopens such a finding as came back). The documentation read for the products doesn't say how each undoes its own states, so this is a question, not a gap against them.
+- **Noted, not from a product:** plan DF's page offers "Undo" for a fix run, but none for "Mark as fixed" or "Dismiss" (an occurrence reopens such a finding as came back). The documentation read for the products doesn't say how each undoes its own states, so it is a question below, not a gap against them.
 
 ## Step 5: the notification
 
@@ -95,12 +94,11 @@ Every event the core publishes is also kept in the store, so the event log shows
 
 **JetBrains IDEs.** Errors show as a red indicator in the status bar and as balloons; the Notifications tool window keeps them, with a red dot for errors. Each notification group can be a balloon that fades, a sticky balloon, or no balloon, with or without a sound. With automatic reporting on, the error and freeze reports of plugins that report through JetBrains Marketplace are sent with no dialog.
 
-**Plan DF.** A Windows notification goes out only for a finding that needs you and is new or came back, in its own category, "Diagnostics", on by default (QA-115). One per finding and change of state, never one per occurrence. A finding caused by another is held back by its cause's notification. At most one in 10 minutes; held findings are looked at again when the cap ends, and several make one "<n> things need you" notification. A disk about to fill or a store that can't write passes the cap. APP-146's rules hold: nothing while a suite window is in front, quiet while fullscreen. The title says whether the finding is new or came back; the body is the first part of its explanation page; the tag is the finding id, so its next notification replaces its last. Qt and QML warnings never notify.
+**Plan DF.** A Windows notification goes out only for a finding that needs you and is new or came back, in its own category, "Diagnostics", on by default (QA-115). One per finding and change of state, never one per occurrence. A finding caused by another is held back by its cause's notification. At most one in 10 minutes; held findings are looked at again when the cap ends, and several make one "<n> things need you" notification. A disk about to fill or a store that can't write passes the cap. APP-146's rules hold: nothing while a suite window is in front, quiet while fullscreen. The title says whether the finding is new or came back; the body is the first part of its explanation page; the tag is the finding id, so its next notification replaces its last. A click opens Diagnostics on that finding, or on the list for "<n> things need you"; it only shows it, and the finding counts as seen once you use its row or a control on its page. Qt and QML warnings never notify.
 
 **What plan DF offers that they lack.** Quiet by rule rather than by setting: only what needs you, once per change of state, held back by its cause, capped, with an exception for work about to be lost, and nothing while you are looking at the suite.
 
 **What they offer that plan DF lacks.**
-- **A click that leads to the problem.** In the IDE's Notifications tool window an error links to a dialog or tool window with its details. The Diagnostics notification on this branch carries no link (`launch: None` in `crates/lil-core/src/interchange/notify.rs`), where the suite's job notifications open their job; clicking it doesn't open the finding.
 - **Your own rules.** Sentry and the IDE let you choose per group or per rule whether and how it notifies. Plan DF has the one category's switch, and the finding's snooze and dismiss.
 
 ## Step 6: a bundle and its preview
@@ -111,51 +109,39 @@ Every event the core publishes is also kept in the store, so the event log shows
 
 **JetBrains IDEs.** Help | Collect Logs and Diagnostic Data makes a zip of the logs and other diagnostic data, to attach to a support request or a bug report; large files go through the vendor's upload service. The documentation read describes no preview and no removal of names. The internal-errors dialog lets you review an error's details and attachments before reporting it.
 
-**Plan DF.** "Export diagnostics bundle" builds a preview first (QA-120, QA-121, PDF-R17): every file with its size and what was removed from it, each removed span marked in the file's text, a count per kind (paths, model file names, account names and the rest), a box that searches the whole bundle for any text you type, and lines that differ in the full form marked. The save step offers the full form (every name and what each job was given) only when you tick it, warns when the folder is synced to the cloud by another program and that a bundle on a public issue can be downloaded by anyone, and says the removal is best effort. Nothing is written outside the diagnostics folder until Save; Discard removes the preview. The bundle holds Diagnostics' health first, versions, redacted settings, recent errors, a hardware snapshot, the engines' status and environment, the logs, and, when made from a finding, its occurrences one by one with their records, "what changed" and known issue, and every process's logs for the time around them. The shareable form never holds a job's arguments. Nothing is sent: you hand the file on (ARCH-122).
+**Plan DF.** "Export diagnostics bundle", and "Make a bundle for this finding" on a finding's page, build a preview first (QA-120, QA-121, PDF-R17): every file with its size and what was removed from it, each removed span marked in the file's text, a count per kind (paths, model file names, account names and the rest), a box that searches the whole bundle for any text you type, and lines that differ in the full form marked. The save step offers the full form (every name and what each job was given) only when you tick it, warns when the folder is synced to the cloud by another program and that a bundle on a public issue can be downloaded by anyone, and says the removal is best effort. Nothing is written outside the diagnostics folder until Save; Discard removes the preview. The bundle holds Diagnostics' health first, versions, redacted settings, recent errors, a hardware snapshot, the engines' status and environment, the logs, and, when made from a finding, its occurrences one by one with their records, "what changed" and known issue, and every process's logs for the time around them. The shareable form never holds a job's arguments. Nothing is sent: you hand the file on (ARCH-122).
 
 **What plan DF offers that they lack.** A preview of every file before anything is saved, showing what was removed and where, with a search for your own words; a shareable form by default and a full form only by name; a warning about where the file is going. None of the three shows the user what was removed.
 
 **What they offer that plan DF lacks.**
 - **Sending.** Windows and Sentry send without a file to carry; the IDE has an upload service. Plan DF sends nothing, by decision (QA-085, ARCH-122); the issue draft for the public tracker is reserved for later (QA-123).
 - **Dumps and thread stacks in the bundle.** All three attach a dump or thread dumps; plan DF's bundle has none until plan 6a.
-- **A bundle from the finding you are looking at.** The core makes a bundle from a finding (`diagnostics.bundle` with `finding`), with the incident's logs and occurrences. The panel's "Export diagnostics bundle" sends no finding, and the finding's page has no bundle button, so from the panel a bundle never holds `finding.json` or the incident's time; an agent calling the tool can ask for one.
 
 ## The comparison in short
 
 | Step | Plan DF leads on | The products lead on |
 |---|---|---|
 | A failure happening | Coded failures from every part, detectors for problems before they fail, checks of the setup | Crashes of the program itself, with dumps (plan 6a); changes made outside the suite |
-| The finding and its page | Plain pages on this PC, known issues, causes, needs-you first, Diagnostics' own health | The finding id shown; spread across occurrences; snooze until it happens again; manual merge |
+| The finding and its page | Plain pages on this PC, known issues, causes, needs-you first, Diagnostics' own health | Spread across occurrences; snooze until it happens again; manual merge |
 | What changed | A per-finding diff against the last run that worked | Reliability Monitor's day view with every install |
 | A fix and its undo | Working fix buttons with undo, verified by the detector | Repair IDE's guided sequence; disabling the cause (plan 6a) |
-| The notification | Only what needs you, once, held by its cause, capped | A click that opens the problem; per-rule settings |
-| A bundle and its preview | The redaction preview, two forms, where it is going | Sending; dumps; a bundle from the finding on the page |
+| The notification | Only what needs you, once, held by its cause, capped | Per-rule settings |
+| A bundle and its preview | The redaction preview, two forms, where it is going | Sending; dumps |
 
-## Gaps: questions for you, and proposed backlog rows
+## Gaps: the questions and their answers
 
-Each gap is a question first. Where you say yes, it becomes a row in the roadmap's backlog table (`docs/superpowers/plans/2026-10-12-roadmap.md`, the `| Id | Verdict | Target | Note |` table), with the next free id given when it is added; the rows below are written in that table's form, without an id, for that step. Nothing is started before you answer.
+Each gap was a question first, answered by the owner on 2026-12-21. What was decided for later is in the roadmap (`docs/superpowers/plans/2026-10-12-roadmap.md`).
 
-1. **Show the finding id.** Should the finding's page show its `F-<id>`, with a way to copy it, so a commit can name it in `Fixes: F-<id>`?
-2. **A notification that opens the finding.** Should clicking a Diagnostics notification open Diagnostics at that finding, as a job's notification opens its job?
-3. **A bundle from the finding on the page.** Should the finding's page have "Export a bundle for this finding", so the bundle holds its occurrences and the logs of its time (QA-120's "incident's time")?
-4. **The suite's own crashes before plan 6a.** Plan 6a brings crash dumps. Until then, should a diagnostics check read the crashes and hangs Windows has already recorded for the suite's own programs on this PC (a local read, nothing sent) and open a finding for each, or should this wait for plan 6a?
-5. **Snooze until it happens again.** Should snooze also offer "until it happens again N times", as Sentry's archive does, or is a time enough?
-6. **Undo of "Mark as fixed" and "Dismiss".** Should the finding's page offer an undo for these two, as it does for fixes?
-7. **A guided repair.** For a problem with no single known cause (a workspace that won't open, an engine that won't start), should there be a repair sequence that asks "does it work now?" after each step, as Repair IDE does? This would be a feature plan's choice; this comparison only names it.
-8. **Spread across occurrences.** Should a finding's page show how its occurrences spread over a few fields of the environment record (driver, ComfyUI version, the suite's build)? Plan 6a's comparison of a kind's failed jobs with its successful ones (QA-123) may answer this; the question is whether that is enough.
-
-Proposed rows, for the gaps you say yes to (the target is a proposal for you to change):
-
-| Id | Verdict | Target | Note |
+| # | Question | Answer (2026-12-21) | Where it is |
 |---|---|---|---|
-| (when added) | proposed | the next Diagnostics change, or 6a | **The finding id on the page:** the finding's page shows `F-<id>` with a copy button, for `Fixes:` trailers (QA-114). |
-| (when added) | proposed | 6a | **A Diagnostics notification opens its finding:** the toast's launch opens Diagnostics at the finding, as a job's toast opens its job (QA-115). |
-| (when added) | proposed | the next Diagnostics change, or 6a | **A bundle from the finding:** an export button on the finding's page passes `finding`, so the bundle holds its occurrences and the incident's logs (QA-120). |
-| (when added) | proposed | before 6a, or 6a | **Windows' record of the suite's crashes:** a diagnostics check reads the crashes and hangs Windows recorded for the suite's programs, on this PC only, and opens a finding for each (ARCH-120 brings the dumps). |
-| (when added) | proposed | 6a | **Snooze until it happens again:** a snooze that ends after N more occurrences as well as at a time (QA-113). |
-| (when added) | proposed | 6a | **Undo of a claim or a dismissal:** "Mark as fixed" and "Dismiss" can be undone from the finding's page (QA-114). |
-| (when added) | proposed | a feature plan, by its writer | **Guided repair:** a sequence of safe fixes for a problem with no single cause, asking after each whether it works now (QA-112). |
-| (when added) | proposed | 6a, with the comparison of failed and successful jobs | **Spread across occurrences:** a finding's page shows how its occurrences spread over a few environment-record fields (QA-110). |
+| 1 | **Show the finding id.** Should the finding's page show its `F-<id>`, with a way to copy it, so a commit can name it in `Fixes: F-<id>`? | Yes. | Done in plan DF: the last line of the finding's page. |
+| 2 | **A notification that opens the finding.** Should clicking a Diagnostics notification open Diagnostics at that finding, as a job's notification opens its job? | Yes. When notifications appear doesn't change (QA-115). | Done in plan DF (APP-020). |
+| 3 | **A bundle from the finding on the page.** Should the finding's page make a bundle for that finding, with its occurrences and the logs of its time (QA-120's "incident's time")? | Already done: plan DF built it the same day. | The finding's page: "Make a bundle for this finding". |
+| 4 | **The suite's own crashes before plan 6a.** Until plan 6a brings crash dumps, should a diagnostics check read the crashes and hangs Windows has already recorded for the suite's own programs on this PC (a local read, nothing sent) and open a finding for each? | Looked at again with plan 6a. | Plan 6a's notes, beside ARCH-120. |
+| 5 | **Snooze until it happens again.** Should snooze also offer "until it happens again N times", as Sentry's archive does? | No: a snooze ends at a time (QA-113 stays as it is). | Nothing to do. |
+| 6 | **Undo of "Mark as fixed" and "Dismiss".** Should the finding's page offer an undo for these two, as it does for fixes? | Yes, later. | Backlog row N61. |
+| 7 | **A guided repair.** For a problem with no single known cause (a workspace that won't open, an engine that won't start), should there be a repair sequence that asks "does it work now?" after each step, as Repair IDE does? | Later, by a feature plan. | Backlog row N62. |
+| 8 | **Spread across occurrences.** Should a finding's page show how its occurrences spread over a few fields of the environment record (driver, ComfyUI version, the suite's build), or is plan 6a's comparison of a kind's failed jobs with its successful ones (QA-123) enough? | Looked at again with plan 6a. | Plan 6a's notes, beside QA-123. |
 
 ## Sources
 
