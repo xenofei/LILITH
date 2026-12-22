@@ -3,8 +3,15 @@
 //! what runs learned about it and whether its drive is here now, and the run that is out.
 //!
 //! **`state`**, the first that applies: `running` while a run is out; `failed` when the newest
-//! run of any destination ended `failed`; `none` when no destination holds a backup yet (or
-//! there is none); `warning` when a line of [`warning`] applies; else `ok`.
+//! run of any destination ended `failed`; `none` when no destination holds a backup of the
+//! workspace asked about yet (or there is none); `warning` when a line of [`warning`] applies;
+//! else `ok`.
+//!
+//! **Whose backup** (Appendix L "The status line"): "Backed up <when>" and "Not backed up for
+//! <n> days" are of the newest backup of the workspace asked about, on any destination
+//! ([`Known::workspace_ok`]), so a workspace never backed up reads `none` while another is
+//! backed up. Each destination's own `last_ok`, and the drive-level lines (a failed check, a
+//! drive not seen), stay whatever workspace its runs backed up.
 //!
 //! **A failed check** is read from what runs learned ([`Learned::check_failed`] and its
 //! message), not only from the newest run's `failed_step`: a later run whose second pass, or
@@ -125,6 +132,9 @@ pub struct Known {
     pub seen: bool,
     /// [`DestinationStatus::checking`].
     pub checking: bool,
+    /// When the newest backup of the workspace asked about to it was saved; with no workspace
+    /// (a session that has none), its newest backup of any.
+    pub workspace_ok: Option<i64>,
 }
 
 /// `<when>` (Appendix L "Words"): `secs` ago, in whole units rounded down.
@@ -146,7 +156,7 @@ pub fn when(secs: i64) -> String {
 /// The status answer for `known` (in `suite.toml`'s order) at `now` (Unix seconds), with the
 /// run `running` that is out, if one is; `paths`: the caller may see paths (module docs).
 pub fn status(known: &[Known], running: Option<&Running>, now: i64, paths: bool) -> Status {
-    let newest_ok = known.iter().filter_map(|k| k.learned.last_ok).max();
+    let newest_ok = known.iter().filter_map(|k| k.workspace_ok).max();
     let (state, line) = if let Some(r) = running {
         let line = match r.percent {
             Some(n) => format!("Backing up… {n}%"),
@@ -325,6 +335,7 @@ mod tests {
             learned: Learned::default(),
             seen: true,
             checking: false,
+            workspace_ok: None,
         }
     }
 
@@ -341,10 +352,12 @@ mod tests {
         }
     }
 
-    /// A destination backed up `ago` seconds before [`NOW`], seen now, its run `ok`.
+    /// A destination backed up `ago` seconds before [`NOW`], the workspace asked about with it,
+    /// seen now, its run `ok`.
     fn backed_up(id: &str, label: &str, ago: i64) -> Known {
         let mut k = known(id, label);
         k.learned.last_ok = Some(NOW - ago);
+        k.workspace_ok = Some(NOW - ago);
         k.learned.last_seen = Some(NOW - ago);
         k.learned.last_run = Some(run(RunOutcome::Ok));
         k
@@ -389,6 +402,37 @@ mod tests {
         assert_eq!(
             line(&[older, newer]),
             (State::Ok, "Backed up 2 hours ago".to_string())
+        );
+    }
+
+    /// The line is the workspace's: a drive backed up just now, but of another workspace,
+    /// leaves this one `none`; this one's older backup on the other drive is its age, and so is
+    /// its 7-day warning. The drive's own last backup stays in its entry.
+    #[test] // spec: APP-134, OPS-084
+    fn the_line_is_of_the_workspace_asked_about() {
+        let mut other = backed_up("dst_aaaaaaaa", "Blue", 60);
+        other.workspace_ok = None;
+        let s = status(std::slice::from_ref(&other), None, NOW, false);
+        assert_eq!(
+            (s.state, s.line.as_str()),
+            (
+                State::None,
+                "No backups yet: your work exists only on this disk"
+            )
+        );
+        assert_eq!(
+            s.destinations[0].last_ok.as_deref(),
+            Some(lil_schema::time::rfc3339(NOW - 60).as_str())
+        );
+        let ours = backed_up("dst_bbbbbbbb", "Red", 3 * DAY);
+        assert_eq!(
+            line(&[other.clone(), ours]),
+            (State::Ok, "Backed up 3 days ago".to_string())
+        );
+        let old = backed_up("dst_bbbbbbbb", "Red", 8 * DAY);
+        assert_eq!(
+            line(&[other, old]),
+            (State::Warning, "Not backed up for 8 days".to_string())
         );
     }
 

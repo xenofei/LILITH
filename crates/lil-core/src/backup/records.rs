@@ -473,19 +473,22 @@ pub async fn set_seen(db: &StateDb, id: &str, utc: i64) -> Result<(), StateError
     .await
 }
 
-/// Records `run` as the newest run of `id`, and with `saved_at` when its backup was saved
-/// (`last_ok`), in one transaction.
+/// Records `run`, of the workspace `workspace`, as the newest run of `id`, and with `saved_at`
+/// when its backup was saved (`last_ok`, and that workspace's newest backup to `id`), in one
+/// transaction.
 ///
 /// # Errors
 /// The database's errors.
 pub async fn set_run(
     db: &StateDb,
     id: &str,
+    workspace: &str,
     run: &LastRun,
     saved_at: Option<i64>,
 ) -> Result<(), StateError> {
     let json = serde_json::to_string(run).expect("a run record serialises");
     let id = id.to_string();
+    let workspace = workspace.to_string();
     db.call(move |conn| {
         let tx = conn.transaction().map_err(|e| sql(&e))?;
         tx.execute(
@@ -500,7 +503,38 @@ pub async fn set_run(
             params![id, json, saved_at],
         )
         .map_err(|e| sql(&e))?;
+        if let Some(at) = saved_at {
+            tx.execute(
+                "INSERT INTO backup_workspaces (id, workspace, last_ok_utc) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id, workspace) DO UPDATE
+                 SET last_ok_utc = MAX(last_ok_utc, excluded.last_ok_utc)",
+                params![id, workspace, at],
+            )
+            .map_err(|e| sql(&e))?;
+        }
         tx.commit().map_err(|e| sql(&e))
+    })
+    .await
+}
+
+/// When the newest backup of the workspace `workspace` to `id` was saved; `None` before any.
+///
+/// # Errors
+/// The database's errors.
+pub async fn workspace_ok(
+    db: &StateDb,
+    id: &str,
+    workspace: &str,
+) -> Result<Option<i64>, StateError> {
+    let (id, workspace) = (id.to_string(), workspace.to_string());
+    db.call(move |conn| {
+        conn.query_row(
+            "SELECT last_ok_utc FROM backup_workspaces WHERE id = ?1 AND workspace = ?2",
+            params![id, workspace],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| sql(&e))
     })
     .await
 }
@@ -920,13 +954,17 @@ mod tests {
             partial_count: 0,
             files_unread: Vec::new(),
         };
-        set_run(db, id, &run, Some(20)).await.unwrap();
+        set_run(db, id, "0123456789abcdef", &run, Some(20))
+            .await
+            .unwrap();
         let failed = LastRun {
             outcome: RunOutcome::Failed,
             code: Some("backup.tool".into()),
             ..run.clone()
         };
-        set_run(db, id, &failed, None).await.unwrap();
+        set_run(db, id, "0123456789abcdef", &failed, None)
+            .await
+            .unwrap();
         set_size(db, id, 4096).await.unwrap();
         set_check_passed(db, id, 30, 3).await.unwrap();
         set_check_failed(db, id, "Some backup data on Blue is damaged.")
@@ -945,6 +983,30 @@ mod tests {
                 check_round: 3,
                 check_message: Some("Some backup data on Blue is damaged.".into()),
             }
+        );
+        // Each workspace's newest backup to it, another workspace's its own; an older save
+        // never moves it back.
+        set_run(db, id, "fedcba9876543210", &run, Some(15))
+            .await
+            .unwrap();
+        assert_eq!(
+            workspace_ok(db, id, "0123456789abcdef").await.unwrap(),
+            Some(20)
+        );
+        assert_eq!(
+            workspace_ok(db, id, "fedcba9876543210").await.unwrap(),
+            Some(15)
+        );
+        set_run(db, id, "fedcba9876543210", &run, Some(12))
+            .await
+            .unwrap();
+        assert_eq!(
+            workspace_ok(db, id, "fedcba9876543210").await.unwrap(),
+            Some(15)
+        );
+        assert_eq!(
+            workspace_ok(db, id, "aaaaaaaaaaaaaaaa").await.unwrap(),
+            None
         );
         // A check that passes clears the failure and its message.
         set_check_passed(db, id, 40, 4).await.unwrap();

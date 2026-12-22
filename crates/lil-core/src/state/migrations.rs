@@ -458,6 +458,17 @@ const INTEGRITY_DATABASES: &str = "CREATE TABLE integrity_databases (
     PRIMARY KEY (scope, path)
 );";
 
+/// Suite migration 21: when each workspace's newest backup to each backup destination was
+/// saved (plan 6c; Appendix L "The status line"), Unix seconds: one row per destination id and
+/// workspace id, made by the first run of that workspace to that destination that saves a
+/// backup. A workspace's status line reads the newest of its rows.
+const BACKUP_WORKSPACES: &str = "CREATE TABLE backup_workspaces (
+    id TEXT NOT NULL,
+    workspace TEXT NOT NULL,
+    last_ok_utc INTEGER NOT NULL,
+    PRIMARY KEY (id, workspace)
+);";
+
 /// The suite `state.db` (`Env::local_dir()\state.db`).
 pub const SUITE_MIGRATIONS: &[&str] = &[
     IDEMPOTENCY_V1,
@@ -480,6 +491,7 @@ pub const SUITE_MIGRATIONS: &[&str] = &[
     INTEGRITY,
     INTEGRITY_PARTIAL,
     INTEGRITY_DATABASES,
+    BACKUP_WORKSPACES,
 ];
 
 /// A workspace's `state.db` (`Env::workspace_local_dir(ws)\state.db`).
@@ -569,7 +581,11 @@ mod tests {
             columns("generated_pending"),
             ["key", "path", "old_sha256", "new_sha256", "started_utc"]
         );
-        assert_eq!(SUITE_MIGRATIONS.len(), 20);
+        assert_eq!(SUITE_MIGRATIONS.len(), 21);
+        assert_eq!(
+            SUITE_MIGRATIONS[20], BACKUP_WORKSPACES,
+            "appended, never inserted"
+        );
         assert_eq!(
             SUITE_MIGRATIONS[19], INTEGRITY_DATABASES,
             "appended, never inserted"

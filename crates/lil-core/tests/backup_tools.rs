@@ -1193,6 +1193,66 @@ fn a_run_is_a_job_and_the_status_follows_it() {
     fx.stop();
 }
 
+/// The status line, and the doctor's last backup, are the session's workspace's: once w is
+/// backed up, w2, never backed up, reads the no-backup words and its doctor "none yet", though
+/// the drive's own last backup is w's; a session with no workspace reads the newest backup of
+/// any. Once w2 is backed up 3 hours later, w reads its own age, "3 hours ago", while the
+/// drive's own last backup is w2's. (A core serves the default workspace only, so each part
+/// runs while its workspace is the default.)
+#[test] // spec: APP-134, OPS-084, OPS-103
+fn the_status_line_is_of_the_sessions_workspace() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    add_drive(&mut app);
+    assert_eq!(run_backup(&mut app)["status"], "succeeded");
+    let age = |lines: Vec<(String, String, String)>| lines.into_iter().last().unwrap();
+    assert_eq!(
+        age(backup_lines(&fx)),
+        line("backup.age", "ok", "last backup: just now")
+    );
+    let ours = status(&mut app)["destinations"][0]["last_ok"].clone();
+    assert!(ours.is_string(), "{ours}");
+
+    let other = fx.env.make_workspace("w2");
+    fx.env.register_workspace(&other, true);
+    let mut app2 = fx.app_in(&other);
+    let s2 = status(&mut app2);
+    assert_eq!(
+        (&s2["state"], &s2["line"]),
+        (
+            &json!("none"),
+            &json!("No backups yet: your work exists only on this disk")
+        ),
+        "{s2}"
+    );
+    assert_eq!(
+        s2["destinations"][0]["last_ok"], ours,
+        "the drive's own: {s2}"
+    );
+    assert_eq!(
+        age(backup_lines_in(&fx, &other)),
+        line("backup.age", "warning", "last backup: none yet")
+    );
+    let mut suite = fx.app_at(None);
+    assert_eq!(status(&mut suite)["line"], "Backed up just now");
+
+    fx.clock.advance(Duration::from_secs(3 * 3_600));
+    assert_eq!(run_backup(&mut app2)["status"], "succeeded");
+    assert_eq!(status(&mut app2)["line"], "Backed up just now");
+
+    fx.env.register_workspace(&fx.ws, true);
+    let s = status(&mut app);
+    assert_eq!(
+        (&s["state"], &s["line"]),
+        (&json!("ok"), &json!("Backed up 3 hours ago")),
+        "{s}"
+    );
+    assert_ne!(s["destinations"][0]["last_ok"], ours, "w2's is newer: {s}");
+    assert_eq!(status(&mut suite)["line"], "Backed up just now");
+    drop((app, app2, suite));
+    fx.stop();
+}
+
 /// `backup_changed` names the destination each change is about, by id, the phase a run is in
 /// for it and the run's job: a run of two destinations starts on the first's staging, moves to
 /// the second's, and ends about neither. An add names no job. No payload holds a label or a
@@ -6791,6 +6851,7 @@ fn every_warning_status_line_is_appendix_ls() {
         },
         seen: true,
         checking: false,
+        workspace_ok: Some(NOW - ago),
     };
     let message = "Some backup data on Blue is damaged.";
     let mut check = known("Blue", DAY);
@@ -8266,7 +8327,12 @@ fn reconnect_methods_refuse_an_mcp_session() {
 /// `workspace.doctor`'s backup lines, `(id, state, detail)`; no detail names anything internal
 /// (OPS-103).
 fn backup_lines(fx: &Fx) -> Vec<(String, String, String)> {
-    let mut cli = fx.cli();
+    backup_lines_in(fx, &fx.ws)
+}
+
+/// [`backup_lines`] of the workspace `ws`'s doctor.
+fn backup_lines_in(fx: &Fx, ws: &Path) -> Vec<(String, String, String)> {
+    let mut cli = fx.cli_in(ws);
     let out = cli.tool_ok("workspace.doctor", json!({"fix": false}), Some(&next_key()));
     out["checks"]
         .as_array()

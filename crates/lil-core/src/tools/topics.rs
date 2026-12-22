@@ -148,7 +148,9 @@ pub fn register_snapshots(events: &crate::events::EventBus, hub: &Arc<WorkspaceH
 }
 
 /// The `backups` topic's snapshot (Appendix L): the `backup.status` answer as an agent gets it,
-/// with no path. It holds the backups weakly, as the providers above hold the hub.
+/// with no path, and as a session with no workspace reads it (the newest backup of any
+/// workspace): a topic's snapshot is the same for every subscriber. It holds the backups
+/// weakly, as the providers above hold the hub.
 pub struct BackupSnapshots(Weak<Backups>);
 
 impl SnapshotProvider for BackupSnapshots {
@@ -161,7 +163,7 @@ impl SnapshotProvider for BackupSnapshots {
                     "",
                 ));
             };
-            match backups.status(false, "").await {
+            match backups.status(None, false, "").await {
                 Ok(s) => serde_json::to_value(s).expect("a status serialises"),
                 Err(e) => error_value(&e),
             }

@@ -1193,9 +1193,14 @@ impl Backups {
         blocking(move || volumes()).await
     }
 
-    /// Each destination with what runs learned and whether its drive is here now; a drive found
-    /// here is recorded as seen.
-    async fn known(&self, trace_id: &str) -> Result<Vec<Known>, ErrorBody> {
+    /// Each destination with what runs learned, the newest backup of `workspace` to it (with
+    /// none, of any workspace), and whether its drive is here now; a drive found here is
+    /// recorded as seen.
+    async fn known(
+        &self,
+        workspace: Option<&str>,
+        trace_id: &str,
+    ) -> Result<Vec<Known>, ErrorBody> {
         let records = self.shown(trace_id)?;
         let volumes = self.volumes().await;
         let db = self.states.suite();
@@ -1209,24 +1214,39 @@ impl Backups {
             let learned = records::learned(db, &record.id)
                 .await
                 .map_err(|e| state_error(&e, trace_id))?;
+            let workspace_ok = match workspace {
+                Some(ws) => records::workspace_ok(db, &record.id, ws)
+                    .await
+                    .map_err(|e| state_error(&e, trace_id))?,
+                None => learned.last_ok,
+            };
             known.push(Known {
                 record,
                 learned,
                 seen,
                 checking,
+                workspace_ok,
             });
         }
         Ok(known)
     }
 
-    /// The status, with paths for a caller that may see them.
-    pub(crate) async fn status(&self, paths: bool, trace_id: &str) -> Result<Status, ErrorBody> {
-        let known = self.known(trace_id).await?;
+    /// The status of `workspace`'s backups (with none, of any workspace's: module docs of
+    /// [`status`]), with paths for a caller that may see them.
+    pub(crate) async fn status(
+        &self,
+        workspace: Option<&str>,
+        paths: bool,
+        trace_id: &str,
+    ) -> Result<Status, ErrorBody> {
+        let known = self.known(workspace, trace_id).await?;
         let running = self.slot().as_ref().map(|s| s.running.clone());
         Ok(status::status(&known, running.as_ref(), self.now(), paths))
     }
 
-    /// `backup_changed` on `backups`, with the status as an agent gets it: about `destination`
+    /// `backup_changed` on `backups`, with the status as an agent with no workspace gets it
+    /// (every subscriber gets the one event, whatever its workspace; an app reads its own
+    /// workspace's line with `backup.status` on each): about `destination`
     /// (an id, never a label or path), in `phase` when a run reports one for it, of the run of
     /// `job`.
     /// Sent before this returns, after every change queued before it.
@@ -1339,7 +1359,7 @@ impl Backups {
         job: Option<&str>,
         running: Option<&Running>,
     ) {
-        match self.known("").await {
+        match self.known(None, "").await {
             Ok(known) => {
                 let s = status::status(&known, running, self.now(), false);
                 self.events.publish(
@@ -3656,10 +3676,14 @@ impl Backups {
 
     /// `lil doctor`'s backup checks (Appendix L "`lil doctor`'s backup checks"), as
     /// `(id, state, detail)`: `backup.restic`, then `backup.destinations` when there is no
-    /// destination, one `backup.drive.<destination id>` per destination, and `backup.age`. A
-    /// drive's repository is opened with `snapshots` (its operation open, a stale lock unlocked
-    /// once), except while a run or restore is out. No path is in any detail.
-    pub(crate) async fn doctor_checks(&self) -> Vec<(String, &'static str, String)> {
+    /// destination, one `backup.drive.<destination id>` per destination, and `backup.age`, the
+    /// newest backup of `workspace` (the doctor's) on any of them. A drive's repository is
+    /// opened with `snapshots` (its operation open, a stale lock unlocked once), except while a
+    /// run or restore is out. No path is in any detail.
+    pub(crate) async fn doctor_checks(
+        &self,
+        workspace: &str,
+    ) -> Vec<(String, &'static str, String)> {
         let mut checks = Vec::new();
         let (exe, pin) = (self.setup.restic_exe.clone(), self.setup.restic_pin.clone());
         let version = pin.version.clone();
@@ -3731,7 +3755,13 @@ impl Backups {
                     continue;
                 }
             };
-            newest_ok = newest_ok.max(learned.last_ok);
+            match records::workspace_ok(db, &record.id, workspace).await {
+                Ok(at) => newest_ok = newest_ok.max(at),
+                Err(e) => {
+                    tracing::warn!(destination = %record.id, error = %e, "this workspace's backups to the drive can't be read");
+                    unread = true;
+                }
+            }
             let (state, detail) = if checking {
                 (
                     "warning",
@@ -5230,8 +5260,9 @@ pub fn register_backup_tools(reg: &mut Registry, backups: &Arc<Backups>) {
         move |ctx, _args: NoArgs| {
             let b = b.clone();
             Box::pin(async move {
+                let workspace = ctx.session.workspace.as_ref().map(|w| w.id.as_str());
                 let s = b
-                    .status(is_owner(&ctx.session.caller), &ctx.trace_id)
+                    .status(workspace, is_owner(&ctx.session.caller), &ctx.trace_id)
                     .await?;
                 let summary = s.line.clone();
                 Ok((s, summary))
