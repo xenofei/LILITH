@@ -9,17 +9,20 @@
   2. A test channel under a new temporary root (LIL_CHANNEL=test-diagcheck, LIL_TEST_ROOT): the
      deployed lil-image starts on it, with its own test-channel core, and is driven through UI
      Automation. Its dock tab (else Ctrl+6) opens Diagnostics, and then:
-       (a) "Export diagnostics bundle" opens the save dialog: the ComboBox window under
+       (a) "Export diagnostics bundle" opens the bundle's preview (QA-121), "Save…" its save
+           step, and "Choose a file…" the save dialog ("Save the diagnostics bundle"): the
+           ComboBox window under
            FileTypeControlHost (UI Automation shows that host with nothing under it on this Windows
            build) shows *.zip; if no text can be read there, the filter counts as NOT CHECKED,
            neither a pass nor a failure, and tst_diagnostics is what checks it. The file name box
            (id 1001 under FileNameControlHost; the address bar has another 1001) reads empty, which
            counts only once a probe typed into it reads back the same way, and a box that can't be
            found or read fails, with its shape (no names or values) in the output and in -DiagDir.
-           Cancel makes no bundle, checked on disk in the core's folder and in the folder the file
-           would go to;
-       (b) a save to <temp>\out\bundle.zip: the file is a valid ZIP with the bundle's entries, and
-           nothing is left beside it;
+           Cancel makes no bundle, checked on disk in the core's folder (its files: the preview is a
+           folder there) and in the folder the file would go to;
+       (b) a save to <temp>\out\bundle.zip: "Choose a file…" again, then the save step's "Save":
+           the file is a valid ZIP with the bundle's entries, nothing is left beside it, and the
+           core wrote no bundle into its own folder (it writes the zip where you pick);
        (c) "Show in Explorer": an Explorer window opens on that temporary folder with the file
            selected, found through the shell's window list by its folder alone, and only that
            window is closed. If it can't be told apart safely, nothing is closed and the run says
@@ -560,10 +563,23 @@ function Save-UiaTree([string]$path) {
     Set-Content -LiteralPath $path -Value $lines -Encoding utf8
 }
 
-$dialogTitle = 'Export the diagnostics bundle'
+$dialogTitle = 'Save the diagnostics bundle'
+# An enabled element of the app named `name`, waited for up to `sec` seconds.
+function Wait-Enabled([string]$name, [int]$sec, [string]$what) {
+    return Wait-For { $b = Find-Named $script:main $name; if ($b -and $b.Current.IsEnabled) { $b } } $sec $what
+}
+# The save dialog (QA-121): from the panel, "Export diagnostics bundle" opens the preview and its
+# "Save…" the save step; in the save step already (after a cancel), "Choose a file…" alone.
 function Open-SaveDialog {
-    $btn = Wait-For { $b = Find-Named $script:main 'Export diagnostics bundle'; if ($b -and $b.Current.IsEnabled) { $b } } 30 'an enabled export button'
-    Invoke-Element $btn 'the export button'
+    $choose = Find-Named $script:main 'Choose a file…'
+    if (-not ($choose -and $choose.Current.IsEnabled)) {
+        $btn = Wait-Enabled 'Export diagnostics bundle' 30 'an enabled export button'
+        Invoke-Element $btn 'the export button'
+        $save = Wait-Enabled 'Save…' 30 'the preview''s "Save…"'
+        Invoke-Element $save 'the preview''s "Save…"'
+        $choose = Wait-Enabled 'Choose a file…' 15 'the save step''s "Choose a file…"'
+    }
+    Invoke-Element $choose 'the save step''s "Choose a file…"'
     return Wait-For { Find-Window $script:app.Id $dialogTitle } 20 'the save dialog'
 }
 # SendKeys' own characters, escaped.
@@ -744,7 +760,7 @@ try {
 
     # (a) The dialog, then Cancel.
     $dlg = Open-SaveDialog
-    Pass '(a) "Export diagnostics bundle" opened a window with the dialog''s title'
+    Pass '(a) "Export diagnostics bundle", "Save…" and "Choose a file…" opened a window with the dialog''s title'
     # The filter: only the app's own text can be there, and it is printed only when it is that.
     $filter = Read-FileTypeBox $dlg
     if ($filter -eq '') {
@@ -797,12 +813,16 @@ try {
         [void](Wait-For $closed 10 'the dialog to close')
     }
     Start-Sleep -Seconds 2
-    Check ((Get-Listing $coreBundles).Count -eq 0) "(a) cancelled: no file in the core's bundle folder 2 s later"
+    Check ((Get-Listing $coreBundles).Count -eq 0) "(a) cancelled: no file in the core's bundle folder 2 s later (the preview is a folder)"
     Check ((Get-Listing $outDir).Count -eq 0) '(a) cancelled: no file in the folder the file would go to 2 s later'
 
     # (b) Save.
     $dlg = Open-SaveDialog
     Save-As $dlg $file
+    # The dialog only picks the file: the save step's "Save" writes it, once the core has said
+    # whether that folder is synced.
+    $write = Wait-Enabled 'Save' 30 'the save step''s "Save"'
+    Invoke-Element $write 'the save step''s "Save"'
     [void](Wait-For { if (Test-Path -LiteralPath $file) { $true } } 30 'bundle.zip')
     [void](Wait-For { Find-NameStarting 'Saved the diagnostics bundle as ' } 15 'the saved banner')
     Pass '(b) a banner starting "Saved the diagnostics bundle as" shows'
@@ -810,7 +830,7 @@ try {
     Check ($r.Count -eq 0) "(b) the file is a valid ZIP with the bundle's entries ($($r -join '; '))"
     $left = @(Get-Listing $outDir | Where-Object { $_ -ne 'bundle.zip' })
     Check ($left.Count -eq 0) "(b) nothing left beside it ($($left -join ', '))"
-    Check ((Get-Listing $coreBundles).Count -eq 1) "(b) one file in the core's bundle folder"
+    Check ((Get-Listing $coreBundles).Count -eq 0) "(b) no bundle in the core's own folder: the core wrote it where you picked"
 
     # (c) Show in Explorer.
     $show = Wait-For { Find-Named $script:main 'Show in Explorer' } 10 'Show in Explorer'

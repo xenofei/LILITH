@@ -1,8 +1,9 @@
 // The Diagnostics and Backups panels (ARCH-121, ARCH-126, ARCH-127, APP-133, APP-134, APP-136,
 // CORE-164, QA-083, ARCH-116, APP-038) on FakeCore's scripted answers: versions, engines and their
 // launch profile, the queue, errors by code, the event log, the model inventory, the thumbnail
-// cache's size and "Clear", the notification path, the status lines, the bundle's export (into
-// this process's temporary folder only, with a fake shim: no window of Explorer's opens), floating
+// cache's size and "Clear", the notification path, the status lines, the bundle's preview and
+// export (into this process's temporary folder only, with a fake shim: no window of Explorer's
+// opens), floating
 // and re-docking, and the accessibility walk.
 import QtQuick
 import QtQuick.Dialogs
@@ -760,41 +761,253 @@ TestCase {
         compare(alone.log.view.count, 1)
     }
 
-    // --- The bundle -----------------------------------------------------------------------------
+    // --- The bundle and its preview (QA-121) ------------------------------------------------------
 
-    function bundleOf(dir) {
-        // As the core names one.
-        const source = dir + "/lilith-diagnostics-20261030T100000Z.zip"
-        verify(TestFiles.write(source, "the bundle's bytes"))
-        return {path: source, bytes: 18, files: ["manifest.json", "versions.json"], redactions: 12345}
+    // A preview as the core writes one, under `dir`: its files, a hidden full copy of
+    // engines.json, and the answer's `files` with their marks (UTF-8 bytes).
+    function previewOf(dir, over) {
+        const files = dir + "/bp_0123456789abcdef/files"
+        const full = dir + "/bp_0123456789abcdef/full"
+        verify(TestFiles.mkpath(files + "/logs") && TestFiles.mkpath(full))
+        const health = "{\n  \"dropped\": 0\n}\n"
+        const engines = "{\n  \"root\": \"<path>\",\n  \"node\": \"custom node 1\"\n}\n"
+        const log = "started\nopened %USERPROFILE% for Sample Title\n"
+        verify(TestFiles.write(files + "/health.json", health))
+        verify(TestFiles.write(files + "/engines.json", engines))
+        verify(TestFiles.write(full + "/engines.json", "{\n  \"root\": \"<path>\",\n  \"node\": \"sample-nodes\"\n}\n"))
+        verify(TestFiles.write(files + "/logs/lil-core.2027-01-15.log", log))
+        return Object.assign({
+            preview: "bp_0123456789abcdef", dir: files, form: "shareable",
+            files: [
+                {name: "health.json", bytes: health.length, redactions: {}, marks: []},
+                {name: "engines.json", bytes: engines.length, redactions: {path: 1, custom_node: 1},
+                 marks: [{kind: "path", start: 13, len: 6}, {kind: "custom_node", start: 33, len: 13}]},
+                {name: "logs/lil-core.2027-01-15.log", bytes: log.length, redactions: {profile: 1},
+                 marks: [{kind: "profile", start: 15, len: 13}]}
+            ]
+        }, over || {})
     }
 
-    function test_export_calls_diagnostics_bundle_and_shows_the_path() { // spec: ARCH-121, ARCH-122, APP-134
+    // The panel with its preview open on `preview`.
+    function previewed(core, panel, preview) {
+        panel.exportButton.click()
+        const call = answer(core, isTool("diagnostics.bundle"), ok(preview))
+        compare(call.args, {preview: true}, "a preview, no job, and no path named by the panel")
+        tryVerify(() => panel.bundlePreview.visible && panel.bundlePreview.lineView.count > 0, 5000)
+        return panel.bundlePreview
+    }
+
+    function visibleLine(item, name) {
+        for (const c of findAll(item, name))
+            if (c.visible)
+                return c
+        return null
+    }
+
+    // Every item under `item` named `name`, each once.
+    function findAll(item, name) {
+        const out = []
+        const walkItem = i => {
+            if (!i || out.indexOf(i) >= 0 && i.objectName === name)
+                return
+            if (i.objectName === name)
+                out.push(i)
+            for (const c of (i.children || []))
+                walkItem(c)
+            if (i.contentItem && i.contentItem !== i && (i.children || []).indexOf(i.contentItem) < 0)
+                walkItem(i.contentItem)
+        }
+        walkItem(item)
+        return out
+    }
+
+    function test_export_opens_the_preview_and_saves_where_you_pick() { // spec: ARCH-121, ARCH-122, APP-134, QA-121
         const core = makeCore()
         const shim = makeShim()
         const panel = makePanel(core, {shim: shim})
         load(core)
-        const dir = TestFiles.newDir("bundle-saved")
-        const source = bundleOf(dir)
-        verify(panel.exportButton.visible)
+        const dir = TestFiles.newDir("bundle-preview")
         compare(panel.exportButton.text, "Export diagnostics bundle")
         verify(!panel.explorerButton.visible, "nothing to show yet")
-        panel.exportTo("file:///" + dir + "/picked.zip")
+        const preview = previewed(core, panel, previewOf(dir))
         verify(!panel.exportButton.enabled, "one at a time")
-        const call = answer(core, isTool("diagnostics.bundle"), ok(source))
-        compare(call.args, {}, "no job, and no path named by the panel")
-        tryVerify(() => !panel.exporter.busy && panel.exportButton.enabled, 5000)
-        compare(TestFiles.read(dir + "/picked.zip"), "the bundle's bytes")
+        compare(preview.fileList.count, 3, "each file once")
+        verify(shows(preview, "Removed: 1 custom node name, 1 path, 1 user folder."), texts(preview).join(" | "))
+        verify(shows(preview, "Nothing was removed here."))
+        // The second file: its marks in place, and its line the full form holds otherwise.
+        preview.fileList.currentIndex = 1
+        tryVerify(() => preview.lineView.count === 4 && findAll(preview.lineView, "removedMark").length === 2, 5000)
+        const differs = findAll(preview.lineView, "differsMark").filter(m => m.visible)
+        compare(differs.length, 1, "the node's line differs in the full form")
+        verify(shows(preview, "Removed here: 1 custom node name, 1 path."))
+
+        // Save: where it goes, then the warnings, before anything is written.
+        preview.saveButton.click()
+        const asked = answer(core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
+        compare(asked.args, {}, "the diagnostics folder")
+        verify(visibleLine(preview.warnings, "publicIssueLine") !== null)
+        verify(visibleLine(preview.warnings, "checkPreviewLine") !== null)
+        verify(visibleLine(preview.warnings, "syncedLine") === null)
+        verify(!shows(preview, "holds no names") && !shows(preview, "no names"), "no promise names are gone")
+        compare(callsOf(core, "diagnostics.bundle_save"), [], "nothing written yet")
+        const to = dir + "/picked.zip"
+        preview.destination = to
+        preview.askDestination()
+        compare(answer(core, isTool("diagnostics.bundle_destination"), ok({synced: false})).args, {to: to})
+        preview.confirmSaveButton.click()
+        const saved = answer(core, isTool("diagnostics.bundle_save"),
+                             ok({path: to, bytes: 18, files: ["health.json", "engines.json"], redactions: 12345}))
+        compare(saved.args, {preview: "bp_0123456789abcdef", form: "shareable", to: to})
+        compare(answer(core, isTool("diagnostics.bundle_discard"), ok({})).args, {preview: "bp_0123456789abcdef"})
+        tryVerify(() => !preview.visible && panel.banner.visible, 5000)
         compare(panel.banner.kind, "ok")
-        verify(panel.banner.text.indexOf(dir + "/picked.zip") >= 0, panel.banner.text)
+        verify(panel.banner.text.indexOf(to) >= 0, panel.banner.text)
         verify(panel.banner.text.indexOf("12,345") >= 0, panel.banner.text)
         verify(panel.banner.text.indexOf("leaves this PC only when you hand it on") >= 0, panel.banner.text)
-        verify(panel.banner.text.indexOf("It still names your folders, and any file a log or an error mentions (only the start of a path in your user folder is hidden), ComfyUI's folder and node packs, other programs, network adapters and your hardware, so look through it before you share it.") >= 0, panel.banner.text)
-
+        verify(panel.banner.text.indexOf(Words.checkPreviewLine) >= 0, panel.banner.text)
+        verify(panel.exportButton.enabled)
         verify(panel.explorerButton.visible)
-        compare(panel.explorerButton.text, "Show in Explorer")
         panel.explorerButton.click()
-        compare(shim.shown, [dir + "/picked.zip"])
+        compare(shim.shown, [to])
+        // The next export starts at the diagnostics folder, its search box empty.
+        preview.searchField.text = "left from before"
+        const next = previewed(core, panel, previewOf(dir))
+        compare(next.destination, "", "not the file the last bundle went to")
+        compare(next.searchField.text, "")
+        next.discardButton.click()
+        answer(core, isTool("diagnostics.bundle_discard"), ok({}))
+    }
+
+    // PDF-R18: a folder another program syncs is warned of before the zip is written, and "Back"
+    // returns to the preview with nothing written.
+    function test_synced_destination_warns() { // spec: QA-121, PDF-R18
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const dir = TestFiles.newDir("bundle-synced")
+        const preview = previewed(core, panel, previewOf(dir))
+        preview.saveButton.click()
+        answer(core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
+        const to = dir + "/OneDrive/bundle.zip"
+        preview.destination = to
+        preview.askDestination()
+        verify(!preview.confirmSaveButton.enabled, "no save before the answer")
+        compare(answer(core, isTool("diagnostics.bundle_destination"), ok({synced: true})).args, {to: to})
+        tryVerify(() => visibleLine(preview.warnings, "syncedLine") !== null, 5000)
+        verify(shows(preview, Words.syncedLine))
+        preview.backButton.click()
+        verify(preview.visible && preview.fileList.visible, "back to the preview")
+        compare(callsOf(core, "diagnostics.bundle_save"), [], "nothing written")
+        // The diagnostics folder again: no warning once it says so.
+        preview.saveButton.click()
+        answer(core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
+        preview.folderButton.click()
+        answer(core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
+        tryVerify(() => visibleLine(preview.warnings, "syncedLine") === null, 5000)
+    }
+
+    // QA-121: every save of the shareable form shows the public-issue line; the full form, made
+    // as a preview of its own, shows its warning instead, and the old preview is removed.
+    function test_public_issue_warning_on_shareable_save() { // spec: QA-121, PDF-R18
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const dir = TestFiles.newDir("bundle-public")
+        for (let round = 0; round < 2; ++round) {
+            const preview = previewed(core, panel, previewOf(dir))
+            preview.saveButton.click()
+            answer(core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
+            verify(visibleLine(preview.warnings, "publicIssueLine") !== null, "save " + round)
+            compare(String(visibleLine(preview.warnings, "publicIssueLine").text), Words.publicIssueLine)
+            if (round === 1) {
+                preview.backButton.click()
+                preview.discardButton.click()
+                break
+            }
+            preview.fullForm.click()
+            const warning = "This full bundle holds what each job was given. That can include your prompts, adult content and folder paths, so keep it for yourself or share it only with someone you trust."
+            const made = answer(core, isTool("diagnostics.bundle"),
+                                ok(previewOf(dir, {preview: "bp_fedcba9876543210", form: "full", warning: warning})))
+            compare(made.args, {preview: true, form: "full"})
+            compare(answer(core, isTool("diagnostics.bundle_discard"), ok({})).args, {preview: "bp_0123456789abcdef"})
+            answer(core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
+            tryVerify(() => visibleLine(preview.warnings, "fullWarningLine") !== null, 5000)
+            verify(visibleLine(preview.warnings, "publicIssueLine") === null, "the full form isn't for a public issue")
+            verify(shows(preview, warning))
+            verify(!shows(preview, "exactly as it will be saved"), "the lines shown are the shareable form's")
+            verify(preview.fullForm.checked)
+            preview.confirmSaveButton.click()
+            compare(answer(core, isTool("diagnostics.bundle_save"), ok({path: dir + "/f.zip", bytes: 1, files: [], redactions: 0})).args,
+                    {preview: "bp_fedcba9876543210", form: "full"})
+            answer(core, isTool("diagnostics.bundle_discard"), ok({}))
+            tryVerify(() => !preview.visible, 5000)
+        }
+    }
+
+    // QA-121: the search box finds the text in every file of the bundle, ignoring case, in this
+    // process; a hit opens its file at its line.
+    function test_search_finds_text_in_every_file() { // spec: QA-121
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const dir = TestFiles.newDir("bundle-search")
+        const preview = previewed(core, panel, previewOf(dir))
+        const before = core.calls.length
+        preview.searchField.text = "sample title"
+        preview.searchField.accepted()
+        tryVerify(() => preview.hitList.count === 1, 5000)
+        compare(preview.hits[0].file, "logs/lil-core.2027-01-15.log")
+        compare(preview.hits[0].line, 2)
+        verify(shows(preview, "Found in 1 line."))
+        compare(core.calls.length, before, "the search never reaches the core")
+        // Opened from the keyboard, as a click opens it.
+        preview.hitList.forceActiveFocus(Qt.TabFocusReason)
+        preview.hitList.currentIndex = 0
+        keyClick(Qt.Key_Return)
+        tryCompare(preview, "selected", 2)
+        preview.fileList.currentIndex = 0
+        tryCompare(preview, "selected", 0)
+        preview.hitList.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Enter)
+        tryCompare(preview, "selected", 2)
+        // The full form searches the full copies too.
+        preview.preview = Object.assign({}, preview.preview, {form: "full"})
+        preview.search("SAMPLE-NODES")
+        tryVerify(() => preview.hitList.count === 1 && preview.hits[0].file === "engines.json", 5000)
+        preview.search("nowhere in it")
+        tryVerify(() => !preview.searching && preview.hits.length === 0, 5000)
+        verify(shows(preview, "Not found in the bundle's files."))
+    }
+
+    // A switch of form that fails leaves the box, the warnings and the save on the form there is.
+    function test_a_failed_switch_keeps_the_form() { // spec: QA-121
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const preview = previewed(core, panel, previewOf(TestFiles.newDir("bundle-switch")))
+        preview.saveButton.click()
+        answer(core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
+        preview.fullForm.click()
+        answer(core, isTool("diagnostics.bundle"), failed({code: "store.io", message: "The disk is full."}))
+        tryVerify(() => !preview.busy, 5000)
+        compare(preview.form, "shareable")
+        verify(!preview.fullForm.checked, "the box shows the shareable form")
+        verify(visibleLine(preview.warnings, "publicIssueLine") !== null)
+        preview.backButton.click()
+        preview.discardButton.click()
+        answer(core, isTool("diagnostics.bundle_discard"), ok({}))
+    }
+
+    function test_discard_removes_the_preview() { // spec: QA-121
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const preview = previewed(core, panel, previewOf(TestFiles.newDir("bundle-discard")))
+        preview.discardButton.click()
+        compare(answer(core, isTool("diagnostics.bundle_discard"), ok({})).args, {preview: "bp_0123456789abcdef"})
+        verify(!preview.visible)
+        verify(panel.exportButton.enabled)
+        compare(callsOf(core, "diagnostics.bundle_save"), [])
     }
 
     // What diagnostics-check.ps1 can't read from the native dialog on every Windows build. The dialog
@@ -803,35 +1016,19 @@ TestCase {
         const core = makeCore()
         const panel = makePanel(core)
         load(core)
-        panel.exportButton.click()
-        tryVerify(() => panel.saveDialog.item !== null, 5000, "the dialog is made")
-        const dialog = panel.saveDialog.item
+        const preview = previewed(core, panel, previewOf(TestFiles.newDir("bundle-dialog")))
+        preview.saveButton.click()
+        answer(core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
+        preview.chooseButton.click()
+        tryVerify(() => preview.saveDialog.item !== null, 5000, "the dialog is made")
+        const dialog = preview.saveDialog.item
         compare(dialog.nameFilters, ["ZIP files (*.zip)"])
         compare(dialog.defaultSuffix, "zip")
         compare(dialog.fileMode, FileDialog.SaveFile)
         dialog.reject()
         wait(50)
-        compare(callsOf(core, "diagnostics.bundle"), [], "a cancel makes no bundle")
-    }
-
-    function test_a_failed_copy_leaves_the_core_s_bundle_to_show() { // spec: ARCH-121
-        const core = makeCore()
-        const shim = makeShim()
-        const panel = makePanel(core, {shim: shim})
-        load(core)
-        const dir = TestFiles.newDir("bundle-copy")
-        const source = bundleOf(dir)
-        // A folder where the file should go.
-        const taken = dir + "/taken.zip"
-        verify(TestFiles.mkpath(taken))
-        panel.exportTo("file:///" + taken)
-        answer(core, isTool("diagnostics.bundle"), ok(source))
-        tryVerify(() => !panel.exporter.busy && panel.banner.visible, 5000)
-        compare(panel.banner.kind, "danger")
-        verify(panel.banner.text.indexOf("wasn't saved as") >= 0, panel.banner.text)
-        verify(panel.banner.text.indexOf(source.path) >= 0, "where the bundle still is: " + panel.banner.text)
-        panel.explorerButton.click()
-        compare(shim.shown, [source.path])
+        compare(preview.destination, "", "a cancel keeps the diagnostics folder")
+        compare(callsOf(core, "diagnostics.bundle_save"), [], "a cancel saves nothing")
     }
 
     function test_a_failed_bundle_says_why_and_its_fix() { // spec: ARCH-121
@@ -839,9 +1036,8 @@ TestCase {
         const shell = fakeShellComponent.createObject(tc)
         const panel = makePanel(core, {shell: shell})
         load(core)
-        const dir = TestFiles.newDir("bundle-failed")
         // An unknown action is shown by its label and does nothing else.
-        panel.exportTo("file:///" + dir + "/a.zip")
+        panel.exportBundle()
         answer(core, isTool("diagnostics.bundle"), failed({code: "store.io", message: "The disk is <b>full</b>.",
             fix: {ui_action: {id: "free_disk", label: "Free some disk"}, user_hint: "Remove old files."}}))
         tryVerify(() => panel.banner.visible, 5000)
@@ -850,10 +1046,10 @@ TestCase {
             verify(panel.banner.text.indexOf(s) >= 0, panel.banner.text)
         verify(!panel.fixButton.visible, "no button for an action this build doesn't know")
         verify(!panel.explorerButton.visible)
-        compare(TestFiles.list(dir), [], "nothing was written")
+        verify(!panel.bundlePreview.visible, "no preview")
 
         // show_job with its job: "Show the job", which opens Jobs on it through the shell.
-        panel.exportTo("file:///" + dir + "/b.zip")
+        panel.exportBundle()
         answer(core, isTool("diagnostics.bundle"), failed({code: "x.y", message: "No.", data: {job_id: "j_77"},
             fix: {ui_action: {id: "show_job", label: "Show the job"}}}))
         tryVerify(() => panel.fixButton.visible, 5000)
@@ -869,12 +1065,27 @@ TestCase {
         load(core, {"models.report": failed({code: "x.y", message: "No report.", fix: fix})})
         tryVerify(() => shows(panel.models, "No report."), 5000)
         verify(shows(panel.models, "Show the job"), "a card has no button, so its label stays: " + texts(panel.models).join(" | "))
-        const dir = TestFiles.newDir("bundle-fix")
-        panel.exportTo("file:///" + dir + "/a.zip")
+        panel.exportBundle()
         answer(core, isTool("diagnostics.bundle"), failed({code: "x.y", message: "No bundle.", fix: fix}))
         tryVerify(() => panel.banner.visible, 5000)
         verify(!panel.fixButton.visible, "no job to open")
         verify(panel.banner.text.indexOf("Show the job") >= 0, panel.banner.text)
+    }
+
+    function test_a_failed_save_stays_in_the_preview() { // spec: ARCH-121, QA-121
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const preview = previewed(core, panel, previewOf(TestFiles.newDir("bundle-save-failed")))
+        preview.saveButton.click()
+        answer(core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
+        preview.confirmSaveButton.click()
+        answer(core, isTool("diagnostics.bundle_save"), failed({code: "params.invalid", message: "A file is already there."}))
+        tryVerify(() => preview.banner.visible, 5000)
+        compare(preview.banner.kind, "danger")
+        verify(preview.banner.text.indexOf("A file is already there.") >= 0, preview.banner.text)
+        verify(preview.visible, "the preview stays")
+        compare(callsOf(core, "diagnostics.bundle_discard"), [], "and isn't removed")
     }
 
     function test_a_file_explorer_cant_show_is_said() { // spec: ARCH-121
@@ -883,61 +1094,17 @@ TestCase {
         const panel = makePanel(core, {shim: shim})
         load(core)
         const dir = TestFiles.newDir("bundle-moved")
-        const source = bundleOf(dir)
-        panel.exportTo("file:///" + dir + "/picked.zip")
-        answer(core, isTool("diagnostics.bundle"), ok(source))
+        const preview = previewed(core, panel, previewOf(dir))
+        preview.saveButton.click()
+        answer(core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
+        preview.confirmSaveButton.click()
+        answer(core, isTool("diagnostics.bundle_save"), ok({path: dir + "/picked.zip", bytes: 1, files: [], redactions: 0}))
         tryVerify(() => panel.explorerButton.visible, 5000)
         shim.accepts = false
         panel.explorerButton.click()
         compare(panel.banner.kind, "danger")
         verify(panel.banner.text.indexOf("Explorer can't show") >= 0, panel.banner.text)
         verify(panel.banner.text.indexOf(dir + "/picked.zip") >= 0, panel.banner.text)
-    }
-
-    function test_a_bundle_that_cant_be_read_isnt_called_still_there() { // spec: ARCH-121
-        const core = makeCore()
-        const panel = makePanel(core)
-        load(core)
-        const dir = TestFiles.newDir("bundle-gone")
-        panel.exportTo("file:///" + dir + "/picked.zip")
-        answer(core, isTool("diagnostics.bundle"), ok({path: dir + "/gone.zip", bytes: 1, files: [], redactions: 0}))
-        tryVerify(() => !panel.exporter.busy && panel.banner.visible, 5000)
-        compare(panel.banner.kind, "danger")
-        verify(panel.banner.text.indexOf("couldn't be read") >= 0, panel.banner.text)
-        verify(panel.banner.text.indexOf("still at") < 0, panel.banner.text)
-        verify(!panel.explorerButton.visible, "nothing to show")
-        compare(TestFiles.list(dir), [], "nothing was written")
-    }
-
-    function test_a_second_export_says_it_is_under_way() { // spec: ARCH-121
-        const core = makeCore()
-        const panel = makePanel(core)
-        load(core)
-        const dir = TestFiles.newDir("bundle-second")
-        const source = bundleOf(dir)
-        panel.exportTo("file:///" + dir + "/one.zip")
-        answer(core, isTool("diagnostics.bundle"), ok(source))
-        tryVerify(() => panel.explorerButton.visible && panel.banner.visible, 5000)
-        panel.exportTo("file:///" + dir + "/two.zip")
-        verify(!panel.banner.visible, "the old banner goes")
-        compare(panel.exportButton.text, "Exporting…")
-        answer(core, isTool("diagnostics.bundle"), ok(source))
-        tryVerify(() => panel.banner.visible && !panel.exporter.busy, 5000)
-        compare(panel.exportButton.text, "Export diagnostics bundle")
-        verify(panel.banner.text.indexOf("two.zip") >= 0, panel.banner.text)
-    }
-
-    // A whole process, as lil-image is: a copy started through the real shell's panel, then the end of
-    // the event loop with the copy under way. Only the ended process's folder can say what it left.
-    function test_closing_waits_for_an_export_under_way() { // spec: ARCH-121
-        const dir = TestFiles.newDir("bundle-closing")
-        const bytes = 1024 * 1024 * 1024
-        verify(TestFiles.writeSized(dir + "/source.bin", bytes))
-        compare(TestFiles.runQml(Qt.resolvedUrl("export_at_close_child.qml"), dir), 0)
-        const names = TestFiles.list(dir)
-        verify(names.indexOf("kept.zip") >= 0, "the file is there: " + names.join(", "))
-        compare(TestFiles.size(dir + "/kept.zip"), bytes, "whole")
-        verify(!names.some(n => n.indexOf("lil-tmp") >= 0), "no temporary file: " + names.join(", "))
     }
 
     function test_explorer_takes_only_an_existing_zip() { // spec: ARCH-121
@@ -1698,9 +1865,29 @@ TestCase {
         core.emit("things", "event", {n: 1})
         tryVerify(() => panel.models.view.count === 2 && panel.errors.rows.length === 1 && panel.log.view.count >= 1, 5000)
         const dir = TestFiles.newDir("bundle-a11y")
-        const source = bundleOf(dir)
-        panel.exportTo("file:///" + dir + "/picked.zip")
-        answer(core, isTool("diagnostics.bundle"), ok(source))
+        // The preview open, with a hit of its search: its own walk.
+        const preview = previewed(core, panel, previewOf(dir))
+        preview.searchField.text = "sample"
+        preview.searchField.accepted()
+        tryVerify(() => preview.hitList.count === 1, 5000)
+        wait(100)
+        compare(walk.report(preview), [])
+        for (const view of [preview.fileList, preview.lineView, preview.hitList]) {
+            compare(LilShim.accessibleOf(view).role, Accessible.List)
+            verify(view.activeFocusOnTab)
+            const row = view.itemAtIndex(0)
+            verify(row, "a row")
+            compare(LilShim.accessibleOf(row).role, Accessible.ListItem)
+            verify(LilShim.accessibleOf(row).name !== "", "a row's name")
+        }
+        preview.saveButton.click()
+        answer(core, isTool("diagnostics.bundle_destination"), ok({synced: true}))
+        tryVerify(() => preview.confirmSaveButton.enabled, 5000)
+        wait(100)
+        compare(walk.report(preview), [])
+        preview.confirmSaveButton.click()
+        answer(core, isTool("diagnostics.bundle_save"), ok({path: dir + "/picked.zip", bytes: 1, files: [], redactions: 0}))
+        answer(core, isTool("diagnostics.bundle_discard"), ok({}))
         tryVerify(() => panel.explorerButton.visible, 5000)
         wait(100)
         compare(walk.report(panel), [])

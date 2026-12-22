@@ -1403,7 +1403,10 @@ impl Comfy {
         let (on_line, output_done) = self.output_sink();
         let launcher = spawn_engine(&request, &job, on_line).map_err(|e| {
             start_failed(
-                format!("{} could not be started: {e}", request.exe.display()),
+                format!(
+                    "ComfyUI could not be started ({e}): {}",
+                    request.exe.display()
+                ),
                 Vec::new(),
             )
         })?;
@@ -1689,8 +1692,9 @@ fn version_of(stats: &Value) -> Option<String> {
 /// too, and each path, a relative one among them, becomes `<path>` up to the next clear break
 /// (the rule cuts when unsure: a quote or bracket a name may hold is no break); the words
 /// before a rooted path, the text after a `"` that ends a path, and a web address's scheme and
-/// host stay.
-pub(crate) fn without_paths(line: &str, profile: &Profile) -> String {
+/// host stay. Public for the tests that feed an engine's error line through it.
+#[doc(hidden)]
+pub fn without_paths(line: &str, profile: &Profile) -> String {
     lil_platform::path_text::without_paths(line, profile)
 }
 

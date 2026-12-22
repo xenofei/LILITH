@@ -726,6 +726,7 @@ fn telemetry_memory_only_is_a_finding() {
             DiagnosticsSources {
                 telemetry: Some(telemetry),
                 engines: None,
+                probe: None,
             },
             DetectorSources::default(),
         )
@@ -750,7 +751,8 @@ fn telemetry_memory_only_is_a_finding() {
         "{message}"
     );
     assert!(!message.contains(&profile_text), "{message}");
-    assert!(message.contains("%USERPROFILE%"), "{message}");
+    // The store keeps a message with its paths cut (Appendix M "App reports").
+    assert!(message.contains("cannot create <path>: "), "{message}");
     d.store().flush();
     drop(d);
 
@@ -930,7 +932,9 @@ fn lock_older_than_60s_unheld_with_no_git_is_a_finding() {
     }
     let (finding, message, data) = the_finding(&d, codes::GIT_LOCK_STALE.code, &ws_place());
     assert_eq!((finding.state, finding.occurrences), (State::New, 1));
-    assert!(message.contains(r".git\index.lock"), "{message}");
+    // The store cuts the path a message gives last; the lock's name stays in the data, which a
+    // fix reads.
+    assert!(message.ends_with("until it's removed: <path>"), "{message}");
     assert!(
         message.contains("No program has it open and no Git program is running on this PC"),
         "{message}"

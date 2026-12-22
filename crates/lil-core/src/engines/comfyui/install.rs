@@ -307,7 +307,10 @@ impl NodeInstallHandler {
             Err(e) => {
                 usage.abandon(pending).await;
                 return Err(JobFailure::Final(trace(failed(
-                    format!("{} could not be started: {e}", plan.comfy_cli.display()),
+                    format!(
+                        "comfy-cli could not be started ({e}): {}",
+                        plan.comfy_cli.display()
+                    ),
                     &[],
                 ))));
             }

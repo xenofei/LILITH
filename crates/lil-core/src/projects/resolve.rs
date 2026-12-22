@@ -305,8 +305,9 @@ fn needs_repair(why: &str) -> ErrorBody {
     let mut e = ErrorBody::new(
         &MANIFEST_NEEDS_REPAIR,
         format!(
-            "{REDIRECTS_YAML} needs repair: {why}. No ref can be resolved through it until it is \
-             fixed by hand (or taken back from git); project.status lists it."
+            "The redirects file needs repair: no ref can be resolved through it until it is \
+             fixed by hand (or taken back from git); project.status lists it: \
+             {REDIRECTS_YAML}\n{why}"
         ),
         "",
     );

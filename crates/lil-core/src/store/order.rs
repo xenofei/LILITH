@@ -483,13 +483,14 @@ impl Store {
                 &codes::CORE_UPKEEP_FAILED,
                 Op::of("orphans.list_conflicts"),
                 &format!(
-                    "The orphan scan couldn't list {} folder(s), so the conflict copies in them aren't listed: {}",
+                    // Each folder on its own line, its path last (Appendix M "App reports").
+                    "The orphan scan couldn't list {} folder(s), so the conflict copies in them aren't listed:\n{}",
                     unlisted.len(),
                     unlisted
                         .iter()
-                        .map(|(dir, why)| format!("{} ({why})", self.rel_of(dir)))
+                        .map(|(dir, why)| format!("{why}: {}", self.rel_of(dir)))
                         .collect::<Vec<_>>()
-                        .join("; ")
+                        .join("\n")
                 ),
                 json!({"folders": folders.iter().map(WsPath::as_str).collect::<Vec<_>>()}),
             );

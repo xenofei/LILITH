@@ -253,7 +253,7 @@ pub const SHARE_WAIT: std::time::Duration = std::time::Duration::from_millis(50)
 /// `op`, again while it fails with a sharing violation (or a replace Windows couldn't finish for one),
 /// sleeping 10 ms, doubling up to 100 ms, while the sleeps stay within [`SHARE_WAIT`]; then its last
 /// error. With 50 ms that is 10 and 20 ms, so at most 30 ms of sleep. Every `write_replacing` writer
-/// has it: state.json, layout.json and the CSV and bundle exports.
+/// has it: state.json, layout.json and the CSV exports.
 pub(crate) fn retry_shared<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let start = std::time::Instant::now();
     let mut pause = std::time::Duration::from_millis(10);

@@ -1501,7 +1501,7 @@ async fn accept_move_refuses_while_the_old_folder_is_on_disk_whatever_the_index_
     assert_eq!(e.code, "repair.not_needed", "{e:?}");
     assert!(
         e.message
-            .contains(&format!("folder projects/{P}/assets/{CRANE}"))
+            .ends_with(&format!("\nthe folder there: projects/{P}/assets/{CRANE}"))
             && e.message.contains("remove or rename"),
         "{}",
         e.message
@@ -1584,7 +1584,7 @@ async fn accept_move_refuses_when_the_old_assets_folder_cant_be_listed() {
     assert!(wrote.is_none(), "{wrote:?}");
     assert!(
         e.message
-            .contains(&format!("folder projects/{P}/assets/{CRANE}"))
+            .ends_with(&format!("\nthe folder there: projects/{P}/assets/{CRANE}"))
             && e.message.contains("remove or rename"),
         "names the folder and what to do: {}",
         e.message
@@ -1603,7 +1603,7 @@ async fn accept_move_says_what_to_do_about_a_file_at_the_old_place() {
     assert_eq!(e.code, "repair.not_needed", "{e:?}");
     assert!(
         e.message
-            .contains(&format!("file projects/{P}/assets/{CRANE}"))
+            .ends_with(&format!("\nthe file there: projects/{P}/assets/{CRANE}"))
             && e.message.contains("remove or rename")
             && e.message.contains("asset.accept_move again"),
         "{}",
@@ -1635,9 +1635,18 @@ async fn two_claimants_are_refused(fx: &Fx, a: &str, b: &str) {
         assert_eq!(fx.get(me).await["repair"]["kind"], "invalid", "{me}");
         let e = error(fx.accept(me).await);
         assert_eq!(e.code, "repair.not_needed", "{me}: {e:?}");
+        // The words first, then each place on its own line, last (Appendix M "App reports").
         assert!(
-            e.message.contains(&format!(
-                "{P}/{other} also names {P}/{CRANE} as the folder it moved from"
+            e.message.contains(
+                "Another asset's folder also names this folder's old place as the folder it \
+                 moved from"
+            ),
+            "{me}: {}",
+            e.message
+        );
+        assert!(
+            e.message.ends_with(&format!(
+                "\nthe old place: {P}/{CRANE}\nthe other asset: {P}/{other}"
             )),
             "{me}: names the other claimant: {}",
             e.message
@@ -1954,10 +1963,12 @@ async fn accept_move_never_redirects_a_trashed_assets_old_name() {
     assert_eq!(e.code, "repair.not_needed", "{e:?}");
     assert!(
         e.message.contains(&format!("in the trash (entry {entry})"))
-            && e.message.contains(&format!(
-                "Restoring that entry with trash.restore puts that older asset back at \
-                 {P}/{CRANE}, and this folder is then a copy of it"
-            ))
+            && e.message.contains(
+                "Restoring that entry with trash.restore puts that older asset back at the old \
+                 place, and this folder is then a copy of it"
+            )
+            && e.message
+                .ends_with(&format!("\nthe old place: {P}/{CRANE}"))
             && e.message.contains(
                 "Otherwise wait until the trash purges the entry (30 days after it was \
                  trashed), then call asset.accept_move again."
@@ -1997,19 +2008,30 @@ async fn the_claimants_refusal_reads_right_and_suggests_only_valid_names() {
     let e = error(fx.accept("chr_third").await);
     assert_eq!(e.code, "repair.not_needed", "{e:?}");
     let m = &e.message;
+    // The words first, then each place on its own line, last (Appendix M "App reports").
     assert!(
-        m.contains(&format!("{P}/{ORIGAMI} and {P}/{XENON} also name")),
+        m.contains("Other assets' folders also name this folder's old place"),
         "plural: {m}"
+    );
+    assert!(
+        m.ends_with(&format!(
+            "\nthe old place: {P}/{CRANE}\nthe other assets:\n{P}/{ORIGAMI}\n{P}/{XENON}"
+        )),
+        "{m}"
     );
     assert!(
         !m.contains("Chr_Paper_Crane"),
         "no invalid name suggested: {m}"
     );
-    assert!(m.contains(&format!("back to {P}/{CRANE}")), "{m}");
+    assert!(
+        m.contains("back to the old place's name, in lowercase"),
+        "{m}"
+    );
     let e = error(fx.accept(XENON).await);
     assert!(
-        e.message
-            .contains(&format!("{P}/{ORIGAMI} and {P}/chr_third also name")),
+        e.message.ends_with(&format!(
+            "\nthe other assets:\n{P}/{ORIGAMI}\n{P}/chr_third"
+        )),
         "{}",
         e.message
     );
@@ -2043,10 +2065,12 @@ async fn accept_move_never_takes_over_a_name_trashed_with_no_redirect() {
     assert_eq!(e.code, "repair.not_needed", "{e:?}");
     assert!(
         e.message.contains(&format!("in the trash (entry {entry})"))
-            && e.message.contains(&format!(
-                "Restoring that entry with trash.restore puts that older asset back at \
-                 {P}/{CRANE}, and this folder is then a copy of it"
-            ))
+            && e.message.contains(
+                "Restoring that entry with trash.restore puts that older asset back at the old \
+                 place, and this folder is then a copy of it"
+            )
+            && e.message
+                .ends_with(&format!("\nthe old place: {P}/{CRANE}"))
             && e.message.contains(
                 "Otherwise wait until the trash purges the entry (30 days after it was \
                  trashed), then call asset.accept_move again."

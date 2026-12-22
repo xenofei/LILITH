@@ -58,9 +58,9 @@ pub(crate) fn redirects_error(e: &lil_protocol::ErrorBody, needed: &str) -> Stor
     if e.code == lil_protocol::codes::MANIFEST_NEEDS_REPAIR.code {
         StoreError::YamlUnsupported(format!("{} (needed for {needed})", e.message))
     } else {
-        // The store's message already starts with the path; `StoreError::Io` adds it again.
-        let prefix = format!("`{REDIRECTS_YAML}`: ");
-        let why = e.message.strip_prefix(&prefix).unwrap_or(&e.message);
+        // The store's message already ends with the path; `StoreError::Io` adds it again.
+        let suffix = format!(": `{REDIRECTS_YAML}`");
+        let why = e.message.strip_suffix(&suffix).unwrap_or(&e.message);
         StoreError::Io {
             path: REDIRECTS_YAML.to_string(),
             why: format!("{why} (needed for {needed})"),

@@ -538,7 +538,9 @@ fn the_put_back_tool_puts_back_one_named_orphan_and_records_a_run() {
     );
     let detail = pipe.tool_ok("diagnostics.finding", json!({"id": finding["id"]}), None);
     let newest = newest_occurrence(&detail);
-    assert_eq!(newest["data"]["orphans"], json!([STRAY]), "{detail}");
+    // One orphan still listed, its path cut as the store cuts every `orphans` value (Appendix M
+    // "App reports"); `workspace.doctor` names it.
+    assert_eq!(newest["data"]["orphans"], json!(["<path>"]), "{detail}");
 
     let unknown = pipe.tool("orphan.put_back", json!({"orphan": RUN}), Some("k-x"));
     assert_eq!(unknown["error"]["code"], "params.invalid", "{unknown}");
@@ -626,7 +628,9 @@ fn recovery_that_leaves_orphans_brings_the_finding_back() {
         "{detail}"
     );
     let newest = newest_occurrence(&detail);
-    assert_eq!(newest["data"]["orphans"], json!([STRAY]), "{detail}");
+    // One orphan still listed, its path cut as the store cuts every `orphans` value (Appendix M
+    // "App reports"); `workspace.doctor` names it.
+    assert_eq!(newest["data"]["orphans"], json!(["<path>"]), "{detail}");
 }
 
 /// Undo is all or nothing: a put-back whose file changed, or whose old place is taken, is

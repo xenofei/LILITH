@@ -215,7 +215,10 @@ pub struct DoctorCheck {
     /// (needs you; the detail says what to do), `info` (worth knowing, nothing to do) or
     /// `skipped` (left as it is on purpose).
     pub state: String,
-    /// What was found or done, in plain words; a `problem` ends with ` — <what to do>`.
+    /// What was found or done, in plain words; a `problem` says ` — <what to do>`. A path, a
+    /// list of paths or an error that may name one comes last on its line, after `: `, so the
+    /// path cut of the diagnostics store, which runs to the end of a line, keeps the advice
+    /// (Appendix M "App reports").
     pub detail: String,
     /// The offer that fixes it (`lfs_baseline`, `pre_commit`), which `lil doctor` lists after
     /// you answer y; absent when no offer does.
@@ -756,8 +759,8 @@ async fn git_setting(
             id,
             PROBLEM,
             format!(
-                "`git config --local {key} {want}` failed: {} — check the repository's \
-                 .git\\config",
+                "`git config --local {key} {want}` failed — check the repository's config file: \
+                 .git\\config: {}",
                 out.stderr.trim()
             ),
         ),
@@ -769,7 +772,7 @@ fn git_problem(id: &str, key: &str, e: &StoreError) -> DoctorCheck {
     DoctorCheck::new(
         id,
         PROBLEM,
-        format!("{key} can't be read: {e} — make sure git is installed and on PATH"),
+        format!("{key} can't be read — make sure git is installed and on PATH: {e}"),
     )
 }
 
@@ -836,7 +839,7 @@ async fn lines_check(
             return DoctorCheck::new(
                 id,
                 PROBLEM,
-                format!("{file} can't be read: {e} — check the file"),
+                format!("{file} can't be read — check the file: {e}"),
             );
         }
     };
@@ -854,7 +857,7 @@ async fn lines_check(
         return DoctorCheck::new(
             id,
             PROBLEM,
-            format!("{file} lacks {listed} — run lil doctor to add them"),
+            format!("{file} lacks LILITH's entries — run lil doctor to add them: {listed}"),
         );
     }
     let entries: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
@@ -867,7 +870,7 @@ async fn lines_check(
         Err(e) => DoctorCheck::new(
             id,
             PROBLEM,
-            format!("{file} can't be written: {e} — add {listed} yourself"),
+            format!("{file} can't be written ({e}) — add its LILITH entries yourself: {listed}"),
         ),
     }
 }
@@ -903,7 +906,7 @@ async fn lfs_check(store: &Store, offered: bool) -> DoctorCheck {
             return DoctorCheck::new(
                 ID,
                 PROBLEM,
-                format!(".gitattributes can't be read: {e} — check the file"),
+                format!(".gitattributes can't be read — check the file: {e}"),
             );
         }
     };
@@ -946,7 +949,7 @@ async fn lfs_check(store: &Store, offered: bool) -> DoctorCheck {
         Err(e) => DoctorCheck::new(
             ID,
             PROBLEM,
-            format!(".gitattributes can't be written: {e} — run lil doctor again"),
+            format!(".gitattributes can't be written — run lil doctor again: {e}"),
         ),
     }
 }
@@ -963,8 +966,8 @@ async fn pre_commit_check(d: &Doctor, store: &Store, offered: bool) -> DoctorChe
                 ID,
                 PROBLEM,
                 format!(
-                    "the pre-commit hook can't be checked: {why} — make sure git is installed \
-                     and on PATH"
+                    "the pre-commit hook can't be checked — make sure git is installed and on \
+                     PATH: {why}"
                 ),
             );
         }
@@ -1015,13 +1018,16 @@ async fn pre_commit_check(d: &Doctor, store: &Store, offered: bool) -> DoctorChe
             Err(e) => DoctorCheck::new(
                 ID,
                 PROBLEM,
-                format!(".git\\hooks\\pre-commit can't be written: {e} — run lil doctor again"),
+                format!(
+                    "the pre-commit hook can't be written ({e}) — run lil doctor again: \
+                     .git\\hooks\\pre-commit"
+                ),
             ),
         },
     }
 }
 
-/// How many paths `git.plain_binaries` names before "and N more".
+/// How many paths `git.plain_binaries` names; the rest are counted.
 const PLAIN_LISTED: usize = 200;
 /// A git-lfs pointer is under 1 KiB ...
 const POINTER_MAX: u64 = 1024;
@@ -1119,28 +1125,29 @@ async fn plain_binaries_check(d: &Doctor, store: &Store) -> DoctorCheck {
         .take(PLAIN_LISTED)
         .map(|(path, _)| path.as_str())
         .collect();
-    let more = plain.len().saturating_sub(PLAIN_LISTED);
-    let more = if more > 0 {
-        format!(" and {more} more")
+    let which = if plain.len() > PLAIN_LISTED {
+        format!("the first {PLAIN_LISTED} of them")
     } else {
-        String::new()
+        "the files".to_string()
     };
     let unchecked = if unchecked.is_empty() {
         unchecked
     } else {
         format!(". {unchecked}")
     };
+    // The files last, on their own line: the store's path cut runs to the end of a line
+    // (Appendix M "App reports").
     DoctorCheck::new(
         ID,
         INFO,
         format!(
-            "{} tracked file(s) of the LFS baseline's classes are in plain git, not in Git LFS: \
-             {}{more}. To move them and their history into LFS, run `git lfs migrate import \
+            "{} tracked file(s) of the LFS baseline's classes are in plain git, not in Git LFS. \
+             To move them and their history into LFS, run `git lfs migrate import \
              --include=\"{}\" --everything` (it rewrites the history); lil doctor never runs \
-             it{unchecked}",
+             it{unchecked}\n{which}: {}",
             plain.len(),
-            named.join(", "),
-            patterns.join(",")
+            patterns.join(","),
+            named.join(", ")
         ),
     )
 }
@@ -1379,23 +1386,23 @@ async fn sealed_check(d: &Doctor, open: &OpenWorkspace, fix: bool) -> DoctorChec
     if !edited.is_empty() {
         problems.push(format!(
             "{} sealed file(s) differ from the hash their manifest records and are left as they \
-             are: {} — they were edited outside LILITH; compare them with the version's \
-             manifest",
+             are — they were edited outside LILITH; compare them with the version's manifest: {}",
             edited.len(),
             edited.join(", ")
         ));
     }
     if !writable.is_empty() {
         problems.push(format!(
-            "{} sealed file(s) lost their read-only attribute: {} — run lil doctor to set it \
-             again",
+            "{} sealed file(s) lost their read-only attribute — run lil doctor to set it again: {}",
             writable.len(),
             writable.join(", ")
         ));
     }
     if !failed.is_empty() {
         problems.push(format!(
-            "the read-only attribute can't be checked or set on {} — check those files",
+            "the read-only attribute can't be checked or set on {} sealed file(s) — check those \
+             files: {}",
+            failed.len(),
             failed.join(", ")
         ));
     }
@@ -1414,10 +1421,11 @@ async fn sealed_check(d: &Doctor, open: &OpenWorkspace, fix: bool) -> DoctorChec
         (true, Some(fixed)) => (FIXED, vec![fixed]),
         (false, fixed) => (PROBLEM, fixed.into_iter().collect()),
     };
-    // The notes go before the problems, so a problem's ` — <what to do>` stays last.
+    // Each on its own line, its paths last after its ` — <what to do>`: the store's path cut
+    // runs to the end of a line (Appendix M "App reports").
     parts.extend(notes);
     parts.extend(problems);
-    DoctorCheck::new(ID, state, parts.join("; "))
+    DoctorCheck::new(ID, state, parts.join("\n"))
 }
 
 /// Every sealed file the manifests record, with its recorded SHA-256 (bare hex): the `hashes`
@@ -1560,7 +1568,7 @@ async fn listed_checks(open: &OpenWorkspace) -> Vec<DoctorCheck> {
         Err(e) => DoctorCheck::new(
             "workspace.orphans",
             PROBLEM,
-            format!("the orphans can't be listed: {e} — check the workspace folder"),
+            format!("the orphans can't be listed — check the workspace folder: {e}"),
         ),
     };
     let mut needs_repair = Vec::new();
@@ -1609,7 +1617,7 @@ async fn listed_checks(open: &OpenWorkspace) -> Vec<DoctorCheck> {
         }
     }
     if let Some(why) = failed {
-        let detail = format!("the index can't be read: {why} — run lil doctor again later");
+        let detail = format!("the index can't be read — run lil doctor again later: {why}");
         return vec![
             orphans,
             DoctorCheck::new("workspace.needs_repair", PROBLEM, detail.clone()),
@@ -1641,7 +1649,7 @@ async fn listed_checks(open: &OpenWorkspace) -> Vec<DoctorCheck> {
     ]
 }
 
-/// `ok` with `none` when `paths` is empty, else a `problem` listing them.
+/// `ok` with `none` when `paths` is empty, else a `problem` listing them, last.
 /// `what` is the noun phrase for one and for several: `("orphan, never deleted", "orphans,
 /// never deleted")`.
 fn listed(id: &str, none: &str, what: (&str, &str), paths: Vec<String>, todo: &str) -> DoctorCheck {
@@ -1652,7 +1660,7 @@ fn listed(id: &str, none: &str, what: (&str, &str), paths: Vec<String>, todo: &s
         id,
         PROBLEM,
         format!(
-            "{}: {} — {todo}",
+            "{} — {todo}: {}",
             counted(paths.len(), what.0, what.1),
             paths.join(", ")
         ),
@@ -1696,20 +1704,22 @@ impl LegacyNames {
                 "the workspace file {LEGACY_WORKSPACE_FILE} (becomes {WORKSPACE_FILE})"
             ));
         }
+        // Each on its own line, its path last: the store's path cut runs to the end of a line
+        // (Appendix M "App reports").
         if self.state_json {
             parts.push(format!(
-                "the active-project hint {LEGACY_WORKSPACE_DIR}\\state.json (copied to \
-                 {WORKSPACE_DIR}\\state.json; the old folder stays)"
+                "the active-project hint, copied to {WORKSPACE_DIR} (the old folder stays): \
+                 {LEGACY_WORKSPACE_DIR}\\state.json"
             ));
         }
         if !self.legacy_refs.is_empty() {
             parts.push(format!(
-                "{LEGACY_SCHEME} refs (rewritten to {SCHEME}) in {} manifest(s): {}",
+                "refs in the old scheme, rewritten to the new one, in {} manifest(s): {}",
                 self.legacy_refs.len(),
                 self.legacy_refs.join(", ")
             ));
         }
-        parts.join("; ")
+        parts.join("\n")
     }
 }
 
@@ -2014,8 +2024,8 @@ async fn legacy_group(
                 ID,
                 PROBLEM,
                 format!(
-                    "the names from before the rename can't be checked: {} — run lil doctor \
-                     again",
+                    "the names from before the rename can't be checked — run lil doctor again: \
+                     {}",
                     e.message
                 ),
             ));
@@ -2029,8 +2039,8 @@ async fn legacy_group(
             ID,
             PROBLEM,
             format!(
-                "legacy names from before the rename: {} — run lil doctor in a terminal; it \
-                 asks before it renames them",
+                "legacy names from before the rename (run lil doctor in a terminal; it asks \
+                 before it renames them):\n{}",
                 found.describe()
             ),
         )
@@ -2041,17 +2051,17 @@ async fn legacy_group(
                 DoctorCheck::new(
                     ID,
                     FIXED,
-                    format!("legacy names renamed: {}", renamed.describe()),
+                    format!("legacy names renamed:\n{}", renamed.describe()),
                 )
             }
             Err(e) => DoctorCheck::new(
                 ID,
                 PROBLEM,
                 format!(
-                    "legacy names from before the rename: {}; the rename stopped: {} — run \
-                     lil doctor again; it finishes what is left",
-                    found.describe(),
-                    e.message
+                    "legacy names from before the rename (the rename stopped; run lil doctor \
+                     again, it finishes what is left): {}\n{}",
+                    e.message,
+                    found.describe()
                 ),
             ),
         }
@@ -2063,8 +2073,8 @@ async fn legacy_group(
             SKIPPED,
             format!(
                 "{} manifest(s) can't be read now (cloud-only, or a read error), so they weren't \
-                 checked for {LEGACY_SCHEME} refs and are left as they are: {} — make them \
-                 available offline, then run lil doctor again",
+                 checked for refs in the old scheme and are left as they are — make them \
+                 available offline, then run lil doctor again: {}",
                 unreadable.len(),
                 unreadable.join(", ")
             ),
@@ -2092,7 +2102,7 @@ async fn legacy_group(
             "legacy.sealed_refs",
             state,
             format!(
-                "{} sealed snapshot(s) keep their {LEGACY_SCHEME} refs and are left as they are \
+                "{} sealed snapshot(s) keep their refs in the old scheme and are left as they are \
                  (a sealed version is never rewritten, and those refs still read): {}",
                 sealed.len(),
                 sealed.join(", ")
@@ -2289,8 +2299,8 @@ async fn claude_rules_check(store: &Store, tools: &[ToolDescriptor], write: bool
                     ID,
                     PROBLEM,
                     format!(
-                        "{CLAUDE_SETTINGS} is not UTF-8 text — save it as UTF-8, then run lil \
-                         doctor"
+                        "the Claude Code settings file is not UTF-8 text — save it as UTF-8, \
+                         then run lil doctor: {CLAUDE_SETTINGS}"
                     ),
                 );
             }
@@ -2300,7 +2310,7 @@ async fn claude_rules_check(store: &Store, tools: &[ToolDescriptor], write: bool
             return DoctorCheck::new(
                 ID,
                 PROBLEM,
-                format!("{CLAUDE_SETTINGS} can't be read: {e} — check the file"),
+                format!("the Claude Code settings file can't be read — check the file: {e}"),
             );
         }
     };
@@ -2310,9 +2320,9 @@ async fn claude_rules_check(store: &Store, tools: &[ToolDescriptor], write: bool
             ID,
             PROBLEM,
             format!(
-                "{CLAUDE_SETTINGS} is not a JSON object with permissions lists, so its Claude \
-                 Code rules for the suite's tools can't be checked — fix the file, then run lil \
-                 doctor again"
+                "the Claude Code settings file is not a JSON object with permissions lists, so \
+                 its rules for the suite's tools can't be checked — fix the file, then run lil \
+                 doctor again: {CLAUDE_SETTINGS}"
             ),
         );
     };
@@ -2332,8 +2342,8 @@ async fn claude_rules_check(store: &Store, tools: &[ToolDescriptor], write: bool
             ID,
             INFO,
             format!(
-                "{CLAUDE_SETTINGS} lacks {counted}; lil doctor in a terminal adds them after you \
-                 answer y"
+                "the Claude Code settings file lacks {counted}; lil doctor in a terminal adds \
+                 them after you answer y: {CLAUDE_SETTINGS}"
             ),
         );
     }
@@ -2351,7 +2361,7 @@ async fn claude_rules_check(store: &Store, tools: &[ToolDescriptor], write: bool
         Err(e) => DoctorCheck::new(
             ID,
             PROBLEM,
-            format!("{CLAUDE_SETTINGS} can't be written: {e} — run lil doctor again"),
+            format!("the Claude Code settings file can't be written — run lil doctor again: {e}"),
         ),
     }
 }
@@ -2372,10 +2382,10 @@ fn instruction_folder_check(open: &OpenWorkspace) -> Option<DoctorCheck> {
             "instruction.workspace_folder",
             PROBLEM,
             format!(
-                "the workspace folder {} is in \"{component}\", which Claude Code reads as \
+                "the workspace folder is in \"{component}\", which Claude Code reads as \
                  instructions or settings, so every file the suite writes in the workspace \
                  lands there — move the workspace out of that folder (and register it again \
-                 with lil workspace use)",
+                 with lil workspace use): {}",
                 root.display()
             ),
         )
@@ -2460,21 +2470,22 @@ fn instruction_paths(root: &Path, diagnostics: &PlacedSink) -> std::io::Result<V
 }
 
 /// `instruction.files`'s detail for `paths`: `None` for none; at most
-/// [`INSTRUCTION_LIST_MAX`] named, then "and N more".
+/// [`INSTRUCTION_LIST_MAX`] named, last (the store's path cut runs to the end of a line).
 fn instruction_detail(paths: &[String]) -> Option<String> {
     if paths.is_empty() {
         return None;
     }
     let shown = paths.len().min(INSTRUCTION_LIST_MAX);
-    let mut detail = format!(
-        "{} path(s) Claude Code loads as instructions or settings: {}",
+    let named = if paths.len() > shown {
+        format!(", the first {shown} named")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{} path(s) Claude Code loads as instructions or settings{named}: {}",
         paths.len(),
         paths[..shown].join(", ")
-    );
-    if paths.len() > shown {
-        detail.push_str(&format!(", and {} more", paths.len() - shown));
-    }
-    Some(detail)
+    ))
 }
 
 #[cfg(test)]
@@ -2567,7 +2578,14 @@ mod tests {
         let many: Vec<String> = (0..203).map(|i| format!("p{i:03}/CLAUDE.md")).collect();
         let detail = instruction_detail(&many).unwrap();
         assert!(detail.starts_with("203 path(s) "), "{detail}");
-        assert!(detail.contains("p199/CLAUDE.md, and 3 more"), "{detail}");
+        assert!(
+            detail.starts_with(
+                "203 path(s) Claude Code loads as instructions or settings, the \
+                 first 200 named: p000/CLAUDE.md, "
+            ),
+            "{detail}"
+        );
+        assert!(detail.ends_with("p199/CLAUDE.md"), "{detail}");
         assert!(!detail.contains("p200/"), "{detail}");
     }
 }

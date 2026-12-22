@@ -8,7 +8,7 @@ use lil_protocol::{EffectClass, ErrorBody, codes, is_valid_topic};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::bundle::{BundleResult, Form, Preview};
+use super::bundle::{BundleResult, Destination, Form, Preview};
 use super::envrecord::WhatChanged;
 use super::findings::is_zero;
 use super::known::{self, KnownIssue};
@@ -57,6 +57,12 @@ const BUNDLE_SAVE_DESCRIPTION: &str = "Writes the zip of a bundle preview (bp_ a
     exists, never replacing a file there; else into the suite's diagnostics folder as \
     diagnostics.bundle does. Returns the zip's path, size, files and redactions. The preview \
     stays until diagnostics.bundle_discard removes it.";
+
+const BUNDLE_DESTINATION_DESCRIPTION: &str = "Says whether a diagnostics bundle saved to `to` \
+    (an absolute file path), or into the suite's diagnostics folder without it, would go into a \
+    folder on a network or cloud-synced volume, where a sync client may copy it elsewhere: \
+    {synced}. The save step asks it before it writes. It reads nothing else and writes \
+    nothing.";
 
 const BUNDLE_DISCARD_DESCRIPTION: &str = "Removes a bundle preview (bp_ and 16 hex digits) and \
     its files from the diagnostics folder.";
@@ -396,6 +402,14 @@ struct BundleSaveArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct DestinationArgs {
+    /// An absolute path for the zip; the diagnostics folder when not given.
+    #[serde(default)]
+    to: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct PreviewArgs {
     /// A preview's id: `bp_` and 16 hex digits.
     preview: String,
@@ -475,7 +489,7 @@ pub fn register_diagnostics_tools(reg: &mut Registry, diagnostics: &Arc<Diagnost
                 let result = d.bundle(ctx, job.as_ref(), finding).await?;
                 let summary = format!(
                     "diagnostics bundle {} ({} files, {} redactions)",
-                    result.path,
+                    file_name(&result.path),
                     result.files.len(),
                     result.redactions
                 );
@@ -555,9 +569,30 @@ pub fn register_diagnostics_tools(reg: &mut Registry, diagnostics: &Arc<Diagnost
     ));
 }
 
-/// `diagnostics.bundle_save` and `diagnostics.bundle_discard` (a preview's save or discard). A
-/// preview Diagnostics doesn't hold is `diagnostics.finding_unknown` (Appendix M "Tools").
+/// `diagnostics.bundle_save` and `diagnostics.bundle_discard` (a preview's save or discard), and
+/// `diagnostics.bundle_destination` (where a save would go). A preview Diagnostics doesn't hold
+/// is `diagnostics.finding_unknown` (Appendix M "Tools").
 fn register_bundle_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
+    let d = diagnostics.clone();
+    reg.register(typed_tool(
+        "diagnostics.bundle_destination",
+        BUNDLE_DESTINATION_DESCRIPTION,
+        EffectClass::Read,
+        DIAGNOSTICS_MODULE,
+        move |ctx, args: DestinationArgs| {
+            let d = d.clone();
+            Box::pin(async move {
+                let answer: Destination = d
+                    .bundle_destination(&ctx.trace_id, args.to.as_deref())
+                    .await?;
+                let summary = format!(
+                    "diagnostics bundle destination: {}",
+                    if answer.synced { "synced" } else { "local" }
+                );
+                Ok((answer, summary))
+            })
+        },
+    ));
     let d = diagnostics.clone();
     reg.register(typed_tool(
         "diagnostics.bundle_save",
@@ -572,7 +607,7 @@ fn register_bundle_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
                     .await?;
                 let summary = format!(
                     "diagnostics bundle {} ({} files, {} redactions)",
-                    result.path,
+                    file_name(&result.path),
                     result.files.len(),
                     result.redactions
                 );
@@ -825,6 +860,15 @@ fn register_findings_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
             })
         },
     ));
+}
+
+/// A bundle's file name alone, as the call ledger's summary names it: never its folder, which
+/// can name the account or a folder you picked.
+fn file_name(path: &str) -> String {
+    std::path::Path::new(path).file_name().map_or_else(
+        || "<path>".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
 }
 
 #[cfg(test)]

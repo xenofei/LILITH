@@ -118,7 +118,7 @@ pub async fn read_project(store: &Store, slug: &str) -> Result<ProjectFile, Stor
         return Ok(ProjectFile::Missing);
     };
     let parsed = std::str::from_utf8(&bytes)
-        .map_err(|_| format!("{rel} is not UTF-8"))
+        .map_err(|_| format!("not UTF-8: {rel}"))
         .and_then(read_project_yaml);
     Ok(match parsed {
         Ok(p) => ProjectFile::Parsed(Box::new(p)),

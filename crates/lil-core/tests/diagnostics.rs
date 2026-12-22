@@ -293,6 +293,7 @@ fn the_diagnostics_tools_are_pinned() {
         tools,
         [
             row("diagnostics.bundle", EffectClass::Write),
+            row("diagnostics.bundle_destination", EffectClass::Read),
             row("diagnostics.bundle_discard", EffectClass::Write),
             row("diagnostics.bundle_save", EffectClass::Write),
             row("diagnostics.check_run", EffectClass::Write),
@@ -345,7 +346,8 @@ fn recent_groups_by_code_newest_first_over_the_last_1000() {
 }
 
 /// Review M-6: a tool call's error message is kept redacted, as a job's is, so every row of
-/// `diagnostics.recent` reads the same way.
+/// `diagnostics.recent` reads the same way, and with its paths cut by the rule the core and the
+/// apps share (Appendix M "App reports").
 #[test] // spec: ARCH-121, QA-083
 fn a_tool_calls_error_message_is_kept_redacted() {
     let env = TestEnv::new();
@@ -360,7 +362,7 @@ fn a_tool_calls_error_message_is_kept_redacted() {
     let message = &d.recent(1)[0].last_message;
     assert!(!message.contains("SECRET-PROBE-62"), "{message}");
     assert!(!message.contains(&profile), "{message}");
-    assert!(message.contains("%USERPROFILE%"), "{message}");
+    assert_eq!(message, "token: <redacted> in <path>");
 }
 
 #[tokio::test] // spec: ARCH-121, QA-083

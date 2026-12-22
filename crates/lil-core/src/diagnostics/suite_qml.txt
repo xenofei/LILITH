@@ -71,6 +71,7 @@ apps/lil-ui-kit/qml/panels/browser/TakeStack.qml
 apps/lil-ui-kit/qml/panels/confirmations/ConfirmationCard.qml
 apps/lil-ui-kit/qml/panels/confirmations/ConfirmationsPanel.qml
 apps/lil-ui-kit/qml/panels/confirmations/HistoryList.qml
+apps/lil-ui-kit/qml/panels/diagnostics/BundlePreview.qml
 apps/lil-ui-kit/qml/panels/diagnostics/ConfirmationWatch.qml
 apps/lil-ui-kit/qml/panels/diagnostics/DiagnosticsPanel.qml
 apps/lil-ui-kit/qml/panels/diagnostics/DiagnosticsStatus.qml

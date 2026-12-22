@@ -1,6 +1,6 @@
 //! The exported copies behind Copy's and a drag's file URL (APP-068, APP-070; P4c-R19, P4c-R35;
 //! Appendix J "Clipboard and drag-out"). These "exports" are copies of a sealed version's primary
-//! file in the app's exports folder, not the CSV and bundle writes that `wait_for_exports` waits
+//! file in the app's exports folder, not the CSV writes that `wait_for_exports` waits
 //! for at quit.
 //!
 //! - **The source** ([`source_path`]): `<workspace root>\projects\<project>\assets\<asset_id>\<path>`

@@ -62,6 +62,10 @@
 //! APP-068 to APP-070, P4c-R19, P4c-R35), served to QML by the bridge's `Exports` singleton and
 //! to the shim's clipboard by `export_file`.
 //!
+//! The diagnostics bundle's redaction preview: [`bundle_preview`] (a preview file's lines as
+//! shown, with the spans the core marked, and the search box's search, QA-121), served to QML by
+//! the bridge's `BundleReader`.
+//!
 //! The app's one reporting path to Diagnostics: [`diagnostics`] (its reports and passes, and the
 //! offline queue that keeps reports while there is no core link; Appendix M "App reports"), sent
 //! by the bridge's runtime; and [`answering`] ("Not answering": a core that is connected but
@@ -88,6 +92,7 @@ pub mod asset_list;
 pub mod away;
 pub mod browser_state;
 pub mod build_stamp;
+pub mod bundle_preview;
 pub mod confirm_text;
 pub mod counts;
 pub mod csv;

@@ -2011,6 +2011,16 @@ async fn fix_asks_rechecks_and_removes_only_the_lock() {
         .map(|e| e["result"].clone())
         .collect();
     assert_eq!(results, [json!("failed"), json!("done")]);
+    // The failed run's reason names the lock last, so the store's path cut keeps its words
+    // (Appendix M "App reports").
+    let ran = fx.events("fix_ran").remove(0);
+    let message = ran["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("a process")
+            && message.contains("Git's lock file")
+            && message.ends_with(": <path>"),
+        "{message}"
+    );
 
     assert!(fx.d.run_detector("git_lock").await);
     assert_eq!(fx.detail(&id).0.state, State::VerifiedFixed);

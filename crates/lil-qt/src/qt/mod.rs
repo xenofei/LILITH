@@ -19,7 +19,7 @@ use crate::diagnostics::{self, At};
 pub mod asset_detail;
 pub mod asset_list_model;
 pub mod boot;
-pub mod bundle_export;
+pub mod bundle_reader;
 pub mod confirm_input;
 pub mod core_object;
 pub mod csv_export;

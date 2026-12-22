@@ -37,11 +37,13 @@
 //!   holds one up; a store in memory has only the writer's, which its reads share.
 //! - **The event log** (APP-134, QA-106; Appendix M "The event log"): the sink keeps every
 //!   event but APP-134's leave-outs (the bus says which), each as its `lil/event` line as
-//!   published, never parsed again, with its data's `kind`; a leave-out isn't kept and isn't a
-//!   drop. [`Store::events`] reads them back by the row id, which goes up in the order the bus
-//!   published them and is never given twice (`AUTOINCREMENT`: a prune that empties the table
-//!   doesn't start it again); `events_topic` (topic, id) serves its `topics` filter, one
-//!   ordered read per topic.
+//!   published, with its data's `kind`; a leave-out isn't kept and isn't a drop. The writer
+//!   hands each batch's lines to the event scrub ([`Store::set_event_scrub`]: its data
+//!   redacted, the paths in its free text and path values cut) before it commits them; the
+//!   server sets it before the bus has the sink. [`Store::events`] reads them back by the row
+//!   id, which goes up in the order the bus published them and is never given twice
+//!   (`AUTOINCREMENT`: a prune that empties the table doesn't start it again); `events_topic`
+//!   (topic, id) serves its `topics` filter, one ordered read per topic.
 //! - **Migration:** forward only. Before a migration from an older version the writer copies
 //!   the file to `diagnostics.db.v<old version>` with `VACUUM INTO` (an existing copy of that
 //!   version is kept); a new, empty file is no migration. A migrated file is then vacuumed
@@ -542,6 +544,8 @@ struct Shared {
     failed_writes: AtomicU64,
     /// Why the store went to memory, until the hook has been handed it.
     unavailable: Mutex<Unavailable>,
+    /// What the writer makes of the events' lines before it keeps them; as published without.
+    scrub: Mutex<Option<EventScrub>>,
 }
 
 #[derive(Default)]
@@ -609,6 +613,10 @@ impl Shared {
 
 /// The hook that raises `diagnostics.store_unavailable`.
 pub type UnavailableHook = Box<dyn Fn(&str) + Send + Sync>;
+
+/// What the writer makes of a batch of events' lines before it keeps them: one line for each,
+/// in order ([`Store::set_event_scrub`]).
+pub type EventScrub = Box<dyn Fn(&[Arc<str>]) -> Vec<String> + Send + Sync>;
 
 impl Unavailable {
     /// The hook and the reason to hand it, once both are there; never twice.
@@ -725,6 +733,7 @@ impl Store {
             memory_only: AtomicBool::new(false),
             failed_writes: AtomicU64::new(0),
             unavailable: Mutex::new(Unavailable::default()),
+            scrub: Mutex::new(None),
         });
         if let Some(why) = why {
             shared.failed_writes.fetch_add(1, Ordering::SeqCst);
@@ -831,6 +840,16 @@ impl Store {
     /// failed on the file, and each batch kept in memory after that.
     pub fn failed_writes(&self) -> u64 {
         self.shared.failed_writes.load(Ordering::SeqCst)
+    }
+
+    /// Sets what the writer makes of each batch of events' lines before it keeps them (module
+    /// docs): every event the sink takes from now on goes through it.
+    pub fn set_event_scrub(&self, scrub: EventScrub) {
+        *self
+            .shared
+            .scrub
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(scrub);
     }
 
     /// Sets the hook that raises `diagnostics.store_unavailable`; it is called once per run,
@@ -1537,14 +1556,22 @@ fn write_loop(shared: &Shared, rx: &Receiver<Command>, clock: &dyn Clock) {
 fn commit(shared: &Shared, pending: &mut Vec<Row>, batch_due: &mut Option<Instant>) {
     *batch_due = None;
     let lines = std::mem::replace(&mut *shared.lines(), Vec::with_capacity(BATCH_ROWS));
+    let texts: Vec<String> = {
+        let scrub = shared.scrub.lock().unwrap_or_else(PoisonError::into_inner);
+        let given: Vec<Arc<str>> = lines.iter().map(|l| l.line.clone()).collect();
+        match scrub.as_ref() {
+            Some(scrub) if !given.is_empty() => scrub(&given),
+            _ => given.iter().map(ToString::to_string).collect(),
+        }
+    };
     let mut rows = std::mem::take(pending);
-    rows.extend(lines.into_iter().map(|l| {
+    rows.extend(lines.into_iter().zip(texts).map(|(l, text)| {
         Row::Event(EventRow {
             at_ms: l.at_ms,
             topic: l.topic.to_string(),
             seq: l.seq,
             kind: l.kind,
-            data: l.line.to_string(),
+            data: text,
         })
     }));
     if rows.is_empty() {
@@ -2031,6 +2058,7 @@ mod tests {
             memory_only: AtomicBool::new(false),
             failed_writes: AtomicU64::new(0),
             unavailable: Mutex::new(Unavailable::default()),
+            scrub: Mutex::new(None),
         });
         let (tx, _rx) = mpsc::channel();
         let sink = StoreSink {
