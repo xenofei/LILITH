@@ -27,6 +27,8 @@
 //   answer in hand for that to overwrite.
 // - `result` is the last good answer's `structured`, and stays through a later failure; `error` is
 //   the last read's ErrorBody, null once a read succeeds.
+// - `failed(error, args)` says a read failed, with the `args` it was sent with: a card whose `args`
+//   changed meanwhile tells an older read's failure from its own.
 // - A tool that pages with `next_cursor` (ARCH-025) names the list it pages in `pagesOf` and how a row
 //   is known in `rowId`: a read is then every page (CoreCall.callPages), each row once. A later page
 //   that fails is answered with the rows read so far (`answered`, and `result`), then fails as any
@@ -59,6 +61,7 @@ QtObject {
     signal topicEvent(var data)
     signal reloading()
     signal answered(var structured, bool current)
+    signal failed(var error, var args)
 
     property bool _complete: false
     property bool _reading: false
@@ -82,6 +85,7 @@ QtObject {
         }
         _reading = true
         _eventsAtStart = _events
+        const sent = args
         const handlers = {
             owner: root,
             ok: r => {
@@ -115,12 +119,13 @@ QtObject {
                     root._eventDue = true
                 }
                 root._settled()
+                root.failed(e, sent)
             }
         }
         if (pagesOf !== "")
-            CoreCall.callPages(core, tool, args, pagesOf, rowId, handlers)
+            CoreCall.callPages(core, tool, sent, pagesOf, rowId, handlers)
         else
-            CoreCall.call(core, tool, args, handlers)
+            CoreCall.call(core, tool, sent, handlers)
     }
 
     function _settled() {

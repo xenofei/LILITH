@@ -741,8 +741,13 @@ TestCase {
         shell.handleLaunchJson(JSON.stringify({kind: "task", job: "j_0123456789abcdef", focus: true, activate: true}))
         verify(panel.dialog.denyButton.activeFocus, "a task link doesn't pull the focus out of the dialog")
         compare(shell.shownJob, "", "it waits")
+        const diagnostics = shell.docks.diagnostics.content
+        shell.handleLaunchJson(JSON.stringify({kind: "diagnostics", finding: "F-0a1b2c", focus: true, activate: true}))
+        verify(panel.dialog.denyButton.activeFocus, "nor does a link to a finding")
+        compare(diagnostics.selectedFinding, "", "it waits too")
         closeDialog(panel)
         tryCompare(shell, "shownJob", "j_0123456789abcdef", 2000, "and runs once the dialog is closed")
+        tryCompare(diagnostics, "selectedFinding", "F-0a1b2c", 2000)
     }
 
     function test_confirm_expired_reads_as_plain_words() { // spec: P4a-R10

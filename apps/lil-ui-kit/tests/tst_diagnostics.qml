@@ -2703,6 +2703,313 @@ TestCase {
         wait(100)
     }
 
+    // --- A link that opens a finding (`diagnostics/`: a notification's click, or any program's) --
+
+    // The shell's activate, recorded.
+    Component {
+        id: activateShimComponent
+        QtObject {
+            property var activations: []
+            function activate(window, takeFocus) {
+                activations = activations.concat([takeFocus])
+            }
+        }
+    }
+
+    function link(shell, finding, over) {
+        shell.handleLaunchJson(JSON.stringify(Object.assign({kind: "diagnostics", finding: finding, intent: "open",
+                                                             focus: true, activate: true}, over || {})))
+    }
+
+    function holds(item, inner) {
+        for (let i = inner; i; i = i.parent) {
+            if (i === item)
+                return true
+        }
+        return false
+    }
+
+    // Whether the top of `item` is in the figures' view.
+    function inView(panel, item) {
+        const y = item.mapToItem(panel.scroller, 0, 0).y
+        return item.visible && y >= -1 && y < panel.scroller.height
+    }
+
+    // The app started by the link: it waits for the layout, then for the core. With Diagnostics
+    // closed or floated, a link opens it there and brings its window forward.
+    function test_a_link_opens_diagnostics_on_its_finding() { // spec: APP-020, APP-022
+        const core = makeCore()
+        core.applyState({connection: "connecting"})
+        const shim = activateShimComponent.createObject(tc)
+        const shell = createTemporaryObject(shellComponent, tc, {core: core, shim: shim})
+        shell.visible = true
+        verify(!shell.layoutSettled)
+        link(shell, "F-0a1b2c", {activate: false})
+        verify(!shell.docks.diagnostics || !shell.docks.diagnostics.content
+               || shell.docks.diagnostics.content.selectedFinding === "", "it waits for the layout")
+        tryVerify(() => shell.layoutSettled, 5000)
+        const dock = shell.docks.diagnostics
+        const panel = dock.content
+        tryCompare(panel, "selectedFinding", "F-0a1b2c", 5000)
+        tryVerify(() => panel.isOnScreen, 5000, "Diagnostics is in front")
+        const refused = nextCall(core, isTool("diagnostics.finding"))
+        answered[refused.id] = true
+        core.respond(refused.id, {status: "error", error: Shapes.unreachable("notConnected")})
+        core.applyState({connection: "ready"})
+        const f = Shapes.finding()
+        const read = answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(f, [])))
+        compare(read.args, {id: f.id})
+        tryVerify(() => panel.findingDetail.finding !== null, 5000, "opened once the core is there")
+        compare(shim.activations, [], "a start of its own comes forward by itself")
+
+        // Closed.
+        dock.forceClose()
+        tryVerify(() => !dock.isOpen, 5000)
+        const other = Shapes.finding({id: "F-0a1b2d", state: "verified_fixed"})
+        link(shell, other.id)
+        tryVerify(() => dock.isOpen && panel.isOnScreen, 5000, "Diagnostics opens")
+        compare(panel.selectedFinding, other.id)
+        compare(shim.activations, [true], "the window comes forward")
+        compare(answer(core, c => c.name === "diagnostics.finding" && c.args.id === other.id,
+                       ok(Shapes.findingDetail(other, []))).args, {id: other.id})
+        tryVerify(() => shows(panel.findingDetail, " · Fixed · "), 5000, texts(panel.findingDetail).join(" | "))
+
+        // Floated.
+        dock.isFloating = true
+        tryVerify(() => dock.isFloating && panel.Window.window && panel.Window.window !== shell && panel.isOnScreen, 5000)
+        link(shell, f.id)
+        compare(panel.selectedFinding, f.id)
+        verify(dock.isFloating && panel.isOnScreen, "where it floats")
+        tryVerify(() => panel.Window.window.active && holds(panel, panel.Window.window.activeFocusItem), 5000,
+                  "with the keyboard, as the other links")
+        compare(callsOf(core, "diagnostics.seen"), [])
+        dock.isFloating = false
+        tryVerify(() => !dock.isFloating && panel.Window.window === shell, 5000)
+        shell.destroy()
+        wait(100)
+    }
+
+    // With no focus asked (`--no-activate`), a link leaves the keyboard in the field typed in.
+    function test_a_link_without_focus_leaves_the_keyboard() { // spec: APP-065, APP-156
+        const t = shellOnDiagnostics()
+        t.shell.shim = activateShimComponent.createObject(tc)
+        focusField(t)
+        link(t.shell, "F-0a1b2c", {focus: false})
+        compare(t.panel.selectedFinding, "F-0a1b2c")
+        verifyTypingReaches(t, "x", "the link")
+        answer(t.core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(Shapes.finding(), [])))
+        tryVerify(() => t.panel.findingDetail.finding !== null, 5000)
+        verifyTypingReaches(t, "y", "the finding read")
+        compare(t.shell.shim.activations, [false])
+        t.shell.destroy()
+        wait(100)
+    }
+
+    // A link shows its finding and marks nothing seen, nor does a later read of its page. Using
+    // its row does, also the row of the finding open already, and so does any control on its page.
+    function test_a_link_marks_nothing_seen_until_you_use_it() { // spec: QA-113, APP-020
+        // By hand on another finding: seen, as always.
+        const start = () => {
+            answered = {}
+            const core = makeCore()
+            const panel = makePanel(core, {shell: fakeShellComponent.createObject(tc)})
+            load(core)
+            const f = Shapes.finding()
+            const other = Shapes.finding({id: "F-0a1b2d", place: "workspace:fedcba9876543210"})
+            loadDiagnostics(core, [f, other])
+            tryVerify(() => panel.findingsList.repeater.count === 2, 5000)
+            findingRows(panel).find(r => r.findingId === other.id).button.click()
+            answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(other, [])))
+            compare(answer(core, isTool("diagnostics.seen"), ok({})).args, {ids: [other.id]})
+            panel.showFinding(f.id)
+            const detail = Shapes.findingDetail(f, [Shapes.fixOffer("show_job", "Show the job", false, "none"),
+                                                    Shapes.fixOffer("orphan_put_back", "Put the orphan back", false, "undoable")],
+                {fix_runs: [Shapes.fixRun("fr_0123456789abcdef", f.id, "orphan_put_back", "done")]})
+            answer(core, isTool("diagnostics.finding"), ok(detail))
+            tryVerify(() => panel.findingDetail.finding && panel.findingDetail.undoRepeater.count === 1, 5000)
+            return {core: core, panel: panel, detail: panel.findingDetail, f: f, answer: detail}
+        }
+        const seen = s => callsOf(s.core, "diagnostics.seen").map(c => c.args.ids[0]).filter(id => id === s.f.id)
+        let s = start()
+        tryVerify(() => inView(s.panel, s.detail), 5000, "its page is in view")
+        compare(seen(s), [], "opened by the link")
+        // It happened again: the page is read again, still opened by the link.
+        s.core.emit("diagnostics", "event", {kind: "failure", finding: s.f.id})
+        answer(s.core, isTool("diagnostics.finding"),
+               ok(Object.assign({}, s.answer, {finding: Object.assign({}, s.f, {last_at: "2026-12-20T11:00:00.000Z", occurrences: 2})})))
+        tryVerify(() => s.detail.finding.occurrences === 2, 5000)
+        compare(seen(s), [], "read again")
+        // Its row, though it is the open one.
+        findingRows(s.panel).find(r => r.findingId === s.f.id).button.click()
+        compare(seen(s), [s.f.id], "its row used")
+        compare(s.panel.selectedFinding, s.f.id)
+
+        // A row of another finding says nothing of the link's.
+        s = start()
+        findingRows(s.panel).find(r => r.findingId !== s.f.id).button.click()
+        wait(0)
+        compare(seen(s), [], "you went to another one")
+
+        const controls = {
+            "a fix": d => d.fixRepeater.itemAt(0).click(),
+            "undo": d => d.undoRepeater.itemAt(0).click(),
+            "snooze": d => d.actionRepeater.itemAt(0).click(),
+            "the bundle": d => d.bundleButton.click(),
+            "copy": d => d.copyIdButton.click(),
+            "an error's page": d => {
+                d.said("", {code: "store.io", message: "The disk is full."}, "It wasn't dismissed: ")
+                d.fixError.page.header.click()
+            },
+            "the page's section": d => find(d, i => i.objectName === "findingPage").header.click()
+        }
+        for (const name in controls) {
+            s = start()
+            compare(seen(s), [], name + ": not yet")
+            controls[name](s.detail)
+            compare(seen(s), [s.f.id], name)
+        }
+    }
+
+    // A link to the list opens no finding, and one you left open isn't marked by it.
+    function test_a_link_to_the_list_shows_the_list() { // spec: APP-020, QA-113
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const f = Shapes.finding({state: "ongoing"})
+        loadDiagnostics(core, [f])
+        tryVerify(() => panel.findingsList.repeater.count === 1, 5000)
+        panel.showFinding("")
+        tryVerify(() => inView(panel, panel.findingsList), 5000)
+        compare(callsOf(core, "diagnostics.finding"), [])
+        panel.findingsList.selected(f.id)
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(f, [])))
+        tryVerify(() => panel.findingDetail.finding !== null, 5000)
+        panel.showFinding("")
+        compare(panel.selectedFinding, f.id, "it stays open")
+        wait(1100)
+        core.emit("diagnostics", "event", {kind: "finding_changed", finding: f.id, state: "came_back", was: "ongoing"})
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(Object.assign({}, f, {state: "came_back"}), [])))
+        tryVerify(() => panel.findingDetail.finding.state === "came_back", 5000)
+        compare(callsOf(core, "diagnostics.seen"), [])
+    }
+
+    // A finding no longer kept, or an id somebody made up: the list, and one plain line without
+    // the id. Only its read was sent. The line goes with the next finding opened.
+    function test_a_link_to_a_finding_no_longer_kept_says_so() { // spec: APP-020, QA-113, QA-050
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const f = Shapes.finding({state: "ongoing"})
+        loadDiagnostics(core, [f])
+        tryVerify(() => panel.findingsList.repeater.count === 1, 5000)
+        const before = core.calls.length
+        panel.showFinding("F-0fffff")
+        const unknown = failed({code: "diagnostics.finding_unknown", message: "Diagnostics holds no finding F-0fffff"})
+        answer(core, isTool("diagnostics.finding"), unknown)
+        const line = "The finding you opened is no longer kept."
+        tryVerify(() => shows(panel.findingsList, line), 5000, texts(panel.findingsList).join(" | "))
+        verify(!panel.findingDetail.visible, "no empty page")
+        tryVerify(() => inView(panel, panel.findingsList), 5000)
+        verifyPlainWords(texts(panel.findingsList).concat(texts(panel.statusLine)), ["finding_unknown"])
+        compare(core.calls.slice(before).map(c => c.name), ["diagnostics.finding"])
+        panel.findingsList.selected(f.id)
+        verify(!shows(panel.findingsList, line), "you opened another")
+        verify(!shows(panel.findingDetail, "F-0fffff"), texts(panel.findingDetail).join(" | "))
+
+        // An answer that comes late says nothing of the finding open by then.
+        const late = nextCall(core, isTool("diagnostics.finding"))
+        panel.showFinding("F-0a1b2d")
+        answered[late.id] = true
+        core.respond(late.id, unknown)
+        wait(0)
+        compare(panel.selectedFinding, "F-0a1b2d")
+        verify(!shows(panel.findingsList, line) && !shows(panel.findingDetail, "F-0fffff"), texts(panel).join(" | "))
+    }
+
+    // Opened by hand, a finding is marked seen only while its page is on screen, and else when it
+    // next is: not by a read answered behind a tab, in a minimised window or under the bundle's
+    // preview.
+    function test_a_finding_is_seen_only_on_screen() { // spec: QA-113
+        const core = makeCore()
+        const panel = makePanel(core)
+        const host = panel.Window.window
+        load(core)
+        const f = Shapes.finding()
+        loadDiagnostics(core, [f])
+        tryVerify(() => panel.findingsList.repeater.count === 1, 5000)
+        findingRows(panel)[0].button.click()
+        const call = nextCall(core, isTool("diagnostics.finding"))
+        const seen = () => callsOf(core, "diagnostics.seen").length
+        panel.visible = false
+        answered[call.id] = true
+        core.respond(call.id, ok(Shapes.findingDetail(f, [])))
+        tryVerify(() => panel.findingDetail.finding !== null, 5000)
+        wait(0)
+        compare(seen(), 0, "behind a tab")
+        panel.visible = true
+        tryVerify(() => seen() === 1, 5000, "shown again")
+
+        const cameBack = at => {
+            wait(1100)
+            core.emit("diagnostics", "event", {kind: "finding_changed", finding: f.id, state: "came_back", was: "dismissed"})
+            answer(core, isTool("diagnostics.finding"),
+                   ok(Shapes.findingDetail(Object.assign({}, f, {state: "came_back", last_at: at}), [])))
+            tryVerify(() => panel.findingDetail.finding.last_at === at, 5000)
+            wait(0)
+        }
+        host.visibility = Window.Minimized
+        cameBack("2026-12-20T12:00:00.000Z")
+        compare(seen(), 1, "minimised")
+        host.visibility = Window.Windowed
+        tryVerify(() => seen() === 2, 5000, "the window is back")
+
+        panel.exportButton.click()
+        answer(core, isTool("diagnostics.bundle"), ok(previewOf(TestFiles.newDir("bundle-over-finding"))))
+        tryVerify(() => panel.bundlePreview.opened, 5000)
+        cameBack("2026-12-20T13:00:00.000Z")
+        compare(seen(), 2, "under the preview")
+        panel.bundlePreview.discardButton.click()
+        answer(core, isTool("diagnostics.bundle_discard"), ok({}))
+        tryVerify(() => seen() === 3, 5000, "the preview is gone")
+
+        // Back on screen by a link to another finding: that marks nothing.
+        wait(1100)
+        core.emit("diagnostics", "event", {kind: "finding_changed", finding: f.id, state: "came_back", was: "dismissed"})
+        const late = nextCall(core, isTool("diagnostics.finding"))
+        panel.visible = false
+        answered[late.id] = true
+        core.respond(late.id, ok(Shapes.findingDetail(Object.assign({}, f, {state: "came_back", last_at: "2026-12-20T14:00:00.000Z"}), [])))
+        tryVerify(() => panel.findingDetail.finding.last_at === "2026-12-20T14:00:00.000Z", 5000)
+        panel.visible = true
+        panel.showFinding("F-0a1b2d")
+        wait(50)
+        compare(seen(), 3, "a link brought the panel back")
+    }
+
+    // The link's finding comes into view as the panel fills, until you scroll: then it stays
+    // where you put it.
+    function test_a_links_finding_stays_in_view_until_you_scroll() { // spec: APP-020
+        const core = makeCore()
+        const panel = makePanel(core)
+        panel.Window.window.height = 400
+        panel.showFinding("F-0a1b2c")
+        load(core)
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(Shapes.finding(), [])))
+        loadDiagnostics(core, Shapes.quietFindings())
+        tryVerify(() => panel.findingsList.repeater.count === 5, 5000)
+        tryVerify(() => inView(panel, panel.findingDetail), 5000, "under the list that came later")
+        verify(panel.scroller.contentY > 0)
+        panel.scroller.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Home)
+        compare(panel.scroller.contentY, 0)
+        wait(1100)
+        core.emit("diagnostics", "event", {kind: "finding_changed", finding: "F-0a1b30", state: "dismissed", was: "came_back"})
+        answer(core, isTool("diagnostics.findings"), ok({findings: Shapes.quietFindings().slice(2)}))
+        tryVerify(() => panel.findingsList.repeater.count === 3, 5000)
+        wait(50)
+        compare(panel.scroller.contentY, 0, "where you scrolled to")
+    }
+
     function test_no_score_anywhere() { // spec: QA-116
         const core = makeCore()
         const panel = makePanel(core)

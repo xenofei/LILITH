@@ -1,7 +1,9 @@
 // One finding opened (QA-111, QA-113, QA-114), from `diagnostics.finding`: its page inline, its
 // known issue, what changed since the last run that worked, its fixes, the fixes run for it with
 // Undo, Snooze, Dismiss and Mark as fixed, and its newest occurrences. Opening a new or returned
-// finding marks it seen, each time it comes back.
+// finding marks it seen, each time it comes back, while its page is on screen (`onScreen`) and else
+// when it next is. One a link opened (`fromLink`: any program can open one) stays unseen, however
+// often its page is read, until you use its row or a control of its page (`used`).
 //
 // The fix buttons are the core's: `fixes` in the answer, `fixes_at` for its code and place with the
 // running core's labels. Each calls `diagnostics.fix {finding, fix}`; a fix that asks first answers
@@ -35,7 +37,13 @@ LCard {
     // Each workspace's name by its id, for the place.
     property var workspaceNames: ({})
 
+    // Whether the page can be read now, and whether a link opened its finding: the panel's.
+    property bool onScreen: true
+    property bool fromLink: false
+
     signal showJob(string jobId)
+    // Diagnostics holds no such finding: pruned, or an id somebody made up.
+    signal unknown()
     // "Make a bundle for this finding": the panel makes its preview.
     signal bundleAsked(string findingId)
 
@@ -77,6 +85,8 @@ LCard {
     }
     property bool running: false
     property var _seenAsked: ({})
+    // The last read of this finding failed: its error, never one of the finding open before.
+    property var _readError: null
 
     // The fixes that run the finding's check, long calls by their id (PDF-R22; the app's runtime
     // keeps the same ids out of the oldest call's 15 s: `LONG_FIXES` in lil-qt's answering.rs, and
@@ -104,10 +114,13 @@ LCard {
         _fixCall = null
         said("")
         askedFix = null
+        _readError = null
         if (findingId !== "")
             detailRead.request()
     }
     onFindingChanged: markSeen()
+    // Later, as a link brings the panel on screen before it says so (`fromLink`).
+    onOnScreenChanged: Qt.callLater(markSeen)
 
     // Says what a button did: `text`, or `prefix` and `error` for one that failed.
     function said(text, error, prefix) {
@@ -117,9 +130,15 @@ LCard {
         outcomePrefix = prefix || ""
     }
 
+    // You used its row or a control of its page.
+    function used() {
+        fromLink = false
+        markSeen()
+    }
+
     // Marks a new or returned finding seen: once each time it is new or comes back.
     function markSeen() {
-        if (!finding || (finding.state !== "new" && finding.state !== "came_back"))
+        if (fromLink || !onScreen || !finding || (finding.state !== "new" && finding.state !== "came_back"))
             return
         const key = finding.id + "|" + finding.state + "|" + finding.last_at
         if (_seenAsked[key])
@@ -155,6 +174,7 @@ LCard {
     }
 
     function runFix(fix) {
+        used()
         const callNo = ++_call
         running = true
         slow = false
@@ -212,6 +232,7 @@ LCard {
     // "Stop waiting": the check's call is dropped here and the buttons come back; the finding is
     // read again (the check goes on in the core, and its outcome comes as the finding's change).
     function stopWaiting() {
+        used()
         if (!_fixCall)
             return
         _fixCall.cancel()
@@ -222,6 +243,7 @@ LCard {
     // Snooze, Dismiss and Mark as fixed: `tool` on this finding, `done` saying what it did and
     // `failed` what didn't happen.
     function act(tool, args, done, failed) {
+        used()
         const callNo = ++_call
         running = true
         said("")
@@ -266,6 +288,7 @@ LCard {
     ]
 
     function undo(run) {
+        used()
         const fix = fixOf(run.fix)
         const label = fix ? fix.label : "the fix"
         const callNo = ++_call
@@ -290,6 +313,7 @@ LCard {
     }
 
     function copyId() {
+        used()
         Clipboard.copyText(String(finding.id))
         said(Words.copiedIdLine)
     }
@@ -314,6 +338,13 @@ LCard {
         args: ({id: root.findingId})
         topic: "diagnostics"
         active: root.active && root.findingId !== ""
+        onFailed: (error, args) => {
+            if (args.id !== root.findingId)
+                return
+            root._readError = error
+            if (error.code === "diagnostics.finding_unknown")
+                root.unknown()
+        }
         onTopicEvent: data => {
             if (!data || data.finding !== root.findingId)
                 return
@@ -333,7 +364,7 @@ LCard {
 
         ErrorLine {
             core: root.core
-            error: root.answer ? null : detailRead.error
+            error: root.answer ? null : root._readError
         }
         LineText {
             visible: root.finding !== null
@@ -351,6 +382,7 @@ LCard {
             // The card's title is its first sentence already.
             skip: root.title
             expanded: true
+            onExpandedChanged: root.used()
         }
 
         LineText {
@@ -445,7 +477,10 @@ LCard {
             text: Words.findingBundleLabel
             Accessible.description: Words.findingBundleDescription
             enabled: root.bundleEnabled
-            onClicked: root.bundleAsked(root.findingId)
+            onClicked: {
+                root.used()
+                root.bundleAsked(root.findingId)
+            }
         }
         LineText {
             objectName: "fixOutcome"
@@ -458,6 +493,7 @@ LCard {
             core: root.core
             error: root.outcomeError
             prefix: root.outcomePrefix
+            page.onExpandedChanged: root.used()
         }
 
         LineText {
