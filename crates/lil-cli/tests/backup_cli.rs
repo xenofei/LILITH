@@ -478,11 +478,13 @@ fn run_backs_up_to_the_drive_named_or_every_drive_and_status_shows_it() {
 #[test] // spec: OPS-076, OPS-078
 fn a_partial_backup_lists_its_files_and_exits_3() {
     let d = Drives::new(&["BLUE"], &[]);
-    // restic names a file it couldn't read by its full path; the core keeps it under the
-    // workspace's token.
+    // restic names a file it couldn't read by its full path, under the folder the core gave it:
+    // the workspace's canonical path (long names, as a short 8.3 TEMP path is not), which the
+    // core keeps under the workspace's token.
+    let ws = lil_platform::paths::strip_verbatim(&std::fs::canonicalize(&d.ws).unwrap());
     let unread = [
-        d.ws.join("notes").join("held.psd"),
-        d.ws.join("Ünïcödé space.txt"),
+        ws.join("notes").join("held.psd"),
+        ws.join("Ünïcödé space.txt"),
     ];
     let errors: Vec<String> = unread
         .iter()
