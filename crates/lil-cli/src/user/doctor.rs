@@ -115,7 +115,7 @@ impl Report {
         if state == "problem" {
             self.problems += 1;
         }
-        let _ = print_line(&format!("{state}: {detail}"));
+        let _ = print_line(&format!("{state}: {}", one_line(detail)));
     }
 
     fn ok(&mut self, detail: &str) {
@@ -134,6 +134,19 @@ impl Report {
     fn warning(&mut self, detail: &str) {
         self.line("warning", detail);
     }
+}
+
+/// `detail` on one line: `lil doctor` prints one line per check (Appendix D), while a check's
+/// detail puts each of its paths or reasons on its own line (Appendix M "App reports").
+fn one_line(detail: &str) -> String {
+    let mut out = String::new();
+    for part in detail.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !out.is_empty() {
+            out.push_str(if out.ends_with([':', '.']) { " " } else { "; " });
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 /// `lil doctor`.
@@ -1893,6 +1906,24 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A check's detail of several lines is still one line of `lil doctor`'s output.
+    #[test] // spec: ARCH-086
+    fn a_detail_of_several_lines_prints_on_one() {
+        for (detail, printed) in [
+            ("no orphans", "no orphans"),
+            (
+                "legacy names renamed:\na folder: .old\na ref: a.yaml",
+                "legacy names renamed: a folder: .old; a ref: a.yaml",
+            ),
+            (
+                "it never runs it.\r\nthe files: a.png",
+                "it never runs it. the files: a.png",
+            ),
+        ] {
+            assert_eq!(one_line(detail), printed);
+        }
+    }
 
     #[test] // spec: CORE-130
     fn each_kind_of_change_is_one_warning_with_the_hint() {

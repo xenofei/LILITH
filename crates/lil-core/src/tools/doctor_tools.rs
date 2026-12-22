@@ -1149,8 +1149,8 @@ async fn plain_binaries_check(d: &Doctor, store: &Store) -> DoctorCheck {
         ID,
         INFO,
         format!(
-            "{} tracked file(s) of the LFS baseline's classes are in plain git, not in Git LFS. \
-             To move them and their history into LFS, run `git lfs migrate import \
+            "{} tracked file(s) of the LFS baseline's classes are in plain git, not in Git LFS: \
+             to move them and their history into LFS, run `git lfs migrate import \
              --include=\"{}\" --everything` (it rewrites the history); lil doctor never runs \
              it{unchecked}\n{which}: {}",
             plain.len(),
