@@ -68,6 +68,7 @@ use lil_protocol::app::{
     ConfirmationView, DesktopSettings, HandlersWire, NotificationPath as PathWire, ShortcutWire,
     ToastsWire,
 };
+use lil_protocol::commit_trailers::is_finding_id;
 use lil_protocol::{CallerKind, Cover, EventKind, EventParams, codes};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -577,13 +578,20 @@ impl Notifier {
         self.post(AGENT_ACTIVITY, &self.ids.id("n"), &text).await
     }
 
-    /// A finding that needs you (QA-115; Appendix M "Notifications"): `title` over `body`, with
-    /// no launch target, tagged with the finding's id, so its next toast replaces this one.
+    /// A finding that needs you (QA-115; Appendix M "Notifications"): `title` over `body`,
+    /// tagged with the finding's id, so its next toast replaces this one, and launching
+    /// `<scheme>:diagnostics/<finding id>`. A `finding` that is no finding's id is the tag of
+    /// the toast that stands for several, which launches `<scheme>:diagnostics/findings`.
     pub async fn diagnostics(&self, finding: &str, title: &str, body: &str) -> NotifyOutcome {
+        let url = if is_finding_id(finding) {
+            lil_parse::finding_url(&self.scheme, finding)
+        } else {
+            lil_parse::findings_url(&self.scheme)
+        };
         let text = ToastText {
             title: title.to_string(),
             body: body.to_string(),
-            launch: None,
+            launch: Some(url),
             actions: ToastActions::None,
         };
         let outcome = self.post(DIAGNOSTICS, finding, &text).await;
