@@ -322,9 +322,10 @@ pub enum DevCommand {
     ///
     /// Finds user-profile paths (a drive letter or /x/ form, then Users, then a name that
     /// isn't a placeholder; write %USERPROFILE% instead), e-mail addresses other than
-    /// GitHub no-reply, noreply@anthropic.com, git@github.com and reserved test domains,
-    /// commit identities that aren't GitHub no-reply addresses, and the entries of the
-    /// private denylist. The denylist comes from the first of these that is there:
+    /// GitHub no-reply, noreply@anthropic.com, git@github.com, reserved test domains and the
+    /// third-party licence lines pinned in NOTICE, commit identities that aren't GitHub
+    /// no-reply addresses, and the entries of the private denylist. The denylist comes from
+    /// the first of these that is there:
     /// LIL_PRIVACY_DENYLIST (CI) and %USERPROFILE%\.lilith\privacy-denylist.txt. A blank
     /// variable is skipped. Without a denylist, or when the first one found has no entries, it
     /// refuses. A denylist finding
