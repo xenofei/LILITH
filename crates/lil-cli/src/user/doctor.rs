@@ -393,31 +393,32 @@ fn workspace_opened(global: &GlobalArgs, default: &Path, id: &str) -> Result<(),
 /// to gets that limit anew for its handshake.
 ///
 /// It ends in one of three ways, each looked at before a connect: no core on the pipe
-/// (`false`); something there (`true`): a core that answered, or a program that is still not a
-/// trusted core ([`ClientError::Untrusted`]; a core that is closing can look the same for a
+/// (`false`); something there (`true`): a core that answered, or a pipe that is still held by a
+/// program that is not a trusted core ([`ClientError::Untrusted`]) or that can't be opened
+/// ([`ClientError::Io`], access denied, say; a core that is closing can look like either for a
 /// moment), beside which the doctor goes on, reading the databases as beside a running core and
-/// offering no repair; or the limit used up.
+/// offering no repair (a later step's connect then says what is wrong); or the limit used up.
 ///
 /// # Errors
 /// [`ClientError::Timeout`]'s words when the limit is used up with no answer from a core and,
-/// last, none from such a program; a connect that runs out of time after such a program has
-/// answered counts as that program (the doctor's own look may have taken its one free pipe
-/// instance).
+/// last, no such pipe; a connect that runs out of time after such a pipe was seen counts as
+/// that pipe (the doctor's own look may have taken its one free pipe instance).
 fn core_started(global: &GlobalArgs, env: &Env) -> Result<bool, Exit> {
     // A pause between two looks, and the least time left worth a connect.
     const PAUSE: Duration = Duration::from_millis(25);
     let mut cfg = config(global, StartPolicy::NoStart)?;
     cfg.start = StartPolicy::NoStart;
     let deadline = std::time::Instant::now() + cfg.start_timeout;
-    // Whether the last answer, and any answer, of this wait was an untrusted program's.
-    let (mut last_untrusted, mut seen_untrusted) = (false, false);
+    // Whether the last answer, and any answer, of this wait was such a pipe's: an untrusted
+    // program's, or one that can't be opened.
+    let (mut last_held, mut seen_held) = (false, false);
     loop {
         if !core_running(env) {
             return Ok(false);
         }
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left <= PAUSE {
-            return if last_untrusted {
+            return if last_held {
                 Ok(true)
             } else {
                 Err(cannot_run(ClientError::Timeout))
@@ -433,11 +434,11 @@ fn core_started(global: &GlobalArgs, env: &Env) -> Result<bool, Exit> {
                 | ClientError::UnknownWorkspace { .. }
                 | ClientError::Protocol(_),
             ) => return Ok(true),
-            Err(ClientError::Timeout) if seen_untrusted => return Ok(true),
+            Err(ClientError::Timeout) if seen_held => return Ok(true),
             Err(e @ ClientError::Timeout) => return Err(cannot_run(e)),
             Err(e) => {
-                last_untrusted = matches!(e, ClientError::Untrusted { .. });
-                seen_untrusted |= last_untrusted;
+                last_held = matches!(e, ClientError::Untrusted { .. } | ClientError::Io(_));
+                seen_held |= last_held;
                 std::thread::sleep(PAUSE);
             }
         }

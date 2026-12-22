@@ -968,3 +968,54 @@ fn an_untrusted_program_on_the_pipe_leaves_the_later_checks_running() {
         "{with:?}"
     );
 }
+
+/// Asserts that the client, never starting a core, can't open `env`'s core pipe: access
+/// denied ([`lil_client::ClientError::Io`]).
+fn assert_access_denied(env: &TestEnv) {
+    let mut cfg = lil_client::ClientConfig::for_env(env.env.clone(), lil_protocol::CallerKind::Cli)
+        .expect("a client configuration");
+    cfg.start = lil_client::StartPolicy::NoStart;
+    match lil_client::blocking::BlockingClient::connect(&cfg) {
+        Err(lil_client::ClientError::Io(e)) => assert_eq!(e.raw_os_error(), Some(5), "{e}"),
+        other => panic!("expected access denied, got {:?}", other.map(drop)),
+    }
+}
+
+/// A pipe that is there but can't be opened (access denied) doesn't end the doctor: once the
+/// wait for a core has run out, it counts as running, and every later step runs as with no
+/// pipe there (here with no default workspace, so with the same lines).
+#[test] // spec: CORE-004
+fn a_pipe_that_cannot_be_opened_leaves_the_later_checks_running() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let without = env.lil(&["--non-interactive", "doctor"]);
+    let pipe = lil_testkit::DeniedPipe::hold(&env);
+    assert_access_denied(&env);
+    let with = env.lil(&["--non-interactive", "doctor"]);
+    drop(pipe);
+    assert_eq!(with.code, without.code, "{with:?}\n{without:?}");
+    assert_eq!(printed(&with), printed(&without), "{with:?}");
+}
+
+/// With a default workspace, the same pipe ends the doctor at step 3, whose connect says what is
+/// wrong in the client's own words, never that the core didn't answer in time.
+#[test] // spec: CORE-004
+fn a_pipe_that_cannot_be_opened_ends_the_workspace_step_with_its_own_words() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let ws = env.make_workspace("Ünïcödé ws");
+    env.register_workspace(&ws, true);
+    let pipe = lil_testkit::DeniedPipe::hold(&env);
+    let out = env.lil(&["--non-interactive", "doctor"]);
+    drop(pipe);
+    assert_eq!(out.code, 2, "{out:?}");
+    assert_eq!(
+        out.stderr.trim_end(),
+        std::io::Error::from_raw_os_error(5).to_string(),
+        "{out:?}"
+    );
+    assert!(
+        printed(&out)
+            .iter()
+            .any(|l| l.starts_with("ok: default workspace: ")),
+        "the steps before 3 ran: {out:?}"
+    );
+}

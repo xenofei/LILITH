@@ -3,6 +3,8 @@
 //! It is this test process, whose executable is not in the folder `lil` trusts its core in
 //! (ARCH-027), so a client refuses it as untrusted before it sends anything. It accepts each
 //! connection and closes it at once, keeping one instance of the pipe waiting, until dropped.
+//!
+//! `DeniedPipe`: a channel's core pipe that is there but refuses to be opened.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,6 +67,39 @@ impl Drop for UntrustedPipe {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+    }
+}
+
+/// A channel's core pipe that is there but can't be opened: one instance made for inbound
+/// data only, so a client that asks to read and write (as `lil` does) gets "access denied".
+/// It is never connected, so it stays there until dropped.
+pub struct DeniedPipe {
+    _server: tokio::net::windows::named_pipe::NamedPipeServer,
+    /// Last: the instance is closed before the runtime it is registered with.
+    _rt: tokio::runtime::Runtime,
+}
+
+impl DeniedPipe {
+    /// Makes `env`'s core pipe as an inbound-only instance; returned once it is there.
+    ///
+    /// # Panics
+    /// If the pipe is already there or can't be made.
+    pub fn hold(env: &TestEnv) -> DeniedPipe {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime for the denied pipe");
+        let server = rt.block_on(async {
+            tokio::net::windows::named_pipe::ServerOptions::new()
+                .first_pipe_instance(true)
+                .access_outbound(false)
+                .create(env.env.pipe_name())
+                .expect("the pipe is free")
+        });
+        DeniedPipe {
+            _server: server,
+            _rt: rt,
         }
     }
 }
