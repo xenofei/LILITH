@@ -491,7 +491,9 @@ Rectangle {
         ListView {
             id: fileList
             width: Math.min(280, Math.floor(parent.width / 3))
-            height: root.hits.length > 0 ? Math.floor(parent.height / 2) : parent.height
+            // With a search's lines, only as tall as its rows (at most half), so the lines sit
+            // right under the files.
+            height: root.hits.length > 0 ? Math.min(contentHeight, Math.floor(parent.height / 2)) : parent.height
             clip: true
             model: root.files
             activeFocusOnTab: true
