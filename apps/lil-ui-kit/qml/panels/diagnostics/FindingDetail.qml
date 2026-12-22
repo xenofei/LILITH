@@ -6,7 +6,10 @@
 // The fix buttons are the core's: `fixes` in the answer, `fixes_at` for its code and place with the
 // running core's labels. Each calls `diagnostics.fix {finding, fix}`; a fix that asks first answers
 // with its confirmation, which you answer in the app, and its `fix_ran` says how it went once you
-// approved it. A fix that failed says why, with its error's page (ErrorLine). Snooze
+// approved it. A fix that failed says why, with its error's page (ErrorLine). A fix that runs the
+// finding's check again is a long call (PDF-R22, keyed by its fix id): with no answer after
+// `slowWaitMs` it says so (SlowWaitLine, PDF-R23), and "Stop waiting" lets go of it here, gives the
+// buttons back and reads the finding again; the check goes on in the core. Snooze
 // (`diagnostics.snooze` for an hour, a day or a week), Dismiss (`diagnostics.dismiss`) and Mark as
 // fixed (`diagnostics.mark_fixed`) are offered while it is open, and each says what it did.
 // Messages and values come from outside: shown as untrusted text. No code, raw place or id is
@@ -62,10 +65,22 @@ LCard {
     property bool running: false
     property var _seenAsked: ({})
 
+    // The fixes that run the finding's check, long calls by their id (PDF-R22; the app's runtime
+    // keeps the same ids out of the oldest call's 15 s: `LONG_FIXES` in lil-qt's answering.rs).
+    // Every other fix is quick, timed as any call.
+    readonly property var longFixes: ["run_check_again"]
+    // The long fix out has waited `slowWaitMs` (CoreCall.SLOW_WAIT_MS; a test sets less).
+    property bool slow: false
+    property int slowWaitMs: CoreCall.SLOW_WAIT_MS
+    readonly property alias slowLine: slowLine
+    property var _fixCall: null
+
     // Another finding opened: its buttons are on, and a call still out for the last one says
     // nothing here when it ends.
     onFindingIdChanged: {
         running = false
+        slow = false
+        _fixCall = null
         said("")
         askedFix = null
         if (findingId !== "")
@@ -121,14 +136,15 @@ LCard {
     function runFix(fix) {
         const forId = findingId
         running = true
+        slow = false
         said("")
         askedFix = null
-        CoreCall.call(core, "diagnostics.fix", {finding: findingId, fix: fix.id}, {
+        const handlers = {
             owner: root,
             ok: r => {
                 if (root.findingId !== forId)
                     return
-                root.running = false
+                root._fixEnded()
                 const s = r.structured || {}
                 if (s.pending_confirmation) {
                     // Shown until the confirmation ends, whatever the answer.
@@ -151,11 +167,35 @@ LCard {
             error: e => {
                 if (root.findingId !== forId)
                     return
-                root.running = false
+                root._fixEnded()
                 root.said("", e, "\"" + fix.label + "\" didn't run: ")
                 root.detailRead.request()
             }
-        })
+        }
+        if (longFixes.indexOf(fix.id) >= 0) {
+            handlers.slowAfterMs = slowWaitMs
+            handlers.slow = () => {
+                if (root.findingId === forId)
+                    root.slow = true
+            }
+        }
+        _fixCall = CoreCall.call(core, "diagnostics.fix", {finding: findingId, fix: fix.id}, handlers)
+    }
+
+    function _fixEnded() {
+        _fixCall = null
+        running = false
+        slow = false
+    }
+
+    // "Stop waiting": the check's call is dropped here and the buttons come back; the finding is
+    // read again (the check goes on in the core, and its outcome comes as the finding's change).
+    function stopWaiting() {
+        if (!_fixCall)
+            return
+        _fixCall.cancel()
+        _fixEnded()
+        detailRead.request()
     }
 
     // Snooze, Dismiss and Mark as fixed: `tool` on this finding, `done` saying what it did and
@@ -341,6 +381,13 @@ LCard {
                     onClicked: root.undo(modelData)
                 }
             }
+        }
+        SlowWaitLine {
+            id: slowLine
+            objectName: "fixSlowLine"
+            shown: root.slow
+            buttonDescription: "Stops waiting for the check. The core carries on with it; the finding is read again."
+            onChosen: root.stopWaiting()
         }
         LineText {
             visible: root.findingOpen
