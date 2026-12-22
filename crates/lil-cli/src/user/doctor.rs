@@ -174,9 +174,16 @@ pub(super) fn run(global: &GlobalArgs) -> Result<i32, Exit> {
     }
 
     // 2b.
-    if let Some((default, _)) = &workspace {
+    if let Some((default, id)) = &workspace {
         let blocked = match workspace_state_db(&env, default) {
-            Ok(path) => state_db(global, &env, &Db::workspace(path), interactive, &mut report)?,
+            Ok(path) => workspace_db(
+                global,
+                &env,
+                &Db::workspace(path),
+                (default, id),
+                interactive,
+                &mut report,
+            )?,
             Err(e) => {
                 report.problem(&format!(
                     "the local folder of the workspace {} can't be found: {e} — check that \
@@ -303,7 +310,74 @@ fn state_db(
     report: &mut Report,
 ) -> Result<Option<String>, Exit> {
     let running = core_started(global, env)?;
-    Ok(check_state_db(env, db, interactive, running, report))
+    let state = inspect_state_db(&db.path, !running, db.known);
+    Ok(check_state_db(env, db, interactive, running, state, report))
+}
+
+/// Step 2b: [`state_db`] for the default workspace's `state.db` at `db`. A core that serves
+/// opens this workspace in the background once it serves, and that open creates the
+/// database: while it runs, the database may hold a rollback journal or a lock. So, with a core
+/// running, a database read as having a hot journal or as damaged is read again once the
+/// workspace's open is over ([`workspace_opened`]). The other states need no wait, and
+/// leftover side files never get one: an open would make a fresh database beside them.
+fn workspace_db(
+    global: &GlobalArgs,
+    env: &Env,
+    db: &Db,
+    (default, id): (&Path, &str),
+    interactive: bool,
+    report: &mut Report,
+) -> Result<Option<String>, Exit> {
+    let mut running = core_started(global, env)?;
+    let mut state = inspect_state_db(&db.path, !running, db.known);
+    if running
+        && matches!(
+            state,
+            StateFileState::HotJournal | StateFileState::Damaged(_)
+        )
+    {
+        workspace_opened(global, default, id)?;
+        running = core_started(global, env)?;
+        state = inspect_state_db(&db.path, !running, db.known);
+    }
+    Ok(check_state_db(env, db, interactive, running, state, report))
+}
+
+/// Waits until the running core's open of the workspace `id` (at `default`) is over, or isn't
+/// happening: one light read in it (`projects.list`), never starting a core. A call in the
+/// workspace joins its open when one runs, and an open that fails answers an error; either
+/// answer, or the core going away, ends the wait. The connect and the read together have the
+/// client's start limit (`start_timeout`).
+///
+/// # Errors
+/// The client's words for a core that doesn't answer in time ([`ClientError::Timeout`]).
+fn workspace_opened(global: &GlobalArgs, default: &Path, id: &str) -> Result<(), Exit> {
+    let mut cfg = config(global, StartPolicy::NoStart)?;
+    cfg.start = StartPolicy::NoStart;
+    cfg.workspace = id.to_string();
+    cfg.workspace_origin = Some(WorkspaceOrigin {
+        path: default.to_path_buf(),
+        source: WorkspaceSource::Default,
+    });
+    let limit = cfg.start_timeout;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let timed_out = match BlockingClient::connect(&cfg) {
+            Ok(client) => matches!(
+                client.call_tool("projects.list", Map::new(), None),
+                Err(ClientError::Timeout)
+            ),
+            Err(e) => matches!(e, ClientError::Timeout),
+        };
+        let _ = tx.send(timed_out);
+    });
+    match rx.recv_timeout(limit) {
+        Ok(true) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(cannot_run(ClientError::Timeout))
+        }
+        // Answered (an error answer included), or the core went away: the open is over.
+        Ok(false) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(()),
+    }
 }
 
 /// Whether a core runs on the channel, once it has finished starting: while one is there,
@@ -345,18 +419,18 @@ fn core_started(global: &GlobalArgs, env: &Env) -> Result<bool, Exit> {
     }
 }
 
-/// [`state_db`] once whether a core runs is known (`running`).
+/// [`state_db`] once whether a core runs (`running`) and what the database is (`state`, read
+/// with `immutable=1` only while none runs) are known.
 fn check_state_db(
     env: &Env,
     db: &Db,
     interactive: bool,
     running: bool,
+    mut state: StateFileState,
     report: &mut Report,
 ) -> Option<String> {
     let path = &db.path;
     let label = db.label;
-    // A running core may be writing it: then never `immutable=1`.
-    let mut state = inspect_state_db(path, !running, db.known);
     if state == StateFileState::HotJournal {
         let what = format!(
             "{label} at {} was left mid-write by a crash",

@@ -597,9 +597,58 @@ fn held_core(env: &TestEnv) -> (lil_testkit::KillOnDrop, PathBuf) {
     (core, gate)
 }
 
-/// Lets a [`held_core`] go on starting.
+/// Lets a [`held_core`] go on starting, or a [`held_open`] go on opening.
 fn release(gate: &Path) {
     std::fs::write(gate, b"").unwrap();
+}
+
+/// The first bytes of a rollback journal, as SQLite writes them while it creates a database.
+const JOURNAL_START: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+
+/// A registered default workspace on `env` and the path of its `state.db` (its folder made).
+fn default_workspace_db(env: &TestEnv) -> PathBuf {
+    let ws = env.make_workspace("Ünïcödé ws");
+    env.register_workspace(&ws, true);
+    let db = env
+        .env
+        .workspace_local_dir(&ws)
+        .expect("the workspace's local folder")
+        .join("state.db");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    db
+}
+
+/// Waits until `path` exists; `what` names it in the failure.
+fn wait_for_file(path: &Path, what: &str) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !path.exists() {
+        assert!(std::time::Instant::now() < until, "{what}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// A core started on `env` whose opens of a workspace wait at the open gate (the workspace's
+/// locks held, its `state.db` not yet opened) until [`release`] makes the gate's file;
+/// returned once the core's own open of the default workspace waits there.
+fn held_open(env: &TestEnv) -> (lil_testkit::KillOnDrop, PathBuf) {
+    let gate = env.root().join("open-gate");
+    let core = lil_testkit::CoreFixture::spawn_raw_with_env(
+        env,
+        &[("LIL_TEST_OPEN_GATE", &gate.display().to_string())],
+    );
+    wait_for_file(
+        &beside(&gate, ".reached"),
+        "the core never reached its open gate",
+    );
+    (core, gate)
+}
+
+/// The stdout lines of `doctor` to its end.
+fn all_lines(doctor: &mut lil_testkit::LilChild) -> Vec<String> {
+    doctor
+        .stdout_lines()
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .collect()
 }
 
 /// A core that is still starting (here held before it opens the suite `state.db`, a first
@@ -612,11 +661,7 @@ fn doctor_waits_for_a_starting_core_before_it_checks_the_database() {
     let (_core, gate) = held_core(&env);
     // As SQLite leaves them while a first start creates the database.
     std::fs::write(&db, b"").unwrap();
-    std::fs::write(
-        beside(&db, "-journal"),
-        [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7],
-    )
-    .unwrap();
+    std::fs::write(beside(&db, "-journal"), JOURNAL_START).unwrap();
     let mut doctor = env.lil_spawn(&["--non-interactive", "doctor"]);
     // The core finishes its start: its journal goes as its database is made.
     std::fs::remove_file(beside(&db, "-journal")).unwrap();
@@ -692,11 +737,15 @@ fn a_core_that_starts_while_the_question_is_asked_keeps_the_database() {
 }
 
 /// A core that never finishes starting doesn't hang the doctor: it ends with the client's words
-/// for a core that doesn't answer, and says nothing about the database.
+/// for a core that doesn't answer, and says nothing about the database, the rollback journal
+/// beside it included.
 #[test] // spec: CORE-004
 fn a_core_that_never_finishes_starting_ends_the_doctor() {
     let env = TestEnv::with_label("Ünïcödé space");
+    let db = env.env.suite_state_db();
     let (_core, _gate) = held_core(&env);
+    std::fs::write(&db, b"").unwrap();
+    std::fs::write(beside(&db, "-journal"), JOURNAL_START).unwrap();
     let out = env.lil(&["--non-interactive", "doctor"]);
     assert_eq!(out.code, 2, "{out:?}");
     assert_eq!(
@@ -705,4 +754,121 @@ fn a_core_that_never_finishes_starting_ends_the_doctor() {
         "{out:?}"
     );
     assert!(!out.stdout.contains("state database"), "{out:?}");
+}
+
+/// A workspace open still running (here held before it opens the workspace's `state.db`, a
+/// first open's rollback journal beside it) is waited for: the doctor's read in the workspace
+/// joins the open, and the database is checked again once the open is over: no crash.
+#[test] // spec: CORE-004
+fn doctor_waits_for_a_workspace_open_before_it_reports_a_crash() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let db = default_workspace_db(&env);
+    std::fs::write(&db, b"").unwrap();
+    std::fs::write(beside(&db, "-journal"), JOURNAL_START).unwrap();
+    let (_core, gate) = held_open(&env);
+    let mut doctor = env.lil_spawn(&["--non-interactive", "doctor"]);
+    // The doctor's call has joined the held open, or the doctor ended without one.
+    let joined = beside(&gate, ".joined");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !joined.exists() && doctor.wait(std::time::Duration::ZERO).is_none() {
+        assert!(
+            std::time::Instant::now() < until,
+            "{}",
+            doctor.stderr_so_far()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // The open finishes: its journal goes as its database is made.
+    std::fs::remove_file(beside(&db, "-journal")).unwrap();
+    release(&gate);
+    let lines = all_lines(&mut doctor);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == "ok: the workspace state database is healthy"),
+        "{lines:?}\n{}",
+        doctor.stderr_so_far()
+    );
+    assert!(!lines.iter().any(|l| l.contains("mid-write")), "{lines:?}");
+}
+
+/// A real leftover journal the core refuses when it opens the workspace: the doctor's read
+/// gets the core's error, and the database, checked again, is reported as with no core.
+#[test] // spec: CORE-004
+fn doctor_reports_a_leftover_workspace_journal_the_core_refuses() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let db = default_workspace_db(&env);
+    env.write_hot_journal_db(&db, 1);
+    let (before, journal_before) = (sha256_file(&db), sha256_file(&beside(&db, "-journal")));
+    let (_core, gate) = held_open(&env);
+    release(&gate);
+    let out = env.lil(&["--non-interactive", "doctor"]);
+    assert_eq!(out.code, 1, "{out:?}");
+    assert!(
+        printed(&out).contains(
+            &format!(
+                "problem: the workspace state database at {} was left mid-write by a crash — \
+                 run lil doctor interactively to let SQLite finish its recovery",
+                db.display()
+            )
+            .as_str()
+        ),
+        "{out:?}"
+    );
+    assert_eq!(sha256_file(&db), before, "nothing was changed");
+    assert_eq!(sha256_file(&beside(&db, "-journal")), journal_before);
+}
+
+/// A core that starts while the set-aside question of the workspace database is on screen:
+/// after the `y`, nothing is set aside, and the doctor says to stop the core first.
+#[test] // spec: CORE-004
+fn a_core_that_starts_while_the_workspace_question_is_asked_keeps_its_database() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let db = default_workspace_db(&env);
+    std::fs::write(&db, vec![0xAB_u8; 4096]).unwrap();
+    let before = sha256_file(&db);
+    let mut doctor = env.lil_spawn_answering(&["doctor"]);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !doctor
+        .stderr_so_far()
+        .contains("Set it aside as state.db.damaged-")
+    {
+        assert!(
+            std::time::Instant::now() < until,
+            "never asked: {}",
+            doctor.stderr_so_far()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let (_core, _gate) = held_core(&env);
+    doctor.answer("y");
+    let lines = all_lines(&mut doctor);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("problem: the workspace state database")
+                && l.ends_with("stop it first (lil core stop), then run lil doctor again")),
+        "{lines:?}"
+    );
+    assert_eq!(sha256_file(&db), before, "nothing was changed");
+    assert!(set_aside_files(&db).is_empty());
+}
+
+/// A workspace open that never finishes doesn't hang the doctor: it ends with the client's
+/// words for a core that doesn't answer, and says nothing about the workspace database.
+#[test] // spec: CORE-004
+fn a_workspace_open_that_never_finishes_ends_the_doctor() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let db = default_workspace_db(&env);
+    std::fs::write(&db, b"").unwrap();
+    std::fs::write(beside(&db, "-journal"), JOURNAL_START).unwrap();
+    let (_core, _gate) = held_open(&env);
+    let out = env.lil(&["--non-interactive", "doctor"]);
+    assert_eq!(out.code, 2, "{out:?}");
+    assert_eq!(
+        out.stderr.trim_end(),
+        "The LILITH core did not answer in time.",
+        "{out:?}"
+    );
+    assert!(!out.stdout.contains("workspace state database"), "{out:?}");
 }
