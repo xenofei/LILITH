@@ -4,7 +4,8 @@
 // everything in order (Diagnostics' checks all passing), the same with problems on each card and
 // findings that need you, scrolled to its end, the panel docked in the shell's Default layout,
 // each with Diagnostics answered, and the Backups panel's empty state; and the quiet panel's states
-// (findings-none, findings-some, finding-open, health-card and suggested-setup) with the
+// (findings-none, findings-some, finding-open, finding-open-end with its id line, health-card and
+// suggested-setup) with the
 // confirmations its buttons ask (suggested-setup-confirmation, orphan-trash-confirmation and
 // restart-core-confirmation); and the bundle's preview (bundle-preview, bundle-save-step) and the
 // bundle saved (bundle-saved). Each grab must have the window's size and not be one flat colour.
@@ -387,6 +388,12 @@ TestCase {
             const at = b.mapToItem(host.contentItem, 0, 0)
             verify(b.visible && at.y >= 0 && at.y + b.height <= host.height, b.text + " is in the grab: " + at.y)
         }
+        // Its last line, the id with Copy.
+        host.panel.scroller.contentY = host.panel.findingDetail.y
+        const id = host.panel.findingDetail.idLine
+        const end = id.mapToItem(host.contentItem, 0, id.height).y
+        verify(id.visible && end <= host.height, "the id line is in the grab: " + end)
+        save(host, "finding-open-end")
     }
 
     function test_grab_health_card() { // spec: QA-117
