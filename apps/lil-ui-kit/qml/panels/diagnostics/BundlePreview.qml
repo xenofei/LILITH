@@ -555,6 +555,20 @@ Rectangle {
             }
         }
 
+        // The panels' focus ring round the file list while it has the keyboard focus.
+        Rectangle {
+            objectName: "fileListFocus"
+            x: fileList.x
+            y: fileList.y
+            width: fileList.width
+            height: fileList.height
+            visible: fileList.activeFocus
+            color: "transparent"
+            radius: Theme.radius
+            border.color: Theme.focus
+            border.width: Theme.focusWidth
+        }
+
         ListView {
             id: hitList
             visible: root.hits.length > 0
