@@ -390,7 +390,7 @@ fn workspace_opened(global: &GlobalArgs, default: &Path, id: &str) -> Result<(),
 /// answers only once its suite `state.db` is open. A core that is gone meanwhile (it may have
 /// stopped on its database), or that answered nothing, is looked for again: another may have
 /// started. The looking has one client start limit (`start_timeout`); a core it has connected
-/// to gets that limit anew for its handshake.
+/// to gets, for its handshake, what was left of the limit when that connect began, counted anew.
 ///
 /// It ends in one of three ways, each looked at before a connect: no core on the pipe
 /// (`false`); something there (`true`): a core that answered, or a pipe that is still held by a
