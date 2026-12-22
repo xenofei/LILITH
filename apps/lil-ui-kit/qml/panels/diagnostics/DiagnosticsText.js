@@ -315,6 +315,12 @@ function removedKind(kind) {
     return (removedKinds[kind] || [kind])[0]
 }
 
+// The finding page's action that makes a bundle from the finding (QA-120): its occurrences and
+// the logs of their time, previewed as "Export diagnostics bundle" is.
+const findingBundleLabel = "Make a bundle for this finding"
+const findingBundleDescription = "Makes a diagnostics bundle of this finding and the logs of its time, "
+    + "and shows it before anything is saved."
+
 // The lines the save step shows (PDF-R18, QA-121). None of them says the bundle holds no names:
 // the removal is best effort.
 const checkPreviewLine = "Look through the preview before you share the bundle: LILITH removes the names "
