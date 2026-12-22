@@ -62,10 +62,11 @@
 //!   `non_interactive: false` and that shares `backups.v1` (else `caller.not_allowed`), each
 //!   with an in-flight permit, outside the call journal and idempotency; the password is never
 //!   logged. `backup/sheet_shown` (Appendix L "The recovery sheet") goes to the backup services
-//!   for a `ui:*` or `cli` session that shares `backups.v1` (else `caller.not_allowed`), with an
-//!   in-flight permit, outside the call journal and idempotency: they answer it only for the
-//!   session that got the add's answer. `backup/add_state` goes to them the same way, for any
-//!   such session, and changes nothing.
+//!   for a `ui:*` session that shares `backups.v1` (else `caller.not_allowed`: only the app
+//!   adds a drive), with an in-flight permit, outside the call journal and idempotency: they
+//!   answer it only for the session that got the add's answer. `backup/add_state` goes to them
+//!   the same way, for any `ui:*` or `cli` session that shares `backups.v1`, and changes
+//!   nothing.
 //!   `core/drain` and `lil/*` run on the connection's reader ([`Router::runs_inline`]): they
 //!   are cheap and take no in-flight permit, so they are not refused or delayed for want of
 //!   one. Reading stays in order, though: one read after a request that waits for a permit
@@ -1046,8 +1047,9 @@ impl RpcRouter {
         let refused = |error: ErrorBody| {
             outcome::<BackupSheetShownResult>(id.clone(), Outcome::Error { error })
         };
-        let owner = matches!(session.caller, CallerKind::Ui(_) | CallerKind::Cli);
-        if !owner || !session.capabilities.iter().any(|c| c == BACKUPS_CAPABILITY) {
+        // Only the app adds a drive, so only an app's session can have a sheet to confirm.
+        let app = matches!(session.caller, CallerKind::Ui(_));
+        if !app || !session.capabilities.iter().any(|c| c == BACKUPS_CAPABILITY) {
             tracing::warn!(conn_id = conn.conn_id, caller = %session.caller, destination = %p.destination, trace_id, "backup/sheet_shown refused: the caller can't have a sheet");
             return Some(refused(ErrorBody::new(
                 &codes::CALLER_NOT_ALLOWED,
