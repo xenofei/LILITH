@@ -157,9 +157,10 @@ TestCase {
         answer(core, isTool("desktop.get"), {notifications: {}, quiet_while_fullscreen: true, fullscreen_autopause: true,
             keep_awake_gpu: true, keep_awake_available: o.keepAwake !== false,
             notification_path: o.path || {toasts: "ready", shortcut: "ok", handlers: "ok"}})
-        // Everything in order: every file recorded and every recorded file there. A missing model
-        // or an orphan file raises no finding (CORE-164: Diagnostics shows the states and
-        // `lil doctor` counts them as info), so the "All checks pass" grabs show none.
+        // Everything in order: every model file recorded and every recorded one there. No check or
+        // detector covers the model inventory (Appendix M's lists name none), so a missing model
+        // or an orphan model file is no finding: Diagnostics shows the states (CORE-164) and
+        // `lil doctor` counts them as info. The "All checks pass" grabs show none of them.
         answer(core, isTool("models.report"), o.report || {root: "D:\\comfy", refreshed: "2026-10-30T10:00:00Z", registry: "ok", models: [
             {path: "checkpoints\\example-xl.safetensors", size: 6938000000, sha256: "aa", family: "sdxl", states: [], model_id: "m_xl", model_name: "Example XL", untrusted: true},
             {path: "loras\\style.safetensors", size: 144000000, sha256: "bb", family: null, states: ["duplicate", "unknown_family"], model_id: "m_style", model_name: "Example style", untrusted: true},
