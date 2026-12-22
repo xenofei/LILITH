@@ -480,13 +480,17 @@ fn hot_journal_recovery_then_set_aside_when_still_unusable() {
     assert_eq!(status.code, 0, "{status:?}");
 }
 
-/// The `warning:` line after the suite database is set aside while `suite.toml` lists a backup
-/// drive (Appendix L "`lil doctor`'s backup checks").
+/// The two `warning:` lines after the suite database is set aside while `suite.toml` lists a
+/// backup drive (Appendix L "`lil doctor`'s backup checks"), in this order.
+const BACKUP_TIMES_SET_ASIDE: &str = "warning: LILITH no longer knows when it last backed up, so \
+    it says there are no backups yet until your next one — any backups on your drives are still \
+    there.";
 const MARKS_SET_ASIDE: &str = "warning: a backup drive may be listed whose recovery sheet you \
     never got — if you have the recovery sheet for your backup drives, there is nothing to do. \
     If you don't, remove every backup drive in the Backups panel, then add them again: the \
-    first one you add shows a new sheet. Backups made before that can't be opened without the \
-    old sheet, so back up again afterwards.";
+    first one you add shows a new sheet. If LILITH says a drive already holds backups, add it \
+    anyway. Backups made before that can't be opened without the old sheet, so back up again \
+    afterwards.";
 
 /// A backup drive's record appended to `suite.toml`. No volume holds it.
 fn with_a_backup_drive(env: &TestEnv) {
@@ -518,7 +522,12 @@ fn a_suite_set_aside_with_a_backup_drive_says_what_to_check() {
         .iter()
         .position(|l| l.starts_with("fixed:") && l.contains("set aside as state.db.damaged-"))
         .unwrap_or_else(|| panic!("{out:?}"));
-    assert_eq!(lines.get(fixed + 1), Some(&MARKS_SET_ASIDE), "{out:?}");
+    assert_eq!(
+        lines.get(fixed + 1),
+        Some(&BACKUP_TIMES_SET_ASIDE),
+        "{out:?}"
+    );
+    assert_eq!(lines.get(fixed + 2), Some(&MARKS_SET_ASIDE), "{out:?}");
 
     // No backup drive: no line.
     let env = TestEnv::with_label("Ünïcödé space");
@@ -526,6 +535,7 @@ fn a_suite_set_aside_with_a_backup_drive_says_what_to_check() {
     let out = env.lil_with_stdin(&["doctor"], YES);
     assert_eq!(out.code, 0, "{out:?}");
     assert!(!out.stdout.contains("recovery sheet"), "{out:?}");
+    assert!(!out.stdout.contains("last backed up"), "{out:?}");
 
     // Answered no: nothing set aside, no line.
     let env = TestEnv::with_label("Ünïcödé space");
@@ -534,6 +544,7 @@ fn a_suite_set_aside_with_a_backup_drive_says_what_to_check() {
     let out = env.lil_with_stdin(&["doctor"], "n\n");
     assert_eq!(out.code, 1, "{out:?}");
     assert!(!out.stdout.contains("recovery sheet"), "{out:?}");
+    assert!(!out.stdout.contains("last backed up"), "{out:?}");
 }
 
 /// A workspace database set aside, a backup drive listed: no line, since the marks are in the
@@ -563,4 +574,5 @@ fn a_workspace_set_aside_says_nothing_of_backup_drives() {
         !out.stdout.contains("recovery sheet you never got"),
         "{out:?}"
     );
+    assert!(!out.stdout.contains("last backed up"), "{out:?}");
 }

@@ -378,8 +378,8 @@ impl SheetAck {
 }
 
 impl OpenAdd {
-    /// Its undo has begun: its call ended before its hook ([`CallEnd::unsettled`]), or
-    /// its answer didn't reach the app that asked ([`OpenAddGuard::begin_undo`]).
+    /// Its undo has begun: its call ended before its hook ([`CallEnd::unsettled`]), or it was
+    /// decided to be undone ([`Backups::decide_open`], or a late acknowledgement).
     fn undoing(&self) -> bool {
         self.undoing.load(Ordering::SeqCst) || self.ended.unsettled()
     }
@@ -2280,6 +2280,8 @@ impl Backups {
             return Err(e.to_error(trace));
         }
         if let Err(e) = self.shared.secrets.set(&entry(&id), &password) {
+            // An add that took the existing password, listed with no password here.
+            let mut listed = false;
             if let Err(e) = records::remove(&self.env, &id, &self.fp).await {
                 // Nothing else goes while the record stays, so no drive is listed without its
                 // repository. A new password's add keeps its mark and stays hidden, left to the
@@ -2294,6 +2296,8 @@ impl Backups {
                     if !left.iter().any(|(l, _)| *l == id) {
                         left.push((id.clone(), Left::Unremoved));
                     }
+                } else {
+                    listed = true;
                 }
             } else {
                 self.undo(&plan.volume.root, Some(&record.repo_id), &id, existed)
@@ -2302,14 +2306,21 @@ impl Backups {
                     self.forget_unseen(&id).await;
                 }
             }
-            return Err(ErrorBody::new(
-                &codes::STORE_IO,
-                format!(
-                    "The backup password can't be saved in Credential Manager: {}",
-                    e.0
-                ),
-                trace,
-            ));
+            let mut message = format!(
+                "The backup password can't be saved in Credential Manager: {}",
+                e.0
+            );
+            if listed {
+                if !message.ends_with('.') {
+                    message.push('.');
+                }
+                let label = &record.label;
+                message.push_str(&format!(
+                    " {label} is still listed, but its password isn't on this PC: run lil backup \
+                     reconnect, or remove {label} in the Backups panel."
+                ));
+            }
+            return Err(ErrorBody::new(&codes::STORE_IO, message, trace));
         }
         tracing::info!(destination = %id, new_password = plan.first.is_none(), "a backup drive was added");
         let recovery_sheet = plan.first.is_none().then(|| {
@@ -2532,9 +2543,10 @@ impl Backups {
     /// sheet"): the app that asked for the add that made the password shows its recovery sheet,
     /// so the add stands. Its mark is cleared and it is listed before the answer, so a core
     /// that stops after it keeps the add; the add's task then drops its entry and announces
-    /// it. A mark that can't be cleared undoes the add, as an unacknowledged one is undone, and
-    /// refuses the acknowledgement (`state.unavailable`, "Nothing was added. …"). Again for an
-    /// add that stands: `ok`. Refused: from another session
+    /// it. A clear that reports an error is decided by the mark read back: still there, the add
+    /// is undone, as an unacknowledged one is, and the acknowledgement refused
+    /// (`state.unavailable`, "Nothing was added. …"); gone, the add stands (`ok`); unreadable,
+    /// it gets no answer ([`SheetAnswer::Unanswered`]). Again for an add that stands: `ok`. Refused: from another session
     /// (`caller.not_allowed`, [`SHEET_NOT_YOURS`]); for an id that is no such add
     /// (`params.invalid`, [`SHEET_UNKNOWN`]); late, while the add is undone (`backup.busy`,
     /// [`ADD_UNDOING`]) or once it is (`state.unavailable`).
@@ -2619,7 +2631,17 @@ impl Backups {
                     .iter()
                     .any(|(id, l)| id == destination && *l == Left::Unknown) =>
                 {
-                    Heard::Unsettled
+                    // Another session's add is refused as a settled one is; only the session
+                    // that asked gets no answer.
+                    match self
+                        .settled_sheets
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get(destination)
+                    {
+                        Some(s) if s.session != session => Heard::NotYours,
+                        _ => Heard::Unsettled,
+                    }
                 }
                 None => match self
                     .settled_sheets

@@ -444,9 +444,11 @@ fn state_db(env: &Env, db: &Db, interactive: bool, report: &mut Report) -> Optio
                 names.join(", "),
                 db.fresh
             ));
-            // The marks of the drives whose sheet wasn't known to be seen went with it: such a
-            // drive is now listed as any other.
+            // What it knew of backups went with it: when each workspace was last backed up,
+            // and the marks of the drives whose sheet wasn't known to be seen (such a drive is
+            // now listed as any other).
             if db.holds_marks && lists_backup_drives(env) {
+                report.warning(BACKUP_TIMES_SET_ASIDE);
                 report.warning(MARKS_SET_ASIDE);
             }
             None
@@ -458,7 +460,14 @@ fn state_db(env: &Env, db: &Db, interactive: bool, report: &mut Report) -> Optio
     }
 }
 
-/// The `warning:` after the suite database was set aside while `suite.toml` lists a backup
+/// The first `warning:` after the suite database was set aside while `suite.toml` lists a
+/// backup drive (Appendix L "`lil doctor`'s backup checks"): what the runs learned (the newest
+/// backup of each workspace and drive) was in it, so the status says there are no backups yet
+/// till the next one; nothing on the drives changed.
+const BACKUP_TIMES_SET_ASIDE: &str = "LILITH no longer knows when it last backed up, so it says \
+    there are no backups yet until your next one — any backups on your drives are still there.";
+
+/// The second `warning:` after the suite database was set aside while `suite.toml` lists a backup
 /// drive (Appendix L "`lil doctor`'s backup checks"): the marks of the drives whose recovery
 /// sheet isn't known to have been seen were in it, so such a drive is listed as any other. All
 /// drives share one password; a new one (and its sheet) comes only with an add once no drive
@@ -466,8 +475,9 @@ fn state_db(env: &Env, db: &Db, interactive: bool, report: &mut Report) -> Optio
 const MARKS_SET_ASIDE: &str = "a backup drive may be listed whose recovery sheet you never got \
     — if you have the recovery sheet for your backup drives, there is nothing to do. If you \
     don't, remove every backup drive in the Backups panel, then add them again: the first one \
-    you add shows a new sheet. Backups made before that can't be opened without the old sheet, \
-    so back up again afterwards.";
+    you add shows a new sheet. If LILITH says a drive already holds backups, add it anyway. \
+    Backups made before that can't be opened without the old sheet, so back up again \
+    afterwards.";
 
 /// The set-aside question for the database itself.
 const SET_ASIDE_QUESTION: &str =

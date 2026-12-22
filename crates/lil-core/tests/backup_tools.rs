@@ -6139,6 +6139,22 @@ fn an_acknowledgement_whose_mark_cant_be_read_is_decided_by_the_retry() {
             checking(&mut app) == [id.clone()]
         });
         assert_eq!(add_state_read(&mut app, &id), ("undoing".to_string(), None));
+        // Another app's acknowledgement is refused as for a settled add, its connection kept;
+        // only the session that asked gets no answer.
+        let other = app.method("backup/sheet_shown", json!({"destination": id}));
+        assert_eq!(
+            other["result"]["error"]["code"], "caller.not_allowed",
+            "{other}"
+        );
+        assert_eq!(
+            other["result"]["error"]["message"], SHEET_NOT_YOURS,
+            "{other}"
+        );
+        assert_eq!(
+            checking(&mut app),
+            std::slice::from_ref(&id),
+            "the connection is still served"
+        );
         assert_eq!(
             lil_core::backup::records::load(&fx.env.env).unwrap().len(),
             1
@@ -6327,6 +6343,9 @@ fn a_set_aside_suite_database_lists_an_undecided_add_and_only_removing_every_dri
     // Every drive removed: the next add makes a new password and shows its sheet.
     remove(&mut app, &again);
     remove(&mut app, &second);
+    // The drive still holds the old repositories, which no destination names now: the panel
+    // says it holds backups, and adding it anyway works.
+    assert_eq!(candidate(&mut app, GUID)["has_backups"], true);
     init_as(&fx, "dddd4444");
     let fresh = add(&mut app, GUID);
     assert!(fresh["recovery_sheet"].is_object(), "{fresh}");
@@ -6340,6 +6359,102 @@ fn a_set_aside_suite_database_lists_an_undecided_add_and_only_removing_every_dri
     );
     // The old repository is untouched.
     assert_eq!(std::fs::read(&old_marker).unwrap(), old_marker_text);
+    drop(app);
+    fx.stop();
+}
+
+/// The password can't be saved for an add that took the existing password, and its record
+/// can't be forgotten either: its record and empty repository stay, listed, and the answer says
+/// so and what to do; a run says to reconnect it, and `lil backup reconnect` offers it.
+#[test] // spec: OPS-050, OPS-103
+fn a_failed_add_of_a_second_drive_whose_record_stays_says_how_to_fix_it() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    add_drive(&mut app);
+    fx.store.refuse_set.store(true, Ordering::SeqCst);
+    // The second add's record is written; the write that would forget it fails.
+    let writes = Arc::new(AtomicUsize::new(0));
+    {
+        let writes = writes.clone();
+        fx.fp.on(
+            "store.suite_toml",
+            Box::new(move || {
+                if writes.fetch_add(1, Ordering::SeqCst) >= 1 {
+                    Err(std::io::Error::other("the test fails the record's removal"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    init_as(&fx, "bbbb2222");
+    let (added, _) = approved(
+        &mut app,
+        "backup.destination_add",
+        json!({"kind": "drive", "volume_guid": GUID2}),
+    );
+    assert_eq!(added["error"]["code"], "store.io", "{added}");
+    let words = added["error"]["message"].as_str().unwrap().to_string();
+    assert!(
+        words.starts_with("The backup password can't be saved in Credential Manager: "),
+        "{words}"
+    );
+    assert!(
+        words.ends_with(
+            ". RED is still listed, but its password isn't on this PC: run lil backup reconnect, \
+             or remove RED in the Backups panel."
+        ),
+        "{words}"
+    );
+    assert_owner_words("the add's answer", &words);
+    // Nothing removed: its record and its empty repository, listed as any other.
+    let records = lil_core::backup::records::load(&fx.env.env).unwrap();
+    assert_eq!(records.len(), 2, "{records:?}");
+    let second = records
+        .iter()
+        .find(|r| r.volume_guid == GUID2)
+        .unwrap()
+        .id
+        .clone();
+    assert!(
+        fx.drive
+            .root2
+            .join(BACKUPS_FOLDER)
+            .join("bbbb2222")
+            .is_dir()
+    );
+    assert!(checking(&mut app).is_empty());
+    assert!(fx.store.get(&entry(&second)).unwrap().is_none());
+    // A run of it says to reconnect it.
+    let submitted = app.tool(
+        "backup.run",
+        json!({"destination": second}),
+        Some(&next_key()),
+    );
+    let reconnect_words = lil_core::backup::run::wrong_password_message("RED");
+    assert_eq!(submitted["status"], "ok", "{submitted}");
+    let job = submitted["structured"]["job"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let waited = app.tool("job.wait", json!({"job_id": job, "timeout_s": 60}), None);
+    let ended = &waited["structured"]["job"];
+    assert_eq!(ended["status"], "failed", "{waited}");
+    assert_eq!(ended["error"]["code"], "backup.wrong_password", "{waited}");
+    assert_eq!(ended["error"]["message"], reconnect_words, "{waited}");
+    // lil backup reconnect offers it.
+    let mut cli = fx.cli();
+    let found = reconnectable(&mut cli);
+    assert_eq!(found["status"], "ok", "{found}");
+    assert!(
+        found["drives"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["volume_guid"] == GUID2),
+        "{found}"
+    );
+    drop(cli);
     drop(app);
     fx.stop();
 }
