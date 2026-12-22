@@ -324,6 +324,13 @@ function removedKind(kind) {
     return (removedKinds[kind] || [kind])[0]
 }
 
+// The finding page's last line, its id with "Copy": the only words that hold an id.
+function findingIdLine(id) {
+    return "Finding ID: " + id
+}
+const copyIdName = "Copy the finding ID"
+const copiedIdLine = "Copied the finding ID."
+
 // The finding page's action that makes a bundle from the finding (QA-120): its occurrences and
 // the logs of their time, previewed as "Export diagnostics bundle" is.
 const findingBundleLabel = "Make a bundle for this finding"

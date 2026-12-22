@@ -1958,10 +1958,19 @@ TestCase {
         answer(core, isTool("diagnostics.checks"), ok({checks: checks || [Shapes.checkInfo()]}))
     }
 
+    // The finding's page's texts but its id line, the one place an id is shown: that line is there
+    // once and says exactly the finding's id.
+    function detailTexts(panel) {
+        const line = "Finding ID: " + panel.findingDetail.findingId
+        const all = texts(panel.findingDetail)
+        compare(all.filter(t => t === line).length, 1, "the id line: " + all.join(" | "))
+        return all.filter(t => t !== line)
+    }
+
     // The panel's texts that are Diagnostics' own: the status line, the findings, the opened
     // finding, the suggested setup and the health card.
     function ownTexts(panel) {
-        return [].concat(texts(panel.statusLine), texts(panel.findingsList), texts(panel.findingDetail),
+        return [].concat(texts(panel.statusLine), texts(panel.findingsList), detailTexts(panel),
                          texts(panel.suggestedSetup), texts(panel.healthCard))
     }
 
@@ -2122,7 +2131,51 @@ TestCase {
                                                                            expires_at: "2026-12-20T10:35:00.000Z", covers: ["confirm"]}}))
         tryVerify(() => shows(panel.findingDetail, "Waiting for your answer in Confirmations: 'Move the orphan to the trash' runs only if you approve it."), 5000,
                   texts(panel.findingDetail).join(" | "))
-        verifyPlainWords(texts(panel.findingDetail), ["store.orphan"])
+        verifyPlainWords(detailTexts(panel), ["store.orphan"])
+    }
+
+    function clipboardText() {
+        const a = new Uint8Array(Clipboard.clipboardBytes("text/plain"))
+        let s = ""
+        for (let i = 0; i < a.length; ++i)
+            s += String.fromCharCode(a[i])
+        return s
+    }
+
+    // The finding's id is one small line at the bottom of its page, open or closed, and Copy puts
+    // the id alone on the clipboard (the offscreen platform's own, never this PC's).
+    function test_a_findings_id_can_be_copied_from_its_page() { // spec: QA-113, APP-156
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const f = Shapes.finding({state: "ongoing"})
+        loadDiagnostics(core, [f])
+        tryVerify(() => panel.findingsList.repeater.count === 1, 5000)
+        const detail = panel.findingDetail
+        verify(!detail.idLine.visible, "no finding opened")
+        panel.findingsList.selected(f.id)
+        verify(!detail.idLine.visible, "its page isn't read yet")
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(f, [])))
+        for (const state of ["ongoing", "verified_fixed"]) {
+            if (state !== "ongoing") {
+                wait(1100)
+                core.emit("diagnostics", "event", {kind: "finding_changed", finding: f.id, state: state, was: "ongoing"})
+                answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(Object.assign({}, f, {state: state}), [])))
+            }
+            tryVerify(() => detail.finding && detail.finding.state === state, 5000)
+            tryVerify(() => detail.idLine.visible, 5000, state)
+            compare(detail.idLine.text, "Finding ID: F-0a1b2c")
+            const last = texts(detail).slice(-2)
+            compare(last, ["Finding ID: F-0a1b2c", "Copy"], state + ": at the bottom")
+            compare(LilShim.accessibleOf(detail.copyIdButton).name, "Copy the finding ID")
+            Clipboard.copyText("something else")
+            detail.copyIdButton.forceActiveFocus(Qt.TabFocusReason)
+            verify(detail.copyIdButton.activeFocus, "the keyboard reaches it")
+            keyClick(Qt.Key_Space)
+            compare(clipboardText(), "F-0a1b2c", state)
+            verify(shows(detail, "Copied the finding ID."), texts(detail).join(" | "))
+            detail.said("")
+        }
     }
 
     function test_fix_buttons_are_only_the_cores() { // spec: QA-114
@@ -2855,7 +2908,7 @@ TestCase {
         core.emit("diagnostics", "event", {kind: "fix_ran", fix_run: "fr_0000000000000003", finding: f.id,
                                            fix: "orphan_trash", result: "done"})
         tryVerify(() => shows(panel.findingDetail, "Done: Move the orphan to the trash."), 5000, texts(panel.findingDetail).join(" | "))
-        verifyPlainWords(texts(panel.findingDetail), ["store.orphan", "diagnostics.fix_failed"])
+        verifyPlainWords(detailTexts(panel), ["store.orphan", "diagnostics.fix_failed"])
     }
 
     // A suggestion you approved that didn't work says why, with its error's page; the line after
@@ -3064,11 +3117,11 @@ TestCase {
     }
 
     // What the owner reads under `item`: every drawn text, and every accessible name and
-    // description set on a visible item, and every tooltip's text; but for the event log's raw rows.
+    // description set on a visible item, and every tooltip's text; but for the items of `skip`.
     function ownerWords(item, skip) {
         const out = []
         const walkItem = i => {
-            if (!i.visible || i === skip)
+            if (!i.visible || (skip && skip.indexOf(i) >= 0))
                 return
             if (typeof i.text === "string" && typeof i.lineCount === "number" && i.text !== "")
                 out.push(i.text)
@@ -3087,10 +3140,14 @@ TestCase {
         return out
     }
 
-    // The whole panel as the owner reads it, the event log's raw rows aside (and folded).
+    // The whole panel as the owner reads it, the event log's raw rows aside (and folded), and the
+    // opened finding's id line, which says its id and nothing else.
     function panelWords(panel) {
         verify(!panel.log.rawEvents.expanded, "the raw events are folded")
-        return ownerWords(panel, panel.log.rawEvents)
+        const detail = panel.findingDetail
+        if (detail.idLine.visible)
+            compare(detail.idLine.text, "Finding ID: " + detail.findingId)
+        return ownerWords(panel, [panel.log.rawEvents, detail.idLine])
     }
 
     // A confirmation `view` opened in the Confirmations panel: its card and dialog as you read them.
