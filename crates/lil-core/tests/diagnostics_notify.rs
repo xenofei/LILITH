@@ -29,12 +29,13 @@ use lil_core::diagnostics::{
 };
 use lil_core::events::EventBus;
 use lil_core::identity::TrustedDirs;
+use lil_core::interchange::notify::OPEN_LILITH;
 use lil_core::interchange::{Notifier, NotifierParts, NotifyOutcome};
 use lil_core::session::Session;
 use lil_core::store::FailPoints;
 use lil_core::transport::ConnObserver;
 use lil_core::{CoreConfig, start_in_thread};
-use lil_platform::desktop::Fullscreen;
+use lil_platform::desktop::{Fullscreen, HandlerState};
 use lil_platform::desktop_fake::{FakeDesktop, ToastOp};
 use lil_platform::{Clock, IdSource};
 use lil_protocol::{CallerKind, CodeSpec, codes};
@@ -626,13 +627,14 @@ async fn imminent_loss_passes_the_rate_cap() {
 /// Diagnostics over a real notifier on a fake desktop, posting through it as the server does.
 struct Desk {
     d: Arc<Diagnostics>,
+    clock: Arc<FakeClock>,
     fake: Arc<FakeDesktop>,
     watch: Arc<DesktopWatch>,
     apps: Arc<UiApps>,
     /// Each toast handed to the notifier, with what became of it.
     outcomes: mpsc::UnboundedReceiver<(String, NotifyOutcome)>,
     _notifier: Arc<Notifier>,
-    _env: TestEnv,
+    env: TestEnv,
 }
 
 /// [`Desk`] with `suite_toml` (none: no file).
@@ -692,12 +694,13 @@ async fn new_desk(suite_toml: Option<&str>) -> Desk {
     d.set_toasts(post);
     Desk {
         d,
+        clock,
         fake,
         watch,
         apps,
         outcomes,
         _notifier: notifier,
-        _env: env,
+        env,
     }
 }
 
@@ -720,6 +723,60 @@ impl Desk {
             .map(|r| (r.tag, r.silent))
             .collect()
     }
+}
+
+/// APP-020: a finding's toast launches the link that opens that finding, and "<n> things need
+/// you" the one that opens the list, under the channel's own scheme. While the handlers aren't
+/// this channel's, a toast goes out with no target and says where to look. A link opens its
+/// finding by reading it, which leaves it `new`: happening again, it notifies no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-115, APP-020, APP-022
+async fn a_toast_launches_the_finding_or_the_list() {
+    let mut desk = new_desk(None).await;
+    let scheme = desk.env.env.activation_scheme();
+    let (id, _) = desk.notify(WS).await;
+    // Two held back by the cap, then one notification for both.
+    for place in [
+        Place::new(Component::Workspace, WS2),
+        Place::new(Component::Check, "git_floor"),
+    ] {
+        report(&desk.d, &codes::CHECK_GIT_FLOOR, &place);
+    }
+    assert_eq!(desk.d.finding(&id).unwrap().finding.state, State::New);
+    report(
+        &desk.d,
+        &codes::GIT_LOCK_STALE,
+        &Place::new(Component::Workspace, WS),
+    );
+    desk.clock.advance(RATE_CAP);
+    let (tag, _) = next(&mut desk.outcomes).await;
+    assert_eq!(tag, SUMMARY_TAG);
+    let launches = |desk: &Desk| -> Vec<(String, Option<String>)> {
+        let posts = desk.fake.records().into_iter();
+        posts
+            .filter(|r| r.op == ToastOp::Post)
+            .map(|r| (r.tag, r.launch))
+            .collect()
+    };
+    assert_eq!(
+        launches(&desk),
+        [
+            (id.clone(), Some(format!("{scheme}:diagnostics/{id}"))),
+            (
+                SUMMARY_TAG.into(),
+                Some(format!("{scheme}:diagnostics/findings"))
+            ),
+        ]
+    );
+
+    let mut desk = new_desk(None).await;
+    desk.fake.set_handlers(HandlerState::Missing);
+    // Past the 10 s a reading of the notification path is kept.
+    desk.clock.advance(Duration::from_secs(11));
+    let (id, outcome) = desk.notify(WS).await;
+    assert_eq!(outcome, NotifyOutcome::Posted);
+    assert_eq!(launches(&desk), [(id, None)]);
+    let body = desk.fake.records()[0].body.clone().unwrap();
+    assert!(body.ends_with(OPEN_LILITH), "{body}");
 }
 
 /// APP-146 (P4a-R7): while a suite window is in front, no Diagnostics toast is posted, nothing

@@ -2542,6 +2542,8 @@ mod tests {
         let (out, n) = r.text(&format!("launch lil-dev:open/{payload} now"));
         assert_eq!((out.as_str(), n), ("launch lil-dev:open/<redacted> now", 1));
         assert_eq!(r.text("see http://x/open/abc").1, 0, "only a lil scheme");
+        let finding = "launch lil-dev:diagnostics/F-0a1b2c now";
+        assert_eq!(r.text(finding), (finding.into(), 0), "no secret in it");
         let tokens = [
             format!("ghp_{}", "A1".repeat(18)),
             format!("gho_{}", "b2".repeat(18)),
