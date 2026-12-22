@@ -521,13 +521,29 @@ pub fn ls_remote_target<'a>(remote: Option<&'a str>, url: Option<&'a str>) -> Op
 }
 
 /// The privacy scan for every pushed ref, with the real denylist. The only network call is
-/// `git ls-remote <push URL>`, made only when a ref is new to the remote.
+/// `git ls-remote <push URL>`, asked once for every push that publishes something. Which of
+/// the remote's tips this repository holds is asked of git once for all of them; a pushed
+/// ref's old commit that isn't among them is asked on its own.
 fn privacy_real(repo: &Path, remote: Option<&str>, stdin: &str) -> Result<(), String> {
+    // The tips asked of git together, and which of them are held.
+    let known: std::cell::RefCell<(Vec<String>, std::collections::HashSet<String>)> =
+        std::cell::RefCell::default();
     let tips = || -> Result<Vec<String>> {
         let remote = remote.ok_or_else(|| anyhow::anyhow!("git passed no remote or URL"))?;
-        privacy::remote_tips(repo, remote)
+        let listed = privacy::remote_tips(repo, remote)?;
+        let held = privacy::held_commits(repo, &listed);
+        *known.borrow_mut() = (listed.clone(), held);
+        Ok(listed)
     };
-    let scans = privacy_scans(stdin, &|sha| privacy::has_commit(repo, sha), &tips)?;
+    let have = |sha: &str| {
+        let (asked, held) = &*known.borrow();
+        if asked.iter().any(|a| a == sha) {
+            held.contains(sha)
+        } else {
+            privacy::has_commit(repo, sha)
+        }
+    };
+    let scans = privacy_scans(stdin, &have, &tips)?;
     if scans.is_empty() {
         return Ok(());
     }
