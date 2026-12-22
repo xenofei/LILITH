@@ -96,10 +96,8 @@ Rectangle {
 
     // Shows `answer`, a preview the core made, with an empty search box; the zip goes to the
     // diagnostics folder again unless `keepDestination` (a switch of form keeps the file picked).
-    // A preview opened from closed takes the keyboard focus (its file list); one of the other
-    // form, opened in its place, leaves the focus where it is.
+    // The focus stays where it is: the panel gives it to the preview (`takeFocus`) when it may.
     function open(answer, keepDestination) {
-        const opening = preview === null
         preview = answer
         selected = 0
         hits = []
@@ -115,8 +113,11 @@ Rectangle {
         previewBanner.close()
         fileList.currentIndex = 0
         readFile()
-        if (opening)
-            fileList.forceActiveFocus(Qt.OtherFocusReason)
+    }
+
+    // Gives the keyboard focus to the file list, the preview's first part.
+    function takeFocus() {
+        fileList.forceActiveFocus(Qt.OtherFocusReason)
     }
 
     function readFile() {

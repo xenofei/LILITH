@@ -2392,6 +2392,150 @@ TestCase {
         answer(core, isTool("diagnostics.bundle_discard"), ok({}))
         const row = panel.findingsList.repeater.itemAt(0)
         tryVerify(() => !preview.visible && row.button.activeFocus, 5000, "the focus is on the findings list")
+
+        // The opener gone and no finding listed: "Export diagnostics bundle" takes it.
+        panel.findingsList.selected(f.id)
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.quietDetail(f)))
+        tryVerify(() => action.visible && action.enabled, 5000)
+        press(action)
+        answer(core, isTool("diagnostics.bundle"), ok(previewOf(dir)))
+        tryVerify(() => preview.visible && preview.fileList.activeFocus, 5000)
+        core.emit("diagnostics", "event", {kind: "finding_changed", finding: f.id})
+        answer(core, isTool("diagnostics.findings"), ok({findings: []}))
+        tryVerify(() => panel.findingsList.repeater.count === 0, 5000)
+        panel.selectedFinding = ""
+        tryVerify(() => !action.visible, 2000)
+        press(preview.discardButton)
+        answer(core, isTool("diagnostics.bundle_discard"), ok({}))
+        tryVerify(() => !preview.visible && panel.exportButton.activeFocus, 5000, "the focus is on Export")
+
+        // And with Export off too: the panel itself, never a hidden item.
+        press(panel.exportButton)
+        answer(core, isTool("diagnostics.bundle"), ok(previewOf(dir)))
+        tryVerify(() => preview.visible && preview.fileList.activeFocus, 5000)
+        panel.exporting = true
+        verify(!panel.exportButton.enabled, "Export is off")
+        press(preview.discardButton)
+        answer(core, isTool("diagnostics.bundle_discard"), ok({}))
+        tryVerify(() => !preview.visible && panel.activeFocus, 5000, "the focus is on the panel")
+        verify(win.activeFocusItem === panel, "the panel itself, shown: " + win.activeFocusItem)
+        panel.exporting = false
+    }
+
+    // --- The bundle preview never takes the keyboard from someone typing elsewhere -------------
+
+    // The shell with Diagnostics in front at the bottom and the Asset browser in front in the
+    // centre, its search field the field typed in; the window active.
+    function shellOnDiagnostics() {
+        const core = makeCore()
+        const shell = createTemporaryObject(shellComponent, tc, {core: core})
+        shell.visible = true
+        tryVerify(() => shell.layoutSettled, 5000, "the docks are laid out")
+        shell.requestActivate()
+        tryVerify(() => shell.active, 5000, "the window is active")
+        const dock = shell.docks.diagnostics
+        dock.setAsCurrentTab()
+        const panel = dock.content
+        tryVerify(() => panel.isOnScreen, 5000, "Diagnostics in front")
+        shell.docks.browser.setAsCurrentTab()
+        const field = shell.docks.browser.content.toolbar.searchField
+        tryVerify(() => field.visible && field.width > 0, 5000, "the browser's search field")
+        return {core: core, shell: shell, dock: dock, panel: panel, field: field}
+    }
+
+    // The field typed in: it has the focus, and the next key reaches it.
+    function verifyTypingReaches(t, ch, why) {
+        verify(t.field.activeFocus, why + ": the field keeps the focus, not " + t.shell.activeFocusItem)
+        const before = t.field.text
+        keyClick(ch)
+        compare(t.field.text, before + ch, why + ": the key reaches the field")
+    }
+
+    function focusField(t) {
+        t.field.forceActiveFocus(Qt.MouseFocusReason)
+        tryVerify(() => t.field.activeFocus, 2000, "typing in the browser")
+    }
+
+    // Export, Diagnostics put behind a tab, typing in another panel, then the answer comes: the
+    // preview opens without the focus, and doesn't take it when Diagnostics is shown again.
+    function test_a_bundle_answer_behind_a_tab_leaves_the_focus() { // spec: QA-121, APP-156
+        const t = shellOnDiagnostics()
+        t.panel.exportButton.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => t.panel.exportButton.activeFocus, 2000)
+        keyClick(Qt.Key_Space)
+        const call = nextCall(t.core, isTool("diagnostics.bundle"))
+        t.shell.docks.hardware.setAsCurrentTab()
+        tryVerify(() => !t.panel.isOnScreen, 5000, "Diagnostics behind a tab")
+        focusField(t)
+        answered[call.id] = true
+        verify(t.core.respond(call.id, ok(previewOf(TestFiles.newDir("bundle-behind")))))
+        tryVerify(() => t.panel.bundlePreview.opened, 5000)
+        verifyTypingReaches(t, "x", "the answer behind a tab")
+        t.dock.setAsCurrentTab()
+        tryVerify(() => t.panel.isOnScreen && t.panel.bundlePreview.visible, 5000)
+        verifyTypingReaches(t, "y", "Diagnostics shown again")
+        t.shell.destroy()
+        wait(100)
+    }
+
+    // Save, Diagnostics put behind a tab, typing in another panel, then the save finishes with
+    // findings listed: the focus stays in the field, not on a hidden row.
+    function test_a_bundle_saved_behind_a_tab_leaves_the_focus() { // spec: QA-121, APP-156
+        const t = shellOnDiagnostics()
+        loadDiagnostics(t.core, [Shapes.finding()])
+        tryVerify(() => t.panel.findingsList.repeater.count === 1, 5000)
+        const dir = TestFiles.newDir("bundle-save-behind")
+        t.panel.exportButton.click()
+        answer(t.core, isTool("diagnostics.bundle"), ok(previewOf(dir)))
+        const preview = t.panel.bundlePreview
+        tryVerify(() => preview.opened, 5000)
+        preview.saveButton.click()
+        answer(t.core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
+        tryVerify(() => preview.confirmSaveButton.enabled, 5000)
+        preview.confirmSaveButton.click()
+        const save = nextCall(t.core, isTool("diagnostics.bundle_save"))
+        t.shell.docks.hardware.setAsCurrentTab()
+        tryVerify(() => !t.panel.isOnScreen, 5000, "Diagnostics behind a tab")
+        focusField(t)
+        answered[save.id] = true
+        verify(t.core.respond(save.id, ok({path: dir + "/lilith.zip", bytes: 5, files: [], redactions: 0})))
+        answer(t.core, isTool("diagnostics.bundle_discard"), ok({}))
+        tryVerify(() => !preview.opened, 5000)
+        verifyTypingReaches(t, "x", "the save behind a tab")
+        t.shell.destroy()
+        wait(100)
+    }
+
+    // Diagnostics on screen, the focus in another docked panel: neither the preview's opening
+    // nor its closing takes it. A close comes by itself when a save finishes (a click on Discard
+    // or Save puts the focus in the panel first, so that one is yours): the save is sent, then
+    // you type in the other panel while it runs.
+    function test_a_bundle_beside_another_panel_leaves_the_focus() { // spec: QA-121, APP-156
+        const t = shellOnDiagnostics()
+        const dir = TestFiles.newDir("bundle-beside")
+        t.panel.exportButton.click()
+        const call = nextCall(t.core, isTool("diagnostics.bundle"))
+        focusField(t)
+        answered[call.id] = true
+        verify(t.core.respond(call.id, ok(previewOf(dir))))
+        const preview = t.panel.bundlePreview
+        tryVerify(() => preview.visible, 5000)
+        verify(t.panel.isOnScreen)
+        verifyTypingReaches(t, "x", "the preview opened beside")
+        preview.saveButton.click()
+        answer(t.core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
+        tryVerify(() => preview.confirmSaveButton.enabled, 5000)
+        preview.confirmSaveButton.click()
+        const save = nextCall(t.core, isTool("diagnostics.bundle_save"))
+        focusField(t)
+        answered[save.id] = true
+        verify(t.core.respond(save.id, ok({path: dir + "/lilith.zip", bytes: 5, files: [], redactions: 0})))
+        answer(t.core, isTool("diagnostics.bundle_discard"), ok({}))
+        tryVerify(() => !preview.visible, 5000)
+        verify(t.panel.isOnScreen)
+        verifyTypingReaches(t, "y", "the preview closed beside")
+        t.shell.destroy()
+        wait(100)
     }
 
     function test_no_score_anywhere() { // spec: QA-116

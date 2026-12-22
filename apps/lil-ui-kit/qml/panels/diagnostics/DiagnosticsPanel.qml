@@ -17,10 +17,11 @@
 // `preview: true`, nothing written outside the diagnostics folder) and opens it over the panel
 // (BundlePreview), where you look through each file, search it, and save it where you pick or
 // discard it. The finding opened offers the same for a bundle made from it (QA-120: with its
-// `finding`), which a switch to the full form keeps, and the preview says so. The preview takes
-// the keyboard focus as it opens and gives it back, as it closes, to the button that opened it
-// (else to the findings list). Nothing is sent anywhere (ARCH-122). "Show in Explorer" shows the
-// zip saved. Paths can name your files: they are shown as untrusted text and logged nowhere new.
+// `finding`), which a switch to the full form keeps, and the preview says so. While the panel is
+// on screen and the keyboard focus is in it (or nowhere), the preview takes the focus as it opens
+// and gives it back as it closes (mayMoveFocus, bundleClosed); focus in another panel stays there.
+// Nothing is sent anywhere (ARCH-122). "Show in Explorer" shows the zip saved. Paths can name
+// your files: they are shown as untrusted text and logged nowhere new.
 pragma ComponentBehavior: Bound
 import QtQuick
 import Lilith.Core
@@ -134,6 +135,8 @@ Rectangle {
                 bundlePreview.finding = finding
                 bundlePreview.findingTitle = title
                 bundlePreview.open(r.structured)
+                if (root.mayMoveFocus())
+                    bundlePreview.takeFocus()
             },
             error: e => {
                 root.exporting = false
@@ -144,15 +147,46 @@ Rectangle {
         })
     }
 
+    // Whether opening or closing the preview may move the keyboard focus: only while the panel is
+    // on screen, and the window's focus is inside the panel or nowhere (no item, or one that holds
+    // the panel, as a dock's focus scope does once the focused item went with the preview). Focus
+    // in another panel, docked beside this one or in front of it, stays there: what you type
+    // there is never taken. A preview that opened meanwhile doesn't take it later; Tab or a click
+    // reaches it.
+    function mayMoveFocus() {
+        if (!isOnScreen)
+            return false
+        const item = Window.activeFocusItem
+        if (!item)
+            return true
+        for (let i = item; i; i = i.parent) {
+            if (i === root)
+                return true
+        }
+        for (let i = root.parent; i; i = i.parent) {
+            if (i === item)
+                return true
+        }
+        return false
+    }
+
     // The preview closed (saved or discarded): the keyboard focus goes back to the button that
-    // opened it, or to the findings list when that button is gone.
+    // opened it; when that button is gone, to the findings list; with no finding listed, to
+    // "Export diagnostics bundle"; else to the panel itself. Never to a hidden item, and only
+    // when the focus may move (mayMoveFocus).
     function bundleClosed() {
         const opener = _bundleOpener
         _bundleOpener = null
+        if (!mayMoveFocus())
+            return
         if (opener && opener.visible && opener.enabled)
             opener.forceActiveFocus(Qt.TabFocusReason)
+        else if (findingsList.focusRow())
+            return
+        else if (exportButton.visible && exportButton.enabled)
+            exportButton.forceActiveFocus(Qt.TabFocusReason)
         else
-            findingsList.focusRow()
+            root.forceActiveFocus(Qt.OtherFocusReason)
     }
 
     // The preview saved `b` ({path, bytes, files, redactions}).
