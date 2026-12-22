@@ -389,25 +389,40 @@ fn workspace_opened(global: &GlobalArgs, default: &Path, id: &str) -> Result<(),
 /// the doctor connects to it, never starting one, and waits for its handshake, which a core
 /// answers only once its suite `state.db` is open. A core that is gone meanwhile (it may have
 /// stopped on its database), or that answered nothing, is looked for again: another may have
-/// started. All of it within one client start limit (`start_timeout`). A program on the pipe
-/// that is still not a trusted core at the end of that limit ([`ClientError::Untrusted`]; a
-/// core that is closing can look the same for a moment) counts as running: the doctor goes on,
-/// reading the databases as beside a running core and offering no repair.
+/// started. All of it within one client start limit (`start_timeout`) for this wait.
+///
+/// It ends in one of three ways, each looked at before a connect: no core on the pipe
+/// (`false`); something there (`true`): a core that answered, or a program that is still not a
+/// trusted core ([`ClientError::Untrusted`]; a core that is closing can look the same for a
+/// moment), beside which the doctor goes on, reading the databases as beside a running core and
+/// offering no repair; or the limit used up.
 ///
 /// # Errors
-/// The client's words when no core has answered within that limit ([`ClientError::Timeout`],
-/// or the last error seen, unless it is [`ClientError::Untrusted`]).
+/// [`ClientError::Timeout`]'s words when the limit is used up with no answer from a core and,
+/// last, none from such a program; a connect that runs out of time after such a program has
+/// answered counts as that program (the doctor's own look may have taken its one free pipe
+/// instance).
 fn core_started(global: &GlobalArgs, env: &Env) -> Result<bool, Exit> {
-    // A pause between two looks.
+    // A pause between two looks, and the least time left worth a connect.
     const PAUSE: Duration = Duration::from_millis(25);
     let mut cfg = config(global, StartPolicy::NoStart)?;
     cfg.start = StartPolicy::NoStart;
     let deadline = std::time::Instant::now() + cfg.start_timeout;
+    // Whether the last answer, and any answer, of this wait was an untrusted program's.
+    let (mut last_untrusted, mut seen_untrusted) = (false, false);
     loop {
         if !core_running(env) {
             return Ok(false);
         }
-        cfg.start_timeout = deadline.saturating_duration_since(std::time::Instant::now());
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left <= PAUSE {
+            return if last_untrusted {
+                Ok(true)
+            } else {
+                Err(cannot_run(ClientError::Timeout))
+            };
+        }
+        cfg.start_timeout = left;
         match BlockingClient::connect(&cfg) {
             // A core answered: its handshake, or an answer refusing it.
             Ok(_)
@@ -417,14 +432,11 @@ fn core_started(global: &GlobalArgs, env: &Env) -> Result<bool, Exit> {
                 | ClientError::UnknownWorkspace { .. }
                 | ClientError::Protocol(_),
             ) => return Ok(true),
+            Err(ClientError::Timeout) if seen_untrusted => return Ok(true),
             Err(e @ ClientError::Timeout) => return Err(cannot_run(e)),
             Err(e) => {
-                if deadline.saturating_duration_since(std::time::Instant::now()) <= PAUSE {
-                    return match e {
-                        ClientError::Untrusted { .. } => Ok(true),
-                        e => Err(cannot_run(e)),
-                    };
-                }
+                last_untrusted = matches!(e, ClientError::Untrusted { .. });
+                seen_untrusted |= last_untrusted;
                 std::thread::sleep(PAUSE);
             }
         }
