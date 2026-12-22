@@ -61,6 +61,12 @@ pub const SET_DEFAULT_ACTION: &str = "workspace.set_default";
 /// synced folder carries besides the placeholder attributes.
 const CLOUD_PIN_ATTRIBUTES: u32 = 0x0008_0000 | 0x0010_0000;
 
+/// Test channels only: a file each workspace open waits for once it holds the workspace's
+/// locks, before it opens its `state.db`, having made `<file>.reached`; a call that joins an
+/// open still running makes `<file>.joined`. So a test holds an open mid-way and sees a call
+/// wait on it.
+pub const ENV_TEST_OPEN_GATE: &str = "LIL_TEST_OPEN_GATE";
+
 /// The warning for a folder on a network or cloud-synced volume.
 pub const NETWORK_WARNING: &str = "This folder is on a network or cloud-synced volume. A sync \
     client can change files there behind LILITH's back, and file IDs there aren't \
@@ -669,6 +675,12 @@ impl WorkspaceHub {
             }
             (opens.cells.entry(ws.id.clone()).or_default().clone(), wait)
         };
+        if !cell.initialized()
+            && let Some(gate) = test_open_gate(&self.env)
+            && beside(&gate, ".reached").exists()
+        {
+            test_gate_mark(&gate, ".joined");
+        }
         cell.get_or_try_init(|| async move {
             if let Some(mut gone) = wait {
                 // Ends (with an error) once the last holder's drop has closed everything.
@@ -711,6 +723,12 @@ impl WorkspaceHub {
         } else {
             Access::ReadOnly
         };
+        if let Some(gate) = test_open_gate(&self.env) {
+            test_gate_mark(&gate, ".reached");
+            while !gate.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
         // 3.
         let state = self
             .states
@@ -1257,6 +1275,33 @@ fn state_unavailable(ws: &WorkspaceRef, e: &StateError) -> ErrorBody {
         ),
         "",
     )
+}
+
+/// The gate file of [`ENV_TEST_OPEN_GATE`], on a test channel where it is set; else `None`.
+fn test_open_gate(env: &Env) -> Option<PathBuf> {
+    if !matches!(env.channel(), lil_platform::Channel::Test(_)) {
+        return None;
+    }
+    std::env::var_os(ENV_TEST_OPEN_GATE)
+        .filter(|g| !g.is_empty())
+        .map(PathBuf::from)
+}
+
+/// `gate` with `suffix` added to its name.
+fn beside(gate: &Path, suffix: &str) -> PathBuf {
+    let mut path = gate.as_os_str().to_owned();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
+/// Makes the empty file `gate` + `suffix`, once ([`ENV_TEST_OPEN_GATE`]).
+fn test_gate_mark(gate: &Path, suffix: &str) {
+    let _ = fsops::write_new_file(
+        &beside(gate, suffix),
+        "open-gate.tmp",
+        b"",
+        &FailPoints::none(),
+    );
 }
 
 #[cfg(test)]
