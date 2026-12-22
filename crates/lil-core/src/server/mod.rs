@@ -657,6 +657,8 @@ async fn start_serving(
     // The diagnostics store (QA-105), opened with the bus so the event log keeps every event
     // this core publishes but APP-134's leave-outs (QA-106; the store's sink leaves them out).
     let diagnostics_store = Store::open(&cfg.env.local_dir().join(STORE_FILE), cfg.clock.clone());
+    // Every event is kept redacted, its paths cut, from the first (Appendix M "App reports").
+    diagnostics_store.set_event_scrub(crate::diagnostics::event_scrub(cfg.env.clone()));
     events.set_sink(diagnostics_store.event_sink());
     let hub = WorkspaceHub::new(
         cfg.env.clone(),
@@ -775,6 +777,7 @@ async fn start_serving(
         DiagnosticsSources {
             telemetry: Some(telemetry.clone()),
             engines: Some(engine_slot.clone()),
+            probe: Some(cfg.probe.clone()),
         },
         diagnostics_store,
     );

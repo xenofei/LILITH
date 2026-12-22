@@ -13,14 +13,13 @@
 // makes the dock (ShellWindow.createDock): with no shell the buttons that open another panel do
 // nothing, and with no `eventLog` the panel keeps its own EventLogModel.
 //
-// The export: you pick the file in a save dialog (the panel never names a path), then
-// `diagnostics.bundle` writes its zip in the core's folder and BundleExport copies it to your file,
-// off the GUI thread. Nothing is sent anywhere (ARCH-122). "Show in Explorer" shows your file, or,
-// when the copy failed, the core's. Paths can name your files: they are shown as untrusted text and
-// logged nowhere new.
+// The export (QA-121): "Export diagnostics bundle" makes a preview (`diagnostics.bundle` with
+// `preview: true`, nothing written outside the diagnostics folder) and opens it over the panel
+// (BundlePreview), where you look through each file, search it, and save it where you pick or
+// discard it. Nothing is sent anywhere (ARCH-122). "Show in Explorer" shows the zip saved. Paths
+// can name your files: they are shown as untrusted text and logged nowhere new.
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Dialogs
 import Lilith.Core
 import Lilith.Shim
 import Lilith.UiKit
@@ -43,7 +42,7 @@ Rectangle {
 
     // The bundle Show in Explorer shows; "" until there is one.
     property string exportedPath
-    // The job the last failed export's fix opens; "" for none.
+    // The job the last failed preview's fix opens; "" for none.
     property string fixJobId
     // The error the banner shows, whose page is folded under it; null for none.
     property var bannerError: null
@@ -71,8 +70,7 @@ Rectangle {
     readonly property alias exportButton: exportButton
     readonly property alias explorerButton: explorerButton
     readonly property alias fixButton: fixButton
-    readonly property alias exporter: bundleExport
-    readonly property alias saveDialog: dialogLoader
+    readonly property alias bundlePreview: bundlePreview
     readonly property alias scroller: scroller
     readonly property alias statusLine: statusLine
     readonly property alias findingsList: findingsList
@@ -105,13 +103,6 @@ Rectangle {
             shell.openPanelOn("jobs", "showJob", jobId, true)
     }
 
-    function chooseFile() {
-        if (dialogLoader.item)
-            (dialogLoader.item as FileDialog).open()
-        else
-            dialogLoader.active = true
-    }
-
     // Selects the bundle in Explorer, or says why it can't.
     function showBundle() {
         if (!shim.showInExplorer(exportedPath))
@@ -119,14 +110,17 @@ Rectangle {
                         + ": it has moved since, it isn't a .zip file, or Explorer didn't start.")
     }
 
-    // Exports a new bundle to `file`, a file: URL you picked.
-    function exportTo(file) {
+    // Makes a preview of a new bundle and opens it (QA-121).
+    function exportBundle() {
         exporting = true
         fixJobId = ""
         panelBanner.close()
-        CoreCall.call(core, "diagnostics.bundle", {}, {
+        CoreCall.call(core, "diagnostics.bundle", {preview: true}, {
             owner: root,
-            ok: r => root.copyBundle(file, r.structured),
+            ok: r => {
+                root.exporting = false
+                bundlePreview.open(r.structured)
+            },
             error: e => {
                 root.exporting = false
                 root.fixJobId = Words.fixJob(e)
@@ -136,14 +130,15 @@ Rectangle {
         })
     }
 
-    function copyBundle(file, bundle) {
-        _bundle = bundle
-        if (!bundleExport.save(file, bundle.path)) {
-            exporting = false
-            exportedPath = bundle.path
-            showProblem("The diagnostics bundle wasn't saved: pick a file on this PC. The bundle is still at "
-                        + Words.shown(core, bundle.path, 260) + ".")
-        }
+    // The preview saved `b` ({path, bytes, files, redactions}).
+    function bundleSaved(b) {
+        exportedPath = String(b.path || "")
+        bannerError = null
+        panelBanner.kind = "ok"
+        panelBanner.show("Saved the diagnostics bundle as " + Words.shown(core, b.path, 260) + ": "
+                         + MoneyText.count(String((b.files || []).length)) + " files, "
+                         + MoneyText.count(String(b.redactions || 0)) + " values removed. Nothing is sent "
+                         + "anywhere: it leaves this PC only when you hand it on. " + Words.checkPreviewLine)
     }
 
     // `error`: the ErrorBody the text says, whose page goes under the banner.
@@ -152,8 +147,6 @@ Rectangle {
         panelBanner.kind = "danger"
         panelBanner.show(text)
     }
-
-    property var _bundle: null
 
     readonly property ToolRead desktopRead: ToolRead {
         core: root.core
@@ -243,45 +236,6 @@ Rectangle {
         core: root.eventLog ? null : root.core
     }
 
-    BundleExport {
-        id: bundleExport
-        onSaved: path => {
-            const b = root._bundle || {}
-            root.exporting = false
-            root.exportedPath = path
-            root.bannerError = null
-            panelBanner.kind = "ok"
-            panelBanner.show("Saved the diagnostics bundle as " + Words.shown(root.core, path, 260) + ": "
-                             + MoneyText.count(String((b.files || []).length)) + " files, "
-                             + MoneyText.count(String(b.redactions || 0)) + " values redacted. Nothing is sent "
-                             + "anywhere: it leaves this PC only when you hand it on. It still names your "
-                             + "folders, and any file a log or an error mentions (only the start of a path in "
-                             + "your user folder is hidden), ComfyUI's folder and node packs, other programs, "
-                             + "network adapters and your hardware, so look through it before you share it.")
-        }
-        onFailed: (path, why, bundleRead) => {
-            const b = root._bundle || {}
-            root.exporting = false
-            root.exportedPath = bundleRead ? b.path || "" : ""
-            root.showProblem("The diagnostics bundle wasn't saved as " + Words.shown(root.core, path, 260) + ": "
-                             + Words.shown(root.core, why, 400)
-                             + (bundleRead ? " The bundle is still at " + Words.shown(root.core, b.path, 260) + "." : ""))
-        }
-    }
-
-    Loader {
-        id: dialogLoader
-        active: false
-        sourceComponent: FileDialog {
-            title: "Export the diagnostics bundle"
-            fileMode: FileDialog.SaveFile
-            nameFilters: ["ZIP files (*.zip)"]
-            defaultSuffix: "zip"
-            onAccepted: root.exportTo(selectedFile)
-        }
-        onLoaded: item.open()
-    }
-
     LBanner {
         id: panelBanner
         width: parent.width
@@ -325,9 +279,9 @@ Rectangle {
 
         LButton {
             id: exportButton
-            text: root.exporting || bundleExport.busy ? "Exporting…" : "Export diagnostics bundle"
-            enabled: !root.exporting && !bundleExport.busy
-            onClicked: root.chooseFile()
+            text: root.exporting ? "Making the bundle…" : "Export diagnostics bundle"
+            enabled: !root.exporting && !bundlePreview.opened
+            onClicked: root.exportBundle()
         }
 
         LButton {
@@ -583,5 +537,14 @@ Rectangle {
         color: "transparent"
         border.color: Theme.focus
         border.width: Theme.focusWidth
+    }
+
+    // The bundle's preview, over the panel while it is open.
+    BundlePreview {
+        id: bundlePreview
+        anchors.fill: parent
+        z: 10
+        core: root.core
+        onSaved: result => root.bundleSaved(result)
     }
 }

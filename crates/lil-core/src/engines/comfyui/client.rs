@@ -294,7 +294,7 @@ impl ComfyClient {
     fn endpoint(&self, path: &str) -> Result<Url, ComfyError> {
         self.base
             .join(path)
-            .map_err(|e| ComfyError::Protocol(format!("{path}: {e}")))
+            .map_err(|e| ComfyError::Protocol(format!("{e}: {path}")))
     }
 
     /// The websocket URL, `ws://<host>:<port>/ws?clientId=<id>`, on the client's own (checked)
@@ -528,7 +528,7 @@ impl ComfyClient {
             .await
             .map_err(unreachable)?;
         let mut response = checked(response).await?;
-        let io = |e: std::io::Error| ComfyError::Io(format!("{}: {e}", dest.display()));
+        let io = |e: std::io::Error| ComfyError::Io(format!("{e}: {}", dest.display()));
         // The file calls run on blocking threads, never a runtime worker (QA1 M4); the bytes
         // are written in batches of up to WRITE_BATCH. A file dropped unfinished is removed.
         let path = dest.to_path_buf();
@@ -568,7 +568,7 @@ impl ComfyClient {
         let path = src.to_path_buf();
         let bytes = off_runtime(move || std::fs::read(&path))
             .await
-            .map_err(|e| ComfyError::Io(format!("{}: {e}", src.display())))?;
+            .map_err(|e| ComfyError::Io(format!("{e}: {}", src.display())))?;
         self.upload_bytes(name, &bytes).await
     }
 

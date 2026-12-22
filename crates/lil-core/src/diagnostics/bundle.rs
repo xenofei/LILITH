@@ -112,7 +112,7 @@ use super::{
 use crate::engines::comfyui::environment;
 use crate::events::{CORE_PROCESS, DiagnosticsSink, Op, PlaceComponent};
 use crate::jobs::{JobId, JobSummary};
-use crate::redact::{Compiled, redactor_for};
+use crate::redact::{Compiled, Edit, Removed, kind, move_marks, redactor_for};
 use crate::store::{FailPoints, fsops};
 use crate::telemetry::parse_ts;
 use crate::tools::CallCtx;
@@ -236,15 +236,25 @@ pub struct Preview {
     pub files: Vec<PreviewFile>,
 }
 
+/// `diagnostics.bundle_destination`'s answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Destination {
+    /// The folder is on a network or cloud-synced volume: a sync client may copy the bundle
+    /// elsewhere.
+    pub synced: bool,
+}
+
 /// One file of a [`Preview`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct PreviewFile {
     pub name: String,
     pub bytes: u64,
-    /// How many values were replaced, by kind; until the marked pass counts them by kind, all
-    /// under `all`. Empty for none.
+    /// How many values were replaced, by kind (`crate::redact::kind`); empty for none. They add
+    /// up to the file's redactions.
     pub redactions: BTreeMap<String, u32>,
-    /// The replaced spans in the file's text; empty until the marked pass marks them.
+    /// The replaced spans still in the file's text (what stands in for each), in order: `start`
+    /// and `len` in bytes of its UTF-8 text. A replacement whose text a cut took, or that was
+    /// in a log file's name, is counted and not marked.
     pub marks: Vec<Mark>,
     /// Only the full form holds it (`job_full.json`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -252,7 +262,7 @@ pub struct PreviewFile {
 }
 
 /// A replaced span of a preview's file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Mark {
     pub kind: String,
     pub start: u64,
@@ -267,6 +277,8 @@ struct Entry {
     /// the full form's.
     text: String,
     redactions: u32,
+    /// Each of its text's replacements (PDF-R17): as many as `redactions`.
+    marks: Vec<Removed>,
     /// Only the full form holds it.
     full_only: bool,
     /// The full form's text and redactions, when they differ from the shareable form's.
@@ -321,6 +333,12 @@ struct Index {
 struct IndexFile {
     name: String,
     redactions: u32,
+    /// Its redactions by kind, as [`PreviewFile::redactions`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    kinds: BTreeMap<String, u32>,
+    /// The replaced spans in its text, as [`PreviewFile::marks`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    marks: Vec<Mark>,
     #[serde(default)]
     full_only: bool,
     /// The redactions of its full-form copy in the hidden folder, when it has one.
@@ -440,11 +458,8 @@ impl Diagnostics {
                 .map(|e| PreviewFile {
                     name: e.name.clone(),
                     bytes: e.text.len() as u64,
-                    redactions: (e.redactions > 0)
-                        .then(|| ("all".to_string(), e.redactions))
-                        .into_iter()
-                        .collect(),
-                    marks: Vec::new(),
+                    redactions: by_kind(&e.marks),
+                    marks: shown_marks(&e.marks),
                     full_only: e.full_only,
                 })
                 .collect();
@@ -540,6 +555,48 @@ impl Diagnostics {
             "diagnostics bundle saved"
         );
         Ok(result)
+    }
+
+    /// Whether a bundle saved to `to` (an absolute file path), or into the diagnostics folder
+    /// without it, goes into a folder on a network or cloud-synced volume (PDF-R18: OPS-061's
+    /// test, [`crate::workspace::synced`]), asked of that folder, or of the nearest folder above
+    /// it that exists. It reads nothing else and writes nothing.
+    ///
+    /// # Errors
+    /// `params.invalid` for a `to` that isn't an absolute file path.
+    pub async fn bundle_destination(
+        &self,
+        trace_id: &str,
+        to: Option<&str>,
+    ) -> Result<Destination, ErrorBody> {
+        let folder = match to {
+            Some(to) => {
+                let path = PathBuf::from(to);
+                if !path.is_absolute() || path.file_name().is_none() {
+                    return Err(ErrorBody::new(
+                        &codes::PARAMS_INVALID,
+                        format!("to is an absolute file path, not {to:?}"),
+                        trace_id.to_string(),
+                    ));
+                }
+                path.parent().map(Path::to_path_buf).unwrap_or(path)
+            }
+            None => self.env.diagnostics_dir(),
+        };
+        let probe = self
+            .sources
+            .probe
+            .clone()
+            .unwrap_or_else(|| Arc::new(lil_platform::fs::SystemProbe));
+        let synced = blocking(trace_id, move || {
+            let folder = folder
+                .ancestors()
+                .find(|p| p.is_dir())
+                .map_or(folder.clone(), Path::to_path_buf);
+            crate::workspace::synced(probe.as_ref(), &folder)
+        })
+        .await?;
+        Ok(Destination { synced })
     }
 
     /// Removes preview `preview`'s folder.
@@ -881,6 +938,130 @@ fn result(path: &Path, bytes: &[u8], entries: &[&Entry], form: Form) -> BundleRe
     }
 }
 
+/// How many of `marks` there are of each kind.
+fn by_kind(marks: &[Removed]) -> BTreeMap<String, u32> {
+    let mut kinds = BTreeMap::new();
+    for m in marks {
+        *kinds.entry(m.kind.to_string()).or_insert(0) += 1;
+    }
+    kinds
+}
+
+/// The `marks` that span text, as a preview answers them.
+fn shown_marks(marks: &[Removed]) -> Vec<Mark> {
+    marks
+        .iter()
+        .filter(|m| m.len > 0)
+        .map(|m| Mark {
+            kind: m.kind.to_string(),
+            start: m.start as u64,
+            len: m.len as u64,
+        })
+        .collect()
+}
+
+/// A file's text and its replacements (the marked pass, PDF-R17).
+#[derive(Debug, Default)]
+struct Marked {
+    text: String,
+    marks: Vec<Removed>,
+}
+
+impl Marked {
+    fn count(&self) -> u32 {
+        u32::try_from(self.marks.len()).unwrap_or(u32::MAX)
+    }
+}
+
+/// The kinds a preview counts, in a fixed order: [`Sentinels`] writes each as a character.
+const KINDS: [&str; 17] = [
+    kind::NAME,
+    kind::PROFILE,
+    kind::SID,
+    kind::LINK,
+    kind::TOKEN,
+    kind::SECRET,
+    kind::CREDENTIAL,
+    kind::EMAIL,
+    kind::USER,
+    kind::MACHINE,
+    kind::KEY,
+    kind::PATH,
+    kind::CUSTOM_NODE,
+    kind::MODEL,
+    kind::FILE,
+    kind::INBOX_FILE,
+    kind::FINDING,
+];
+
+/// Private-use characters the bundle's entries don't hold, which mark a replacement made in an
+/// entry's value before it is written as text (a numbered name, a redaction of an
+/// `errors.json` message): one per kind of [`KINDS`] opens it, the next closes it. They are
+/// taken out of the text again before any rule reads it, so the text is the plain pass's.
+#[derive(Debug, Clone, Copy)]
+struct Sentinels {
+    base: u32,
+}
+
+impl Sentinels {
+    /// The first run of private-use characters none of `texts` holds.
+    fn free(texts: &[String]) -> std::io::Result<Sentinels> {
+        let run = KINDS.len() as u32 + 1;
+        let used: HashSet<u32> = texts
+            .iter()
+            .flat_map(|t| t.chars())
+            .map(|c| c as u32)
+            .filter(|c| (0xE000..=0xF8FF).contains(c) || *c >= 0xF0000)
+            .collect();
+        (0xF0000u32..=0x10FFFD - run)
+            .step_by(run as usize)
+            .chain((0xE000u32..=0xF8FF - run).step_by(run as usize))
+            .find(|base| (0..run).all(|i| !used.contains(&(base + i))))
+            .map(|base| Sentinels { base })
+            .ok_or_else(crate::redact::no_free_marks)
+    }
+
+    fn open(self, kind: &str) -> char {
+        let i = KINDS.iter().position(|k| *k == kind).unwrap_or(0);
+        char::from_u32(self.base + i as u32).unwrap_or('\u{f0000}')
+    }
+
+    fn close(self) -> char {
+        char::from_u32(self.base + KINDS.len() as u32).unwrap_or('\u{f0000}')
+    }
+
+    /// `text` marked as a replacement of `kind`.
+    fn wrap(self, kind: &str, text: &str) -> String {
+        format!("{}{text}{}", self.open(kind), self.close())
+    }
+
+    /// `text` with what [`Sentinels::wrap`] put in taken out, and each replacement it marked.
+    fn strip(self, text: &str) -> Marked {
+        let mut out = String::with_capacity(text.len());
+        let mut marks = Vec::new();
+        let mut open: Option<Removed> = None;
+        let close = self.close();
+        for c in text.chars() {
+            let at = (c as u32).wrapping_sub(self.base) as usize;
+            if c == close {
+                if let Some(mut m) = open.take() {
+                    m.len = out.len() - m.start;
+                    marks.push(m);
+                }
+            } else if at < KINDS.len() {
+                open = Some(Removed {
+                    kind: KINDS[at],
+                    start: out.len(),
+                    len: 0,
+                });
+            } else {
+                out.push(c);
+            }
+        }
+        Marked { text: out, marks }
+    }
+}
+
 /// Redacts `parts` into the bundle's entries and adds the logs (blocking: it reads the logs and
 /// `suite.toml`). A file it leaves out (`suite.toml` or a log it can't read, a log past the
 /// logs' [`LOGS_TOTAL_BYTES`]) is a `diagnostics.bundle_incomplete` occurrence, keyed by that
@@ -947,45 +1128,70 @@ fn gather(diagnostics: &Diagnostics, parts: Parts) -> std::io::Result<Gathered> 
         }
     };
     let redactor = redactor_for(env, suite_toml.as_deref()).compile();
+    // What marks a replacement made in an entry's value before it is text: none that an
+    // entry holds, nor an `errors.json` message once redacted, which may decode an escape into
+    // one ([`rendered`] wraps the redacted message).
+    let mut texts: Vec<String> = parts
+        .entries
+        .iter()
+        .map(|(_, value, _)| value.to_string())
+        .collect();
+    for (name, value, _) in &parts.entries {
+        if *name == "errors.json" {
+            texts.extend(
+                value["errors"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|group| group["last_message"].as_str())
+                    .map(|message| redactor.text(message).0),
+            );
+        }
+    }
+    let sentinels = Sentinels::free(&texts)?;
     // The shareable form's entries: each custom node, each model file not from a hub and each
     // file place numbered.
     let mut shared = parts.entries.clone();
-    number_nodes(&mut shared);
+    number_nodes(&mut shared, sentinels);
     let mut numbering = Numbering::of(diagnostics);
     let (hub, mut seen) = registry_models(env);
     seen.extend(parts.models.iter().cloned());
-    numbering.number_models(&mut shared, &hub, &seen);
+    numbering.number_models(&mut shared, &hub, &seen, sentinels);
     let none = HashSet::new();
     let mut entries: Vec<Entry> = Vec::new();
     for ((name, value, full_only), (_, shared, _)) in parts.entries.into_iter().zip(shared) {
         if full_only {
             // The full form's own entry holds what the job was given, folder paths among them
             // ([`FULL_WARNING`]).
-            let (text, n) = rendered(name, value, &redactor, None)?;
+            let full = rendered(name, value, &redactor, None, sentinels)?;
             entries.push(Entry {
                 name: name.to_string(),
-                text,
-                redactions: n,
+                redactions: full.count(),
+                text: full.text,
+                marks: full.marks,
                 full_only: true,
                 full: None,
             });
             continue;
         }
-        let full = rendered(name, value, &redactor, Some(&numbering.places))?;
-        let (text, n) = rendered(name, shared, &redactor, Some(&numbering.places))?;
-        let (text, m) = numbering.text(&text);
-        push_forms(&mut entries, name, (text, n + m), full);
+        let full = rendered(name, value, &redactor, Some(&numbering.places), sentinels)?;
+        let shareable = rendered(name, shared, &redactor, Some(&numbering.places), sentinels)?;
+        let (text, marks) = numbering.marked(&shareable.text, shareable.marks);
+        push_forms(&mut entries, name, Marked { text, marks }, full);
         if name == "manifest.json"
             && let Some(doc) = &suite_toml
         {
-            let (text, n) = redactor.toml(doc);
-            let (text, cut) = without_paths(&text, false, &none);
-            let (shared, m) = numbering.text(&text);
+            let (text, marks) = redactor.toml_marked(doc)?;
+            let full = without_paths(&text, false, &none, marks);
+            let (shared, marks) = numbering.marked(&full.text, full.marks.clone());
             push_forms(
                 &mut entries,
                 "suite.toml",
-                (shared, n + cut + m),
-                (text, n + cut),
+                Marked {
+                    text: shared,
+                    marks,
+                },
+                full,
             );
         }
     }
@@ -1041,19 +1247,33 @@ fn gather(diagnostics: &Diagnostics, parts: Parts) -> std::io::Result<Gathered> 
         };
         budget = budget.saturating_sub(bytes.len() as u64);
         tested.insert(format!("logs/{file}"));
-        let (text, mut n) = redact_lines(&redactor, &String::from_utf8_lossy(&bytes));
-        // The file name too (a process name can hold the account name).
-        let (shown, m) = redactor.text(&file);
+        let mut full = redact_lines(&redactor, &String::from_utf8_lossy(&bytes));
+        // The file name too (a process name can hold the account name): its replacements are
+        // counted, at the text's start, spanning none of it.
+        let (shown, in_name) = redactor.marked(&file, Vec::new());
         let name = if shown == file {
             format!("logs/{file}")
         } else {
-            n += m;
+            full.marks.extend(in_name.into_iter().map(|m| Removed {
+                start: 0,
+                len: 0,
+                ..m
+            }));
+            full.marks.sort_by_key(|m| (m.start, m.len));
             renamed += 1;
             let date = log_name(&file).map_or("unknown", |(_, date)| date);
             format!("logs/redacted-{renamed}.{date}.log")
         };
-        let (shared, m) = numbering.text(&text);
-        push_forms(&mut entries, &name, (shared, n + m), (text, n));
+        let (shared, marks) = numbering.marked(&full.text, full.marks.clone());
+        push_forms(
+            &mut entries,
+            &name,
+            Marked {
+                text: shared,
+                marks,
+            },
+            full,
+        );
     }
     Ok(Gathered {
         entries,
@@ -1062,45 +1282,70 @@ fn gather(diagnostics: &Diagnostics, parts: Parts) -> std::io::Result<Gathered> 
     })
 }
 
-/// Entry `name`'s `value` as a file's text, redacted, and how many values were replaced: an
+/// Entry `name`'s `value` as a file's text, redacted, with each value replaced marked: an
 /// `errors.json`'s messages each redacted whole, then cut; then, unless `places` is `None`
 /// (the full form's own entry), each string through the path rule but for a place of
-/// `places`, kept whole ([`without_paths`]).
+/// `places`, kept whole ([`without_paths`]). What `sentinels` marks in `value` (the numbered
+/// names) is marked too.
 fn rendered(
     name: &str,
     mut value: Value,
     redactor: &Compiled,
     places: Option<&HashSet<String>>,
-) -> std::io::Result<(String, u32)> {
-    let mut redactions = 0u32;
+    sentinels: Sentinels,
+) -> std::io::Result<Marked> {
     if name == "errors.json" {
         // Each message redacted whole, then cut: a cut first could leave a fragment no rule
         // knows.
         for group in value["errors"].as_array_mut().into_iter().flatten() {
             if let Some(message) = group["last_message"].as_str() {
-                let (message, n) = redactor.text(message);
-                redactions += n;
-                group["last_message"] = json!(cut_message(&message, MAX_MESSAGE_CHARS));
+                let (message, marks) = redactor.marked(message, Vec::new());
+                let cut = cut_message(&message, MAX_MESSAGE_CHARS);
+                group["last_message"] = json!(cut_marked(&message, &cut, &marks, sentinels));
             }
         }
     }
     let text = serde_json::to_string_pretty(&value).map_err(std::io::Error::other)?;
-    let (text, n) = redactor.text(&text);
-    let (text, cut) = match places {
-        Some(places) => without_paths(&text, true, places),
-        None => (text, 0),
-    };
-    Ok((text, redactions + n + cut))
+    let before = sentinels.strip(&text);
+    let (text, marks) = redactor.marked(&before.text, before.marks);
+    Ok(match places {
+        Some(places) => without_paths(&text, true, places, marks),
+        None => Marked { text, marks },
+    })
 }
 
-/// Adds file `name` to `entries` as each form holds it, a text and its redactions each: the
+/// The message `cut` (`message` cut by [`cut_message`]) with each of `marks` (the message's
+/// replacements) marked by `sentinels`: one the cut took, or the part of one it kept, spans
+/// what of it is left before the `…`.
+fn cut_marked(message: &str, cut: &str, marks: &[Removed], sentinels: Sentinels) -> String {
+    let kept = if cut == message {
+        message.len()
+    } else {
+        cut.len() - '…'.len_utf8()
+    };
+    let mut out = String::with_capacity(cut.len());
+    let mut last = 0;
+    for m in marks {
+        let start = m.start.min(kept).max(last);
+        let end = (m.start + m.len).min(kept).max(start);
+        out.push_str(&message[last..start]);
+        out.push_str(&sentinels.wrap(m.kind, &message[start..end]));
+        last = end;
+    }
+    out.push_str(&cut[last..]);
+    out
+}
+
+/// Adds file `name` to `entries` as each form holds it, a text and its replacements each: the
 /// full form's kept apart only when it differs from the shareable form's.
-fn push_forms(entries: &mut Vec<Entry>, name: &str, shareable: (String, u32), full: (String, u32)) {
+fn push_forms(entries: &mut Vec<Entry>, name: &str, shareable: Marked, full: Marked) {
+    let full_count = full.count();
     entries.push(Entry {
         name: name.to_string(),
-        full: (full.0 != shareable.0).then_some(full),
-        text: shareable.0,
-        redactions: shareable.1,
+        full: (full.text != shareable.text).then_some((full.text, full_count)),
+        redactions: shareable.count(),
+        text: shareable.text,
+        marks: shareable.marks,
         full_only: false,
     });
 }
@@ -1214,6 +1459,8 @@ fn write_preview(
                 .map(|e| IndexFile {
                     name: e.name.clone(),
                     redactions: e.redactions,
+                    kinds: by_kind(&e.marks),
+                    marks: shown_marks(&e.marks),
                     full_only: e.full_only,
                     full_redactions: e.full.as_ref().map(|(_, n)| *n),
                 })
@@ -1258,6 +1505,8 @@ fn read_preview(dir: &Path) -> std::io::Result<(i64, Form, Vec<Entry>)> {
             name: f.name,
             text,
             redactions: f.redactions,
+            // The zip needs only the text.
+            marks: Vec::new(),
             full_only: f.full_only,
             full,
         });
@@ -1390,7 +1639,7 @@ fn prune_bundles(env: &Env, new: &Path, sink: &DiagnosticsSink) {
 /// has one number in every entry (`engines.json`'s captures and changes, `finding.json`'s
 /// records and "what changed" fields), from 1 in the order of the names. The full form keeps
 /// the names.
-fn number_nodes(entries: &mut [(&'static str, Value, bool)]) {
+fn number_nodes(entries: &mut [(&'static str, Value, bool)], sentinels: Sentinels) {
     let mut names = BTreeSet::new();
     for (name, value, full_only) in entries.iter_mut() {
         if !*full_only {
@@ -1408,7 +1657,7 @@ fn number_nodes(entries: &mut [(&'static str, Value, bool)]) {
         if !*full_only {
             each_node_name(name, value, &mut |node| {
                 if let Some(n) = numbers.get(node.as_str()) {
-                    *node = format!("custom node {n}");
+                    *node = sentinels.wrap(kind::CUSTOM_NODE, &format!("custom node {n}"));
                 }
             });
         }
@@ -1657,6 +1906,7 @@ impl Numbering {
         entries: &mut [(&'static str, Value, bool)],
         hub: &HashSet<String>,
         seen: &[(String, Option<String>)],
+        sentinels: Sentinels,
     ) {
         // The file a site names: the SHA-256 of its first file not from a hub, or its name
         // when it has no hash; `None` when every file it names is from a hub.
@@ -1707,7 +1957,7 @@ impl Numbering {
             if !*full_only {
                 each_model(name, value, &mut |id, hashes| {
                     if let Some(n) = file_of(id, hashes).and_then(|f| numbers.get(&f)) {
-                        *id = label(id, *n);
+                        *id = sentinels.wrap(kind::MODEL, &label(id, *n));
                     }
                 });
             }
@@ -1732,16 +1982,47 @@ impl Numbering {
     /// ([`Numbering::swap`]), then, in the text between the labels, each model file name the
     /// bundle doesn't know numbered ([`Numbering::unknown_models`]). So a known name is swapped
     /// whole before the backstop could cut it, and the backstop never reads a label.
+    #[cfg(test)]
     fn text(&self, text: &str) -> (String, u32) {
+        let (out, n) = self.numbered(text, None);
+        let (marked, marks) = self.marked(text, Vec::new());
+        assert_eq!(marked, out, "the marked swaps of {text:?}");
+        assert_eq!(marks.len(), n as usize, "{text:?}: {marks:?}");
+        (out, n)
+    }
+
+    /// The marked pass of [`Numbering::text`] (PDF-R17): its text, and `marks` (the
+    /// replacements made in `text` before, in its bytes) moved with its swaps, then a
+    /// [`Removed`] for each swap, of its label's kind ([`label_kind`]), sorted by where they
+    /// start.
+    fn marked(&self, text: &str, mut marks: Vec<Removed>) -> (String, Vec<Removed>) {
+        let mut swaps = Swaps::default();
+        let (out, _) = self.numbered(text, Some(&mut swaps));
+        move_marks(&mut marks, &swaps.edits);
+        marks.append(&mut swaps.removed);
+        marks.sort_by_key(|m| (m.start, m.len));
+        (out, marks)
+    }
+
+    /// [`Numbering::text`], its swaps recorded in `swaps` when given.
+    fn numbered(&self, text: &str, mut swaps: Option<&mut Swaps>) -> (String, u32) {
         let mut out = String::with_capacity(text.len());
         let mut n = 0u32;
+        let mut at = 0;
         for piece in self.swap(text) {
             match piece {
-                Piece::Label(label) => {
+                Piece::Label(label, len) => {
+                    if let Some(swaps) = swaps.as_deref_mut() {
+                        swaps.push(at, at + len, &out, label);
+                    }
                     out.push_str(label);
                     n += 1;
+                    at += len;
                 }
-                Piece::Text(text) => n += self.unknown_models(text, &mut out),
+                Piece::Text(text) => {
+                    n += self.unknown_models(text, at, &mut out, swaps.as_deref_mut());
+                    at += text.len();
+                }
             }
         }
         (out, n)
@@ -1811,7 +2092,7 @@ impl Numbering {
                     if from < i {
                         pieces.push(Piece::Text(&text[from..i]));
                     }
-                    pieces.push(Piece::Label(label));
+                    pieces.push(Piece::Label(label, end - i));
                     before = text[..end].chars().next_back();
                     (from, i) = (end, end);
                 }
@@ -1836,8 +2117,17 @@ impl Numbering {
     /// in, whatever marks that holds; one with no letter or digit before its extension
     /// (`*.safetensors`) is no name. It errs toward hiding: words before a name with no mark
     /// or lead-in between go with it. Returns how many it replaced.
-    fn unknown_models(&self, text: &str, out: &mut String) -> u32 {
+    /// `text` stands at byte `offset` of what is numbered; each swap is recorded in `swaps`
+    /// when given.
+    fn unknown_models(
+        &self,
+        text: &str,
+        offset: usize,
+        out: &mut String,
+        mut swaps: Option<&mut Swaps>,
+    ) -> u32 {
         let mut n = 0u32;
+        let mut line_at = offset;
         for line in text.split_inclusive('\n') {
             // Where the text not yet pushed starts.
             let mut from = 0;
@@ -1866,11 +2156,15 @@ impl Numbering {
                     self.unknown_label(&line[start..end])
                 };
                 out.push_str(&line[from..start]);
+                if let Some(swaps) = swaps.as_deref_mut() {
+                    swaps.push(line_at + start, line_at + end, out, &label);
+                }
                 out.push_str(&label);
                 n += 1;
                 from = end;
             }
             out.push_str(&line[from..]);
+            line_at += line.len();
         }
         n
     }
@@ -1924,10 +2218,46 @@ impl Numbering {
     }
 }
 
-/// A stretch of text as [`Numbering::swap`] cuts it: the text's own, or a label it put in.
+/// A stretch of text as [`Numbering::swap`] cuts it: the text's own, or a label it put in for
+/// that many bytes.
 enum Piece<'a> {
     Text(&'a str),
-    Label(&'a str),
+    Label(&'a str, usize),
+}
+
+/// The swaps [`Numbering::marked`] made: each an edit of the text, and its [`Removed`] in the
+/// text it makes.
+#[derive(Default)]
+struct Swaps {
+    edits: Vec<Edit>,
+    removed: Vec<Removed>,
+}
+
+impl Swaps {
+    /// Bytes `start..end` became `label`, which goes at the end of `out`.
+    fn push(&mut self, start: usize, end: usize, out: &str, label: &str) {
+        self.edits.push((start, end, label.len()));
+        self.removed.push(Removed {
+            kind: label_kind(label),
+            start: out.len(),
+            len: label.len(),
+        });
+    }
+}
+
+/// The kind of a numbered name by its label ([`Numbering`]): `custom node <n>`,
+/// `model <n>[.ext]`, `inbox file <n>[.ext]`, `file <n>[.ext]` or `finding <n>`.
+fn label_kind(label: &str) -> &'static str {
+    [
+        ("custom node ", kind::CUSTOM_NODE),
+        ("model ", kind::MODEL),
+        ("inbox file ", kind::INBOX_FILE),
+        ("file ", kind::FILE),
+        ("finding ", kind::FINDING),
+    ]
+    .into_iter()
+    .find_map(|(prefix, kind)| label.starts_with(prefix).then_some(kind))
+    .unwrap_or(kind::FILE)
 }
 
 /// The ComfyUI phrases a model name follows in its log lines, in lower case:
@@ -2228,46 +2558,87 @@ fn each_model(entry: &str, value: &mut Value, f: &mut dyn FnMut(&mut String, &[S
 }
 
 /// `text` redacted line by line, and then each line's paths left out ([`without_paths`]; a
-/// JSON line's strings each on its own).
-fn redact_lines(redactor: &Compiled, text: &str) -> (String, u32) {
-    let mut out = String::with_capacity(text.len());
-    let mut n = 0;
+/// JSON line's strings each on its own), each value replaced marked.
+fn redact_lines(redactor: &Compiled, text: &str) -> Marked {
+    let mut out = Marked {
+        text: String::with_capacity(text.len()),
+        marks: Vec::new(),
+    };
     for line in text.split_inclusive('\n') {
         let (body, end) = match line.strip_suffix('\n') {
             Some(body) => (body, "\n"),
             None => (line, ""),
         };
-        let (redacted, m) = redactor.text(body);
+        let (redacted, marks) = redactor.marked(body, Vec::new());
         let json = serde_json::from_str::<serde::de::IgnoredAny>(&redacted).is_ok();
-        let (cut, p) = without_paths(&redacted, json, &HashSet::new());
-        n += m + p;
-        out.push_str(&cut);
-        out.push_str(end);
+        let cut = without_paths(&redacted, json, &HashSet::new(), marks);
+        let at = out.text.len();
+        out.marks.extend(cut.marks.into_iter().map(|m| Removed {
+            start: at + m.start,
+            ..m
+        }));
+        out.text.push_str(&cut.text);
+        out.text.push_str(end);
     }
-    (out, n)
+    out
 }
 
-/// `text` (redacted) with each path left out by the path rule the core and the apps share
-/// ([`lil_platform::path_text::without_paths`]; the profile folder is already its
-/// placeholder), and how many paths went. In a JSON text (`json`), each string's value goes
-/// through the rule on its own and is written back as a JSON string, so the JSON stays whole,
-/// but for a string that is one of `keep` (a finding's file place, `file:<name>`, which holds
-/// a file's name alone: [`Numbering`]); any other text goes through it line by line.
-fn without_paths(text: &str, json: bool, keep: &HashSet<String>) -> (String, u32) {
-    use lil_platform::path_text::{PATH, Profile};
-    let cut = |s: &str| lil_platform::path_text::without_paths(s, &Profile::default());
-    let paths = |s: &str| s.matches(PATH).count();
-    let out = if json {
-        let mut out = String::with_capacity(text.len());
+/// `text` (redacted, its replacements `marks`) with each path left out by the path rule the
+/// core and the apps share ([`lil_platform::path_text::without_paths_marked`]; the profile
+/// folder is already its placeholder), `marks` moved with it and each path that went marked.
+/// In a JSON text (`json`), each string's value goes through the rule on its own and is
+/// written back as a JSON string, so the JSON stays whole, but for a string that is one of
+/// `keep` (a finding's file place, `file:<name>`, which holds a file's name alone:
+/// [`Numbering`]); any other text goes through it line by line.
+fn without_paths(
+    text: &str,
+    json: bool,
+    keep: &HashSet<String>,
+    mut marks: Vec<Removed>,
+) -> Marked {
+    use lil_platform::path_text::without_paths_marked as cut;
+    let mut out = String::with_capacity(text.len());
+    let mut edits: Vec<Edit> = Vec::new();
+    let mut placed: Vec<Removed> = Vec::new();
+    // A value's cuts as edits of `text` and marks of `out`: `map_in` takes a byte of the
+    // value to `text`, `map_out` one of the cut value to `out` after `out_at`.
+    fn record(
+        (edits, placed): (&mut Vec<Edit>, &mut Vec<Removed>),
+        cuts: &lil_platform::path_text::Cuts,
+        out_at: usize,
+        map_in: &dyn Fn(usize) -> usize,
+        map_out: &dyn Fn(usize) -> usize,
+    ) {
+        let mut shift = 0isize;
+        for &(start, end, len) in &cuts.edits {
+            let from = start.saturating_add_signed(shift);
+            edits.push((
+                map_in(start),
+                map_in(end),
+                map_out(from + len) - map_out(from),
+            ));
+            shift += len as isize - (end - start) as isize;
+        }
+        for r in &cuts.placed {
+            placed.push(Removed {
+                kind: kind::PATH,
+                start: out_at + map_out(r.start),
+                len: map_out(r.end) - map_out(r.start),
+            });
+        }
+    }
+    if json {
+        // Where byte `p` of `s` is in `s` written as a JSON string, after its opening quote.
+        let escaped = |s: &str, p: usize| serde_json::to_string(&s[..p]).map_or(p, |t| t.len() - 1);
         let mut rest = text;
         while let Some(open) = rest.find('"') {
             out.push_str(&rest[..open]);
             // The string's end: the next `"` no `\` escapes.
             let body = &rest[open + 1..];
-            let mut escaped = false;
+            let mut escaped_now = false;
             let close = body.char_indices().find_map(|(k, c)| {
-                let end = c == '"' && !escaped;
-                escaped = c == '\\' && !escaped;
+                let end = c == '"' && !escaped_now;
+                escaped_now = c == '\\' && !escaped_now;
                 end.then_some(k)
             });
             let Some(close) = close else {
@@ -2276,26 +2647,67 @@ fn without_paths(text: &str, json: bool, keep: &HashSet<String>) -> (String, u32
                 break;
             };
             let token = &rest[open..open + close + 2];
+            let token_at = text.len() - rest.len() + open;
             match serde_json::from_str::<String>(token) {
-                Ok(value) if !keep.contains(&value) && cut(&value) != value => {
-                    out.push_str(&serde_json::to_string(&cut(&value)).unwrap_or_default());
+                Ok(value) if !keep.contains(&value) => {
+                    let (cut_value, cuts) = cut(&value);
+                    if cut_value == value {
+                        out.push_str(token);
+                    } else {
+                        let written = serde_json::to_string(&cut_value).unwrap_or_default();
+                        let out_at = out.len();
+                        if serde_json::to_string(&value).ok().as_deref() == Some(token) {
+                            record(
+                                (&mut edits, &mut placed),
+                                &cuts,
+                                out_at,
+                                &|p| token_at + escaped(&value, p),
+                                &|p| escaped(&cut_value, p),
+                            );
+                        } else {
+                            // Written otherwise than serde writes it: the string is one edit.
+                            edits.push((token_at, token_at + token.len(), written.len()));
+                            record(
+                                (&mut edits, &mut placed),
+                                &lil_platform::path_text::Cuts {
+                                    edits: Vec::new(),
+                                    placed: cuts.placed.clone(),
+                                },
+                                out_at,
+                                &|p| p,
+                                &|p| escaped(&cut_value, p),
+                            );
+                        }
+                        out.push_str(&written);
+                    }
                 }
                 _ => out.push_str(token),
             }
             rest = &rest[open + close + 2..];
         }
         out.push_str(rest);
-        out
     } else {
-        text.split_inclusive('\n')
-            .map(|line| match line.strip_suffix('\n') {
-                Some(body) => cut(body) + "\n",
-                None => cut(line),
-            })
-            .collect()
-    };
-    let n = paths(&out).saturating_sub(paths(text));
-    (out, u32::try_from(n).unwrap_or(u32::MAX))
+        let mut at = 0;
+        for line in text.split_inclusive('\n') {
+            let body = line.strip_suffix('\n').unwrap_or(line);
+            let (cut_line, cuts) = cut(body);
+            let out_at = out.len();
+            record(
+                (&mut edits, &mut placed),
+                &cuts,
+                out_at,
+                &|p| at + p,
+                &|p| p,
+            );
+            out.push_str(&cut_line);
+            out.push_str(&line[body.len()..]);
+            at += line.len();
+        }
+    }
+    move_marks(&mut marks, &edits);
+    marks.append(&mut placed);
+    marks.sort_by_key(|m| (m.start, m.len));
+    Marked { text: out, marks }
 }
 
 /// The process and date of a log's file name `<process>.<YYYY-MM-DD>.log`, when it is one.

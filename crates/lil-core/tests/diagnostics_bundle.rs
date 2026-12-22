@@ -686,6 +686,7 @@ async fn sources_naming(
         DiagnosticsSources {
             telemetry: Some(telemetry),
             engines: Some(slot),
+            probe: None,
         },
         states,
     )
@@ -1011,6 +1012,7 @@ async fn both_forms(
         }
     };
     let (shareable, full) = (saved(Form::Shareable).await, saved(Form::Full).await);
+    marks_land_on_replacements(&preview);
     let mut listed: Vec<&str> = preview.files.iter().map(|f| f.name.as_str()).collect();
     listed.sort_unstable();
     assert_eq!(
@@ -1027,6 +1029,77 @@ async fn both_forms(
         assert_eq!(shown, shareable[name], "{name} as shown");
     }
     (shareable, full)
+}
+
+/// PDF-R17: each mark of each file of `preview` spans what stands in for a replaced value in
+/// the file as shown (a numbered name its label, a path `<path>`, anything else a
+/// placeholder), and `index.json` counts each file's kinds as the answer does, adding up to its
+/// redactions.
+fn marks_land_on_replacements(preview: &lil_core::diagnostics::Preview) {
+    const PLACEHOLDERS: [&str; 7] = [
+        "<redacted>",
+        "%USERPROFILE%",
+        "<user>",
+        "<machine>",
+        "<sid>",
+        "<path>",
+        "lil:<link>",
+    ];
+    let index: Value = serde_json::from_slice(
+        &std::fs::read(Path::new(&preview.dir).parent().unwrap().join("index.json")).unwrap(),
+    )
+    .unwrap();
+    for file in &preview.files {
+        let text = std::fs::read_to_string(
+            file.name
+                .split('/')
+                .fold(PathBuf::from(&preview.dir), |p, part| p.join(part)),
+        )
+        .unwrap();
+        for m in &file.marks {
+            let (start, len) = (m.start as usize, m.len as usize);
+            let span = text
+                .get(start..start + len)
+                .unwrap_or_else(|| panic!("{}: {m:?} is outside its text", file.name));
+            let label = match m.kind.as_str() {
+                "custom_node" => Some("custom node "),
+                "model" => Some("model "),
+                "inbox_file" => Some("inbox file "),
+                "file" => Some("file "),
+                "finding" => Some("finding "),
+                _ => None,
+            };
+            match label {
+                Some(label) => assert!(span.starts_with(label), "{}: {m:?} is {span:?}", file.name),
+                None => assert!(
+                    PLACEHOLDERS.iter().any(|p| span.contains(p)),
+                    "{}: {m:?} is {span:?}",
+                    file.name
+                ),
+            }
+        }
+        let indexed = index["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == file.name.as_str())
+            .unwrap();
+        let kinds: BTreeMap<String, u32> =
+            serde_json::from_value(indexed.get("kinds").cloned().unwrap_or(json!({}))).unwrap();
+        assert_eq!(kinds, file.redactions, "{}", file.name);
+        assert_eq!(
+            kinds.values().sum::<u32>() as u64,
+            indexed["redactions"].as_u64().unwrap(),
+            "{}: {indexed}",
+            file.name
+        );
+        assert_eq!(
+            indexed.get("marks").cloned().unwrap_or(json!([])),
+            serde_json::to_value(&file.marks).unwrap(),
+            "{}",
+            file.name
+        );
+    }
 }
 
 /// The entries of `found` as one text.
@@ -1492,13 +1565,16 @@ async fn a_file_the_bundle_leaves_out_is_a_finding() {
         "{written:?}"
     );
 
+    // A log's entry name is a relative path under `file`, one of the store's path-bearing keys,
+    // so it is cut (Appendix M "App reports"); the operation's key, which the pass below reads,
+    // keeps it whole.
     let data = occurrence_data(&d, code, "process:lil-core");
     assert_eq!(
         data,
         [
             json!({"file": "suite.toml", "why": "unreadable"}),
-            json!({"file": "logs/lil.2027-01-15.log", "why": "unreadable"}),
-            json!({"file": "logs/pz.2027-01-16.log", "why": "logs_full"}),
+            json!({"file": "<path>", "why": "unreadable"}),
+            json!({"file": "<path>", "why": "logs_full"}),
         ],
         "{data:?}"
     );
@@ -1743,11 +1819,26 @@ fn full_bundle_has_them() {
     assert_eq!(full_only, ["job_full.json"], "{preview}");
     let preview_id = preview["preview"].as_str().unwrap().to_string();
 
-    // Saved without a form: the preview's own.
-    let full = pipe.tool_ok(
+    // Saved without a form: the preview's own. The call's summary, which the call ledger
+    // keeps, names the zip by its file name alone, never its folder.
+    let answer = pipe.tool(
         "diagnostics.bundle_save",
         json!({"preview": preview_id}),
         Some("s-full"),
+    );
+    assert_eq!(answer["status"], "ok", "{answer}");
+    let full = answer["structured"].clone();
+    let summary = answer["summary_text"].as_str().unwrap_or_default();
+    let zip_name = path_of(&full)
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        summary.contains(&zip_name)
+            && !summary.contains('\\')
+            && !summary.contains(&env.root().display().to_string()),
+        "{summary}"
     );
     let found = by_name(&path_of(&full));
     let entry: Value = serde_json::from_str(
@@ -2597,4 +2688,409 @@ async fn a_model_name_only_the_inventory_holds_is_numbered() {
         !text.contains("Sample") && text.contains("lora: model 1.safetensors, strength 1"),
         "{text}"
     );
+}
+
+/// A probe that says every folder under `root` is under a cloud-files sync root, as OneDrive's
+/// folder is, and asks the system of everything else.
+#[derive(Debug)]
+struct SyncRootProbe {
+    root: PathBuf,
+}
+
+impl lil_platform::fs::Probe for SyncRootProbe {
+    fn identity(&self, path: &Path) -> std::io::Result<lil_platform::fs::FileIdentity> {
+        lil_platform::fs::Probe::identity(&SystemProbe, path)
+    }
+
+    fn volume_info(&self, path: &Path) -> std::io::Result<lil_platform::fs::VolumeInfo> {
+        let mut info = lil_platform::fs::Probe::volume_info(&SystemProbe, path)?;
+        info.cloud_sync_root |= is_under(&path.join("x"), &self.root);
+        Ok(info)
+    }
+
+    fn open_read(&self, path: &Path) -> std::io::Result<std::fs::File> {
+        lil_platform::fs::Probe::open_read(&SystemProbe, path)
+    }
+}
+
+/// PDF-R18: before the zip is written, the save step asks whether its folder is synced, by
+/// OPS-061's test (the volume's sync root, the folder's cloud attributes): a file in a fixture
+/// sync root's folder, or in a folder under it not made yet, is synced; one in a local folder,
+/// and the diagnostics folder, are not. A relative path is `params.invalid`. Nothing is
+/// written.
+#[tokio::test] // spec: QA-121, PDF-R18
+async fn synced_destination_warns() {
+    let t = TestEnv::new();
+    let clock = FakeClock::new();
+    let dyn_clock: Arc<dyn Clock> = clock.clone();
+    let bus = Arc::new(EventBus::new(dyn_clock));
+    let sync_root = t.root().join("Sync Root");
+    let local = t.root().join("Local Folder");
+    write_file(&sync_root.join("marker"), b"");
+    write_file(&local.join("marker"), b"");
+    let d = diagnostics_with(
+        &t.env,
+        &clock,
+        &bus,
+        DiagnosticsSources {
+            probe: Some(Arc::new(SyncRootProbe {
+                root: sync_root.clone(),
+            })),
+            ..DiagnosticsSources::default()
+        },
+    );
+    let before = tree(t.root());
+    let asked = |to: Option<PathBuf>| {
+        let d = d.clone();
+        async move {
+            d.bundle_destination("t_dest", to.as_ref().map(|p| p.to_str().unwrap()))
+                .await
+                .unwrap()
+                .synced
+        }
+    };
+    assert!(asked(Some(sync_root.join("bundle.zip"))).await);
+    assert!(asked(Some(sync_root.join("not yet").join("bundle.zip"))).await);
+    assert!(!asked(Some(local.join("bundle.zip"))).await);
+    assert!(!asked(None).await, "the diagnostics folder is local here");
+    let refused = d
+        .bundle_destination("t_dest", Some("bundle.zip"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "params.invalid", "{refused:?}");
+    let after = tree(t.root());
+    let written: Vec<&PathBuf> = after
+        .keys()
+        .filter(|p| !before.contains_key(*p))
+        .filter(|p| !p.to_string_lossy().contains("diagnostics.db"))
+        .collect();
+    assert!(written.is_empty(), "the question wrote {written:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// A leak through a new channel: a full run.
+// ---------------------------------------------------------------------------------------------
+
+/// Every text of every file under `dir`, each zip's entries too, with its path.
+fn every_file_text(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in read.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(every_file_text(&path));
+        } else if path.extension().is_some_and(|e| e == "zip") {
+            for (name, text) in entries(&path) {
+                out.push((path.join(name), text));
+            }
+        } else {
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            out.push((path, String::from_utf8_lossy(&bytes).into_owned()));
+        }
+    }
+    out
+}
+
+/// Every value of every row of every table of the SQLite file at `path` (its WAL read too), as
+/// text, with the table's name.
+fn every_row_text(path: &Path) -> Vec<(String, String)> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut out = Vec::new();
+    for table in tables {
+        let mut select = conn.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+        let columns = select.column_count();
+        let mut rows = select.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for i in 0..columns {
+                let text = match row.get_ref(i).unwrap() {
+                    rusqlite::types::ValueRef::Text(t) | rusqlite::types::ValueRef::Blob(t) => {
+                        String::from_utf8_lossy(t).into_owned()
+                    }
+                    _ => continue,
+                };
+                out.push((table.clone(), text));
+            }
+        }
+    }
+    out
+}
+
+/// The places `needle` is in, any letter case, JSON-escaped or not.
+fn found_in<'a>(texts: &'a [(String, String)], needle: &str) -> Vec<&'a str> {
+    let plain = needle.to_lowercase();
+    let escaped = plain.replace('\\', "\\\\");
+    texts
+        .iter()
+        .filter(|(_, text)| {
+            let lower = text.to_lowercase();
+            lower.contains(&plain) || lower.contains(&escaped)
+        })
+        .map(|(at, _)| at.as_str())
+        .collect()
+}
+
+/// Set, to the test's name, in the process [`in_own_process`] starts for one test.
+const OWN_PROCESS: &str = "LIL_BUNDLE_LOG_TEST";
+
+/// Whether this is the process of its own the test `name` runs in: the log subscriber is
+/// process-wide, and Diagnostics logs from threads of its own. Outside it, this starts the test
+/// binary again for that one test, checks that it passed there, and is `false`.
+fn in_own_process(name: &str) -> bool {
+    if std::env::var_os(OWN_PROCESS).is_some() {
+        return true;
+    }
+    let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(OWN_PROCESS, name)
+        .output()
+        .expect("the test binary starts");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success() && text.contains("test result: ok. 1 passed"),
+        "{name} in a process of its own:\n{text}"
+    );
+    false
+}
+
+/// The target an owned engine's raw output is logged under (the ComfyUI supervisor's): kept
+/// as it is in the core's local log, never in a bundle form.
+const ENGINE_OUTPUT_TARGET: &str = "engine.comfyui";
+
+/// Every line of every log file under `dir`, with its file, but an owned engine's raw output
+/// ([`ENGINE_OUTPUT_TARGET`]).
+fn kept_log_lines(dir: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (path, text) in every_file_text(dir) {
+        for line in text.lines() {
+            let target = serde_json::from_str::<Value>(line)
+                .ok()
+                .and_then(|v| v["target"].as_str().map(str::to_string));
+            if target.as_deref() != Some(ENGINE_OUTPUT_TARGET) {
+                out.push((path.display().to_string(), line.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// The project title the full run's inputs hold, as a folder of the fixture profile.
+const PROJECT_TITLE: &str = "Sample Title";
+
+/// Review Focus 4 (QA-084, QA-118, QA-121): a fixture profile path, and a project folder in it
+/// named by a project's title, reach Diagnostics through every input that can carry a path: a
+/// Qt warning's file URL (sent raw: the store's cut is the one that takes it), an engine's
+/// error output (its line logged raw as the supervisor logs it, its tail through the
+/// supervisor's own cut), a place, a settings value in the environment record, a known issue's
+/// match, a tool's error and an event's free text and path, the core reporting the path raw in
+/// its messages and under its path keys. Then the store (its every table, the events too: it
+/// cuts paths in free text and path values as the apps do), every bundle form (the preview's
+/// files, a full preview's copies and both zips) and every log file written during the run
+/// (the core's own, through the suite's logging) hold neither the profile path nor the title.
+/// The one exception is an owned engine's raw output, its lines under the target
+/// [`ENGINE_OUTPUT_TARGET`], which the core's local log keeps as it is and no bundle form
+/// holds. No job runs here: its arguments, the other exception, are `full_bundle_has_them`'s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-084, QA-118, QA-121
+async fn a_full_run_leaks_no_profile_path_or_project_title() {
+    use lil_platform::path_text::Profile;
+    if !in_own_process("a_full_run_leaks_no_profile_path_or_project_title") {
+        return;
+    }
+    let t = TestEnv::new();
+    let (env, profile) = fake_profile_env(&t, "Sample User");
+    let _logging = lil_platform::logs::init(&env, "lil-core").expect("the core's log");
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics_on(&env, &clock);
+    let ctx = common::ctx(&t, CallerKind::Cli, &bus);
+    let project = profile.join("Documents").join("LILITH").join(PROJECT_TITLE);
+    let scene = project.join("scene.png").display().to_string();
+    let url = format!(
+        "file:///{}",
+        project
+            .join("Main.qml")
+            .display()
+            .to_string()
+            .replace('\\', "/")
+            .replace(' ', "%20")
+    );
+
+    // A setting that names the project, kept in the environment record.
+    t.suite_toml_set(&format!(
+        "[bundle_test]\nproject = {}\n",
+        toml_string(&project.display().to_string()),
+    ));
+    let suite_toml = env.read_suite_toml().unwrap();
+    // A Qt warning, its file URL in its words, raw: the store cuts it.
+    let warning = format!("{url}:7: TypeError: Cannot read property 'width' of null");
+    d.report(
+        &codes::UI_QT_WARNING,
+        Place::new(Component::Qml, "Main.qml:7"),
+        &warning,
+        json!({"category": "default"}),
+    );
+    // An engine's error output: logged raw as the supervisor logs it, its tail through the
+    // supervisor's own cut, with the profile's forms its output sink reads.
+    let stderr = format!(
+        "  File \"{}\", line 3, in load",
+        project.join("nodes").join("x.py").display()
+    );
+    tracing::info!(target: "engine.comfyui", stream = "stderr", "{stderr}");
+    d.report(
+        &codes::COMFYUI_EXECUTION_FAILED,
+        Place::new(Component::Engine, "comfyui"),
+        "ComfyUI stopped.",
+        json!({"errors": [lil_core::engines::comfyui::supervisor::without_paths(
+            &stderr,
+            &Profile::of(Some(&env.user_profile().display().to_string())),
+        )]}),
+    );
+    // A file's place, by its full path, and the path raw in the message and data.
+    Reporter::report(
+        &*d,
+        &codes::STORE_FILE_UNUSABLE,
+        PlaceComponent::File,
+        &scene,
+        Op::of("inbox.take_output"),
+        &format!("The Inbox gave up on {scene}: it is locked"),
+        json!({"path": scene, "folders": [project.display().to_string()]}),
+    );
+    // A known issue's match, under a record whose settings name the project.
+    d.keep_record(&EnvRecord::of(&EnvInputs {
+        suite_version: "0.1.0".into(),
+        capture: Some(json!({
+            "system_stats": {"system": {"pytorch_version": "2.7.0+cu128"}},
+            "nodes": [], "captured": "2027-01-15T08:00:00Z",
+        })),
+        suite_toml: Some(suite_toml),
+        hash_key: [1; 32],
+        ..EnvInputs::default()
+    }));
+    let place = Place::new(Component::Engine, "comfyui");
+    d.report(
+        &codes::CHECK_TORCH_BUILD,
+        place.clone(),
+        &format!("PyTorch can't load {scene}"),
+        json!({"path": scene, "place": "engine:comfyui"}),
+    );
+    let id = finding_id(codes::CHECK_TORCH_BUILD.code, &place);
+    // A tool's error, and an event that names the project.
+    d.record_error(
+        "x.planted",
+        Some("x.tool"),
+        &format!("failed at {scene}"),
+        1,
+    );
+    bus.publish(
+        "test:leak",
+        json!({"kind": "note", "message": format!("opened {url}"), "file": scene}),
+    );
+    // The engine's line in the core's log of the occurrences' day, as the supervisor logs it,
+    // so the bundle's logs hold it.
+    let secs = clock
+        .utc_now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let date = lil_schema::time::date(secs);
+    let engine_line = json!({
+        "timestamp": format!("{}.000000Z", &lil_schema::time::rfc3339(secs)[..19]),
+        "level": "INFO",
+        "fields": {"message": stderr, "stream": "stderr"},
+        "target": ENGINE_OUTPUT_TARGET,
+    });
+    write_file(
+        &env.logs_dir().join(format!("lil-core.{date}.log")),
+        format!("{engine_line}\n").as_bytes(),
+    );
+
+    let preview = d
+        .bundle_preview(&ctx, None, Some(&id), Form::Shareable)
+        .await
+        .unwrap();
+    for form in [Form::Shareable, Form::Full] {
+        d.bundle_save("t_leak", &preview.preview, Some(form), None)
+            .await
+            .unwrap();
+    }
+    let full = d
+        .bundle_preview(&ctx, None, Some(&id), Form::Full)
+        .await
+        .unwrap();
+    d.store().flush();
+
+    let store: Vec<(String, String)> = every_row_text(&env.local_dir().join(STORE_FILE))
+        .into_iter()
+        .map(|(table, text)| (format!("store table {table}"), text))
+        .collect();
+    for planted in [
+        "The Inbox gave up on <path>",
+        "failed at <path>",
+        "test:leak",
+    ] {
+        assert!(
+            !found_in(&store, planted).is_empty(),
+            "the inputs reached the store: {planted}"
+        );
+    }
+    let mut texts = store;
+    for dir in [env.diagnostics_dir(), PathBuf::from(&full.dir)] {
+        texts.extend(
+            every_file_text(&dir)
+                .into_iter()
+                .map(|(path, text)| (path.display().to_string(), text)),
+        );
+    }
+    let logs = kept_log_lines(&env.logs_dir());
+    assert!(
+        logs.iter()
+            .any(|(_, line)| line.contains("logging started")),
+        "the core's log was written: {logs:?}"
+    );
+    texts.extend(logs);
+    let shown = by_name(Path::new(
+        &d.bundle_save("t_leak", &preview.preview, Some(Form::Shareable), None)
+            .await
+            .unwrap()
+            .path,
+    ));
+    let bundled_log = format!("logs/lil-core.{date}.log");
+    assert!(
+        shown
+            .get(&bundled_log)
+            .is_some_and(|l| l.contains("<path>")),
+        "the engine's line is in the bundle, cut: {:?}",
+        shown.keys()
+    );
+    assert!(
+        texts.iter().any(|(at, _)| at.ends_with("finding.json")),
+        "the bundles were read"
+    );
+    let profile_text = profile.display().to_string();
+    let short = lil_platform::fs::short_name(&profile)
+        .ok()
+        .map(|s| s.display().to_string());
+    let needles = [
+        Some(profile_text.as_str()),
+        short.as_deref(),
+        Some("Sample User"),
+        Some("Sample%20User"),
+        Some(PROJECT_TITLE),
+        Some("Sample%20Title"),
+    ];
+    for needle in needles.into_iter().flatten() {
+        let at = found_in(&texts, needle);
+        assert!(at.is_empty(), "{needle:?} is in {at:#?}");
+    }
 }

@@ -325,7 +325,91 @@ pub fn has_separator(text: &str) -> bool {
 ///      stay outside.
 pub fn without_paths(line: &str, profile: &Profile) -> String {
     let text = profile.text(line);
-    let s = text.as_str();
+    let out = cut_paths(&text, None);
+    // Every test of the rule checks the marked variant too.
+    #[cfg(test)]
+    {
+        let (marked, cuts) = without_paths_marked(&text);
+        assert_eq!(marked, out, "the marked variant of {line:?}");
+        for r in &cuts.placed {
+            assert!(
+                [PATH, LINK].contains(&&out[r.clone()]),
+                "{line:?}: {r:?} in {out:?}"
+            );
+        }
+        // Between the edits, the text is copied as it is.
+        let (mut last, mut at) = (0, 0);
+        for &(start, end, len) in &cuts.edits {
+            assert!(start >= last && end >= start, "{line:?}: {cuts:?}");
+            assert_eq!(
+                &text[last..start],
+                &out[at..at + start - last],
+                "{line:?}: {cuts:?}"
+            );
+            at += start - last + len;
+            last = end;
+        }
+        assert_eq!(&text[last..], &out[at..], "{line:?}: {cuts:?}");
+    }
+    out
+}
+
+/// What [`without_paths_marked`] changed in a line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cuts {
+    /// Each change, in order: bytes `start..end` of the line became `len` bytes.
+    pub edits: Vec<(usize, usize, usize)>,
+    /// Where each [`PATH`] and [`LINK`] the rule put in is, in bytes of its result: one per
+    /// cut, a cut that joins the one before it none.
+    pub placed: Vec<std::ops::Range<usize>>,
+}
+
+/// [`without_paths`] of a line whose profile folder is already replaced (the caller's own
+/// redaction did it), with what it changed: the same text, and its [`Cuts`] (the diagnostics
+/// bundle's preview marks them, Appendix M "Bundles and the redaction preview").
+pub fn without_paths_marked(line: &str) -> (String, Cuts) {
+    let mut cuts = Cuts::default();
+    let out = cut_paths(line, Some(&mut cuts));
+    (out, cuts)
+}
+
+/// Records [`Cuts`] as [`cut_paths`] makes them.
+struct Recorder<'a>(Option<&'a mut Cuts>);
+
+impl Recorder<'_> {
+    /// Bytes `start..end` of the line became `out[from..]`; a placeholder in it is at `at`
+    /// (bytes of `out`), if one is.
+    fn edit(&mut self, start: usize, end: usize, out: &str, from: usize, at: Option<usize>) {
+        let Some(cuts) = self.0.as_deref_mut() else {
+            return;
+        };
+        cuts.edits.push((start, end, out.len() - from));
+        if let Some(at) = at {
+            let placeholder = if out[at..].starts_with(LINK) {
+                LINK
+            } else {
+                PATH
+            };
+            cuts.placed.push(at..at + placeholder.len());
+        }
+    }
+
+    /// A cut of bytes `start..end` of the line that joins the one before it: that one runs on
+    /// to `end` when it ends at `start`.
+    fn join(&mut self, start: usize, end: usize) {
+        let Some(cuts) = self.0.as_deref_mut() else {
+            return;
+        };
+        match cuts.edits.last_mut() {
+            Some(last) if last.1 == start => last.1 = end,
+            _ => cuts.edits.push((start, end, 0)),
+        }
+    }
+}
+
+/// [`without_paths`] after its step 1, its changes recorded in `cuts` when given.
+fn cut_paths(s: &str, cuts: Option<&mut Cuts>) -> String {
+    let mut rec = Recorder(cuts);
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     // From `floor` on, `out` (from `out_floor` on) holds `s` as it is: a cut may reach back
@@ -336,7 +420,13 @@ pub fn without_paths(line: &str, profile: &Profile) -> String {
         if (i == 0 || s[..i].ends_with(['\n', '\r']))
             && let Some(at) = qt_location(s, i)
         {
-            out.push_str(if at.kept { &s[i..at.end] } else { PATH });
+            if at.kept {
+                out.push_str(&s[i..at.end]);
+            } else {
+                let from = out.len();
+                out.push_str(PATH);
+                rec.edit(i, at.end, &out, from, Some(from));
+            }
             out.push_str(&s[at.end..at.message]);
             i = at.message;
             (floor, out_floor) = (i, out.len());
@@ -351,7 +441,12 @@ pub fn without_paths(line: &str, profile: &Profile) -> String {
         let word = &s[i..word_end];
         let start = match link(word) {
             Some(Link::Web) => {
+                let (from, start) = (out.len(), i);
                 i = web(s, i, &mut out);
+                if out[from..] != s[start..i] {
+                    let at = out[from..].find(PATH).map(|k| from + k);
+                    rec.edit(start, i, &out, from, at);
+                }
                 (floor, out_floor) = (i, out.len());
                 continue;
             }
@@ -361,12 +456,15 @@ pub fn without_paths(line: &str, profile: &Profile) -> String {
                 continue;
             }
             Some(Link::Suite) => {
+                let from = out.len();
                 out.push_str(LINK);
+                let start = i;
                 i = if has_separator(word) {
                     path_end(s, i)
                 } else {
                     word_end
                 };
+                rec.edit(start, i, &out, from, Some(from));
                 (floor, out_floor) = (i, out.len());
                 continue;
             }
@@ -389,10 +487,17 @@ pub fn without_paths(line: &str, profile: &Profile) -> String {
                     out.push_str(&s[i..start]);
                 }
                 // A cut that reaches back to the one before it joins it.
-                if !(start == floor && out.ends_with(PATH)) {
+                let from = out.len();
+                let joins = start == floor && out.ends_with(PATH);
+                if !joins {
                     out.push_str(PATH);
                 }
                 i = path_end(s, start);
+                if joins {
+                    rec.join(start, i);
+                } else {
+                    rec.edit(start, i, &out, from, Some(from));
+                }
                 (floor, out_floor) = (i, out.len());
             }
             None => {
@@ -977,6 +1082,26 @@ mod tests {
             let text = p.text(&format!("at {spelled}\\x.txt"));
             assert!(text.contains(PROFILE), "{spelled}: {text}");
             assert!(!text.to_lowercase().contains("fake"), "{spelled}: {text}");
+        }
+    }
+
+    /// The marked variant makes the rule's text, with one placed [`PATH`] or [`LINK`] per cut
+    /// and its edits in order (every other test of the rule checks the same through
+    /// [`without_paths`]).
+    #[test] // spec: QA-121
+    fn the_marked_variant_matches_the_rule() {
+        for (line, placed) in [
+            (r"open D:\Sample\x.png: denied", 1),
+            ("lil:open and https://h.example/a/b c", 2),
+            ("lil:open/x and https://h.example/a/b c", 1),
+            ("qrc:/a/Main.qml:7: x D:\\Sample\\y", 1),
+            ("no path here", 0),
+            ("x/y and D:\\z", 1),
+        ] {
+            let plain = without_paths(line, &Profile::default());
+            let (marked, cuts) = without_paths_marked(line);
+            assert_eq!(marked, plain, "{line}");
+            assert_eq!(cuts.placed.len(), placed, "{line}: {cuts:?}");
         }
     }
 

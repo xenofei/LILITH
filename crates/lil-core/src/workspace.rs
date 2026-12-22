@@ -74,21 +74,35 @@ pub const NETWORK_WARNING: &str = "This folder is on a network or cloud-synced v
 pub const NO_FILE_IDS_WARNING: &str = "This volume can't track files by ID, so changes are \
     found by size and time, and a file changed in the last 2 seconds is hashed again.";
 
-/// The volume check's warnings for the workspace folder `path` (Review Focus 4), which
-/// `workspace.create`, `workspace.set_default` and every open run.
-pub(crate) fn volume_warnings(probe: &dyn Probe, path: &Path) -> Vec<String> {
+/// Whether the folder `path` is on a network or cloud-synced volume (OPS-061): the volume is
+/// remote or a cloud sync root, or the folder carries the cloud-files attributes. The
+/// workspace check ([`volume_warnings`]) and the diagnostics bundle's save step
+/// (`diagnostics.bundle_destination`) both ask it.
+pub(crate) fn synced(probe: &dyn Probe, path: &Path) -> bool {
+    synced_on(probe, path, probe.volume_info(path).ok().as_ref())
+}
+
+/// [`synced`] with the volume's facts `info` (`None`: they can't be read).
+fn synced_on(probe: &dyn Probe, path: &Path, info: Option<&lil_platform::fs::VolumeInfo>) -> bool {
     let cloud_attributes = probe
         .identity(path)
         .is_ok_and(|i| i.attributes & (PLACEHOLDER_ATTRIBUTES | CLOUD_PIN_ATTRIBUTES) != 0);
-    let (synced, no_ids) = match probe.volume_info(path) {
-        Ok(info) => (
-            info.remote || info.cloud_sync_root || cloud_attributes,
+    info.is_some_and(|info| info.remote || info.cloud_sync_root) || cloud_attributes
+}
+
+/// The volume check's warnings for the workspace folder `path` (Review Focus 4), which
+/// `workspace.create`, `workspace.set_default` and every open run.
+pub(crate) fn volume_warnings(probe: &dyn Probe, path: &Path) -> Vec<String> {
+    let info = probe.volume_info(path);
+    let synced = synced_on(probe, path, info.as_ref().ok());
+    let no_ids = match &info {
+        Ok(info) => {
             !(info.fs_name.eq_ignore_ascii_case("NTFS")
-                || info.fs_name.eq_ignore_ascii_case("ReFS")),
-        ),
+                || info.fs_name.eq_ignore_ascii_case("ReFS"))
+        }
         Err(e) => {
             tracing::info!(folder = %path.display(), error = %e, "the volume facts can't be read; it is served without stable IDs");
-            (cloud_attributes, true)
+            true
         }
     };
     let mut warnings = Vec::new();

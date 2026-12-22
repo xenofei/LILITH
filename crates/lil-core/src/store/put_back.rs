@@ -143,23 +143,22 @@ impl Store {
         self.writable_store()
             .map_err(|_| "the workspace is open read-only; nothing was moved".to_string())?;
         if !listed.iter().any(|l| l.key() == orphan.key()) {
-            return Err(format!("{orphan} is not an orphan the workspace lists"));
+            return Err(format!("not an orphan the workspace lists: {orphan}"));
         }
         if in_version_folder(orphan) {
             return Err(format!(
-                "{orphan} is a sealed version folder; sealed folders are never changed, so it \
-                 stays listed"
+                "a sealed version folder, which is never changed, so it stays listed: {orphan}"
             ));
         }
         if in_legacy_dir(orphan.as_str()) {
             return Err(format!(
-                "{orphan} is in the workspace's data folder from before the rename, where \
-                 nothing is moved; it stays listed"
+                "in the workspace's data folder from before the rename, where nothing is moved, \
+                 so it stays listed: {orphan}"
             ));
         }
         let files = self.orphan_files(orphan).await?;
         if files.is_empty() {
-            return Err(format!("{orphan} holds no file to put back"));
+            return Err(format!("nothing in it to put back: {orphan}"));
         }
         let matched = self.match_run(orphan, &files, runs).await?;
         for (_, to, _) in &matched.moves {
@@ -167,7 +166,7 @@ impl Store {
             self.check_locks(to).await.map_err(|e| e.to_string())?;
         }
         let (_, project, asset_id) =
-            asset_of(&matched.asset).ok_or_else(|| format!("{} is no asset", matched.asset))?;
+            asset_of(&matched.asset).ok_or_else(|| format!("not an asset: {}", matched.asset))?;
         let _sealing = self.version_lock(&project, &asset_id).lock_owned().await;
         self.git_gate()
             .wait_clear(GIT_WAIT)
@@ -182,7 +181,7 @@ impl Store {
         let seen = self
             .see_hash(&abs)
             .await
-            .map_err(|e| format!("{orphan} can't be read: {e}"))?;
+            .map_err(|e| format!("can't be read ({e}): {orphan}"))?;
         let listed: Vec<(String, PathBuf)> = match seen {
             Seen::Found(h) => {
                 return Ok(vec![Found {
@@ -195,13 +194,13 @@ impl Store {
                 let dir = abs.clone();
                 blocking(move || files_under(&dir))
                     .await
-                    .map_err(|e| format!("{orphan} can't be listed: {e}"))?
+                    .map_err(|e| format!("can't be listed ({e}): {orphan}"))?
             }
             Seen::Missing => return Err(format!("there is nothing at {orphan}")),
-            Seen::Link => return Err(format!("{orphan} is a link, which is never followed")),
+            Seen::Link => return Err(format!("a link, which is never followed: {orphan}")),
             Seen::Placeholder => {
                 return Err(format!(
-                    "{orphan} is a cloud-only file, which is never downloaded to be checked"
+                    "a cloud-only file, which is never downloaded to be checked: {orphan}"
                 ));
             }
         };
@@ -216,12 +215,16 @@ impl Store {
                 }),
                 Ok(Seen::Placeholder) => {
                     return Err(format!(
-                        "{rel} is a cloud-only file, which is never downloaded to be checked; \
-                         nothing was moved"
+                        "a cloud-only file, which is never downloaded to be checked, so nothing \
+                         was moved: {rel}"
                     ));
                 }
                 Ok(_) => {}
-                Err(e) => return Err(format!("{rel} can't be read: {e}; nothing was moved")),
+                Err(e) => {
+                    return Err(format!(
+                        "a file can't be read ({e}), so nothing was moved: {rel}"
+                    ));
+                }
             }
         }
         Ok(found)
@@ -267,14 +270,15 @@ impl Store {
         }
         match matched.len() {
             1 => Ok(matched.pop().expect("one match")),
+            // Two reasons, each on its own line with its path last (Appendix M "App reports").
             0 => Err(format!(
-                "not every file of {orphan} matches a file an open run recorded, with its place \
-                 free ({}); nothing was moved and it stays listed",
+                "not every file matches a file an open run recorded, with its place free, so \
+                 nothing was moved and it stays listed: {orphan}\n{}",
                 why.unwrap_or_else(|| "no open run recorded these files".to_string())
             )),
             n => Err(format!(
-                "{orphan} matches {n} open runs, so where it belongs can't be told; nothing was \
-                 moved and it stays listed"
+                "it matches {n} open runs, so where it belongs can't be told; nothing was moved \
+                 and it stays listed: {orphan}"
             )),
         }
     }
@@ -314,8 +318,8 @@ impl Store {
             }
             let Some((i, to)) = place else {
                 return Err(format!(
-                    "{} matches no free file of run {}",
-                    file.rel, run.run_id
+                    "no free file of run {} matches: {}",
+                    run.run_id, file.rel
                 ));
             };
             used.insert(i);
@@ -392,11 +396,18 @@ impl Store {
         for (from, to, sha256) in &matched.moves {
             let moved = self.move_one(from, to, sha256, &mut done.made).await;
             if let Err(e) = moved {
-                let why = format!("{from} couldn't be moved back to {to}: {e}");
+                // The words first, each reason on its own line with its paths last (Appendix
+                // M "App reports").
                 let back = self.undo_moves(&done).await;
                 return Err(match back {
-                    Ok(()) => format!("{why}; the files moved so far went back"),
-                    Err(more) => format!("{why}; taking the moves back failed too: {more}"),
+                    Ok(()) => format!(
+                        "a file couldn't be moved back, and the files moved so far went back: \
+                         {from} to {to}\n{e}"
+                    ),
+                    Err(more) => format!(
+                        "a file couldn't be moved back, and taking the moves back failed too: \
+                         {from} to {to}\n{e}\n{more}"
+                    ),
                 });
             }
             done.moved.push(Moved {
@@ -499,7 +510,7 @@ impl Store {
     /// Why it can't be undone, naming the file.
     pub async fn check_undo(&self, put_back: &PutBack) -> Result<(), String> {
         if asset_of(&put_back.asset).is_none() {
-            return Err(format!("{} is no asset folder", put_back.asset));
+            return Err(format!("not an asset folder: {}", put_back.asset));
         }
         for m in &put_back.moved {
             let (to, from) = (self.rel(&m.to)?, self.rel(&m.from)?);
@@ -543,13 +554,13 @@ impl Store {
     /// # Errors
     /// Why it was refused, and then nothing moved; or the file call that stopped it.
     pub async fn undo_put_backs(&self, put_backs: &[PutBack]) -> Result<(), String> {
-        let refused = |why: String| format!("{why}; nothing was moved");
+        let refused = |why: String| format!("nothing was moved: {why}");
         self.writable_store()
             .map_err(|_| refused("the workspace is open read-only".to_string()))?;
         let mut assets: Vec<(String, String, String)> = Vec::new();
         for p in put_backs {
             let (folder, project, asset_id) = asset_of(&p.asset)
-                .ok_or_else(|| refused(format!("{} is no asset folder", p.asset)))?;
+                .ok_or_else(|| refused(format!("not an asset folder: {}", p.asset)))?;
             let key = path_key(&folder);
             if !assets.iter().any(|(k, ..)| *k == key) {
                 assets.push((key, project, asset_id));
@@ -569,7 +580,7 @@ impl Store {
         }
         for p in put_backs.iter().rev() {
             self.undo_moves(p).await.map_err(|e| {
-                format!("{e}; the undo stopped part-way, and running it again finishes it")
+                format!("the undo stopped part-way, and running it again finishes it:\n{e}")
             })?;
         }
         Ok(())
@@ -583,7 +594,7 @@ impl Store {
             let abs = self.rel(dir)?.abs(self.root());
             blocking(move || fsops::ensure_dir(&abs))
                 .await
-                .map_err(|e| format!("{dir} can't be made again: {e}"))?;
+                .map_err(|e| format!("a folder can't be made again ({e}): {dir}"))?;
         }
         let mut events = Vec::new();
         for m in put_back.moved.iter().rev() {
@@ -595,12 +606,12 @@ impl Store {
             if let Some(dir) = from_abs.parent().map(Path::to_path_buf) {
                 blocking(move || fsops::ensure_dir(&dir))
                     .await
-                    .map_err(|e| format!("{from}'s folder can't be made: {e}"))?;
+                    .map_err(|e| format!("a file's folder can't be made ({e}): {from}"))?;
             }
             let (a, b) = (to_abs.clone(), from_abs);
             self.fs_retry_move(None, &to_abs, move || fsops::move_new(&a, &b))
                 .await
-                .map_err(|e| format!("{to} couldn't be moved back to {from}: {e}"))?;
+                .map_err(|e| format!("a file couldn't be moved back ({e}): {to} to {from}"))?;
             events.push(StoreEvent {
                 path: to,
                 kind: ChangeKind::Removed,
@@ -630,8 +641,8 @@ impl Store {
         match self.see_hash(&rel.abs(self.root())).await {
             Ok(Seen::Found(h)) => Ok(Some(h.sha256)),
             Ok(Seen::Missing) => Ok(None),
-            Ok(_) => Err(format!("{rel} is no plain local file now")),
-            Err(e) => Err(format!("{rel} can't be read: {e}")),
+            Ok(_) => Err(format!("no plain local file now: {rel}")),
+            Err(e) => Err(format!("can't be read ({e}): {rel}")),
         }
     }
 

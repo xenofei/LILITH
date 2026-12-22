@@ -184,7 +184,7 @@ impl OrphanWork {
             }
         }
         if done.is_empty() {
-            return Err(format!("nothing was put back: {}", whys(&left)));
+            return Err(format!("nothing was put back:\n{}", whys(&left)));
         }
         Ok(undo_record(ws_id, "put_back", json!(done), &left))
     }
@@ -194,14 +194,12 @@ impl OrphanWork {
     pub fn refuses_trash(orphan: &str) -> Option<String> {
         if WsPath::parse(orphan).is_ok_and(|rel| in_version_folder(&rel)) {
             return Some(format!(
-                "{orphan} is a sealed version folder; sealed folders are never changed, so it \
-                 stays listed"
+                "a sealed version folder, which is never changed, so it stays listed: {orphan}"
             ));
         }
         (in_data_folder(orphan) && !in_staging(orphan)).then(|| {
             format!(
-                "{orphan} is in a workspace data folder where nothing is moved, so it stays \
-                 listed"
+                "in a workspace data folder where nothing is moved, so it stays listed: {orphan}"
             )
         })
     }
@@ -234,7 +232,7 @@ impl OrphanWork {
             }
         }
         if done.is_empty() {
-            return Err(format!("nothing was moved to the trash: {}", whys(&left)));
+            return Err(format!("nothing was moved to the trash:\n{}", whys(&left)));
         }
         Ok(undo_record(ws_id, "trashed", json!(done), &left))
     }
@@ -265,7 +263,7 @@ impl OrphanWork {
             for t in &list {
                 if check_restore(&open.store, &t.entry)
                     .await
-                    .map_err(|why| format!("{why}; nothing was restored"))?
+                    .map_err(|why| format!("nothing was restored: {why}"))?
                 {
                     waiting.push(&t.entry);
                 }
@@ -276,8 +274,8 @@ impl OrphanWork {
                     .await
                     .map_err(|e| {
                         format!(
-                            "{} couldn't be restored: {e}; the undo stopped part-way, and \
-                             running it again finishes it",
+                            "the undo stopped part-way, and running it again finishes it; a \
+                             trash entry couldn't be restored: {}\n{e}",
                             entry.original_path
                         )
                     })?;
@@ -303,11 +301,13 @@ fn undo_record(ws_id: &str, key: &str, done: Value, left: &[Left]) -> Value {
     record
 }
 
+/// Each why on its own line: a why gives its orphan's path last, and the store's path cut
+/// runs to the end of a line (Appendix M "App reports"), so every why keeps its words.
 fn whys(left: &[Left]) -> String {
     left.iter()
         .map(|l| l.why.as_str())
         .collect::<Vec<_>>()
-        .join("; ")
+        .join("\n")
 }
 
 /// The listed orphans `listed` as paths (none that doesn't parse: a listing holds none).
@@ -345,7 +345,7 @@ async fn trash_one(store: &Store, orphan: &str, listed: &[WsPath]) -> Result<Tra
         .iter()
         .any(|l| path_key(l.as_str()) == path_key(rel.as_str()))
     {
-        return Err(format!("{orphan} is not an orphan the workspace lists"));
+        return Err(format!("not an orphan the workspace lists: {orphan}"));
     }
     if let Some(why) = OrphanWork::refuses_trash(orphan) {
         return Err(why);
@@ -355,7 +355,7 @@ async fn trash_one(store: &Store, orphan: &str, listed: &[WsPath]) -> Result<Tra
     } else {
         store.trash(&rel, ORPHAN_TRASH_REASON).await
     };
-    trashed.map_err(|e| format!("{orphan} wasn't moved: {e}"))
+    trashed.map_err(|e| format!("not moved ({e}): {orphan}"))
 }
 
 /// Whether `entry` waits to be restored (`true`), or is back already (`false`: no such entry,
@@ -510,8 +510,8 @@ async fn run_tool(
         return Err(error(
             &codes::PARAMS_INVALID,
             format!(
-                "{orphan} is not an orphan the workspace lists; workspace.doctor's \
-                 workspace.orphans lists them. Nothing was changed."
+                "Not an orphan the workspace lists, so nothing was changed; workspace.doctor's \
+                 workspace.orphans lists them: {orphan}"
             ),
         ));
     }

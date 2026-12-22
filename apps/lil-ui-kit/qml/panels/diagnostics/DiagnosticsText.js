@@ -275,3 +275,50 @@ function knownIssueText(core, issue) {
 function waitingLine(rest) {
     return "Waiting for your answer in Confirmations: " + rest
 }
+
+// --- The bundle preview (QA-121) -------------------------------------------------------------------
+// What the preview calls each kind of thing removed (the core's kinds, Appendix M "Bundles and the
+// redaction preview"): one and many. A kind this build doesn't know is shown by its own name.
+const removedKinds = {
+    path: ["path", "paths"],
+    profile: ["user folder", "user folders"],
+    name: ["profile name or folder", "profile names or folders"],
+    user: ["account name", "account names"],
+    machine: ["computer name", "computer names"],
+    email: ["e-mail address", "e-mail addresses"],
+    sid: ["Windows account ID", "Windows account IDs"],
+    key: ["secret value", "secret values"],
+    secret: ["key or token", "keys or tokens"],
+    token: ["link token", "link tokens"],
+    link: ["link target", "link targets"],
+    credential: ["saved sign-in name", "saved sign-in names"],
+    custom_node: ["custom node name", "custom node names"],
+    model: ["model file name", "model file names"],
+    file: ["file name", "file names"],
+    inbox_file: ["Inbox file name", "Inbox file names"],
+    finding: ["finding ID", "finding IDs"]
+}
+
+// `counts` ({kind: n}, as the core counts a file's or the bundle's) in words, most first:
+// "3 paths, 1 e-mail address"; "" for none.
+function removedText(counts) {
+    const kinds = Object.keys(counts || {}).filter(k => counts[k] > 0)
+    kinds.sort((a, b) => counts[b] - counts[a] || (a < b ? -1 : 1))
+    return kinds.map(k => {
+        const words = removedKinds[k] || [k, k]
+        return grouped(counts[k]) + " " + (counts[k] === 1 ? words[0] : words[1])
+    }).join(", ")
+}
+
+// The kind of a mark in words, as a screen reader says it.
+function removedKind(kind) {
+    return (removedKinds[kind] || [kind])[0]
+}
+
+// The lines the save step shows (PDF-R18, QA-121). None of them says the bundle holds no names:
+// the removal is best effort.
+const checkPreviewLine = "Look through the preview before you share the bundle: LILITH removes the names "
+    + "and paths it can recognise, and it can miss some."
+const publicIssueLine = "A bundle attached to a public issue can be downloaded by anyone."
+const syncedLine = "This folder is synced to the cloud by another program, so the bundle may be copied "
+    + "off this PC as soon as it is saved."

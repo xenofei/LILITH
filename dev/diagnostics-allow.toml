@@ -310,13 +310,6 @@ reason = "not an event: answered 2 (by the process's exit code 2)"
 
 [[allow]]
 check = "background-warning"
-file = "crates/lil-qt/src/qt/bundle_export.rs"
-count = 2
-plan = "none"
-reason = "not an event: answered 2 (in the app 2)"
-
-[[allow]]
-check = "background-warning"
 file = "crates/lil-qt/src/qt/core_object.rs"
 count = 1
 plan = "none"

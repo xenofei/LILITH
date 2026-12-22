@@ -169,10 +169,10 @@ pub async fn check_folder(
 ) -> Result<(), ErrorBody> {
     let rename = |folder: &str| {
         invalid(format!(
-            "The asset folder `{folder}` isn't named as one must be: an asset id is a lowercase \
-             letter, then lowercase letters, digits and '_' (at most 63 characters), inside a \
-             project whose slug is lowercase letters, digits and '-'. Rename the folder to a \
-             valid asset id first, then call {tool} again."
+            "An asset folder isn't named as one must be: an asset id is a lowercase letter, \
+             then lowercase letters, digits and '_' (at most 63 characters), inside a project \
+             whose slug is lowercase letters, digits and '-'. Rename the folder to a valid asset \
+             id first, then call {tool} again: `{folder}`"
         ))
     };
     if !is_slug(project) || !is_asset_id(asset_id) {
@@ -289,9 +289,9 @@ async fn locked_row(
     Err(ErrorBody::new(
         &STORE_HASH_CONFLICT,
         format!(
-            "The creation UUID of projects/{}/assets/{} kept changing while it was being \
-             repaired (something else edits its manifest); nothing was changed. Try again when \
-             it is left alone.",
+            "An asset's creation UUID kept changing while it was being repaired (something \
+             else edits its manifest); nothing was changed. Try again when it is left alone: \
+             projects/{}/assets/{}",
             here.0, here.1
         ),
         "",
@@ -334,44 +334,48 @@ async fn claimants(index: &Index, row: &AssetRow) -> Result<Vec<String>, ErrorBo
         .collect())
 }
 
-/// `a`, `a and b`, `a, b and c`.
-fn listed(names: &[String]) -> String {
-    match names {
-        [] => String::new(),
-        [one] => one.clone(),
-        [init @ .., last] => format!("{} and {last}", init.join(", ")),
-    }
-}
-
 /// The refusal of a folder whose old place other assets' folders (`others`) also name (ruling
 /// T8 A-RL1): it reads right for one or several, and suggests only a valid name: the place's
 /// canonical lowercase spelling, or, when even that isn't a valid `<project>/<asset_id>`, that
-/// a valid name comes first.
+/// a valid name comes first. The words come first and the places last, each on its own line:
+/// the diagnostics store cuts a path to the end of its line (Appendix M "App reports").
 fn claimants_refusal(place: &str, others: &[String]) -> String {
     let canonical = place.to_ascii_lowercase();
     let valid = canonical
         .split_once('/')
         .is_some_and(|(p, a)| is_slug(p) && is_asset_id(a));
-    let who = listed(others);
-    let (verb, pronoun, are) = if others.len() == 1 {
-        ("names", "it", "it is another asset")
+    let (who, verb, pronoun, are) = if others.len() == 1 {
+        (
+            "Another asset's folder",
+            "names",
+            "it",
+            "it is another asset",
+        )
     } else {
-        ("name", "they", "they are other assets")
+        (
+            "Other assets' folders",
+            "name",
+            "they",
+            "they are other assets",
+        )
     };
     let way_out = if valid {
-        format!(
-            "Rename the folder of the asset that had {canonical} back to {canonical}; then make \
-             each other one independent (asset.make_independent), or, for one without a \
-             creation UUID, set its manifest's asset_id to its folder by hand."
-        )
+        "Rename the folder of the asset that had the old place back to the old place's name, \
+         in lowercase; then make each other one independent (asset.make_independent), or, for \
+         one without a creation UUID, set its manifest's asset_id to its folder by hand."
     } else {
         "That place isn't a valid asset name, so none of them can move back there: give the \
          right folder's manifest a valid asset_id and project by hand first."
-            .to_string()
+    };
+    let others = if others.len() == 1 {
+        format!("the other asset: {}", others[0])
+    } else {
+        format!("the other assets:\n{}", others.join("\n"))
     };
     format!(
-        "{who} also {verb} {canonical} as the folder {pronoun} moved from, and {are} (another \
-         creation UUID, or none), so this folder is no move from there. {way_out}"
+        "{who} also {verb} this folder's old place as the folder {pronoun} moved from, and \
+         {are} (another creation UUID, or none), so this folder is no move from there. \
+         {way_out}\nthe old place: {canonical}\n{others}"
     )
 }
 
@@ -557,10 +561,10 @@ pub async fn accept_move(
             "folder"
         };
         return Err(not_needed(&format!(
-            "Something is still at this asset's old place: the {what} projects/{}/assets/{} \
-             (even an empty folder, or one that can't be read, counts), so this folder is no \
-             move. If what is there is left over, remove or rename it, then call \
-             asset.accept_move again; otherwise project.status says what this folder is.",
+            "Something is still at this asset's old place (even an empty folder, or one that \
+             can't be read, counts), so this folder is no move. If what is there is left over, \
+             remove or rename it, then call asset.accept_move again; otherwise project.status \
+             says what this folder is.\nthe {what} there: projects/{}/assets/{}",
             spelled.0, spelled.1
         )));
     }
@@ -588,21 +592,22 @@ pub async fn accept_move(
     };
     if let OldRefs::Trashed(entry) = &end {
         return Err(not_needed(&format!(
-            "Old refs to {}/{} lead to an asset in the trash (entry {entry}), so this folder \
-             can't take them over by a move. Restoring that entry with trash.restore puts that \
-             older asset back at {}/{}, and this folder is then a copy of it, not a move. \
-             Otherwise wait until the trash purges the entry (30 days after it was trashed), \
-             then call asset.accept_move again.",
-            from.0, from.1, from.0, from.1
+            "Old refs to this asset's old place lead to an asset in the trash (entry {entry}), \
+             so this folder can't take them over by a move. Restoring that entry with \
+             trash.restore puts that older asset back at the old place, and this folder is then \
+             a copy of it, not a move. Otherwise wait until the trash purges the entry (30 days \
+             after it was trashed), then call asset.accept_move again.\nthe old place: {}/{}",
+            from.0, from.1
         )));
     }
     if let OldRefs::Elsewhere(end) = &end {
         return Err(not_needed(&format!(
-            "Old refs to {}/{} already lead to {}/{}, another asset (its creation UUID \
-             differs), so this folder can't take them over by a move. If this folder is the \
-             asset that name had, rename this folder back to {}/{}'s name ({}); \
-             asset.make_independent doesn't apply, as it isn't a copy.",
-            from.0, from.1, end.0, end.1, from.0, from.1, from.1
+            "Old refs to this asset's old place already lead to another asset (its creation \
+             UUID differs), so this folder can't take them over by a move. If this folder is the \
+             asset that name had, rename this folder back to the old place's name ({}); \
+             asset.make_independent doesn't apply, as it isn't a copy.\nthe old place: {}/{}\n\
+             where its refs lead: {}/{}",
+            from.1, from.0, from.1, end.0, end.1
         )));
     }
     drop(resolver);
@@ -833,10 +838,15 @@ pub async fn make_independent(
             .map(|r| format!("{}/{}", r.project, r.asset_id))
             .collect();
         if !copies.is_empty() {
+            // The places last, each on its own line (Appendix M "App reports").
+            let copies = if copies.len() == 1 {
+                format!("the copy: {}", copies[0])
+            } else {
+                format!("the copies:\n{}", copies.join("\n"))
+            };
             return Err(not_needed(&format!(
-                "{me} is the original: its manifest names its own folder, so the copy to make \
-                 independent is {}.",
-                copies.join(", ")
+                "This asset is the original: its manifest names its own folder, so the copy is \
+                 what to make independent.\nthis asset: {me}\n{copies}"
             )));
         }
     }

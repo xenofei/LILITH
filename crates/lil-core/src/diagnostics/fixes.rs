@@ -478,9 +478,10 @@ impl FixWork for OrphanTrash {
                 return Err(if whys.is_empty() {
                     "the workspace lists no orphan now".to_string()
                 } else {
+                    // Each why on its own line, its path last (Appendix M "App reports").
                     format!(
-                        "no listed orphan can be moved to the trash: {}",
-                        whys.join("; ")
+                        "no listed orphan can be moved to the trash:\n{}",
+                        whys.join("\n")
                     )
                 });
             }
@@ -770,7 +771,7 @@ fn remove_stale(
 ) -> Result<Ran, String> {
     let name = gate.lock_name();
     if let Some(why) = look(gate, running, SystemTime::now()).not_stale(name) {
-        return Err(format!("{why}, so it was left as it was"));
+        return Err(format!("nothing was removed, since {why}"));
     }
     let why_not = std::cell::RefCell::new(None);
     let still = |file: &std::fs::File| -> std::io::Result<bool> {
@@ -779,9 +780,9 @@ fn remove_stale(
             .duration_since(written)
             .unwrap_or_default();
         let not = if age <= STALE_LOCK_AGE {
-            Some(format!("{name} was written meanwhile"))
+            Some("Git's lock file was written meanwhile".to_string())
         } else if asked.is_some_and(|asked| asked != written_text(written)) {
-            Some(format!("{name} was written again since you were asked"))
+            Some("Git's lock file was written again since you were asked".to_string())
         } else {
             match running() {
                 Ok(false) => None,
@@ -801,14 +802,17 @@ fn remove_stale(
             );
             Ok(Ran::default())
         }
+        // The words first, the lock's path last after `: ` (Appendix M "App reports").
         Ok(false) => Err(format!(
-            "{}, so {name} was left as it was",
+            "{}, so it was left as it was: {name}",
             why_not.into_inner().unwrap_or_default()
         )),
         Err(e) => Err(match e.raw_os_error() {
-            Some(2 | 3) => format!("{name} is gone already"),
-            Some(32) => format!("a process opened {name} meanwhile, so it was left as it was"),
-            _ => format!("{name} can't be removed: {e}"),
+            Some(2 | 3) => format!("Git's lock file is gone already: {name}"),
+            Some(32) => format!(
+                "a process opened Git's lock file meanwhile, so it was left as it was: {name}"
+            ),
+            _ => format!("Git's lock file can't be removed ({e}): {name}"),
         }),
     }
 }
@@ -1243,7 +1247,7 @@ impl Diagnostics {
                     error(
                         &codes::DIAGNOSTICS_FIX_FAILED,
                         format!(
-                            "\"{}\" can't run: {why}. Nothing was asked or changed.",
+                            "\"{}\" can't run, so nothing was asked or changed: {why}",
                             chosen.label
                         ),
                     )
@@ -1468,7 +1472,7 @@ impl Diagnostics {
                 return Err(ErrorBody::new(
                     &codes::DIAGNOSTICS_FIX_FAILED,
                     format!(
-                        "\"{}\" can't run: {why}. Nothing was asked or changed.",
+                        "\"{}\" can't run, so nothing was asked or changed: {why}",
                         fix.label
                     ),
                     trace_id,
@@ -1980,7 +1984,7 @@ impl OrphanFixRuns for Diagnostics {
                 })?;
             let (finding, key) = self.orphan_finding(
                 ws_id,
-                &format!("{orphan} is listed for review"),
+                &format!("Listed for review: {orphan}"),
                 json!({ "orphans": [orphan] }),
                 false,
             );
@@ -2045,8 +2049,8 @@ fn failed(fix: &Fix, run: &FixRun, why: &str, trace_id: &str) -> ErrorBody {
     ErrorBody::new(
         &codes::DIAGNOSTICS_FIX_FAILED,
         format!(
-            "\"{}\" failed (fix run {}): {why}. It changed nothing more; follow the steps on the \
-             finding's page.",
+            "\"{}\" failed (fix run {}). It changed nothing more; follow the steps on the \
+             finding's page. Why: {why}",
             fix.label, run.id
         ),
         trace_id,

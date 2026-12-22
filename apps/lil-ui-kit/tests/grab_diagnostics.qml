@@ -6,7 +6,8 @@
 // each with Diagnostics answered, and the Backups panel's empty state; and the quiet panel's states
 // (findings-none, findings-some, finding-open, health-card and suggested-setup) with the
 // confirmations its buttons ask (suggested-setup-confirmation, orphan-trash-confirmation and
-// restart-core-confirmation). Each grab must have the window's size and not be one flat colour.
+// restart-core-confirmation); and the bundle's preview (bundle-preview, bundle-save-step) and the
+// bundle saved (bundle-saved). Each grab must have the window's size and not be one flat colour.
 import QtQuick
 import QtTest
 import Lilith.UiKit
@@ -252,16 +253,51 @@ TestCase {
         save(host, "problems")
     }
 
-    function test_grab_saved_bundle() { // spec: ARCH-121
+    // The bundle's preview (QA-121): its files with what was removed, a log opened with its marks
+    // and a line the full form holds otherwise, a search; the save step with its warnings; and the
+    // banner once it is saved.
+    function test_grab_bundle_preview() { // spec: ARCH-121, QA-121, PDF-R18
         const core = fakeComponent.createObject(tc)
         const host = makeHost(core)
         load(core)
         loadDiagnostics(core, [])
         tryCompare(host.panel.statusLine, "line", "All checks pass", 5000)
         const dir = TestFiles.newDir("grab-bundle")
-        verify(TestFiles.write(dir + "/source.zip", "bytes"))
-        host.panel.exportTo("file:///" + dir + "/lilith.zip")
-        answer(core, isTool("diagnostics.bundle"), {path: dir + "/source.zip", bytes: 5, files: ["manifest.json", "errors.json"], redactions: 12})
+        const files = dir + "/bp_0123456789abcdef/files"
+        verify(TestFiles.mkpath(files + "/logs") && TestFiles.mkpath(dir + "/bp_0123456789abcdef/full/logs"))
+        const log = "{\"timestamp\":\"2027-01-15T08:00:00.000000Z\",\"level\":\"INFO\",\"fields\":{\"message\":\"logging started\"}}\n"
+                    + "{\"timestamp\":\"2027-01-15T08:00:01.000000Z\",\"level\":\"WARN\",\"fields\":{\"message\":\"could not open <path> as <user>\"}}\n"
+                    + "{\"timestamp\":\"2027-01-15T08:00:02.000000Z\",\"level\":\"INFO\",\"fields\":{\"message\":\"Requested to load model 1.safetensors\"}}\n"
+        const full = log.replace("model 1.safetensors", "Sample.safetensors")
+        verify(TestFiles.write(files + "/health.json", "{\n  \"dropped\": {}\n}\n"))
+        verify(TestFiles.write(files + "/logs/lil-core.2027-01-15.log", log))
+        verify(TestFiles.write(dir + "/bp_0123456789abcdef/full/logs/lil-core.2027-01-15.log", full))
+        const at = s => log.indexOf(s)
+        host.panel.exportButton.click()
+        answer(core, isTool("diagnostics.bundle"), {
+            preview: "bp_0123456789abcdef", dir: files, form: "shareable",
+            files: [
+                {name: "health.json", bytes: 20, redactions: {}, marks: []},
+                {name: "logs/lil-core.2027-01-15.log", bytes: log.length,
+                 redactions: {path: 1, user: 1, model: 1},
+                 marks: [{kind: "path", start: at("<path>"), len: 6}, {kind: "user", start: at("<user>"), len: 6},
+                         {kind: "model", start: at("model 1.safetensors"), len: 19}]}
+            ]})
+        const preview = host.panel.bundlePreview
+        tryVerify(() => preview.visible && preview.lineView.count > 0, 5000)
+        preview.fileList.currentIndex = 1
+        tryVerify(() => preview.lineView.count === 3, 5000)
+        preview.searchField.text = "requested"
+        preview.searchField.accepted()
+        tryVerify(() => preview.hitList.count === 1, 5000)
+        save(host, "bundle-preview")
+        preview.saveButton.click()
+        answer(core, isTool("diagnostics.bundle_destination"), {synced: true})
+        tryVerify(() => preview.confirmSaveButton.enabled, 5000)
+        save(host, "bundle-save-step")
+        preview.confirmSaveButton.click()
+        answer(core, isTool("diagnostics.bundle_save"), {path: dir + "/lilith.zip", bytes: 5, files: ["health.json", "logs/lil-core.2027-01-15.log"], redactions: 3})
+        answer(core, isTool("diagnostics.bundle_discard"), {})
         tryVerify(() => host.panel.explorerButton.visible, 5000)
         // A grab can end up on a PR: this process's temporary folder names the account.
         host.panel.banner.text = host.panel.banner.text.split(dir).join("%TEMP%")

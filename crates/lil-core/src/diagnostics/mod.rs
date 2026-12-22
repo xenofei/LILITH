@@ -7,6 +7,7 @@
 //! | `diagnostics.recent` | read | `{limit?}` (1–200, default 50) | `{errors: [ErrorGroup]}` |
 //! | `diagnostics.bundle` | write | `{job_id?, finding?, preview?, form?}` | [`BundleResult`], or a [`Preview`] |
 //! | `diagnostics.bundle_save` | write | `{preview, form?, to?}` | [`BundleResult`] |
+//! | `diagnostics.bundle_destination` | read | `{to?}` | [`Destination`] |
 //! | `diagnostics.bundle_discard` | write | `{preview}` | `{}` |
 //! | `diagnostics.health` | read | `{}` | [`Health`] |
 //! | `diagnostics.findings` | read | `{state?, needs_you?}` | [`Listed`] |
@@ -68,7 +69,11 @@
 //!   A job's final failure is one too (Checkpoint A ruling): as a [`JobCompletion`] it records
 //!   the error with the job's kind as the tool and the job's id; a cancel, a job that never
 //!   started and a resolved unknown job are not failures. Every message is kept redacted as a
-//!   bundle's entries are (review fix M-6).
+//!   bundle's entries are, then with its paths cut by the rule the core and the apps share
+//!   (Appendix M "App reports"), as all free text the store keeps: an occurrence's message and
+//!   an event's free-text fields ([`EVENT_TEXT_KEYS`]; [`store::Store::set_event_scrub`]) too.
+//!   Structured data, an occurrence's or an event's, is redacted, and only the values under
+//!   [`PATH_KEYS`] are cut: the rest, such as an id the core reads back, is kept as it is.
 //! - **The event log** (APP-134, QA-106; Appendix M "The event log"): the server hands every
 //!   event the bus publishes to the store's sink from the bus's start, and the store keeps
 //!   them all but APP-134's leave-outs. [`Diagnostics::event_history`] reads the newest of them
@@ -126,8 +131,8 @@ use serde_json::{Value, json};
 
 pub use crate::redact::Redactor;
 pub use bundle::{
-    BundleResult, FULL_WARNING, Form, INCIDENT_MARGIN, LOG_TAIL_BYTES, PREVIEW_KEEP, Preview,
-    PreviewFile,
+    BundleResult, Destination, FULL_WARNING, Form, INCIDENT_MARGIN, LOG_TAIL_BYTES, PREVIEW_KEEP,
+    Preview, PreviewFile,
 };
 pub use checks::{
     Check, CheckInfo, CheckRan, CheckResult, CheckRun, CheckSources, CheckState, Runs, Severity,
@@ -204,11 +209,14 @@ pub struct LoggedEvent {
     pub event: EventParams,
 }
 
-/// Where the bundle reads the hardware and the engines; either may be missing (tests).
+/// Where the bundle reads the hardware and the engines; either may be missing (tests). And
+/// what tells whether a folder is synced (`diagnostics.bundle_destination`): the core's probe,
+/// or with none the system's.
 #[derive(Clone, Default)]
 pub struct DiagnosticsSources {
     pub telemetry: Option<Arc<Telemetry>>,
     pub engines: Option<EnginesSlot>,
+    pub probe: Option<Arc<dyn lil_platform::fs::Probe>>,
 }
 
 /// The core's diagnostics (module docs).
@@ -374,6 +382,11 @@ impl Diagnostics {
                 .spawn(move || snooze_timer(&weak, &timer))
                 .expect("the diagnostics snooze timer starts");
         }
+        // The server sets it before the bus has the store's sink; set again here for a store
+        // opened elsewhere.
+        diagnostics
+            .store
+            .set_event_scrub(event_scrub(diagnostics.env.clone()));
         let weak = Arc::downgrade(&diagnostics);
         diagnostics
             .store
@@ -411,8 +424,9 @@ impl Diagnostics {
     }
 
     /// [`Diagnostics::record_error`], for a job's final failure too (`job_id`; its event
-    /// carries it). The message is kept redacted as a bundle's entries are, whichever path it
-    /// came by (review fix M-6), so every row of `diagnostics.recent` reads the same way.
+    /// carries it). The message is kept redacted as a bundle's entries are, its paths cut
+    /// ([`paths_cut`]), whichever path it came by, so every row of `diagnostics.recent` reads
+    /// the same way.
     fn record(
         &self,
         code: &str,
@@ -427,6 +441,7 @@ impl Diagnostics {
         let suite_toml = self.env.read_suite_toml().ok();
         let (message, _) =
             crate::redact::redactor_for(&self.env, suite_toml.as_deref()).text(message);
+        let message = paths_cut(&message);
         self.store.write(vec![Row::Error(ErrorRow {
             at_ms,
             code: code.to_string(),
@@ -528,7 +543,8 @@ impl Diagnostics {
     }
 
     /// One occurrence of `code` at `place` (module docs), with `message` and `data` (`null`
-    /// for none), both redacted as a bundle's entries are before they are kept. It never
+    /// for none), both redacted as a bundle's entries are, and their paths cut, before they are
+    /// kept. It never
     /// waits on the store.
     pub fn report(&self, code: &CodeSpec, place: Place, message: &str, data: Value) {
         self.occur(code, &place, None, message, &data, true);
@@ -605,9 +621,14 @@ impl Diagnostics {
         run: Option<i64>,
     ) -> Kept {
         let suite_toml = self.env.read_suite_toml().ok();
-        let redactor = crate::redact::redactor_for(&self.env, suite_toml.as_deref());
-        let message = cut_message(&redactor.text(message).0, STORED_MESSAGE_CHARS);
-        let data = (!data.is_null()).then(|| cut_data(redactor.text(&data.to_string()).0, data));
+        let redactor = crate::redact::redactor_for(&self.env, suite_toml.as_deref()).compile();
+        let message = cut_message(&paths_cut(&redactor.text(message).0), STORED_MESSAGE_CHARS);
+        let data = (!data.is_null()).then(|| {
+            json_paths_cut(&redactor, data, &path_key).map_or_else(
+                || unkept(data.to_string().len(), data).to_string(),
+                |kept| cut_data(kept.to_string(), data),
+            )
+        });
         Kept {
             message,
             data,
@@ -863,6 +884,137 @@ impl ConnObserver for Diagnostics {
     }
 }
 
+/// `text` (redacted) with each path cut by the rule the core and the apps share
+/// ([`lil_platform::path_text::without_paths`]; the profile folder is already its placeholder),
+/// line by line: how the store keeps every message (module docs).
+pub(crate) fn paths_cut(text: &str) -> String {
+    let none = lil_platform::path_text::Profile::default();
+    text.split_inclusive('\n')
+        .map(|line| {
+            let (body, end) = line
+                .strip_suffix("\r\n")
+                .map(|b| (b, "\r\n"))
+                .or_else(|| line.strip_suffix('\n').map(|b| (b, "\n")))
+                .unwrap_or((line, ""));
+            lil_platform::path_text::without_paths(body, &none) + end
+        })
+        .collect()
+}
+
+/// The keys of an occurrence's or an event's data whose values may hold a user's or a
+/// project's path, the one list of them: a file or folder the core names by its path (`path`,
+/// `file`, `files`, `folder`, `folders`; a workspace path names a project), the two ends of a
+/// move (`from`, `to`: a moved asset's event) and the orphans a `store.orphan` lists
+/// (`orphans`). The core reads none of them back from the store. The store cuts the paths in each string under one of them,
+/// at any depth (Appendix M "App reports"). Every other value is kept as redacted: the core
+/// reads some back (a heartbeat's id, an operation key, a lock file a fix acts on), and a place
+/// (a `place` key) is kept whole, so a file's place keeps its exact file name.
+pub(crate) const PATH_KEYS: &[&str] = &[
+    "file", "files", "folder", "folders", "from", "orphans", "path", "to",
+];
+
+/// An event's free-text fields, at any depth of its data: cut as a message is.
+pub(crate) const EVENT_TEXT_KEYS: &[&str] = &["message", "text"];
+
+/// Each string under a key `cut_key` names, at any depth of `value`, with its paths cut
+/// ([`paths_cut`]); a `place` key's value is never cut.
+fn cut_under(value: &mut Value, cut_key: &dyn Fn(&str) -> bool) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(|v| cut_under(v, cut_key)),
+        Value::Object(map) => {
+            for (key, v) in map.iter_mut() {
+                if key == "place" {
+                    continue;
+                }
+                if cut_key(key) {
+                    cut_all(v);
+                } else {
+                    cut_under(v, cut_key);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every string of `value` (keys aside) with its paths cut, but a `place` key's.
+fn cut_all(value: &mut Value) {
+    match value {
+        Value::String(s) => {
+            let cut = paths_cut(s);
+            if cut != *s {
+                *s = cut;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(cut_all),
+        Value::Object(map) => {
+            for (key, v) in map.iter_mut() {
+                if key != "place" {
+                    cut_all(v);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `data` as the store keeps it: redacted by `redactor`, then the strings under the keys
+/// `cut_key` names cut ([`cut_under`]). `None`, logged, when the redaction no longer parses as
+/// JSON: the store then keeps that it was cut ([`unkept`]), never text that isn't JSON.
+fn json_paths_cut(
+    redactor: &crate::redact::Compiled,
+    data: &Value,
+    cut_key: &dyn Fn(&str) -> bool,
+) -> Option<Value> {
+    let redacted = redactor.text(&data.to_string()).0;
+    match serde_json::from_str::<Value>(&redacted) {
+        Ok(mut value) => {
+            cut_under(&mut value, cut_key);
+            Some(value)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "redacted data isn't JSON any more; the store keeps only that it was cut");
+            None
+        }
+    }
+}
+
+/// An occurrence's data key the store cuts paths under ([`PATH_KEYS`]).
+fn path_key(key: &str) -> bool {
+    PATH_KEYS.contains(&key)
+}
+
+/// An event's data key the store cuts paths under: a path's ([`PATH_KEYS`]) or free text's
+/// ([`EVENT_TEXT_KEYS`]).
+fn event_key(key: &str) -> bool {
+    PATH_KEYS.contains(&key) || EVENT_TEXT_KEYS.contains(&key)
+}
+
+/// What the store's writer makes of each batch of events' lines ([`store::Store::set_event_scrub`]):
+/// each kept by [`event_kept`], with `env`'s redaction read once per batch. The server sets it
+/// on the store before the bus has the store's sink, so no event is kept before it.
+pub(crate) fn event_scrub(env: Env) -> store::EventScrub {
+    Box::new(move |lines| {
+        let suite_toml = env.read_suite_toml().ok();
+        let redactor = crate::redact::redactor_for(&env, suite_toml.as_deref()).compile();
+        lines.iter().map(|l| event_kept(&redactor, l)).collect()
+    })
+}
+
+/// An event's `lil/event` line as the store keeps it: its `params.data` redacted and cut by
+/// [`json_paths_cut`] under [`event_key`]'s keys, the rest as published; a line that isn't
+/// such JSON is redacted and cut as text.
+fn event_kept(redactor: &crate::redact::Compiled, line: &str) -> String {
+    let Ok(mut message) = serde_json::from_str::<Value>(line) else {
+        return paths_cut(&redactor.text(line).0);
+    };
+    if let Some(data) = message.get_mut("params").and_then(|p| p.get_mut("data")) {
+        let bytes = data.to_string().len();
+        *data = json_paths_cut(redactor, data, &event_key).unwrap_or_else(|| unkept(bytes, data));
+    }
+    message.to_string()
+}
+
 /// `text`, the redacted `data`, as an occurrence row keeps it: whole, or past
 /// [`MAX_DATA_BYTES`] cut to its size, with `data`'s `limited` (an app report's held-back count)
 /// kept, so a repeat's adds to it exactly (findings module docs), and its `offline_dropped`
@@ -871,13 +1023,27 @@ fn cut_data(text: String, data: &Value) -> String {
     if text.len() <= MAX_DATA_BYTES {
         return text;
     }
-    let mut cut = json!({"cut": true, "bytes": text.len()});
+    cut_away(text.len(), data).to_string()
+}
+
+/// What the store keeps of `data`, `bytes` of JSON, when it keeps none of its values: that it
+/// was cut, its size, and its `limited` and `offline_dropped` counts ([`cut_data`]).
+fn cut_away(bytes: usize, data: &Value) -> Value {
+    let mut cut = json!({"cut": true, "bytes": bytes});
     for count in ["limited", "offline_dropped"] {
         if let Some(n) = data.get(count).and_then(Value::as_u64) {
             cut[count] = Value::from(n);
         }
     }
-    cut.to_string()
+    cut
+}
+
+/// [`cut_away`] for data whose redaction no longer parses as JSON ([`json_paths_cut`]), marked
+/// `not_json` so the store shows why.
+fn unkept(bytes: usize, data: &Value) -> Value {
+    let mut cut = cut_away(bytes, data);
+    cut["not_json"] = json!(true);
+    cut
 }
 
 /// [`Diagnostics::recent`] with each `last_message` as kept, for the bundle to redact before
@@ -892,6 +1058,68 @@ pub(crate) fn recent_uncut(store: &Store, limit: u32) -> Vec<ErrorGroup> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The store cuts paths under the path keys only, and, in an event, in its free text too:
+    /// a heartbeat's id, a lock file a fix acts on and a place stay as recorded, and a message
+    /// that gives its path last keeps its words (Appendix M "App reports").
+    #[test] // spec: QA-117, QA-118
+    fn only_free_text_and_path_keys_are_cut() {
+        let redactor = crate::redact::Redactor::default().compile_with(|_| None);
+        let data = json!({
+            "heartbeats": ["ui:image/frozen_interface"],
+            "lock": ".git\\index.lock",
+            "place": "file:C:\\x\\Sample Title\\a.png",
+            "path": "projects/Sample Title/a.png",
+            "orphans": ["projects/Sample Title/b"],
+            "nested": {"folders": ["projects/Sample Title"], "kind": "a/b"},
+            "moved": {"from": "projects/Sample Title/a", "to": "projects/Sample Title/b"},
+            "message": "opened: projects/Sample Title/a.png",
+        });
+        let kept = json_paths_cut(&redactor, &data, &path_key).unwrap();
+        assert_eq!(
+            kept,
+            json!({
+                "heartbeats": ["ui:image/frozen_interface"],
+                "lock": ".git\\index.lock",
+                "place": "file:C:\\x\\Sample Title\\a.png",
+                "path": "<path>",
+                "orphans": ["<path>"],
+                "nested": {"folders": ["<path>"], "kind": "a/b"},
+                "moved": {"from": "<path>", "to": "<path>"},
+                "message": "opened: projects/Sample Title/a.png",
+            })
+        );
+        let line = json!({"method": "lil/event", "params": {"topic": "t", "data": data}});
+        let event: Value = serde_json::from_str(&event_kept(&redactor, &line.to_string())).unwrap();
+        assert_eq!(event["params"]["data"]["message"], "opened: <path>");
+        assert_eq!(
+            event["params"]["data"]["heartbeats"],
+            json!(["ui:image/frozen_interface"])
+        );
+        assert_eq!(event["params"]["topic"], "t");
+        assert_eq!(
+            paths_cut("Git's lock file hasn't changed, so remove it: .git\\index.lock"),
+            "Git's lock file hasn't changed, so remove it: <path>"
+        );
+        // Two reasons, each on its own line with its path last, keep both reasons' words.
+        assert_eq!(
+            paths_cut(
+                "nothing was put back:\na link, which is never followed: projects/Sample Title/a\n\
+                 not an orphan the workspace lists: projects/Sample Title/b"
+            ),
+            "nothing was put back:\na link, which is never followed: <path>\n\
+             not an orphan the workspace lists: <path>"
+        );
+        // The advice comes before the path list, so it is kept.
+        assert_eq!(
+            paths_cut(
+                "2 sealed file(s) lost their read-only attribute — run lil doctor to set it \
+                 again: projects/Sample Title/a.png, projects/Sample Title/b.png"
+            ),
+            "2 sealed file(s) lost their read-only attribute — run lil doctor to set it again: \
+             <path>"
+        );
+    }
 
     /// Data past its bound is cut to its size, keeping an app report's held-back count, so the
     /// count a repeat adds to stays exact, and the count of reports it dropped offline.

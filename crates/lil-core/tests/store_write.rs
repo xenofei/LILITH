@@ -831,7 +831,8 @@ fn another_path_invalid_reason_is_as_before() {
                 "code": "store.path_invalid",
                 "category": "user_fixable",
                 "message": format!(
-                    "`{over}` can't be written: the path is 181 characters long; the budget is 180"
+                    "a path can't be written (the path is 181 characters long; the budget is \
+                     180): `{over}`"
                 ),
                 "data": {
                     "path": over,
@@ -846,7 +847,8 @@ fn another_path_invalid_reason_is_as_before() {
             serde_json::json!({
                 "code": "store.path_invalid",
                 "category": "user_fixable",
-                "message": "`con.txt` can't be written: `con.txt` is a reserved Windows name",
+                "message": "a path can't be written (`con.txt` is a reserved Windows name): \
+                            `con.txt`",
                 "data": {"path": "con.txt", "why": "`con.txt` is a reserved Windows name"},
                 "trace_id": null,
                 "retry": "after_resolve",

@@ -10,7 +10,8 @@
 //!   clock's monotonic time) are that one occurrence row, which counts them (`repeats`), so a
 //!   fault that repeats a thousand times a second fills neither the store nor the panel. Each
 //!   occurrence row publishes one `failure` event; a repeat publishes none. The message and data
-//!   of a row are those of its first report, redacted as a bundle's entries are, but for
+//!   of a row are those of its first report, redacted as a bundle's entries are and their
+//!   paths cut, but for
 //!   `data.limited` (an app report's held-back count, Appendix M "App reports"): a repeat's adds
 //!   to its row's, a missing one counting 0, so no count is lost. Its `span` is the span that
 //!   report ran in (QA-107), which its `failure` event carries too.

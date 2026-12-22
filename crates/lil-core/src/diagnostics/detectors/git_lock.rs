@@ -72,20 +72,22 @@ pub(in crate::diagnostics) fn no_process_list(why: &str) -> String {
 }
 
 impl Look {
-    /// Why it isn't stale now, for a fix that won't remove it; `None` when it is.
+    /// Why it isn't stale now, for a fix that won't remove it; `None` when it is. The lock's
+    /// path `name` comes last, after `: ` (Appendix M "App reports").
     pub(in crate::diagnostics) fn not_stale(&self, name: &str) -> Option<String> {
         match self {
             Look::Stale { .. } => None,
-            Look::Gone => Some(format!("{name} is gone already")),
+            Look::Gone => Some(format!("Git's lock file is gone already: {name}")),
             Look::Young(age) => Some(format!(
-                "{name} was written {} s ago, within {} s, so git may be working",
+                "Git's lock file was written {} s ago, within {} s, so git may be working: \
+                 {name}",
                 age.as_secs(),
                 STALE_LOCK_AGE.as_secs()
             )),
             Look::GitRuns => Some("a git process runs now".to_string()),
-            Look::Held => Some(format!("a process holds {name} open")),
+            Look::Held => Some(format!("a process holds Git's lock file open: {name}")),
             Look::NoProcessList(why) => Some(no_process_list(why)),
-            Look::Unreadable(why) => Some(format!("{name} can't be read: {why}")),
+            Look::Unreadable(why) => Some(format!("Git's lock file can't be read ({why}): {name}")),
         }
     }
 }
@@ -130,15 +132,23 @@ fn observed(gate: &GitGate, look: Look) -> Observed {
         Look::Stale { age, .. } => {
             // In whole minutes: "12 min", "1 h 5 min".
             let minutes = i64::try_from(age.as_secs() / 60).unwrap_or(i64::MAX / 60);
-            let lock = if gate.lock_name() == OUTSIDE_LOCK_NAME {
-                "A Git lock file in a Git folder outside this workspace".to_string()
+            // The lock is named first and its path given last, after ": ", so the store's
+            // path cut (Appendix M "App reports") leaves the words before it.
+            let (lock, end) = if gate.lock_name() == OUTSIDE_LOCK_NAME {
+                (
+                    "A Git lock file in a Git folder outside this workspace",
+                    ".".to_string(),
+                )
             } else {
-                format!("Git's lock file {} in this workspace", gate.lock_name())
+                (
+                    "Git's lock file in this workspace",
+                    format!(": {}", gate.lock_name()),
+                )
             };
             Observed::Fault {
                 message: format!(
                     "{lock} hasn't changed for {}. No program has it open and no Git program is \
-                     running on this PC, so the suite can't save changes until it's removed.",
+                     running on this PC, so the suite can't save changes until it's removed{end}",
                     elapsed_text(minutes * 60)
                 ),
                 data: json!({"lock": gate.lock_name(), "age_s": age.as_secs()}),
@@ -174,9 +184,9 @@ mod tests {
         let (inside, _) = fault(&GitGate::new(&root));
         assert_eq!(
             inside,
-            "Git's lock file .git\\index.lock in this workspace hasn't changed for 12 min. No \
-             program has it open and no Git program is running on this PC, so the suite can't \
-             save changes until it's removed."
+            "Git's lock file in this workspace hasn't changed for 12 min. No program has it \
+             open and no Git program is running on this PC, so the suite can't save changes \
+             until it's removed: .git\\index.lock"
         );
         for (git_dir, private) in [
             (

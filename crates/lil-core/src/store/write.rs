@@ -305,6 +305,9 @@ impl StoreError {
 }
 
 impl std::fmt::Display for StoreError {
+    /// The words and the advice come first, and the path last on its line, after `: `: the
+    /// diagnostics store cuts a path to the end of its line, so the words stay (Appendix M "App
+    /// reports"). Each part that names a path is a line of its own.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StoreError::HashConflict {
@@ -313,38 +316,40 @@ impl std::fmt::Display for StoreError {
                 ..
             } => write!(
                 f,
-                "`{path}` is a cloud-only file, which the suite never reads or overwrites: make \
-                 it available offline first"
+                "a cloud-only file, which the suite never reads or overwrites, so make it \
+                 available offline first: `{path}`"
             ),
             StoreError::HashConflict {
                 path, backup, kept, ..
             } => {
                 write!(
                     f,
-                    "`{path}` changed outside LILITH, so it was not overwritten"
+                    "a file changed outside LILITH, so it was not overwritten: `{path}`"
                 )?;
                 if !kept.is_empty() {
                     let names: Vec<String> = kept.iter().map(|k| format!("`{k}`")).collect();
                     write!(
                         f,
-                        "; outside versions are kept beside it as {}",
+                        "\noutside versions are kept beside it: {}",
                         names.join(" and ")
                     )?;
                 }
                 if let Some(backup) = backup {
                     write!(
                         f,
-                        "; the outside version is kept in `{backup}` and is put back when the \
-                         workspace is next opened"
+                        "\nthe outside version is kept in a backup, which is put back when the \
+                         workspace is next opened: `{backup}`"
                     )?;
                 }
                 Ok(())
             }
             StoreError::Busy(path) => write!(
                 f,
-                "`{path}` is held open by another program; close it and try again"
+                "a file is held open by another program; close it and try again: `{path}`"
             ),
-            StoreError::PathInvalid { path, why } => write!(f, "`{path}` can't be written: {why}"),
+            StoreError::PathInvalid { path, why } => {
+                write!(f, "a path can't be written ({why}): `{path}`")
+            }
             // The name is free text a file brought in: it goes in the error's `detail`, marked
             // untrusted (ARCH-060), never in the message.
             StoreError::InstructionSurface { .. } => f.write_str(
@@ -352,9 +357,14 @@ impl std::fmt::Display for StoreError {
                  or settings, so only you can write it, from LILITH; its text is in `detail`, as \
                  untrusted data",
             ),
-            StoreError::DiskFull(path) => write!(f, "the disk is full; `{path}` was not changed"),
-            StoreError::Io { path, why } => write!(f, "`{path}`: {why}"),
-            StoreError::Locked(path) => write!(f, "`{path}` is locked in its manifest"),
+            StoreError::DiskFull(path) => {
+                write!(f, "the disk is full, so a file was not changed: `{path}`")
+            }
+            StoreError::Io { path, why } if path.is_empty() => f.write_str(why),
+            StoreError::Io { path, why } => write!(f, "{why}: `{path}`"),
+            StoreError::Locked(path) => {
+                write!(f, "a file is locked in its manifest: `{path}`")
+            }
             StoreError::GitBusy => f.write_str(
                 "git is still working on the workspace after 60 s; try again when it has finished",
             ),
@@ -363,13 +373,14 @@ impl std::fmt::Display for StoreError {
             }
             StoreError::NeedsRepair(path) => write!(
                 f,
-                "`{path}` needs repair: it can't be edited as a manifest, so it was left as it is"
+                "a manifest needs repair: it can't be edited as one, so it was left as it is: \
+                 `{path}`"
             ),
             StoreError::LocksUnreadable(path) => write!(
                 f,
-                "`{path}` doesn't parse, so the locks it may hold can't be read, and nothing \
+                "a manifest doesn't parse, so the locks it may hold can't be read, and nothing \
                  under its folder is moved to the trash. Fix it by hand or take it back from git \
-                 (project.status lists it), then try again."
+                 (project.status lists it), then try again: `{path}`"
             ),
             StoreError::YamlUnsupported(why) => write!(f, "this YAML edit isn't supported: {why}"),
             StoreError::VersionExists(v) => write!(f, "version {v} already exists"),
@@ -380,19 +391,19 @@ impl std::fmt::Display for StoreError {
             ),
             StoreError::Changed { path, .. } => write!(
                 f,
-                "`{path}` changed outside LILITH since the suite recorded it, so it was not \
-                 used; start a new run with the changed file, or put the recorded one back"
+                "a file changed outside LILITH since the suite recorded it, so it was not used; \
+                 start a new run with the changed file, or put the recorded one back: `{path}`"
             ),
             StoreError::RestoreConflict(path) => write!(
                 f,
-                "`{path}` is taken, so the trash entry was not restored; move or rename what is \
-                 there first, then restore it again"
+                "a trash entry's original place is taken, so it was not restored; move or rename \
+                 what is there first, then restore it again: `{path}`"
             ),
             StoreError::Invalid(why) => f.write_str(why),
             StoreError::LeftOrphan { error, folder } => write!(
                 f,
-                "{error}; the failed seal couldn't take everything back, so its folder \
-                 `{folder}` stays as an orphan, listed for review, with nothing in it lost"
+                "{error}\nthe failed seal couldn't take everything back, so its folder stays as \
+                 an orphan, listed for review, with nothing in it lost: `{folder}`"
             ),
         }
     }
@@ -1550,7 +1561,7 @@ impl Store {
         StoreError::Io {
             path: rel.as_str().to_string(),
             why: format!(
-                "{why}; the earlier content is kept in `{}` until recovery puts it back",
+                "{why}\nthe earlier content is kept until recovery puts it back: `{}`",
                 self.rel_of(&names.b1)
             ),
         }
@@ -2912,13 +2923,14 @@ impl Store {
                 &codes::CORE_UPKEEP_FAILED,
                 Op::of("recover.list"),
                 &format!(
-                    "Recovery couldn't list {} folder(s), so what they hold is recovered at a later open: {}",
+                    // Each folder on its own line, its path last (Appendix M "App reports").
+                    "Recovery couldn't list {} folder(s), so what they hold is recovered at a later open:\n{}",
                     unlisted.len(),
                     unlisted
                         .iter()
-                        .map(|(dir, why)| format!("{} ({why})", self.rel_of(dir)))
+                        .map(|(dir, why)| format!("{why}: {}", self.rel_of(dir)))
                         .collect::<Vec<_>>()
-                        .join("; ")
+                        .join("\n")
                 ),
                 json!({"folders": report.unlisted.iter().map(WsPath::as_str).collect::<Vec<_>>()}),
             );
@@ -3457,5 +3469,101 @@ mod tests {
         );
         assert!(pauses.iter().all(|p| *p <= RETRY_CAP));
         assert_eq!(last - start, RETRY_BUDGET);
+    }
+
+    /// Every store error keeps its words through the diagnostics store's path cut: one that
+    /// names a path gives it last on its line, after `: ` (Appendix M "App reports"). The match
+    /// lists every variant, so a new one must be placed here.
+    #[test] // spec: QA-117, QA-118
+    fn store_errors_keep_their_words_through_the_path_cut() {
+        const SAMPLE: &str = "projects/Sample Title/a.png";
+        let p = || WsPath::from_disk(SAMPLE.to_string());
+        let all = vec![
+            StoreError::HashConflict {
+                path: p(),
+                backup: None,
+                cloud_only: true,
+                kept: Vec::new(),
+            },
+            StoreError::HashConflict {
+                path: p(),
+                backup: Some(p()),
+                cloud_only: false,
+                kept: vec![p(), p()],
+            },
+            StoreError::Busy(p()),
+            StoreError::PathInvalid {
+                path: SAMPLE.to_string(),
+                why: "the path is 181 characters long; the budget is 180".to_string(),
+            },
+            StoreError::InstructionSurface {
+                path: SAMPLE.to_string(),
+                component: "CLAUDE.md".to_string(),
+            },
+            StoreError::DiskFull(p()),
+            StoreError::Io {
+                path: SAMPLE.to_string(),
+                why: "Access is denied. (os error 5)".to_string(),
+            },
+            StoreError::Locked(p()),
+            StoreError::GitBusy,
+            StoreError::ReadOnly,
+            StoreError::NeedsRepair(p()),
+            StoreError::LocksUnreadable(p()),
+            StoreError::YamlUnsupported("a flow mapping".to_string()),
+            StoreError::VersionExists("1.0.0".to_string()),
+            StoreError::InvalidTransition("draft can't become final".to_string()),
+            StoreError::TrashUnknown("te_00000000000000a1".to_string()),
+            StoreError::RestoreConflict(p()),
+            StoreError::Invalid("not valid for the file".to_string()),
+            StoreError::Changed {
+                path: p(),
+                expected: "aa".to_string(),
+                found: "bb".to_string(),
+            },
+            StoreError::LeftOrphan {
+                error: Box::new(StoreError::Busy(p())),
+                folder: p(),
+            },
+        ];
+        for e in all {
+            let names_path = match &e {
+                StoreError::HashConflict { .. }
+                | StoreError::Busy(_)
+                | StoreError::PathInvalid { .. }
+                | StoreError::DiskFull(_)
+                | StoreError::Io { .. }
+                | StoreError::Locked(_)
+                | StoreError::NeedsRepair(_)
+                | StoreError::LocksUnreadable(_)
+                | StoreError::RestoreConflict(_)
+                | StoreError::Changed { .. }
+                | StoreError::LeftOrphan { .. } => true,
+                // Its path is in `detail`, never in the message.
+                StoreError::InstructionSurface { .. }
+                | StoreError::GitBusy
+                | StoreError::ReadOnly
+                | StoreError::YamlUnsupported(_)
+                | StoreError::VersionExists(_)
+                | StoreError::InvalidTransition(_)
+                | StoreError::TrashUnknown(_)
+                | StoreError::Invalid(_) => false,
+            };
+            let text = e.to_string();
+            assert_eq!(text.contains(SAMPLE), names_path, "{text}");
+            // Each line keeps all it says before its path; the path, last, is all that goes.
+            let kept: Vec<String> = text
+                .lines()
+                .map(|line| match line.split_once(&format!(": `{SAMPLE}`")) {
+                    Some((words, _)) => format!("{words}: <path>"),
+                    None => line.to_string(),
+                })
+                .collect();
+            assert_eq!(
+                crate::diagnostics::paths_cut(&text),
+                kept.join("\n"),
+                "{e:?}"
+            );
+        }
     }
 }

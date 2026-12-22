@@ -397,10 +397,10 @@ fn doctor_lists_orphans_and_needs_repair_without_fixing() {
     assert!(!file(&ws, &gone).exists());
 }
 
-/// The paths a `listed` check's detail names (`<n> <what>: <a>, <b> — <todo>`).
+/// The paths a `listed` check's detail names (`<n> <what> — <todo>: <a>, <b>`).
 fn listed_paths(detail: &str) -> Vec<&str> {
-    let list = detail.split_once(": ").map_or("", |(_, rest)| rest);
-    let list = list.split_once(" — ").map_or(list, |(paths, _)| paths);
+    let todo = detail.split_once(" — ").map_or("", |(_, rest)| rest);
+    let list = todo.split_once(": ").map_or("", |(_, paths)| paths);
     list.split(", ").collect()
 }
 
@@ -655,7 +655,7 @@ fn doctor_restores_read_only_on_matching_sealed_files() {
     assert!(!readonly(&file(&ws, &cloud)));
     // The edited file is the only problem left.
     let differ = detail
-        .split("; ")
+        .lines()
         .find(|p| p.contains("differ from the hash"))
         .unwrap_or_else(|| panic!("{detail}"));
     assert!(
