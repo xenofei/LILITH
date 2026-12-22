@@ -184,8 +184,9 @@ fn job_kinds(files: &[(String, String)]) -> Scan {
                     .next_back()
                     .is_none_or(|c| !c.is_alphanumeric() && c != '_')
             });
-            // Or the shorthand `kind,`: the kind passed through from a variable named `kind`.
-            let shorthand = body.lines().any(|l| matches!(l.trim(), "kind," | "kind"));
+            // Or the shorthand `kind`: the kind passed through from a variable named `kind`, on a
+            // line of its own or beside other fields (`JobSpec { kind, ..base }`).
+            let shorthand = body.split([',', '\n']).any(|part| part.trim() == "kind");
             let expr = match field {
                 Some((k, _)) => {
                     let after = &body[k + 5..];
@@ -314,4 +315,23 @@ fn the_internal_name_check_finds_codes_and_snake_case() {
     assert!(names_internal("the assistant_task job"));
     assert!(!names_internal("ComfyUI prompt"));
     assert!(!names_internal("Node pack install."));
+}
+
+#[test] // spec: APP-114
+fn a_shorthand_kind_on_one_line_is_unread_as_on_several() {
+    let unread = |text: &str| {
+        let files = vec![("sample/spec.rs".to_string(), text.to_string())];
+        job_kinds(&files).unread
+    };
+    let one_line = unread("fn f(base: JobSpec) { let s = JobSpec { kind, ..base }; }\n");
+    assert_eq!(
+        one_line,
+        [("sample/spec.rs".to_string(), "kind".to_string())]
+    );
+    let several = unread(
+        "fn f(base: JobSpec) {\n    let s = JobSpec {\n        kind,\n        ..base\n    };\n}\n",
+    );
+    assert_eq!(several, one_line);
+    // A field that only ends in `kind` is no shorthand.
+    assert!(unread("let s = JobSpec { caller_kind, ..base };\n").is_empty());
 }
