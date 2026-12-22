@@ -245,8 +245,8 @@ pub enum BackupCommand {
         #[arg(long, value_name = "FOLDER")]
         to: PathBuf,
     },
-    /// Add a drive that already holds LILITH backups, from your recovery sheet: pick the drive,
-    /// then type the sheet's password (it isn't shown). Needs a terminal.
+    /// Take back a drive that already holds LILITH backups, from your recovery sheet: pick the
+    /// drive, then type the sheet's password (it isn't shown). Needs a terminal.
     Reconnect,
     /// restic's password command, not for people: prints the backup password for a restic
     /// LILITH started, and nothing for anyone else.

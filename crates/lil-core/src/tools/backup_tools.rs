@@ -174,7 +174,7 @@ pub const TOPIC: &str = "backups";
 /// `caller.not_allowed`'s message for an agent's `backup.run`, `backup.destination_add` or
 /// `backup.destination_remove` (Appendix L).
 pub const NOT_ALLOWED: &str = "Backups are started by you, in the Backups panel or with lil \
-                               backup; an agent can only read their state.";
+                               backup; this session can only read their state.";
 
 /// `caller.not_allowed`'s message for `backup.destination_add` from `lil` (a `cli` caller,
 /// which an agent's shell may be): a drive is added in the app, whose panel alone gets the
@@ -979,6 +979,23 @@ pub struct CandidateView {
     /// The sync program, with `synced` only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// It holds LILITH backups no destination here names ([`unnamed`]): the panel says
+    /// `lil backup reconnect` takes them back.
+    pub has_backups: bool,
+}
+
+/// The destination here, hidden ones included, that names the repository of `marker` (its
+/// `id` and `repo_id`), if any: a repository none names is one `lil backup reconnect` can
+/// take back ([`Backups::offered`]).
+fn named_by<'a>(records: &'a [Record], marker: &Marker) -> Option<&'a Record> {
+    records
+        .iter()
+        .find(|r| r.marker == marker.id && r.repo_id == marker.repo_id)
+}
+
+/// Whether `markers` (one volume's repositories) hold one no destination of `records` names.
+fn unnamed(records: &[Record], markers: &[Marker]) -> bool {
+    markers.iter().any(|m| named_by(records, m).is_none())
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -1553,14 +1570,18 @@ impl Backups {
         let records = self.shown(trace_id)?;
         let volumes = self.volumes().await;
         let protected = self.protected(workspace, None).await;
-        let taken: Vec<_> = self
-            .all_records(trace_id)?
-            .iter()
-            .map(Record::drive)
-            .collect();
+        let all = self.all_records(trace_id)?;
+        let taken: Vec<_> = all.iter().map(Record::drive).collect();
         let synced_by = self.setup.facts.synced_by.clone();
+        // With, for each, whether it holds backups no destination here names.
         let candidates = blocking(move || {
             drive::candidates(&protected, &taken, &volumes, |p: &Path| synced_by(p))
+                .into_iter()
+                .map(|c| {
+                    let held = unnamed(&all, &drive::repositories(&c.volume.root));
+                    (c, held)
+                })
+                .collect::<Vec<_>>()
         })
         .await;
         Ok(DestinationsResult {
@@ -1573,7 +1594,7 @@ impl Backups {
                 .collect(),
             candidates: candidates
                 .into_iter()
-                .map(|c| CandidateView {
+                .map(|(c, has_backups)| CandidateView {
                     volume_guid: c.volume.guid.clone(),
                     root: c.volume.root.display().to_string(),
                     label: c.volume.label.clone(),
@@ -1583,6 +1604,7 @@ impl Backups {
                         Some(WhyNot::Synced(p)) => Some(p.name().to_string()),
                         _ => None,
                     },
+                    has_backups,
                 })
                 .collect(),
         })
@@ -3624,10 +3646,7 @@ impl Backups {
             let root = volume.root.clone();
             let markers = blocking(move || drive::repositories(&root)).await;
             for marker in markers {
-                let named = records
-                    .iter()
-                    .find(|r| r.marker == marker.id && r.repo_id == marker.repo_id);
-                match named {
+                match named_by(&records, &marker) {
                     None if !taken => offered.push((volume.clone(), marker, None)),
                     None => {}
                     Some(r)

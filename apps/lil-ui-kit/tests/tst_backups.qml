@@ -502,6 +502,41 @@ TestCase {
         compare(panel.view, "main")
     }
 
+    function test_a_drive_that_holds_backups_says_reconnect_takes_them_back() { // spec: OPS-084
+        const core = makeCore()
+        const panel = loaded(core, []).panel
+        const words = "This drive already holds LILITH backups. To use them on this PC, run lil backup "
+                    + "reconnect in a terminal instead of adding the drive. It asks for the password on "
+                    + "your recovery sheet."
+        openAdd(core, panel, [
+            Shapes.backupCandidate(guidA, "X:\\", "Blue drive", 500 * 1073741824, null, undefined, true),
+            Shapes.backupCandidate("{aaaaaaaa-0000-0000-0000-000000000002}", "Y:\\", "Plain", 500 * 1073741824, null),
+            Shapes.backupCandidate("{aaaaaaaa-0000-0000-0000-000000000003}", "Z:\\", "Small", 1024, "no_room",
+                                   undefined, true),
+        ])
+        const drive = panel.addDrive
+        const row = i => drive.candidateRepeater.itemAt(i)
+        // Under the drives that hold backups only, usable or not, after the reason line.
+        verify(row(0).backupsLine.visible)
+        compare(row(0).backupsLine.text, words)
+        compare(row(0).backupsLine.textFormat, Text.PlainText)
+        verify(!row(1).backupsLine.visible, "a plain drive says nothing")
+        verify(row(2).backupsLine.visible)
+        verify(row(2).reasonLine.visible)
+        verify(row(2).backupsLine.y > row(2).reasonLine.y, "after the reason line")
+        // Adding that drive still works as it does today.
+        row(0).pickButton.click()
+        verify(drive.addButton.enabled)
+        drive.addButton.click()
+        compare(nextCall(core, isTool("backup.destination_add")).args, {kind: "drive", volume_guid: guidA})
+        // An older core sends no `has_backups`: nothing shows.
+        const older = Shapes.backupCandidate("{aaaaaaaa-0000-0000-0000-000000000004}", "W:\\", "Old", 1024, null)
+        delete older.has_backups
+        drive.answer = {destinations: [], candidates: [older]}
+        tryCompare(drive.candidateRepeater, "count", 1)
+        verify(!row(0).backupsLine.visible, "an older core shows nothing")
+    }
+
     function test_no_drive_look_again() { // spec: OPS-084
         const core = makeCore()
         const panel = loaded(core, []).panel

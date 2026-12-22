@@ -2,7 +2,9 @@
 // backups (`backup.destinations`' `candidates`), each "<volume label, or Unnamed drive> (<root>),
 // <size> free", the ones that can't with their reason in words; the field "Name"; "Add"; and, with
 // no drive listed, "Look again". A drive that can hold backups is a toggle button: picking one
-// unpicks the others.
+// unpicks the others. Under a drive that already holds LILITH backups no destination here names
+// (`has_backups`, usable or not, after any reason line), a line says `lil backup reconnect` takes
+// them back; adding it still works. An older core sends no `has_backups`, and nothing shows.
 //
 // "Add" calls `backup.destination_add`, which asks a confirmation of every caller: the shared dialog
 // shows it (`confirmationAsked`, which the panel hands to the shell's Confirmations panel), and the
@@ -229,6 +231,7 @@ Column {
             readonly property alias pickButton: pickButton
             readonly property alias driveLine: driveLine
             readonly property alias reasonLine: reasonLine
+            readonly property alias backupsLine: backupsLine
             width: root.width
             spacing: 2
 
@@ -270,6 +273,22 @@ Column {
                 text: candidate.reasonText
                 textFormat: Text.PlainText
                 color: Theme.warning
+                font.pixelSize: Theme.fontSize
+                wrapMode: Text.Wrap
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
+            }
+
+            Text {
+                id: backupsLine
+                visible: candidate.modelData.has_backups === true
+                x: Theme.spacing
+                width: parent.width - x
+                text: "This drive already holds LILITH backups. To use them on this PC, run "
+                      + "lil backup reconnect in a terminal instead of adding the drive. It asks for "
+                      + "the password on your recovery sheet."
+                textFormat: Text.PlainText
+                color: Theme.text
                 font.pixelSize: Theme.fontSize
                 wrapMode: Text.Wrap
                 Accessible.role: Accessible.StaticText

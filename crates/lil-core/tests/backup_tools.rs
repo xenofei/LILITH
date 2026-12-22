@@ -7918,6 +7918,53 @@ fn put_repository(root: &Path, repo_id: &str, made: &str) {
     );
 }
 
+/// `backup.destinations`' candidate for the volume `guid`.
+fn candidate(app: &mut TestApp, guid: &str) -> Value {
+    let listed = app.tool("backup.destinations", json!({}), None);
+    listed["structured"]["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["volume_guid"] == guid)
+        .unwrap_or_else(|| panic!("no candidate {guid}: {listed}"))
+        .clone()
+}
+
+/// A candidate says whether it holds LILITH backups no destination here names, as `lil backup
+/// reconnect` would offer them: a plain drive doesn't, nor does a copy of a destination's own
+/// folder (its marker names that destination); a repository no destination names does. It is
+/// always there, and reading it changes nothing on the drive.
+#[test] // spec: OPS-084, OPS-103
+fn a_candidate_says_whether_it_holds_backups_no_destination_names() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    add_drive(&mut app);
+    let plain = candidate(&mut app, GUID2);
+    assert_eq!(plain["has_backups"], false, "{plain}");
+    // A copy of the destination's own folder on the other drive.
+    let marker = fx
+        .drive
+        .root
+        .join(BACKUPS_FOLDER)
+        .join(REPO_ID)
+        .join(MARKER_FILE);
+    let copy = fx
+        .drive
+        .root2
+        .join(BACKUPS_FOLDER)
+        .join(REPO_ID)
+        .join(MARKER_FILE);
+    write_file(&copy, &std::fs::read(&marker).unwrap());
+    let copied = candidate(&mut app, GUID2);
+    assert_eq!(copied["has_backups"], false, "{copied}");
+    // A repository no destination here names.
+    put_repository(&fx.drive.root2, "cccc3333", "2026-12-01T10:00:00Z");
+    let held = candidate(&mut app, GUID2);
+    assert_eq!(held["has_backups"], true, "{held}");
+    drop(app);
+    fx.stop();
+}
+
 /// `backup/reconnectable`'s result; a refusal's words name nothing internal (OPS-103).
 fn reconnectable(cli: &mut RawPipe) -> Value {
     let response = cli.call("backup/reconnectable", json!({}));

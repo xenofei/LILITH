@@ -893,9 +893,11 @@ function backupRecord(id, label, repoId, guid) {
 }
 
 // A drive that could be a destination (backup_tools.rs CandidateView): `why_not` null or
-// "same_disk" | "synced" | "no_room" | "not_fixed_or_removable", `provider` only with "synced".
-function backupCandidate(guid, root, label, freeBytes, whyNot, provider) {
-    const c = {volume_guid: guid, root: root, label: label, free_bytes: freeBytes, why_not: whyNot || null}
+// "same_disk" | "synced" | "no_room" | "not_fixed_or_removable", `provider` only with "synced",
+// `has_backups` whether it holds LILITH backups no destination here names.
+function backupCandidate(guid, root, label, freeBytes, whyNot, provider, hasBackups) {
+    const c = {volume_guid: guid, root: root, label: label, free_bytes: freeBytes, why_not: whyNot || null,
+               has_backups: hasBackups === true}
     if (provider)
         c.provider = provider
     return c
@@ -934,8 +936,8 @@ function backupRunRow(destination, outcome, over) {
 // The refusals with the core's own words (backup_tools.rs NOT_ALLOWED, NO_DESTINATION;
 // backup/run.rs BUSY_MESSAGE).
 function backupNotAllowed() {
-    return refusal("caller.not_allowed", "Backups are started by you, in the Backups panel or with lil backup; an "
-                   + "agent can only read their state.")
+    return refusal("caller.not_allowed", "Backups are started by you, in the Backups panel or with lil backup; this "
+                   + "session can only read their state.")
 }
 
 function backupNoDestination() {

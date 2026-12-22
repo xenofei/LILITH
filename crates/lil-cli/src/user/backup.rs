@@ -39,8 +39,8 @@
 //! A backup's name is in local time, "Backup of 12 December, 14:03", with the year after the
 //! month when it isn't this year; `<when>` and sizes are as the Backups panel shows them.
 //!
-//! **`reconnect`** adds a drive that already holds LILITH backups, from your recovery sheet. It
-//! needs a terminal: with `--non-interactive`, or with stdin not a console, it prints "lil
+//! **`reconnect`** takes back a drive that already holds LILITH backups, from your recovery
+//! sheet. It needs a terminal: with `--non-interactive`, or with stdin not a console, it prints "lil
 //! backup reconnect asks for your recovery sheet's password, so it needs a terminal." and exits
 //! 2 (on a test channel, `LIL_TEST_DOCTOR_STDIN=1` lets a test answer through a pipe). It
 //! starts a core unless `--no-start`, with no workspace; a core that doesn't share `backups.v1`
