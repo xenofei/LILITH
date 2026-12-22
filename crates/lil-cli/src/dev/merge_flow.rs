@@ -272,8 +272,8 @@ pub fn failed_check(facts: &Facts) -> Option<(&str, &str)> {
         .map(|(n, s)| (n.as_str(), s.as_str()))
 }
 
-/// Stops the flow, asking nothing, when another required check already failed on the head
-/// (review round 1, I-3), or when a bug fix of the PR lacks its regression test or detector
+/// Stops the flow, asking nothing, when another required check already failed on the head,
+/// or when a bug fix of the PR lacks its regression test or detector
 /// (plan DF's bug-fix check, PDF-R2).
 fn refuse_failed(facts: &Facts) -> Result<()> {
     if let Some((name, state)) = failed_check(facts) {
