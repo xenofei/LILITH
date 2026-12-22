@@ -1424,13 +1424,17 @@ async fn a_genuine_move_seen_while_the_core_runs_is_still_moved() {
     fx.shutdown().await;
 }
 
-/// The folder name whose listing [`DenyProbe`] refuses (`PermissionDenied`), if any.
-static DENY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// [`SystemProbe`], except that listing the folder it names (none at first) fails with
+/// `PermissionDenied`: a folder that is there but can't be read. Each test has its own name to
+/// deny: tests run at once, and a name shared between them denied a folder in the wrong test.
+#[derive(Debug, Default)]
+struct DenyProbe(std::sync::Mutex<Option<String>>);
 
-/// [`SystemProbe`], except that listing the folder named in [`DENY`] fails with
-/// `PermissionDenied`: a folder that is there but can't be read.
-#[derive(Debug)]
-struct DenyProbe;
+impl DenyProbe {
+    fn deny(&self, name: Option<&str>) {
+        *self.0.lock().unwrap() = name.map(str::to_string);
+    }
+}
 
 impl Probe for DenyProbe {
     fn identity(&self, p: &Path) -> std::io::Result<lil_platform::fs::FileIdentity> {
@@ -1449,7 +1453,7 @@ impl Probe for DenyProbe {
         SystemProbe.reparse_tag(p)
     }
     fn read_dir(&self, dir: &Path) -> std::io::Result<std::fs::ReadDir> {
-        let denied = DENY.lock().unwrap().clone();
+        let denied = self.0.lock().unwrap().clone();
         if let Some(name) = denied
             && dir.file_name().is_some_and(|n| n.to_string_lossy() == name)
         {
@@ -1464,16 +1468,16 @@ async fn an_unreadable_original_is_never_dropped_nor_its_copy_a_move() {
     // The crane beside a plain copy (same UUID). The crane's folder then can't be listed: the
     // index marks its files `missing`, but "can't read" is not "gone", so its rows stay, and
     // the copy's move is never accepted (no redirect sends the crane's refs to the copy).
-    *DENY.lock().unwrap() = None;
-    let fx = Fx::with_probe(crane_copied, Arc::new(DenyProbe));
+    let probe = Arc::new(DenyProbe::default());
+    let fx = Fx::with_probe(crane_copied, probe.clone());
     fx.open().await.index.ready().await;
     assert_eq!(fx.get(COPY).await["repair"]["kind"], "copy");
-    *DENY.lock().unwrap() = Some(CRANE.to_string());
+    probe.deny(Some(CRANE));
     fx.reconcile().await;
     let ids = fx.ids().await;
     let accepted = fx.accept(COPY).await;
     let wrote = fx.redirects().is_some();
-    *DENY.lock().unwrap() = None;
+    probe.deny(None);
     assert!(ids.contains(&CRANE.to_string()), "{ids:?}");
     assert!(matches!(accepted, Outcome::Error { .. }), "{accepted:?}");
     assert!(!wrote, "no redirect");
@@ -1485,17 +1489,17 @@ async fn accept_move_refuses_while_the_old_folder_is_on_disk_whatever_the_index_
     // The index believes the crane gone (its folder can't be listed, so its files are
     // `missing`; the row is kept, with the copy's UUID): the copy reads `moved`. The crane's
     // folder is still on disk, so accept_move refuses and writes nothing.
-    *DENY.lock().unwrap() = None;
-    let fx = Fx::with_probe(crane_copied, Arc::new(DenyProbe));
+    let probe = Arc::new(DenyProbe::default());
+    let fx = Fx::with_probe(crane_copied, probe.clone());
     fx.open().await.index.ready().await;
-    *DENY.lock().unwrap() = Some(CRANE.to_string());
+    probe.deny(Some(CRANE));
     fx.reconcile().await;
     let kind = fx.get(COPY).await["repair"]["kind"].clone();
     let copy_file = manifest_in(&asset_dir(&fx.ws, COPY));
     let bytes = std::fs::read(&copy_file).unwrap();
     let accepted = fx.accept(COPY).await;
     let wrote = fx.redirects().is_some();
-    *DENY.lock().unwrap() = None;
+    probe.deny(None);
     assert_eq!(kind, "moved", "the index believes the old folder gone");
     let e = error(accepted);
     assert_eq!(e.code, "repair.not_needed", "{e:?}");
