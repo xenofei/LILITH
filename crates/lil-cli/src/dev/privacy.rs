@@ -38,6 +38,45 @@
 //!    separator, `:`, `=`, `,`, `;`, `<`, `>` or `|`, or the start of the line; an allow-list
 //!    entry is such a whole name (case is ignored).
 //!
+//! 5. **Private ids** (plan DF, owner rulings; [`private_ids`]): the ids of the plans' private
+//!    ledgers and reviews, which mean nothing to a reader of the public repository; public
+//!    names of the same shape are kept by one named list ([`LOOK_ALIKES`]).
+//!    - `--range` looks for them in the range's net diff (`git diff <base>...<head>`, from the
+//!      merge base: the lines and the new file names the range adds as a whole, so an id a
+//!      later commit of the range removed again is not one) and in every commit message of
+//!      the range, `mergetag` headers included.
+//!    - A push ([`scan_push`]) is judged commit by commit, since every pushed commit is
+//!      published: each commit's own added lines (against its first parent, read as the other
+//!      rules read them, UTF-16 and `-diff` files included), the names of the files it adds or
+//!      renames, its message and `mergetag` headers, a pushed tag's message, and the pushed
+//!      ref's name. Left out is every commit that a tip the remote has (for an existing branch
+//!      too: another pushed branch merged in is public), or this clone's `origin/main`, reaches
+//!      (main is public; a stale `origin/main` leaves out less, never more); the other rules
+//!      still read all of `remote..local`. In a merge, a line another parent already holds at
+//!      that path is the merged side's, not the merge's: only the merge's own lines (a conflict
+//!      resolution) count. A push that rewrites the remote's history (its old tip is no
+//!      ancestor of the new head: a reword, a rebase) doesn't count a line that the replaced
+//!      commits already added at that path, which is public already; messages and names get no
+//!      such pass. Lines are compared without a trailing carriage return, a whole blob's by its
+//!      decoded lines. The pre-push hook is the only check that runs before a branch is public.
+//!    - In a file line, an id in double quotes is a code value and kept; a message gets no
+//!      such pass, and an id split at its hyphen across two message lines is found.
+//!
+//!    Nothing else looks for them. **New commits only, for now:** main still holds old ids
+//!    from earlier plans; a later task (the first of the next plan after DF and 6c merge)
+//!    cleans them and switches this check to the whole tree. A single revision (`--range
+//!    <rev>`) gets no private-id check.
+//!
+//!    **Known limits.** These get through, by choice: an id with no hyphen (a letter and one
+//!    or two digits, `X7`), since that matches too much ordinary text and code; a label whose
+//!    only part is one lowercase letter (`T<n>-x`); an id on the keep-list, which hides a probe
+//!    row of that number (`R100`, `R128`); a probe row with other letters, or inside quotes; an
+//!    id in a commit's author or committer name; and, on a rewriting push, a second copy of an
+//!    already public line at the same path. A push from a clone that lacks the remote's old
+//!    tip can't use the reword pass, so it refuses lines the replaced commits held. An id the
+//!    check refuses is reworded or explained in plain words; one it lets through is the
+//!    reviewer's to catch.
+//!
 //! Before paths and addresses are matched, `%5C`, `%2F`, `%40` and `%3A` are decoded, so a
 //! percent-encoded path or address is still seen.
 //!
@@ -89,7 +128,8 @@
 //!
 //! **Pushes** ([`scan_push`]; in CI, `--ref-name`): the pushed ref's name (path, e-mail and
 //! denylist rules), the
-//! annotated tag it points at (following tags of tags), and its commits. For a ref new to the
+//! annotated tag it points at (following tags of tags), and its commits, private ids included
+//! (item 5). For a ref new to the
 //! remote, only what the push destination currently advertises (`git ls-remote <push URL>`, see
 //! [`remote_tips`]) is excluded; stale remote-tracking refs are never trusted.
 //!
@@ -731,6 +771,8 @@ pub enum What {
     /// A model, LoRA or custom-node name in a recorded fixture that isn't on the fixtures'
     /// allow-list (masked).
     FixtureName(String),
+    /// An id from a plan's private ledger or review ([`private_ids`]), as written.
+    PrivateId(String),
 }
 
 impl fmt::Display for What {
@@ -763,6 +805,11 @@ impl fmt::Display for What {
                 f,
                 "a model, LoRA or custom-node name ({m}) that isn't on the fixtures' allow-list \
                  ({FIXTURE_ALLOW_LIST}); scrub it or list it there"
+            ),
+            What::PrivateId(id) => write!(
+                f,
+                "a private ledger or review id ({id}); say what it means in plain words (public \
+                 ids such as QA-086 or PDF-R2 stay)"
             ),
         }
     }
@@ -933,8 +980,16 @@ fn redact(text: &str, deny: &Denylist) -> String {
 // Git.
 // ---------------------------------------------------------------------------------------------
 
-fn git_command(repo: &Path, args: &[&str]) -> Command {
+/// Every git the scan runs: replacement refs (`git replace`) are never followed, so a commit
+/// can't be shown to the scan as another one.
+fn scanner_git() -> Command {
     let mut cmd = super::root::git_command();
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
+    cmd
+}
+
+fn git_command(repo: &Path, args: &[&str]) -> Command {
+    let mut cmd = scanner_git();
     cmd.arg("-C")
         .arg(repo)
         .args(["-c", "core.quotepath=off"])
@@ -982,7 +1037,7 @@ fn git_stdin(repo: &Path, args: &[&str], input: String) -> Result<Vec<u8>> {
 /// `true` when `sha` names a commit (or a tag that peels to one) in `repo`.
 pub fn has_commit(repo: &Path, sha: &str) -> bool {
     !sha.starts_with('-')
-        && super::root::git_command()
+        && scanner_git()
             .arg("-C")
             .arg(repo)
             .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
@@ -1206,7 +1261,7 @@ fn each_object(repo: &Path, shas: &[String], mut each: impl FnMut(&str, &[u8])) 
     if shas.is_empty() {
         return Ok(());
     }
-    let mut child = super::root::git_command()
+    let mut child = scanner_git()
         .arg("-C")
         .arg(repo)
         .args(["cat-file", "--batch"])
@@ -1412,6 +1467,845 @@ fn fixture_findings(bytes: &[u8], allow: &AllowList) -> Vec<(usize, What)> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Private ids.
+// ---------------------------------------------------------------------------------------------
+
+/// A byte that continues a word: an ASCII letter or digit, or `_`.
+fn word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// The end of the run of ASCII digits that starts at `at`.
+fn digits_end(s: &[u8], at: usize) -> usize {
+    at + s[at.min(s.len())..]
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count()
+}
+
+/// The kind of one hyphen-joined part of a ruling label.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// Starting with a lowercase letter, at least two long (capitals inside, `noSuchWord`,
+    /// included).
+    Word,
+    /// One lowercase letter.
+    Letter,
+    /// Starting with a digit (`6c`, `2`).
+    Digits,
+    /// Starting with a capital (`TOOLS`, `U<nnn>`).
+    Capital,
+}
+
+/// The end of a ledger ruling label at `at`: `T`, a task number and an optional lowercase
+/// letter, or `DF`; then hyphen-joined parts of ASCII letters and digits. It is a label when
+/// the first part is a lowercase word of two letters or more; when it is one letter or starts
+/// with a digit and a lowercase part follows; when it is one or two capitals and digits
+/// (`F<n>`, `AB<n>`); or when it holds a capital and any part follows. A lone capital part of
+/// letters (`T5-XXL`, a text encoder) is not one.
+fn ruling_label_end(s: &[u8], at: usize) -> Option<usize> {
+    let start = if s[at] == b'T' {
+        let j = digits_end(s, at + 1);
+        if j == at + 1 {
+            return None;
+        }
+        match (s.get(j), s.get(j + 1)) {
+            (Some(c), Some(b'-')) if c.is_ascii_lowercase() => j + 1,
+            _ => j,
+        }
+    } else if s[at..].starts_with(b"DF") {
+        at + 2
+    } else {
+        return None;
+    };
+    let mut parts: Vec<(Part, usize)> = Vec::new();
+    let mut j = start;
+    while s.get(j) == Some(&b'-') && s.get(j + 1).is_some_and(u8::is_ascii_alphanumeric) {
+        let from = j + 1;
+        let end = from
+            + s[from..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric())
+                .count();
+        let part = &s[from..end];
+        let kind = if part[0].is_ascii_uppercase() {
+            Part::Capital
+        } else if part[0].is_ascii_digit() {
+            Part::Digits
+        } else if part.len() == 1 {
+            Part::Letter
+        } else {
+            Part::Word
+        };
+        parts.push((kind, end));
+        j = end;
+    }
+    let (first, first_end) = *parts.first()?;
+    let lowercase_follows = parts[1..]
+        .iter()
+        .any(|(k, _)| matches!(k, Part::Word | Part::Letter));
+    // One or two capitals and digits (`F<n>`, `AB<n>`): a ledger's numbered item, never a
+    // model name.
+    let first_part = &s[start + 1..first_end];
+    let capitals = first_part
+        .iter()
+        .take_while(|b| b.is_ascii_uppercase())
+        .count();
+    let capital_numbered = (1..=2).contains(&capitals)
+        && first_part.len() > capitals
+        && first_part[capitals..].iter().all(u8::is_ascii_digit);
+    let label = match first {
+        Part::Word => true,
+        Part::Letter | Part::Digits => lowercase_follows,
+        Part::Capital => capital_numbered || parts.len() > 1,
+    };
+    label.then_some(j)
+}
+
+/// The end of a plan 6c ledger label at `at`: the literal `6c`, then one or more hyphen-joined
+/// lowercase words, the first of two letters or more. It starts a word, and not after a
+/// hyphen, a dot or a slash, so `plan-6c-v2`, a file such as `<date>-plan-6c-<words>.md` and a
+/// hex string or UUID holding `6c-` are not one. Only the plan's own name: a digit and a
+/// letter in general (`3d-model`, `8b-instruct`) are public words.
+fn plan_6c_label_end(s: &[u8], at: usize, prev: Option<u8>) -> Option<usize> {
+    if !s[at..].starts_with(b"6c-")
+        || prev.is_some_and(|b| word_byte(b) || matches!(b, b'-' | b'.' | b'/'))
+    {
+        return None;
+    }
+    let mut j = at + 2;
+    let mut words = 0;
+    while s.get(j) == Some(&b'-') && s.get(j + 1).is_some_and(u8::is_ascii_lowercase) {
+        let from = j + 1;
+        let end = from
+            + s[from..]
+                .iter()
+                .take_while(|b| b.is_ascii_lowercase())
+                .count();
+        if words == 0 && end - from < 2 {
+            return None;
+        }
+        words += 1;
+        j = end;
+    }
+    (words > 0 && !s.get(j).copied().is_some_and(word_byte)).then_some(j)
+}
+
+/// The end of `prefix` then one or more digits at `at`, and an optional lowercase letter (a
+/// sub-item, `<n>a`), when no word character follows.
+fn numbered_end(s: &[u8], at: usize, prefix: &[u8], max_digits: usize) -> Option<usize> {
+    if !s[at..].starts_with(prefix) {
+        return None;
+    }
+    let from = at + prefix.len();
+    let mut end = digits_end(s, from);
+    let n = end - from;
+    if !(1..=max_digits).contains(&n) {
+        return None;
+    }
+    if s.get(end).is_some_and(u8::is_ascii_lowercase)
+        && !s.get(end + 1).copied().is_some_and(word_byte)
+    {
+        end += 1;
+    }
+    (!s.get(end).copied().is_some_and(word_byte)).then_some(end)
+}
+
+/// The end of a review finding id at `at`: one of `N`, `K`, `G`, `L` or `M`, a hyphen, a
+/// number and an optional lowercase letter; one of `B`, `C`, `D`, `H`, `I`, `Q`, `R` or `S`, a
+/// hyphen, one or two digits and an optional lowercase letter; `NF-` and a number; or any
+/// capital, a hyphen and two to five capitals and digits that start with a capital and end
+/// with a digit (a reviewer's lettered id, `A-RL<n>`). Not after a hyphen, so a plan's ruling
+/// (`P3-R<n>`) is never one.
+fn finding_id_end(s: &[u8], at: usize, prev: Option<u8>) -> Option<usize> {
+    if prev == Some(b'-') {
+        return None;
+    }
+    if let Some(end) = numbered_end(s, at, b"NF-", usize::MAX) {
+        return Some(end);
+    }
+    if s.get(at + 1) != Some(&b'-') {
+        return None;
+    }
+    // A further `-<digit>` (or `-<n>`) makes it a longer code, such as a Windows security id
+    // (`S-1-5-21-…`), not a finding id.
+    let more = |end: usize| {
+        s.get(end) == Some(&b'-')
+            && s.get(end + 1)
+                .is_some_and(|b| b.is_ascii_digit() || *b == b'<')
+    };
+    if b"NKGLM".contains(&s[at])
+        && let Some(end) = numbered_end(s, at + 2, b"", usize::MAX)
+        && !more(end)
+    {
+        return Some(end);
+    }
+    if b"BCDHIQRS".contains(&s[at])
+        && let Some(end) = numbered_end(s, at + 2, b"", 2)
+        && !more(end)
+    {
+        return Some(end);
+    }
+    let end = at
+        + 2
+        + s[at + 2..]
+            .iter()
+            .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            .count();
+    let run = &s[at + 2..end];
+    (run.len() >= 2
+        && run.len() <= 5
+        && run[0].is_ascii_uppercase()
+        && run[run.len() - 1].is_ascii_digit()
+        && !s.get(end).copied().is_some_and(word_byte))
+    .then_some(end)
+}
+
+/// The en dash, which joins a range as a hyphen does.
+const EN_DASH: &[u8] = "\u{2013}".as_bytes();
+
+/// `N`, `P`, `R` or `U` and exactly three digits at `at` (no more digits after them).
+fn probe_row_at(s: &[u8], at: usize) -> bool {
+    s.get(at).is_some_and(|b| b"NPRU".contains(b)) && digits_end(s, at + 1) == at + 4
+}
+
+/// The end of a probe row id at `at`: `N`, `P`, `R` or `U` and exactly three digits, standing
+/// in prose: after a space, `(`, `[`, `,`, `/`, a backtick, or Markdown's `*` or `_` (bold or
+/// italics), or at the line's start, or after a range's hyphen or en dash (`R<nnn>-R<nnn>`);
+/// before a space, sentence punctuation (`.`, `,`, `;`, `:`, `?`, `!`), a bracket, `/`, a
+/// backtick, `*` or `_`, an apostrophe (a possessive), a range's hyphen or en dash, a carriage
+/// return, or the line's end. A quoted code value is not one.
+fn probe_row_end(s: &[u8], at: usize, prev: Option<u8>) -> Option<usize> {
+    let before = |b: u8| {
+        matches!(
+            b,
+            b' ' | b'\t' | b'(' | b'[' | b',' | b'/' | b'`' | b'*' | b'_'
+        )
+    };
+    let after = |b: u8| {
+        matches!(
+            b,
+            b' ' | b'\t'
+                | b')'
+                | b']'
+                | b','
+                | b'.'
+                | b';'
+                | b':'
+                | b'?'
+                | b'!'
+                | b'/'
+                | b'`'
+                | b'\''
+                | b'*'
+                | b'_'
+                | b'\r'
+        )
+    };
+    if !probe_row_at(s, at) {
+        return None;
+    }
+    // A range's second end: a probe row id, then a hyphen or an en dash, then this one.
+    let range_end = [&b"-"[..], EN_DASH].iter().any(|dash| {
+        at >= 4 + dash.len() && s[..at].ends_with(dash) && probe_row_at(s, at - dash.len() - 4)
+    });
+    if !range_end && !prev.is_none_or(before) {
+        return None;
+    }
+    let end = at + 4;
+    let rest = &s[end..];
+    let range_start = [&b"-"[..], EN_DASH]
+        .iter()
+        .any(|dash| rest.starts_with(dash) && probe_row_at(s, end + dash.len()));
+    let possessive = "\u{2019}".as_bytes();
+    (rest.first().copied().is_none_or(after) || range_start || rest.starts_with(possessive))
+        .then_some(end)
+}
+
+/// A public name that has a private id's shape ([`LOOK_ALIKES`]).
+enum LookAlike {
+    /// This id exactly.
+    Exact(&'static str),
+    /// This prefix and one or more digits.
+    Numbered(&'static str),
+    /// A quarter: `Q` and 1 to 4, a space and a four-digit year, not followed by `-` and a
+    /// digit (a question number before a date stays a question number).
+    Quarter,
+    /// A quantization: `Q` and 2 to 8 and, after spaces, one of these whole words (case
+    /// ignored).
+    Quantization(&'static [&'static str]),
+}
+
+/// The public names that look like private ids, never reported. One list, so each keep is
+/// named and explained.
+const LOOK_ALIKES: &[LookAlike] = &[
+    // EBU R 128, the broadcast loudness standard (audio work).
+    LookAlike::Exact("R128"),
+    // git's rename score at 100 % (`R100` in `--raw` and `--name-status` output).
+    LookAlike::Exact("R100"),
+    // E-AC-3, Dolby Digital Plus (an audio codec).
+    LookAlike::Exact("E-AC3"),
+    // Meta's V-JEPA video models (V-JEPA2 and later).
+    LookAlike::Numbered("V-JEPA"),
+    // A GPU class, after NVIDIA's T4.
+    LookAlike::Exact("T4-class"),
+    // An MRI contrast, in image papers.
+    LookAlike::Exact("T2-weighted"),
+    // A quarter of a year (`Q3 2026`).
+    LookAlike::Quarter,
+    // A model quantization (`Q8 GGUF`, `Q4 quant`, `Q5 quantized`).
+    LookAlike::Quantization(&[
+        "gguf",
+        "quant",
+        "quants",
+        "quantized",
+        "quantised",
+        "quantization",
+        "quantisation",
+    ]),
+];
+
+/// Whether `id`, found in `line` and ending at byte `end`, is one of [`LOOK_ALIKES`].
+fn looks_alike(id: &str, line: &str, end: usize) -> bool {
+    LOOK_ALIKES.iter().any(|keep| match keep {
+        LookAlike::Exact(name) => id == *name,
+        LookAlike::Numbered(prefix) => id
+            .strip_prefix(prefix)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+        LookAlike::Quarter => {
+            let rest = &line.as_bytes()[end..];
+            matches!(id, "Q1" | "Q2" | "Q3" | "Q4")
+                && rest.first() == Some(&b' ')
+                && rest.len() >= 5
+                && rest[1..5].iter().all(u8::is_ascii_digit)
+                && !rest.get(5).copied().is_some_and(word_byte)
+                && !(rest.get(5) == Some(&b'-') && rest.get(6).is_some_and(u8::is_ascii_digit))
+        }
+        LookAlike::Quantization(words) => {
+            let next = line[end..]
+                .trim_start_matches([' ', '\t'])
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            matches!(id, "Q2" | "Q3" | "Q4" | "Q5" | "Q6" | "Q7" | "Q8")
+                && words.contains(&next.as_str())
+        }
+    })
+}
+
+/// The private ids in one line, each once, in order of appearance ([`private_ids`]); with
+/// `file_line`, one in double quotes is a code value (a test's malformed id), not a reference,
+/// and is kept. A commit or tag message gets no such pass.
+fn ids_in(line: &str, file_line: bool) -> Vec<String> {
+    let s = line.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let prev = i.checked_sub(1).map(|j| s[j]);
+        if s[i] == b'6'
+            && let Some(end) = plan_6c_label_end(s, i, prev)
+        {
+            let id = line[i..end].to_string();
+            if !out.contains(&id) {
+                out.push(id);
+            }
+            i = end;
+            continue;
+        }
+        if !s[i].is_ascii_uppercase() {
+            i += 1;
+            continue;
+        }
+        // After `_`, only a probe row in Markdown italics (`_R<nnn>_`) starts.
+        let italic = prev == Some(b'_') && !i.checked_sub(2).is_some_and(|j| word_byte(s[j]));
+        if prev.is_some_and(word_byte) && !italic {
+            i += 1;
+            continue;
+        }
+        let end = if italic {
+            probe_row_end(s, i, prev)
+        } else {
+            ruling_label_end(s, i)
+                .or_else(|| numbered_end(s, i, b"C-R", usize::MAX))
+                .or_else(|| numbered_end(s, i, b"Q", 3))
+                .or_else(|| finding_id_end(s, i, prev))
+                .or_else(|| probe_row_end(s, i, prev))
+        };
+        match end {
+            Some(end) => {
+                let quoted = file_line && prev == Some(b'"') && s.get(end) == Some(&b'"');
+                let id = line[i..end].to_string();
+                if !quoted && !looks_alike(&id, line, end) && !out.contains(&id) {
+                    out.push(id);
+                }
+                i = end;
+            }
+            None => i += 1,
+        }
+    }
+    out
+}
+
+/// The private ids in one line of a file, each once, in order of appearance. They are the ids
+/// of the plans' private ledgers and reviews:
+///
+/// - ledger ruling labels: `T<n>-some-words` and the same after `DF` ([`ruling_label_end`]),
+///   and plan 6c's: `6c`, a hyphen and lowercase words ([`plan_6c_label_end`]);
+/// - `C-R<n>` rulings;
+/// - question numbers: `Q` and one to three digits, as a whole word (`Q4_K_M`, a quantization,
+///   is not one);
+/// - review finding ids: a capital, a hyphen and a number (`N-<n>`, `B-<n>`; the letters are
+///   in [`finding_id_end`]), `NF-<n>`, and lettered ones such as `A-RL<n>`;
+/// - probe row ids in prose: `R`, `N`, `P` or `U` and three digits, ranges of them included
+///   ([`probe_row_end`]).
+///
+/// A numbered id may end in a sub-item's letter (`<n>a`). Every id starts a word (no letter,
+/// digit or `_` before it). One in double quotes is a code value, not a reference, so it is
+/// kept; so is every public name on [`LOOK_ALIKES`]. Public ids are never matched: the plan
+/// docs' rulings (`PDF-R<n>`, `P4c-R<n>`, any `<plan>-R<n>`), requirement ids (`QA-`, `ARCH-`,
+/// `CORE-`, `APP-`, `AI-` and the rest: two or more letters before the hyphen) and the
+/// roadmap's `N<n>` numbers (no hyphen, fewer than three digits).
+pub fn private_ids(line: &str) -> Vec<String> {
+    ids_in(line, true)
+}
+
+/// The private ids of a commit or tag message, as `(line, id)`: each line's own (no quote
+/// pass), and an id split at its hyphen across a line break (`T<n>-` at a line's end, its
+/// words at the next line's start), at its first line.
+fn message_ids(message: &str) -> Vec<(usize, String)> {
+    let lines: Vec<(usize, &str)> = message_lines(message).collect();
+    let mut out: Vec<(usize, String)> = Vec::new();
+    for (k, (n, line)) in lines.iter().enumerate() {
+        for id in ids_in(line, false) {
+            out.push((*n, id));
+        }
+        let tail = line.trim_end();
+        let Some(next) = lines.get(k + 1).map(|(_, l)| l.trim_start()) else {
+            continue;
+        };
+        if !tail.ends_with('-') || next.is_empty() {
+            continue;
+        }
+        let last = tail.rsplit([' ', '\t']).next().unwrap_or(tail);
+        let first = next.split([' ', '\t']).next().unwrap_or(next);
+        let joined = format!("{last}{first}");
+        let parts: Vec<String> = [ids_in(last, false), ids_in(first, false)].concat();
+        for id in ids_in(&joined, false) {
+            if !parts.contains(&id) {
+                out.push((*n, id));
+            }
+        }
+    }
+    out
+}
+
+/// Findings for the private ids in a commit's or tag's message (`place`: `commit <id>` or
+/// `tag <id>`).
+fn message_id_findings(message: &str, place: &str, out: &mut Vec<Finding>) {
+    for (n, id) in message_ids(message) {
+        out.push(Finding {
+            place: format!("{place} message line {n}"),
+            what: What::PrivateId(id),
+        });
+    }
+}
+
+/// One added line that holds a private id: where it is, its text, and the ids. A line of a
+/// whole blob (read whole, [`read_whole`]) has `whole`: the reading's label (`" (UTF-16LE)"`,
+/// or empty for the UTF-8 reading), and its decoded text.
+struct IdLine {
+    commit: String,
+    path: String,
+    line_no: usize,
+    text: String,
+    whole: Option<String>,
+    ids: Vec<String>,
+}
+
+/// A line as it is compared between a commit and another (a merge's other parent, the commits a
+/// rewrite replaces): without a carriage return at its end, which a patch line keeps and
+/// `str::lines` drops.
+fn compared(line: &str) -> &str {
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+/// The readings of a whole blob ([`read_whole`]): as UTF-8 (label `""`) and in the four UTF-16
+/// readings ([`UTF16_READINGS`]).
+fn readings(bytes: &[u8]) -> Vec<(String, String)> {
+    let mut out = vec![(String::new(), String::from_utf8_lossy(bytes).into_owned())];
+    for (reading, le, start) in UTF16_READINGS {
+        out.push((
+            format!(" ({reading})"),
+            decode_utf16(&bytes[start.min(bytes.len())..], le),
+        ));
+    }
+    out
+}
+
+/// The lines of a blob as they are compared ([`compared`]): of every reading for a whole blob,
+/// else of its text.
+fn blob_lines(bytes: &[u8]) -> HashSet<String> {
+    let texts = if read_whole(bytes) {
+        readings(bytes).into_iter().map(|(_, t)| t).collect()
+    } else {
+        vec![String::from_utf8_lossy(bytes).into_owned()]
+    };
+    texts
+        .iter()
+        .flat_map(|t| t.split('\n').map(|l| compared(l).to_string()))
+        .collect()
+}
+
+/// The private ids on added lines ([`patches`]' or a net diff's `added`), and in every whole
+/// blob of `entries` (one with a NUL or a UTF-16 byte-order mark, [`read_whole`]), read in each
+/// of its readings, as the other rules read them; such a blob's patch lines add nothing more.
+fn id_lines(repo: &Path, entries: &[RawEntry], added: &[Added]) -> Result<Vec<IdLine>> {
+    let mut blobs: Vec<String> = entries.iter().filter_map(|e| e.blob.clone()).collect();
+    blobs.sort();
+    blobs.dedup();
+    let mut whole: HashMap<String, Vec<(usize, String, String, String)>> = HashMap::new();
+    each_object(repo, &blobs, |sha, bytes| {
+        if !read_whole(bytes) {
+            return;
+        }
+        let mut hits: Vec<(usize, String, String, String)> = Vec::new();
+        for (label, text) in readings(bytes) {
+            for (n, line) in text.split('\n').enumerate() {
+                for id in private_ids(line) {
+                    if !hits.iter().any(|h| h.3 == id) {
+                        hits.push((n + 1, label.clone(), line.to_string(), id));
+                    }
+                }
+            }
+        }
+        whole.insert(sha.to_string(), hits);
+    })?;
+    let mut out = Vec::new();
+    for e in entries {
+        if let Some(hits) = e.blob.as_ref().and_then(|b| whole.get(b)) {
+            for (n, label, text, id) in hits {
+                out.push(IdLine {
+                    commit: e.commit.clone(),
+                    path: e.path.clone(),
+                    line_no: *n,
+                    text: text.clone(),
+                    whole: Some(label.clone()),
+                    ids: vec![id.clone()],
+                });
+            }
+        }
+    }
+    for a in added {
+        if a.blob.as_ref().is_some_and(|b| whole.contains_key(b)) {
+            continue;
+        }
+        let ids = private_ids(&a.text);
+        if !ids.is_empty() {
+            out.push(IdLine {
+                commit: a.commit.clone(),
+                path: a.path.clone(),
+                line_no: a.line_no,
+                text: a.text.clone(),
+                whole: None,
+                ids,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The private ids in the names of the files `entries` add or rename (a name is published as
+/// much as a line), each as a finding placed like the other rules' file-name findings.
+fn name_id_findings(
+    entries: &[RawEntry],
+    suffix: &dyn Fn(&str) -> String,
+    deny: &Denylist,
+) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for e in entries.iter().filter(|e| e.named) {
+        for id in ids_in(&e.path, false) {
+            out.push(Finding {
+                place: format!("{} (file name{})", redact(&e.path, deny), suffix(&e.commit)),
+                what: What::PrivateId(id),
+            });
+        }
+    }
+    out
+}
+
+/// The texts of commits `ids` that are read as messages, by id: the message, then each
+/// `mergetag` header's lines (the tag a merge embeds), as `(place suffix, text)`.
+fn commit_texts(repo: &Path, ids: &[String]) -> Result<HashMap<String, Vec<(String, String)>>> {
+    let mut out: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    each_object(repo, ids, |sha, bytes| {
+        let (headers, message) = parse_object(&String::from_utf8_lossy(bytes));
+        let mut texts = vec![(String::new(), message)];
+        for h in headers.iter().filter(|h| h.key == "mergetag") {
+            texts.push((" mergetag".to_string(), h.value.clone()));
+        }
+        out.insert(sha.to_string(), texts);
+    })?;
+    Ok(out)
+}
+
+/// Findings for the private ids in the messages (and `mergetag` headers) of commits `ids`.
+fn commit_id_findings(repo: &Path, ids: &[String], out: &mut Vec<Finding>) -> Result<()> {
+    let texts = commit_texts(repo, ids)?;
+    for sha in ids {
+        for (what, text) in &texts[sha] {
+            message_id_findings(text, &format!("commit {}{what}", short(sha)), out);
+        }
+    }
+    Ok(())
+}
+
+/// `--range <base>..<head>`'s private ids ([`private_ids`]): in every commit message of the
+/// range, and on the lines and file names its net diff adds (`git diff <base>...<head>`, from
+/// their merge base; with none, from the empty tree), so an id the range added and removed
+/// again is not one. The module's item 5 says why only the range.
+fn range_id_findings(repo: &Path, base: &str, head: &str, deny: &Denylist) -> Result<Vec<Finding>> {
+    let mut out = Vec::new();
+    let ids = commit_ids(repo, &[head.to_string(), format!("^{base}")])?;
+    commit_id_findings(repo, &ids, &mut out)?;
+    let from = match merge_base(repo, base, head)? {
+        Some(sha) => sha,
+        None => empty_tree(repo)?,
+    };
+    let diff = git(
+        repo,
+        &[
+            "diff",
+            "--raw",
+            "-p",
+            "--no-color",
+            "--no-abbrev",
+            "--full-index",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-relative",
+            "--text",
+            "-U0",
+            "--inter-hunk-context=0",
+            "-M",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            &from,
+            head,
+            "--",
+        ],
+    )?;
+    let patch = format!("\u{1}{head}\n{}", String::from_utf8_lossy(&diff));
+    let (entries, added) = parse_patches(&patch)?;
+    out.extend(name_id_findings(&entries, &|_| String::new(), deny));
+    for l in id_lines(repo, &entries, &added)? {
+        for id in l.ids {
+            out.push(Finding {
+                place: format!(
+                    "{}:{}{}",
+                    redact(&l.path, deny),
+                    l.line_no,
+                    l.whole.as_deref().unwrap_or("")
+                ),
+                what: What::PrivateId(id),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The best merge base of `a` and `b`, or `None` when they share no history.
+fn merge_base(repo: &Path, a: &str, b: &str) -> Result<Option<String>> {
+    let out = git_command(repo, &["merge-base", a, b])
+        .output()
+        .context("could not run git")?;
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    match out.status.code() {
+        Some(0) if is_sha(&sha) => Ok(Some(sha)),
+        Some(1) if sha.is_empty() => Ok(None),
+        _ => bail!(
+            "git merge-base failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
+/// The empty tree's id in this repository's hash.
+fn empty_tree(repo: &Path) -> Result<String> {
+    let out = git_stdin(
+        repo,
+        &["hash-object", "-t", "tree", "--stdin"],
+        String::new(),
+    )?;
+    let tree = String::from_utf8_lossy(&out).trim().to_string();
+    if !is_sha(&tree) {
+        bail!(
+            "git hash-object: unexpected output `{}`",
+            escape_controls(&tree)
+        );
+    }
+    Ok(tree)
+}
+
+/// Whether `a` is an ancestor of `b` (or the same commit).
+fn is_ancestor(repo: &Path, a: &str, b: &str) -> Result<bool> {
+    let out = git_command(repo, &["merge-base", "--is-ancestor", a, b])
+        .output()
+        .context("could not run git")?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "git merge-base --is-ancestor failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
+/// The commit `refs/remotes/origin/main` names, if this clone has it.
+fn origin_main(repo: &Path) -> Result<Option<String>> {
+    let out = git_command(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "refs/remotes/origin/main^{commit}",
+        ],
+    )
+    .output()
+    .context("could not run git")?;
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    match out.status.code() {
+        Some(0) if is_sha(&sha) => Ok(Some(sha)),
+        Some(1) if sha.is_empty() => Ok(None),
+        _ => bail!(
+            "git rev-parse failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
+/// The parents of `sha`.
+fn parents(repo: &Path, sha: &str) -> Result<Vec<String>> {
+    let out = git(repo, &["rev-list", "--parents", "-n", "1", sha, "--"])?;
+    let text = String::from_utf8_lossy(&out);
+    let mut ids = text.split_whitespace().map(str::to_string);
+    ids.next();
+    Ok(ids.collect())
+}
+
+/// The lines of the file at `path` in commit `rev` ([`blob_lines`]); none when it has no
+/// such file.
+fn lines_at(repo: &Path, rev: &str, path: &str) -> Result<HashSet<String>> {
+    let listing = git(repo, &["ls-tree", "-z", rev, "--", path])?;
+    let listing = String::from_utf8_lossy(&listing);
+    let mut out = HashSet::new();
+    for entry in listing.split('\0').filter(|e| !e.is_empty()) {
+        let fields: Vec<&str> = entry.split_whitespace().collect();
+        if let [_, "blob", sha, ..] = fields[..] {
+            each_object(repo, &[sha.to_string()], |_, bytes| {
+                out.extend(blob_lines(bytes));
+            })?;
+        }
+    }
+    Ok(out)
+}
+
+/// The private ids a push publishes ([`scan_push`]): in the message (and `mergetag` headers)
+/// of every commit `head` reaches and none of `public` reaches, in the names of the files each
+/// such commit adds or renames, and on each such commit's own added lines (its patch against
+/// its first parent, read as the other rules read it, [`patches`]), so an id one pushed commit
+/// adds and a later one removes is still found. Two kinds of line hit are left out, a whole
+/// blob's decoded lines included:
+/// - in a merge, a line another parent already holds at that path: the first-parent patch
+///   shows what the merged side brought, which that side's own commits answer for; the merge's
+///   own lines, a conflict resolution, stay;
+/// - with `replaced` (the revisions of the commits a rewriting push replaces: the remote's old
+///   tip, not `head`, not `origin/main`), a line the replaced commits already added at that
+///   path: it is public already. Messages and names get no such pass.
+fn push_id_findings(
+    repo: &Path,
+    head: &str,
+    public: &[String],
+    replaced: Option<&[String]>,
+    deny: &Denylist,
+) -> Result<Vec<Finding>> {
+    let mut out = Vec::new();
+    let mut revs = vec![head.to_string()];
+    revs.extend(public.iter().map(|sha| format!("^{sha}")));
+    let ids = commit_ids(repo, &revs)?;
+    commit_id_findings(repo, &ids, &mut out)?;
+    let (entries, added) = patches(repo, &revs)?;
+    out.extend(name_id_findings(
+        &entries,
+        &|c| format!(", commit {}", short(c)),
+        deny,
+    ));
+    let hits = id_lines(repo, &entries, &added)?;
+    if hits.is_empty() {
+        return Ok(out);
+    }
+    // What the replaced commits added, by path: their added lines, and every line of the
+    // whole blobs they wrote.
+    let mut old: HashSet<(String, String)> = HashSet::new();
+    if let Some(gone) = replaced {
+        let (was_entries, was) = patches(repo, gone)?;
+        old.extend(
+            was.into_iter()
+                .map(|a| (a.path, compared(&a.text).to_string())),
+        );
+        let blobs: Vec<String> = was_entries.iter().filter_map(|e| e.blob.clone()).collect();
+        let mut whole_lines: HashMap<String, HashSet<String>> = HashMap::new();
+        each_object(repo, &blobs, |sha, bytes| {
+            if read_whole(bytes) {
+                whole_lines.insert(sha.to_string(), blob_lines(bytes));
+            }
+        })?;
+        for e in &was_entries {
+            if let Some(lines) = e.blob.as_ref().and_then(|b| whole_lines.get(b)) {
+                old.extend(lines.iter().map(|l| (e.path.clone(), l.clone())));
+            }
+        }
+    }
+    let mut other_parents: HashMap<String, Vec<String>> = HashMap::new();
+    let mut held: HashMap<(String, String), HashSet<String>> = HashMap::new();
+    for l in hits {
+        let text = compared(&l.text).to_string();
+        if old.contains(&(l.path.clone(), text.clone())) {
+            continue;
+        }
+        if !other_parents.contains_key(&l.commit) {
+            let ps = parents(repo, &l.commit)?;
+            other_parents.insert(l.commit.clone(), ps.into_iter().skip(1).collect());
+        }
+        let mut in_parent = false;
+        for p in &other_parents[&l.commit] {
+            let key = (p.clone(), l.path.clone());
+            if !held.contains_key(&key) {
+                held.insert(key.clone(), lines_at(repo, p, &l.path)?);
+            }
+            in_parent |= held[&key].contains(&text);
+        }
+        if in_parent {
+            continue;
+        }
+        for id in l.ids {
+            out.push(Finding {
+                place: format!(
+                    "{}:{}{} (commit {})",
+                    redact(&l.path, deny),
+                    l.line_no,
+                    l.whole.as_deref().unwrap_or(""),
+                    short(&l.commit)
+                ),
+                what: What::PrivateId(id),
+            });
+        }
+    }
+    Ok(out)
+}
+// ---------------------------------------------------------------------------------------------
 // Modes.
 // ---------------------------------------------------------------------------------------------
 
@@ -1437,11 +2331,14 @@ pub enum Mode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PushScan {
     /// An existing remote ref whose old commit this repository has: the commits in
+    /// `base..head`. `tips` (what the push destination currently has, as for a new branch) is
+    /// left out of the private-id check only (item 5); the other rules read all of
     /// `base..head`.
     Range {
         remote_ref: String,
         base: String,
         head: String,
+        tips: Vec<String>,
     },
     /// A new remote ref, or one whose old commit isn't here: the commits reachable from `head`
     /// that none of `exclude` (what the push destination currently has, from `git ls-remote`,
@@ -1476,7 +2373,16 @@ fn range_revs(repo: &Path, spec: &str) -> Result<Vec<String>> {
 pub fn scan(repo: &Path, mode: &Mode, deny: &Denylist) -> Result<Vec<Finding>> {
     match mode {
         Mode::Tree(rev) => scan_tree(repo, rev, deny),
-        Mode::Range(spec) => scan_history(repo, &range_revs(repo, spec)?, deny, true),
+        Mode::Range(spec) => {
+            let revs = range_revs(repo, spec)?;
+            let mut found = scan_history(repo, &revs, deny, true)?;
+            // `a..b` became `[b, ^a]`; a single revision gets no private-id check (item 5).
+            if let [head, base] = &revs[..] {
+                let base = base.trim_start_matches('^');
+                found.extend(range_id_findings(repo, base, head, deny)?);
+            }
+            Ok(found)
+        }
         Mode::Commits(spec) => scan_history(repo, &range_revs(repo, spec)?, deny, false),
     }
 }
@@ -1507,22 +2413,57 @@ pub fn scan_push(repo: &Path, push: &PushScan, deny: &Denylist) -> Result<Vec<Fi
     let mut out = ref_name_findings(remote_ref, deny);
     tag_findings(repo, head, deny, &mut out)?;
     let head_commit = resolve_commit(repo, head)?;
-    let revs = match push {
-        PushScan::Range { base, .. } => {
-            vec![head_commit, format!("^{}", resolve_commit(repo, base)?)]
-        }
-        PushScan::NewBranch { exclude, .. } => {
-            let mut revs = vec![head_commit];
-            for sha in exclude {
-                if !is_sha(sha) {
-                    bail!("not an object id: `{}`", escape_controls(sha));
-                }
-                revs.push(format!("^{sha}"));
+    let checked = |shas: &[String]| -> Result<Vec<String>> {
+        for sha in shas {
+            if !is_sha(sha) {
+                bail!("not an object id: `{}`", escape_controls(sha));
             }
-            revs
         }
+        Ok(shas.to_vec())
     };
+    let (exclude, tips) = match push {
+        PushScan::Range { base, tips, .. } => (vec![resolve_commit(repo, base)?], checked(tips)?),
+        PushScan::NewBranch { exclude, .. } => (checked(exclude)?, Vec::new()),
+    };
+    let mut revs = vec![head_commit.clone()];
+    revs.extend(exclude.iter().map(|sha| format!("^{sha}")));
     out.extend(scan_history(repo, &revs, deny, true)?);
+    // The private ids (item 5), commit by commit: a pushed branch is public at once. What any
+    // of the remote's tips holds is public already, and so is what this clone's origin/main
+    // holds (main is never rewound: a push that moves it backward is refused), for new and
+    // existing branches alike: the remote's tips this clone has may not include main's newest.
+    // A stale origin/main leaves out less, never more.
+    let main = origin_main(repo)?;
+    let mut public = exclude.clone();
+    for sha in tips.iter().chain(main.iter()) {
+        if !public.contains(sha) {
+            public.push(sha.clone());
+        }
+    }
+    // A push that rewrites the remote's history (a reword, a rebase): what the replaced commits
+    // (the remote's old tip, not the new head, not origin/main) added is public already.
+    let replaced = match push {
+        PushScan::Range { .. } if !is_ancestor(repo, &exclude[0], &head_commit)? => {
+            let mut gone = vec![exclude[0].clone(), format!("^{head_commit}")];
+            gone.extend(main.iter().map(|m| format!("^{m}")));
+            Some(gone)
+        }
+        _ => None,
+    };
+    // A pushed branch's or tag's name is public too.
+    for id in ids_in(remote_ref, false) {
+        out.push(Finding {
+            place: format!("pushed ref name {}", redact(remote_ref, deny)),
+            what: What::PrivateId(id),
+        });
+    }
+    out.extend(push_id_findings(
+        repo,
+        &head_commit,
+        &public,
+        replaced.as_deref(),
+        deny,
+    )?);
     Ok(out)
 }
 
@@ -1725,8 +2666,11 @@ fn tag_findings(repo: &Path, sha: &str, deny: &Denylist, out: &mut Vec<Finding>)
             return Ok(());
         }
         let raw = git(repo, &["cat-file", "tag", &cur])?;
+        let raw = String::from_utf8_lossy(&raw);
         let place = format!("tag {}", short(&cur));
-        match tag_text_findings(&String::from_utf8_lossy(&raw), &place, deny, true, out) {
+        // A pushed tag's message is public at once, as a commit's is (item 5).
+        message_id_findings(&parse_object(&raw).1, &place, out);
+        match tag_text_findings(&raw, &place, deny, true, out) {
             Some(next) => cur = next,
             None => return Ok(()),
         }
@@ -1955,6 +2899,8 @@ struct RawEntry {
     commit: String,
     path: String,
     blob: Option<String>,
+    /// The commit adds, renames or copies the file: its name is new.
+    named: bool,
 }
 
 /// Parses one `--raw` line (without `-z`): `:<mode> <mode> <sha> <sha> <status>\t<path>[\t<path>]`.
@@ -1981,6 +2927,7 @@ fn parse_raw_line(commit: &str, line: &str) -> Result<Option<RawEntry>> {
         commit: commit.to_string(),
         path,
         blob,
+        named: ["A", "R", "C"].iter().any(|k| status.starts_with(k)),
     }))
 }
 
@@ -2033,6 +2980,7 @@ fn patches(repo: &Path, revs: &[String]) -> Result<(Vec<RawEntry>, Vec<Added>)> 
             "--no-relative",
             "--text",
             "-U0",
+            "--inter-hunk-context=0",
             "-M",
             "--root",
             "--diff-merges=first-parent",
@@ -2040,7 +2988,12 @@ fn patches(repo: &Path, revs: &[String]) -> Result<(Vec<RawEntry>, Vec<Added>)> 
             "--dst-prefix=b/",
         ],
     )?;
-    let text = String::from_utf8_lossy(&raw);
+    parse_patches(&String::from_utf8_lossy(&raw))
+}
+
+/// The raw entries and added lines of `git log --format=%x01%H --raw -p` output (or of a
+/// `git diff --raw -p` with a `\x01<commit>` line put before it).
+fn parse_patches(text: &str) -> Result<(Vec<RawEntry>, Vec<Added>)> {
     let mut entries: Vec<RawEntry> = Vec::new();
     let mut added = Vec::new();
     let mut commit = String::new();
@@ -2978,6 +3931,7 @@ mod tests {
             remote_ref: "refs/heads/main".into(),
             base,
             head,
+            tips: vec![],
         };
         let found = scan_push(&r.dir, &push, &deny("quokka-zebra-77")).unwrap();
         assert_eq!(found.len(), 1, "{}", rendered(&found));
@@ -3151,6 +4105,7 @@ mod tests {
             remote_ref: "refs/heads/quokka-zebra-77/topic".into(),
             base: commit.clone(),
             head: commit.clone(),
+            tips: vec![],
         };
         let found = scan_push(&r.dir, &push, &d).unwrap();
         assert_eq!(found.len(), 1, "{}", rendered(&found));
@@ -3507,6 +4462,7 @@ mod tests {
             remote_ref: format!("refs/heads/{}", mail("jane.doe", "gmail.com")),
             base: commit.clone(),
             head: commit,
+            tips: vec![],
         };
         let found = scan_push(&r.dir, &push, &none()).unwrap();
         assert_eq!(found.len(), 1, "{}", rendered(&found));
@@ -4362,6 +5318,801 @@ mod tests {
             }
         }
         assert!(files > 0, "no recorded fixtures under {RECORDED_FIXTURES}");
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    // ---- private ids -------------------------------------------------------------------------
+    // Every flagged id is assembled at run time ([`cat`]), so this file's own lines carry none.
+
+    fn cat(parts: &[&str]) -> String {
+        parts.concat()
+    }
+
+    // Every id below is invented: tests, comments and docs never name a real one. The public
+    // names on the keep-list are public, so they are written as they are.
+
+    #[test] // plan DF: private ids
+    fn a_ledger_ruling_label_is_flagged_and_a_model_name_is_kept() {
+        for label in [
+            cat(&["T9", "7-made-up-rule"]),
+            cat(&["T9", "6b-sample-check"]),
+            cat(&["D", "F-sample-label"]),
+            // One letter, or a digit-led part, then a lowercase word.
+            cat(&["T9", "5-q-sample-words"]),
+            cat(&["D", "F-7x-sample-word"]),
+            // A capital part with a further part after it.
+            cat(&["T9", "4-WORDS-2"]),
+            cat(&["T9", "3-U321-sample"]),
+            // One capital and digits.
+            cat(&["T9", "2-F3"]),
+            cat(&["T9", "1-R5"]),
+            // A lowercase part with capitals inside.
+            cat(&["T9", "0-noSuchRule"]),
+            // Two capitals and digits.
+            cat(&["T9", "-AB1"]),
+            // Plan 6c's labels.
+            cat(&["6", "c-sample-label"]),
+            cat(&["6", "c-made-up"]),
+        ] {
+            assert_eq!(private_ids(&format!("ruling ({label}): a case")), [label]);
+        }
+        // A label followed by `_` still ends at the `_`.
+        let label = cat(&["T9", "7-made-up"]);
+        assert_eq!(private_ids(&format!("({label}_x)")), [label]);
+        for kept in [
+            "the T5-XXL text encoder",
+            "plan 4b's parked T12 review",
+            "PDF-R18 and P4c-R12",
+            "a T2I-Adapter",
+            "a PDF-file",
+            // The plan's names, other digit-letter words, and hex holding `6c-`.
+            "plan-6c and plan-6c-v2",
+            "docs/superpowers/plans/2026-12-19-plan-6c-backups.md",
+            "a 3d-model and an 8b-instruct model",
+            "id 0f6c-4a2b and 1a2b3c4d-5e6c-7f80-9a0b-1c2d3e4f5a6b",
+            "6c-x alone",
+            "T9-x alone",
+            "T9-7 alone",
+            // On the keep-list.
+            "a T4-class GPU",
+            "a T2-weighted scan",
+        ] {
+            assert!(private_ids(kept).is_empty(), "{kept}");
+        }
+    }
+
+    #[test] // plan DF: private ids
+    fn a_c_r_ruling_is_flagged_and_a_plan_ruling_is_kept() {
+        for id in [cat(&["C-", "R907"]), cat(&["C-", "R907a"])] {
+            assert_eq!(private_ids(&format!("as {id} says")), [id]);
+        }
+        for kept in ["as P4c-R12 says", "SPEC-R3", "C-Rx", "ARCH-083", "C-R7ab"] {
+            assert!(private_ids(kept).is_empty(), "{kept}");
+        }
+    }
+
+    #[test] // plan DF: private ids
+    fn a_question_number_is_flagged_and_a_quantization_or_quarter_is_kept() {
+        let id = cat(&["Q", "91"]);
+        assert_eq!(
+            private_ids(&format!("(ruling {id})")),
+            std::slice::from_ref(&id)
+        );
+        assert_eq!(
+            private_ids(&format!("{id}: the answer")),
+            std::slice::from_ref(&id)
+        );
+        // Not a quarter or a quantization: refused.
+        for line in [
+            format!("ruling {id} 2026-12-21"),
+            format!("{id} 2026 said so"),
+            format!("{id} quantity is wrong"),
+            format!("{id} GGUF"),
+            cat(&["Q", "3 2026-12-21"]),
+            cat(&["Q", "9 quant"]),
+        ] {
+            assert!(!private_ids(&line).is_empty(), "{line}");
+        }
+        for kept in [
+            "GGUF Q4_K_M weights",
+            "UD-Q4_K_XL",
+            "Qwen3 and QA-086",
+            "Q1234 is too long",
+            // On the keep-list: a quarter, or a quantization.
+            "Q3 2026",
+            "by Q4 2027.",
+            "Q8 GGUF",
+            "Q4 quant",
+            "Q6 quants",
+            "a Q5 quantized model",
+            "Q2 quantisation",
+        ] {
+            assert!(private_ids(kept).is_empty(), "{kept}");
+        }
+    }
+
+    #[test] // plan DF: private ids
+    fn a_review_finding_id_is_flagged_and_a_requirement_id_is_kept() {
+        for id in [
+            cat(&["N", "-95"]),
+            cat(&["K", "-97"]),
+            cat(&["G", "-94"]),
+            cat(&["L", "-93"]),
+            cat(&["M", "-96"]),
+            cat(&["M", "-96a"]),
+            // The other letters, with one or two digits.
+            cat(&["B", "-7"]),
+            cat(&["C", "-9"]),
+            cat(&["D", "-8a"]),
+            cat(&["H", "-6"]),
+            cat(&["I", "-9"]),
+            cat(&["Q", "-7"]),
+            cat(&["R", "-8"]),
+            cat(&["S", "-9"]),
+            cat(&["NF", "-9"]),
+            cat(&["A-", "RL9"]),
+            cat(&["R-", "M9"]),
+            cat(&["A-", "R9L9"]),
+        ] {
+            assert_eq!(private_ids(&format!("review fix {id}: done")), [id]);
+        }
+        let two = private_ids(&cat(&["Final review A ", "M", "-97 and ", "N-", "I9"]));
+        assert_eq!(two, [cat(&["M", "-97"]), cat(&["N-", "I9"])]);
+        // A numbered finding id stays refused, whatever word follows it.
+        let n = cat(&["N", "-98"]);
+        assert_eq!(private_ids(&format!("{n} rows")), [n]);
+        for kept in [
+            "QA-086, ARCH-121, CORE-047, APP-146, AI-213, IMG-004, KI-2",
+            "GT-13 in the backlog",
+            "rulings P3-R31 and P4a-R41",
+            "Fixes: F-abc123",
+            "UTF-16 and x-M1",
+            r#"for bad in ["KI-0", "K-99"] {"#,
+            "H-1B and B-H and X-RAYS1A",
+            "M-6ab",
+            "B-123 has three digits",
+            "a SID S-1-5-21-1-2-3-1001",
+            "a SID (`S-1-<n>-<n>`)",
+            // On the keep-list.
+            "an E-AC3 track",
+            "V-JEPA2 features",
+        ] {
+            assert!(private_ids(kept).is_empty(), "{kept}");
+        }
+    }
+
+    #[test] // plan DF: private ids
+    fn a_probe_row_id_in_prose_is_flagged_and_a_code_value_is_kept() {
+        let (r, n) = (cat(&["R", "097"]), cat(&["N", "098"]));
+        assert_eq!(
+            private_ids(&format!("probe rows {r}/{n}.")),
+            [r.as_str(), &n]
+        );
+        let (p, u) = (cat(&["P", "097"]), cat(&["U", "098"]));
+        assert_eq!(private_ids(&format!("({p}, {u})")), [p.as_str(), &u]);
+        let to = cat(&["R", "099"]);
+        // Ranges, with a hyphen or an en dash; backticks; a possessive; Markdown emphasis;
+        // `?`, `!` and a carriage return after it.
+        assert_eq!(private_ids(&format!("rows {r}-{to}")), [r.as_str(), &to]);
+        assert_eq!(
+            private_ids(&format!("rows {r}\u{2013}{to}")),
+            [r.as_str(), &to]
+        );
+        for line in [
+            format!("row `{r}`"),
+            format!("{r}'s case"),
+            format!("{r}\u{2019}s case"),
+            format!("row **{r}**"),
+            format!("row *{r}*"),
+            format!("row _{r}_"),
+            format!("which, {r}?"),
+            format!("see {r}!"),
+            format!("row {r}\r"),
+        ] {
+            assert_eq!(private_ids(&line), [r.as_str()], "{line}");
+        }
+        for kept in [
+            r#"("100644", "100644", "R100", &["old.rs"])"#,
+            r"<sha> R100\0old\0new",
+            "roadmap N31 and B10",
+            "U+E000 and M365",
+            "R1000 rows",
+            "plan P4c-R100",
+            "x_R097_",
+            // On the keep-list.
+            "EBU R128 loudness",
+            "a rename at R100",
+            "`R100`",
+        ] {
+            assert!(private_ids(kept).is_empty(), "{kept}");
+        }
+    }
+
+    #[test] // plan DF: private ids
+    fn a_message_gets_no_quote_pass_and_an_id_split_across_lines_is_found() {
+        let id = cat(&["M", "-96"]);
+        let quoted = format!("fix \"{id}\"");
+        assert!(private_ids(&quoted).is_empty(), "a file line keeps it");
+        assert_eq!(message_ids(&quoted), [(1, id.clone())]);
+        let label = cat(&["T9", "7-made-up-rule"]);
+        let (head, tail) = label.split_at(4);
+        let wrapped = format!("Say it plainly, as {head}\n{tail} asks.\n");
+        assert_eq!(message_ids(&wrapped), [(1, label)]);
+        assert!(message_ids("a well-\nknown word\n").is_empty());
+    }
+
+    #[test] // plan DF: private ids
+    fn the_range_checks_its_net_diff_names_and_every_commit_message_for_private_ids() {
+        let r = Repo::new();
+        let on_base = cat(&["Q", "92"]);
+        r.write("old.md", format!("ruling {on_base}\n").as_bytes());
+        let base = r.commit("base");
+        let gone = cat(&["K", "-98"]);
+        r.write("gone.md", format!("fix {gone}\n").as_bytes());
+        r.commit("add a line");
+        r.write("gone.md", b"fixed\n");
+        let in_file = cat(&["T9", "8-sample-cut"]);
+        r.write("new.md", format!("one\nper {in_file}\n").as_bytes());
+        let in_name = cat(&["T9", "6-sample-name"]);
+        r.write(&format!("notes-{in_name}.md"), b"clean\n");
+        let in_message = cat(&["M", "-96"]);
+        r.commit(&format!("Say it plainly\n\nreview fix {in_message}\n"));
+        let found = scan(&r.dir, &Mode::Range(format!("{base}..HEAD")), &none()).unwrap();
+        let text = rendered(&found);
+        let ids: Vec<(&str, &What)> = found
+            .iter()
+            .filter(|f| matches!(f.what, What::PrivateId(_)))
+            .map(|f| (f.place.as_str(), &f.what))
+            .collect();
+        let head = r.git(&["rev-parse", "--short=7", "HEAD"]);
+        let place = format!("commit {head} message line 3");
+        let name = format!("notes-{in_name}.md (file name)");
+        assert_eq!(
+            ids,
+            [
+                (place.as_str(), &What::PrivateId(in_message)),
+                (name.as_str(), &What::PrivateId(in_name)),
+                ("new.md:2", &What::PrivateId(in_file)),
+            ],
+            "{text}"
+        );
+        // An id on the base, or one the range added and removed again, is not the range's.
+        assert!(!text.contains(&on_base) && !text.contains(&gone), "{text}");
+        // A single revision gets no private-id check.
+        let all = scan(&r.dir, &Mode::Range("HEAD".into()), &none()).unwrap();
+        assert!(
+            !all.iter().any(|f| matches!(f.what, What::PrivateId(_))),
+            "{}",
+            rendered(&all)
+        );
+    }
+
+    #[test] // plan DF: private ids
+    fn the_range_reads_a_utf16_file_and_one_git_calls_binary() {
+        let r = Repo::new();
+        let base = r.commit("base");
+        let id = cat(&["T9", "7-made-up-rule"]);
+        r.write("wide.md", &utf16le(&format!("per {id}\n"), true));
+        r.write(".gitattributes", b"*.txt -diff\n");
+        r.write("plain.txt", format!("per {id}\n").as_bytes());
+        r.commit("Add");
+        let found = scan(&r.dir, &Mode::Range(format!("{base}..HEAD")), &none()).unwrap();
+        let places: Vec<&str> = found
+            .iter()
+            .filter(|f| f.what == What::PrivateId(id.clone()))
+            .map(|f| f.place.as_str())
+            .collect();
+        assert!(places.contains(&"plain.txt:1"), "{places:?}");
+        assert!(
+            places.iter().any(|p| p.starts_with("wide.md:1 (UTF-16LE")),
+            "{places:?}"
+        );
+    }
+
+    /// The private ids a push's scan finds, as `(place, id)`.
+    fn pushed_ids(r: &Repo, push: &PushScan) -> Vec<(String, String)> {
+        scan_push(&r.dir, push, &none())
+            .unwrap()
+            .into_iter()
+            .filter_map(|f| match f.what {
+                What::PrivateId(id) => Some((f.place, id)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn range(base: &str, head: &str) -> PushScan {
+        range_to("feature", base, head, vec![])
+    }
+
+    fn range_to(branch: &str, base: &str, head: &str, tips: Vec<String>) -> PushScan {
+        PushScan::Range {
+            remote_ref: format!("refs/heads/{branch}"),
+            base: base.into(),
+            head: head.into(),
+            tips,
+        }
+    }
+
+    fn new_branch(head: &str, exclude: Vec<String>) -> PushScan {
+        new_branch_to("feature", head, exclude)
+    }
+
+    fn new_branch_to(branch: &str, head: &str, exclude: Vec<String>) -> PushScan {
+        PushScan::NewBranch {
+            remote_ref: format!("refs/heads/{branch}"),
+            head: head.into(),
+            exclude,
+        }
+    }
+
+    #[test] // plan DF: private ids
+    fn a_push_checks_each_commit_it_publishes_for_private_ids() {
+        let r = Repo::new();
+        // What the remote has already, in a file and in a message, is not looked at again.
+        let (old_file, old_message) = (cat(&["Q", "92"]), cat(&["K", "-98"]));
+        r.write("old.md", format!("ruling {old_file}\n").as_bytes());
+        let remote = r.commit(&format!("Old\n\nfix {old_message}\n"));
+        r.write("new.md", b"one\n");
+        let clean = r.commit("Clean");
+        assert_eq!(pushed_ids(&r, &range(&remote, &clean)), []);
+        // An id on a line the push adds is refused.
+        let in_file = cat(&["T9", "8-sample-cut"]);
+        r.write("new.md", format!("one\nper {in_file}\n").as_bytes());
+        let added = r.commit("Add a line");
+        let line = (
+            format!("new.md:2 (commit {})", short(&added)),
+            in_file.clone(),
+        );
+        assert_eq!(
+            pushed_ids(&r, &range(&remote, &added)),
+            std::slice::from_ref(&line)
+        );
+        // Taken out again within the same push, it is still published by it: refused.
+        r.write("new.md", b"one\n");
+        let in_message = cat(&["M", "-96"]);
+        let head = r.commit(&format!("Say it plainly\n\nreview fix {in_message}\n"));
+        let message = (
+            format!("commit {} message line 3", short(&head)),
+            in_message,
+        );
+        let want = [message.clone(), line.clone()];
+        assert_eq!(pushed_ids(&r, &range(&remote, &head)), want);
+        // A new branch: the same, past what the remote has.
+        assert_eq!(
+            pushed_ids(&r, &new_branch(&head, vec![remote.clone()])),
+            want
+        );
+        // When the remote has nothing, all of it is new, the old ids included.
+        let all = pushed_ids(&r, &new_branch(&head, vec![]));
+        assert!(
+            all.iter().any(|(_, id)| *id == old_file)
+                && all.iter().any(|(_, id)| *id == old_message),
+            "{all:?}"
+        );
+    }
+
+    #[test] // plan DF: private ids
+    fn a_pushed_name_is_checked_for_private_ids() {
+        let r = Repo::new();
+        let base = r.commit("Base");
+        let id = cat(&["T9", "6-sample-name"]);
+        r.write(&format!("notes/{id}.md"), b"clean\n");
+        let named = r.commit("Add notes");
+        let found = pushed_ids(&r, &range(&base, &named));
+        assert_eq!(
+            found,
+            [(
+                format!("notes/{id}.md (file name, commit {})", short(&named)),
+                id.clone()
+            )]
+        );
+        // A rename gives a new name too.
+        r.git(&["mv", &format!("notes/{id}.md"), "notes/plain.md"]);
+        let renamed = r.commit("Rename");
+        assert_eq!(pushed_ids(&r, &range(&named, &renamed)), []);
+        // The pushed branch's name.
+        let found = pushed_ids(&r, &range_to(&id, &named, &renamed, vec![]));
+        assert_eq!(found, [(format!("pushed ref name refs/heads/{id}"), id)]);
+    }
+
+    #[test] // plan DF: private ids
+    fn a_mergetag_header_is_read_as_a_message() {
+        let r = Repo::new();
+        let base = r.commit("Base");
+        r.write("side.md", b"side\n");
+        let side = r.commit("Side");
+        // A merge whose `mergetag` header embeds a tag with an id in its message, as git writes
+        // one for a signed tag merged in.
+        let id = cat(&["M", "-97"]);
+        let tree = r.git(&["rev-parse", &format!("{side}^{{tree}}")]);
+        let who = "Fixture <12345+fixture@users.noreply.github.com> 1797917576 +0000";
+        let raw = format!(
+            "tree {tree}\nparent {base}\nparent {side}\nauthor {who}\ncommitter {who}\n\
+             mergetag object {side}\n type commit\n tag v9\n tagger {who}\n \n Side release\n \n \
+             fix {id}\n\nMerge the side release\n"
+        );
+        let mut child = r
+            .cmd(&["hash-object", "-t", "commit", "-w", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(raw.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let merge = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(is_sha(&merge), "{merge}");
+        let found = pushed_ids(&r, &range(&base, &merge));
+        assert!(
+            found
+                .iter()
+                .any(|(p, i)| *i == id
+                    && p.starts_with(&format!("commit {} mergetag", short(&merge)))),
+            "{found:?}"
+        );
+        let found = scan(&r.dir, &Mode::Range(format!("{base}..{merge}")), &none()).unwrap();
+        assert!(
+            found.iter().any(|f| f.what == What::PrivateId(id.clone())),
+            "{}",
+            rendered(&found)
+        );
+    }
+
+    #[test] // plan DF: private ids
+    fn a_reworded_push_keeps_what_the_remote_had_and_refuses_what_is_new() {
+        let r = Repo::new();
+        let base = r.commit("Base");
+        // On the remote already: a line with an id, added by a commit that the reword replaces,
+        // in a text file and in a UTF-16 file.
+        let old = cat(&["T9", "8-sample-cut"]);
+        r.write("notes.md", format!("per {old}\r\n").as_bytes());
+        r.write("wide.md", &utf16le(&format!("per {old}\n"), true));
+        let tip = r.commit("Add notes");
+        r.git(&["checkout", "-q", "-b", "reworded", &base]);
+        r.write("notes.md", format!("per {old}\r\n").as_bytes());
+        r.write("wide.md", &utf16le(&format!("per {old}\n"), true));
+        let reworded = r.commit("Add the notes");
+        assert_eq!(pushed_ids(&r, &range(&tip, &reworded)), []);
+        // A new line with an id, and an id in a reworded message, are refused.
+        let new = cat(&["T9", "7-made-up-rule"]);
+        r.write("notes.md", format!("per {old}\r\nand {new}\r\n").as_bytes());
+        let in_message = cat(&["C-R", "907"]);
+        let head = r.commit(&format!("More notes\n\nper {in_message}\n"));
+        assert_eq!(
+            pushed_ids(&r, &range(&tip, &head)),
+            [
+                (
+                    format!("commit {} message line 3", short(&head)),
+                    in_message
+                ),
+                (format!("notes.md:2 (commit {})", short(&head)), new),
+            ]
+        );
+    }
+
+    #[test] // plan DF: private ids
+    fn a_push_is_never_refused_for_what_main_already_holds() {
+        let r = Repo::new();
+        r.write("main.md", b"main\n");
+        let fork = r.commit("Main");
+        r.git(&["checkout", "-q", "-b", "feature"]);
+        r.write("mine.md", b"mine\n");
+        let pushed = r.commit("Mine");
+        // Main moves on with an old id in a file (with CRLF line ends), in a UTF-16 file and in
+        // a message, and is fetched.
+        r.git(&["checkout", "-q", &fork]);
+        let (in_file, in_message) = (cat(&["Q", "92"]), cat(&["K", "-98"]));
+        r.write(
+            "main.md",
+            format!("main\r\nruling {in_file}\r\n").as_bytes(),
+        );
+        r.write("wide.md", &utf16le(&format!("ruling {in_file}\n"), true));
+        let main = r.commit(&format!("Main again\n\nfix {in_message}\n"));
+        r.git(&["update-ref", "refs/remotes/origin/main", &main]);
+        let own = cat(&["T9", "8-sample-cut"]);
+        let own_at = |c: &str| (format!("own.md:1 (commit {})", short(c)), own.clone());
+        // Rebased onto the newer main: main's commit is left out, the branch's own id isn't.
+        r.git(&["checkout", "-q", "-b", "rebased", &main]);
+        r.write("mine.md", b"mine\n");
+        let rebased = r.commit("Mine");
+        assert_eq!(pushed_ids(&r, &range(&pushed, &rebased)), []);
+        r.write("own.md", format!("{own}\n").as_bytes());
+        let ahead = r.commit("Own");
+        assert_eq!(pushed_ids(&r, &range(&pushed, &ahead)), [own_at(&ahead)]);
+        // Main merged in: the same, the CRLF and UTF-16 lines included.
+        r.git(&["checkout", "-q", "feature"]);
+        r.git(&["merge", "-q", "--no-ff", "--no-edit", &main]);
+        let merged = r.git(&["rev-parse", "HEAD"]);
+        assert_eq!(pushed_ids(&r, &range(&pushed, &merged)), []);
+        r.write("own.md", format!("{own}\n").as_bytes());
+        let ahead = r.commit("Own");
+        assert_eq!(pushed_ids(&r, &range(&pushed, &ahead)), [own_at(&ahead)]);
+        // A new branch cut from main, when this clone lacks the remote's newest main tip (so no
+        // remote tip is left out): origin/main still is.
+        r.git(&["checkout", "-q", "-b", "fresh", &main]);
+        r.write("fresh.md", b"fresh\n");
+        let fresh = r.commit("Fresh");
+        assert_eq!(pushed_ids(&r, &new_branch(&fresh, vec![])), []);
+        // Without origin/main, main's commits are the push's own and are refused.
+        r.git(&["update-ref", "-d", "refs/remotes/origin/main"]);
+        let found = pushed_ids(&r, &range(&pushed, &merged));
+        assert!(
+            found.iter().any(|(_, id)| *id == in_file)
+                && found.iter().any(|(_, id)| *id == in_message),
+            "{found:?}"
+        );
+    }
+
+    #[test] // plan DF: private ids
+    fn a_branch_that_merged_another_pushed_branch_is_refused_only_for_its_own_lines() {
+        let r = Repo::new();
+        r.write("a.md", b"start\n");
+        let base = r.commit("Base");
+        // Another branch, published already, with an id of its own.
+        r.git(&["checkout", "-q", "-b", "other"]);
+        let theirs = cat(&["T9", "6-sample-name"]);
+        r.write("other.md", format!("per {theirs}\n").as_bytes());
+        let other = r.commit(&format!("Other\n\nper {theirs}\n"));
+        r.git(&["checkout", "-q", "-b", "feature", &base]);
+        r.write("mine.md", b"mine\n");
+        let pushed = r.commit("Mine");
+        r.git(&["merge", "-q", "--no-ff", "--no-edit", "other"]);
+        let merged = r.git(&["rev-parse", "HEAD"]);
+        let tips = vec![other.clone(), pushed.clone()];
+        let push = |head: &str| range_to("feature", &pushed, head, tips.clone());
+        assert_eq!(pushed_ids(&r, &push(&merged)), []);
+        // The other rules still read the merged branch's commits.
+        let all = scan_push(&r.dir, &push(&merged), &deny(&theirs)).unwrap();
+        assert!(
+            all.iter().any(|f| matches!(f.what, What::Denylist(_))),
+            "{}",
+            rendered(&all)
+        );
+        // An id in the merge's own lines is refused.
+        r.git(&["checkout", "-q", "-b", "resolved", &pushed]);
+        r.write("a.md", b"mine\n");
+        r.commit("Change a");
+        r.git(&["checkout", "-q", "-b", "other2", &other]);
+        r.write("a.md", b"theirs\n");
+        let other2 = r.commit("Change a too");
+        r.git(&["checkout", "-q", "resolved"]);
+        let out = r
+            .cmd(&["merge", "-q", "--no-edit", "other2"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "the merge conflicts");
+        let mine = cat(&["T9", "7-made-up-rule"]);
+        r.write("a.md", format!("both, per {mine}\n").as_bytes());
+        let merge = r.commit("Merge other2");
+        let tips = vec![other2, pushed.clone()];
+        let found = pushed_ids(&r, &range_to("feature", &pushed, &merge, tips));
+        assert_eq!(
+            found,
+            [(format!("a.md:1 (commit {})", short(&merge)), mine)]
+        );
+    }
+
+    #[test] // plan DF: private ids
+    fn a_pushed_tags_message_is_checked_for_private_ids() {
+        let r = Repo::new();
+        let base = r.commit("Base");
+        r.commit("Next");
+        let id = cat(&["M", "-96"]);
+        r.git(&["tag", "-a", "v1", "-m", &format!("Release\n\nfix {id}")]);
+        let tag = r.git(&["rev-parse", "v1"]);
+        let push = PushScan::Range {
+            remote_ref: "refs/tags/v1".into(),
+            base,
+            head: tag.clone(),
+            tips: vec![],
+        };
+        let found = pushed_ids(&r, &push);
+        assert!(
+            found.contains(&(format!("tag {} message line 3", short(&tag)), id)),
+            "{found:?}"
+        );
+    }
+
+    // ---- the workflows in use: a clean push passes, with the names in use ------------------
+
+    #[test] // plan DF: private ids
+    fn a_clean_new_branch_passes() {
+        let r = Repo::new();
+        let main = r.commit("Main");
+        r.git(&["update-ref", "refs/remotes/origin/main", &main]);
+        r.git(&["checkout", "-q", "-b", "docs-comfyui-coverage"]);
+        r.write("docs/research-comfyui-coverage.md", b"# Coverage\n");
+        let head = r.commit("Add the coverage research");
+        let push = new_branch_to("docs-comfyui-coverage", &head, vec![main.clone()]);
+        assert!(scan_push(&r.dir, &push, &none()).unwrap().is_empty());
+        // Plan 6c's names, in a file's name and lines, a message and the branch's name.
+        r.write(
+            "docs/superpowers/plans/2026-12-19-plan-6c-backups.md",
+            b"Branches plan-6c and plan-6c-v2.\n",
+        );
+        let head = r.commit("Plan the backups on plan-6c-v2\n\nAfter plan-6c merges.\n");
+        let push = new_branch_to("plan-6c-v2", &head, vec![main]);
+        assert!(scan_push(&r.dir, &push, &none()).unwrap().is_empty());
+    }
+
+    #[test] // plan DF: private ids
+    fn a_clean_rebased_branch_passes() {
+        let r = Repo::new();
+        let fork = r.commit("Main");
+        r.git(&["checkout", "-q", "-b", "plan-6c"]);
+        r.write("a.md", b"a\n");
+        let pushed = r.commit("Plan work");
+        r.git(&["checkout", "-q", &fork]);
+        r.write("main.md", b"main\n");
+        let main = r.commit("Main again");
+        r.git(&["update-ref", "refs/remotes/origin/main", &main]);
+        r.git(&["checkout", "-q", "-b", "plan-6c-v2", &main]);
+        r.write("a.md", b"a\n");
+        let rebased = r.commit("Plan work");
+        let push = range_to(
+            "plan-6c",
+            &pushed,
+            &rebased,
+            vec![pushed.clone(), main.clone()],
+        );
+        assert!(scan_push(&r.dir, &push, &none()).unwrap().is_empty());
+        let push = new_branch_to("plan-6c-v2", &rebased, vec![pushed, main]);
+        assert!(scan_push(&r.dir, &push, &none()).unwrap().is_empty());
+    }
+
+    #[test] // plan DF: private ids
+    fn a_clean_branch_that_merged_main_passes() {
+        let r = Repo::new();
+        let fork = r.commit("Main");
+        r.git(&["checkout", "-q", "-b", "plan-6c-v2"]);
+        r.write("a.md", b"a\n");
+        let pushed = r.commit("Plan work");
+        r.git(&["checkout", "-q", &fork]);
+        r.write("main.md", b"main\r\n");
+        let main = r.commit("Main again");
+        r.git(&["update-ref", "refs/remotes/origin/main", &main]);
+        r.git(&["checkout", "-q", "plan-6c-v2"]);
+        r.git(&["merge", "-q", "--no-ff", "--no-edit", &main]);
+        let merged = r.git(&["rev-parse", "HEAD"]);
+        let push = range_to("plan-6c-v2", &pushed, &merged, vec![pushed.clone(), main]);
+        assert!(scan_push(&r.dir, &push, &none()).unwrap().is_empty());
+    }
+
+    #[test] // plan DF: private ids
+    fn a_clean_branch_that_merged_another_pushed_branch_passes() {
+        let r = Repo::new();
+        let base = r.commit("Main");
+        r.git(&["checkout", "-q", "-b", "plan-df"]);
+        r.write("df.md", b"df\n");
+        let df = r.commit("Diagnostics work");
+        r.git(&["checkout", "-q", "-b", "plan-6c", &base]);
+        r.write("6c.md", b"6c\n");
+        let pushed = r.commit("Panel work");
+        r.git(&["merge", "-q", "--no-ff", "--no-edit", "plan-df"]);
+        let merged = r.git(&["rev-parse", "HEAD"]);
+        let push = range_to("plan-6c", &pushed, &merged, vec![df, pushed.clone(), base]);
+        assert!(scan_push(&r.dir, &push, &none()).unwrap().is_empty());
+    }
+
+    #[test] // plan DF: private ids
+    fn a_clean_reworded_force_push_passes() {
+        let r = Repo::new();
+        let main = r.commit("Main");
+        r.git(&["update-ref", "refs/remotes/origin/main", &main]);
+        r.git(&["checkout", "-q", "-b", "plan-df"]);
+        // The remote's history holds an old id in a file line and in a message.
+        let old = cat(&["T9", "8-sample-cut"]);
+        r.write("notes.md", format!("per {old}\n").as_bytes());
+        r.write("docs/research-comfyui-coverage.md", b"# Coverage\n");
+        let old_tip = r.commit(&format!("Notes\n\nper {old}\n"));
+        // Reworded: the same tree, a message in plain words.
+        r.git(&["checkout", "-q", "-b", "reworded", &main]);
+        r.write("notes.md", format!("per {old}\n").as_bytes());
+        r.write("docs/research-comfyui-coverage.md", b"# Coverage\n");
+        let head = r.commit("Notes\n\nper the store's cut rule\n");
+        let push = range_to("plan-df", &old_tip, &head, vec![old_tip.clone(), main]);
+        assert!(scan_push(&r.dir, &push, &none()).unwrap().is_empty());
+    }
+
+    // ---- git settings that would hide text ----------------------------------------------------
+
+    #[test] // spec: QA-086
+    fn an_inter_hunk_context_setting_hides_no_added_line() {
+        let r = Repo::new();
+        let lines: Vec<String> = (1..=10).map(|n| format!("line {n}")).collect();
+        r.write("a.txt", format!("{}\n", lines.join("\n")).as_bytes());
+        let base = r.commit("Base");
+        let mut changed = lines.clone();
+        changed[1] = "changed".into();
+        changed[4] = format!(r"C:\{}\jdoe\AppData", u());
+        r.write("a.txt", format!("{}\n", changed.join("\n")).as_bytes());
+        let head = r.commit("Change");
+        r.git(&["config", "diff.interHunkContext", "5"]);
+        let found = scan_push(&r.dir, &range(&base, &head), &none()).unwrap();
+        assert!(
+            found.iter().any(|f| matches!(f.what, What::ProfilePath(_))),
+            "{}",
+            rendered(&found)
+        );
+        let found = scan(&r.dir, &Mode::Range(format!("{base}..{head}")), &none()).unwrap();
+        assert!(
+            found.iter().any(|f| matches!(f.what, What::ProfilePath(_))),
+            "{}",
+            rendered(&found)
+        );
+    }
+
+    #[test] // spec: QA-086
+    fn a_replacement_ref_hides_no_commit() {
+        let r = Repo::new();
+        let base = r.commit("Base");
+        r.write("a.txt", format!(r"C:\{}\jdoe\AppData", u()).as_bytes());
+        let real = r.commit("Real");
+        r.git(&["checkout", "-q", &base]);
+        r.write("a.txt", b"clean\n");
+        let shown = r.commit("Shown");
+        r.git(&["replace", &real, &shown]);
+        let found = scan_push(&r.dir, &range(&base, &real), &none()).unwrap();
+        assert!(
+            found.iter().any(|f| matches!(f.what, What::ProfilePath(_))),
+            "{}",
+            rendered(&found)
+        );
+    }
+
+    /// The spec and every plan doc hold no public id that the check takes for a private one.
+    /// The only hits are main's old ids from earlier plans, counted per file (never written
+    /// here); the later cleanup task removes them and empties this list.
+    #[test] // plan DF: private ids
+    fn the_spec_and_plan_docs_hold_no_public_id_the_check_flags() {
+        let old: &[(&str, usize)] = &[
+            ("2026-10-12-lilith-design.md", 5),
+            ("2026-10-12-roadmap.md", 3),
+            ("2026-10-16-plan-2b-core-platform-i-b.md", 6),
+            ("2026-10-18-plan-3-core-platform-ii.md", 2),
+            ("2026-10-21-plan-4a-shell-and-plumbing.md", 9),
+            ("2026-11-04-plan-4b-core.md", 4),
+            ("2026-12-04-plan-4c-panels.md", 1),
+        ];
+        let root = workspace_root();
+        let mut docs = 0;
+        let mut found = Vec::new();
+        for dir in ["docs/superpowers/specs", "docs/superpowers/plans"] {
+            for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_none_or(|e| e != "md") {
+                    continue;
+                }
+                docs += 1;
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let kept = old
+                    .iter()
+                    .find(|(file, _)| *file == name)
+                    .map_or(0, |(_, n)| *n);
+                let text = std::fs::read_to_string(&path).unwrap();
+                let mut ids: Vec<String> = Vec::new();
+                for line in text.lines() {
+                    for id in private_ids(line) {
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                }
+                if ids.len() != kept {
+                    found.push(format!(
+                        "{}: {} ids, {kept} expected",
+                        path.display(),
+                        ids.len()
+                    ));
+                }
+            }
+        }
+        assert!(docs > 10, "only {docs} docs read");
         assert!(found.is_empty(), "{found:#?}");
     }
 }
