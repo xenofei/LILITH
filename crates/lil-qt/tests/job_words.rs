@@ -29,7 +29,12 @@ const DIAGNOSTICS_SOURCES: &[&str] = &[
 
 /// The `JobSpec` kinds the scan can't read because they are passed through from a variable,
 /// by file and expression, each with its reason. Any other kind it can't read fails the test.
-const PASSED_THROUGH: &[(&str, &str, &str)] = &[];
+const PASSED_THROUGH: &[(&str, &str, &str)] = &[(
+    "jobs/record.rs",
+    "kind",
+    "`JobRow::spec(kind)` rebuilds a stored job's spec under the kind its registered handler \
+     names (the runner passes the handler's `kind()`), and every handler's `fn kind` is scanned",
+)];
 
 /// Every `.rs` file under `dir`, with its path relative to `crates/lil-core/src` (`/`
 /// separated) and its text without its inline test module. A `tests.rs` file is a test module
@@ -179,11 +184,16 @@ fn job_kinds(files: &[(String, String)]) -> Scan {
                     .next_back()
                     .is_none_or(|c| !c.is_alphanumeric() && c != '_')
             });
-            let Some((k, _)) = field else {
-                continue; // no kind named here (a return type, or the shorthand `kind,`)
+            // Or the shorthand `kind,`: the kind passed through from a variable named `kind`.
+            let shorthand = body.lines().any(|l| matches!(l.trim(), "kind," | "kind"));
+            let expr = match field {
+                Some((k, _)) => {
+                    let after = &body[k + 5..];
+                    after[..after.find([',', '\n']).unwrap_or(after.len())].trim()
+                }
+                None if shorthand => "kind",
+                None => continue, // no kind named here (a return type, or a pattern)
             };
-            let after = &body[k + 5..];
-            let expr = after[..after.find([',', '\n']).unwrap_or(after.len())].trim();
             match kind_of(files, entry, expr) {
                 Some(kind) => add(&mut scan, kind, file),
                 None if PASSED_THROUGH
