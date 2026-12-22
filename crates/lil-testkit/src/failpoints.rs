@@ -56,6 +56,10 @@ pub const NAMES: &[&str] = &[
     // its end change.
     "backup.run_claimed",
     "backup.run_ended",
+    // A run's job that never ran, between its release and its end change; and a hold at a
+    // fail point that ran out instead of being released.
+    "backup.run_never_ran",
+    "failpoints.hold_ran_out",
     "backup.before_unseen_undo",
     "backup.before_unseen_clear",
     // A sheet's acknowledgement counts as late: refused, and the add undone.
@@ -153,7 +157,7 @@ mod tests {
             "store.between_renames=abort,watch.start=unsupported,store.write_temp=disk_full"
         );
         // Every name and action of the closed lists is accepted.
-        assert_eq!((NAMES.len(), ACTIONS.len()), (62, 5));
+        assert_eq!((NAMES.len(), ACTIONS.len()), (64, 5));
         for name in NAMES {
             for action in ACTIONS {
                 assert_eq!(spec(&[(name, action)]), format!("{name}={action}"));

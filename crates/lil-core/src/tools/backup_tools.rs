@@ -202,8 +202,8 @@ fn new_token() -> u64 {
 /// tells calls apart.
 type CallKey = (String, String);
 
-/// The longest the fail points `backup.run_submitted`, `backup.run_claimed` and
-/// `backup.run_ended` hold a `backup.run` call or its job.
+/// The longest a test's fail point holds the core ([`Backups::held_at`]): a safety net, never
+/// a test's way to go on ([`FailPoints::hold_ran_out`]).
 const SUBMITTED_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// An add that made the password, from its body until it stands or is undone: in its call's
@@ -1269,14 +1269,18 @@ impl Backups {
     }
 
     /// Waits while the fail point `name` errs, for at most [`SUBMITTED_HOLD`], then goes on: a
-    /// test holds a run there (an armed action that always errs never stalls it).
+    /// test holds the core there (an armed action that always errs never stalls it). A hold
+    /// that runs out says so ([`FailPoints::hold_ran_out`]).
     async fn held_at(&self, name: &str) {
-        let _ = tokio::time::timeout(SUBMITTED_HOLD, async {
+        let released = tokio::time::timeout(SUBMITTED_HOLD, async {
             while self.fp.hit(name).is_err() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await;
+        if released.is_err() {
+            self.fp.hold_ran_out(name);
+        }
     }
 
     /// Queues a `backup_changed` for the task that sends them, in the order queued, with
@@ -1793,15 +1797,8 @@ impl Backups {
         };
         match ctx.jobs.submit(&ctx.job_caller(), spec).await {
             Ok(job) => {
-                // A test may hold the call here, after its job started: it waits while the
-                // fail point errs, for at most `SUBMITTED_HOLD`, then goes on (an armed action
-                // that always errs never stalls the call).
-                let _ = tokio::time::timeout(SUBMITTED_HOLD, async {
-                    while self.fp.hit("backup.run_submitted").is_err() {
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    }
-                })
-                .await;
+                // A test may hold the call here, after its job started.
+                self.held_at("backup.run_submitted").await;
                 self.announce(token, &job.job_id);
                 let summary = format!("backup job {} is {}", job.job_id, job.status.wire());
                 Ok((RunSubmitted { job }, summary))
@@ -2327,15 +2324,9 @@ impl Backups {
             let closed = delivery.closed();
             tokio::spawn(async move {
                 // A test may hold the add here, its answer stored and not yet known to have
-                // reached the app: it waits while the fail point errs, a minute at most. Till
-                // the add stands or is undone, a retry with its key is refused
-                // ([`Backups::refuse_replay`]).
-                let _ = tokio::time::timeout(SUBMITTED_HOLD, async {
-                    while backups.fp.hit("backup.before_delivery_wait").is_err() {
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    }
-                })
-                .await;
+                // reached the app. Till the add stands or is undone, a retry with its key is
+                // refused ([`Backups::refuse_replay`]).
+                backups.held_at("backup.before_delivery_wait").await;
                 // In the pipe, the answer still has to be on screen: the app that asked says so
                 // with `backup/sheet_shown` ([`Backups::sheet_shown`]), within the wait, before
                 // its connection ends.
@@ -2355,13 +2346,8 @@ impl Backups {
                     // Acknowledged: whatever stops this task now, the add stands.
                     unsaved.stand();
                     // A test may hold the add here, its sheet acknowledged and its entry still
-                    // there: it waits while the fail point errs, a minute at most.
-                    let _ = tokio::time::timeout(SUBMITTED_HOLD, async {
-                        while backups.fp.hit("backup.before_unseen_clear").is_err() {
-                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                        }
-                    })
-                    .await;
+                    // there.
+                    backups.held_at("backup.before_unseen_clear").await;
                     backups.list_standing(&id).await;
                     unsaved.disarm();
                     return;
@@ -2458,13 +2444,8 @@ impl Backups {
             Unknown,
         }
         // A test may hold the acknowledgement here, before it is weighed against the end of the
-        // add's wait: it waits while the fail point errs, a minute at most.
-        let _ = tokio::time::timeout(SUBMITTED_HOLD, async {
-            while self.fp.hit("backup.before_sheet_decision").is_err() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await;
+        // add's wait.
+        self.held_at("backup.before_sheet_decision").await;
         let late = self.fp.hit("backup.sheet_late").is_err();
         let heard = {
             let adds = self
@@ -2961,14 +2942,8 @@ impl Backups {
         if marks.is_empty() {
             return;
         }
-        // A test may hold the pass here, before it starts: it waits while the fail point errs,
-        // a minute at most.
-        let _ = tokio::time::timeout(SUBMITTED_HOLD, async {
-            while self.fp.hit("backup.before_unseen_pass").is_err() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await;
+        // A test may hold the pass here, before it starts.
+        self.held_at("backup.before_unseen_pass").await;
         let _changing = self.changing.lock().await;
         let volumes = self.volumes().await;
         for mark in marks {
@@ -5179,7 +5154,8 @@ impl JobHandler for RunJob {
 
 impl JobCompletion for RunJob {
     /// A `backup.run` job that ended without running (cancelled while it waited) lets its
-    /// slot, and the lock, go.
+    /// slot, and the lock, go. Its end change is queued with no run out, as `run_job`'s is
+    /// ([`Backups::ended`]): a run that reserves the slot meanwhile is never its state.
     fn completed<'a>(
         &'a self,
         job: &'a JobCtx,
@@ -5194,8 +5170,11 @@ impl JobCompletion for RunJob {
                 return;
             };
             if self.0.release(args.token) {
+                // A test may hold the completion here, after the release and before its end
+                // change is queued.
+                self.0.held_at("backup.run_never_ran").await;
                 self.0
-                    .changed(only(&args.destinations), None, Some(job.id.as_str()))
+                    .ended(only(&args.destinations), Some(job.id.as_str()))
                     .await;
             }
         })
