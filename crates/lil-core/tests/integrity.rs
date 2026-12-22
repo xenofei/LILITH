@@ -69,6 +69,8 @@ struct Fx {
     passes: Arc<AtomicUsize>,
     /// The idle looks that found nothing holding the pass off (`integrity.idle_look`).
     looks: Arc<AtomicUsize>,
+    /// Every look of the idle pass, whatever holds it off (`integrity.look`).
+    all_looks: Arc<AtomicUsize>,
     /// The cycles whose end a step saved (`integrity.cycle_done`).
     cycles: Arc<AtomicUsize>,
     /// Set when a hold ran out (`failpoints.hold_ran_out`) instead of being released.
@@ -116,9 +118,14 @@ impl Fx {
                 }),
             );
         }
-        let (looks, cycles) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (looks, all_looks, cycles) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
         for (name, count) in [
             ("integrity.idle_look", looks.clone()),
+            ("integrity.look", all_looks.clone()),
             ("integrity.cycle_done", cycles.clone()),
         ] {
             fp.on(
@@ -159,6 +166,7 @@ impl Fx {
             held,
             passes,
             looks,
+            all_looks,
             cycles,
             hold_ran_out,
             ws,
@@ -196,6 +204,17 @@ impl Fx {
         drop(guard);
         wait_until("a look sees the lock free", || {
             self.looks.load(Ordering::SeqCst) > looked
+        });
+    }
+
+    /// Waits until two more looks of the idle pass are done (QA-031: a barrier, not a sleep).
+    /// The looks run one after another, each with its step if it runs one: the second started
+    /// after this was called, so it saw the clock and the activity as they are now, and whatever
+    /// step it ran is done.
+    fn two_looks(&self) {
+        let seen = self.all_looks.load(Ordering::SeqCst);
+        wait_until("two more looks of the idle pass", || {
+            self.all_looks.load(Ordering::SeqCst) >= seen + 3
         });
     }
 
@@ -411,7 +430,7 @@ fn an_idle_step_yields_to_a_call() {
     fx.hold.store(true, Ordering::SeqCst);
     // Not yet: 5 minutes less a second.
     fx.clock.advance(IDLE_AFTER - Duration::from_secs(1));
-    std::thread::sleep(Duration::from_millis(200));
+    fx.two_looks();
     assert!(!fx.held.load(Ordering::SeqCst), "a step ran too early");
     fx.clock.advance(Duration::from_secs(1));
     wait_until("an idle step is held mid-hash", || {
@@ -435,7 +454,7 @@ fn an_idle_step_yields_to_a_call() {
     assert!(status["last_full"].is_string(), "{status}");
     // Ended, no cycle is due for 30 days: idle time runs no step.
     fx.clock.advance(IDLE_AFTER * 2);
-    std::thread::sleep(Duration::from_millis(200));
+    fx.two_looks();
     assert_eq!(fx.passes(), SEALED);
 }
 
@@ -448,8 +467,8 @@ fn nothing_runs_during_a_backup() {
     let mut pipe = fx.cli();
     let guard = fx.shared.lock.try_take().expect("the lock is free");
     fx.clock.advance(IDLE_AFTER * 3);
-    // The one window in which nothing may happen: 40 of the core's looks.
-    std::thread::sleep(Duration::from_millis(400));
+    // The one window in which nothing may happen: whole looks of the core, the idle time past.
+    fx.two_looks();
     assert_eq!(fx.passes(), 0, "a step ran during a backup");
     // The job gives way at once: a backup that holds the lock waits for the cpu lane.
     let id = run(&mut pipe, json!({}), "ir-1");
@@ -614,7 +633,7 @@ fn a_second_run_waits_for_the_first_and_says_so() {
     }
     // A running job holds the idle steps off, however long the core is idle.
     fx.clock.advance(IDLE_AFTER * 3);
-    std::thread::sleep(Duration::from_millis(300));
+    fx.two_looks();
     assert_eq!(fx.passes(), 0, "an idle step ran beside a job");
     fx.hold.store(false, Ordering::SeqCst);
     assert_eq!(wait_job(&mut pipe, &first)["status"], "succeeded");

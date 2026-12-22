@@ -155,6 +155,10 @@ pub type WhilePaused = Box<dyn FnOnce() -> PausedFuture + Send>;
 #[doc(hidden)]
 pub type PausedFuture = BoxFuture<'static, ()>;
 
+/// Run each time the stage finds a log's append lock held, before it waits: a test's hook.
+#[doc(hidden)]
+pub type LogLocked = Arc<dyn Fn() + Send + Sync>;
+
 /// What [`make`] stages.
 pub struct StageCtx {
     pub env: Env,
@@ -173,6 +177,9 @@ pub struct StageCtx {
     /// A test's hook; `None` outside the tests.
     #[doc(hidden)]
     pub while_paused: Option<WhilePaused>,
+    /// A test's hook; `None` outside the tests.
+    #[doc(hidden)]
+    pub log_locked: Option<LogLocked>,
 }
 
 impl std::fmt::Debug for StageCtx {
@@ -318,6 +325,7 @@ pub async fn make(ctx: StageCtx) -> Result<Staged, StageError> {
         clock,
         drain_within,
         while_paused,
+        log_locked,
     } = ctx;
     let stage = folder(&env);
     let roots = Tokens {
@@ -348,7 +356,7 @@ pub async fn make(ctx: StageCtx) -> Result<Staged, StageError> {
         &suite_db,
         &workspace_db,
         drain_within,
-        while_paused,
+        (while_paused, log_locked),
     )
     .await;
     if result.is_err() {
@@ -365,7 +373,8 @@ pub async fn make(ctx: StageCtx) -> Result<Staged, StageError> {
     })
 }
 
-/// The pause and everything in it.
+/// The pause and everything in it. `hooks`: a test's ([`StageCtx::while_paused`],
+/// [`StageCtx::log_locked`]).
 async fn staged(
     stage: &Path,
     roots: &Tokens,
@@ -373,8 +382,9 @@ async fn staged(
     suite_db: &StateDb,
     workspace_db: &StateDb,
     drain_within: Duration,
-    while_paused: Option<WhilePaused>,
+    hooks: (Option<WhilePaused>, Option<LogLocked>),
 ) -> Result<(StageMap, u64), StageError> {
+    let (while_paused, log_locked) = hooks;
     let gate = write_gate::gate();
     let started = Instant::now();
     let Ok(paused) = gate.pause(drain_within).await else {
@@ -426,7 +436,12 @@ async fn staged(
                 // A log is copied under its append lock, so no other process's half-written
                 // line is in the copy.
                 if ends_with_ci(&copy.staged, ".jsonl") {
-                    fsops::copy_new_locked(&copy.from, &to)?;
+                    let on_held = || {
+                        if let Some(hook) = &log_locked {
+                            hook();
+                        }
+                    };
+                    fsops::copy_new_locked(&copy.from, &to, &on_held)?;
                 } else {
                     fsops::copy_new(&copy.from, &to)?;
                 }

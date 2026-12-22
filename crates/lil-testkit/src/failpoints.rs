@@ -76,6 +76,9 @@ pub const NAMES: &[&str] = &[
     "backup.before_gone_check",
     // A retry of the new drives a start left, with the destinations' lock held, before it decides.
     "backup.before_left_retry",
+    // Each look of that retry; a remove before it waits for the destinations' lock.
+    "backup.left_look",
+    "backup.before_remove_lock",
     // The hub's open of a workspace, once the keys pending there of undone adds are released.
     "workspace.pending_keys_released",
     "backup.unseen_clear",
@@ -94,6 +97,8 @@ pub const NAMES: &[&str] = &[
     "integrity.mid_check",
     // Plan 6c: an idle look that found nothing holding the pass off; a cycle's end saved.
     "integrity.idle_look",
+    // Every look of the idle pass, whatever holds it off.
+    "integrity.look",
     "integrity.cycle_done",
     // Plan 4b, Task 9: after `collection.delete` put the entry in the trash, before the YAML edit.
     "collections.after_payload",
@@ -157,7 +162,7 @@ mod tests {
             "store.between_renames=abort,watch.start=unsupported,store.write_temp=disk_full"
         );
         // Every name and action of the closed lists is accepted.
-        assert_eq!((NAMES.len(), ACTIONS.len()), (64, 5));
+        assert_eq!((NAMES.len(), ACTIONS.len()), (67, 5));
         for name in NAMES {
             for action in ACTIONS {
                 assert_eq!(spec(&[(name, action)]), format!("{name}={action}"));

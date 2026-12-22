@@ -794,6 +794,7 @@ async fn attempt(
             let hook: stage::WhilePaused = Box::new(move || (h.0)(on_progress));
             hook
         }),
+        log_locked: None,
     })
     .await
     {

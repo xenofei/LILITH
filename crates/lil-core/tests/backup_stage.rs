@@ -29,12 +29,21 @@ use serde_json::{Map, Value, json};
 
 /// A failure deadline only, never a measurement (QA-031).
 const DEADLINE: Duration = Duration::from_secs(30);
-/// Long enough for a writer that isn't held to finish.
-const A_WHILE: Duration = Duration::from_millis(300);
 
 fn serial() -> MutexGuard<'static, ()> {
     static ONE: Mutex<()> = Mutex::new(());
     ONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Waits, polling, until `f` holds: a barrier, with [`DEADLINE`] only as the failure bound.
+async fn until(what: &str, f: impl Fn() -> bool) {
+    tokio::time::timeout(DEADLINE, async {
+        while !f() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -187,6 +196,7 @@ impl Fixture {
             clock: Arc::new(SystemClock::new()),
             drain_within: DRAIN_WITHIN,
             while_paused: None,
+            log_locked: None,
         }
     }
 
@@ -345,7 +355,8 @@ fn every_ops_071_item_that_has_a_folder_yet_is_in_the_map_and_nothing_of_ops_072
 
 /// Writers that start while the writes are paused (a store append and both databases') wait,
 /// and finish after: the staged databases pass `quick_check` and agree, with the row written
-/// before the pause in both and the one written during it in neither.
+/// before the pause in both and the one written during it in neither. Seen waiting, not
+/// timed: the append waits on the gate, and each database's write in its parked actor's queue.
 #[test] // spec: OPS-074, ARCH-084
 fn writers_that_start_during_the_pause_wait_and_the_copies_agree() {
     let _one = serial();
@@ -364,6 +375,7 @@ fn writers_that_start_during_the_pause_wait_and_the_copies_agree() {
             move || {
                 Box::pin(async move {
                     let mut started = Vec::new();
+                    let dbs = [suite.clone(), ws.clone()];
                     for db in [suite, ws] {
                         let finished = finished.clone();
                         started.push(tokio::spawn(async move {
@@ -376,7 +388,10 @@ fn writers_that_start_during_the_pause_wait_and_the_copies_agree() {
                         append_loose_usage(&env, usage_record(2)).await.unwrap();
                         done.store(true, Ordering::SeqCst);
                     }));
-                    tokio::time::sleep(A_WHILE).await;
+                    until("each writer waits", || {
+                        write_gate::gate().waiting() == 1 && dbs.iter().all(|db| db.queued() == 1)
+                    })
+                    .await;
                     assert!(
                         !finished.load(Ordering::SeqCst),
                         "a writer ran during the pause"
@@ -429,10 +444,11 @@ fn a_running_write_finishes_before_the_copy() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let staging = tokio::spawn(stage::make(f.ctx()));
-        while !write_gate::gate().is_paused() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        tokio::time::sleep(A_WHILE).await;
+        // The pause waits on the gate for the write out to end.
+        until("the stage's pause waits for the write", || {
+            write_gate::gate().is_paused() && write_gate::gate().waiting() == 1
+        })
+        .await;
         assert!(
             !staging.is_finished(),
             "the stage didn't wait for the write"
@@ -571,24 +587,35 @@ fn a_database_copy_that_fails_names_no_path() {
 }
 
 /// Another process appending to a log holds its append lock: the stage copies the log only
-/// once the line is whole.
+/// once the line is whole. The line is finished once the stage has found the lock held.
 #[test] // spec: OPS-074, ARCH-081
 fn a_log_is_copied_under_its_append_lock() {
     let _one = serial();
     let f = Fixture::new();
     let log = f.ws_local.join("picks.jsonl");
     let (held, wait_held) = std::sync::mpsc::channel();
+    let (found, wait_found) = std::sync::mpsc::channel::<()>();
     let appender = std::thread::spawn(move || {
         let file = open_log(&log);
         let lock = hold_append_lock(&file);
         (&file).write_all(b"{\"half\":").unwrap();
         held.send(()).unwrap();
-        std::thread::sleep(A_WHILE);
+        // A stage that never looks at the lock copies the half line meanwhile, and the copy
+        // fails the check below.
+        let _ = wait_found.recv_timeout(DEADLINE);
         (&file).write_all(b"1}\n").unwrap();
         drop(lock);
     });
     wait_held.recv().unwrap();
-    let staged = runtime().block_on(stage::make(f.ctx())).unwrap();
+    let mut ctx = f.ctx();
+    let found = Mutex::new(found);
+    ctx.log_locked = Some(Arc::new(move || {
+        let _ = found
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .send(());
+    }));
+    let staged = runtime().block_on(stage::make(ctx)).unwrap();
     appender.join().unwrap();
     let copy = std::fs::read_to_string(staged.folder.join("workspace-local/picks.jsonl")).unwrap();
     assert!(copy.ends_with("{\"half\":1}\n"), "{copy}");
@@ -678,7 +705,10 @@ fn a_read_that_resolves_a_stopped_swap_waits_for_the_pause() {
             let (store, rel) = (store(FailPoints::none()), rel.clone());
             async move { store.read(&rel).await }
         });
-        tokio::time::sleep(A_WHILE).await;
+        until("the read's write waits on the gate", || {
+            write_gate::gate().waiting() == 1
+        })
+        .await;
         assert!(
             !reader.is_finished(),
             "the swap was resolved during the pause"

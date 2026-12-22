@@ -1401,9 +1401,9 @@ mod tests {
     }
 
     /// Two fills of one restored workspace at once (a `workspace.create` and a
-    /// `workspace.set_default`) take turns: the first fills the folder, held a while before its
-    /// rename; the second then finds the folder and leaves it, instead of deleting the first's
-    /// temporary folder under it.
+    /// `workspace.set_default`) take turns: the first fills the folder, held before its rename
+    /// till the second waits its turn; the second then finds the folder and leaves it, instead
+    /// of deleting the first's temporary folder under it.
     #[test] // spec: OPS-087, CORE-110
     fn two_fills_of_one_workspace_take_turns() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1433,16 +1433,27 @@ mod tests {
         )
         .unwrap();
         let local = root.path().join("local").join("workspaces").join("raced");
-        // The first to reach the rename waits there, so the other call comes in meanwhile.
+        // The first to reach the rename waits there till the other call comes in: it holds
+        // the folder's lock too (the locks' own, the first call's, the other's and this
+        // look's), or, with no turns taken, reaches the rename itself.
         let entered = Arc::new(AtomicUsize::new(0));
         let fp = crate::store::FailPoints::none();
         {
-            let entered = entered.clone();
+            let (entered, local) = (entered.clone(), local.clone());
             fp.on(
                 "restore.before_fill_rename",
                 Box::new(move || {
                     if entered.fetch_add(1, Ordering::SeqCst) == 0 {
-                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                        while Arc::strong_count(&fill_lock(&local)) < 4
+                            && entered.load(Ordering::SeqCst) < 2
+                        {
+                            assert!(
+                                std::time::Instant::now() < until,
+                                "the other call never came"
+                            );
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
                     }
                     Ok(())
                 }),

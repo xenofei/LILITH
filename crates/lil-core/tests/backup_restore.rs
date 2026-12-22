@@ -1570,6 +1570,50 @@ fn a_restore_queued_at_a_restart_ends_interrupted() {
     assert!(!to.exists());
 }
 
+/// A restore's job checks its folder again as the call did: a folder that became part of a
+/// workspace while the job was queued is refused with the call's words, and restic restores
+/// nothing.
+#[test] // spec: OPS-075
+fn a_folder_that_became_a_workspaces_while_queued_is_refused_by_the_job() {
+    let fx = Fx::stand_in();
+    let file = format!("{}/notes.md", in_backup(&fx.ws));
+    fx.script(&backup_rows(&fx, &map_of(&fx, json!([])), &[file]));
+    let mut caps = lil_testkit::TEST_APP_CAPABILITIES.to_vec();
+    caps.push("queue.v1");
+    caps.push(lil_protocol::backup::BACKUPS_CAPABILITY);
+    let mut app = TestApp::start_with_capabilities(
+        &fx.env,
+        Some(&fx.ws),
+        &["backups", "jobs", "confirmations"],
+        &caps,
+    );
+    let dst = add_drive(&mut app);
+    let paused = app.call("app/queue.pause", json!({"lane": "cpu"}));
+    assert_eq!(paused["result"]["status"], "ok", "{paused}");
+    let mut cli = fx.cli_in(&fx.ws);
+    let later = fx.env.root().join("later-workspace");
+    let to = later.join("restored");
+    let job = start_restore(
+        &mut cli,
+        &dst,
+        json!({"kind": "file", "path": "notes.md"}),
+        &to,
+    );
+    let queued = cli.tool_ok("job.wait", json!({"job_id": job, "timeout_s": 1}), None);
+    assert_eq!(queued["job"]["status"], "queued", "{queued}");
+    // Meanwhile the folder above it becomes a workspace.
+    write_file(&later.join("lilith.yaml"), b"id: later\n");
+    fx.env.register_workspace(&later, false);
+    let resumed = app.call("app/queue.resume", json!({"lane": "cpu"}));
+    assert_eq!(resumed["result"]["paused"], false, "{resumed}");
+    let ended = wait_job(&mut cli, &job, 60);
+    assert_eq!(ended["status"], "failed", "{ended}");
+    assert_eq!(ended["error"]["code"], "params.invalid", "{ended}");
+    assert_eq!(ended["error"]["message"], INSIDE, "{ended}");
+    assert!(restores(&fx).is_empty(), "{:?}", fx.calls());
+    assert!(!to.exists());
+}
+
 // ---------------------------------------------------------------------------------------------
 // With the real restic.
 // ---------------------------------------------------------------------------------------------

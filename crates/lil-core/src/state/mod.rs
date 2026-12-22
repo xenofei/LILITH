@@ -863,6 +863,14 @@ impl StateDb {
         .await
     }
 
+    /// The jobs sent to the actor that it hasn't taken yet: a test's barrier (QA-031), which
+    /// sees a call wait in the queue of a parked actor ([`StateDb::park`]).
+    pub fn queued(&self) -> usize {
+        lock(&self.jobs)
+            .as_ref()
+            .map_or(0, |jobs| jobs.max_capacity() - jobs.capacity())
+    }
+
     /// Parks the actor for a backup's pause (ARCH-084, OPS-074): once the jobs queued before
     /// it have run, the actor holds its connection and runs nothing else (reads and writes wait
     /// in its queue) until the returned [`Parked`] is dropped. [`StateDb::close`] waits for

@@ -125,6 +125,12 @@ pub const NAMES: &[&str] = &[
     // Plan 6c: in a retry of the new drives a start left, with the destinations' lock held and
     // before anything is decided (a test runs code here; an error changes nothing).
     "backup.before_left_retry",
+    // Plan 6c: at each look of the retry of the new drives a start left, before it reads
+    // whether one is due (a test counts the looks here; an error changes nothing).
+    "backup.left_look",
+    // Plan 6c: in `backup.destination_remove`, before it waits for the destinations' lock (a
+    // test runs code here; an error changes nothing).
+    "backup.before_remove_lock",
     // Plan 6c: in the hub's open of a workspace, after the keys still pending of new backup
     // drives' adds undone while it wasn't open here were released, and before the rest of the
     // open (a test runs code here; an error changes nothing).
@@ -166,6 +172,9 @@ pub const NAMES: &[&str] = &[
     // Plan 6c: in the integrity pass's idle look, once it found nothing holding the pass off
     // (a test runs code here; an error changes nothing).
     "integrity.idle_look",
+    // Plan 6c: at each look of the integrity pass's idle steps, whatever holds the pass off (a
+    // test counts the looks here; an error changes nothing).
+    "integrity.look",
     // Plan 6c: in an integrity step, once the end of its cycle was saved (a test runs code
     // here; an error changes nothing).
     "integrity.cycle_done",

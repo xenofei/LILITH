@@ -147,6 +147,12 @@ impl WriteGate {
     pub fn in_flight(&self) -> usize {
         self.state.borrow().in_flight
     }
+
+    /// How many wait on the gate now: writers held by a pause, and a pause waiting for the
+    /// writes out to end. A test's barrier (QA-031): a writer it counts here is held.
+    pub fn waiting(&self) -> usize {
+        self.state.receiver_count()
+    }
 }
 
 /// The core's one gate.
@@ -194,7 +200,8 @@ mod tests {
                     .await
             }
         });
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Seen waiting at the gate, not timed (QA-031).
+        until("the writer waits at the gate", || gate.waiting() == 1).await;
         assert!(
             !done.load(Ordering::SeqCst),
             "the write ran during the pause"

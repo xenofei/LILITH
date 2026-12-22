@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::backup_tools::{BACKUP_MODULE, TOPIC, is_owner, state_error};
+use super::backup_tools::{BACKUP_MODULE, TOPIC, is_owner, state_error, state_error_kind};
 use super::dispatcher::CallObserver;
 use super::registry::{Registry, typed_tool};
 use crate::backup::BackupLock;
@@ -323,6 +323,8 @@ impl Integrity {
 
     /// One idle step, when the core has been idle for the pass long enough and one is due.
     async fn idle_step(&self, until: &CancellationToken) {
+        // A test counts every look here, whatever holds the pass off; an error changes nothing.
+        let _ = self.fp.hit("integrity.look");
         // Taken before the idle check, so a call that starts after it stops the step.
         let calls = self.activity.calls();
         let idle = self.activity.idle_for();
@@ -356,7 +358,10 @@ impl Integrity {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(e) => {
-                    tracing::warn!(error = %e, "the integrity pass couldn't read its state; the next step tries again");
+                    tracing::warn!(
+                        kind = state_error_kind(&e),
+                        "the integrity pass couldn't read its state; the next step tries again"
+                    );
                     return;
                 }
             }
@@ -379,7 +384,10 @@ impl Integrity {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "an integrity step couldn't save what it found; the next step checks it again");
+                    tracing::warn!(
+                        kind = state_error_kind(&e),
+                        "an integrity step couldn't save what it found; the next step checks it again"
+                    );
                     return;
                 }
             }

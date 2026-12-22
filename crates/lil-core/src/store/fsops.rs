@@ -974,11 +974,12 @@ pub fn copy_new(from: &Path, to: &Path) -> std::io::Result<u64> {
 /// [`append_line_locked`]), so the copy never holds half of a line another process is
 /// appending. The lock is polled with the store's backoff for [`super::write::RETRY_BUDGET`];
 /// on a blocking thread, since it sleeps. `from` is never made: a missing one is `NotFound`.
+/// `on_held` runs each time the lock is found held, before the wait (a test's barrier).
 ///
 /// # Errors
 /// `WouldBlock` when the lock stayed held past the budget; then the open's or the copy's error.
 #[allow(clippy::disallowed_methods)]
-pub fn copy_new_locked(from: &Path, to: &Path) -> std::io::Result<u64> {
+pub fn copy_new_locked(from: &Path, to: &Path, on_held: &dyn Fn()) -> std::io::Result<u64> {
     use super::write::{RETRY_BUDGET, RETRY_CAP, RETRY_FIRST};
     let file = OpenOptions::new().read(true).open(long_path(from))?;
     let start = std::time::Instant::now();
@@ -989,6 +990,7 @@ pub fn copy_new_locked(from: &Path, to: &Path) -> std::io::Result<u64> {
             drop(lock);
             return copied;
         }
+        on_held();
         if start.elapsed() >= RETRY_BUDGET {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,

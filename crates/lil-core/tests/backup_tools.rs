@@ -602,6 +602,38 @@ impl Fx {
         drop(self.core.take());
     }
 
+    /// Counts the hits of the fail point `name` from now on (a hook that changes nothing).
+    /// An earlier hook that errs stops the point before this one counts.
+    fn count(&self, name: &str) -> Arc<AtomicUsize> {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = hits.clone();
+        self.fp.on(
+            name,
+            Box::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+        hits
+    }
+
+    /// Moves the core's clock on by the left drives' retry (`Setup::left_retry`), so the next
+    /// look of the retry decides again (QA-031: the retry is due by the clock, never by a
+    /// sleep).
+    fn retry_due(&self) {
+        self.clock
+            .advance(self.left_retry.unwrap_or(lil_core::backup::run::LEFT_RETRY));
+    }
+
+    /// Waits until `done`, moving the core's clock on by the left drives' retry before each
+    /// look at it ([`Fx::retry_due`]), so the retry's looks keep deciding again meanwhile.
+    fn retry_until(&self, what: &str, mut done: impl FnMut() -> bool) {
+        wait_until(what, || {
+            self.retry_due();
+            done()
+        });
+    }
+
     /// Every hold at a fail point so far ended because the test let it go, never because its
     /// minute ran out: a test can't pass by the core going on alone.
     fn released_every_hold(&self) {
@@ -2593,13 +2625,18 @@ fn an_idle_left_retry_reads_nothing() {
     fx.drive.script(&[row(&["snapshots"], &[], 1)]);
     fx.left_retry = Some(Duration::from_secs(3600));
     fx.away_poll = Some(Duration::from_millis(50));
+    let looks = fx.count("backup.left_look");
     fx.start();
     let mut app = fx.app();
     wait_until("the read has failed", || {
         add_refused(&mut app, GUID) == FAILED_BLUE
     });
     let before = fx.drive.volume_calls.load(Ordering::SeqCst);
-    std::thread::sleep(Duration::from_millis(1000));
+    // A look starts only once the one before it is done: two whole looks, with nothing due.
+    let seen = looks.load(Ordering::SeqCst);
+    wait_until("two more looks are done", || {
+        looks.load(Ordering::SeqCst) >= seen + 3
+    });
     assert_eq!(
         fx.drive.volume_calls.load(Ordering::SeqCst),
         before,
@@ -2618,13 +2655,18 @@ fn marks_a_start_couldnt_read_refuse_an_add_till_the_next_start() {
     fx.stop();
     let fails = Arc::new(AtomicBool::new(true));
     erring_while(&fx, "backup.unseen_read", &fails);
+    // Counts only the reads that work: the hook before it errs while `fails` is set.
+    let reads = fx.count("backup.unseen_read");
     fx.left_retry = Some(Duration::from_millis(200));
     fx.start();
     let mut app = fx.app();
     assert_eq!(add_refused(&mut app, GUID), MARKS_UNREAD_WORDS);
     fails.store(false, Ordering::SeqCst);
-    // Reads that work again, several retries over.
-    std::thread::sleep(Duration::from_millis(1000));
+    // A read that works again: the workspace's key retry, which then stops reading them.
+    let seen = reads.load(Ordering::SeqCst);
+    wait_until("a read of the marks works", || {
+        reads.load(Ordering::SeqCst) > seen
+    });
     assert_eq!(add_refused(&mut app, GUID), MARKS_UNREAD_WORDS);
     drop(app);
     fx.stop();
@@ -2673,6 +2715,7 @@ fn a_live_undo_whose_record_stays_is_finished_by_the_retry() {
     assert_eq!(add_state_read(&mut app, &id), ("undoing".to_string(), None));
     assert!(!undone(&fx), "its record stays");
     fx.toml_fails.store(false, Ordering::SeqCst);
+    fx.retry_due();
     wait_until("the retry undoes it", || {
         add_state_read(&mut app, &id) == ("undone".to_string(), None)
     });
@@ -2706,6 +2749,38 @@ fn an_acknowledgement_while_the_add_is_undone_is_refused() {
     wait_until("the refusal says nothing was added", || {
         sheet_shown(&mut app, &added)["result"]["error"]["code"] == "state.unavailable"
     });
+    drop(app);
+    fx.stop();
+}
+
+/// An acknowledgement in time whose add's mark can't be cleared (`backup.unseen_clear` errs)
+/// isn't `ok`: the add would stand with its mark, and the next start would undo a drive its
+/// owner was told stands. It is refused with `state.unavailable`, in words that say nothing was
+/// added, and the add is undone as an unacknowledged one is.
+#[test] // spec: OPS-050
+fn an_acknowledgement_whose_mark_cant_be_cleared_undoes_the_add() {
+    let mut fx = Fx::new();
+    let fails = Arc::new(AtomicBool::new(true));
+    erring_while(&fx, "backup.unseen_clear", &fails);
+    let mut app = fx.app();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let added = add_approved(&mut app, &args, &next_key());
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    let refused = sheet_shown(&mut app, &added);
+    let words = "Nothing was added. Add BLUE as a backup drive again.";
+    assert_eq!(
+        refused["result"]["error"]["code"], "state.unavailable",
+        "{refused}"
+    );
+    assert_eq!(refused["result"]["error"]["message"], words, "{refused}");
+    assert_owner_words("the refused acknowledgement", words);
+    fails.store(false, Ordering::SeqCst);
+    wait_until("the add is undone", || undone(&fx));
+    let again = sheet_shown(&mut app, &added);
+    assert_eq!(
+        again["result"]["error"]["code"], "state.unavailable",
+        "{again}"
+    );
     drop(app);
     fx.stop();
 }
@@ -2996,6 +3071,7 @@ fn a_left_add_is_decided_once_its_drive_is_back_with_no_restart() {
     let (id, _) = leave_unseen(&mut fx);
     fx.drive.mounted.store(false, Ordering::SeqCst);
     fx.away_poll = Some(Duration::from_millis(200));
+    let looks = fx.count("backup.left_look");
     fx.start();
     let mut app = fx.app();
     wait_until("the pass finds the drive away", || {
@@ -3004,8 +3080,11 @@ fn a_left_add_is_decided_once_its_drive_is_back_with_no_restart() {
     let away = ("undoing".to_string(), Some("drive_away".to_string()));
     assert_eq!(add_state_read(&mut app, &id), away);
     assert_eq!(add_refused(&mut app, GUID2), AWAY_BLUE);
-    // Looked at again and again while it is away: nothing is decided.
-    std::thread::sleep(Duration::from_millis(800));
+    // Looked at again and again while it is away (two whole looks): nothing is decided.
+    let seen = looks.load(Ordering::SeqCst);
+    wait_until("two more looks are done", || {
+        looks.load(Ordering::SeqCst) >= seen + 3
+    });
     assert_eq!(add_state_read(&mut app, &id), away);
     assert_eq!(unseen_marks(&fx.env), std::slice::from_ref(&id));
     fx.drive.mounted.store(true, Ordering::SeqCst);
@@ -3051,36 +3130,47 @@ fn a_left_drive_connected_again_has_no_reason_before_it_is_decided() {
 
 /// A left add whose undo failed (here `suite.toml` can't be written) is decided again
 /// every `Setup::left_retry`, not at each look for an away drive, with no restart: once the
-/// failure is gone, the next retry undoes it.
+/// failure is gone, the next retry undoes it. Counted, not timed: looks with no retry due decide
+/// nothing, and the one retry the clock makes due decides it.
 #[test] // spec: OPS-050
 fn a_left_add_whose_undo_failed_is_decided_again_by_the_retry() {
     let mut fx = Fx::new();
     let (id, _) = leave_unseen(&mut fx);
     fx.toml_fails.store(true, Ordering::SeqCst);
-    fx.left_retry = Some(Duration::from_secs(3));
-    fx.away_poll = Some(Duration::from_millis(100));
+    fx.left_retry = Some(Duration::from_secs(60));
+    fx.away_poll = Some(Duration::from_millis(50));
+    let looks = fx.count("backup.left_look");
+    let retries = fx.count("backup.before_left_retry");
     fx.start();
     let mut app = fx.app();
     wait_until("the undo has failed", || {
         add_refused(&mut app, GUID2) == UNREMOVED_BLUE
     });
-    let failed = std::time::Instant::now();
     let unreadable = ("undoing".to_string(), None);
     assert_eq!(add_state_read(&mut app, &id), unreadable);
     fx.toml_fails.store(false, Ordering::SeqCst);
-    std::thread::sleep(Duration::from_secs(1));
+    let (seen, tried) = (looks.load(Ordering::SeqCst), retries.load(Ordering::SeqCst));
+    wait_until("two more looks are done", || {
+        looks.load(Ordering::SeqCst) >= seen + 3
+    });
+    assert_eq!(
+        retries.load(Ordering::SeqCst),
+        tried,
+        "a look decided again before its retry was due"
+    );
     assert_eq!(
         add_state_read(&mut app, &id),
         unreadable,
         "not decided again before its retry"
     );
+    fx.retry_due();
     wait_until("the retry decides the add", || {
         add_state_read(&mut app, &id) == ("undone".to_string(), None)
     });
-    assert!(
-        failed.elapsed() >= Duration::from_secs(2),
-        "decided by the retry: {:?}",
-        failed.elapsed()
+    assert_eq!(
+        retries.load(Ordering::SeqCst),
+        tried + 1,
+        "decided by the one retry that was due"
     );
     wait_unmarked(&fx.env);
     assert!(!fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).exists());
@@ -3096,6 +3186,8 @@ fn a_left_add_whose_undo_failed_is_decided_again_by_the_retry() {
 fn a_left_add_whose_key_was_held_is_decided_once_the_key_is_released() {
     let mut fx = Fx::new();
     let (id, _) = leave_unseen_at(&mut fx, None);
+    // Every release tried, counted before the hook that fails it.
+    let releases = fx.count("backup.key_release");
     let fails = Arc::new(AtomicBool::new(true));
     {
         let fails = fails.clone();
@@ -3110,14 +3202,23 @@ fn a_left_add_whose_key_was_held_is_decided_once_the_key_is_released() {
             }),
         );
     }
-    fx.left_retry = Some(Duration::from_millis(300));
+    fx.left_retry = Some(Duration::from_secs(60));
+    fx.away_poll = Some(Duration::from_millis(50));
     fx.start();
     let mut app = fx.app();
     assert_eq!(add_refused(&mut app, GUID2), HELD_BLUE);
-    std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(unseen_released(&fx.env), [(id.clone(), false)]);
-    assert_eq!(checking(&mut app), std::slice::from_ref(&id));
+    // Two retries, each failing to release the key: held all the while.
+    for n in 0..2 {
+        let tried = releases.load(Ordering::SeqCst);
+        fx.retry_due();
+        wait_until("a retry tries the release again", || {
+            releases.load(Ordering::SeqCst) > tried
+        });
+        assert_eq!(unseen_released(&fx.env), [(id.clone(), false)], "retry {n}");
+        assert_eq!(checking(&mut app), std::slice::from_ref(&id), "retry {n}");
+    }
     fails.store(false, Ordering::SeqCst);
+    fx.retry_due();
     wait_until("the retry decides the add", || {
         add_state_read(&mut app, &id) == ("undone".to_string(), None)
     });
@@ -3172,6 +3273,7 @@ fn a_retry_and_a_remove_never_decide_one_drive_at_once() {
     assert_eq!(answered["result"]["status"], "ok", "{answered}");
     fx.drive.mounted.store(true, Ordering::SeqCst);
     wait_until("a retry holds the lock", || entered.load(Ordering::SeqCst));
+    let at_lock = fx.count("backup.before_remove_lock");
     let done = Arc::new(AtomicBool::new(false));
     let remover = {
         let done = done.clone();
@@ -3181,7 +3283,11 @@ fn a_retry_and_a_remove_never_decide_one_drive_at_once() {
             (app, removed)
         })
     };
-    std::thread::sleep(Duration::from_secs(1));
+    // The remove is at the destinations' lock, which the held retry has: it can't have
+    // decided anything yet, and once the retry goes on it finds the add undone (below).
+    wait_until("the remove reaches the lock", || {
+        at_lock.load(Ordering::SeqCst) == 1
+    });
     assert!(
         !done.load(Ordering::SeqCst),
         "the remove waits for the retry"
@@ -3226,6 +3332,7 @@ fn a_connected_drive_is_never_told_to_be_connected() {
     }
     fx.drive.mounted.store(false, Ordering::SeqCst);
     fx.away_poll = Some(Duration::from_millis(100));
+    let looks = fx.count("backup.left_look");
     fx.start();
     let mut app = fx.app();
     wait_until("the pass finds the drive away", || {
@@ -3245,7 +3352,11 @@ fn a_connected_drive_is_never_told_to_be_connected() {
         AWAY_BLUE_USE.to_string(),
         AWAY_BLUE_USE.to_string(),
     );
-    std::thread::sleep(Duration::from_millis(300));
+    // A whole look of the retry since the pass: it found the drive away.
+    let seen = looks.load(Ordering::SeqCst);
+    wait_until("a whole look is done", || {
+        looks.load(Ordering::SeqCst) >= seen + 2
+    });
     assert_eq!(words(&mut app), away);
     fx.drive.mounted.store(true, Ordering::SeqCst);
     wait_until("a look finds the drive and its retry holds", || {
@@ -3294,7 +3405,8 @@ fn a_refusal_for_a_left_drive_reads_no_volume() {
 
 /// `backup/add_state` reads which drives are hidden before the records: a left add the
 /// start's pass undoes between the two reads (run at `backup.before_add_state_records`) reads
-/// `undone`, never `stood`.
+/// `undone`, never `stood`. The pass is let finish there, its drive shown again, before the
+/// second read: its change for the drive, announced once the drive is shown, is the barrier.
 #[test] // spec: OPS-050
 fn add_state_reads_the_hidden_drives_before_the_records() {
     let mut fx = Fx::new();
@@ -3314,9 +3426,11 @@ fn add_state_reads_the_hidden_drives_before_the_records() {
         );
     }
     let between = Arc::new(AtomicBool::new(false));
+    // Connected before the pass goes on, so it hears the pass's change for the drive.
+    let watcher: Arc<Mutex<Option<TestApp>>> = Arc::new(Mutex::new(None));
     {
-        let (between, pass) = (between.clone(), pass.clone());
-        let env = fx.env.env.clone();
+        let (between, pass, watcher) = (between.clone(), pass.clone(), watcher.clone());
+        let id = id.clone();
         fx.fp.on(
             "backup.before_add_state_records",
             Box::new(move || {
@@ -3324,10 +3438,10 @@ fn add_state_reads_the_hidden_drives_before_the_records() {
                     // The pass runs on the core's other worker while this one waits.
                     tokio::task::block_in_place(|| {
                         pass.store(false, Ordering::SeqCst);
-                        wait_until("the pass undid the add", || {
-                            lil_core::backup::records::load(&env).unwrap().is_empty()
-                        });
-                        std::thread::sleep(Duration::from_millis(200));
+                        let mut watcher = watcher.lock().unwrap();
+                        let watcher = watcher.as_mut().expect("the watcher is connected");
+                        let mut seen = Vec::new();
+                        while next_change(watcher, &mut seen)["destination"] != id.as_str() {}
                     });
                 }
                 Ok(())
@@ -3337,6 +3451,7 @@ fn add_state_reads_the_hidden_drives_before_the_records() {
     fx.start();
     let mut app = fx.app();
     assert_eq!(add_state(&mut app, &id), "undoing");
+    *watcher.lock().unwrap() = Some(fx.app());
     between.store(true, Ordering::SeqCst);
     assert_eq!(add_state(&mut app, &id), "undone");
     assert!(
@@ -3344,6 +3459,7 @@ fn add_state_reads_the_hidden_drives_before_the_records() {
         "the pass ran between the reads"
     );
     wait_unmarked(&fx.env);
+    drop(watcher);
     drop(app);
     fx.stop();
 }
@@ -4717,7 +4833,7 @@ fn an_unseen_add_whose_entry_stays_is_finished_by_the_retry() {
     assert!(!REMNANTS.contains("couldn't read") && !REMNANTS.contains("Backups panel"));
     assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
     fx.store.refuse_remove.store(false, Ordering::SeqCst);
-    wait_until("the retry finishes the undo", || undone(&fx));
+    fx.retry_until("the retry finishes the undo", || undone(&fx));
     assert!(fx.store.get(&entry(&id)).unwrap().is_none());
     let (added, _) = approved(&mut app, "backup.destination_add", same);
     assert_eq!(added["status"], "ok", "{added}");
@@ -4835,7 +4951,7 @@ fn a_left_drive_whose_list_cant_be_read_names_no_drive() {
     });
     assert!(!LEFT_UNREADABLE.contains("Backup drive") && !LEFT_UNREADABLE.contains("remove"));
     hold.store(true, Ordering::SeqCst);
-    wait_until("a retry round waits at the fail point", || {
+    fx.retry_until("a retry round waits at the fail point", || {
         entered.load(Ordering::SeqCst)
     });
     write_file(&toml, kept.as_bytes());
@@ -4900,7 +5016,7 @@ fn a_live_undo_whose_entry_stays_keeps_its_mark_till_the_retry() {
     );
     assert_eq!(other["status"], "pending_confirmation", "{other}");
     fx.store.refuse_remove.store(false, Ordering::SeqCst);
-    wait_until("the retry removes the entry", || {
+    fx.retry_until("the retry removes the entry", || {
         fx.store.get(&entry(&id)).unwrap().is_none() && undone(&fx)
     });
     assert_eq!(add_state_read(&mut app, &id), ("undone".to_string(), None));
@@ -4935,7 +5051,7 @@ fn a_live_undo_the_retry_keeps_reads_stood() {
     assert_eq!(add_state_read(&mut app, &id), ("undoing".to_string(), None));
     put_snapshot_file(&fx.drive);
     fx.toml_fails.store(false, Ordering::SeqCst);
-    wait_until("the retry keeps it", || {
+    fx.retry_until("the retry keeps it", || {
         add_state_read(&mut app, &id) == ("stood".to_string(), None)
     });
     assert_eq!(
@@ -5217,50 +5333,6 @@ fn a_mark_whose_record_was_never_saved_is_undone() {
     assert_eq!(added["status"], "ok", "{added}");
     drop(app);
     fx.stop();
-}
-
-/// An add whose sheet reached the app that asked but whose mark couldn't be cleared: it is
-/// listed and backed up to as any other, and the next start, finding its repository holds a
-/// backup, keeps it and clears the mark.
-#[test] // spec: OPS-050
-fn a_delivered_add_whose_mark_stays_is_kept_once_it_holds_a_backup() {
-    let mut fx = Fx::new();
-    let fails = Arc::new(AtomicBool::new(true));
-    {
-        let fails = fails.clone();
-        fx.fp.on(
-            "backup.unseen_clear",
-            Box::new(move || {
-                if fails.load(Ordering::SeqCst) {
-                    Err(std::io::Error::other("the test fails the clear"))
-                } else {
-                    Ok(())
-                }
-            }),
-        );
-    }
-    let mut app = fx.app();
-    let id = add_drive(&mut app)["destination"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(checking(&mut app).is_empty());
-    let job = run_backup(&mut app);
-    assert_eq!(job["status"], "succeeded", "{job}");
-    drop(app);
-    fx.stop();
-    assert_eq!(unseen_marks(&fx.env), std::slice::from_ref(&id));
-    // The stand-in leaves no file where restic would.
-    put_snapshot_file(&fx.drive);
-    fails.store(false, Ordering::SeqCst);
-    fx.start();
-    wait_unmarked(&fx.env);
-    let mut app = fx.app();
-    assert_eq!(status(&mut app)["destinations"][0]["id"], json!(id));
-    assert!(checking(&mut app).is_empty());
-    drop(app);
-    fx.stop();
-    assert!(fx.store.get(&entry(&id)).unwrap().is_some());
 }
 
 /// A drive a stopped core left marked, its drive away: shown as `checking`, it can be removed
@@ -5852,6 +5924,65 @@ fn a_pending_key_is_released_by_its_workspaces_open_before_it_serves() {
         again["status"], "pending_confirmation",
         "a new call: {again}"
     );
+    fx.stop();
+}
+
+/// A state database that fails a tool (here the suite `state.db` lost its destinations' table,
+/// so SQLite's own error names it): an app's and an agent's `backup.status` get
+/// `state.unavailable` in plain words, with no path and none of SQLite's text, and the log line
+/// names only the error's kind (OPS-103).
+#[test] // spec: OPS-103
+fn a_state_error_is_answered_in_plain_words_naming_no_path_or_sqlite_text() {
+    let logs = captured();
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    add_drive(&mut app);
+    {
+        let db = rusqlite::Connection::open(fx.env.env.suite_state_db()).unwrap();
+        db.busy_timeout(DEADLINE).unwrap();
+        db.execute_batch("ALTER TABLE backup_destinations RENAME TO destinations_gone;")
+            .unwrap();
+    }
+    let mut agent = RawPipe::connect(&fx.env);
+    let hello =
+        agent.hello(json!({"workspace": fx.env.workspace_id(&fx.ws), "caller_kind": "mcp"}));
+    assert_eq!(hello["result"]["caller_kind"], "mcp", "{hello}");
+    let words = lil_core::tools::backup_tools::STATE_UNREAD;
+    assert_owner_words("a state database's failure", words);
+    let root = fx.env.root().display().to_string();
+    for (who, out) in [
+        ("the app", app.tool("backup.status", json!({}), None)),
+        ("an agent", agent.tool("backup.status", json!({}), None)),
+    ] {
+        assert_eq!(out["error"]["code"], "state.unavailable", "{who}: {out}");
+        assert_eq!(out["error"]["message"], words, "{who}: {out}");
+        let text = out.to_string();
+        for leak in [
+            root.as_str(),
+            "backup_destinations",
+            "no such table",
+            "state.db",
+        ] {
+            assert!(!text.contains(leak), "{who}: {leak} in {out}");
+        }
+    }
+    let lines: Vec<String> = logs
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.contains("a state database failed a backup or integrity tool"))
+        .cloned()
+        .collect();
+    assert!(
+        lines.iter().any(|l| l.contains("kind=\"io\"")),
+        "{lines:#?}"
+    );
+    for line in &lines {
+        assert!(!line.contains("no such table"), "{line}");
+    }
+    drop(agent);
+    drop(app);
     fx.stop();
 }
 
@@ -7351,7 +7482,7 @@ fn a_replay_while_its_drive_is_kept_gets_the_stored_ok() {
     });
     // A retry round waits, with the lock, till the replay is held; then it keeps the drive.
     gate.store(true, Ordering::SeqCst);
-    wait_until("a retry round waits at its fail point", || {
+    fx.retry_until("a retry round waits at its fail point", || {
         gated.load(Ordering::SeqCst)
     });
     put_snapshot_file(&fx.drive);
@@ -7439,7 +7570,7 @@ fn an_ask_for_another_drive_never_waits_for_a_remnants_lock() {
     gate.store(true, Ordering::SeqCst);
     // Lets the round go however the test ends, so a failure here never leaves the core held.
     let _let_go = ClearOnDrop(gate.clone());
-    wait_until("a retry round holds the lock", || {
+    fx.retry_until("a retry round holds the lock", || {
         gated.load(Ordering::SeqCst)
     });
     let mut asker = fx.app();
