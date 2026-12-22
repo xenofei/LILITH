@@ -19,7 +19,8 @@ TestCase {
     // String literals that are code, not copy: the literal, and why.
     readonly property var allowed: ({
         "candidate": "the status and the ref kind as the core spells them, compared in code",
-        "@candidate/": "the candidate ref's own syntax, built in code"
+        "@candidate/": "the candidate ref's own syntax, built in code",
+        "staging": "a backup run's first phase as the core spells it on the wire (`phase`), compared in code; the owner sees Getting ready"
     })
     // The files that landed after the scan was written, under qml/.
     readonly property var late: ["core/NotePins.qml", "core/NoteWords.js", "panels/inspector/NotesTab.qml",
