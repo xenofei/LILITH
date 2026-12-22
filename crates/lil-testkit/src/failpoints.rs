@@ -79,9 +79,9 @@ pub const NAMES: &[&str] = &[
     // Each look of that retry; a remove before it waits for the destinations' lock.
     "backup.left_look",
     "backup.before_remove_lock",
-    // A live undo's record of the add's mark again; an acknowledgement's mark just cleared.
-    "backup.unseen_remark",
+    // An acknowledgement's mark just cleared; the read of an open add's mark that decides it.
     "backup.mark_cleared",
+    "backup.mark_read",
     // The hub's open of a workspace, once the keys pending there of undone adds are released.
     "workspace.pending_keys_released",
     "backup.unseen_clear",

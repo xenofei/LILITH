@@ -561,7 +561,7 @@ fn a_failed_copy_removes_the_stage_and_fails_the_run() {
 }
 
 /// A state database whose copy can't be made fails the stage with `store.io`, in words that
-/// name no path (SQLite's own message would), and the stage is removed.
+/// name no path and hold none of SQLite's own (its message would), and the stage is removed.
 #[test] // spec: OPS-074
 fn a_database_copy_that_fails_names_no_path() {
     let _one = serial();
@@ -579,6 +579,12 @@ fn a_database_copy_that_fails_names_no_path() {
     assert_eq!(err.code(), "store.io");
     let message = err.message();
     assert_owner_words("a failed database copy", &message);
+    // Nor any of SQLite's own words: only the step that failed.
+    assert_eq!(
+        message,
+        "The backup's copy of LILITH's data failed: a state database couldn't be copied and \
+         checked"
+    );
     for path in [f.env.root().display().to_string(), stage::STAGE_DIR.into()] {
         assert!(!message.contains(&path), "{message}");
     }

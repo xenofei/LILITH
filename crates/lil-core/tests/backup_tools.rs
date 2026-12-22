@@ -159,6 +159,8 @@ struct Drive {
     script: PathBuf,
     log: PathBuf,
     mounted: Arc<AtomicBool>,
+    /// Whether the second drive is a fixed or removable one (cleared: a network drive).
+    fixed2: Arc<AtomicBool>,
     /// How many times the core has listed the volumes.
     volume_calls: Arc<AtomicUsize>,
     hold: Arc<Hold>,
@@ -268,6 +270,7 @@ impl Drive {
             script: env.root().join("script.json"),
             log: env.root().join("calls.jsonl"),
             mounted: Arc::new(AtomicBool::new(true)),
+            fixed2: Arc::new(AtomicBool::new(true)),
             volume_calls: Arc::new(AtomicUsize::new(0)),
             hold: Arc::new(Hold::default()),
             pause: Arc::new(Pause::default()),
@@ -289,6 +292,7 @@ impl Drive {
 
     fn setup(&self, env: &TestEnv) -> Setup {
         let (root, root2, mounted) = (self.root.clone(), self.root2.clone(), self.mounted.clone());
+        let fixed2 = self.fixed2.clone();
         let (calls, hold) = (self.volume_calls.clone(), self.hold.clone());
         Setup {
             facts: Facts {
@@ -308,7 +312,7 @@ impl Drive {
                         root: root2.clone(),
                         label: "RED".into(),
                         disks: vec![8],
-                        fixed: true,
+                        fixed: fixed2.load(Ordering::SeqCst),
                         free_bytes: 1 << 40,
                     };
                     first.into_iter().chain([second]).collect()
@@ -6008,20 +6012,15 @@ fn a_state_error_is_answered_in_plain_words_naming_no_path_or_sqlite_text() {
 }
 
 /// A fault in `backup/sheet_shown` once it cleared the add's mark, before the add is decided:
-/// the add is undone, and its undo records the mark again before anything else, so a core
-/// that stops then (here at `backup.before_unseen_undo`) leaves the add to the next start, which
-/// finishes undoing it (no folder, record or entry) and never lists it as a drive that stands.
+/// the committed clear is the decision, so the add stands. The call ends with `core.bug` (no
+/// refusal the panel reads as "not added"), the add's task reads the mark (absent) and lists
+/// it, `backup/add_state` reads `stood`, and it is still listed after a restart.
 #[test] // spec: OPS-050
-fn an_undo_after_an_acknowledgements_clear_marks_the_add_again_first() {
+fn a_fault_after_the_acknowledgements_clear_leaves_the_add_standing() {
     let mut fx = Fx::new();
     fx.fp.on(
         "backup.mark_cleared",
         Box::new(|| panic!("the test faults the acknowledgement once the mark is cleared")),
-    );
-    let stopped = fx.count("backup.before_unseen_undo");
-    fx.fp.on(
-        "backup.before_unseen_undo",
-        Box::new(|| Err(std::io::Error::other("the core stops here"))),
     );
     let mut app = fx.app();
     let args = json!({"kind": "drive", "volume_guid": GUID});
@@ -6033,29 +6032,218 @@ fn an_undo_after_an_acknowledgements_clear_marks_the_add_again_first() {
         .to_string();
     let faulted = sheet_shown(&mut app, &added);
     assert_eq!(faulted["result"]["error"]["code"], "core.bug", "{faulted}");
-    wait_until("the undo stops where the core stops", || {
-        stopped.load(Ordering::SeqCst) == 1
-    });
+    wait_until("the add stands", || add_state(&mut app, &id) == "stood");
+    let listed = app.tool("backup.destinations", json!({}), None);
     assert_eq!(
-        unseen_marks(&fx.env),
-        std::slice::from_ref(&id),
-        "marked again before the stop"
+        listed["structured"]["destinations"][0]["id"],
+        json!(id),
+        "{listed}"
     );
+    assert_eq!(
+        listed["structured"]["destinations"][0]["checking"], false,
+        "{listed}"
+    );
+    assert!(unseen_marks(&fx.env).is_empty());
     drop(app);
     fx.stop();
     fx.start();
     let mut app = fx.app();
     let listed = app.tool("backup.destinations", json!({}), None);
-    for d in listed["structured"]["destinations"].as_array().unwrap() {
+    assert_eq!(
+        listed["structured"]["destinations"][0]["id"],
+        json!(id),
+        "{listed}"
+    );
+    assert_eq!(
+        listed["structured"]["destinations"][0]["checking"], false,
+        "{listed}"
+    );
+    assert!(fx.store.get(&entry(&id)).unwrap().is_some());
+    drop(app);
+    fx.stop();
+}
+
+/// A clear that reports an error though it committed (`backup.mark_cleared` errs): the mark,
+/// read back, is gone, so the acknowledgement answers `ok` and the add stands.
+#[test] // spec: OPS-050
+fn a_clear_that_errs_though_it_committed_answers_ok_and_the_add_stands() {
+    let mut fx = Fx::new();
+    fx.fp.on(
+        "backup.mark_cleared",
+        Box::new(|| Err(std::io::Error::other("the commit reported an error"))),
+    );
+    let mut app = fx.app();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let added = add_approved(&mut app, &args, &next_key());
+    let id = added["structured"]["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    shown(&mut app, &added);
+    wait_until("the add stands", || add_state(&mut app, &id) == "stood");
+    assert!(unseen_marks(&fx.env).is_empty());
+    assert!(!undone(&fx));
+    drop(app);
+    fx.stop();
+}
+
+/// The add flow up to an acknowledgement whose clear's outcome can't be read back (the mark
+/// unreadable, `backup.mark_read` errs while `unreadable` is set): sent from the panel's
+/// connection, which the core closes instead of answering. `committed`: the clear committed
+/// (it reports an error all the same); else it never ran. The add's id.
+fn ack_unread(fx: &Fx, app: &mut TestApp, unreadable: &Arc<AtomicBool>, committed: bool) -> String {
+    let not_run = Arc::new(AtomicBool::new(!committed));
+    erring_while(fx, "backup.unseen_clear", &not_run);
+    let reported = Arc::new(AtomicBool::new(committed));
+    erring_while(fx, "backup.mark_cleared", &reported);
+    erring_while(fx, "backup.mark_read", unreadable);
+    let mut panel = fx.panel();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    approve_from(app, &mut panel, &args, &key);
+    let added = panel.tool("backup.destination_add", args, Some(&key));
+    let id = added["structured"]["destination"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{added}"))
+        .to_string();
+    panel.send_line(
+        &json!({"jsonrpc": "2.0", "id": 9999, "method": "backup/sheet_shown",
+            "params": {"destination": id}})
+        .to_string(),
+    );
+    // No answer at all, so no code the panel could read as "not added".
+    assert!(
+        panel.wait_closed(Duration::from_secs(30)),
+        "the connection closes"
+    );
+    not_run.store(false, Ordering::SeqCst);
+    reported.store(false, Ordering::SeqCst);
+    id
+}
+
+/// An acknowledgement whose mark can't be read back: nothing is removed (record, entry,
+/// folders), the drive is left checking and `backup/add_state` reads `undoing` with no reason;
+/// once the mark can be read, the retry decides it by the mark: present (the clear never ran),
+/// it is undone; absent (the clear committed), it stands.
+#[test] // spec: OPS-050
+fn an_acknowledgement_whose_mark_cant_be_read_is_decided_by_the_retry() {
+    for committed in [false, true] {
+        let mut fx = Fx::new();
+        fx.stop();
+        fx.away_poll = Some(Duration::from_millis(50));
+        fx.start();
+        let mut app = fx.app();
+        let unreadable = Arc::new(AtomicBool::new(true));
+        let id = ack_unread(&fx, &mut app, &unreadable, committed);
+        wait_until("the drive is left checking", || {
+            checking(&mut app) == [id.clone()]
+        });
+        assert_eq!(add_state_read(&mut app, &id), ("undoing".to_string(), None));
         assert_eq!(
-            d["checking"], true,
-            "listed as a drive that stands: {listed}"
+            lil_core::backup::records::load(&fx.env.env).unwrap().len(),
+            1
         );
+        assert!(fx.store.get(&entry(&id)).unwrap().is_some());
+        assert!(fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir());
+        unreadable.store(false, Ordering::SeqCst);
+        if committed {
+            fx.retry_until("the retry finds the add stood", || {
+                add_state(&mut app, &id) == "stood"
+            });
+            assert!(checking(&mut app).is_empty());
+            let listed = app.tool("backup.destinations", json!({}), None);
+            assert_eq!(
+                listed["structured"]["destinations"][0]["id"],
+                json!(id),
+                "{listed}"
+            );
+            assert!(fx.store.get(&entry(&id)).unwrap().is_some());
+        } else {
+            fx.retry_until("the retry undoes the add", || undone(&fx));
+            assert!(fx.store.get(&entry(&id)).unwrap().is_none());
+        }
+        drop(app);
+        fx.stop();
     }
+}
+
+/// A core that stops while an acknowledgement's outcome is unknown, the mark still there (the
+/// clear never ran): the next start finishes undoing the add, as any drive left marked.
+#[test] // spec: OPS-050
+fn a_stop_while_an_acknowledgement_is_unknown_is_finished_by_the_next_start() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let unreadable = Arc::new(AtomicBool::new(true));
+    let id = ack_unread(&fx, &mut app, &unreadable, false);
+    wait_until("the drive is left checking", || {
+        checking(&mut app) == [id.clone()]
+    });
+    drop(app);
+    fx.stop();
+    unreadable.store(false, Ordering::SeqCst);
+    fx.start();
     wait_until("the next start finishes the undo", || undone(&fx));
     assert!(fx.store.get(&entry(&id)).unwrap().is_none());
-    let listed = app.tool("backup.destinations", json!({}), None);
-    assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
+    fx.stop();
+}
+
+/// The password can't be saved and the record can't be forgotten either: nothing else is
+/// removed, so no drive is listed without its repository. The add (a new password) keeps its
+/// mark, stays hidden and is left checking; the retry finishes it once the record can be
+/// removed, with no password entry and nothing in the repository.
+#[test] // spec: OPS-050
+fn a_failed_add_whose_record_stays_keeps_its_mark_till_the_retry() {
+    let mut fx = Fx::new();
+    fx.stop();
+    fx.away_poll = Some(Duration::from_millis(50));
+    fx.start();
+    let mut app = fx.app();
+    fx.store.refuse_set.store(true, Ordering::SeqCst);
+    // The add's record is written; the write that would forget it fails.
+    let (writes, failing) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(true)),
+    );
+    {
+        let (writes, failing) = (writes.clone(), failing.clone());
+        fx.fp.on(
+            "store.suite_toml",
+            Box::new(move || {
+                if failing.load(Ordering::SeqCst) && writes.fetch_add(1, Ordering::SeqCst) >= 1 {
+                    Err(std::io::Error::other("the test fails the record's removal"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    let (added, _) = approved(
+        &mut app,
+        "backup.destination_add",
+        json!({"kind": "drive", "volume_guid": GUID}),
+    );
+    assert_eq!(added["error"]["code"], "store.io", "{added}");
+    let records = lil_core::backup::records::load(&fx.env.env).unwrap();
+    assert_eq!(records.len(), 1, "the record stays");
+    let id = records[0].id.clone();
+    assert_eq!(
+        unseen_marks(&fx.env),
+        std::slice::from_ref(&id),
+        "the mark stays"
+    );
+    assert!(
+        fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID).is_dir(),
+        "the folders stay"
+    );
+    assert_eq!(
+        checking(&mut app),
+        std::slice::from_ref(&id),
+        "hidden, left checking"
+    );
+    assert!(fx.store.get(&entry(&id)).unwrap().is_none());
+    failing.store(false, Ordering::SeqCst);
+    fx.store.refuse_set.store(false, Ordering::SeqCst);
+    fx.retry_until("the retry finishes the undo", || undone(&fx));
     drop(app);
     fx.stop();
 }
@@ -7961,6 +8149,23 @@ fn a_candidate_says_whether_it_holds_backups_no_destination_names() {
     put_repository(&fx.drive.root2, "cccc3333", "2026-12-01T10:00:00Z");
     let held = candidate(&mut app, GUID2);
     assert_eq!(held["has_backups"], true, "{held}");
+    let mut cli = fx.cli();
+    let found = reconnectable(&mut cli);
+    assert_eq!(found["status"], "ok", "{found}");
+    assert_eq!(found["drives"].as_array().unwrap().len(), 1, "{found}");
+    // A drive that can't hold backups (a network drive) is never read for them: neither here
+    // nor by lil backup reconnect, which offers it no more.
+    fx.drive.fixed2.store(false, Ordering::SeqCst);
+    let network = candidate(&mut app, GUID2);
+    assert_eq!(network["why_not"], "not_fixed_or_removable", "{network}");
+    assert_eq!(network["has_backups"], false, "{network}");
+    let found = reconnectable(&mut cli);
+    assert_eq!(found["status"], "ok", "{found}");
+    assert!(
+        found["drives"].as_array().is_none_or(Vec::is_empty),
+        "{found}"
+    );
+    drop(cli);
     drop(app);
     fx.stop();
 }

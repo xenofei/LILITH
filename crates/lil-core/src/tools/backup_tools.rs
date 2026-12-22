@@ -242,9 +242,6 @@ struct AddUndo {
     repo_id: String,
     /// `LILITH-Backups` was there before the add.
     existed: bool,
-    /// Its mark as the add recorded it, which its undo records again first
-    /// ([`Backups::mark_again`]).
-    mark: records::Unseen,
     /// Its entry in [`Backups::open_adds`], till the add stands or its undo is done.
     open: OpenAddGuard,
     /// `changing`, from when its undo takes it again till the undo is done; none before.
@@ -288,34 +285,65 @@ struct SheetAck {
     weighing: tokio::sync::Mutex<()>,
 }
 
+/// Where an add's acknowledgement is. The committed clear of the add's mark is the decision
+/// (Appendix L "The recovery sheet"): for an add that made the password, its mark absent means
+/// the add stands and nothing undoes it; its mark present means it is undecided, and only then
+/// may it be undone. An undo never writes a mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Ack {
+    /// Not acknowledged: its mark is on disk, as the add wrote it.
     #[default]
     Waiting,
-    /// Acknowledged in time; the add's mark is being cleared. It stands once that is done
-    /// ([`Ack::Shown`]), and is undone if it can't be ([`Ack::Missed`]).
+    /// Acknowledged in time; the add's mark is being cleared ([`Backups::sheet_shown`]).
     Clearing,
+    /// Its mark is cleared: the add stands.
     Shown,
+    /// Its mark is on disk and it is undone.
     Missed,
+    /// An acknowledgement's clear ended with no known outcome (its call ended meanwhile, or the
+    /// mark couldn't be read back): the mark on disk decides ([`Backups::decide_open`]).
+    Unknown,
 }
 
 /// An acknowledgement clearing its add's mark ([`Ack::Clearing`]): dropped with no decision
-/// made (its call ended meanwhile), it leaves the add missed and undone, so the add's wait never
-/// waits on it for good.
+/// made (its call ended meanwhile, its clear sent or not), it leaves the add [`Ack::Unknown`],
+/// never `Clearing` (the add's task would wait on it for good) nor `Missed` (the clear may have
+/// committed).
 struct Clearing {
     ack: Arc<SheetAck>,
-    undoing: Arc<AtomicBool>,
 }
 
 impl Drop for Clearing {
     fn drop(&mut self) {
         let mut state = self.ack.state();
         if *state == Ack::Clearing {
-            *state = Ack::Missed;
-            self.undoing.store(true, Ordering::SeqCst);
+            *state = Ack::Unknown;
             self.ack.heard.notify_one();
         }
     }
+}
+
+/// How [`Backups::sheet_shown`] ends when it doesn't refuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SheetAnswer {
+    /// Answered `ok`: the add stands.
+    Answered,
+    /// Not answered: whether the add stands isn't known, so the connection is closed instead
+    /// (the app then reads `backup/add_state`), as no refusal may say "not added" of an add
+    /// that may stand.
+    Unanswered,
+}
+
+/// What became of an open add, as its own task decides it under its `weighing`
+/// ([`Backups::decide_open`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decided {
+    /// Its mark is cleared: it is listed.
+    Stands,
+    /// Its mark is on disk: it is undone.
+    Undo,
+    /// Its mark couldn't be read: nothing is removed, and it is left to the retry.
+    Unknown,
 }
 
 impl SheetAck {
@@ -328,24 +356,14 @@ impl SheetAck {
         *self.state() == Ack::Shown
     }
 
-    /// Whether the sheet was acknowledged; if not, it is missed from now on.
-    fn shown_else_missed(&self) -> bool {
-        let mut state = self.state();
-        if *state == Ack::Shown {
-            return true;
-        }
-        *state = Ack::Missed;
-        false
-    }
-
     /// Waits for the acknowledgement, `within` at most, and no longer once `closed` is
-    /// cancelled (the connection of the app that asked ended): whether it came. One that came
-    /// in time and is still clearing the add's mark is waited for to the end.
-    async fn heard_within(
+    /// cancelled (the connection of the app that asked ended). What came of it is then decided
+    /// under `weighing` ([`Backups::decide_open`]), which waits for one still clearing.
+    async fn wait_within(
         &self,
         closed: Option<tokio_util::sync::CancellationToken>,
         within: std::time::Duration,
-    ) -> bool {
+    ) {
         let heard = async {
             match closed {
                 Some(closed) => tokio::select! {
@@ -356,12 +374,6 @@ impl SheetAck {
             }
         };
         let _ = tokio::time::timeout(within, heard).await;
-        loop {
-            if *self.state() != Ack::Clearing {
-                return self.shown_else_missed();
-            }
-            self.heard.notified().await;
-        }
     }
 }
 
@@ -383,18 +395,6 @@ struct OpenAddGuard {
     ended: CallEnd,
     undoing: Arc<AtomicBool>,
     ack: Arc<SheetAck>,
-}
-
-impl OpenAddGuard {
-    /// The add is being undone from now on, unless its sheet was acknowledged: then it stands,
-    /// and this is `false`.
-    fn begin_undo(&self) -> bool {
-        if self.ack.shown_else_missed() {
-            return false;
-        }
-        self.undoing.store(true, Ordering::SeqCst);
-        true
-    }
 }
 
 impl Drop for OpenAddGuard {
@@ -474,15 +474,23 @@ impl Drop for UnsavedAdd {
                 let (stands, released) = (self.stands, self.released);
                 // Not armed again: a fault in this task leaves the add to the next start.
                 rt.spawn(async move {
-                    if stands {
-                        backups.list_standing(&undo.id).await;
-                        drop(undo);
-                        return;
-                    }
-                    // Its mark first, as [`Backups::finish_add`]'s undo.
-                    if !backups.mark_again(&undo).await {
-                        drop(undo);
-                        return;
+                    let decided = if stands {
+                        Decided::Stands
+                    } else {
+                        backups.decide_open(&undo).await
+                    };
+                    match decided {
+                        Decided::Stands => {
+                            backups.list_standing(&undo.id).await;
+                            drop(undo);
+                            return;
+                        }
+                        Decided::Unknown => {
+                            backups.leave_unknown(&undo);
+                            drop(undo);
+                            return;
+                        }
+                        Decided::Undo => {}
                     }
                     let released = match (released, release) {
                         (Some(released), _) => released,
@@ -560,9 +568,6 @@ pub struct Backups {
     /// `backup.status` as `checking` ([`Backups::shown`]), and while any is left,
     /// `backup.destination_add` is refused ([`Backups::plan_add`]).
     unseen_left: Mutex<Vec<(String, Left)>>,
-    /// The marks of live adds whose undo couldn't record them again ([`Backups::mark_again`]):
-    /// the left drives' retry records each again, then undoes its add as a start's.
-    unmarked: Mutex<Vec<records::Unseen>>,
     /// The marks couldn't be read at this start ([`Backups::hide_unseen`]): every add is
     /// refused till the next start.
     marks_unread: AtomicBool,
@@ -640,6 +645,10 @@ enum Left {
     /// released (its database couldn't be written): it stays as it is, unchecked, till the key
     /// is released, tried again every [`Setup::left_retry`].
     Held,
+    /// A live add whose mark couldn't be read when it was to be decided
+    /// ([`Backups::leave_unknown`]): nothing is removed, and every [`Setup::left_retry`] the
+    /// mark decides it, absent meaning it stands, present that it is undone as a start's.
+    Unknown,
 }
 
 /// A held add key ([`Backups::held_keys`]): `(scope, key, destination id, label)`.
@@ -757,7 +766,7 @@ fn still_checking_message(label: &str, left: Left, adding: bool) -> String {
         // they are on gets them, when they can't be finished first.
         Left::Remnants | Left::RemnantsAway => REMNANTS.to_string(),
         Left::Unreadable => LEFT_UNREADABLE.to_string(),
-        Left::Held => format!(
+        Left::Held | Left::Unknown => format!(
             "LILITH is still checking the backup drive {label}. It tries again every minute, or \
              you can remove {label} in the Backups panel."
         ),
@@ -1159,7 +1168,6 @@ impl Backups {
             restoring: Mutex::new(None),
             unseen_hidden: Mutex::new(Vec::new()),
             unseen_left: Mutex::new(Vec::new()),
-            unmarked: Mutex::new(Vec::new()),
             marks_unread: AtomicBool::new(false),
             held_keys: Mutex::new(Vec::new()),
             blind: Mutex::new(Vec::new()),
@@ -1463,7 +1471,10 @@ impl Backups {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .iter()
-                .any(|a| !a.undoing() && matches!(*a.ack.state(), Ack::Waiting | Ack::Clearing));
+                .any(|a| {
+                    !a.undoing()
+                        && matches!(*a.ack.state(), Ack::Waiting | Ack::Clearing | Ack::Unknown)
+                });
         waiting.then(|| ErrorBody::new(&codes::BACKUP_BUSY, SHEET_WAITING, trace_id))
     }
 
@@ -1578,7 +1589,7 @@ impl Backups {
             drive::candidates(&protected, &taken, &volumes, |p: &Path| synced_by(p))
                 .into_iter()
                 .map(|c| {
-                    let held = unnamed(&all, &drive::repositories(&c.volume.root));
+                    let held = unnamed(&all, &drive::repositories_on(&c.volume));
                     (c, held)
                 })
                 .collect::<Vec<_>>()
@@ -2241,7 +2252,6 @@ impl Backups {
         // sheet is acknowledged by the app that asked undoes the add at its next start
         // ([`Backups::undo_unseen`]).
         let fresh = plan.first.is_none();
-        let mut mark = None;
         if fresh {
             let unseen = records::Unseen {
                 id: id.clone(),
@@ -2260,7 +2270,6 @@ impl Backups {
                 return Err(state_error(&e, trace));
             }
             self.hide(&id);
-            mark = Some(unseen);
         }
         if let Err(e) = records::add(&self.env, &record, &self.fp).await {
             self.undo(&plan.volume.root, Some(&record.repo_id), &id, existed)
@@ -2272,12 +2281,26 @@ impl Backups {
         }
         if let Err(e) = self.shared.secrets.set(&entry(&id), &password) {
             if let Err(e) = records::remove(&self.env, &id, &self.fp).await {
-                tracing::error!(destination = %id, code = %e.code(), "a backup destination whose password couldn't be saved couldn't be forgotten");
-            }
-            self.undo(&plan.volume.root, Some(&record.repo_id), &id, existed)
-                .await;
-            if fresh {
-                self.forget_unseen(&id).await;
+                // Nothing else goes while the record stays, so no drive is listed without its
+                // repository. A new password's add keeps its mark and stays hidden, left to the
+                // retry as an undo whose record stays; one that took the existing password
+                // keeps its record and empty repository, for you to remove in the panel.
+                tracing::error!(destination = %id, code = %e.code(), "a backup destination whose password couldn't be saved couldn't be forgotten: nothing else is removed");
+                if fresh {
+                    let mut left = self
+                        .unseen_left
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if !left.iter().any(|(l, _)| *l == id) {
+                        left.push((id.clone(), Left::Unremoved));
+                    }
+                }
+            } else {
+                self.undo(&plan.volume.root, Some(&record.repo_id), &id, existed)
+                    .await;
+                if fresh {
+                    self.forget_unseen(&id).await;
+                }
             }
             return Err(ErrorBody::new(
                 &codes::STORE_IO,
@@ -2297,7 +2320,7 @@ impl Backups {
             }
         });
         drop(password);
-        if let Some(mark) = mark.filter(|_| recovery_sheet.is_some()) {
+        if recovery_sheet.is_some() {
             let undoing = Arc::new(AtomicBool::new(false));
             let ack = Arc::new(SheetAck::default());
             self.open_adds
@@ -2326,7 +2349,6 @@ impl Backups {
                     root: plan.volume.root.clone(),
                     repo_id: record.repo_id.clone(),
                     existed,
-                    mark,
                     open: OpenAddGuard {
                         backups: self.me.clone(),
                         id: id.clone(),
@@ -2405,19 +2427,21 @@ impl Backups {
                 // with `backup/sheet_shown` ([`Backups::sheet_shown`]), within the wait, before
                 // its connection ends.
                 let delivered = delivery.delivered().await;
-                let mut shown = false;
-                if let Some(undo) = unsaved.undo() {
-                    if delivered {
-                        shown = undo
-                            .open
-                            .ack
-                            .heard_within(closed, backups.setup.sheet_ack_within)
-                            .await;
+                let decided = match unsaved.undo() {
+                    Some(undo) => {
+                        if delivered {
+                            undo.open
+                                .ack
+                                .wait_within(closed, backups.setup.sheet_ack_within)
+                                .await;
+                        }
+                        backups.decide_open(undo).await
                     }
-                    shown = shown || !undo.open.begin_undo();
-                }
-                if shown {
-                    // Acknowledged: whatever stops this task now, the add stands.
+                    None => return,
+                };
+                if decided == Decided::Stands {
+                    // Acknowledged (its mark cleared): whatever stops this task now, the add
+                    // stands.
                     unsaved.stand();
                     // A test may hold the add here, its sheet acknowledged and its entry still
                     // there.
@@ -2426,17 +2450,17 @@ impl Backups {
                     unsaved.disarm();
                     return;
                 }
+                if decided == Decided::Unknown {
+                    if let Some(undo) = unsaved.undo() {
+                        backups.leave_unknown(undo);
+                    }
+                    unsaved.disarm();
+                    return;
+                }
                 if delivered {
                     tracing::warn!(destination = %id, "a new backup drive's recovery sheet was never acknowledged by the app that asked: the add is undone");
                 } else {
                     tracing::warn!(destination = %id, "a new backup drive's recovery sheet never reached the app that asked: the add is undone");
-                }
-                // Its mark first, so a stop from here on leaves it to the next start.
-                if let Some(undo) = unsaved.undo()
-                    && !backups.mark_again(undo).await
-                {
-                    unsaved.disarm();
-                    return;
                 }
                 if backups.fp.hit("backup.before_unseen_undo").is_err() {
                     // As if the core stopped here: its next start undoes the add.
@@ -2463,10 +2487,17 @@ impl Backups {
             return None;
         }
         tracing::warn!(destination = %id, "a new backup drive's recovery sheet would never be seen: the add is undone");
-        // Its mark first, as above.
-        if let Some(undo) = unsaved.undo()
-            && !self.mark_again(undo).await
-        {
+        // Decided as the task above decides it: by the mark, under `weighing`.
+        let decided = match unsaved.undo() {
+            Some(undo) => self.decide_open(undo).await,
+            None => return None,
+        };
+        if decided != Decided::Undo {
+            if decided == Decided::Stands {
+                self.list_standing(&id).await;
+            } else if let Some(undo) = unsaved.undo() {
+                self.leave_unknown(undo);
+            }
             unsaved.disarm();
             return None;
         }
@@ -2524,9 +2555,11 @@ impl Backups {
         session: &str,
         destination: &str,
         trace_id: &str,
-    ) -> Result<(), ErrorBody> {
+    ) -> Result<SheetAnswer, ErrorBody> {
         enum Heard {
             Clearing(String, Clearing),
+            /// Left till its mark can be read ([`Left::Unknown`]): not known to stand or not.
+            Unsettled,
             Before,
             Undoing,
             Undone(String),
@@ -2563,22 +2596,30 @@ impl Backups {
                         Ack::Shown => Heard::Before,
                         // Not while another acknowledgement is weighed (`weighing`).
                         Ack::Missed | Ack::Clearing => Heard::Undoing,
+                        // Its mark is on disk: refusing changes nothing there.
                         Ack::Waiting if late || add.undoing() => {
                             *state = Ack::Missed;
                             add.undoing.store(true, Ordering::SeqCst);
                             add.ack.heard.notify_one();
                             Heard::Undoing
                         }
-                        // In time: the add's wait now waits for its mark to be cleared.
-                        Ack::Waiting => {
+                        // In time, or again after a clear with no known outcome: its mark is
+                        // cleared, which decides it ([`Ack`]).
+                        Ack::Waiting | Ack::Unknown => {
                             *state = Ack::Clearing;
                             let clearing = Clearing {
                                 ack: add.ack.clone(),
-                                undoing: add.undoing.clone(),
                             };
                             Heard::Clearing(add.label.clone(), clearing)
                         }
                     }
+                }
+                None if self
+                    .left()
+                    .iter()
+                    .any(|(id, l)| id == destination && *l == Left::Unknown) =>
+                {
+                    Heard::Unsettled
                 }
                 None => match self
                     .settled_sheets
@@ -2595,65 +2636,83 @@ impl Backups {
         };
         match heard {
             Heard::Clearing(label, _clearing) => {
-                let cleared = self.clear_mark(destination).await;
-                if cleared.is_ok() {
-                    // A test may run code here, the mark cleared and the add not yet decided
-                    // (a fault here undoes the add: `Clearing`).
-                    let _ = self.fp.hit("backup.mark_cleared");
-                }
-                let stands = {
+                // The fail point `backup.mark_cleared` runs once the clear committed, before the
+                // add is decided: a test's fault there, or, erring, a clear that reports an error
+                // though it committed.
+                let cleared = match self.clear_mark(destination).await {
+                    Ok(()) => self.fp.hit("backup.mark_cleared").map_err(|_| "io"),
+                    Err(kind) => Err(kind),
+                };
+                // A clear that erred may still have committed (an fsync failure at its commit):
+                // the mark, read back under `weighing` through the same actor and after the clear
+                // ([`Backups::decide_open`]), says which.
+                let on_disk = match cleared {
+                    Ok(()) => Some(false),
+                    Err(kind) => {
+                        tracing::error!(
+                            destination,
+                            kind,
+                            "a new backup drive's mark can't be cleared at its acknowledgement: it is read back"
+                        );
+                        self.mark_on_disk(destination).await
+                    }
+                };
+                let now = match on_disk {
+                    Some(false) => Ack::Shown,
+                    Some(true) => Ack::Missed,
+                    None => Ack::Unknown,
+                };
+                {
                     let adds = self
                         .open_adds
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    adds.iter()
-                        .find(|a| a.id == destination)
-                        .is_some_and(|add| {
-                            let mut state = add.ack.state();
-                            let stands =
-                                cleared.is_ok() && *state == Ack::Clearing && !add.undoing();
-                            if stands {
-                                *state = Ack::Shown;
-                                // Shown at once, so an add that comes now takes its password.
-                                self.unhide(destination);
-                            } else {
-                                *state = Ack::Missed;
-                                add.undoing.store(true, Ordering::SeqCst);
-                            }
-                            add.ack.heard.notify_one();
-                            stands
-                        })
-                };
-                if stands {
-                    tracing::info!(
-                        destination,
-                        "a new backup drive's recovery sheet is on screen: the add stands"
-                    );
-                    return Ok(());
+                    if let Some(add) = adds.iter().find(|a| a.id == destination) {
+                        *add.ack.state() = now;
+                        match now {
+                            // Shown at once, so an add that comes now takes its password.
+                            Ack::Shown => self.unhide(destination),
+                            Ack::Missed => add.undoing.store(true, Ordering::SeqCst),
+                            _ => {}
+                        }
+                        add.ack.heard.notify_one();
+                    }
                 }
-                if let Err(e) = cleared {
-                    tracing::error!(
-                        destination,
-                        kind = e,
-                        "a new backup drive's mark can't be cleared at its acknowledgement: refused, the add is undone"
-                    );
-                    return Err(ErrorBody::new(
+                match now {
+                    Ack::Shown => {
+                        tracing::info!(
+                            destination,
+                            "a new backup drive's recovery sheet is on screen: the add stands"
+                        );
+                        Ok(SheetAnswer::Answered)
+                    }
+                    Ack::Missed => Err(ErrorBody::new(
                         &codes::STATE_UNAVAILABLE,
                         format!("Nothing was added. Add {label} as a backup drive again."),
                         trace_id,
-                    ));
+                    )),
+                    // Whether it stands isn't known: no answer the app could read as "not added".
+                    _ => {
+                        tracing::warn!(
+                            destination,
+                            "a new backup drive's acknowledgement has no known outcome: the connection is closed instead of answering"
+                        );
+                        Ok(SheetAnswer::Unanswered)
+                    }
                 }
-                tracing::warn!(
-                    destination,
-                    "a new backup drive's sheet was acknowledged while its add was being undone: refused"
-                );
-                Err(ErrorBody::new(&codes::BACKUP_BUSY, ADD_UNDOING, trace_id))
             }
             // Again: its mark is cleared before this `ok` too, even while the first
             // acknowledgement's clear is still under way.
             Heard::Before => {
                 self.forget_unseen(destination).await;
-                Ok(())
+                Ok(SheetAnswer::Answered)
+            }
+            Heard::Unsettled => {
+                tracing::warn!(
+                    destination,
+                    "a new backup drive's acknowledgement while its mark can't be read: the connection is closed instead of answering"
+                );
+                Ok(SheetAnswer::Unanswered)
             }
             Heard::Undoing => {
                 tracing::warn!(
@@ -2734,7 +2793,7 @@ impl Backups {
                 // Shown, it still reads `waiting`: it stands once its mark is cleared and its
                 // entry gone, and the settled sheet says so.
                 return Ok(read(match state {
-                    Ack::Missed => AddState::Undoing,
+                    Ack::Missed | Ack::Unknown => AddState::Undoing,
                     Ack::Waiting | Ack::Clearing if add.undoing() => AddState::Undoing,
                     Ack::Waiting | Ack::Clearing | Ack::Shown => AddState::Waiting,
                 }));
@@ -2786,7 +2845,12 @@ impl Backups {
             // could act on. (One with no record is `undone`, above.)
             Some((
                 _,
-                Left::Checking | Left::Held | Left::Unremoved | Left::Remnants | Left::RemnantsAway,
+                Left::Checking
+                | Left::Held
+                | Left::Unremoved
+                | Left::Remnants
+                | Left::RemnantsAway
+                | Left::Unknown,
             ))
             | None => None,
         };
@@ -2808,45 +2872,81 @@ impl Backups {
             .push((scope, key, undo.id.clone(), Some(undo.label.clone())));
     }
 
-    /// The first step of a live add's undo, before its key or anything else goes: records the
-    /// add's mark again ([`records::mark_unseen_again`]), which an acknowledgement weighed
-    /// meanwhile may have cleared ([`Backups::sheet_shown`]), so a stop from here on leaves the
-    /// add to the next start, never listed as a drive that stands. Taken after any such
-    /// acknowledgement's clear (its `weighing`), and once the add is being undone, so no clear
-    /// comes after. Whether the undo goes on: `false` when the add stands (acknowledged first;
-    /// it is listed) or its mark can't be recorded: then it is left as an undo whose record
-    /// stays is ([`Left::Unremoved`], still hidden and refused), and the left drives' retry
-    /// records the mark and undoes it ([`Backups::decide_left`]).
-    async fn mark_again(&self, undo: &AddUndo) -> bool {
-        if !undo.open.begin_undo() {
-            tracing::warn!(destination = %undo.id, "a new backup drive's sheet was acknowledged before its undo began: it stands");
-            self.list_standing(&undo.id).await;
-            return false;
+    /// Decides an open add that made the password, for its own task (the delivery's and the
+    /// acknowledgement's wait over, or a fault): under its `weighing`, so an acknowledgement
+    /// weighed meanwhile has finished, and the state is read and set only here or there. The
+    /// committed clear of its mark is the decision: shown, it stands; never acknowledged
+    /// (`Waiting`) or refused with its mark on disk (`Missed`), it is undone, its mark there by
+    /// construction; an acknowledgement whose outcome isn't known (`Unknown`) is decided by the
+    /// mark on disk, absent meaning it stands. A mark that can't be read leaves it
+    /// [`Decided::Unknown`]: nothing is removed ([`Backups::leave_unknown`]).
+    async fn decide_open(&self, undo: &AddUndo) -> Decided {
+        let ack = &undo.open.ack;
+        // The ordering this relies on: an acknowledgement's clear and the read below go through
+        // the same suite `StateDb` actor, which runs its jobs one at a time, first in first out,
+        // and runs every job it was sent (a clear whose call was dropped after sending it still
+        // runs). The read is sent only once `weighing` is taken, which the acknowledgement held
+        // till it ended, so it is queued behind any clear that acknowledgement sent: the read
+        // sees that clear if it committed.
+        let _weighed = ack.weighing.lock().await;
+        let state = *ack.state();
+        let decided = match state {
+            Ack::Shown => Decided::Stands,
+            Ack::Waiting | Ack::Missed => Decided::Undo,
+            // `Clearing` can't be seen under `weighing`; read as `Unknown` all the same.
+            Ack::Unknown | Ack::Clearing => match self.mark_on_disk(&undo.id).await {
+                Some(false) => Decided::Stands,
+                Some(true) => Decided::Undo,
+                None => Decided::Unknown,
+            },
+        };
+        let mut state = ack.state();
+        match decided {
+            Decided::Stands => *state = Ack::Shown,
+            Decided::Undo => {
+                *state = Ack::Missed;
+                undo.open.undoing.store(true, Ordering::SeqCst);
+            }
+            Decided::Unknown => *state = Ack::Unknown,
         }
-        let _weighed = undo.open.ack.weighing.lock().await;
-        let marked = match self.fp.hit("backup.unseen_remark") {
-            Ok(()) => records::mark_unseen_again(self.states.suite(), &undo.mark, self.now())
+        decided
+    }
+
+    /// Whether the new drive `id`'s mark is on disk, `None` when the marks can't be read (the
+    /// fail point `backup.mark_read` errs it). Its error's kind is logged, never its text.
+    async fn mark_on_disk(&self, id: &str) -> Option<bool> {
+        let read = match self.fp.hit("backup.mark_read") {
+            Ok(()) => records::unseen(self.states.suite())
                 .await
                 .map_err(|e| e.kind()),
             Err(_) => Err("io"),
         };
-        let Err(kind) = marked else {
-            return true;
-        };
-        tracing::error!(destination = %undo.id, kind, "an unsettled add's mark can't be recorded again: nothing is undone, and the left drives' retry tries again");
-        // Hidden and left: a retry with its key is refused in the left drive's words.
-        self.unmarked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(undo.mark.clone());
+        match read {
+            Ok(marks) => Some(marks.iter().any(|m| m.id == id)),
+            Err(kind) => {
+                tracing::error!(
+                    destination = id,
+                    kind,
+                    "a new backup drive's mark can't be read, so whether its add stands isn't known"
+                );
+                None
+            }
+        }
+    }
+
+    /// An open add whose mark couldn't be read ([`Decided::Unknown`]): nothing is removed and
+    /// its key is kept; it stays hidden, left as [`Left::Unknown`], and the left drives' retry
+    /// decides it by the same read ([`Backups::decide_left`]), as the next start does by its
+    /// mark.
+    fn leave_unknown(&self, undo: &AddUndo) {
+        tracing::warn!(destination = %undo.id, "a new backup drive is left checking till its mark can be read");
         let mut left = self
             .unseen_left
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if !left.iter().any(|(l, _)| *l == undo.id) {
-            left.push((undo.id.clone(), Left::Unremoved));
+            left.push((undo.id.clone(), Left::Unknown));
         }
-        false
     }
 
     /// Undoes an add that made the password: its record, then its entry and folders (a record
@@ -2862,11 +2962,7 @@ impl Backups {
     /// left drives' retry removes the entry, with no restart.
     async fn undo_add(&self, undo: &AddUndo, released: bool) -> bool {
         let id = undo.id.as_str();
-        if !undo.open.begin_undo() {
-            tracing::warn!(destination = %id, "a new backup drive's sheet was acknowledged before its undo began: it stands");
-            self.list_standing(id).await;
-            return false;
-        }
+        // Decided to be undone ([`Backups::decide_open`]): its mark is on disk.
         // The add let the lock go while it waited: its undo takes it again, kept till the undo
         // is done and its entry gone ([`AddUndo`]).
         let changing = self.changing.clone().lock_owned().await;
@@ -3223,34 +3319,6 @@ impl Backups {
         }
     }
 
-    /// Records again each mark a live add's undo couldn't ([`Backups::mark_again`]); one
-    /// recorded is then decided as any left drive is.
-    async fn mark_unmarked(&self) {
-        let unmarked = self
-            .unmarked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        for mark in unmarked {
-            let marked = match self.fp.hit("backup.unseen_remark") {
-                Ok(()) => records::mark_unseen_again(self.states.suite(), &mark, self.now())
-                    .await
-                    .map_err(|e| e.kind()),
-                Err(_) => Err("io"),
-            };
-            match marked {
-                Ok(()) => self
-                    .unmarked
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .retain(|m| m.id != mark.id),
-                Err(kind) => {
-                    tracing::warn!(destination = %mark.id, kind, "an unsettled add's mark still can't be recorded; tried again soon");
-                }
-            }
-        }
-    }
-
     /// One round of [`Backups::retry_left`]: the left drives due now (each away one whose volume
     /// is connected; when `due`, each one that failed or is held too) are decided as the start's
     /// pass decides them, one change of the destinations at a time under the same lock, with
@@ -3289,12 +3357,21 @@ impl Backups {
             .away_here
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = here;
-        if due {
-            self.mark_unmarked().await;
-        }
         let Ok(marks) = records::unseen(self.states.suite()).await else {
             tracing::warn!("the new backup drives left checking can't be read; tried again soon");
             return;
+        };
+        // A live add whose mark couldn't be read ([`Left::Unknown`]) and whose mark is absent:
+        // the acknowledgement's clear committed, so it stands.
+        let stood = |marks: &[records::Unseen]| -> Vec<String> {
+            if !due {
+                return Vec::new();
+            }
+            self.left()
+                .into_iter()
+                .filter(|(id, l)| *l == Left::Unknown && !marks.iter().any(|m| m.id == *id))
+                .map(|(id, _)| id)
+                .collect()
         };
         let now = |mark: &records::Unseen| match left.iter().find(|(id, _)| *id == mark.id) {
             Some((_, Left::Away)) => volumes
@@ -3307,7 +3384,12 @@ impl Backups {
             }
             Some((
                 _,
-                Left::Failed | Left::Unreadable | Left::Unremoved | Left::Remnants | Left::Held,
+                Left::Failed
+                | Left::Unreadable
+                | Left::Unremoved
+                | Left::Remnants
+                | Left::Held
+                | Left::Unknown,
             )) => due,
             Some((_, Left::Checking)) | None => false,
         };
@@ -3316,7 +3398,7 @@ impl Backups {
             .filter(|m| now(m))
             .map(|m| m.id.clone())
             .collect();
-        if wanted.is_empty() {
+        if wanted.is_empty() && stood(&marks).is_empty() {
             return;
         }
         let _changing = self.changing.lock().await;
@@ -3326,6 +3408,10 @@ impl Backups {
             tracing::warn!("the new backup drives left checking can't be read; tried again soon");
             return;
         };
+        for id in stood(&marks) {
+            tracing::info!(destination = %id, "a new backup drive's mark is cleared, so its acknowledgement was heard: the add stands");
+            self.decided(&id, false).await;
+        }
         let volumes = self.volumes().await;
         for mut mark in marks.into_iter().filter(|m| wanted.contains(&m.id)) {
             let id = mark.id.clone();
@@ -3643,8 +3729,8 @@ impl Backups {
             let taken = records
                 .iter()
                 .any(|r| r.volume_guid.eq_ignore_ascii_case(&volume.guid));
-            let root = volume.root.clone();
-            let markers = blocking(move || drive::repositories(&root)).await;
+            let on = volume.clone();
+            let markers = blocking(move || drive::repositories_on(&on)).await;
             for marker in markers {
                 match named_by(&records, &marker) {
                     None if !taken => offered.push((volume.clone(), marker, None)),

@@ -171,7 +171,7 @@ use crate::lifecycle::{DrainReason, Lifecycle};
 use crate::meter::Caps;
 use crate::session::Session;
 use crate::store::WsPath;
-use crate::tools::backup_tools::{ADD_STATE_NOT_ALLOWED, Backups, SHEET_NOT_YOURS};
+use crate::tools::backup_tools::{ADD_STATE_NOT_ALLOWED, Backups, SHEET_NOT_YOURS, SheetAnswer};
 use crate::tools::{Dispatcher, ThumbState, Thumbnails, thumbs_request_px};
 use crate::transport::{ConnCtx, ConnObserver, Router};
 use crate::workspace::{WorkspaceRef, resolve_workspace};
@@ -1082,12 +1082,18 @@ impl RpcRouter {
         {
             // A test may lose the answer of an acknowledgement taken: the connection closes
             // instead, so the app can't tell whether it was heard.
-            Ok(()) if backups.sheet_answer_lost() => {
+            Ok(SheetAnswer::Answered) if backups.sheet_answer_lost() => {
                 tracing::warn!(conn_id = conn.conn_id, destination = %p.destination, "the fail point closes the connection instead of answering backup/sheet_shown");
                 conn.close.cancel();
                 None
             }
-            Ok(()) => Some(outcome(id, Outcome::Ok(BackupSheetShownResult {}))),
+            Ok(SheetAnswer::Answered) => Some(outcome(id, Outcome::Ok(BackupSheetShownResult {}))),
+            // Whether the add stands isn't known: closed, as an answer lost is, so the app reads
+            // `backup/add_state` instead of taking a refusal as "not added".
+            Ok(SheetAnswer::Unanswered) => {
+                conn.close.cancel();
+                None
+            }
             Err(error) => Some(refused(error)),
         }
     }

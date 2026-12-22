@@ -125,6 +125,16 @@ pub fn find(record: &DriveRecord, volumes: &[Volume]) -> Found {
     }
 }
 
+/// [`repositories`] of `volume`, or none when it can't hold backups
+/// ([`WhyNot::NotFixedOrRemovable`]: a network, optical or RAM drive, never read for them): the
+/// one read both `backup.destinations`' `has_backups` and `lil backup reconnect`'s offer use.
+pub fn repositories_on(volume: &Volume) -> Vec<Marker> {
+    if !volume.fixed {
+        return Vec::new();
+    }
+    repositories(&volume.root)
+}
+
 /// The repositories in the `LILITH-Backups` folder of the volume mounted at `root`: each
 /// folder there whose marker parses and names that folder as its repository
 /// (`LILITH-Backups\<repo_id>`, Appendix L "Marker file"), newest `created` first. A folder

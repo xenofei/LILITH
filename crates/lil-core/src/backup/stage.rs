@@ -413,9 +413,12 @@ async fn staged(
             .await
             .map_err(|e| io_error("the folder for the backup's copies can't be made", &e))?;
             parked.vacuum_into(&to).await.map_err(|e| {
-                StageError::Io(format!(
-                    "a state database couldn't be copied and checked ({e})"
-                ))
+                // Its kind only: SQLite's own words are no owner's.
+                tracing::warn!(
+                    kind = e.kind(),
+                    "a state database couldn't be copied and checked"
+                );
+                StageError::Io("a state database couldn't be copied and checked".to_string())
             })?;
             items.push(ToCopy {
                 from: to,
@@ -503,9 +506,12 @@ async fn staged(
 
 async fn park(db: &StateDb) -> Result<Parked, StageError> {
     db.park().await.map_err(|e| {
-        StageError::Io(format!(
-            "a state database couldn't be paused for the backup ({e})"
-        ))
+        // Its kind only: SQLite's own words are no owner's.
+        tracing::warn!(
+            kind = e.kind(),
+            "a state database couldn't be paused for the backup"
+        );
+        StageError::Io("a state database couldn't be paused for the backup".to_string())
     })
 }
 
