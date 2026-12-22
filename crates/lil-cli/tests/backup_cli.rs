@@ -1444,7 +1444,7 @@ fn lil_doctor_says_it_before_each_call_and_nothing_for_a_damaged_suite_toml() {
         CHECKING,
         format!(
             "Checking the backup drives\u{2026} (up to {} minutes each)",
-            PROBE_CALLS * PROBE_SECS / 60
+            (PROBE_CALLS * PROBE_SECS).div_ceil(60)
         )
     );
 

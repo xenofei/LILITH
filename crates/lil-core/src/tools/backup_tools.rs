@@ -1569,8 +1569,9 @@ impl Backups {
         .within(self.setup.restic_within)
     }
 
-    /// [`Backups::restic`] for a `snapshots` probe, which may run [`restic::PROBE_LIMIT`] at
-    /// most (Appendix L).
+    /// [`Backups::restic`] for a `snapshots` probe: each of its restic calls runs within
+    /// [`restic::PROBE_LIMIT`], so one that unlocks a stale lock (`snapshots`, `unlock`,
+    /// `snapshots` once more) may take up to three times that (Appendix L).
     fn probe(&self, repo: RepoAddr, id: &str, operation: &secret::Operation) -> Restic {
         self.restic(repo, id, operation)
             .within(restic::PROBE_LIMIT.min(self.setup.restic_within))
@@ -3426,7 +3427,8 @@ impl Backups {
     /// repository is one [`Backups::offered`] lists, found by its volume's GUID and its marker,
     /// never a drive letter; else `backup.destination_missing`. Nothing is written until restic
     /// has opened it with the password, which is held in memory for its operation only
-    /// (`snapshots`, a stale lock unlocked once, within [`restic::PROBE_LIMIT`]): exit code 12
+    /// (`snapshots`, a stale lock unlocked once: up to three restic calls, each within
+    /// [`restic::PROBE_LIMIT`]): exit code 12
     /// is `backup.wrong_password`, another failure `backup.tool`. With another destination whose
     /// password this PC holds, the password must be that one (`backup.password_differs`). Then
     /// a new destination's record is saved (its `marker` the marker's id, its label the
