@@ -245,7 +245,15 @@ impl TestEnv {
         self.launched.store(true, Ordering::Relaxed);
         let mut cmd = self.lil_command(self.root(), args);
         cmd.envs(extra.iter().map(|(k, v)| (*k, v)));
-        LilChild::spawn(&mut cmd, format!("lil {}", args.join(" ")))
+        LilChild::spawn(&mut cmd, format!("lil {}", args.join(" ")), false)
+    }
+
+    /// [`TestEnv::lil_spawn`] with stdin open, for answers a test types while `lil` runs
+    /// ([`LilChild::answer`]).
+    pub fn lil_spawn_answering(&self, args: &[&str]) -> LilChild {
+        self.launched.store(true, Ordering::Relaxed);
+        let mut cmd = self.lil_command(self.root(), args);
+        LilChild::spawn(&mut cmd, format!("lil {}", args.join(" ")), true)
     }
 
     fn lil_command(&self, dir: &Path, args: &[&str]) -> Command {
@@ -1009,6 +1017,8 @@ pub struct LilChild {
     what: String,
     lines: StdoutLines,
     stderr: Captured,
+    /// Open only for [`TestEnv::lil_spawn_answering`].
+    stdin: Option<std::process::ChildStdin>,
 }
 
 /// [`LilChild`]'s stdout lines: `None` once stdout has closed.
@@ -1040,15 +1050,20 @@ impl Iterator for StdoutLines {
 }
 
 impl LilChild {
-    /// Starts `cmd` with stdin empty and stdout and stderr piped.
-    pub(crate) fn spawn(cmd: &mut Command, what: String) -> LilChild {
+    /// Starts `cmd` with stdin empty (or, `answering`, piped) and stdout and stderr piped.
+    pub(crate) fn spawn(cmd: &mut Command, what: String, answering: bool) -> LilChild {
         let mut child = cmd
-            .stdin(Stdio::null())
+            .stdin(if answering {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap_or_else(|e| panic!("cannot start `{what}`: {e}"));
         let stderr = Captured::read(child.stderr.take());
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -1070,7 +1085,23 @@ impl LilChild {
             what,
             lines,
             stderr,
+            stdin,
         }
+    }
+
+    /// Types `line` and a line end on the child's stdin.
+    ///
+    /// # Panics
+    /// If stdin isn't open ([`TestEnv::lil_spawn_answering`]) or can't be written.
+    pub fn answer(&mut self, line: &str) {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .expect("stdin is open: lil_spawn_answering");
+        stdin
+            .write_all(format!("{line}\n").as_bytes())
+            .and_then(|()| stdin.flush())
+            .unwrap_or_else(|e| panic!("cannot answer `{}`: {e}", self.what));
     }
 
     /// The child's stdout, line by line; it ends when stdout closes. Each `next` panics if no
@@ -1501,7 +1532,7 @@ mod tests {
             .env("GIT_CONFIG_PARAMETERS", "'core.autocrlf'='true'");
         t.apply_child_env(&mut cmd);
         cmd.env(PRINT_ENV_ENV, "1");
-        let mut child = LilChild::spawn(&mut cmd, "helper".to_string());
+        let mut child = LilChild::spawn(&mut cmd, "helper".to_string(), false);
         let lines: Vec<String> = child.stdout_lines().collect();
         assert_eq!(child.wait(Duration::from_secs(30)), Some(0));
         for want in [
@@ -1527,7 +1558,7 @@ mod tests {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args([crate::core::HELPER_SLEEP_TEST, "--exact", "--nocapture"])
             .env(crate::core::HELPER_SLEEP_ENV, "1");
-        let mut child = LilChild::spawn(&mut cmd, "helper".to_string());
+        let mut child = LilChild::spawn(&mut cmd, "helper".to_string(), false);
         let probe = lil_platform::process::open(child.pid()).expect("open the helper");
         assert_eq!(
             probe.exit_code().unwrap(),
@@ -1568,7 +1599,7 @@ mod tests {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args(["env::tests::helper_print_lines", "--exact", "--nocapture"])
             .env(PRINT_ENV, "1");
-        let mut child = LilChild::spawn(&mut cmd, "helper".to_string());
+        let mut child = LilChild::spawn(&mut cmd, "helper".to_string(), false);
         let lines: Vec<String> = child.stdout_lines().collect();
         assert!(
             lines.iter().any(|l| l == "out-line Ünïcödé space"),

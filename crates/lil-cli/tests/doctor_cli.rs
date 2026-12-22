@@ -576,3 +576,133 @@ fn a_workspace_set_aside_says_nothing_of_backup_drives() {
     );
     assert!(!out.stdout.contains("last backed up"), "{out:?}");
 }
+
+/// A core started on `env` that waits at its start gate (its pipe claimed, its suite
+/// `state.db` not yet opened) until [`release`] makes the gate's file; returned once it waits.
+fn held_core(env: &TestEnv) -> (lil_testkit::KillOnDrop, PathBuf) {
+    let gate = env.root().join("start-gate");
+    let core = lil_testkit::CoreFixture::spawn_raw_with_env(
+        env,
+        &[("LIL_TEST_START_GATE", &gate.display().to_string())],
+    );
+    let reached = beside(&gate, ".reached");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !reached.exists() {
+        assert!(
+            std::time::Instant::now() < until,
+            "the core never reached its start gate"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    (core, gate)
+}
+
+/// Lets a [`held_core`] go on starting.
+fn release(gate: &Path) {
+    std::fs::write(gate, b"").unwrap();
+}
+
+/// A core that is still starting (here held before it opens the suite `state.db`, a first
+/// start's rollback journal beside it) is waited for: `lil doctor` checks the database only
+/// once the core has finished starting, and reports no crash.
+#[test] // spec: CORE-004
+fn doctor_waits_for_a_starting_core_before_it_checks_the_database() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let db = env.env.suite_state_db();
+    let (_core, gate) = held_core(&env);
+    // As SQLite leaves them while a first start creates the database.
+    std::fs::write(&db, b"").unwrap();
+    std::fs::write(
+        beside(&db, "-journal"),
+        [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7],
+    )
+    .unwrap();
+    let mut doctor = env.lil_spawn(&["--non-interactive", "doctor"]);
+    // The core finishes its start: its journal goes as its database is made.
+    std::fs::remove_file(beside(&db, "-journal")).unwrap();
+    release(&gate);
+    let first = doctor.stdout_lines().next().expect("a first line");
+    assert_eq!(
+        first,
+        "ok: the suite state database is healthy",
+        "{}",
+        doctor.stderr_so_far()
+    );
+    drop(doctor);
+}
+
+/// A core that stops on a real leftover journal (it refuses a hot journal) leaves the doctor
+/// to report the crash exactly as with no core.
+#[test] // spec: CORE-004
+fn doctor_reports_a_leftover_journal_a_starting_core_stopped_on() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let db = env.env.suite_state_db();
+    env.write_hot_journal_db(&db, 1);
+    let (core, gate) = held_core(&env);
+    let mut doctor = env.lil_spawn(&["--non-interactive", "doctor"]);
+    release(&gate);
+    assert!(
+        core.wait_exit(std::time::Duration::from_secs(60)).is_some(),
+        "the core stops on the journal"
+    );
+    let first = doctor.stdout_lines().next().expect("a first line");
+    assert_eq!(
+        first,
+        format!(
+            "problem: the suite state database at {} was left mid-write by a crash — run lil \
+             doctor interactively to let SQLite finish its recovery",
+            db.display()
+        ),
+        "{}",
+        doctor.stderr_so_far()
+    );
+    drop(doctor);
+}
+
+/// A core that starts while the set-aside question is on screen: after the `y`, nothing is set
+/// aside, and the doctor says to stop the core first.
+#[test] // spec: CORE-004
+fn a_core_that_starts_while_the_question_is_asked_keeps_the_database() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let (db, before) = damaged_state_db(&env);
+    let mut doctor = env.lil_spawn_answering(&["doctor"]);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !doctor
+        .stderr_so_far()
+        .contains("Set it aside as state.db.damaged-")
+    {
+        assert!(
+            std::time::Instant::now() < until,
+            "never asked: {}",
+            doctor.stderr_so_far()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let (_core, _gate) = held_core(&env);
+    doctor.answer("y");
+    let first = doctor.stdout_lines().next().expect("a first line");
+    assert!(
+        first.starts_with("problem: the suite state database")
+            && first.ends_with("stop it first (lil core stop), then run lil doctor again"),
+        "{first}"
+    );
+    assert_eq!(sha256_file(&db), before, "nothing was changed");
+    assert!(set_aside_files(&db).is_empty());
+    drop(doctor);
+}
+
+/// A core that never finishes starting doesn't hang the doctor: it ends with the client's words
+/// for a core that doesn't answer, and says nothing about the database.
+#[test] // spec: CORE-004
+fn a_core_that_never_finishes_starting_ends_the_doctor() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let (_core, _gate) = held_core(&env);
+    let out = env.lil(&["--non-interactive", "doctor"]);
+    assert_eq!(out.code, 2, "{out:?}");
+    assert_eq!(
+        out.stderr.trim_end(),
+        "The LILITH core did not answer in time.",
+        "{out:?}"
+    );
+    assert!(!out.stdout.contains("state database"), "{out:?}");
+}

@@ -56,6 +56,9 @@ pub const ENV_TEST_DESKTOP_POLL_MS: &str = "LIL_TEST_DESKTOP_POLL_MS";
 /// Test channels only: each thumbnail render waits this many milliseconds first, so a request
 /// answers `pending` (APP-038; plan 4b's test override).
 pub const ENV_TEST_THUMB_SLOW_MS: &str = "LIL_TEST_THUMB_SLOW_MS";
+/// Test channels only: a file the core waits for once it has claimed its pipe, before it
+/// opens the suite `state.db`, having made `<file>.reached` (so a test holds a core mid-start).
+pub const ENV_TEST_START_GATE: &str = "LIL_TEST_START_GATE";
 /// Test channels only: the ComfyUI inbox's stability wait in milliseconds instead of 2 s
 /// (CORE-179; plan 4b's test override).
 pub const ENV_TEST_INBOX_STABLE_MS: &str = "LIL_TEST_INBOX_STABLE_MS";

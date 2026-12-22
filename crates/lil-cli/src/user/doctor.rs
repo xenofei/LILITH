@@ -140,7 +140,7 @@ pub(super) fn run(global: &GlobalArgs) -> Result<i32, Exit> {
     let claude = find_claude(&env);
 
     // 1.
-    let blocked = state_db(&env, &Db::suite(&env), interactive, &mut report);
+    let blocked = state_db(global, &env, &Db::suite(&env), interactive, &mut report)?;
 
     // 2.
     let workspace = match inspect_suite_toml(&env) {
@@ -176,7 +176,7 @@ pub(super) fn run(global: &GlobalArgs) -> Result<i32, Exit> {
     // 2b.
     if let Some((default, _)) = &workspace {
         let blocked = match workspace_state_db(&env, default) {
-            Ok(path) => state_db(&env, &Db::workspace(path), interactive, &mut report),
+            Ok(path) => state_db(global, &env, &Db::workspace(path), interactive, &mut report)?,
             Err(e) => {
                 report.problem(&format!(
                     "the local folder of the workspace {} can't be found: {e} — check that \
@@ -291,11 +291,55 @@ impl Db {
 /// without their database are set aside the same way. Nothing is offered while a core runs on
 /// the channel, and nothing is asked or moved with `--non-interactive`. Returns why step 3 is
 /// skipped when a problem remains.
-fn state_db(env: &Env, db: &Db, interactive: bool, report: &mut Report) -> Option<String> {
+///
+/// A core that runs is first waited for until it has finished starting ([`core_started`]),
+/// since a starting core may be creating the database; one that doesn't answer in time ends
+/// the doctor with the client's words, and nothing is said about the database.
+fn state_db(
+    global: &GlobalArgs,
+    env: &Env,
+    db: &Db,
+    interactive: bool,
+    report: &mut Report,
+) -> Result<Option<String>, Exit> {
+    let running = core_started(global, env)?;
+    Ok(check_state_db(env, db, interactive, running, report))
+}
+
+/// Whether a core runs on the channel, once it has finished starting: when one is there, the
+/// doctor connects to it, never starting one, and waits for its handshake, which a core
+/// answers only once its suite `state.db` is open, within the client's start limit. A core
+/// that is gone meanwhile (it may have stopped on its database) is looked for again.
+///
+/// # Errors
+/// The client's words when the core doesn't answer in time ([`ClientError::Timeout`]).
+fn core_started(global: &GlobalArgs, env: &Env) -> Result<bool, Exit> {
+    if !core_running(env) {
+        return Ok(false);
+    }
+    let mut cfg = config(global, StartPolicy::NoStart)?;
+    cfg.start = StartPolicy::NoStart;
+    match BlockingClient::connect(&cfg) {
+        Ok(_) => Ok(true),
+        Err(e @ ClientError::Timeout) => Err(cannot_run(e)),
+        Err(ClientError::NotRunning | ClientError::Closed) => Ok(core_running(env)),
+        // Any other answer comes from a core that is there and past its start.
+        Err(_) => Ok(true),
+    }
+}
+
+/// [`state_db`] once whether a core runs is known (`running`).
+fn check_state_db(
+    env: &Env,
+    db: &Db,
+    interactive: bool,
+    running: bool,
+    report: &mut Report,
+) -> Option<String> {
     let path = &db.path;
     let label = db.label;
     // A running core may be writing it: then never `immutable=1`.
-    let mut state = inspect_state_db(path, !core_running(env), db.known);
+    let mut state = inspect_state_db(path, !running, db.known);
     if state == StateFileState::HotJournal {
         let what = format!(
             "{label} at {} was left mid-write by a crash",
@@ -307,7 +351,7 @@ fn state_db(env: &Env, db: &Db, interactive: bool, report: &mut Report) -> Optio
             ));
             return Some(db.cant_use.to_string());
         }
-        if core_running(env) {
+        if running {
             report.problem(&format!("{what} — {STOP_THE_CORE}"));
             return Some(db.cant_use.to_string());
         }
@@ -321,6 +365,11 @@ fn state_db(env: &Env, db: &Db, interactive: bool, report: &mut Report) -> Optio
             report.problem(&format!(
                 "{what} — run lil doctor again and answer y to let SQLite finish its recovery"
             ));
+            return Some(db.cant_use.to_string());
+        }
+        // A core may have started while the question was on screen.
+        if core_running(env) {
+            report.problem(&format!("{what} — {STOP_THE_CORE}"));
             return Some(db.cant_use.to_string());
         }
         match finish_recovery_at(path, db.known) {
@@ -415,7 +464,7 @@ fn state_db(env: &Env, db: &Db, interactive: bool, report: &mut Report) -> Optio
         return Some(skip);
     }
     // A running core holds the files open: nothing is offered while one does.
-    if core_running(env) {
+    if running {
         report.problem(&format!("{what} — {STOP_THE_CORE}"));
         return Some(skip);
     }
@@ -430,6 +479,11 @@ fn state_db(env: &Env, db: &Db, interactive: bool, report: &mut Report) -> Optio
         report.problem(&format!(
             "{what} — run lil doctor again and answer y to set {them} aside"
         ));
+        return Some(skip);
+    }
+    // A core may have started while the question was on screen.
+    if core_running(env) {
+        report.problem(&format!("{what} — {STOP_THE_CORE}"));
         return Some(skip);
     }
     match set_aside_db(path, now) {

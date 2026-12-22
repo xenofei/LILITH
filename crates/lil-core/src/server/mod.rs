@@ -566,6 +566,7 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
             lifecycle.begin_drain(DrainReason::Fatal(what.to_string()));
         })
     };
+    test_start_gate(&cfg.env).await;
     let state = match open_suite_state(&cfg.env, on_fatal) {
         Ok(state) => Arc::new(state),
         Err(exit) => {
@@ -1436,6 +1437,31 @@ async fn start_telemetry(cfg: &CoreConfig, events: &Arc<EventBus>) -> Arc<Teleme
 
 /// Opens the suite `state.db` and maps its failures to the core's exit codes (5, 6, 7 or 2),
 /// logging each with the path.
+/// Test channels only ([`crate::config::ENV_TEST_START_GATE`]): its pipe claimed and its suite
+/// `state.db` not yet opened, the core makes `<gate>.reached` and waits until `<gate>` exists,
+/// so a test holds a core mid-start. Elsewhere nothing.
+async fn test_start_gate(env: &Env) {
+    if !matches!(env.channel(), lil_platform::Channel::Test(_)) {
+        return;
+    }
+    let Some(gate) = std::env::var_os(crate::config::ENV_TEST_START_GATE).filter(|g| !g.is_empty())
+    else {
+        return;
+    };
+    let gate = std::path::PathBuf::from(gate);
+    let mut reached = gate.clone().into_os_string();
+    reached.push(".reached");
+    let _ = crate::store::fsops::write_new_file(
+        &std::path::PathBuf::from(reached),
+        "start-gate.tmp",
+        b"",
+        &crate::store::FailPoints::none(),
+    );
+    while !gate.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 fn open_suite_state(env: &Env, on_fatal: OnFatal) -> Result<StateRegistry, CoreExit> {
     let path = env.suite_state_db();
     StateRegistry::open(env, on_fatal).map_err(|e| match e {
