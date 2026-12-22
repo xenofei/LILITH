@@ -27,8 +27,13 @@ const DIAGNOSTICS_SOURCES: &[&str] = &[
     "tools/orphan_tools.rs",
 ];
 
+/// The `JobSpec` kinds the scan can't read because they are passed through from a variable,
+/// by file and expression, each with its reason. Any other kind it can't read fails the test.
+const PASSED_THROUGH: &[(&str, &str, &str)] = &[];
+
 /// Every `.rs` file under `dir`, with its path relative to `crates/lil-core/src` (`/`
-/// separated) and its text without its test module.
+/// separated) and its text without its inline test module. A `tests.rs` file is a test module
+/// of its own (`#[cfg(test)] mod tests;`), so it is left out.
 fn sources(dir: &Path, rel: &str, out: &mut Vec<(String, String)>) {
     for entry in std::fs::read_dir(dir).expect("the core's sources read") {
         let entry = entry.unwrap();
@@ -44,7 +49,7 @@ fn sources(dir: &Path, rel: &str, out: &mut Vec<(String, String)>) {
             let text = std::fs::read_to_string(entry.path())
                 .expect("a source reads")
                 .replace("\r\n", "\n");
-            let code = match text.find("\n#[cfg(test)]\nmod ") {
+            let code = match inline_test_module(&text) {
                 Some(at) => text[..at].to_string(),
                 None => text,
             };
@@ -53,44 +58,95 @@ fn sources(dir: &Path, rel: &str, out: &mut Vec<(String, String)>) {
     }
 }
 
-/// The value of the string constant `name` (`const NAME: &str = "value";`) in any file.
-fn const_value(files: &[(String, String)], name: &str) -> Option<String> {
-    let pat = format!("const {name}: &str = \"");
-    files.iter().find_map(|(_, text)| {
-        let at = text.find(&pat)? + pat.len();
-        let end = text[at..].find('"')?;
-        Some(text[at..at + end].to_string())
-    })
+/// Where `text`'s inline test module starts: a `#[cfg(test)]` line followed by a `mod <name> {`
+/// line. An out-of-line one (`mod tests;`) is no cut: the file goes on after it.
+fn inline_test_module(text: &str) -> Option<usize> {
+    text.match_indices("\n#[cfg(test)]\n")
+        .find_map(|(at, pat)| {
+            let next = text[at + pat.len()..].lines().next().unwrap_or("").trim();
+            let decl = next.strip_prefix("pub ").unwrap_or(next);
+            (decl.starts_with("mod ") && decl.ends_with('{')).then_some(at)
+        })
 }
 
-/// A kind's expression (`"comfy.prompt"` or `PROMPT_KIND`) as its string, if it is one.
-fn kind_of(files: &[(String, String)], expr: &str) -> Option<String> {
+/// The string literal that starts `text` after any white space (a line break included), if
+/// there is one.
+fn literal_at(text: &str) -> Option<String> {
+    let rest = text.trim_start().strip_prefix('"')?;
+    Some(rest[..rest.find('"')?].to_string())
+}
+
+/// The value of the string constant `name` (`const NAME: &str = "value";`, the value on the same
+/// line or the next) in `text`.
+fn const_in(text: &str, name: &str) -> Option<String> {
+    let pat = format!("const {name}: &str =");
+    text.match_indices(&pat)
+        .find_map(|(at, _)| literal_at(&text[at + pat.len()..]))
+}
+
+/// A kind's expression in `file` (`"comfy.prompt"`, `PROMPT_KIND` or `module::RUN_KIND`) as its
+/// string: a constant is looked up in `file` first, then in the file of the module its path
+/// names, then in the other files, where it must have one value (two files' constants of one
+/// name can't be told apart). `None` when it can't be read.
+fn kind_of(files: &[(String, String)], file: &(String, String), expr: &str) -> Option<String> {
     let expr = expr.trim();
-    if let Some(lit) = expr.strip_prefix('"').and_then(|e| e.strip_suffix('"')) {
-        return Some(lit.to_string());
+    if expr.starts_with('"') {
+        return literal_at(expr);
     }
-    let name = expr.rsplit("::").next().unwrap_or(expr);
+    let segments: Vec<&str> = expr.split("::").map(str::trim).collect();
+    let name = *segments.last()?;
     let is_const = !name.is_empty()
         && name
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-    if is_const {
-        const_value(files, name)
-    } else {
-        None
+    if !is_const {
+        return None;
     }
+    if let Some(value) = const_in(&file.1, name) {
+        return Some(value);
+    }
+    if let Some(module) = segments.len().checked_sub(2).map(|i| segments[i]) {
+        let named = files.iter().find_map(|(f, text)| {
+            let stem = f.trim_end_matches(".rs").trim_end_matches("/mod");
+            (stem == module || stem.ends_with(&format!("/{module}")))
+                .then(|| const_in(text, name))
+                .flatten()
+        });
+        if named.is_some() {
+            return named;
+        }
+    }
+    let mut values: Vec<String> = files
+        .iter()
+        .filter_map(|(_, t)| const_in(t, name))
+        .collect();
+    values.sort();
+    values.dedup();
+    (values.len() == 1).then(|| values.remove(0))
+}
+
+/// What the scan finds: every job kind, with the file it is named in, and the kind expressions
+/// it can't read, with their file.
+struct Scan {
+    kinds: Vec<(String, String)>,
+    unread: Vec<(String, String)>,
 }
 
 /// Every job kind the core's sources name: each `JobHandler`'s `fn kind`, each `JobSpec`'s
-/// `kind` and each `<NAME>_KIND` string constant, with the file each is named in.
-fn job_kinds(files: &[(String, String)]) -> Vec<(String, String)> {
-    let mut kinds: Vec<(String, String)> = Vec::new();
-    let mut add = |kind: String, file: &str| {
-        if !kinds.iter().any(|(k, _)| *k == kind) {
-            kinds.push((kind, file.to_string()));
+/// `kind` and each `<NAME>_KIND` string constant. A `JobHandler`'s kind it can't read is
+/// `unread`; so is a `JobSpec`'s, unless it is in [`PASSED_THROUGH`].
+fn job_kinds(files: &[(String, String)]) -> Scan {
+    let mut scan = Scan {
+        kinds: Vec::new(),
+        unread: Vec::new(),
+    };
+    let add = |scan: &mut Scan, kind: String, file: &str| {
+        if !scan.kinds.iter().any(|(k, _)| *k == kind) {
+            scan.kinds.push((kind, file.to_string()));
         }
     };
-    for (file, text) in files {
+    for entry in files {
+        let (file, text) = entry;
         for (at, pat) in text.match_indices("fn kind(&self) -> &'static str {") {
             // Only a job handler's: in an `impl JobHandler for`.
             let in_handler = text[..at].rfind("\nimpl").is_some_and(|n| {
@@ -104,31 +160,46 @@ fn job_kinds(files: &[(String, String)]) -> Vec<(String, String)> {
                 continue;
             }
             let rest = &text[at + pat.len()..];
-            if let Some(kind) = kind_of(files, &rest[..rest.find('}').unwrap()]) {
-                add(kind, file);
+            let expr = rest[..rest.find('}').unwrap()].trim();
+            match kind_of(files, entry, expr) {
+                Some(kind) => add(&mut scan, kind, file),
+                None => scan.unread.push((file.clone(), expr.to_string())),
             }
         }
         for (at, pat) in text.match_indices("JobSpec {") {
+            if text[..at].ends_with("struct ") {
+                continue; // the type itself
+            }
             let rest = &text[at + pat.len()..];
             let body = &rest[..rest.find('}').unwrap_or(rest.len())];
-            let Some(k) = body.find("kind:") else {
-                continue; // a pattern or a type, not a value
+            // The field `kind:` itself, not one ending in it (`caller_kind:`).
+            let field = body.match_indices("kind:").find(|(k, _)| {
+                body[..*k]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+            });
+            let Some((k, _)) = field else {
+                continue; // no kind named here (a return type, or the shorthand `kind,`)
             };
             let after = &body[k + 5..];
-            let expr = &after[..after.find([',', '\n']).unwrap_or(after.len())];
-            if let Some(kind) = kind_of(files, expr) {
-                add(kind, file);
+            let expr = after[..after.find([',', '\n']).unwrap_or(after.len())].trim();
+            match kind_of(files, entry, expr) {
+                Some(kind) => add(&mut scan, kind, file),
+                None if PASSED_THROUGH
+                    .iter()
+                    .any(|(f, e, _)| f == file && *e == expr) => {}
+                None => scan.unread.push((file.clone(), expr.to_string())),
             }
         }
-        for (at, _) in text.match_indices("_KIND: &str = \"") {
-            let start = text[..at].rfind(' ').unwrap() + 1;
-            if let Some(kind) = const_value(files, &text[start..at + 5]) {
-                add(kind, file);
+        for (at, pat) in text.match_indices("_KIND: &str =") {
+            if let Some(kind) = literal_at(&text[at + pat.len()..]) {
+                add(&mut scan, kind, file);
             }
         }
     }
-    kinds.sort();
-    kinds
+    scan.kinds.sort();
+    scan
 }
 
 fn is_diagnostics_source(file: &str) -> bool {
@@ -164,7 +235,14 @@ fn every_df_job_kind_phase_and_error_has_owner_words() {
     );
 
     // Suite-wide: every kind has words that name nothing internal.
-    let kinds = job_kinds(&files);
+    let scan = job_kinds(&files);
+    assert!(
+        scan.unread.is_empty(),
+        "job kinds the scan can't read (list one passed through from a variable in PASSED_THROUGH, \
+         with its reason): {:?}",
+        scan.unread
+    );
+    let kinds = scan.kinds;
     for must in ["comfy.prompt", "test.job", "assistant_task"] {
         assert!(
             kinds.iter().any(|(k, _)| k == must),
