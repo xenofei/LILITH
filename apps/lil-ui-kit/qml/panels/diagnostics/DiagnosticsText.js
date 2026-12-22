@@ -318,6 +318,10 @@ function removedKind(kind) {
 // The finding page's action that makes a bundle from the finding (QA-120): its occurrences and
 // the logs of their time, previewed as "Export diagnostics bundle" is.
 const findingBundleLabel = "Make a bundle for this finding"
+// The preview's line for a bundle made from a finding, `title` its title (findingTitle).
+function findingBundleLine(title) {
+    return "Made from one finding, with the logs of its time: " + title
+}
 const findingBundleDescription = "Makes a diagnostics bundle of this finding and the logs of its time, "
     + "and shows it before anything is saved."
 

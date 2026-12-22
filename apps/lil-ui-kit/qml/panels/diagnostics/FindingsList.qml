@@ -45,6 +45,25 @@ LCard {
     }
     Component.onCompleted: shownRows = rows
 
+    // Gives the keyboard focus to the open finding's row, else the first row; false when the
+    // list has none.
+    function focusRow() {
+        let first = null
+        for (let i = 0; i < rowsRepeater.count; ++i) {
+            const row = rowsRepeater.itemAt(i)
+            if (!row)
+                continue
+            if (row.findingId === selectedId) {
+                row.button.forceActiveFocus(Qt.TabFocusReason)
+                return true
+            }
+            first = first || row
+        }
+        if (first)
+            first.button.forceActiveFocus(Qt.TabFocusReason)
+        return first !== null
+    }
+
     function refocus() {
         if (_focusedId === "")
             return

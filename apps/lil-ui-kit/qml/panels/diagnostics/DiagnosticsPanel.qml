@@ -17,8 +17,10 @@
 // `preview: true`, nothing written outside the diagnostics folder) and opens it over the panel
 // (BundlePreview), where you look through each file, search it, and save it where you pick or
 // discard it. The finding opened offers the same for a bundle made from it (QA-120: with its
-// `finding`), which a switch to the full form keeps. Nothing is sent anywhere (ARCH-122). "Show in Explorer" shows the zip saved. Paths
-// can name your files: they are shown as untrusted text and logged nowhere new.
+// `finding`), which a switch to the full form keeps, and the preview says so. The preview takes
+// the keyboard focus as it opens and gives it back, as it closes, to the button that opened it
+// (else to the findings list). Nothing is sent anywhere (ARCH-122). "Show in Explorer" shows the
+// zip saved. Paths can name your files: they are shown as untrusted text and logged nowhere new.
 pragma ComponentBehavior: Bound
 import QtQuick
 import Lilith.Core
@@ -48,6 +50,8 @@ Rectangle {
     // The error the banner shows, whose page is folded under it; null for none.
     property var bannerError: null
     property bool exporting: false
+    // The button that asked for the preview open now, which gets the focus back as it closes.
+    property Item _bundleOpener: null
 
     // Whether the cards are live. A flicker (floating and re-docking moves the item) isn't a hide.
     property bool shown: false
@@ -121,11 +125,14 @@ Rectangle {
         const args = {preview: true}
         if (finding !== "")
             args.finding = finding
+        const title = finding !== "" && findingDetail.finding ? Words.findingTitle(core, findingDetail.finding.code) : ""
+        _bundleOpener = finding !== "" ? findingDetail.bundleButton : exportButton
         CoreCall.call(core, "diagnostics.bundle", args, {
             owner: root,
             ok: r => {
                 root.exporting = false
                 bundlePreview.finding = finding
+                bundlePreview.findingTitle = title
                 bundlePreview.open(r.structured)
             },
             error: e => {
@@ -135,6 +142,17 @@ Rectangle {
                                  + Words.errorText(root.core, e, root.fixJobId !== ""), e)
             }
         })
+    }
+
+    // The preview closed (saved or discarded): the keyboard focus goes back to the button that
+    // opened it, or to the findings list when that button is gone.
+    function bundleClosed() {
+        const opener = _bundleOpener
+        _bundleOpener = null
+        if (opener && opener.visible && opener.enabled)
+            opener.forceActiveFocus(Qt.TabFocusReason)
+        else
+            findingsList.focusRow()
     }
 
     // The preview saved `b` ({path, bytes, files, redactions}).
@@ -555,5 +573,6 @@ Rectangle {
         z: 10
         core: root.core
         onSaved: result => root.bundleSaved(result)
+        onClosed: root.bundleClosed()
     }
 }
