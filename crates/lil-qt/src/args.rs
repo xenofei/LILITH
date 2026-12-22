@@ -716,9 +716,10 @@ fn lilref_on(arg: &str, drive_kind: impl FnOnce(char) -> DriveKind) -> Result<Op
 /// What the window does with a plan, as the JSON `ShellWindow.handleLaunch` takes:
 /// `{kind, intent, focus, activate, …}`, `kind` being `refused` (`message`), `target`, `ref` or
 /// `lilref` (`target`, and `title` for a `.lilref`), `task` (`job`), `diagnostics` (`finding`, ""
-/// for the list), `confirm` (`id`), `confirm_list` or `activate` (nothing to show). `focus` is false under `--no-activate`;
-/// `activate` false when the window was shown by the start itself; `pipe_notice` the banner's
-/// text when this start runs without the app's pipe, else null. A deny is never shown, so it has none: `None`.
+/// for the list), `confirm` (`id`), `confirm_list` or `activate` (nothing to show). `focus` is
+/// false under `--no-activate`; `activate` false when the window was shown by the start itself;
+/// `pipe_notice` the banner's text when this start runs without the app's pipe, else null. A deny
+/// is never shown, so it has none: `None`.
 pub fn launch_json(plan: &BootPlan, activate: bool) -> Option<String> {
     let mut v = json!({
         "intent": plan.intent.as_str(),
