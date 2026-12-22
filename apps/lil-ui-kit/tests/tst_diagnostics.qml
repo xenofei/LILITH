@@ -2110,6 +2110,69 @@ TestCase {
         tryVerify(() => shows(panel.errors, "What happened: " + core.explanationPage("comfyui.out_of_memory").happened), 5000)
     }
 
+    // PDF-R22, PDF-R23: "Run the check again" goes out as `diagnostics.fix` with the fix id
+    // `run_check_again`, the key the app's runtime keeps out of the oldest call's 15 s (with
+    // `diagnostics.check_run`: runtime.rs `a_check_is_long_and_a_quick_fix_is_aged`). With no
+    // answer after the slow-call wait the card says so, and "Stop waiting" drops the call, gives
+    // the buttons back and reads the finding again. A quick fix is timed as any call: it gets no
+    // line, however long it waits.
+    function test_a_slow_check_run_says_so_and_a_quick_fix_is_timed() { // spec: APP-034, QA-114
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const detail = panel.findingDetail
+        detail.slowWaitMs = 300
+        const f = Shapes.finding({code: "check.git_floor", place: "check:git_floor", state: "ongoing"})
+        loadDiagnostics(core, [f])
+        tryVerify(() => panel.findingsList.repeater.count === 1, 5000)
+        panel.findingsList.selected(f.id)
+        const fixes = [Shapes.fixOffer("run_check_again", "Run the check again", false, "nothing"),
+                       Shapes.fixOffer("show_job", "Show the job", false, "nothing")]
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(f, fixes)))
+        tryVerify(() => detail.fixRepeater.count === 2, 5000)
+
+        // The quick fix: no line, a full second past the slow-call wait.
+        detail.fixRepeater.itemAt(1).click()
+        const quick = nextCall(core, isTool("diagnostics.fix"))
+        compare(quick.args.fix, "show_job")
+        wait(detail.slowWaitMs + 1000)
+        verify(!detail.slow && !detail.slowLine.visible, "a quick fix is timed, not slow")
+        answered[quick.id] = true
+        verify(core.respond(quick.id, ok({result: "done"})))
+        tryVerify(() => !detail.running, 2000)
+        // Its outcome reads the finding again.
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(f, fixes)))
+
+        // The check run: keyed by its fix id.
+        detail.fixRepeater.itemAt(0).click()
+        // Before anything runs the event loop: the timer can't have fired.
+        verify(!detail.slowLine.visible, "no line before the slow-call wait")
+        const check = nextCall(core, c => c.name === "diagnostics.fix" && c.args.fix === "run_check_again")
+        compare(check.args, {finding: f.id, fix: "run_check_again"})
+        verify(!detail.fixRepeater.itemAt(1).enabled, "the buttons wait for its answer")
+        tryVerify(() => detail.slowLine.visible, detail.slowWaitMs + 2000)
+        compare(detail.slowLine.text, "This is taking longer than usual.")
+        compare(detail.slowLine.button.text, "Stop waiting")
+        verify(shows(detail, "This is taking longer than usual."), texts(detail).join(" | "))
+        const reads = callsOf(core, "diagnostics.finding").length
+
+        // The card can sit below the window's edge, out of a mouse's reach: the button's own click.
+        detail.slowLine.button.click()
+        verify(core.cancelled.indexOf(check.id) >= 0, "the check's call is dropped here")
+        answered[check.id] = true
+        verify(!detail.running && detail.fixRepeater.itemAt(0).enabled, "the buttons are back")
+        verify(!detail.slowLine.visible)
+        tryVerify(() => callsOf(core, "diagnostics.finding").length > reads, 3000, "the finding is read again")
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(f, fixes)))
+
+        // An answer in time: no line.
+        detail.slowWaitMs = 5000
+        detail.fixRepeater.itemAt(0).click()
+        answer(core, c => c.name === "diagnostics.fix" && c.args.fix === "run_check_again", ok({result: "done"}))
+        tryVerify(() => shows(detail, "Done: Run the check again."), 2000, texts(detail).join(" | "))
+        verify(!detail.slowLine.visible)
+    }
+
     function test_no_score_anywhere() { // spec: QA-116
         const core = makeCore()
         const panel = makePanel(core)
