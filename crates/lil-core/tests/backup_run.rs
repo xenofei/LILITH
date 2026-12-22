@@ -466,15 +466,20 @@ async fn a_run_keeps_the_second_pass_and_forgets_the_first() {
 /// A second run while one is out is `backup.busy` at once, with no restic call and nothing
 /// recorded. Cancelling the first during its first pass kills restic and records nothing: no
 /// snapshot was saved, so nothing is forgotten; the stage is gone and the next run succeeds.
+/// The first pass's restic prints its progress for an hour, far past the deadline: the run
+/// ending at all shows restic was stopped at a line, not waited for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)] // spec: OPS-074, OPS-081
 async fn a_second_run_is_busy_and_a_cancelled_first_pass_leaves_nothing_behind() {
     let _one = serial().await;
     let f = Fixture::new().await;
-    let slow: Vec<String> = (0..600).map(|i| status(f64::from(i) / 600.0)).collect();
-    f.script(&[
-        json!({"args_contain": ["backup"], "stdout": slow, "exit": 0, "line_ms": 50,
-                     "times": 1}),
-    ]);
+    f.script(&[json!({
+        "args_contain": ["backup"],
+        "stdout": [status(0.5)],
+        "repeat": 72_000,
+        "line_ms": 50,
+        "exit": 0,
+        "times": 1,
+    })]);
     let ctx = f.ctx();
     let cancel = ctx.cancel.clone();
     let first = tokio::spawn(run::backup(ctx, DST, run::TAG_MANUAL));
@@ -494,19 +499,11 @@ async fn a_second_run_is_busy_and_a_cancelled_first_pass_leaves_nothing_behind()
     assert_eq!(f.calls().len(), 1, "the busy run started no restic");
 
     cancel.cancel();
-    let cancelled = Instant::now();
     let ended = tokio::time::timeout(DEADLINE, first)
         .await
-        .unwrap()
+        .expect("the cancel stops restic, which would print for an hour")
         .unwrap();
     assert_eq!(ended, Err(Cancelled));
-    // The stand-in's output would take 30 s: the run ending well before shows restic was
-    // stopped at its next line, not waited for (a failure bound, QA-031).
-    assert!(
-        cancelled.elapsed() < Duration::from_secs(10),
-        "the cancel took {:?}",
-        cancelled.elapsed()
-    );
     assert_eq!(
         f.calls().len(),
         1,

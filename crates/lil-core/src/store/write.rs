@@ -147,6 +147,11 @@ pub enum StoreError {
 }
 
 impl StoreError {
+    /// The error's code (`store.io`, …), for a log line: never its paths or text (OPS-103).
+    pub fn code(&self) -> String {
+        self.to_error("").code
+    }
+
     /// A refused manifest edit (`Manifest::push` on a value that isn't a list, ruling Q5): the
     /// manifest needs repair and is not written.
     pub fn manifest_edit(rel: &WsPath, e: &EditError) -> StoreError {

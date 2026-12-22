@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::backup_tools::{BACKUP_MODULE, TOPIC, is_owner, state_error, state_error_kind};
+use super::backup_tools::{BACKUP_MODULE, TOPIC, is_owner, state_error};
 use super::dispatcher::CallObserver;
 use super::registry::{Registry, typed_tool};
 use crate::backup::BackupLock;
@@ -359,7 +359,7 @@ impl Integrity {
                 Ok(false) => continue,
                 Err(e) => {
                     tracing::warn!(
-                        kind = state_error_kind(&e),
+                        kind = e.kind(),
                         "the integrity pass couldn't read its state; the next step tries again"
                     );
                     return;
@@ -385,7 +385,7 @@ impl Integrity {
                 }
                 Err(e) => {
                     tracing::warn!(
-                        kind = state_error_kind(&e),
+                        kind = e.kind(),
                         "an integrity step couldn't save what it found; the next step checks it again"
                     );
                     return;

@@ -141,7 +141,11 @@ pub async fn run(ctx: &RetentionCtx<'_>, destination: &str) -> Retained {
         Ok(learned) => learned,
         Err(e) => {
             // Without what the last checks did, the check runs: it is the safe side.
-            tracing::warn!(destination, error = %e, "the backup checks' record can't be read");
+            tracing::warn!(
+                destination,
+                kind = e.kind(),
+                "the backup checks' record can't be read"
+            );
             Learned::default()
         }
     };
@@ -164,7 +168,11 @@ pub async fn run(ctx: &RetentionCtx<'_>, destination: &str) -> Retained {
         Err(_) => Ok(()),
     };
     if let Err(e) = recorded {
-        tracing::warn!(destination, error = %e, "the backup check's result can't be recorded");
+        tracing::warn!(
+            destination,
+            kind = e.kind(),
+            "the backup check's result can't be recorded"
+        );
     }
     tracing::info!(
         destination,
@@ -181,7 +189,10 @@ async fn call(restic: &Restic, args: Vec<String>) -> Outcome {
     tokio::task::spawn_blocking(move || restic.run_unlocking(&args, |_| {}))
         .await
         .unwrap_or_else(|e| {
-            tracing::error!(error = %e, "a retention step's restic call stopped unexpectedly");
+            tracing::error!(
+                panicked = e.is_panic(),
+                "a retention step's restic call stopped unexpectedly"
+            );
             Outcome::Failed(Failure::new(End::Unexpected, ""))
         })
 }

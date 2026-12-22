@@ -5929,14 +5929,18 @@ fn a_pending_key_is_released_by_its_workspaces_open_before_it_serves() {
 
 /// A state database that fails a tool (here the suite `state.db` lost its destinations' table,
 /// so SQLite's own error names it): an app's and an agent's `backup.status` get
-/// `state.unavailable` in plain words, with no path and none of SQLite's text, and the log line
-/// names only the error's kind (OPS-103).
+/// `state.unavailable` in plain words, with no path and none of SQLite's text, and the log lines
+/// name only the error's kind (OPS-103): the tool's, and the status's own line for the drive's
+/// sighting it couldn't record, a database error that is only logged.
 #[test] // spec: OPS-103
 fn a_state_error_is_answered_in_plain_words_naming_no_path_or_sqlite_text() {
     let logs = captured();
     let mut fx = Fx::new();
     let mut app = fx.app();
-    add_drive(&mut app);
+    let dst = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     {
         let db = rusqlite::Connection::open(fx.env.env.suite_state_db()).unwrap();
         db.busy_timeout(DEADLINE).unwrap();
@@ -5981,7 +5985,77 @@ fn a_state_error_is_answered_in_plain_words_naming_no_path_or_sqlite_text() {
     for line in &lines {
         assert!(!line.contains("no such table"), "{line}");
     }
+    let sighting: Vec<String> = logs
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| {
+            l.contains("the backup drive's last sighting can't be recorded") && l.contains(&dst)
+        })
+        .cloned()
+        .collect();
+    assert!(!sighting.is_empty(), "the sighting's line is logged");
+    for line in &sighting {
+        assert!(line.contains("kind=\"io\""), "{line}");
+        for leak in [root.as_str(), "no such table", "backup_destinations"] {
+            assert!(!line.contains(leak), "{leak} in {line}");
+        }
+    }
     drop(agent);
+    drop(app);
+    fx.stop();
+}
+
+/// A fault in `backup/sheet_shown` once it cleared the add's mark, before the add is decided:
+/// the add is undone, and its undo records the mark again before anything else, so a core
+/// that stops then (here at `backup.before_unseen_undo`) leaves the add to the next start, which
+/// finishes undoing it (no folder, record or entry) and never lists it as a drive that stands.
+#[test] // spec: OPS-050
+fn an_undo_after_an_acknowledgements_clear_marks_the_add_again_first() {
+    let mut fx = Fx::new();
+    fx.fp.on(
+        "backup.mark_cleared",
+        Box::new(|| panic!("the test faults the acknowledgement once the mark is cleared")),
+    );
+    let stopped = fx.count("backup.before_unseen_undo");
+    fx.fp.on(
+        "backup.before_unseen_undo",
+        Box::new(|| Err(std::io::Error::other("the core stops here"))),
+    );
+    let mut app = fx.app();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let added = add_approved(&mut app, &args, &next_key());
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    let id = added["structured"]["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let faulted = sheet_shown(&mut app, &added);
+    assert_eq!(faulted["result"]["error"]["code"], "core.bug", "{faulted}");
+    wait_until("the undo stops where the core stops", || {
+        stopped.load(Ordering::SeqCst) == 1
+    });
+    assert_eq!(
+        unseen_marks(&fx.env),
+        std::slice::from_ref(&id),
+        "marked again before the stop"
+    );
+    drop(app);
+    fx.stop();
+    fx.start();
+    let mut app = fx.app();
+    let listed = app.tool("backup.destinations", json!({}), None);
+    for d in listed["structured"]["destinations"].as_array().unwrap() {
+        assert_eq!(
+            d["checking"], true,
+            "listed as a drive that stands: {listed}"
+        );
+    }
+    wait_until("the next start finishes the undo", || undone(&fx));
+    assert!(fx.store.get(&entry(&id)).unwrap().is_none());
+    let listed = app.tool("backup.destinations", json!({}), None);
+    assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
     drop(app);
     fx.stop();
 }

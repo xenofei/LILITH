@@ -543,7 +543,7 @@ pub async fn backup_holding(
         Ok(result) => result,
         Err(e) => {
             // The run's task panicked: the lock went with it.
-            tracing::error!(error = %e, "a backup run stopped unexpectedly");
+            tracing::error!(panicked = e.is_panic(), "a backup run stopped unexpectedly");
             Ok(RunResult {
                 ms: 0,
                 ..refused(&asked, &codes::BACKUP_TOOL, &end_line(End::Unexpected, ""))
@@ -595,7 +595,7 @@ async fn run(ctx: &RunCtx, destination: &str, tag: &str) -> Result<RunResult, Ca
             ));
         }
         Err(e) => {
-            tracing::warn!(destination, error = %e, "the backup destinations can't be read");
+            tracing::warn!(destination, code = %e.code(), "the backup destinations can't be read");
             return Ok(refused(
                 destination,
                 &codes::STORE_IO,
@@ -715,7 +715,11 @@ async fn attempt(
         }
     };
     if let Err(e) = records::set_seen(suite_db, id, unix_now(ctx.clock.as_ref())).await {
-        tracing::warn!(destination = id, error = %e, "the backup drive's last sighting can't be recorded");
+        tracing::warn!(
+            destination = id,
+            kind = e.kind(),
+            "the backup drive's last sighting can't be recorded"
+        );
     }
     if let Some(provider) = (ctx.facts.synced_by)(&repo) {
         return Ok(failed(
@@ -1031,7 +1035,11 @@ async fn size(suite_db: &StateDb, id: &str, repo: PathBuf) {
     match tokio::task::spawn_blocking(move || folder_size(&repo)).await {
         Ok(Ok(bytes)) => {
             if let Err(e) = records::set_size(suite_db, id, bytes).await {
-                tracing::warn!(destination = id, error = %e, "the backups' size can't be recorded");
+                tracing::warn!(
+                    destination = id,
+                    kind = e.kind(),
+                    "the backups' size can't be recorded"
+                );
             }
         }
         _ => tracing::info!(destination = id, "the backups' size couldn't be read"),
@@ -1063,7 +1071,7 @@ async fn record_run(
             .collect(),
     };
     if let Err(e) = records::set_run(db, &result.destination, workspace, &run, saved_at).await {
-        tracing::warn!(destination = %result.destination, error = %e, "the backup run can't be recorded");
+        tracing::warn!(destination = %result.destination, kind = e.kind(), "the backup run can't be recorded");
     }
 }
 
@@ -1195,7 +1203,10 @@ async fn pass(
     let (outcome, summary) = match ran {
         Ok(ran) => ran,
         Err(e) => {
-            tracing::error!(error = %e, "a backup pass's restic call stopped unexpectedly");
+            tracing::error!(
+                panicked = e.is_panic(),
+                "a backup pass's restic call stopped unexpectedly"
+            );
             return Pass::Failed(tool_failed(&Failure::new(End::Unexpected, ""), label));
         }
     };
@@ -1245,7 +1256,10 @@ async fn call(restic: &Restic, args: Vec<String>) -> Outcome {
     tokio::task::spawn_blocking(move || restic.run_unlocking(&args, |_| {}))
         .await
         .unwrap_or_else(|e| {
-            tracing::error!(error = %e, "a backup step's restic call stopped unexpectedly");
+            tracing::error!(
+                panicked = e.is_panic(),
+                "a backup step's restic call stopped unexpectedly"
+            );
             Outcome::Failed(Failure::new(End::Unexpected, ""))
         })
 }

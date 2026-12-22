@@ -131,6 +131,12 @@ pub const NAMES: &[&str] = &[
     // Plan 6c: in `backup.destination_remove`, before it waits for the destinations' lock (a
     // test runs code here; an error changes nothing).
     "backup.before_remove_lock",
+    // Plan 6c: in a live add's undo, as it records the add's mark again before anything else,
+    // and in the left drives' retry of one it couldn't (errs: the mark isn't recorded).
+    "backup.unseen_remark",
+    // Plan 6c: in `backup/sheet_shown`, once the add's mark is cleared and before the add is
+    // decided (a test runs code here, a fault included; an error changes nothing).
+    "backup.mark_cleared",
     // Plan 6c: in the hub's open of a workspace, after the keys still pending of new backup
     // drives' adds undone while it wasn't open here were released, and before the rest of the
     // open (a test runs code here; an error changes nothing).

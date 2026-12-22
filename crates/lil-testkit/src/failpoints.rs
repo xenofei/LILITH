@@ -79,6 +79,9 @@ pub const NAMES: &[&str] = &[
     // Each look of that retry; a remove before it waits for the destinations' lock.
     "backup.left_look",
     "backup.before_remove_lock",
+    // A live undo's record of the add's mark again; an acknowledgement's mark just cleared.
+    "backup.unseen_remark",
+    "backup.mark_cleared",
     // The hub's open of a workspace, once the keys pending there of undone adds are released.
     "workspace.pending_keys_released",
     "backup.unseen_clear",
@@ -162,7 +165,7 @@ mod tests {
             "store.between_renames=abort,watch.start=unsupported,store.write_temp=disk_full"
         );
         // Every name and action of the closed lists is accepted.
-        assert_eq!((NAMES.len(), ACTIONS.len()), (67, 5));
+        assert_eq!((NAMES.len(), ACTIONS.len()), (69, 5));
         for name in NAMES {
             for action in ACTIONS {
                 assert_eq!(spec(&[(name, action)]), format!("{name}={action}"));

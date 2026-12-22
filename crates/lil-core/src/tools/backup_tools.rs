@@ -242,6 +242,9 @@ struct AddUndo {
     repo_id: String,
     /// `LILITH-Backups` was there before the add.
     existed: bool,
+    /// Its mark as the add recorded it, which its undo records again first
+    /// ([`Backups::mark_again`]).
+    mark: records::Unseen,
     /// Its entry in [`Backups::open_adds`], till the add stands or its undo is done.
     open: OpenAddGuard,
     /// `changing`, from when its undo takes it again till the undo is done; none before.
@@ -476,6 +479,11 @@ impl Drop for UnsavedAdd {
                         drop(undo);
                         return;
                     }
+                    // Its mark first, as [`Backups::finish_add`]'s undo.
+                    if !backups.mark_again(&undo).await {
+                        drop(undo);
+                        return;
+                    }
                     let released = match (released, release) {
                         (Some(released), _) => released,
                         (None, Some(release)) => release.release().await,
@@ -552,6 +560,9 @@ pub struct Backups {
     /// `backup.status` as `checking` ([`Backups::shown`]), and while any is left,
     /// `backup.destination_add` is refused ([`Backups::plan_add`]).
     unseen_left: Mutex<Vec<(String, Left)>>,
+    /// The marks of live adds whose undo couldn't record them again ([`Backups::mark_again`]):
+    /// the left drives' retry records each again, then undoes its add as a start's.
+    unmarked: Mutex<Vec<records::Unseen>>,
     /// The marks couldn't be read at this start ([`Backups::hide_unseen`]): every add is
     /// refused till the next start.
     marks_unread: AtomicBool,
@@ -861,22 +872,11 @@ fn invalid(message: impl Into<String>, trace_id: &str) -> ErrorBody {
 /// "Tools"): plain words, never the database's own error, which may name a path or be SQLite's.
 pub const STATE_UNREAD: &str = "LILITH couldn't read what it knows about backups. Try again; if it keeps failing, run lil doctor.";
 
-/// The kind of a state database's error, for a log line: never its text.
-pub(super) fn state_error_kind(e: &StateError) -> &'static str {
-    match e {
-        StateError::TooNew { .. } => "too_new",
-        StateError::Corrupt(_) => "corrupt",
-        StateError::HotJournal => "hot_journal",
-        StateError::Io(_) => "io",
-        StateError::ActorGone => "actor_gone",
-    }
-}
-
 /// `state.unavailable` with [`STATE_UNREAD`] for a state database's error `e`; the log gets
 /// only its kind.
 pub(super) fn state_error(e: &StateError, trace_id: &str) -> ErrorBody {
     tracing::warn!(
-        kind = state_error_kind(e),
+        kind = e.kind(),
         "a state database failed a backup or integrity tool"
     );
     ErrorBody::new(&codes::STATE_UNAVAILABLE, STATE_UNREAD, trace_id)
@@ -1142,6 +1142,7 @@ impl Backups {
             restoring: Mutex::new(None),
             unseen_hidden: Mutex::new(Vec::new()),
             unseen_left: Mutex::new(Vec::new()),
+            unmarked: Mutex::new(Vec::new()),
             marks_unread: AtomicBool::new(false),
             held_keys: Mutex::new(Vec::new()),
             blind: Mutex::new(Vec::new()),
@@ -1257,7 +1258,7 @@ impl Backups {
         for (record, checking) in records {
             let seen = matches!(drive::find(&record.drive(), &volumes), Found::Here(_));
             if seen && let Err(e) = records::set_seen(db, &record.id, now).await {
-                tracing::warn!(destination = %record.id, error = %e, "the backup drive's last sighting can't be recorded");
+                tracing::warn!(destination = %record.id, kind = e.kind(), "the backup drive's last sighting can't be recorded");
             }
             let learned = records::learned(db, &record.id)
                 .await
@@ -2218,6 +2219,7 @@ impl Backups {
         // sheet is acknowledged by the app that asked undoes the add at its next start
         // ([`Backups::undo_unseen`]).
         let fresh = plan.first.is_none();
+        let mut mark = None;
         if fresh {
             let unseen = records::Unseen {
                 id: id.clone(),
@@ -2236,6 +2238,7 @@ impl Backups {
                 return Err(state_error(&e, trace));
             }
             self.hide(&id);
+            mark = Some(unseen);
         }
         if let Err(e) = records::add(&self.env, &record, &self.fp).await {
             self.undo(&plan.volume.root, Some(&record.repo_id), &id, existed)
@@ -2247,7 +2250,7 @@ impl Backups {
         }
         if let Err(e) = self.shared.secrets.set(&entry(&id), &password) {
             if let Err(e) = records::remove(&self.env, &id, &self.fp).await {
-                tracing::error!(destination = %id, error = %e, "a backup destination whose password couldn't be saved couldn't be forgotten");
+                tracing::error!(destination = %id, code = %e.code(), "a backup destination whose password couldn't be saved couldn't be forgotten");
             }
             self.undo(&plan.volume.root, Some(&record.repo_id), &id, existed)
                 .await;
@@ -2272,7 +2275,7 @@ impl Backups {
             }
         });
         drop(password);
-        if recovery_sheet.is_some() {
+        if let Some(mark) = mark.filter(|_| recovery_sheet.is_some()) {
             let undoing = Arc::new(AtomicBool::new(false));
             let ack = Arc::new(SheetAck::default());
             self.open_adds
@@ -2301,6 +2304,7 @@ impl Backups {
                     root: plan.volume.root.clone(),
                     repo_id: record.repo_id.clone(),
                     existed,
+                    mark,
                     open: OpenAddGuard {
                         backups: self.me.clone(),
                         id: id.clone(),
@@ -2405,6 +2409,13 @@ impl Backups {
                 } else {
                     tracing::warn!(destination = %id, "a new backup drive's recovery sheet never reached the app that asked: the add is undone");
                 }
+                // Its mark first, so a stop from here on leaves it to the next start.
+                if let Some(undo) = unsaved.undo()
+                    && !backups.mark_again(undo).await
+                {
+                    unsaved.disarm();
+                    return;
+                }
                 if backups.fp.hit("backup.before_unseen_undo").is_err() {
                     // As if the core stopped here: its next start undoes the add.
                     unsaved.disarm();
@@ -2420,7 +2431,7 @@ impl Backups {
                 if released
                     && let Err(e) = records::set_key_released(backups.states.suite(), &id).await
                 {
-                    tracing::warn!(destination = %id, error = %e, "an undone add's released key can't be recorded");
+                    tracing::warn!(destination = %id, kind = e.kind(), "an undone add's released key can't be recorded");
                 }
                 if let Some(undo) = unsaved.undo() {
                     backups.undo_add(undo, released).await;
@@ -2430,6 +2441,13 @@ impl Backups {
             return None;
         }
         tracing::warn!(destination = %id, "a new backup drive's recovery sheet would never be seen: the add is undone");
+        // Its mark first, as above.
+        if let Some(undo) = unsaved.undo()
+            && !self.mark_again(undo).await
+        {
+            unsaved.disarm();
+            return None;
+        }
         // The key first, as above: the entry that refuses a replay goes with the undo.
         let released = unsaved.release_key().await;
         let undone = match unsaved.undo() {
@@ -2556,6 +2574,11 @@ impl Backups {
         match heard {
             Heard::Clearing(label, _clearing) => {
                 let cleared = self.clear_mark(destination).await;
+                if cleared.is_ok() {
+                    // A test may run code here, the mark cleared and the add not yet decided
+                    // (a fault here undoes the add: `Clearing`).
+                    let _ = self.fp.hit("backup.mark_cleared");
+                }
                 let stands = {
                     let adds = self
                         .open_adds
@@ -2587,7 +2610,11 @@ impl Backups {
                     return Ok(());
                 }
                 if let Err(e) = cleared {
-                    tracing::error!(destination, error = %e, "a new backup drive's mark can't be cleared at its acknowledgement: refused, the add is undone");
+                    tracing::error!(
+                        destination,
+                        kind = e,
+                        "a new backup drive's mark can't be cleared at its acknowledgement: refused, the add is undone"
+                    );
                     return Err(ErrorBody::new(
                         &codes::STATE_UNAVAILABLE,
                         format!("Nothing was added. Add {label} as a backup drive again."),
@@ -2759,6 +2786,47 @@ impl Backups {
             .push((scope, key, undo.id.clone(), Some(undo.label.clone())));
     }
 
+    /// The first step of a live add's undo, before its key or anything else goes: records the
+    /// add's mark again ([`records::mark_unseen_again`]), which an acknowledgement weighed
+    /// meanwhile may have cleared ([`Backups::sheet_shown`]), so a stop from here on leaves the
+    /// add to the next start, never listed as a drive that stands. Taken after any such
+    /// acknowledgement's clear (its `weighing`), and once the add is being undone, so no clear
+    /// comes after. Whether the undo goes on: `false` when the add stands (acknowledged first;
+    /// it is listed) or its mark can't be recorded: then it is left as an undo whose record
+    /// stays is ([`Left::Unremoved`], still hidden and refused), and the left drives' retry
+    /// records the mark and undoes it ([`Backups::decide_left`]).
+    async fn mark_again(&self, undo: &AddUndo) -> bool {
+        if !undo.open.begin_undo() {
+            tracing::warn!(destination = %undo.id, "a new backup drive's sheet was acknowledged before its undo began: it stands");
+            self.list_standing(&undo.id).await;
+            return false;
+        }
+        let _weighed = undo.open.ack.weighing.lock().await;
+        let marked = match self.fp.hit("backup.unseen_remark") {
+            Ok(()) => records::mark_unseen_again(self.states.suite(), &undo.mark, self.now())
+                .await
+                .map_err(|e| e.kind()),
+            Err(_) => Err("io"),
+        };
+        let Err(kind) = marked else {
+            return true;
+        };
+        tracing::error!(destination = %undo.id, kind, "an unsettled add's mark can't be recorded again: nothing is undone, and the left drives' retry tries again");
+        // Hidden and left: a retry with its key is refused in the left drive's words.
+        self.unmarked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(undo.mark.clone());
+        let mut left = self
+            .unseen_left
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !left.iter().any(|(l, _)| *l == undo.id) {
+            left.push((undo.id.clone(), Left::Unremoved));
+        }
+        false
+    }
+
     /// Undoes an add that made the password: its record, then its entry and folders (a record
     /// that can't be removed keeps its entry too); whether it was undone. Unlike a start's undo
     /// ([`Backups::undo_unseen`]), it reads no `snapshots` first: from its mark until this undo
@@ -2782,7 +2850,7 @@ impl Backups {
         let changing = self.changing.clone().lock_owned().await;
         *undo.changing.lock().unwrap_or_else(PoisonError::into_inner) = Some(changing);
         if let Err(e) = records::remove(&self.env, id, &self.fp).await {
-            tracing::error!(destination = %id, error = %e, "the add whose sheet would never be seen couldn't be undone: its record stays, and the left drives' retry undoes it");
+            tracing::error!(destination = %id, code = %e.code(), "the add whose sheet would never be seen couldn't be undone: its record stays, and the left drives' retry undoes it");
             if !released {
                 self.keep_key_refused(undo);
             }
@@ -2823,7 +2891,7 @@ impl Backups {
         } else {
             self.keep_key_refused(undo);
             if let Err(e) = records::flag_removed(self.states.suite(), id).await {
-                tracing::error!(destination = %id, error = %e, "an undone add's mark can't be recorded as removed; the next start checks it again");
+                tracing::error!(destination = %id, kind = e.kind(), "an undone add's mark can't be recorded as removed; the next start checks it again");
             }
             self.unhide(id);
         }
@@ -2836,18 +2904,23 @@ impl Backups {
     /// It is listed again ([`Backups::records`]).
     async fn forget_unseen(&self, id: &str) {
         if let Err(e) = self.clear_mark(id).await {
-            tracing::error!(destination = id, error = %e, "a new backup drive's mark can't be cleared; the next start checks it again");
+            tracing::error!(
+                destination = id,
+                kind = e,
+                "a new backup drive's mark can't be cleared; the next start checks it again"
+            );
         }
         self.unhide(id);
     }
 
-    /// Clears the new drive `id`'s mark (the fail point `backup.unseen_clear` errs it).
-    async fn clear_mark(&self, id: &str) -> Result<(), String> {
+    /// Clears the new drive `id`'s mark (the fail point `backup.unseen_clear` errs it); its
+    /// error's kind ([`StateError::kind`]; `io` for the fail point), never its text.
+    async fn clear_mark(&self, id: &str) -> Result<(), &'static str> {
         match self.fp.hit("backup.unseen_clear") {
             Ok(()) => records::clear_unseen(self.states.suite(), id)
                 .await
-                .map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
+                .map_err(|e| e.kind()),
+            Err(_) => Err("io"),
         }
     }
 
@@ -3128,6 +3201,34 @@ impl Backups {
         }
     }
 
+    /// Records again each mark a live add's undo couldn't ([`Backups::mark_again`]); one
+    /// recorded is then decided as any left drive is.
+    async fn mark_unmarked(&self) {
+        let unmarked = self
+            .unmarked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for mark in unmarked {
+            let marked = match self.fp.hit("backup.unseen_remark") {
+                Ok(()) => records::mark_unseen_again(self.states.suite(), &mark, self.now())
+                    .await
+                    .map_err(|e| e.kind()),
+                Err(_) => Err("io"),
+            };
+            match marked {
+                Ok(()) => self
+                    .unmarked
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .retain(|m| m.id != mark.id),
+                Err(kind) => {
+                    tracing::warn!(destination = %mark.id, kind, "an unsettled add's mark still can't be recorded; tried again soon");
+                }
+            }
+        }
+    }
+
     /// One round of [`Backups::retry_left`]: the left drives due now (each away one whose volume
     /// is connected; when `due`, each one that failed or is held too) are decided as the start's
     /// pass decides them, one change of the destinations at a time under the same lock, with
@@ -3166,6 +3267,9 @@ impl Backups {
             .away_here
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = here;
+        if due {
+            self.mark_unmarked().await;
+        }
         let Ok(marks) = records::unseen(self.states.suite()).await else {
             tracing::warn!("the new backup drives left checking can't be read; tried again soon");
             return;
@@ -3377,7 +3481,11 @@ impl Backups {
     async fn decided(&self, id: &str, undone: bool) {
         if undone {
             if let Err(e) = records::drive_undone(self.states.suite(), id).await {
-                tracing::error!(destination = id, error = %e, "an undone add's mark can't be recorded as done with; the next start checks it again");
+                tracing::error!(
+                    destination = id,
+                    kind = e.kind(),
+                    "an undone add's mark can't be recorded as done with; the next start checks it again"
+                );
             }
             self.unhide(id);
         } else {
@@ -3741,7 +3849,7 @@ impl Backups {
                     .map_err(|e| e.to_error(trace_id))?;
                 if let Err(e) = self.shared.secrets.set(&entry(&id), &password) {
                     if let Err(e) = records::remove(&self.env, &id, &self.fp).await {
-                        tracing::error!(destination = %id, error = %e, "a reconnected destination whose password couldn't be saved couldn't be forgotten");
+                        tracing::error!(destination = %id, code = %e.code(), "a reconnected destination whose password couldn't be saved couldn't be forgotten");
                     }
                     return Err(saved_entry(e));
                 }
@@ -3833,7 +3941,7 @@ impl Backups {
             let learned = match read {
                 Ok(learned) => learned,
                 Err(e) => {
-                    tracing::warn!(destination = %record.id, error = %e, "what this backup drive's runs learned can't be read");
+                    tracing::warn!(destination = %record.id, kind = e.kind(), "what this backup drive's runs learned can't be read");
                     unread = true;
                     checks.push((
                         format!("backup.drive.{}", record.id),
@@ -3846,7 +3954,7 @@ impl Backups {
             match records::workspace_ok(db, &record.id, workspace).await {
                 Ok(at) => newest_ok = newest_ok.max(at),
                 Err(e) => {
-                    tracing::warn!(destination = %record.id, error = %e, "this workspace's backups to the drive can't be read");
+                    tracing::warn!(destination = %record.id, kind = e.kind(), "this workspace's backups to the drive can't be read");
                     unread = true;
                 }
             }
@@ -4107,7 +4215,7 @@ impl Backups {
                 continue;
             }
             if let Err(e) = records::set_key_released(suite, &mark.id).await {
-                tracing::warn!(destination = %mark.id, error = %e, "an undone add's released key can't be recorded");
+                tracing::warn!(destination = %mark.id, kind = e.kind(), "an undone add's released key can't be recorded");
             }
             self.held_keys
                 .lock()
@@ -4442,22 +4550,23 @@ impl Backups {
         // A mark a stopped core left for it (or one that can't be read) is flagged first, so a
         // later start never touches its drive, even when the mark can't be cleared below; if
         // even that can't be written, nothing is removed. With no mark, nothing is written.
+        // Errors as their kind ([`StateError::kind`]; `io` for a fail point), never their text.
         let marked = match self.fp.hit("backup.unseen_read") {
             Ok(()) => records::unseen(self.states.suite())
                 .await
-                .map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
+                .map_err(|e| e.kind()),
+            Err(_) => Err("io"),
         }
         .map(|marks| marks.into_iter().find(|m| m.id == record.id));
         let flagged = match (&marked, self.fp.hit("backup.unseen_flag")) {
             (Ok(None), _) => Ok(()),
             (_, Ok(())) => records::flag_removed(self.states.suite(), &record.id)
                 .await
-                .map_err(|e| e.to_string()),
-            (_, Err(e)) => Err(e.to_string()),
+                .map_err(|e| e.kind()),
+            (_, Err(_)) => Err("io"),
         };
         if let Err(e) = flagged {
-            tracing::error!(destination = %record.id, error = %e, "a backup drive's remove can't be recorded; nothing is removed");
+            tracing::error!(destination = %record.id, kind = e, "a backup drive's remove can't be recorded; nothing is removed");
             return Err(ErrorBody::new(
                 &codes::STATE_UNAVAILABLE,
                 remove_unrecorded(&record.label),
@@ -4855,7 +4964,7 @@ impl Backups {
         let outcome = loop {
             tokio::select! {
                 ended = &mut ran => break ended.unwrap_or_else(|e| {
-                    tracing::error!(error = %e, "a restore's restic call stopped unexpectedly");
+                    tracing::error!(panicked = e.is_panic(), "a restore's restic call stopped unexpectedly");
                     restic::Outcome::Failed(restic::Failure::new(End::Unexpected, ""))
                 }),
                 Some(percent) = rx.recv() => job.progress(percent.min(100), 100, None),

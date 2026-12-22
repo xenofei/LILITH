@@ -143,6 +143,20 @@ pub enum StateError {
     ActorGone,
 }
 
+impl StateError {
+    /// The error's kind, for a log line: never its text, which may name a path or be SQLite's
+    /// own (OPS-103).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            StateError::TooNew { .. } => "too_new",
+            StateError::Corrupt(_) => "corrupt",
+            StateError::HotJournal => "hot_journal",
+            StateError::Io(_) => "io",
+            StateError::ActorGone => "actor_gone",
+        }
+    }
+}
+
 impl std::fmt::Display for StateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

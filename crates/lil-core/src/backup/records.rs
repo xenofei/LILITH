@@ -649,6 +649,38 @@ pub async fn mark_unseen(db: &StateDb, unseen: &Unseen, utc: i64) -> Result<(), 
     .await
 }
 
+/// Records `unseen` again, made at `utc`, unless a row for its id is there (kept as it is): a
+/// live add's undo puts back a mark an acknowledgement may have cleared, before it removes
+/// anything.
+///
+/// # Errors
+/// The database's errors.
+pub async fn mark_unseen_again(db: &StateDb, unseen: &Unseen, utc: i64) -> Result<(), StateError> {
+    let u = unseen.clone();
+    db.call(move |conn| {
+        conn.execute(
+            "INSERT OR IGNORE INTO backup_unseen_sheets
+                 (id, volume_guid, repo_id, existed, workspace, scope, key, key_released,
+                  marked_utc)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                u.id,
+                u.volume_guid,
+                u.repo_id,
+                i64::from(u.existed),
+                u.workspace,
+                u.scope,
+                u.key,
+                i64::from(u.key_released),
+                utc
+            ],
+        )
+        .map(drop)
+        .map_err(|e| sql(&e))
+    })
+    .await
+}
+
 /// Every new drive whose recovery sheet nobody is known to have seen, oldest first.
 ///
 /// # Errors

@@ -13,7 +13,8 @@
 //! `args_contain` strings is one of its arguments (an empty list matches any call), writes that
 //! row's `stdout` lines to its standard output and exits with its `exit`. A row may also have
 //! `"stderr": [...]`, lines written to its standard error; `"line_ms": n`, a wait before each
-//! `stdout` line (a call that runs a while, printing as it goes); `"wait_for": "<path>"`, a file
+//! `stdout` line (a call that runs a while, printing as it goes); `"repeat": n`, how many times
+//! its `stdout` lines are written over (once by default); `"wait_for": "<path>"`, a file
 //! it waits for (up to a minute) before its first line, so a test decides when the call goes
 //! on; `"times": n`, after which the row matches no more calls (its uses are counted in the
 //! file `<script>.used`, so a first call can fail and the retry succeed); and `"files": {"<a/b>":
@@ -109,7 +110,9 @@ fn run(args: &[String]) -> Result<i32, String> {
         }
         let line_ms = row["line_ms"].as_u64().unwrap_or(0);
         let mut out = std::io::stdout().lock();
-        for l in row["stdout"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        let lines = row["stdout"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let repeat = usize::try_from(row["repeat"].as_u64().unwrap_or(1)).unwrap_or(usize::MAX);
+        for l in std::iter::repeat_n(lines, repeat).flatten() {
             let l = l.as_str().ok_or("a stdout line isn't a string")?;
             if line_ms > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(line_ms));
