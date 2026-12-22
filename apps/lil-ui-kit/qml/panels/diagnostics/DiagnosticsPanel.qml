@@ -106,6 +106,9 @@ Rectangle {
     Accessible.role: Accessible.Pane
     Accessible.name: title
 
+    // Docked or floated: the new window's focus item, though no focus changed there.
+    Window.onWindowChanged: _lastFocus = Window.window ? Window.window.activeFocusItem : null
+
     onIsOnScreenChanged: settle.restart()
 
     Component.onCompleted: settle.restart()
