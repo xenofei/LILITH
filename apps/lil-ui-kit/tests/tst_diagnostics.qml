@@ -2202,8 +2202,10 @@ TestCase {
         verify(shows(detail, "This is taking longer than usual."), texts(detail).join(" | "))
         const reads = callsOf(core, "diagnostics.finding").length
 
-        // The card can sit below the window's edge, out of a mouse's reach: the button's own click.
-        detail.slowLine.button.click()
+        // A click lands where the line is laid out: the line shows as `slow` turns true, and the
+        // window places it at its next polish, so a click sent before that misses the button.
+        verify(waitForPolish(detail.Window.window), "laid out")
+        mouseClick(detail.slowLine.button)
         verify(core.cancelled.indexOf(check.id) >= 0, "the check's call is dropped here")
         answered[check.id] = true
         verify(!detail.running && detail.fixRepeater.itemAt(0).enabled, "the buttons are back")
