@@ -69,16 +69,16 @@
 //!
 //!    **Known limits.** These get through, by choice:
 //!    - an id with no hyphen (a letter and one or two digits, `X7`), since that matches too
-//!      much ordinary text and code;
-//!    - a label that starts with capitals instead of a task number (`ABC-some-word`), and a
-//!      finding id that starts with a review round's number (`R9-1`): both have the shape of
-//!      ordinary text (`GPU-only`);
+//!      much ordinary text and code; `Q` and a number is the exception, and is caught;
+//!    - a label that starts with capitals, or a capital and a digit, instead of a task number
+//!      (`ABC-some-word`, `X9-some-word`), and a finding id that starts with a review round's
+//!      number (`R9-1`): both have the shape of ordinary text (`GPU-only`);
 //!    - a label whose only part is one lowercase letter (`T<n>-x`), a capital word (`T<n>-FOO`)
 //!      or digits (`T<n>-7`);
 //!    - a plan 6c label after `/`, `.` or `-` (inside a path or a longer name);
 //!    - in Markdown `_italics_`, any id but a probe row;
-//!    - an id on the keep-list, which hides a probe row of that number (`R100`, `R128`), a
-//!      probe row with other letters, or inside quotes;
+//!    - an id on the keep-list, which hides a probe row of that number (`R100`, `R128`);
+//!    - a probe row with other letters, or inside quotes;
 //!    - an id in a commit's author or committer name;
 //!    - on a rewriting push, a second copy of an already public line at the same path.
 //!
