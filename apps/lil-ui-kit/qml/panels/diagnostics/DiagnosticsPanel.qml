@@ -15,7 +15,8 @@
 //
 // A `diagnostics/` link (APP-020: a notification's click, or any program's) opens a finding or the
 // list (showFinding), scrolled into view until you scroll. It marks nothing seen (FindingDetail);
-// a finding Diagnostics doesn't hold leaves the list with a line that says so.
+// a finding Diagnostics doesn't hold leaves the list with a line that says so, until the panel is
+// no longer shown.
 //
 // The export (QA-121): "Export diagnostics bundle" makes a preview (`diagnostics.bundle` with
 // `preview: true`, nothing written outside the diagnostics folder) and opens it over the panel
@@ -111,6 +112,12 @@ Rectangle {
 
     onIsOnScreenChanged: settle.restart()
 
+    // Read once, the line that a finding is no longer kept goes with the panel.
+    onShownChanged: {
+        if (!shown)
+            findingsList.gone = false
+    }
+
     Component.onCompleted: settle.restart()
 
     Timer {
@@ -125,18 +132,21 @@ Rectangle {
     }
 
     // Opens the finding a link names, or the list for "". A finding open already stays open under
-    // the list, and is then as one the link opened.
-    function showFinding(findingId) {
+    // the list, and is then as one the link opened. With `focus` the shell gave the panel the
+    // keyboard: an open bundle preview, which covers all of this, takes it.
+    function showFinding(findingId, focus) {
         findingDetail.fromLink = true
         findingsList.gone = false
         if (findingId === "") {
             scroller.follow(findingsList)
-            return
+        } else {
+            if (findingId === selectedFinding)
+                findingDetail.read.request()
+            selectedFinding = findingId
+            scroller.follow(findingDetail)
         }
-        if (findingId === selectedFinding)
-            findingDetail.read.request()
-        selectedFinding = findingId
-        scroller.follow(findingDetail)
+        if (focus && bundlePreview.opened && mayMoveFocus())
+            bundlePreview.takeFocus()
     }
 
     // Selects the bundle in Explorer, or says why it can't.
