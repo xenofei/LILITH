@@ -210,9 +210,10 @@ TestCase {
         verify(s.box.sizeChip.visible)
     }
 
-    // Esc sent to the box: a key goes to the window that has the focus, so the box's window is
-    // made the active one and the box's text holds the focus first (in a full run another test's
-    // window can still have it for a moment).
+    // Esc sent to the box. keyClick delivers to the active window's focus item and waits for
+    // neither, while the box's window, made for this test, becomes active when the platform says
+    // so: so the window is asked to be active, and the key goes once it is and the box's text
+    // holds the focus.
     function pressEscape(t) {
         t.host.requestActivate()
         tryVerify(() => t.host.active && t.box.textField.activeFocus, 2000, "the box has the focus")
@@ -263,11 +264,10 @@ TestCase {
         pressEscape(t)
         tryVerify(() => t.box.unsaved, 2000, "the refused save is noticed")
         verify(t.box.visible)
-        // A click lands where the button is laid out: wait till it is placed and sized.
+        // A click lands where the button is laid out. It turned visible with the refused save,
+        // and its row places it at the window's next polish: until then it sits at the row's
+        // start under "Save for later", which a click would press.
         verify(waitForPolish(t.host), "laid out")
-        waitForRendering(t.host.contentItem)
-        tryVerify(() => t.box.closeWithoutSavingButton.width > 0
-                  && t.box.closeWithoutSavingButton.height > 0, 2000, "the button is sized")
         mouseClick(t.box.closeWithoutSavingButton)
         tryVerify(() => !t.box.visible, 2000, "the button closes it")
     }
