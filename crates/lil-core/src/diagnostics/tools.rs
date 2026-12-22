@@ -315,20 +315,19 @@ struct Changed {
 }
 
 /// A refused change as the call's error: an id no finding has is
-/// `diagnostics.finding_unknown`; a closed finding can't be snoozed (`params.invalid`).
+/// `diagnostics.finding_unknown`; a closed finding can't be snoozed (`params.invalid`). Neither
+/// message holds the id, a detail that "Recent errors" would show.
 fn refused(r: &Refused, trace_id: &str) -> ErrorBody {
     match r {
-        Refused::Unknown(id) => ErrorBody::new(
+        Refused::Unknown(_) => ErrorBody::new(
             &codes::DIAGNOSTICS_FINDING_UNKNOWN,
-            format!("Diagnostics holds no finding {id}"),
+            "Diagnostics holds no finding with that id",
             trace_id.to_string(),
         ),
-        Refused::Closed(id) => ErrorBody::new(
+        Refused::Closed(_) => ErrorBody::new(
             &codes::PARAMS_INVALID,
-            format!(
-                "finding {id} is closed (verified fixed or dismissed); only an open one can be \
-                 snoozed or marked as fixed"
-            ),
+            "this finding is closed (verified fixed or dismissed); only an open one can be \
+             snoozed or marked as fixed",
             trace_id.to_string(),
         ),
         Refused::NotFuture(until_ms) => ErrorBody::new(
