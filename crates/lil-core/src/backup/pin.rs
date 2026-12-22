@@ -245,9 +245,7 @@ fn sha256_of(file: &mut File) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::fsops::{
-        append_line_locked, remove_file, touch_workspace_local_file, write_file_atomic,
-    };
+    use crate::store::fsops::{touch_workspace_local_file, write_file_atomic};
 
     #[test] // spec: OPS-049
     fn the_compiled_pin_is_the_checked_in_one() {
@@ -277,24 +275,6 @@ mod tests {
         );
         // A folder can't be read as restic.exe.
         assert_eq!(check(dir.path(), &pin), ExeState::Unreadable);
-    }
-
-    #[test] // spec: OPS-049
-    fn while_the_checked_handle_is_held_the_exe_cant_be_written_swapped_or_deleted() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("restic.exe");
-        write_file_atomic(&exe, b"pinned").unwrap();
-        let pin = Pin::for_tests_of_file(&exe);
-        let held = hold(&exe, &pin).expect("the pinned file");
-        // Another file renamed over it, a write into it and a delete are all refused.
-        assert!(write_file_atomic(&exe, b"swapped").is_err());
-        assert!(append_line_locked(&exe, "more").is_err());
-        assert!(remove_file(&exe).is_err());
-        // Another reader, as Windows is when it starts the exe, is let in.
-        assert_eq!(check(&exe, &pin), ExeState::Matches);
-        drop(held);
-        write_file_atomic(&exe, b"swapped").unwrap();
-        assert_eq!(check(&exe, &pin), ExeState::Mismatch);
     }
 
     /// The hash is read on every start: a file swapped for another of the same size, its

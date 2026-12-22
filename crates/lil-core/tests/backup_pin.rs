@@ -139,3 +139,31 @@ fn a_restic_exe_that_is_a_symbolic_link_is_refused() {
     }
     assert_eq!(pin::check(&link, &pin), ExeState::Linked);
 }
+
+/// Another file renamed over `target`, as a swap of the exe would be.
+#[allow(clippy::disallowed_methods)] // the test's own files, to show the swap is refused
+fn rename_over(target: &Path, other: &Path, backup: &Path) -> std::io::Result<()> {
+    lil_platform::fs::replace_file(target, other, backup)
+}
+
+/// While the checked handle is held, the pinned exe can't be written, swapped or deleted;
+/// another reader (as Windows is when it starts the exe) is let in.
+#[test] // spec: OPS-049
+fn while_the_checked_handle_is_held_the_exe_cant_be_written_swapped_or_deleted() {
+    use lil_core::store::fsops::{append_line_locked, remove_file};
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("restic.exe");
+    write_file(&exe, b"pinned");
+    let pin = Pin::for_tests_of_file(&exe);
+    let held = pin::hold(&exe, &pin).expect("the pinned file");
+    // Another file renamed over it, a write into it and a delete are all refused.
+    let other = dir.path().join("other.exe");
+    write_file(&other, b"swapped");
+    assert!(rename_over(&exe, &other, &dir.path().join("old.exe")).is_err());
+    assert!(append_line_locked(&exe, "more").is_err());
+    assert!(remove_file(&exe).is_err());
+    assert_eq!(pin::check(&exe, &pin), ExeState::Matches);
+    drop(held);
+    write_file(&exe, b"swapped");
+    assert_eq!(pin::check(&exe, &pin), ExeState::Mismatch);
+}

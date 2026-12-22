@@ -1589,9 +1589,20 @@ mod tests {
         lil_testkit::files::write_file(path, bytes);
     }
 
-    /// Removes a file of the test's own folder.
+    /// Takes a file out of the test's workspace: moved into the test's own temporary folder,
+    /// beside the workspace, so the pass finds it missing and nothing is hard-deleted.
     fn remove(path: &Path) {
-        lil_testkit::files::remove_file(path);
+        static TAKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let projects = path
+            .ancestors()
+            .find(|p| p.file_name().is_some_and(|n| n == "projects"))
+            .expect("a file in a workspace's projects");
+        let beside = projects
+            .parent()
+            .and_then(Path::parent)
+            .expect("the test's folder");
+        let n = TAKEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        crate::store::fsops::move_new(path, &beside.join(format!("taken-out-{n}"))).unwrap();
     }
 
     /// A workspace of two assets whose manifests record `files` (asset id, path in the asset
