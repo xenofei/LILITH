@@ -1968,7 +1968,11 @@ TestCase {
     // Nothing the owner reads names a code, a raw place or an id.
     function verifyPlainWords(list, codes) {
         for (const t of list) {
-            for (const raw of ["workspace:", "process:", "check:", "engine:", "F-0", "fr_", "claude_rules", "claude.rules"])
+            // A raw place is its kind and a colon with its value right after it ("workspace:0123");
+            // a colon and a space is words ("Orphans in the workspace: files no asset uses.").
+            for (const raw of ["workspace:", "process:", "check:", "engine:"])
+                verify(!new RegExp(raw + "\\S").test(t), raw + " in: " + t)
+            for (const raw of ["F-0", "fr_", "claude_rules", "claude.rules"])
                 verify(t.indexOf(raw) < 0, raw + " in: " + t)
             for (const code of codes)
                 verify(t.indexOf(code) < 0, code + " in: " + t)
@@ -2036,8 +2040,10 @@ TestCase {
         const headings = findingRows(panel).filter(r => r.startsGroup).map(r => r.finding.code)
         compare(headings, ["store.orphan", "confirm.denied"], "a heading per code of the roots")
         verify(shows(panel.findingsList, Words.findingTitle(core, "store.orphan")))
-        // A caused finding sits under its cause and says its own title on its row.
-        verify(shows(findingRows(panel)[2], Words.findingTitle(core, "check.workspace.orphans")))
+        // A caused finding sits under its cause and says its own title on its row: the workspace's
+        // orphans read apart from the orphan that causes them.
+        verify(shows(findingRows(panel)[2], "Orphans in the workspace: files no asset uses."),
+               texts(findingRows(panel)[2]).join(" | "))
         verify(shows(panel.findingsList, "3 times, last"))
         // It counts with its cause, so it points to it and doesn't say it needs you; a reader
         // hears the cause's title.
@@ -2051,6 +2057,31 @@ TestCase {
         verifyPlainWords(texts(panel.findingsList), ["store.orphan", "confirm.denied", "check.workspace.orphans"])
         for (const row of findingRows(panel))
             verifyPlainWords([LilShim.accessibleOf(row.button).name], ["store.orphan", "confirm.denied", "check.workspace.orphans"])
+    }
+
+    // The workspace's orphans standing alone (no orphan finding above them): the same short title
+    // heads their group and their page, and the page's "What happened" keeps its whole sentence.
+    function test_the_workspace_orphans_title_reads_alone() { // spec: QA-111, QA-113
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const title = "Orphans in the workspace: files no asset uses."
+        const f = Shapes.finding({id: "F-0a1b2f", code: "check.workspace.orphans", place: "check:workspace.orphans",
+                                  state: "ongoing"})
+        loadDiagnostics(core, [f])
+        tryVerify(() => panel.findingsList.repeater.count === 1, 5000)
+        const row = findingRows(panel)[0]
+        verify(row.startsGroup, "a group of its own")
+        verify(shows(row, title), texts(row).join(" | "))
+        verify(shows(row, "Needs you"), "it needs you, with no cause above it")
+        compare(Words.findingTitle(core, f.code), title)
+        panel.findingsList.selected(f.id)
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(f, [])))
+        tryCompare(panel.findingDetail, "title", title, 5000)
+        const page = core.explanationPage("check.workspace.orphans")
+        verify(page.happened.indexOf(title) < 0, "the page keeps its own sentence")
+        tryVerify(() => shows(panel.findingDetail, "What happened: " + page.happened), 5000,
+                  texts(panel.findingDetail).join(" | "))
     }
 
     function test_a_fix_button_runs_the_cores_fix_and_offers_undo() { // spec: QA-114, QA-111
@@ -2747,8 +2778,10 @@ TestCase {
         const hits = []
         for (const t0 of list) {
             const t = String(t0).replace(/[\u200E\u2068\u2069\uFEFF\u200B]/g, "")
+            // A raw place: its kind and a colon with its value right after it (not a colon and a
+            // space, as words have).
             for (const raw of ["workspace:", "process:", "check:", "qml:", "engine:", "volume:"]) {
-                if (t.indexOf(raw) >= 0)
+                if (new RegExp(raw + "\\S").test(t))
                     hits.push(raw + " in: " + t)
             }
             if (/\bF-[0-9a-f]{6}\b/.test(t))
