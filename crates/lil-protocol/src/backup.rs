@@ -12,9 +12,9 @@
 //!
 //! Each needs [`BACKUPS_CAPABILITY`] in the session's shared capabilities, after the hello. The
 //! first three are for `cli` sessions only (the two reconnect methods also a hello with
-//! `non_interactive: false`); `backup/sheet_shown` is for the `ui:*` or `cli` session that got
-//! the add's answer, for that add only; `backup/add_state` for any `ui:*` or `cli` session.
-//! Any other call gets `caller.not_allowed` (or, for
+//! `non_interactive: false`); `backup/sheet_shown` is for the `ui:*` session that got the add's
+//! answer (only the app adds a drive), for that add only; `backup/add_state` for any `ui:*` or
+//! `cli` session. Any other call gets `caller.not_allowed` (or, for
 //! `backup/sheet_shown` naming no drive being added, `params.invalid`). Params are parsed
 //! strictly: an unknown field is -32602. `Debug` never shows a password.
 

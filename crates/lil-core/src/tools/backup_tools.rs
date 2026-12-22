@@ -7,7 +7,7 @@
 //! | `backup.destinations` | read | `{}` | `{destinations: [record], candidates: [drive]}` |
 //! | `backup.list` | read | `{destination, cursor?}` | `{destination, backups, next_cursor?}`, newest first |
 //! | `backup.run` | write, a job | `{destination?, tag?}` | `{job}`; the job's result `{results}` |
-//! | `backup.destination_add` | write, asks every caller | `{kind: "drive", volume_guid, label?}` | `{destination, recovery_sheet}` |
+//! | `backup.destination_add` | write, asks every caller; the app (`ui:*`) only | `{kind: "drive", volume_guid, label?}` | `{destination, recovery_sheet}` |
 //! | `backup.destination_remove` | write, asks every caller | `{id}` | `{id}` |
 //! | `backup.restore` | write, a job | `{destination, backup_id, what, to}` | `{job}`; the job's result `{folder, outcome, files, bytes, verified, mismatched, overlay}` |
 //!
@@ -238,7 +238,9 @@ struct UnsavedAdd {
 struct AddUndo {
     id: String,
     label: String,
-    root: std::path::PathBuf,
+    /// Its drive's volume GUID: its folders are found again by it ([`Backups::undo`]), never
+    /// by the mount path the add saw.
+    volume_guid: String,
     repo_id: String,
     /// `LILITH-Backups` was there before the add.
     existed: bool,
@@ -771,6 +773,27 @@ fn still_checking_message(label: &str, left: Left, adding: bool) -> String {
              you can remove {label} in the Backups panel."
         ),
     }
+}
+
+/// The volume `guid` names among `volumes` (those connected now), if any: how an undo finds
+/// the drive whose folders it removes, never by a mount path ([`Backups::undo`],
+/// [`Backups::undo_left`]).
+fn volume_here(volumes: &[Volume], guid: &str) -> Option<Volume> {
+    volumes
+        .iter()
+        .find(|v| v.guid.eq_ignore_ascii_case(guid))
+        .cloned()
+}
+
+/// What [`Backups::undo`] did with an add's folders on its drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Folders {
+    /// Removed (or never made).
+    Gone,
+    /// Its drive isn't connected: nothing was removed, on any drive.
+    Away,
+    /// Its drive is here, but they couldn't all be removed.
+    Stay,
 }
 
 /// Whether the drive destination `drive` is connected now, by its volume and marker
@@ -2265,17 +2288,19 @@ impl Backups {
                 removed: false,
             };
             if let Err(e) = records::mark_unseen(self.states.suite(), &unseen, self.now()).await {
-                self.undo(&plan.volume.root, Some(&record.repo_id), &id, existed)
+                // No mark to leave it to: with its drive away, its folders stay there.
+                self.undo(&plan.volume.guid, Some(&record.repo_id), &id, existed)
                     .await;
                 return Err(state_error(&e, trace));
             }
             self.hide(&id);
         }
         if let Err(e) = records::add(&self.env, &record, &self.fp).await {
-            self.undo(&plan.volume.root, Some(&record.repo_id), &id, existed)
+            let folders = self
+                .undo(&plan.volume.guid, Some(&record.repo_id), &id, existed)
                 .await;
             if fresh {
-                self.forget_unseen(&id).await;
+                self.undone_add(&id, folders).await;
             }
             return Err(e.to_error(trace));
         }
@@ -2299,11 +2324,15 @@ impl Backups {
                 } else {
                     listed = true;
                 }
+                // Its record stays, so the panel shows it (as checking, or as listed): it is
+                // announced as any change of the destinations is.
+                self.changed(Some(&id), None, None).await;
             } else {
-                self.undo(&plan.volume.root, Some(&record.repo_id), &id, existed)
+                let folders = self
+                    .undo(&plan.volume.guid, Some(&record.repo_id), &id, existed)
                     .await;
                 if fresh {
-                    self.forget_unseen(&id).await;
+                    self.undone_add(&id, folders).await;
                 }
             }
             let mut message = format!(
@@ -2357,7 +2386,7 @@ impl Backups {
                 undo: Some(AddUndo {
                     id: id.clone(),
                     label: record.label.clone(),
-                    root: plan.volume.root.clone(),
+                    volume_guid: plan.volume.guid.clone(),
                     repo_id: record.repo_id.clone(),
                     existed,
                     open: OpenAddGuard {
@@ -3014,19 +3043,22 @@ impl Backups {
                 true
             }
         };
-        self.undo(&undo.root, Some(&undo.repo_id), id, undo.existed)
+        let folders = self
+            .undo(&undo.volume_guid, Some(&undo.repo_id), id, undo.existed)
             .await;
-        if entry_stays {
+        // Something stays (its entry, or its folders: its drive away, or a removal that
+        // failed): its mark stays, and the left drives' retry finishes it, as a start's undo
+        // whose record is gone ([`Backups::undo_left`]).
+        let remnant = match folders {
+            Folders::Away => Some(Left::RemnantsAway),
+            Folders::Stay => Some(Left::Remnants),
+            Folders::Gone => entry_stays.then_some(Left::Remnants),
+        };
+        if let Some(remnant) = remnant {
             if !released {
                 self.keep_key_refused(undo);
             }
-            let mut left = self
-                .unseen_left
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if !left.iter().any(|(l, _)| l == id) {
-                left.push((id.to_string(), Left::Remnants));
-            }
+            self.set_remnant(id, remnant);
         } else if released {
             self.forget_unseen(id).await;
         } else {
@@ -3503,12 +3535,7 @@ impl Backups {
             );
             return Ok(false);
         }
-        let here = |volumes: &[Volume]| {
-            volumes
-                .iter()
-                .find(|v| v.guid.eq_ignore_ascii_case(&mark.volume_guid))
-                .cloned()
-        };
+        let here = |volumes: &[Volume]| volume_here(volumes, &mark.volume_guid);
         // A record of another repository took the id since: neither it nor its entry is the
         // add's. No record: the core stopped before it saved one, or it was removed.
         let had_record = saved.iter().any(|r| r.id == mark.id);
@@ -4448,7 +4475,7 @@ impl Backups {
             .await
         };
         if let Err(e) = made {
-            self.undo(&root, None, id, existed).await;
+            self.undo(&plan.volume.guid, None, id, existed).await;
             return Err(io_error(
                 "The backup folder can't be made on the drive",
                 &e,
@@ -4469,13 +4496,13 @@ impl Backups {
         .await;
         drop(operation);
         if let Some(e) = restic_error(outcome, &plan.label, trace) {
-            self.undo(&root, None, id, existed).await;
+            self.undo(&plan.volume.guid, None, id, existed).await;
             return Err(e);
         }
         let Some(repo_id) =
             repo_id.filter(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_hexdigit()))
         else {
-            self.undo(&root, None, id, existed).await;
+            self.undo(&plan.volume.guid, None, id, existed).await;
             return Err(ErrorBody::new(
                 &codes::BACKUP_TOOL,
                 no_repo_id(&plan.label),
@@ -4497,7 +4524,7 @@ impl Backups {
             blocking(move || fsops::move_new(&temp, &repo)).await
         };
         if let Err(e) = moved {
-            self.undo(&root, None, id, existed).await;
+            self.undo(&plan.volume.guid, None, id, existed).await;
             return Err(io_error(
                 "The new backups' folder can't be set up on the drive",
                 &e,
@@ -4512,7 +4539,8 @@ impl Backups {
             .await
         };
         if let Err(e) = marked {
-            self.undo(&root, Some(&repo_id), id, existed).await;
+            self.undo(&plan.volume.guid, Some(&repo_id), id, existed)
+                .await;
             return Err(io_error(
                 "The new backups' folder can't be set up on the drive",
                 &e,
@@ -4616,18 +4644,61 @@ impl Backups {
     /// Removes what an add made under `root`: its temp folder, the repository folder `repo_id`
     /// when it got that far, and `LILITH-Backups` when the add made it (`!existed`) and it is
     /// left empty. Never another repository.
-    async fn undo(&self, root: &Path, repo_id: Option<&str>, id: &str, existed: bool) {
-        let (root, repo_id, owned) = (
-            root.to_path_buf(),
-            repo_id.map(str::to_string),
-            id.to_string(),
-        );
-        let gone = blocking(move || adding::undo(&root, &owned, repo_id.as_deref(), existed)).await;
-        if !gone {
+    /// Removes the folders the add `id` made on the drive of the volume `volume_guid`
+    /// ([`adding::undo`]): its temporary folder, its repository folder `repo_id` once it got
+    /// that far, and `LILITH-Backups` when the add made it (`!existed`) and it is empty. The
+    /// drive is looked up again by its GUID among the volumes connected now
+    /// ([`volume_here`]), never by the mount path the add saw, which another drive may have
+    /// taken since: with its drive away nothing is removed on any drive.
+    async fn undo(
+        &self,
+        volume_guid: &str,
+        repo_id: Option<&str>,
+        id: &str,
+        existed: bool,
+    ) -> Folders {
+        let volumes = self.volumes().await;
+        let Some(volume) = volume_here(&volumes, volume_guid) else {
+            tracing::warn!(
+                destination = id,
+                "a failed backup drive add's folders wait for its drive, which isn't connected"
+            );
+            return Folders::Away;
+        };
+        let (root, repo_id, owned) = (volume.root, repo_id.map(str::to_string), id.to_string());
+        if blocking(move || adding::undo(&root, &owned, repo_id.as_deref(), existed)).await {
+            Folders::Gone
+        } else {
             tracing::warn!(
                 destination = id,
                 "a failed backup drive add couldn't remove its new folder"
             );
+            Folders::Stay
+        }
+    }
+
+    /// Leaves the new drive `id`, its mark kept, to the left drives' retry as `remnant`
+    /// ([`Left::Remnants`] or [`Left::RemnantsAway`]): it finishes the undo's folders, and its
+    /// entry, as a start's undo with no record ([`Backups::undo_left`]).
+    fn set_remnant(&self, id: &str, remnant: Left) {
+        let mut left = self
+            .unseen_left
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match left.iter_mut().find(|(l, _)| l == id) {
+            Some(entry) => entry.1 = remnant,
+            None => left.push((id.to_string(), remnant)),
+        }
+    }
+
+    /// After an add that made the password failed (`fresh`) and undid what it made: its mark
+    /// goes once its folders are gone ([`Backups::forget_unseen`]); while they stay, its mark
+    /// stays and the left drives' retry finishes them ([`Backups::set_remnant`]).
+    async fn undone_add(&self, id: &str, folders: Folders) {
+        match folders {
+            Folders::Gone => self.forget_unseen(id).await,
+            Folders::Away => self.set_remnant(id, Left::RemnantsAway),
+            Folders::Stay => self.set_remnant(id, Left::Remnants),
         }
     }
 
@@ -5665,7 +5736,7 @@ pub fn register_backup_tools(reg: &mut Registry, backups: &Arc<Backups>) {
         typed_tool(
             "backup.destination_add",
             "Adds a connected drive as a backup destination: makes the backup password on first \
-             use, the repository and its marker. Asks every caller; ui and cli only.",
+             use, the repository and its marker. Asks every caller; the app only.",
             EffectClass::Write,
             BACKUP_MODULE,
             move |ctx, args: AddArgs| {

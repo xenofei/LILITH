@@ -893,7 +893,7 @@ impl Inner {
         if let (Some(db), Some(key)) = (db, &key)
             && let Err(e) = db.get().idem_forget(&scope, key).await
         {
-            tracing::warn!(tool = %p.name, trace_id, error = %e, "an undone call's idempotency row couldn't be released; a retry with its key finds that row as it is (the tool's replay hook may refuse it)");
+            tracing::warn!(tool = %p.name, trace_id, kind = e.kind(), "an undone call's idempotency row couldn't be released; a retry with its key finds that row as it is (the tool's replay hook may refuse it)");
         }
         replaced
     }
@@ -1679,16 +1679,22 @@ impl KeyRelease {
         let Some((db, scope, key)) = self.row else {
             return true;
         };
+        // The error's kind only: its text may name a path or be SQLite's own.
         let forgot = match self.fp.hit("tools.row_release") {
             Ok(()) => db
                 .get()
                 .idem_forget(&scope, &key)
                 .await
-                .map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
+                .map_err(|e| e.kind()),
+            Err(_) => Err("io"),
         };
-        if let Err(e) = &forgot {
-            tracing::warn!(scope, key, error = %e, "an undone call's idempotency row couldn't be released; its tool is told, to keep the key refused");
+        if let Err(kind) = &forgot {
+            tracing::warn!(
+                scope,
+                key,
+                kind,
+                "an undone call's idempotency row couldn't be released; its tool is told, to keep the key refused"
+            );
         }
         forgot.is_ok()
     }
@@ -1743,12 +1749,13 @@ impl Drop for Unsettled {
                 if released.is_err() {
                     fp.hold_ran_out(point);
                 }
+                // The error's kind only: its text may name a path or be SQLite's own.
                 let forgot = match fp.hit("tools.row_release") {
-                    Ok(()) => db.get().idem_forget(&scope, &key).await.map_err(|e| e.to_string()),
-                    Err(e) => Err(e.to_string()),
+                    Ok(()) => db.get().idem_forget(&scope, &key).await.map_err(|e| e.kind()),
+                    Err(_) => Err("io"),
                 };
-                if let Err(e) = forgot {
-                    tracing::warn!(scope, key, error = %e, "the idempotency row of an unsettled call couldn't be released; its tool is told through what it held, to keep the key refused");
+                if let Err(kind) = forgot {
+                    tracing::warn!(scope, key, kind, "the idempotency row of an unsettled call couldn't be released; its tool is told through what it held, to keep the key refused");
                     hold.keep_row();
                 }
                 drop(held);

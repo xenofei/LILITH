@@ -47,6 +47,8 @@ use serde_json::{Value, json};
 const GUID: &str = "{aaaaaaaa-0000-0000-0000-000000000001}";
 /// A second drive, always plugged in.
 const GUID2: &str = "{aaaaaaaa-0000-0000-0000-000000000002}";
+/// Another volume, mounted where the first drive was ([`Drive::swapped`]).
+const GUID3: &str = "{aaaaaaaa-0000-0000-0000-000000000003}";
 const REPO_ID: &str = "5f1e00aa";
 const FIRST: &str = "1111aaaa";
 const SECOND: &str = "2222bbbb";
@@ -161,6 +163,8 @@ struct Drive {
     mounted: Arc<AtomicBool>,
     /// Whether the second drive is a fixed or removable one (cleared: a network drive).
     fixed2: Arc<AtomicBool>,
+    /// Set: another volume ([`GUID3`]) is mounted where the first drive was, the first gone.
+    swapped: Arc<AtomicBool>,
     /// How many times the core has listed the volumes.
     volume_calls: Arc<AtomicUsize>,
     hold: Arc<Hold>,
@@ -271,6 +275,7 @@ impl Drive {
             log: env.root().join("calls.jsonl"),
             mounted: Arc::new(AtomicBool::new(true)),
             fixed2: Arc::new(AtomicBool::new(true)),
+            swapped: Arc::new(AtomicBool::new(false)),
             volume_calls: Arc::new(AtomicUsize::new(0)),
             hold: Arc::new(Hold::default()),
             pause: Arc::new(Pause::default()),
@@ -292,7 +297,7 @@ impl Drive {
 
     fn setup(&self, env: &TestEnv) -> Setup {
         let (root, root2, mounted) = (self.root.clone(), self.root2.clone(), self.mounted.clone());
-        let fixed2 = self.fixed2.clone();
+        let (fixed2, swapped) = (self.fixed2.clone(), self.swapped.clone());
         let (calls, hold) = (self.volume_calls.clone(), self.hold.clone());
         Setup {
             facts: Facts {
@@ -300,7 +305,11 @@ impl Drive {
                     calls.fetch_add(1, Ordering::SeqCst);
                     hold.pass();
                     let first = mounted.load(Ordering::SeqCst).then(|| Volume {
-                        guid: GUID.into(),
+                        guid: if swapped.load(Ordering::SeqCst) {
+                            GUID3.into()
+                        } else {
+                            GUID.into()
+                        },
                         root: root.clone(),
                         label: "BLUE".into(),
                         disks: vec![9],
@@ -3243,6 +3252,8 @@ fn a_retry_and_a_remove_never_decide_one_drive_at_once() {
         Arc::new(AtomicBool::new(true)),
         Arc::new(AtomicBool::new(false)),
     );
+    // Let go however the test ends, a failed assertion included, so the core can stop.
+    let _let_go = ClearOnDrop(hold.clone());
     {
         let (hold, entered) = (hold.clone(), entered.clone());
         fx.fp.on(
@@ -3319,6 +3330,8 @@ fn a_connected_drive_is_never_told_to_be_connected() {
         Arc::new(AtomicBool::new(true)),
         Arc::new(AtomicBool::new(false)),
     );
+    // Let go however the test ends, a failed assertion included, so the core can stop.
+    let _let_go = ClearOnDrop(hold.clone());
     {
         let (hold, entered) = (hold.clone(), entered.clone());
         fx.fp.on(
@@ -3496,6 +3509,89 @@ fn while_the_marks_are_unread_any_record_reads_undoing() {
     assert_eq!(add_state_read(&mut app, &id), ("undoing".to_string(), None));
     assert_eq!(add_state(&mut app, "dst_0000abcd"), "undone");
     drop(app);
+    fx.stop();
+}
+
+/// An add the app asked for, its answer delivered, its connection closed before the sheet is
+/// acknowledged, and the drive removed meanwhile: the undo looks its drive up by its volume
+/// (never the mount path the add saw), so nothing on any drive is removed; its record and entry
+/// go, its mark stays, and nothing is listed. Once the drive is back, the left drives' look
+/// removes its folders and its mark.
+fn caller_leaves_after_the_drive_changes(fx: &mut Fx, change: impl FnOnce(&Fx)) -> String {
+    let mut app = fx.app();
+    let mut panel = fx.panel();
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let key = next_key();
+    approve_from(&mut app, &mut panel, &args, &key);
+    let added = panel.tool("backup.destination_add", args, Some(&key));
+    assert!(added["structured"]["recovery_sheet"].is_object(), "{added}");
+    let id = added["structured"]["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    change(fx);
+    let mut seen = Vec::new();
+    drop(panel);
+    // The undo announces the destination once it is done.
+    while next_change(&mut app, &mut seen)["destination"] != id.as_str() {}
+    assert!(
+        lil_core::backup::records::load(&fx.env.env)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(fx.store.get(&entry(&id)).unwrap().is_none());
+    assert_eq!(
+        unseen_marks(&fx.env),
+        std::slice::from_ref(&id),
+        "its mark stays"
+    );
+    let listed = app.tool("backup.destinations", json!({}), None);
+    assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
+    id
+}
+
+#[test] // spec: OPS-050
+fn a_live_undo_whose_drive_is_away_leaves_its_folders_till_it_is_back() {
+    let mut fx = Fx::new();
+    fx.stop();
+    fx.away_poll = Some(Duration::from_millis(50));
+    fx.start();
+    caller_leaves_after_the_drive_changes(&mut fx, |fx| {
+        fx.drive.mounted.store(false, Ordering::SeqCst);
+    });
+    let repo = fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID);
+    assert!(repo.is_dir(), "nothing removed while the drive is away");
+    fx.drive.mounted.store(true, Ordering::SeqCst);
+    wait_until("the drive's folders and mark go once it is back", || {
+        undone(&fx)
+    });
+    let mut app = fx.app();
+    let listed = app.tool("backup.destinations", json!({}), None);
+    assert_eq!(listed["structured"]["destinations"], json!([]), "{listed}");
+    assert!(checking(&mut app).is_empty(), "nothing left in the panel");
+    drop(app);
+    fx.stop();
+}
+
+/// As above, but another volume has taken the old mount path, and it holds an empty
+/// `LILITH-Backups` of its own (here the add's own folders moved off it): the undo never
+/// touches it, since its drive is found by its volume.
+#[test] // spec: OPS-050
+fn a_live_undo_never_removes_folders_at_a_mount_path_another_drive_took() {
+    let mut fx = Fx::new();
+    let away = fx.env.root().join("first drive, unplugged");
+    let moved = away.clone();
+    caller_leaves_after_the_drive_changes(&mut fx, move |fx| {
+        // The add's own repository goes with its drive; the other drive mounted there holds an
+        // empty LILITH-Backups.
+        let backups = fx.drive.root.join(BACKUPS_FOLDER);
+        lil_core::store::fsops::ensure_dir(&moved).unwrap();
+        lil_core::store::fsops::move_new(&backups.join(REPO_ID), &moved.join(REPO_ID)).unwrap();
+        fx.drive.swapped.store(true, Ordering::SeqCst);
+    });
+    let theirs = fx.drive.root.join(BACKUPS_FOLDER);
+    assert!(theirs.is_dir(), "the other drive's LILITH-Backups stays");
+    assert!(away.join(REPO_ID).is_dir());
     fx.stop();
 }
 
@@ -4929,6 +5025,8 @@ fn a_left_drive_whose_list_cant_be_read_names_no_drive() {
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
     );
+    // Let go however the test ends, a failed assertion included, so the core can stop.
+    let _let_go = ClearOnDrop(hold.clone());
     {
         let (hold, entered) = (hold.clone(), entered.clone());
         fx.fp.on(
@@ -5871,6 +5969,8 @@ fn a_pending_key_is_released_by_its_workspaces_open_before_it_serves() {
         Arc::new(AtomicBool::new(true)),
         Arc::new(AtomicBool::new(false)),
     );
+    // Let go however the test ends, a failed assertion included, so the core can stop.
+    let _let_go = ClearOnDrop(hold.clone());
     {
         let (armed, hold, entered) = (armed.clone(), hold.clone(), entered.clone());
         fx.fp.on(
@@ -6407,6 +6507,19 @@ fn a_failed_add_of_a_second_drive_whose_record_stays_says_how_to_fix_it() {
         "{words}"
     );
     assert_owner_words("the add's answer", &words);
+    // Announced, so the panel shows the card its answer speaks of.
+    let mut seen = Vec::new();
+    let mut changed = Value::Null;
+    while changed["destination"].is_null() {
+        let next = next_change(&mut app, &mut seen);
+        if lil_core::backup::records::load(&fx.env.env)
+            .unwrap()
+            .iter()
+            .any(|r| next["destination"] == r.id.as_str() && r.volume_guid == GUID2)
+        {
+            changed = next;
+        }
+    }
     // Nothing removed: its record and its empty repository, listed as any other.
     let records = lil_core::backup::records::load(&fx.env.env).unwrap();
     assert_eq!(records.len(), 2, "{records:?}");

@@ -1016,8 +1016,9 @@ impl RpcRouter {
     }
 
     /// `backup/sheet_shown` (Appendix D; Appendix L "The recovery sheet"): the app that asked
-    /// for an add that made the password shows its recovery sheet. For a `ui:*` or `cli`
-    /// session that shares `backups.v1`, else `caller.not_allowed` with [`SHEET_NOT_YOURS`]; the
+    /// for an add that made the password shows its recovery sheet. For a `ui:*` session (only
+    /// the app adds a drive) that shares `backups.v1`, else `caller.not_allowed` with
+    /// [`SHEET_NOT_YOURS`]; the
     /// backup services answer it only for the session that got the add's answer. It counts as a
     /// call in flight until it is answered, and a draining core answers `core.draining`.
     /// Outside the call journal and idempotency.
