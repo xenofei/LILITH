@@ -123,6 +123,10 @@ pub enum Opened {
     Deny { id: String, token: String },
     /// `<scheme>:task/<job id>`: the Jobs panel on that job (P4a-R21).
     Task(String),
+    /// `<scheme>:diagnostics/<finding id>`: Diagnostics on that finding.
+    Finding(String),
+    /// `<scheme>:diagnostics/findings`: Diagnostics on its list.
+    Findings,
     /// `<scheme>:open/<target>` (decoded) or a file path: the Opened card.
     Target(String),
     /// A raw `lil://` ref, percent-decoded once: the Opened card.
@@ -594,6 +598,8 @@ fn classify(arg: &str, env: &Env) -> Result<Opened, String> {
             Ok(LilUrl::Confirm(id)) => Ok(Opened::Confirm(id)),
             Ok(LilUrl::Deny { id, token }) => Ok(Opened::Deny { id, token }),
             Ok(LilUrl::Task(job)) => Ok(Opened::Task(job)),
+            Ok(LilUrl::Finding(id)) => Ok(Opened::Finding(id)),
+            Ok(LilUrl::Findings) => Ok(Opened::Findings),
             // A path also gets LT-06's check; a ref form or a plain relative path is the core's
             // to resolve inside the workspace.
             Ok(LilUrl::Open(target)) => {
@@ -709,8 +715,8 @@ fn lilref_on(arg: &str, drive_kind: impl FnOnce(char) -> DriveKind) -> Result<Op
 
 /// What the window does with a plan, as the JSON `ShellWindow.handleLaunch` takes:
 /// `{kind, intent, focus, activate, …}`, `kind` being `refused` (`message`), `target`, `ref` or
-/// `lilref` (`target`, and `title` for a `.lilref`), `task` (`job`), `confirm` (`id`),
-/// `confirm_list` or `activate` (nothing to show). `focus` is false under `--no-activate`;
+/// `lilref` (`target`, and `title` for a `.lilref`), `task` (`job`), `diagnostics` (`finding`, ""
+/// for the list), `confirm` (`id`), `confirm_list` or `activate` (nothing to show). `focus` is false under `--no-activate`;
 /// `activate` false when the window was shown by the start itself; `pipe_notice` the banner's
 /// text when this start runs without the app's pipe, else null. A deny is never shown, so it has none: `None`.
 pub fn launch_json(plan: &BootPlan, activate: bool) -> Option<String> {
@@ -735,6 +741,12 @@ pub fn launch_json(plan: &BootPlan, activate: bool) -> Option<String> {
             json!({"kind": "lilref", "target": reference, "title": title}),
         ),
         (None, Some(Opened::Task(job)), _) => set(&mut v, json!({"kind": "task", "job": job})),
+        (None, Some(Opened::Finding(id)), _) => {
+            set(&mut v, json!({"kind": "diagnostics", "finding": id}));
+        }
+        (None, Some(Opened::Findings), _) => {
+            set(&mut v, json!({"kind": "diagnostics", "finding": ""}));
+        }
         (None, Some(Opened::Confirm(id)), _) | (None, None, Mode::Confirm { id: Some(id) }) => {
             set(&mut v, json!({"kind": "confirm", "id": id}));
         }
@@ -1184,6 +1196,56 @@ mod tests {
         );
         let first: Value = serde_json::from_str(&launch_json(&plan(""), false).unwrap()).unwrap();
         assert_eq!(first["activate"], false);
+    }
+
+    /// A `diagnostics/` link, here and as a second start forwards it, opens Diagnostics on the
+    /// finding or on the list, in the shell's window; one that isn't exactly a finding's id or
+    /// the list is refused with the words of any refused link.
+    #[test] // spec: APP-020, APP-022, QA-050
+    fn a_diagnostics_link_opens_the_finding_or_the_list() {
+        let env = env(Channel::Dev);
+        for (link, opened, finding) in [
+            (
+                "lil-dev:diagnostics/F-0a1b2c",
+                Opened::Finding("F-0a1b2c".into()),
+                "F-0a1b2c",
+            ),
+            ("lil-dev:diagnostics/findings/", Opened::Findings, ""),
+        ] {
+            let first = plan(&format!("\"{link}\""));
+            let forwarded = plan_args(&first.args, &env);
+            assert_eq!(first.args, [link], "forwarded as it came");
+            for p in [&first, &forwarded] {
+                assert_eq!((&p.refused, &p.link_refused), (&None, &None), "{link}");
+                assert_eq!(p.opened, Some(opened.clone()), "{link}");
+                assert_eq!(p.mode, Mode::Shell, "{link}");
+            }
+            let json: Value =
+                serde_json::from_str(&launch_json(&forwarded, true).unwrap()).unwrap();
+            assert_eq!(
+                json,
+                json!({"kind": "diagnostics", "finding": finding, "intent": "open", "focus": true,
+                       "activate": true, "pipe_notice": null})
+            );
+        }
+        for link in [
+            "lil-dev:diagnostics/F-0A1B2C",
+            "lil-dev:diagnostics/F-%30a1b2c",
+            "lil-dev:diagnostics/F-0a1b2c?x",
+            "lil-dev:diagnostics/findings/x",
+            "lil:diagnostics/F-0a1b2c",
+        ] {
+            let p = plan(&format!("\"{link}\""));
+            assert_eq!(p.opened, None, "{link}");
+            assert_eq!(p.link_refused, Some(not_a_link(link)), "{link}");
+        }
+        // Its message is the decoded, cut form alone, whatever is in the link.
+        let long = format!("lil-dev:diagnostics/F-{}", "0a1b2c".repeat(20));
+        let message = plan(&long).link_refused.unwrap();
+        assert_eq!(
+            message,
+            "This link isn't one LILITH opens: lil-dev:diagnostics/F-…"
+        );
     }
 
     #[test] // spec: P4a-R9, P4a-R11
