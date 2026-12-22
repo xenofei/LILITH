@@ -13,10 +13,11 @@
 //!
 //! Every tool declares the module `backup`, which isn't a project module ID, so each can be
 //! called whatever a project's `modules` says. The reads are for every caller; `backup.run`,
-//! `backup.restore`, `backup.destination_add` and `backup.destination_remove` are for `ui:*`
-//! and `cli` only, and any other caller gets `caller.not_allowed` before anything runs or is
-//! asked (the two that ask refuse in their facts function, so no confirmation is made for such
-//! a call).
+//! `backup.restore` and `backup.destination_remove` are for `ui:*` and `cli` only, and
+//! `backup.destination_add` for `ui:*` only, so its recovery sheet reaches the app's panel and
+//! never a terminal an agent's shell may read. Any other caller gets `caller.not_allowed`
+//! before anything runs or is asked (the two that ask refuse in their facts function, so no
+//! confirmation is made for such a call).
 //!
 //! **The run's lock.** `backup.run` takes the core's [`BackupLock`](crate::backup::BackupLock)
 //! before it submits its job (held: `backup.busy`, no job), and keeps it in a slot under a token
@@ -47,8 +48,8 @@
 //! **Secrets** (Appendix L "The password", "The recovery sheet"). The password is made, or read
 //! from the first destination's entry, inside `backup.destination_add`, given to restic only
 //! through the operation that answers its password command, and saved to the new destination's
-//! entry. The recovery sheet goes once, in the answer to the `ui:*` or `cli` caller that made
-//! the password: the stored outcome of the call's idempotency key holds `recovery_sheet: null`
+//! entry. The recovery sheet goes once, in the answer to the `ui:*` caller that made the
+//! password: the stored outcome of the call's idempotency key holds `recovery_sheet: null`
 //! ([`ToolMeta::stored`]). No log line, event, job or confirmation record holds either. When
 //! the sheet doesn't reach its caller in a stored answer (the row can't be finished because the
 //! `state.db` fails just then, or the answer was cut), nobody would see it, and every later
@@ -174,6 +175,11 @@ pub const TOPIC: &str = "backups";
 /// `backup.destination_remove` (Appendix L).
 pub const NOT_ALLOWED: &str = "Backups are started by you, in the Backups panel or with lil \
                                backup; an agent can only read their state.";
+
+/// `caller.not_allowed`'s message for `backup.destination_add` from `lil` (a `cli` caller,
+/// which an agent's shell may be): a drive is added in the app, whose panel alone gets the
+/// recovery sheet (Appendix L).
+pub const ADD_IN_PANEL: &str = "Add a backup drive in the Backups panel.";
 
 /// `backup.no_destination`'s message.
 pub const NO_DESTINATION: &str = "There is no backup drive yet. Add one in the Backups panel.";
@@ -650,6 +656,21 @@ fn owner_only(caller: &CallerKind, trace_id: &str) -> Result<(), ErrorBody> {
             NOT_ALLOWED,
             trace_id,
         ))
+    }
+}
+
+/// Whether `caller` may add a drive: the app (`ui:*`) only, so the recovery sheet reaches the
+/// Backups panel and never a terminal an agent's shell may read (Appendix L). An agent gets
+/// [`NOT_ALLOWED`], `lil` (`cli`) [`ADD_IN_PANEL`], both before any confirmation is asked.
+fn panel_only(caller: &CallerKind, trace_id: &str) -> Result<(), ErrorBody> {
+    match caller {
+        CallerKind::Ui(_) => Ok(()),
+        CallerKind::Cli => Err(ErrorBody::new(
+            &codes::CALLER_NOT_ALLOWED,
+            ADD_IN_PANEL,
+            trace_id,
+        )),
+        _ => owner_only(caller, trace_id),
     }
 }
 
@@ -1947,7 +1968,7 @@ impl Backups {
         last: bool,
         trace_id: &str,
     ) -> Result<AddPlan, ErrorBody> {
-        owner_only(caller, trace_id)?;
+        panel_only(caller, trace_id)?;
         // A new drive a stopped core left marked that this start hasn't undone or kept (its
         // pass still running, its drive away, or its backups unreadable), or marks this start
         // couldn't read: no other drive is added till then, so no add takes or makes a
@@ -2065,11 +2086,8 @@ impl Backups {
             label: plan.label,
             free_bytes: plan.volume.free_bytes,
             new_password: plan.first.is_none(),
-            sheet_to: if matches!(caller, CallerKind::Cli) {
-                SheetTo::Terminal
-            } else {
-                SheetTo::Panel
-            },
+            // Only the app adds a drive (`panel_only`).
+            sheet_to: SheetTo::Panel,
         })))
     }
 

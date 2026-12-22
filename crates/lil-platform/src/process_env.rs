@@ -9,7 +9,6 @@
 //! | `LIL_TEST_PARENT_PID` | test channels only |
 //! | `LIL_TEST_IDLE_SECS` | test channels only |
 //! | `LIL_TEST_DOCTOR_STDIN` | test channels only: `1` lets `lil doctor` read answers from a pipe |
-//! | `LIL_TEST_SETTLE_SECS` | test channels only: how long `lil call` asks whether an add stood, in seconds |
 
 /// Runtime channel request.
 pub const ENV_CHANNEL: &str = "LIL_CHANNEL";
@@ -21,9 +20,6 @@ pub const ENV_TEST_PARENT_PID: &str = "LIL_TEST_PARENT_PID";
 pub const ENV_TEST_IDLE_SECS: &str = "LIL_TEST_IDLE_SECS";
 /// Test channels only: `1` lets `lil doctor` take its answers from a pipe (ruling P3-R28).
 pub const ENV_TEST_DOCTOR_STDIN: &str = "LIL_TEST_DOCTOR_STDIN";
-/// Test channels only: how long `lil call` asks whether an add stood once its acknowledgement
-/// got no answer, in whole seconds, instead of 2 minutes (Appendix L "The recovery sheet").
-pub const ENV_TEST_SETTLE_SECS: &str = "LIL_TEST_SETTLE_SECS";
 
 /// The channel this binary was built for: `stable` in release packaging, else `dev`.
 pub const BUILD_CHANNEL: &str = match option_env!("LIL_BUILD_CHANNEL") {

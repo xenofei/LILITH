@@ -124,24 +124,20 @@
 //!   add is undone and once it is, `core/backup_tools.rs`
 //!   `an_acknowledgement_from_another_session_is_refused`,
 //!   `an_acknowledgement_while_the_add_is_undone_is_refused` and
-//!   `a_late_acknowledgement_is_refused_and_the_add_undone`. What the panel shows and `lil call`
-//!   prints when it is refused: `tst_backups.qml`
-//!   `test_a_refused_acknowledgement_replaces_the_sheet`, and `cli/backup_cli.rs`
-//!   `a_refused_acknowledgement_says_the_drive_wasnt_added`. What `lil call` prints above the
-//!   sheet and once it is acknowledged: `lil_call_acknowledges_the_sheet_it_printed`; when the
+//!   `a_late_acknowledgement_is_refused_and_the_add_undone`. What the panel shows when it is
+//!   refused: `tst_backups.qml` `test_a_refused_acknowledgement_replaces_the_sheet`. When the
 //!   acknowledgement gets no answer and `backup/add_state` then reads `stood` or `undone`:
-//!   `an_unanswered_acknowledgement_that_was_heard_says_added` and
-//!   `an_unanswered_acknowledgement_that_was_lost_says_not_added`; the panel's, in
-//!   `tst_backups.qml`'s `test_an_unanswered_acknowledgement_*`. What `lil call` prints when
-//!   `backup/add_state` still reads neither once its wait ends (shortened on a test channel):
-//!   `an_add_still_undecided_when_lil_stops_asking_says_unconfirmed`; the line for a drive away
-//!   while it waits: `lil_says_to_plug_the_drive_back_in_while_it_waits`. The panel's lines
-//!   under the sheet while it asks (slow, a drive away, a drive it can't read): `tst_backups.qml`
-//!   `test_a_slow_add_says_so_under_the_sheet` and `test_the_cores_reason_shows_under_the_sheet`;
-//!   under the panel's status once the sheet is closed, and the lost words in its banner:
-//!   `test_a_sheet_closed_while_undecided_leaves_the_line_in_the_panel`. What `lil call` prints
-//!   once the drive is back and the add decided with no restart:
-//!   `cli/backup_cli.rs` `lil_hears_the_add_decided_once_the_drive_is_back`.
+//!   `core/backup_tools.rs`
+//!   `an_acknowledgement_whose_answer_is_lost_stands_and_one_lost_before_it_counts_is_undone`;
+//!   the panel's words, in `tst_backups.qml`'s `test_an_unanswered_acknowledgement_*`. The
+//!   panel's lines under the sheet while it asks (slow, a drive away, a drive it can't read):
+//!   `tst_backups.qml` `test_a_slow_add_says_so_under_the_sheet` and
+//!   `test_the_cores_reason_shows_under_the_sheet`; under the panel's status once the sheet is
+//!   closed, and the lost words in its banner:
+//!   `test_a_sheet_closed_while_undecided_leaves_the_line_in_the_panel`.
+//! - **`lil`'s add, refused** (only the app adds a drive): `core/backup_tools.rs`
+//!   `lil_cant_add_a_drive_the_panel_does_and_a_remove_keeps_the_backups`, and as `lil call`
+//!   prints it, `cli/backup_cli.rs` `lil_call_cant_add_a_backup_drive`.
 //! - **The refusals while a drive a stopped core left is checked** (away, unreadable, held), as
 //!   the retries leave them: `core/backup_tools.rs`
 //!   `a_left_add_is_decided_once_its_drive_is_back_with_no_restart`,
@@ -293,10 +289,6 @@ fn sources() -> Vec<Source> {
             ..whole("crates/lil-core/src/rpc.rs", true)
         },
         whole("crates/lil-cli/src/user/backup.rs", true),
-        Source {
-            part: Some(("pub(crate) fn sheet_counts_once", "fn sheet_shown(")),
-            ..whole("crates/lil-cli/src/user/call.rs", true)
-        },
         Source {
             docs: true,
             part: Some(("pub enum BackupCommand", "\n}")),

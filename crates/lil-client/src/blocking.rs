@@ -107,25 +107,6 @@ impl BlockingClient {
         self.rt.block_on(self.client.backup_password(destination))
     }
 
-    /// [`Client::backup_sheet_shown`].
-    pub fn backup_sheet_shown(
-        &self,
-        destination: &str,
-    ) -> Result<Outcome<lil_protocol::backup::BackupSheetShownResult>, ClientError> {
-        not_on_gui_thread("blocking::BlockingClient::backup_sheet_shown");
-        self.rt
-            .block_on(self.client.backup_sheet_shown(destination))
-    }
-
-    /// [`Client::backup_add_state`].
-    pub fn backup_add_state(
-        &self,
-        destination: &str,
-    ) -> Result<Outcome<lil_protocol::backup::BackupAddStateResult>, ClientError> {
-        not_on_gui_thread("blocking::BlockingClient::backup_add_state");
-        self.rt.block_on(self.client.backup_add_state(destination))
-    }
-
     /// [`Client::backup_reconnectable`].
     pub fn backup_reconnectable(
         &self,

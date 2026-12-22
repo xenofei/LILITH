@@ -23,14 +23,14 @@ use lil_core::backup::secret::{MemoryStore, Secret, SecretEnv, Store, StoreError
 use lil_core::confirm::{
     AgentConfirm, Confirm, ListState, McpConfirmation, NoNotificationPath, UiPresence,
 };
-use lil_core::identity::{MCP_EXE, TrustedDirs};
+use lil_core::identity::{MCP_EXE, TEST_APP_EXE, TrustedDirs};
 use lil_core::lifecycle::Lifecycle;
 use lil_core::session::Session;
 use lil_core::state::{StateDb, StateRegistry, StateScope};
 use lil_core::store::FailPoints;
 use lil_core::tools::backup_tools::{
-    ADD_STATE_NOT_ALLOWED, BackupParts, Backups, NOT_ALLOWED, SHEET_NOT_YOURS, SHEET_UNKNOWN,
-    SHEET_WAITING, register_backup_tools,
+    ADD_IN_PANEL, ADD_STATE_NOT_ALLOWED, BackupParts, Backups, NOT_ALLOWED, SHEET_NOT_YOURS,
+    SHEET_UNKNOWN, SHEET_WAITING, register_backup_tools,
 };
 use lil_core::tools::{Dispatcher, PipelineHooks, Registry};
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
@@ -346,16 +346,21 @@ impl Drive {
 /// Says this test process is `lil-mcp.exe` in a trusted MCP folder and its parent (the test
 /// runner) is `claude.exe`, so a hello that declares `mcp` is granted it (ARCH-046, ARCH-047);
 /// one that declares nothing is `cli`, and every other process is the real one.
+/// While `as_app` is set, this test process is the test app instead (`lil-test-app.exe` in the
+/// trusted app folder), so a hello that declares `ui:test` is granted it ([`Fx::panel`]).
 #[derive(Debug)]
 struct McpHere {
     dir: PathBuf,
+    as_app: Arc<AtomicBool>,
 }
 
 impl ProcessInspector for McpHere {
     fn inspect(&self, pid: u32) -> std::io::Result<ProcessInfo> {
         let mut info = SystemInspector.inspect(pid)?;
         let me = SystemInspector.inspect(std::process::id())?;
-        if pid == me.pid {
+        if pid == me.pid && self.as_app.load(Ordering::SeqCst) {
+            info.image = ensure_built().dir.join(TEST_APP_EXE.0);
+        } else if pid == me.pid {
             info.image = self.dir.join(MCP_EXE);
         } else if Some(pid) == me.parent_pid {
             info.image = self.dir.join("claude.exe");
@@ -421,6 +426,8 @@ struct Fx {
     /// The next start's `Setup::left_retry` and `Setup::away_poll`, when a test changes them.
     left_retry: Option<Duration>,
     away_poll: Option<Duration>,
+    /// Set while [`Fx::panel`] says hello: this process is the test app then.
+    as_app: Arc<AtomicBool>,
     drive: Drive,
     ws: PathBuf,
     env: TestEnv,
@@ -472,6 +479,7 @@ impl Fx {
             sheet_ack_within: None,
             left_retry: None,
             away_poll: None,
+            as_app: Arc::new(AtomicBool::new(false)),
             drive,
             ws,
             env,
@@ -495,6 +503,7 @@ impl Fx {
             test_parent_pid: None,
             inspector: Arc::new(McpHere {
                 dir: self.env.root().join("mcp"),
+                as_app: self.as_app.clone(),
             }),
             trusted: TrustedDirs {
                 app_dirs: vec![ensure_built().dir.clone()],
@@ -536,6 +545,26 @@ impl Fx {
 
     fn cli(&self) -> RawPipe {
         self.cli_in(&self.ws)
+    }
+
+    /// A `ui:test` session in the default workspace that shares `backups.v1`, on a raw pipe:
+    /// the app's Backups panel, which alone adds a drive and acknowledges its sheet.
+    fn panel(&self) -> RawPipe {
+        self.panel_at(Some(&self.ws))
+    }
+
+    /// [`Fx::panel`], in the workspace `ws`, or in none.
+    fn panel_at(&self, ws: Option<&Path>) -> RawPipe {
+        let workspace = ws.map_or_else(
+            || lil_protocol::NO_WORKSPACE.to_string(),
+            |ws| self.env.workspace_id(ws),
+        );
+        let mut pipe = RawPipe::connect(&self.env);
+        self.as_app.store(true, Ordering::SeqCst);
+        let hello = pipe.hello(json!({"workspace": workspace, "caller_kind": "ui:test"}));
+        self.as_app.store(false, Ordering::SeqCst);
+        assert_eq!(hello["result"]["caller_kind"], "ui:test", "{hello}");
+        pipe
     }
 
     /// A `cli` session in the workspace `ws`.
@@ -999,7 +1028,7 @@ fn two_adds_at_once_make_one_password() {
     let release = fx.env.root().join("release-init");
     fx.drive.script(&[held_init(&release)]);
     let mut app = fx.app();
-    let mut cli = fx.cli();
+    let mut cli = fx.panel();
     // Both asked and approved before either runs: each was told it makes the password.
     let first_args = json!({"kind": "drive", "volume_guid": GUID});
     let second_args = json!({"kind": "drive", "volume_guid": GUID2});
@@ -1292,23 +1321,42 @@ fn the_list_is_newest_first() {
     fx.stop();
 }
 
-/// A `cli` caller adds a drive too, its sheet to the terminal; the remove asks with the
-/// destination's id and label, forgets the record and the entry, keeps the backups and sends
-/// `backup_changed`.
+/// `lil` (a `cli` caller, which an agent's shell may be) can't add a drive: `caller.not_allowed`
+/// pointing to the Backups panel, before any confirmation is asked, and it can't acknowledge a
+/// sheet. The panel adds one, its sheet to the panel; the remove asks with the destination's id
+/// and label, forgets the record and the entry, keeps the backups and sends `backup_changed`.
 #[test] // spec: OPS-078, CORE-109
-fn the_cli_adds_and_a_remove_keeps_the_backups() {
+fn lil_cant_add_a_drive_the_panel_does_and_a_remove_keeps_the_backups() {
     let mut fx = Fx::new();
     let mut app = fx.app();
     let mut seen = Vec::new();
-    let mut cli = fx.cli();
-    let key = next_key();
     let args = json!({"kind": "drive", "volume_guid": GUID, "label": "Blue drive"});
+    let mut lil = fx.cli();
+    let refused = lil.tool("backup.destination_add", args.clone(), Some(&next_key()));
+    assert_eq!(refused["error"]["code"], "caller.not_allowed", "{refused}");
+    assert_eq!(refused["error"]["message"], ADD_IN_PANEL, "{refused}");
+    assert_owner_words("lil's add", ADD_IN_PANEL);
+    let none = app.call("app/confirmations.list", json!({"state": "pending"}));
+    assert_eq!(
+        none["result"]["confirmations"],
+        json!([]),
+        "no card: {none}"
+    );
+    let acknowledged = lil.call("backup/sheet_shown", json!({"destination": "dst_00000001"}));
+    assert_eq!(
+        acknowledged["result"]["error"]["code"], "caller.not_allowed",
+        "{acknowledged}"
+    );
+    drop(lil);
+
+    let mut cli = fx.panel();
+    let key = next_key();
     let first = cli.tool("backup.destination_add", args.clone(), Some(&key));
     assert_eq!(first["status"], "pending_confirmation", "{first}");
     let id = first["confirmation_id"].as_str().unwrap();
     let pending = app.call("app/confirmations.list", json!({"state": "pending"}));
     assert_eq!(
-        pending["result"]["confirmations"][0]["facts"]["sheet_to"], "terminal",
+        pending["result"]["confirmations"][0]["facts"]["sheet_to"], "panel",
         "{pending}"
     );
     let answered = app.call(
@@ -1519,6 +1567,8 @@ fn code(out: &Outcome<ToolOutput>) -> (String, String) {
 
 /// Agents read the backup state and never start a backup or a restore or change the
 /// destinations: `caller.not_allowed` with Appendix L's words, before anything runs or is asked.
+/// `lil` (`cli`) can't add a drive either: its own words point to the Backups panel, and no
+/// confirmation is made for it.
 #[tokio::test] // spec: CORE-108, OPS-078
 async fn agents_read_but_never_start_or_change_backups() {
     let _turn = ONE.lock().await;
@@ -1584,6 +1634,24 @@ async fn agents_read_but_never_start_or_change_backups() {
             .unwrap()
             .is_empty(),
         "no confirmation was made for an agent"
+    );
+    let refused = call(
+        session(CallerKind::Cli),
+        "backup.destination_add",
+        json!({"kind": "drive", "volume_guid": GUID}),
+    )
+    .await;
+    assert_eq!(
+        code(&refused),
+        ("caller.not_allowed".to_string(), ADD_IN_PANEL.to_string())
+    );
+    assert!(
+        confirm
+            .list(ListState::Pending, 50)
+            .await
+            .unwrap()
+            .is_empty(),
+        "no confirmation was made for lil's add"
     );
     assert!(!drive.root.join(BACKUPS_FOLDER).exists());
     // `ui:*` and `cli` get past the caller rule (here to "no destination yet").
@@ -2615,7 +2683,7 @@ fn an_add_slow_to_settle_reads_waiting_then_stood() {
         );
     }
     let mut app = fx.app();
-    let mut cli = fx.cli();
+    let mut cli = fx.panel();
     let args = json!({"kind": "drive", "volume_guid": GUID});
     let key = next_key();
     approve_from(&mut app, &mut cli, &args, &key);
@@ -2661,7 +2729,7 @@ fn an_add_slow_to_settle_whose_caller_left_reads_undone() {
     let mut fx = Fx::new();
     let (hold, reached) = hold_decisions(&mut fx);
     let mut app = fx.app();
-    let mut cli = fx.cli();
+    let mut cli = fx.panel();
     let args = json!({"kind": "drive", "volume_guid": GUID});
     let key = next_key();
     approve_from(&mut app, &mut cli, &args, &key);
@@ -3224,7 +3292,7 @@ fn while_the_marks_are_unread_any_record_reads_undoing() {
 fn an_add_whose_caller_left_before_the_acknowledgement_is_undone() {
     let mut fx = Fx::new();
     let mut app = fx.app();
-    let mut cli = fx.cli();
+    let mut cli = fx.panel();
     let args = json!({"kind": "drive", "volume_guid": GUID});
     let key = next_key();
     approve_from(&mut app, &mut cli, &args, &key);
@@ -3242,6 +3310,59 @@ fn an_add_whose_caller_left_before_the_acknowledgement_is_undone() {
     fx.stop();
 }
 
+/// An acknowledgement the core took but whose answer is lost (`backup.sheet_answer_lost`: the
+/// connection closes instead) was heard: the add stands, and a new connection reads `stood`.
+/// One lost before the core weighs it (`backup.sheet_request_lost`) ends the add's wait as for
+/// a caller that left: the add is undone, and a new connection reads `undone`.
+#[test] // spec: OPS-050
+fn an_acknowledgement_whose_answer_is_lost_stands_and_one_lost_before_it_counts_is_undone() {
+    for (point, after) in [
+        ("backup.sheet_answer_lost", "stood"),
+        ("backup.sheet_request_lost", "undone"),
+    ] {
+        let mut fx = Fx::new();
+        let mut app = fx.app();
+        let mut panel = fx.panel();
+        let args = json!({"kind": "drive", "volume_guid": GUID});
+        let key = next_key();
+        approve_from(&mut app, &mut panel, &args, &key);
+        let added = panel.tool("backup.destination_add", args, Some(&key));
+        let id = added["structured"]["destination"]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{added}"))
+            .to_string();
+        fx.fp
+            .on(point, Box::new(|| Err(std::io::Error::other("lost"))));
+        panel.send_line(
+            &json!({"jsonrpc": "2.0", "id": 9999, "method": "backup/sheet_shown",
+                "params": {"destination": id}})
+            .to_string(),
+        );
+        assert!(
+            panel.wait_closed(Duration::from_secs(30)),
+            "{point}: the connection closes"
+        );
+        let mut reader = fx.panel();
+        wait_until(&format!("{point}: the add reads {after}"), || {
+            add_state(&mut reader, &id) == after
+        });
+        let listed = app.tool("backup.destinations", json!({}), None);
+        let ids: Vec<&Value> = listed["structured"]["destinations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| &d["id"])
+            .collect();
+        assert_eq!(
+            ids.len(),
+            usize::from(after == "stood"),
+            "{point}: {listed}"
+        );
+        drop((app, panel, reader));
+        fx.stop();
+    }
+}
+
 /// Only the session that got the add's answer acknowledges its sheet: another app's
 /// acknowledgement is refused with `caller.not_allowed`, one naming no drive being added with
 /// `params.invalid`, both in plain words, and neither settles the add; the add's own then does.
@@ -3249,7 +3370,7 @@ fn an_add_whose_caller_left_before_the_acknowledgement_is_undone() {
 fn an_acknowledgement_from_another_session_is_refused() {
     let mut fx = Fx::new();
     let mut app = fx.app();
-    let mut cli = fx.cli();
+    let mut cli = fx.panel();
     let args = json!({"kind": "drive", "volume_guid": GUID});
     let key = next_key();
     approve_from(&mut app, &mut cli, &args, &key);
@@ -3302,7 +3423,7 @@ fn an_acknowledgement_from_another_session_is_refused() {
 fn a_core_that_stops_before_the_acknowledgement_undoes_the_add_at_its_next_start() {
     let mut fx = Fx::new();
     let mut app = fx.app();
-    let mut cli = fx.cli();
+    let mut cli = fx.panel();
     let args = json!({"kind": "drive", "volume_guid": GUID});
     let key = next_key();
     approve_from(&mut app, &mut cli, &args, &key);
@@ -3361,7 +3482,7 @@ fn the_waiting_refusal_is_appendix_ls_sentence() {
 fn while_an_add_waits_for_its_sheet_others_are_refused_and_a_remove_goes_ahead() {
     let mut fx = Fx::new();
     let mut app = fx.app();
-    let mut cli = fx.cli();
+    let mut cli = fx.panel();
     let args = json!({"kind": "drive", "volume_guid": GUID});
     let key = next_key();
     approve_from(&mut app, &mut cli, &args, &key);
@@ -3372,11 +3493,11 @@ fn while_an_add_waits_for_its_sheet_others_are_refused_and_a_remove_goes_ahead()
     let asked = app.tool("backup.destination_add", second.clone(), Some(&next_key()));
     assert_eq!(asked["error"]["code"], "backup.busy", "{asked}");
     assert_eq!(asked["error"]["message"], SHEET_WAITING, "{asked}");
-    let listed = reconnectable(&mut cli);
+    let listed = reconnectable(&mut fx.cli());
     assert_eq!(listed["error"]["code"], "backup.busy", "{listed}");
     assert_eq!(listed["error"]["message"], SHEET_WAITING, "{listed}");
     let reconnected = reconnect(
-        &mut cli,
+        &mut fx.cli(),
         GUID2,
         "cccc3333",
         "ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567 ABCD EFGH IJKL MNOP QRST",
@@ -3443,7 +3564,7 @@ fn while_an_add_waits_for_its_sheet_others_are_refused_and_a_remove_goes_ahead()
 fn a_core_that_stops_after_the_acknowledgement_keeps_the_add() {
     let mut fx = Fx::new();
     let mut app = fx.app();
-    let mut cli = fx.cli();
+    let mut cli = fx.panel();
     let args = json!({"kind": "drive", "volume_guid": GUID});
     let key = next_key();
     approve_from(&mut app, &mut cli, &args, &key);
@@ -3785,7 +3906,7 @@ fn a_phase_reported_in_the_pause_is_sent_in_order() {
 fn a_run_is_answered_while_an_earlier_change_waits_to_be_sent() {
     let mut fx = Fx::new();
     let mut app = fx.app();
-    let mut cli = fx.cli();
+    let mut cli = fx.panel();
     let mut seen = Vec::new();
     let first = add_drive(&mut app)["destination"]["id"]
         .as_str()
@@ -3905,7 +4026,7 @@ fn an_add_whose_caller_left_is_undone_and_its_key_runs_again() {
     let release = fx.env.root().join("release-init");
     fx.drive.script(&[held_init(&release)]);
     let mut app = fx.app();
-    let mut gone = fx.cli();
+    let mut gone = fx.panel();
     let args = json!({"kind": "drive", "volume_guid": GUID});
     let key = next_key();
     approve_from(&mut app, &mut gone, &args, &key);
@@ -3925,7 +4046,7 @@ fn an_add_whose_caller_left_is_undone_and_its_key_runs_again() {
             && !root.join(BACKUPS_FOLDER).exists()
     });
 
-    let mut cli = fx.cli();
+    let mut cli = fx.panel();
     approve_from(&mut app, &mut cli, &args, &key);
     let added = cli.tool("backup.destination_add", args, Some(&key));
     assert_eq!(added["status"], "ok", "{added}");
@@ -3971,7 +4092,7 @@ fn an_add_that_took_the_password_is_kept_when_its_caller_left() {
     next_change(&mut app, &mut seen);
     let release = fx.env.root().join("release-init");
     fx.drive.script(&[held_init(&release)]);
-    let mut gone = fx.cli();
+    let mut gone = fx.panel();
     let args = json!({"kind": "drive", "volume_guid": GUID2});
     let key = next_key();
     approve_from(&mut app, &mut gone, &args, &key);
@@ -4003,7 +4124,7 @@ fn an_add_that_took_the_password_is_kept_when_its_caller_left() {
         fx.drive.root2.join(BACKUPS_FOLDER).exists(),
         "the kept add's folder"
     );
-    let mut cli = fx.cli();
+    let mut cli = fx.panel();
     let replayed = cli.tool("backup.destination_add", args, Some(&key));
     assert_eq!(replayed["status"], "ok", "the stored answer: {replayed}");
     assert_eq!(
@@ -4066,7 +4187,7 @@ fn leave_unseen_running(fx: &mut Fx, ws: Option<&Path>) -> (String, String) {
     let release = fx.env.root().join("release-init");
     fx.drive.script(&[held_init(&release)]);
     let mut app = fx.app_at(ws);
-    let mut gone = fx.cli_at(ws);
+    let mut gone = fx.panel_at(ws);
     let args = json!({"kind": "drive", "volume_guid": GUID});
     let key = next_key();
     approve_from(&mut app, &mut gone, &args, &key);
@@ -4267,7 +4388,7 @@ fn an_add_a_stopped_core_left_unseen_is_undone_at_its_next_start() {
     assert_eq!(restic_calls(&fx.drive, "snapshots"), 1);
 
     let args = json!({"kind": "drive", "volume_guid": GUID});
-    let mut cli = fx.cli();
+    let mut cli = fx.panel();
     approve_from(&mut app, &mut cli, &args, &key);
     let added = cli.tool("backup.destination_add", args, Some(&key));
     assert_eq!(added["status"], "ok", "{added}");
@@ -4647,7 +4768,7 @@ fn a_held_key_with_no_record_is_refused_in_words_naming_no_drive() {
         Box::new(|| Err(std::io::Error::other("the test fails the release"))),
     );
     fx.start();
-    let mut cli = fx.cli_at(None);
+    let mut cli = fx.panel_at(None);
     let args = json!({"kind": "drive", "volume_guid": GUID});
     let retried = cli.tool("backup.destination_add", args, Some(&key));
     assert_eq!(retried["error"]["code"], "state.unavailable", "{retried}");
@@ -4746,7 +4867,7 @@ fn an_unseen_add_whose_backups_cant_be_read_stays_unused() {
 fn a_drive_being_added_is_hidden_till_its_sheet_is_acknowledged() {
     let mut fx = Fx::new();
     let mut app = fx.app();
-    let mut cli = fx.cli();
+    let mut cli = fx.panel();
     let args = json!({"kind": "drive", "volume_guid": GUID});
     let key = next_key();
     approve_from(&mut app, &mut cli, &args, &key);
@@ -5056,7 +5177,7 @@ fn an_add_whose_answer_waits_behind_an_unread_backlog_is_undone() {
     fx.deliver_within = Some(Duration::from_secs(1));
     fx.start();
     let mut app = fx.app();
-    let mut slow = fx.cli();
+    let mut slow = fx.panel();
     let subscribed = slow.call("lil/subscribe", json!({"topics": ["backups"]}));
     assert!(subscribed["result"].is_object(), "{subscribed}");
     let args = json!({"kind": "drive", "volume_guid": GUID});
@@ -5112,7 +5233,7 @@ fn a_default_workspace_key_is_released_by_its_open_before_it_serves() {
         );
     }
     fx.start();
-    let mut cli = fx.cli();
+    let mut cli = fx.panel();
     let args = json!({"kind": "drive", "volume_guid": GUID});
     let retry = cli.tool("backup.destination_add", args, Some(&key));
     assert_eq!(checking_words(&retry), CHECKING_BLUE);
@@ -5148,7 +5269,7 @@ fn a_suite_key_is_released_before_the_core_serves() {
     fx.start();
     assert_eq!(unseen_released(&fx.env), [(id, true)]);
     assert_eq!(key_rows(&fx.env, &key), 0);
-    let mut cli = fx.cli_at(None);
+    let mut cli = fx.panel_at(None);
     let args = json!({"kind": "drive", "volume_guid": GUID});
     let retry = cli.tool("backup.destination_add", args, Some(&key));
     assert_eq!(checking_words(&retry), CHECKING_BLUE);
@@ -5278,7 +5399,7 @@ fn a_retry_while_the_default_workspace_is_read_only_is_refused() {
         .expect("the workspace's locks");
     fx.start();
     assert_eq!(unseen_released(&fx.env), [(id, false)]);
-    let mut cli = fx.cli();
+    let mut cli = fx.panel();
     let args = json!({"kind": "drive", "volume_guid": GUID});
     let retry = cli.tool("backup.destination_add", args, Some(&key));
     assert_eq!(retry["error"]["code"], "workspace.read_only", "{retry}");
@@ -5330,7 +5451,7 @@ fn a_key_that_cant_be_released_leaves_its_drive_for_the_next_start() {
     let mut app = fx.app();
     assert_eq!(checking(&mut app), std::slice::from_ref(&id));
     assert_eq!(add_refused(&mut app, GUID2), HELD_BLUE);
-    let mut cli = fx.cli_at(None);
+    let mut cli = fx.panel_at(None);
     let args = json!({"kind": "drive", "volume_guid": GUID});
     let retry = cli.tool("backup.destination_add", args.clone(), Some(&key));
     assert_eq!(checking_words(&retry), HELD_BLUE);
@@ -6793,7 +6914,7 @@ fn an_undone_adds_replay_after_a_re_add_is_refused_by_content() {
     let (holding, reached) = hold_replays(&fx);
     fx.left_retry = Some(Duration::from_millis(300));
     fx.start();
-    let mut cli = fx.cli();
+    let mut cli = fx.panel();
     let wrote = cli.tool("test.write", json!({"label": "w"}), Some(&next_key()));
     assert_eq!(wrote["status"], "ok", "{wrote}");
     wait_until("its drive is done with", || {
@@ -6846,7 +6967,7 @@ fn a_replay_of_a_hidden_drives_add_gets_the_still_checking_words() {
     wait_until("the read has failed", || {
         add_refused(&mut app, GUID) == FAILED_BLUE
     });
-    let cli = fx.cli();
+    let cli = fx.panel();
     let retry = retry_on_a_thread(cli, &key);
     wait_until("the retry read its stored ok", || {
         reached.load(Ordering::SeqCst)
@@ -6902,7 +7023,7 @@ fn a_replay_read_before_a_live_undo_is_refused_as_an_add_that_didnt_stay() {
     };
     fx.start();
     let mut app = fx.app();
-    let mut cli = fx.cli();
+    let mut cli = fx.panel();
     let args = json!({"kind": "drive", "volume_guid": GUID});
     let key = next_key();
     approve_from(&mut app, &mut cli, &args, &key);
@@ -6913,7 +7034,7 @@ fn a_replay_read_before_a_live_undo_is_refused_as_an_add_that_didnt_stay() {
         .unwrap()
         .to_string();
     fx.store.refuse_remove.store(true, Ordering::SeqCst);
-    let retry = retry_on_a_thread(fx.cli(), &key);
+    let retry = retry_on_a_thread(fx.panel(), &key);
     wait_until("the retry read its stored ok", || {
         reached.load(Ordering::SeqCst)
     });
@@ -7029,7 +7150,7 @@ fn a_replay_while_its_drive_is_kept_gets_the_stored_ok() {
     wait_until("the read has failed", || {
         add_refused(&mut app, GUID) == FAILED_BLUE
     });
-    let retry = retry_on_a_thread(fx.cli(), &key);
+    let retry = retry_on_a_thread(fx.panel(), &key);
     wait_until("the retry read its stored ok", || {
         reached.load(Ordering::SeqCst)
     });
@@ -7066,7 +7187,7 @@ fn a_replay_of_an_add_left_unchecked_cant_be_told_yet() {
     let ws = fx.ws.clone();
     let (id, key) = leave_unseen_running(&mut fx, Some(&ws));
     let (holding, reached) = hold_replays(&fx);
-    let retry = retry_on_a_thread(fx.cli(), &key);
+    let retry = retry_on_a_thread(fx.panel(), &key);
     wait_until("the retry read its stored ok", || {
         reached.load(Ordering::SeqCst)
     });
@@ -7197,7 +7318,7 @@ fn a_held_key_whose_drive_is_kept_replays_its_stored_ok() {
     let holding = Arc::new(AtomicBool::new(true));
     erring_while(&fx, "backup.before_unseen_pass", &holding);
     fx.start();
-    let mut cli = fx.cli();
+    let mut cli = fx.panel();
     let args = json!({"kind": "drive", "volume_guid": GUID});
     // The open of `w` couldn't release the key: it is held, and its replay refused in the
     // words for its drive still being checked.
@@ -7237,7 +7358,7 @@ fn a_pending_key_that_cant_be_released_is_refused_till_a_retry_releases_it() {
     }
     fx.left_retry = Some(Duration::from_millis(300));
     fx.start();
-    let mut cli = fx.cli();
+    let mut cli = fx.panel();
     let wrote = cli.tool("test.write", json!({"label": "w"}), Some(&next_key()));
     assert_eq!(
         wrote["status"], "ok",
@@ -7299,7 +7420,7 @@ fn while_the_marks_are_unreadable_an_adds_replay_is_refused() {
     }
     fx.left_retry = Some(Duration::from_millis(300));
     fx.start();
-    let mut cli = fx.cli();
+    let mut cli = fx.panel();
     let write_key = next_key();
     let wrote = cli.tool("test.write", json!({"label": "w"}), Some(&write_key));
     assert_eq!(
@@ -7539,7 +7660,7 @@ fn a_reconnect_isnt_held_to_a_hidden_adds_password() {
         );
     }
     let mut app = fx.app();
-    let mut gone = fx.cli();
+    let mut gone = fx.panel();
     let args = json!({"kind": "drive", "volume_guid": GUID});
     let key = next_key();
     approve_from(&mut app, &mut gone, &args, &key);
