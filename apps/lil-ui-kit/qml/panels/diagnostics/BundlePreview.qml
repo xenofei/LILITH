@@ -618,6 +618,21 @@ Rectangle {
             }
         }
 
+        // The same ring round the search's lines while they have the keyboard focus, as tall as
+        // the lines (the list itself reaches the bottom).
+        Rectangle {
+            objectName: "hitListFocus"
+            x: hitList.x
+            y: hitList.y
+            width: hitList.width
+            height: Math.min(hitList.height, hitList.contentHeight)
+            visible: hitList.visible && hitList.activeFocus
+            color: "transparent"
+            radius: Theme.radius
+            border.color: Theme.focus
+            border.width: Theme.focusWidth
+        }
+
         Column {
             id: fileHead
             anchors.left: fileList.right
