@@ -1201,12 +1201,12 @@ async fn pass(
     let (partial, unread) = match outcome {
         Outcome::Ok => (false, Vec::new()),
         Outcome::Partial(named) => {
-            let mut unread: Vec<PathBuf> = Vec::new();
-            for path in named {
-                if !unread.contains(&path) {
-                    unread.push(path);
-                }
-            }
+            // Each once, in restic's order.
+            let mut seen = std::collections::HashSet::new();
+            let unread: Vec<PathBuf> = named
+                .into_iter()
+                .filter(|path| seen.insert(path.clone()))
+                .collect();
             (true, unread)
         }
         Outcome::Cancelled => return Pass::Cancelled,

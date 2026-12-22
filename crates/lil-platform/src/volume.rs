@@ -94,8 +94,9 @@ const DRIVE_FIXED: u32 = 3;
 
 /// The mounted volumes (`FindFirstVolumeW` / `FindNextVolumeW`), each with a mount path. A
 /// volume mounted nowhere (no letter, no mount folder) can't hold a destination and is left
-/// out, and so is a drive with no media in it (see `label_or_no_media`). Read-only: nothing on a volume is opened but the volume device itself, with no access
-/// rights, for its disk extents.
+/// out, and so is a drive with no media in it (see `label_or_no_media`). Read-only: nothing on
+/// a volume is opened but the volume device itself, with no access rights, for its disk
+/// extents.
 pub fn volumes() -> Vec<Volume> {
     let mut name = vec![0u16; 64];
     // SAFETY: `name` is a writable slice; the handle is closed below.

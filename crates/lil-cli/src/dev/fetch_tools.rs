@@ -286,7 +286,16 @@ pub fn run() -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("lil dev fetch-tools: {e}; it was deleted and nothing was put in place");
+            // The rename onto the old exe fails while something runs it.
+            let hint = match &e {
+                PinError::Io { path, .. } if *path == dest => {
+                    "; close LILITH and anything else running restic, then run it again"
+                }
+                _ => "",
+            };
+            eprintln!(
+                "lil dev fetch-tools: {e}; it was deleted and nothing was put in place{hint}"
+            );
             if matches!(e, PinError::Mismatch { .. }) {
                 1
             } else {

@@ -1483,8 +1483,9 @@ mod tests {
     }
 
     /// A failure's details have no path: neither the call's own (the repository, the cache,
-    /// an argument, even a relative one restic printed whole) nor any other absolute path, in
-    /// any of the forms restic writes them.
+    /// an absolute argument) nor any other absolute path, in any of the forms restic writes
+    /// them. A relative path goes only when it is given as known, and the calls give only
+    /// their absolute arguments.
     #[test] // spec: OPS-076
     fn failed_messages_have_no_path() {
         let repo = Path::new(r"E:\LILITH-Backups\0a1b2c3d");
