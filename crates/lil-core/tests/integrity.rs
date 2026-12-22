@@ -67,6 +67,10 @@ struct Fx {
     held: Arc<AtomicBool>,
     /// The files a step read past their first block.
     passes: Arc<AtomicUsize>,
+    /// The idle looks that found nothing holding the pass off (`integrity.idle_look`).
+    looks: Arc<AtomicUsize>,
+    /// The cycles whose end a step saved (`integrity.cycle_done`).
+    cycles: Arc<AtomicUsize>,
     ws: PathBuf,
     env: TestEnv,
 }
@@ -99,6 +103,19 @@ impl Fx {
                 }),
             );
         }
+        let (looks, cycles) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        for (name, count) in [
+            ("integrity.idle_look", looks.clone()),
+            ("integrity.cycle_done", cycles.clone()),
+        ] {
+            fp.on(
+                name,
+                Box::new(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+            );
+        }
         let clock = FakeClock::new();
         let shared = base.backup.clone();
         let mcp_dir = env.root().join("mcp bin");
@@ -128,6 +145,8 @@ impl Fx {
             hold,
             held,
             passes,
+            looks,
+            cycles,
             ws,
             env,
         }
@@ -153,6 +172,22 @@ impl Fx {
 
     fn passes(&self) -> usize {
         self.passes.load(Ordering::SeqCst)
+    }
+
+    /// Waits until the backup lock, just let go, is seen free by a look of the idle pass: the
+    /// looks are one after another, so none that saw it held can start the idle time again
+    /// after this returns.
+    fn seen_free(&self, guard: lil_core::backup::BackupGuard) {
+        let looked = self.looks.load(Ordering::SeqCst);
+        drop(guard);
+        wait_until("a look sees the lock free", || {
+            self.looks.load(Ordering::SeqCst) > looked
+        });
+    }
+
+    /// Waits until a step saved the end of a cycle (the workspace's, whose step comes first).
+    fn cycle_ended(&self) {
+        wait_until("the cycle ends", || self.cycles.load(Ordering::SeqCst) >= 1);
     }
 }
 
@@ -371,7 +406,7 @@ fn an_idle_step_yields_to_a_call() {
         fx.passes() >= SEALED
     });
     // Its databases, then the cycle's end.
-    std::thread::sleep(Duration::from_millis(500));
+    fx.cycle_ended();
     assert_eq!(fx.passes(), SEALED, "no file read twice");
     let status = pipe.tool_ok("integrity.status", json!({}), None);
     assert_eq!(status["cursor_percent"], 100, "{status}");
@@ -403,14 +438,13 @@ fn nothing_runs_during_a_backup() {
     assert_eq!(result["line"], STOPPED_FOR_BACKUP, "{job}");
     assert_owner_words("the give-way line", result["line"].as_str().unwrap());
     assert_eq!(fx.passes(), 0, "the job read during a backup");
-    // Once the lock is free, the idle pass checks everything.
-    drop(guard);
-    // The core sees the lock free (its looks are 10 ms apart) before the idle time passes; a
-    // call would hold the pass off again, so none is made until it has read everything.
-    std::thread::sleep(Duration::from_millis(200));
+    // Once the lock is free, the idle pass checks everything. The core sees the lock free
+    // before the idle time passes; a call would hold the pass off again, so none is made until
+    // the cycle has ended.
+    fx.seen_free(guard);
     fx.clock.advance(IDLE_AFTER);
     wait_until("the idle pass reads every file", || fx.passes() >= SEALED);
-    std::thread::sleep(Duration::from_millis(500));
+    fx.cycle_ended();
     assert_eq!(fx.passes(), SEALED);
     let status = pipe.tool_ok("integrity.status", json!({}), None);
     assert_eq!(status["cursor_percent"], 100, "{status}");
@@ -448,11 +482,10 @@ fn a_full_run_that_gives_way_keeps_its_new_cycle() {
     assert_eq!(fx.passes(), 1, "the full run read during a backup");
     // Once the lock is free, the idle pass carries the new cycle on from its start: every
     // file, the one the first cycle checked included.
-    drop(guard);
-    std::thread::sleep(Duration::from_millis(200));
+    fx.seen_free(guard);
     fx.clock.advance(IDLE_AFTER);
     wait_until("the idle pass reads every file", || fx.passes() > SEALED);
-    std::thread::sleep(Duration::from_millis(500));
+    fx.cycle_ended();
     assert_eq!(fx.passes(), SEALED + 1, "the new cycle began at its start");
     let status = pipe.tool_ok("integrity.status", json!({}), None);
     assert_eq!(status["cursor_percent"], 100, "{status}");

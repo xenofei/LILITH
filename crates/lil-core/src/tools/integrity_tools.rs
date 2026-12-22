@@ -123,6 +123,7 @@ pub struct Integrity {
     events: Arc<EventBus>,
     lock: Arc<BackupLock>,
     timing: Timing,
+    fp: Arc<FailPoints>,
     activity: Arc<Activity>,
     /// Held by the step that runs: one at a time.
     stepping: tokio::sync::Mutex<()>,
@@ -202,9 +203,10 @@ impl Integrity {
             pass: Pass::new(
                 parts.states.suite_db(),
                 parts.probe,
-                parts.fp,
+                parts.fp.clone(),
                 parts.clock.clone(),
             ),
+            fp: parts.fp,
             hub: parts.hub,
             states: parts.states,
             activity: Activity::new(parts.clock.clone(), busy),
@@ -323,7 +325,12 @@ impl Integrity {
     async fn idle_step(&self, until: &CancellationToken) {
         // Taken before the idle check, so a call that starts after it stops the step.
         let calls = self.activity.calls();
-        match self.activity.idle_for() {
+        let idle = self.activity.idle_for();
+        if idle.is_some() {
+            // A test learns here that a look found nothing holding the pass off.
+            let _ = self.fp.hit("integrity.idle_look");
+        }
+        match idle {
             Some(idle) if idle >= self.timing.idle_after => {}
             _ => return,
         }
