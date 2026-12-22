@@ -88,6 +88,9 @@ pub const NAMES: &[&str] = &[
     "integrity.mid_hash",
     // Plan 6c: in an integrity step, as a database's `quick_check` starts (it waits while it errs).
     "integrity.mid_check",
+    // Plan 6c: an idle look that found nothing holding the pass off; a cycle's end saved.
+    "integrity.idle_look",
+    "integrity.cycle_done",
     // Plan 4b, Task 9: after `collection.delete` put the entry in the trash, before the YAML edit.
     "collections.after_payload",
     // Plan 4b, Task 18: after the inbox copied a file into `inbox/<import_id>/`, before its
@@ -150,7 +153,7 @@ mod tests {
             "store.between_renames=abort,watch.start=unsupported,store.write_temp=disk_full"
         );
         // Every name and action of the closed lists is accepted.
-        assert_eq!((NAMES.len(), ACTIONS.len()), (60, 5));
+        assert_eq!((NAMES.len(), ACTIONS.len()), (62, 5));
         for name in NAMES {
             for action in ACTIONS {
                 assert_eq!(spec(&[(name, action)]), format!("{name}={action}"));

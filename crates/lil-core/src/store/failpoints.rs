@@ -155,6 +155,12 @@ pub const NAMES: &[&str] = &[
     // Plan 6c: in an integrity step, as a database's `quick_check` starts: the step waits while
     // it errs, a minute at most (a test holds a step here, in its database phase).
     "integrity.mid_check",
+    // Plan 6c: in the integrity pass's idle look, once it found nothing holding the pass off
+    // (a test runs code here; an error changes nothing).
+    "integrity.idle_look",
+    // Plan 6c: in an integrity step, once the end of its cycle was saved (a test runs code
+    // here; an error changes nothing).
+    "integrity.cycle_done",
     // After `collection.delete` put the deleted entry in the trash, before the YAML edit takes
     // it out of `registry/collections.yaml` (plan 4b, Task 9; CORE-155).
     "collections.after_payload",

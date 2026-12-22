@@ -624,6 +624,10 @@ impl Pass {
             stopped = report.stopped,
             "an integrity step"
         );
+        if report.cycle_done {
+            // A test learns here that a cycle's end was saved.
+            let _ = self.fp.hit("integrity.cycle_done");
+        }
         Ok(Report { found, ..report })
     }
 
