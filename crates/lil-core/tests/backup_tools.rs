@@ -8268,6 +8268,7 @@ fn a_pending_key_that_cant_be_released_is_refused_till_a_retry_releases_it() {
     let mut fx = Fx::new();
     let (id, key) = leave_unseen(&mut fx);
     let fails = Arc::new(AtomicBool::new(true));
+    let tried = fx.count("backup.key_release");
     {
         let fails = fails.clone();
         fx.fp.on(
@@ -8281,9 +8282,17 @@ fn a_pending_key_that_cant_be_released_is_refused_till_a_retry_releases_it() {
             }),
         );
     }
+    // The start's pass and the workspace's open run side by side: the pass waits till the
+    // open has tried the key, so the key is held while the add's record still gives its label.
+    let pass_held = Arc::new(AtomicBool::new(true));
+    erring_while(&fx, "backup.before_unseen_pass", &pass_held);
     fx.left_retry = Some(Duration::from_millis(300));
     fx.start();
     let mut cli = fx.panel();
+    wait_until("the open tries the key", || {
+        tried.load(Ordering::SeqCst) > 0
+    });
+    pass_held.store(false, Ordering::SeqCst);
     let wrote = cli.tool("test.write", json!({"label": "w"}), Some(&next_key()));
     assert_eq!(
         wrote["status"], "ok",
