@@ -2538,6 +2538,118 @@ TestCase {
         wait(100)
     }
 
+    // Another window of the desktop (another program, or a floating window), for the shell's
+    // window to stop being the active one.
+    Component {
+        id: otherWindowComponent
+        Window { width: 200; height: 100; visible: true }
+    }
+
+    // The shell's window loses the keyboard to another window: Qt then says it has no focus item.
+    function leaveWindow(t) {
+        const other = createTemporaryObject(otherWindowComponent, tc)
+        other.requestActivate()
+        tryVerify(() => t.shell.activeFocusItem === null, 5000, "another window has the keyboard")
+        return other
+    }
+
+    // And back: the window gives the keyboard to the item it had.
+    function comeBack(t) {
+        t.shell.requestActivate()
+        tryVerify(() => t.shell.activeFocusItem !== null, 5000, "the window has the keyboard again")
+    }
+
+    // Typing in another panel, then off to another window while the bundle is made: the answer
+    // comes meanwhile, and back in the window the field still has the keyboard.
+    function test_a_bundle_answer_while_away_leaves_the_focus() { // spec: QA-121, APP-156
+        const t = shellOnDiagnostics()
+        t.panel.exportButton.click()
+        const call = nextCall(t.core, isTool("diagnostics.bundle"))
+        focusField(t)
+        leaveWindow(t)
+        answered[call.id] = true
+        verify(t.core.respond(call.id, ok(previewOf(TestFiles.newDir("bundle-away")))))
+        tryVerify(() => t.panel.bundlePreview.opened, 5000)
+        comeBack(t)
+        verifyTypingReaches(t, "x", "the answer while away")
+        t.shell.destroy()
+        wait(100)
+    }
+
+    // The same with a save that finishes while away: Export doesn't take the keyboard.
+    function test_a_bundle_saved_while_away_leaves_the_focus() { // spec: QA-121, APP-156
+        const t = shellOnDiagnostics()
+        const dir = TestFiles.newDir("bundle-save-away")
+        t.panel.exportButton.click()
+        answer(t.core, isTool("diagnostics.bundle"), ok(previewOf(dir)))
+        const preview = t.panel.bundlePreview
+        tryVerify(() => preview.opened, 5000)
+        preview.saveButton.click()
+        answer(t.core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
+        tryVerify(() => preview.confirmSaveButton.enabled, 5000)
+        preview.confirmSaveButton.click()
+        const save = nextCall(t.core, isTool("diagnostics.bundle_save"))
+        focusField(t)
+        leaveWindow(t)
+        answered[save.id] = true
+        verify(t.core.respond(save.id, ok({path: dir + "/lilith.zip", bytes: 5, files: [], redactions: 0})))
+        answer(t.core, isTool("diagnostics.bundle_discard"), ok({}))
+        tryVerify(() => !preview.opened, 5000)
+        comeBack(t)
+        verifyTypingReaches(t, "x", "the save while away")
+        t.shell.destroy()
+        wait(100)
+    }
+
+    // The focus in Diagnostics when the window went inactive: the preview still takes it, and has
+    // it back in the window.
+    function test_a_bundle_answer_while_away_from_diagnostics_takes_the_focus() { // spec: QA-121, APP-156
+        const t = shellOnDiagnostics()
+        t.panel.exportButton.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => t.panel.exportButton.activeFocus, 2000)
+        keyClick(Qt.Key_Space)
+        const call = nextCall(t.core, isTool("diagnostics.bundle"))
+        leaveWindow(t)
+        answered[call.id] = true
+        verify(t.core.respond(call.id, ok(previewOf(TestFiles.newDir("bundle-away-own")))))
+        tryVerify(() => t.panel.bundlePreview.opened, 5000)
+        comeBack(t)
+        tryVerify(() => t.panel.bundlePreview.fileList.activeFocus, 5000,
+                  "the preview has the keyboard: " + t.shell.activeFocusItem)
+        t.shell.destroy()
+        wait(100)
+    }
+
+    // Diagnostics behind a tab with the focus nowhere: the window inactive, and the item it last
+    // had (Export) hidden with the panel. Only the panel being off screen stops the answer from
+    // moving the focus here: back in the window, nothing of the hidden preview has it. (A tab
+    // switch in an active window gives the focus to the new tab's dock, another panel's, so that
+    // path never reaches the check.)
+    function test_a_bundle_answer_behind_a_tab_takes_no_focus() { // spec: QA-121, APP-156
+        const t = shellOnDiagnostics()
+        t.panel.exportButton.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => t.panel.exportButton.activeFocus, 2000)
+        keyClick(Qt.Key_Space)
+        const call = nextCall(t.core, isTool("diagnostics.bundle"))
+        leaveWindow(t)
+        t.shell.docks.hardware.setAsCurrentTab()
+        tryVerify(() => !t.panel.isOnScreen, 5000, "Diagnostics behind a tab")
+        verify(!t.panel.exportButton.visible, "the item the window had is hidden")
+        compare(t.shell.activeFocusItem, null, "the window is still inactive")
+        answered[call.id] = true
+        verify(t.core.respond(call.id, ok(previewOf(TestFiles.newDir("bundle-behind-nowhere")))))
+        tryVerify(() => t.panel.bundlePreview.opened, 5000)
+        comeBack(t)
+        // The window gives the keyboard back where its own tab switch left it (the hidden dock's
+        // scope); nothing of the preview's has it.
+        let inPreview = false
+        for (let i = t.shell.activeFocusItem; i; i = i.parent)
+            inPreview = inPreview || i === t.panel.bundlePreview
+        verify(!inPreview, "the hidden preview hasn't the focus: " + t.shell.activeFocusItem)
+        t.shell.destroy()
+        wait(100)
+    }
+
     function test_no_score_anywhere() { // spec: QA-116
         const core = makeCore()
         const panel = makePanel(core)
