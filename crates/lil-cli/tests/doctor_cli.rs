@@ -872,3 +872,21 @@ fn a_workspace_open_that_never_finishes_ends_the_doctor() {
     );
     assert!(!out.stdout.contains("workspace state database"), "{out:?}");
 }
+
+/// A program on the pipe that is not a trusted core doesn't end the doctor: once the wait for
+/// a core has run out, it counts as running, and every later step runs as with no program
+/// there (here with no default workspace, so with the same lines).
+#[test] // spec: CORE-004, ARCH-027
+fn an_untrusted_program_on_the_pipe_leaves_the_later_checks_running() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let without = env.lil(&["--non-interactive", "doctor"]);
+    let pipe = lil_testkit::UntrustedPipe::hold(&env);
+    let with = env.lil(&["--non-interactive", "doctor"]);
+    drop(pipe);
+    assert_eq!(with.code, without.code, "{with:?}\n{without:?}");
+    assert_eq!(printed(&with), printed(&without), "{with:?}");
+    assert!(
+        printed(&with).contains(&"ok: no default workspace; workspace checks skipped"),
+        "{with:?}"
+    );
+}

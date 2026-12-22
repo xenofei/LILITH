@@ -31,6 +31,7 @@ pub mod png;
 pub mod ports;
 pub mod raw_pipe;
 pub mod test_app;
+pub mod untrusted_pipe;
 pub mod utc;
 pub mod workspace;
 
@@ -47,4 +48,5 @@ pub use ids::SeqIds;
 pub use ports::free_loopback_port;
 pub use raw_pipe::{RawPipe, merge_hello};
 pub use test_app::{McpStdio, TEST_APP_CAPABILITIES, TestApp};
+pub use untrusted_pipe::UntrustedPipe;
 pub use workspace::version_content_hash_of;

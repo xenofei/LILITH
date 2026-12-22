@@ -389,12 +389,17 @@ fn workspace_opened(global: &GlobalArgs, default: &Path, id: &str) -> Result<(),
 /// the doctor connects to it, never starting one, and waits for its handshake, which a core
 /// answers only once its suite `state.db` is open. A core that is gone meanwhile (it may have
 /// stopped on its database), or that answered nothing, is looked for again: another may have
-/// started. All of it within one client start limit (`start_timeout`).
+/// started. All of it within one client start limit (`start_timeout`). A program on the pipe
+/// that is still not a trusted core at the end of that limit ([`ClientError::Untrusted`]; a
+/// core that is closing can look the same for a moment) counts as running: the doctor goes on,
+/// reading the databases as beside a running core and offering no repair.
 ///
 /// # Errors
 /// The client's words when no core has answered within that limit ([`ClientError::Timeout`],
-/// or the last error seen).
+/// or the last error seen, unless it is [`ClientError::Untrusted`]).
 fn core_started(global: &GlobalArgs, env: &Env) -> Result<bool, Exit> {
+    // A pause between two looks.
+    const PAUSE: Duration = Duration::from_millis(25);
     let mut cfg = config(global, StartPolicy::NoStart)?;
     cfg.start = StartPolicy::NoStart;
     let deadline = std::time::Instant::now() + cfg.start_timeout;
@@ -414,11 +419,13 @@ fn core_started(global: &GlobalArgs, env: &Env) -> Result<bool, Exit> {
             ) => return Ok(true),
             Err(e @ ClientError::Timeout) => return Err(cannot_run(e)),
             Err(e) => {
-                if std::time::Instant::now() >= deadline {
-                    return Err(cannot_run(e));
+                if deadline.saturating_duration_since(std::time::Instant::now()) <= PAUSE {
+                    return match e {
+                        ClientError::Untrusted { .. } => Ok(true),
+                        e => Err(cannot_run(e)),
+                    };
                 }
-                // A pause between two looks.
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(PAUSE);
             }
         }
     }
