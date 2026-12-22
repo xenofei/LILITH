@@ -973,7 +973,9 @@ fn json_paths_cut(
             Some(value)
         }
         Err(e) => {
-            tracing::warn!(error = %e, "redacted data isn't JSON any more; the store keeps only that it was cut");
+            // Not a warning of its own: the kept record says it was cut and why (`not_json`),
+            // and a report from here would go through this same cut.
+            tracing::info!(error = %e, "redacted data isn't JSON any more; the store keeps only that it was cut");
             None
         }
     }
