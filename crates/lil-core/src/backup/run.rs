@@ -22,7 +22,8 @@
 //!    fails, the first pass's backup is the run's: it is kept and recorded (`last_ok`, its
 //!    outcome), with `failed_step` `second pass` and the second pass's code and message (a
 //!    `warning`).
-//! 6. **The record**: `last_run` and `last_ok` in the suite database, then
+//! 6. **The record**: `last_run` and `last_ok` in the suite database, and when its backup was
+//!    saved, the workspace's newest backup to the destination (the status line's), then
 //!    [`retention::run`](super::retention::run); a failed step is recorded as `failed_step`
 //!    with its code and message, the backup kept. Only the first step that failed is recorded:
 //!    a failed retention, prune or check after a failed second pass leaves `second pass`. Then
@@ -627,7 +628,7 @@ async fn run(ctx: &RunCtx, destination: &str, tag: &str) -> Result<RunResult, Ca
                 detail,
                 ..refused(destination, spec, &message)
             };
-            record_run(&suite_db, &result, now, None).await;
+            record_run(&suite_db, &result, &ctx.workspace.id, now, None).await;
             result
         }
         Attempt::Saved(saved) => finish(ctx, &record, &suite_db, saved, now).await,
@@ -969,7 +970,7 @@ async fn finish(
         partial_count,
         ms: 0,
     };
-    record_run(suite_db, &result, now, Some(now)).await;
+    record_run(suite_db, &result, &ctx.workspace.id, now, Some(now)).await;
     if cancelled {
         // The run was cancelled: the backup is kept and recorded, and nothing more runs.
         size(suite_db, id, saved.repo).await;
@@ -1017,7 +1018,7 @@ async fn finish(
             result.code = Some(step.code.to_string());
             result.message = Some(step.message);
             result.detail = step.detail;
-            record_run(suite_db, &result, now, None).await;
+            record_run(suite_db, &result, &ctx.workspace.id, now, None).await;
         }
     }
     size(suite_db, id, saved.repo).await;
@@ -1036,8 +1037,15 @@ async fn size(suite_db: &StateDb, id: &str, repo: PathBuf) {
     }
 }
 
-/// Records `result` as the destination's `last_run` (and `last_ok` with `saved_at`).
-async fn record_run(db: &StateDb, result: &RunResult, now: i64, saved_at: Option<i64>) {
+/// Records `result`, a run of the workspace `workspace`, as the destination's `last_run` (and
+/// `last_ok`, and that workspace's newest backup to it, with `saved_at`).
+async fn record_run(
+    db: &StateDb,
+    result: &RunResult,
+    workspace: &str,
+    now: i64,
+    saved_at: Option<i64>,
+) {
     let run = LastRun {
         at: lil_schema::time::rfc3339(now),
         outcome: result.outcome,
@@ -1053,7 +1061,7 @@ async fn record_run(db: &StateDb, result: &RunResult, now: i64, saved_at: Option
             .map(|p| p.display().to_string())
             .collect(),
     };
-    if let Err(e) = records::set_run(db, &result.destination, &run, saved_at).await {
+    if let Err(e) = records::set_run(db, &result.destination, workspace, &run, saved_at).await {
         tracing::warn!(destination = %result.destination, error = %e, "the backup run can't be recorded");
     }
 }

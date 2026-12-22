@@ -82,7 +82,7 @@
 //! - The backup checks (OPS-103; Appendix L "`lil doctor`'s backup checks"), last, in a core
 //!   that serves backups ([`Backups::doctor_checks`]): `backup.restic`, the tool against its
 //!   pin; `backup.destinations` (`warning`) when there is no backup drive; one
-//!   `backup.drive.<destination id>` per drive; and `backup.age`, the newest backup. A
+//!   `backup.drive.<destination id>` per drive; and `backup.age`, the workspace's newest backup. A
 //!   `warning` is worth a look, and nothing fails.
 //!
 //! Git runs go through [`Store::git`](crate::store::Store::git) with the core's git
@@ -299,7 +299,7 @@ async fn run(
     checks.extend(instruction_folder_check(&open));
     checks.extend(instruction_check(&open).await);
     if let Some(backups) = d.backups.get() {
-        let backup = backups.doctor_checks().await;
+        let backup = backups.doctor_checks(&open.ws.id).await;
         checks.extend(
             backup
                 .into_iter()
