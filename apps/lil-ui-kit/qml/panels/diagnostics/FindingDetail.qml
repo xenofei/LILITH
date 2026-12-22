@@ -74,18 +74,26 @@ LCard {
     property var _seenAsked: ({})
 
     // The fixes that run the finding's check, long calls by their id (PDF-R22; the app's runtime
-    // keeps the same ids out of the oldest call's 15 s: `LONG_FIXES` in lil-qt's answering.rs).
-    // Every other fix is quick, timed as any call.
+    // keeps the same ids out of the oldest call's 15 s: `LONG_FIXES` in lil-qt's answering.rs, and
+    // lil-qt's tests/long_fixes.rs checks the two lists match). Every other fix is quick, timed as
+    // any call.
     readonly property var longFixes: ["run_check_again"]
     // The long fix out has waited `slowWaitMs` (CoreCall.SLOW_WAIT_MS; a test sets less).
     property bool slow: false
     property int slowWaitMs: CoreCall.SLOW_WAIT_MS
     readonly property alias slowLine: slowLine
     property var _fixCall: null
+    // The number of the button's call this page waits for: it goes up as a call starts and as
+    // another finding opens, and a call's handlers act only while its number is current. So a
+    // call left behind by leaving a finding (and coming back to it) never says its outcome, shows
+    // the slow line, or ends a newer call; it goes on in the core, and its outcome comes as the
+    // finding's change.
+    property int _call: 0
 
     // Another finding opened: its buttons are on, and a call still out for the last one says
     // nothing here when it ends.
     onFindingIdChanged: {
+        ++_call
         running = false
         slow = false
         _fixCall = null
@@ -142,7 +150,7 @@ LCard {
     }
 
     function runFix(fix) {
-        const forId = findingId
+        const callNo = ++_call
         running = true
         slow = false
         said("")
@@ -150,7 +158,7 @@ LCard {
         const handlers = {
             owner: root,
             ok: r => {
-                if (root.findingId !== forId)
+                if (root._call !== callNo)
                     return
                 root._fixEnded()
                 const s = r.structured || {}
@@ -173,7 +181,7 @@ LCard {
                 root.detailRead.request()
             },
             error: e => {
-                if (root.findingId !== forId)
+                if (root._call !== callNo)
                     return
                 root._fixEnded()
                 root.said("", e, "\"" + fix.label + "\" didn't run: ")
@@ -183,7 +191,7 @@ LCard {
         if (longFixes.indexOf(fix.id) >= 0) {
             handlers.slowAfterMs = slowWaitMs
             handlers.slow = () => {
-                if (root.findingId === forId)
+                if (root._call === callNo)
                     root.slow = true
             }
         }
@@ -209,20 +217,20 @@ LCard {
     // Snooze, Dismiss and Mark as fixed: `tool` on this finding, `done` saying what it did and
     // `failed` what didn't happen.
     function act(tool, args, done, failed) {
-        const forId = findingId
+        const callNo = ++_call
         running = true
         said("")
         CoreCall.call(core, tool, Object.assign({id: findingId}, args), {
             owner: root,
             ok: () => {
-                if (root.findingId !== forId)
+                if (root._call !== callNo)
                     return
                 root.running = false
                 root.said(done)
                 root.detailRead.request()
             },
             error: e => {
-                if (root.findingId !== forId)
+                if (root._call !== callNo)
                     return
                 root.running = false
                 root.said("", e, failed)
@@ -255,20 +263,20 @@ LCard {
     function undo(run) {
         const fix = fixOf(run.fix)
         const label = fix ? fix.label : "the fix"
-        const forId = findingId
+        const callNo = ++_call
         running = true
         said("")
         CoreCall.call(core, "diagnostics.undo", {fix_run: run.id}, {
             owner: root,
             ok: () => {
-                if (root.findingId !== forId)
+                if (root._call !== callNo)
                     return
                 root.running = false
                 root.said("Undone: " + label + ".")
                 root.detailRead.request()
             },
             error: e => {
-                if (root.findingId !== forId)
+                if (root._call !== callNo)
                     return
                 root.running = false
                 root.said("", e, "The undo of \"" + label + "\" didn't run: ")
