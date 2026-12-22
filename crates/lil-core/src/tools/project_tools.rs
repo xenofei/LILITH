@@ -344,7 +344,7 @@ async fn set_status(
         ProjectFile::Parsed(_) => {}
         ProjectFile::Unreadable(why) => {
             return Err(error(StoreError::YamlUnsupported(format!(
-                "{yaml_rel} doesn't parse ({why}); fix it first"
+                "The project file doesn't parse; fix it first: {yaml_rel}\n{why}"
             ))));
         }
     };

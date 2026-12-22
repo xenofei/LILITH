@@ -1677,7 +1677,7 @@ fn followed_redirects(bytes: Option<&[u8]>, diagnostics: &PlacedSink) -> Vec<(Na
             diagnostics.report(
                 &codes::MANIFEST_NEEDS_REPAIR,
                 Op::of("index.read_redirects"),
-                &format!("The list of renamed assets ({REDIRECTS_YAML}) can't be read ({why}), so links through it aren't followed until it is repaired."),
+                &format!("The list of renamed assets can't be read, so links through it aren't followed until it is repaired: {REDIRECTS_YAML}\n{why}"),
                 json!({"path": REDIRECTS_YAML}),
             );
             Vec::new()

@@ -56,7 +56,7 @@ impl Staging {
                         ErrorBody::new(
                             &codes::STORE_IO,
                             format!(
-                                "The job's output folder {} can't be made: {e}",
+                                "The job's output folder can't be made ({e}): {}",
                                 dir.display()
                             ),
                             job.trace_id.clone(),

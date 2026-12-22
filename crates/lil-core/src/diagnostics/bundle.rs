@@ -496,7 +496,8 @@ impl Diagnostics {
         let dir = self.preview_dir(preview, trace_id)?;
         let invalid =
             |message: String| ErrorBody::new(&codes::PARAMS_INVALID, message, trace_id.to_string());
-        let no_folder = |to: &str| invalid(format!("the folder of {to:?} doesn't exist"));
+        let no_folder =
+            |to: &str| invalid(format!("the folder of this file doesn't exist: {to:?}"));
         let to = match to {
             Some(to) => {
                 let path = PathBuf::from(to);

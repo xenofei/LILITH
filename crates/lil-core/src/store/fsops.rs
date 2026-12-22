@@ -205,9 +205,9 @@ pub fn write_new_suite_cache_file(
     Err(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
         format!(
-            "{} and its {} numbered names are all taken",
-            path.display(),
-            NEW_CACHE_NAMES - 1
+            "a cache file's name and its {} numbered names are all taken: {}",
+            NEW_CACHE_NAMES - 1,
+            path.display()
         ),
     ))
 }
@@ -282,7 +282,10 @@ pub fn write_workspace_local_file(
             } else {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    format!("{} is there, but not as a plain file", path.display()),
+                    format!(
+                        "something is there, but not as a plain file: {}",
+                        path.display()
+                    ),
                 ))
             }
         }
@@ -315,7 +318,7 @@ pub fn touch_workspace_local_file(
     if !meta.is_file() || meta.file_type().is_symlink() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!("{} is not a plain file", path.display()),
+            format!("not a plain file: {}", path.display()),
         ));
     }
     let file = OpenOptions::new()
@@ -325,7 +328,10 @@ pub fn touch_workspace_local_file(
     if lil_platform::fs::link_count(&file)? > 1 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!("{} has more than one name (a hard link)", path.display()),
+            format!(
+                "a file has more than one name (a hard link): {}",
+                path.display()
+            ),
         ));
     }
     file.set_modified(when)
@@ -367,7 +373,7 @@ fn remove_local_file_in(local_dir: &Path, path: &Path, allowed: &[&[&str]]) -> s
     if std::fs::symlink_metadata(long_path(path))?.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!("{} is a folder", path.display()),
+            format!("a folder, not a file: {}", path.display()),
         ));
     }
     let links = {
@@ -381,7 +387,7 @@ fn remove_local_file_in(local_dir: &Path, path: &Path, allowed: &[&[&str]]) -> s
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
-                "{} has more than one name (a hard link); it is left as it is",
+                "a file has more than one name (a hard link); it is left as it is: {}",
                 path.display()
             ),
         ));
@@ -408,7 +414,7 @@ pub fn write_git_hook_new(ws: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
-                "the pre-commit hook isn't written: {} {why}",
+                "the pre-commit hook isn't written because this {why}: {}",
                 path.display()
             ),
         )
@@ -453,7 +459,7 @@ fn check_local_path<'p>(
         std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
-                "{} is not a file of the workspace's local cache folders: {why}",
+                "not a file of the workspace's local cache folders ({why}): {}",
                 path.display()
             ),
         )
@@ -577,7 +583,7 @@ fn check_cache_path<'p>(
         std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
-                "{} is not a file of the suite's .lilref or diagnostics folder: {why}",
+                "not a file of the suite's .lilref or diagnostics folder ({why}): {}",
                 path.display()
             ),
         )
@@ -823,7 +829,7 @@ pub fn discard_unverified(dir: &Path, file: &Path) -> std::io::Result<()> {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
-                "{} is not a staged copy in {}",
+                "not a staged copy in the staging folder: {}\nthe staging folder: {}",
                 file.display(),
                 dir.display()
             ),
@@ -870,7 +876,7 @@ fn check_engine_file(root: &Path, file: &Path) -> std::io::Result<()> {
         Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
-                "{} is not a ComfyUI output or upload under {}: {why}",
+                "not a ComfyUI output or upload ({why}): {}\nComfyUI's folder: {}",
                 file.display(),
                 root.display()
             ),
@@ -1041,7 +1047,7 @@ pub fn append_line_locked(path: &Path, line: &str) -> std::io::Result<bool> {
     let refused = |why: &str| {
         std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!("{} {why}", path.display()),
+            format!("the file {why}: {}", path.display()),
         )
     };
     match std::fs::symlink_metadata(long_path(path)) {

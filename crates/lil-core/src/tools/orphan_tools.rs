@@ -368,7 +368,7 @@ async fn check_restore(store: &Store, entry: &TrashRecord) -> Result<bool, Strin
     let taken = lil_platform::fs::attributes(&rel.abs(store.root())).is_ok();
     match store.trash_entry(&entry.entry_id).await {
         Ok(_) if taken => Err(format!(
-            "something is at {rel} now, which is never overwritten"
+            "something is at its place now, which is never overwritten: {rel}"
         )),
         Ok(_) => Ok(true),
         Err(StoreError::TrashUnknown(_)) if taken => {
@@ -384,7 +384,7 @@ async fn check_restore(store: &Store, entry: &TrashRecord) -> Result<bool, Strin
                 Ok(false)
             } else {
                 Err(format!(
-                    "the trash entry {} is gone and {rel} holds something else now",
+                    "the trash entry {} is gone and its place holds something else now: {rel}",
                     entry.entry_id
                 ))
             }

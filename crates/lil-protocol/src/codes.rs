@@ -307,8 +307,9 @@ pub const ASSET_IN_USE_MESSAGE: &str =
 /// A ref resolves to an asset that is in the trash (ARCH-125, CORE-157). Message: "This asset
 /// is in the trash (entry <entry_id>). Restore it with trash.restore."; `data: {entry_id}`.
 pub const ASSET_TRASHED: CodeSpec = spec("asset.trashed", C::UserFixable, R::AfterResolve, false);
-/// A redirect chain loops or ends at no asset (ARCH-125). Message: "The redirect for <name>
-/// leads nowhere: <reason>."; `data: {chain: [name], reason: "cycle" | "target_missing", to?}`.
+/// A redirect chain loops or ends at no asset (ARCH-125). Message: "A redirect leads nowhere:
+/// <reason>. The chain: <name> → …" (the chain last, as the store cuts a ref like a path);
+/// `data: {chain: [name], reason: "cycle" | "target_missing", to?}`.
 pub const REF_REDIRECT_BROKEN: CodeSpec = spec(
     "ref.redirect_broken",
     C::UserFixable,

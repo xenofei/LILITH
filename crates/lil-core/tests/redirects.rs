@@ -466,9 +466,16 @@ async fn a_cycle_is_redirect_broken_and_listed() {
         let want: Vec<String> = chain.iter().map(|n| format!("{P}/{n}")).collect();
         assert_eq!(data["chain"], json!(want), "{e:?}");
         assert!(data.get("to").is_none(), "{e:?}");
+        // The words first, the chain from the name asked for last (the store cuts a ref as a
+        // path to the line's end).
         assert!(
             e.message
-                .starts_with(&format!("The redirect for {P}/{name} leads nowhere: ")),
+                .starts_with("A redirect leads nowhere: its chain "),
+            "{}",
+            e.message
+        );
+        assert!(
+            e.message.contains(&format!(": {P}/{name} → ")),
             "{}",
             e.message
         );
@@ -1803,8 +1810,8 @@ async fn append_redirect_writes_only_what_reads_back() {
     for (bad, why) in [
         (
             redirect("Prop Lamp", "cli"),
-            "entry 2: `from` is \"sketchbook/Prop Lamp\", not `<project>/<asset_id>` \
-             (lowercase, as on disk)",
+            "entry 2: `from` is not a project and asset id, lowercase as on disk: \
+             \"sketchbook/Prop Lamp\"",
         ),
         (
             redirect("prop_lamp", ""),
@@ -1817,8 +1824,8 @@ async fn append_redirect_writes_only_what_reads_back() {
         assert_eq!(
             body.message,
             format!(
-                "This redirect can't be written: registry/redirects.yaml would no longer read \
-                 ({why})."
+                "This redirect can't be written: the redirects file would no longer read: \
+                 registry/redirects.yaml\n{why}"
             )
         );
         assert_eq!(std::fs::read(&path).unwrap(), before, "nothing written");

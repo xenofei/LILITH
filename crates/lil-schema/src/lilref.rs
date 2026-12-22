@@ -95,7 +95,7 @@ fn json_string(s: &str) -> String {
 /// `r` is a sealed `lil://` ref that carries its content hash, written the canonical way.
 fn check_ref(r: &str) -> Result<(), String> {
     if !r.starts_with(SCHEME) {
-        return Err(format!("`{r}` is not a lil:// ref"));
+        return Err(format!("This is not a lil ref: `{r}`"));
     }
     match r.parse::<AssetRef>()? {
         AssetRef::Sealed {

@@ -41,7 +41,7 @@ pub async fn read_redirects(store: &Store) -> Result<Vec<Redirect>, StoreError> 
 /// The error of a redirects file that doesn't parse.
 pub(crate) fn unreadable(why: String) -> StoreError {
     StoreError::YamlUnsupported(format!(
-        "{REDIRECTS_YAML} doesn't parse ({why}); fix it by hand first"
+        "The redirects file doesn't parse; fix it by hand first: {REDIRECTS_YAML}\n{why}"
     ))
 }
 
@@ -99,11 +99,11 @@ pub async fn append_redirect(store: &Store, r: &Redirect) -> Result<Written, Sto
                 match parse_redirects(&after) {
                     Ok(read) if read.len() == before + 1 => Ok(after),
                     Ok(_) => Err(StoreError::YamlUnsupported(format!(
-                        "{REDIRECTS_YAML}: the appended entry doesn't read back as one redirect"
+                        "The appended entry doesn't read back as one redirect: {REDIRECTS_YAML}"
                     ))),
                     Err(why) => Err(StoreError::Invalid(format!(
-                        "This redirect can't be written: {REDIRECTS_YAML} would no longer read \
-                     ({why})."
+                        "This redirect can't be written: the redirects file would no longer \
+                         read: {REDIRECTS_YAML}\n{why}"
                     ))),
                 }
             },

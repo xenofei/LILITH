@@ -989,7 +989,7 @@ async fn copy(
             if written.sha256 != sha256 || written.identity.size != file.identity.size =>
         {
             Some(format!(
-                "{} doesn't hold the bytes that were checked",
+                "the file doesn't hold the bytes that were checked: {}",
                 rel.as_str()
             ))
         }

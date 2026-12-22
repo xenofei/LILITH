@@ -327,8 +327,8 @@ pub async fn asset_detail(
         ..ErrorBody::new(
             &MANIFEST_NEEDS_REPAIR,
             format!(
-                "The manifest `{}` is missing: it disappeared outside LILITH. Put it back \
-                 (from git or a backup); the asset stays listed until then.",
+                "The asset's manifest is missing: it disappeared outside LILITH. Put it back \
+                 (from git or a backup); the asset stays listed until then. The manifest: `{}`",
                 row.manifest
             ),
             "",

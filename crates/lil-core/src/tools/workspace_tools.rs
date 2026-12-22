@@ -577,14 +577,14 @@ fn listed(env: &Env, served: Option<&str>) -> Result<Vec<WorkspaceListed>, Strin
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => {
             return Err(format!(
-                "The workspace registry {} can't be read: {e}.",
+                "The workspace registry can't be read ({e}): {}",
                 file.display()
             ));
         }
     };
     let suite = SuiteToml::parse(&text).map_err(|e| {
         format!(
-            "The workspace registry {} is not valid: {e}. Fix or remove it, or run lil doctor.",
+            "The workspace registry is not valid ({e}); fix or remove it, or run lil doctor: {}",
             file.display()
         )
     })?;

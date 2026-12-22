@@ -388,7 +388,7 @@ pub fn take_core_locks(
                 tracing::warn!(workspace = %root.display(), file = %file.display(), error = %e, "the workspace is served read-only: another program has its lock file open with delete access; close it to serve the workspace read-write");
                 diagnostics.report(
                     &WORKSPACE_READ_ONLY, Op::of("workspace.lock"),
-                    &format!("The workspace is served read-only: another program has its lock file {} open; close that program to serve the workspace read-write.", file.display()),
+                    &format!("The workspace is served read-only: another program has its lock file open; close that program to serve the workspace read-write. The lock file: {}", file.display()),
                     json!({"file": file.display().to_string(), "error": e.to_string()}),
                 );
                 Ok(None)
@@ -422,7 +422,7 @@ pub fn take_core_locks(
             tracing::warn!(workspace = %root.display(), file = %file.display(), error = %e, "the workspace is served read-only: whether the legacy workspace data folder exists can't be read, so its lock file can't be taken");
             diagnostics.report(
                 &WORKSPACE_READ_ONLY, Op::of("workspace.lock"),
-                &format!("The workspace is served read-only: whether its old data folder exists can't be read, so its lock file {} can't be taken.", file.display()),
+                &format!("The workspace is served read-only: whether its old data folder exists can't be read, so its lock file can't be taken. The lock file: {}", file.display()),
                 json!({"file": file.display().to_string(), "error": e.to_string()}),
             );
             return Ok(None);
@@ -721,9 +721,10 @@ impl WorkspaceHub {
                 ErrorBody::new(
                     &STORE_IO,
                     format!(
-                        "The workspace {} can't be opened: its {} can't be opened ({e}).",
-                        ws.path.display(),
-                        file.display()
+                        "The workspace can't be opened: its lock file can't be opened ({e}): {}\n\
+                         The workspace: {}",
+                        file.display(),
+                        ws.path.display()
                     ),
                     "",
                 )
@@ -1463,7 +1464,8 @@ fn state_unavailable(ws: &WorkspaceRef, e: &StateError) -> ErrorBody {
     ErrorBody::new(
         &STATE_UNAVAILABLE,
         format!(
-            "The state database of the workspace {} is not available ({e}); {next}.",
+            "The state database of the workspace is not available ({e}); {next}. The \
+             workspace: {}",
             ws.path.display()
         ),
         "",

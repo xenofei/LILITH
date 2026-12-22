@@ -351,7 +351,8 @@ fn checked_refs(what: &str, refs: &[String]) -> Result<Vec<String>, ErrorBody> {
     for r in refs {
         if parse_name(r).is_none() {
             return Err(invalid(format!(
-                "{what} holds {r:?}, not a `<project>/<asset_id>` ref (lowercase, as on disk)"
+                "{what} holds a name that is not a project and asset id, lowercase as on \
+                 disk: {r:?}"
             )));
         }
         if !out.contains(r) {
@@ -585,8 +586,8 @@ pub async fn collection_filter(
             .map(|q| CollectionFilter::Rule(Box::new(q)))
             .map_err(|why| {
                 invalid(format!(
-                    "The saved search {} ({COLLECTIONS_YAML}) has a rule assets.query doesn't \
-                     take: {why}",
+                    "The saved search {} has a rule assets.query doesn't take ({why}). The \
+                     collections file: {COLLECTIONS_YAML}",
                     c.name
                 ))
             }),

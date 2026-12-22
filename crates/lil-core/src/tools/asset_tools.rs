@@ -1815,10 +1815,10 @@ async fn refuse_unrecorded_seal(
         &VERSION_EXISTS,
         format!(
             "The run `{}` can't be signed off as {version}: a sign-off that was never recorded \
-             sealed its files into `{}/`, so they are no longer in the run folder. That folder \
-             is no version of `{}`; to bring an older version back, restore it with \
-             asset.restore_version.",
-            run.run_id, sealed.dir, a.asset_id
+             sealed its files into a version's folder, so they are no longer in the run folder. \
+             That folder is no version of `{}`; to bring an older version back, restore it with \
+             asset.restore_version. The folder: `{}/`",
+            run.run_id, a.asset_id, sealed.dir
         ),
         ctx.trace_id.clone(),
     ))
@@ -1912,8 +1912,8 @@ async fn signoff_locked(
             return Err(invalid(
                 ctx,
                 format!(
-                    "`{name}` is not a file at the top of the run `{}`'s folder: only files at \
-                     the top of the run folder can be signed off.",
+                    "Only files at the top of the run folder can be signed off, and this file of \
+                     the run `{}` is not one: `{name}`",
                     run.run_id
                 ),
             ));
@@ -2219,8 +2219,8 @@ async fn restore_files(
         ErrorBody::new(
             &STORE_HASH_CONFLICT,
             format!(
-                "`{shown}` {why}: the sealed version {} was changed outside LILITH, so it can't \
-                 be restored as it was.",
+                "The sealed version {} was changed outside LILITH, so it can't be restored as \
+                 it was; a file {why}: `{shown}`",
                 old.version
             ),
             ctx.trace_id.clone(),
@@ -2518,8 +2518,8 @@ async fn restore_asset(
         return Err(ErrorBody::new(
             &VERSION_EXISTS,
             format!(
-                "Version {version} of `{}` has a folder already (`v{version}/`); confirm another \
-                 bump.",
+                "Version {version} of `{}` has a folder already; confirm another bump. The \
+                 folder: `v{version}/`",
                 a.asset_id
             ),
             ctx.trace_id.clone(),
@@ -2883,7 +2883,14 @@ pub(crate) fn resolve_take(
             }
             let mut found = found.into_iter();
             match (found.next(), found.next()) {
-                (None, _) => Err(unknown(format!("file `{file}` in a take"))),
+                (None, _) => Err(ErrorBody::new(
+                    &ASSET_UNKNOWN,
+                    format!(
+                        "The run `{}` has no file of this name in a take: `{file}`",
+                        run.run_id
+                    ),
+                    "",
+                )),
                 (Some(n), None) => takes
                     .into_iter()
                     .find(|t| t.n == n)
@@ -2891,8 +2898,8 @@ pub(crate) fn resolve_take(
                 (Some(_), Some(_)) => Err(ErrorBody::new(
                     &PARAMS_INVALID,
                     format!(
-                        "`{file}` names files in more than one take of the run `{}`: name the \
-                         take, or the file's path in the run folder.",
+                        "This name matches files in more than one take of the run `{}`; name the \
+                         take, or the file's path in the run folder: `{file}`",
                         run.run_id
                     ),
                     "",
@@ -3316,7 +3323,7 @@ async fn pin_input(ctx: &CallCtx, args: PinArgs) -> Result<(PinResult, String), 
             ProjectFile::Missing => return Err(traced(ctx, unknown_project(&a.project))),
             ProjectFile::Unreadable(why) => {
                 return Err(error(StoreError::YamlUnsupported(format!(
-                    "{yaml} doesn't parse ({why}); fix it first"
+                    "The project file doesn't parse; fix it first: {yaml}\n{why}"
                 ))));
             }
             ProjectFile::Parsed(p) if p.links.contains(&source) => {}
@@ -3416,9 +3423,9 @@ async fn live_folder(open: &OpenWorkspace, project: &str, asset_id: &str) -> Res
     let mut e = ErrorBody::new(
         &ASSET_UNKNOWN,
         format!(
-            "There is no asset folder `{asset_id}` in the project `{project}`: that name only \
-             redirects to {}/{}. asset.trash moves an asset's own folder and never follows a \
-             redirect; name that asset to trash it.",
+            "There is no asset folder `{asset_id}` in the project `{project}`; the name only \
+             redirects to another asset. asset.trash moves an asset's own folder and never \
+             follows a redirect; name that asset to trash it. The asset it redirects to: {}/{}",
             resolution.project, resolution.asset_id
         ),
         "",
@@ -3653,11 +3660,14 @@ pub(crate) async fn ai_edit(
 ) -> Result<lil_protocol::app::AiEditResult, ErrorBody> {
     let manifest = app_manifest_path(open, project, &p.asset_id, trace_id).await?;
     let error = |e: StoreError| e.to_error(trace_id);
-    let unknown = |what: &str| {
+    // What is missing first, then the file it names and the asset, each last on its line.
+    let unknown = |what: &str, file: Option<&str>| {
+        let file = file.map_or(" ".to_string(), |f| format!(" The file: {f}\n"));
         ErrorBody::new(
             &ASSET_UNKNOWN,
             format!(
-                "{project}/{} has {what}; asset.get lists its human_edits.",
+                "The asset has {what}; asset.get lists its human_edits.{file}The asset: \
+                 {project}/{}",
                 p.asset_id
             ),
             trace_id,
@@ -3668,7 +3678,7 @@ pub(crate) async fn ai_edit(
         .map_err(error)?
         .is_none()
     {
-        return Err(unknown("no manifest"));
+        return Err(unknown("no manifest", None));
     }
     let agent = lil_schema::Actor {
         kind: lil_schema::ActorKind::ClaudeCode,
@@ -3704,10 +3714,10 @@ pub(crate) async fn ai_edit(
         })
         .flatten();
     let Some(entry) = entry else {
-        return Err(unknown(&format!(
-            "no human edit of {} with that SHA-256",
-            p.path
-        )));
+        return Err(unknown(
+            "no human edit of this file with that SHA-256",
+            Some(&p.path),
+        ));
     };
     Ok(lil_protocol::app::AiEditResult {
         human_edit: entry.clone(),
@@ -3767,26 +3777,29 @@ pub(crate) async fn trust(
 ) -> Result<lil_protocol::app::AssetTrustResult, ErrorBody> {
     let manifest = app_manifest_path(open, project, &p.asset_id, trace_id).await?;
     let error = |e: StoreError| e.to_error(trace_id);
-    let unknown = |what: &str| {
+    // What is missing first, then the file it names and the asset, each last on its line.
+    let unknown = |what: &str, file: Option<&str>| {
+        let file = file.map_or(" ".to_string(), |f| format!(" The file: {f}\n"));
         ErrorBody::new(
             &ASSET_UNKNOWN,
             format!(
-                "{project}/{} has {what}; asset.get lists its trust records.",
+                "The asset has {what}; asset.get lists its trust records.{file}The asset: \
+                 {project}/{}",
                 p.asset_id
             ),
             trace_id,
         )
     };
     let utc = lil_schema::time::rfc3339(open.store.now_utc());
-    // What the edit found: the paths it marked, or the reason it wrote nothing.
-    let found: std::sync::Mutex<Result<Vec<String>, String>> =
+    // What the edit found: the paths it marked, or the file it doesn't have (`None`: no
+    // manifest), so it wrote nothing.
+    let found: std::sync::Mutex<Result<Vec<String>, Option<String>>> =
         std::sync::Mutex::new(Ok(Vec::new()));
     let edit = |m: &mut Manifest| -> Result<(), StoreError> {
         let marked = if m.get("asset_id").is_none() {
-            Err("no manifest".to_string())
+            Err(None)
         } else {
-            mark_trusted(m, p.paths.as_deref(), &utc)
-                .map_err(|path| format!("no file {path} in its manifest"))
+            mark_trusted(m, p.paths.as_deref(), &utc).map_err(Some)
         };
         let refused = marked.is_err();
         *found
@@ -3803,14 +3816,15 @@ pub(crate) async fn trust(
         .map_err(error)?
         .is_none()
     {
-        return Err(unknown("no manifest"));
+        return Err(unknown("no manifest", None));
     }
     let edited = open.store.edit_manifest(&manifest, &edit, who).await;
     let found = found
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match (edited, found) {
-        (_, Err(what)) => Err(unknown(&what)),
+        (_, Err(None)) => Err(unknown("no manifest", None)),
+        (_, Err(Some(path))) => Err(unknown("no such file in its manifest", Some(&path))),
         (Err(e), Ok(_)) => Err(error(e)),
         (Ok(_), Ok(trusted)) => Ok(lil_protocol::app::AssetTrustResult { trusted }),
     }

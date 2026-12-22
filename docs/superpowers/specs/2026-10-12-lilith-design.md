@@ -4041,7 +4041,7 @@ This appendix records the protocol names, tables and exit codes that plan 2 impl
   | `job.not_queued` | `data_conflict` | `never` | plan 4a; "Only a job that is waiting its turn can be moved; this one is with the engine, running or finished." |
   | `asset.in_use` | `data_conflict` | `after_resolve` | plan 4b; "This asset is in use by a job, a sign-off or an open document. Try again when that is done." |
   | `asset.trashed` | `user_fixable` | `after_resolve` | plan 4b; "This asset is in the trash (entry <entry_id>). Restore it with trash.restore."; `data: {entry_id}` |
-  | `ref.redirect_broken` | `user_fixable` | `after_resolve` | plan 4b; "The redirect for <name> leads nowhere: <reason>."; `data: {chain: [name], reason: "cycle" \| "target_missing", to?}` |
+  | `ref.redirect_broken` | `user_fixable` | `after_resolve` | plan 4b; "A redirect leads nowhere: <reason>. The chain: <name> → …" (plan DF: the chain last, as the store cuts a ref like a path); `data: {chain: [name], reason: "cycle" \| "target_missing", to?}` |
   | `collection.unknown` | `user_fixable` | `after_resolve` | plan 4b |
   | `collection.name_taken` | `data_conflict` | `after_resolve` | plan 4b; "A saved search or collection is already called <name>." |
   | `repair.not_needed` | `user_fixable` | `never` | plan 4b; "This asset doesn't need that repair." |

@@ -1033,7 +1033,7 @@ TestCase {
         tryVerify(() => !dialog.visible, 2000)
         answer(core, r, Shapes.restoreVersionExists("img_dock", "1.2.0"))
         tryCompare(line(panel), "text", "img_dock: Version 1.0.0 wasn't restored: Version 1.2.0 of `img_dock` has a "
-                                        + "folder already (`v1.2.0/`); confirm another bump.")
+                                        + "folder already; confirm another bump. The folder: `v1.2.0/`")
     }
 
     Component {
@@ -1185,7 +1185,7 @@ TestCase {
         answer(core, nextCall(core, "asset.restore_version"), Shapes.restoreVersionExists("img_dock", "1.2.0"))
         tryVerify(() => dialog.error !== "", 2000)
         verify(dialog.visible, "the dialog stays open")
-        compare(dialog.error, "Version 1.2.0 of `img_dock` has a folder already (`v1.2.0/`); confirm another bump.")
+        compare(dialog.error, "Version 1.2.0 of `img_dock` has a folder already; confirm another bump. The folder: `v1.2.0/`")
         compare(dialog.errorItem.textFormat, Text.PlainText)
         compare(line(panel).text, "", "said in the dialog, not the line")
         verify(dialog.restoreButton.enabled, "the controls are back")
@@ -1222,8 +1222,8 @@ TestCase {
         compare(core.cancelled.indexOf(c.id), -1, "the restore goes on in the core")
         answer(core, nextCall(core, "asset.get"), Shapes.tool(dockResult()))
         answer(core, c, Shapes.restoreVersionExists("img_dock", "1.2.0"))
-        tryCompare(line(panel), "text", "Version 1.0.0 wasn't restored: Version 1.2.0 of `img_dock` has a folder already "
-                                        + "(`v1.2.0/`); confirm another bump.")
+        tryCompare(line(panel), "text", "Version 1.0.0 wasn't restored: Version 1.2.0 of `img_dock` has a folder already; "
+                                        + "confirm another bump. The folder: `v1.2.0/`")
         compare(dialog.error, "")
         // "Restore as new version" is on again once the dialog closed.
         dialog = openRestore(tab)

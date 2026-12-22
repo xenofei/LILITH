@@ -50,20 +50,24 @@ fn index_error(e: &IndexError) -> StoreError {
     }
 }
 
-/// A redirects file that can't be read or parsed, needed for `needed` (`"<asset>'s input
-/// <ref>"`), as a store error: one that doesn't parse is `yaml.unsupported_edit` (as a
-/// `project.yaml` that doesn't parse is for `project.set_status`), any other failure
-/// `store.io`. The message says why, names the file once and says what needed it.
+/// A redirects file that can't be read or parsed, needed for `needed` (`"an input of
+/// <asset>: <ref>"`), as a store error: one that doesn't parse is `yaml.unsupported_edit` (as
+/// a `project.yaml` that doesn't parse is for `project.set_status`), any other failure
+/// `store.io`. The message says what needed it on a line of its own, then why, and names the
+/// file once; a ref and the file each end their line (the store cuts both like a path).
 pub(crate) fn redirects_error(e: &lil_protocol::ErrorBody, needed: &str) -> StoreError {
     if e.code == lil_protocol::codes::MANIFEST_NEEDS_REPAIR.code {
-        StoreError::YamlUnsupported(format!("{} (needed for {needed})", e.message))
+        StoreError::YamlUnsupported(format!(
+            "The redirects file was needed for {needed}\n{}",
+            e.message
+        ))
     } else {
         // The store's message already ends with the path; `StoreError::Io` adds it again.
         let suffix = format!(": `{REDIRECTS_YAML}`");
         let why = e.message.strip_suffix(&suffix).unwrap_or(&e.message);
         StoreError::Io {
             path: REDIRECTS_YAML.to_string(),
-            why: format!("{why} (needed for {needed})"),
+            why: format!("The redirects file was needed for {needed}\n{why}"),
         }
     }
 }
@@ -190,7 +194,7 @@ async fn stale_input(
             continue;
         };
         if let Some((target, _)) = target_of(project, &link) {
-            let needed = format!("{asset}'s pin {}", pin.r#ref);
+            let needed = format!("a pin of {asset}: {}", pin.r#ref);
             pinned.push(
                 resolved(resolver, &target, &needed)
                     .await?
@@ -205,7 +209,7 @@ async fn stale_input(
         let Some((named, version)) = target_of(project, &link) else {
             continue;
         };
-        let needed = format!("{asset}'s input {}", input.r#ref);
+        let needed = format!("an input of {asset}: {}", input.r#ref);
         let Some(target) = resolved(resolver, &named, &needed).await? else {
             continue;
         };
