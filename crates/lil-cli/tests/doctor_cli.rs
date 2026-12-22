@@ -873,6 +873,84 @@ fn a_workspace_open_that_never_finishes_ends_the_doctor() {
     assert!(!out.stdout.contains("workspace state database"), "{out:?}");
 }
 
+/// A core that starts while the recovery question is on screen: after the `y`, SQLite's
+/// recovery doesn't run (the database and its journal are byte for byte the same), and the
+/// doctor says to stop the core first.
+#[test] // spec: CORE-004
+fn a_core_that_starts_while_the_recovery_question_is_asked_recovers_nothing() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let db = env.env.suite_state_db();
+    env.write_hot_journal_db(&db, 1);
+    let journal = beside(&db, "-journal");
+    let (before, journal_before) = (sha256_file(&db), sha256_file(&journal));
+    let mut doctor = env.lil_spawn_answering(&["doctor"]);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !doctor
+        .stderr_so_far()
+        .contains("Let SQLite finish its recovery? [y/N]")
+    {
+        assert!(
+            std::time::Instant::now() < until,
+            "never asked: {}",
+            doctor.stderr_so_far()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let (_core, _gate) = held_core(&env);
+    doctor.answer("y");
+    let first = doctor.stdout_lines().next().expect("a first line");
+    assert_eq!(
+        first,
+        format!(
+            "problem: the suite state database at {} was left mid-write by a crash — a LILITH \
+             core is running and holds it open; stop it first (lil core stop), then run lil \
+             doctor again",
+            db.display()
+        ),
+        "{}",
+        doctor.stderr_so_far()
+    );
+    drop(doctor);
+    assert_eq!(sha256_file(&db), before, "nothing was recovered");
+    assert_eq!(sha256_file(&journal), journal_before);
+}
+
+/// A workspace database a running core's open holds locked reads as damaged; the doctor's
+/// read in the workspace waits for that open, and the database, read again once it is over,
+/// is healthy.
+#[test] // spec: CORE-004
+fn doctor_reads_a_workspace_database_locked_by_its_open_again_once_it_is_over() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let db = default_workspace_db(&env);
+    std::fs::write(&db, b"").unwrap();
+    let lock = env.lock_db(&db);
+    let (_core, gate) = held_open(&env);
+    let mut doctor = env.lil_spawn(&["--non-interactive", "doctor"]);
+    // The doctor's call has joined the held open, or the doctor ended without one.
+    let joined = beside(&gate, ".joined");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !joined.exists() && doctor.wait(std::time::Duration::ZERO).is_none() {
+        assert!(
+            std::time::Instant::now() < until,
+            "{}",
+            doctor.stderr_so_far()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // The open finishes: its lock goes.
+    drop(lock);
+    release(&gate);
+    let lines = all_lines(&mut doctor);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == "ok: the workspace state database is healthy"),
+        "{lines:?}\n{}",
+        doctor.stderr_so_far()
+    );
+    assert!(!lines.iter().any(|l| l.contains("damaged")), "{lines:?}");
+}
+
 /// A program on the pipe that is not a trusted core doesn't end the doctor: once the wait for
 /// a core has run out, it counts as running, and every later step runs as with no program
 /// there (here with no default workspace, so with the same lines).

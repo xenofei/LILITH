@@ -503,6 +503,20 @@ impl TestEnv {
             .unwrap_or_else(|(_, e)| panic!("cannot close {}: {e}", path.display()));
     }
 
+    /// Takes SQLite's exclusive lock on the database `path` (made if missing) and holds it until
+    /// the returned value drops, as a writer mid-transaction does: another connection's read
+    /// then fails with "database is locked".
+    ///
+    /// # Panics
+    /// If the database can't be opened or locked.
+    pub fn lock_db(&self, path: &Path) -> DbLock {
+        let conn = rusqlite::Connection::open(path)
+            .unwrap_or_else(|e| panic!("cannot open {}: {e}", path.display()));
+        conn.execute_batch("BEGIN EXCLUSIVE")
+            .unwrap_or_else(|e| panic!("cannot lock {}: {e}", path.display()));
+        DbLock { _conn: conn }
+    }
+
     /// Lays out the SQLite database `path` as a crash mid-write leaves it: `path` with a hot
     /// rollback journal `<path>-journal` beside it. The database (journal mode `delete`,
     /// `user_version` set) holds table `t` with [`HOT_JOURNAL_ROWS`] rows whose `x` starts with
@@ -1006,6 +1020,11 @@ impl Captured {
 
 fn text_of(bytes: &Mutex<Vec<u8>>) -> String {
     String::from_utf8_lossy(&bytes.lock().unwrap_or_else(PoisonError::into_inner)).into_owned()
+}
+
+/// A database lock held until dropped ([`TestEnv::lock_db`]).
+pub struct DbLock {
+    _conn: rusqlite::Connection,
 }
 
 /// A `lil` (or other child) started by [`TestEnv::lil_spawn`]. Its stdout arrives line by line
