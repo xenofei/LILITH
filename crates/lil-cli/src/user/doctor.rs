@@ -306,25 +306,42 @@ fn state_db(
     Ok(check_state_db(env, db, interactive, running, report))
 }
 
-/// Whether a core runs on the channel, once it has finished starting: when one is there, the
-/// doctor connects to it, never starting one, and waits for its handshake, which a core
-/// answers only once its suite `state.db` is open, within the client's start limit. A core
-/// that is gone meanwhile (it may have stopped on its database) is looked for again.
+/// Whether a core runs on the channel, once it has finished starting: while one is there,
+/// the doctor connects to it, never starting one, and waits for its handshake, which a core
+/// answers only once its suite `state.db` is open. A core that is gone meanwhile (it may have
+/// stopped on its database), or that answered nothing, is looked for again: another may have
+/// started. All of it within one client start limit (`start_timeout`).
 ///
 /// # Errors
-/// The client's words when the core doesn't answer in time ([`ClientError::Timeout`]).
+/// The client's words when no core has answered within that limit ([`ClientError::Timeout`],
+/// or the last error seen).
 fn core_started(global: &GlobalArgs, env: &Env) -> Result<bool, Exit> {
-    if !core_running(env) {
-        return Ok(false);
-    }
     let mut cfg = config(global, StartPolicy::NoStart)?;
     cfg.start = StartPolicy::NoStart;
-    match BlockingClient::connect(&cfg) {
-        Ok(_) => Ok(true),
-        Err(e @ ClientError::Timeout) => Err(cannot_run(e)),
-        Err(ClientError::NotRunning | ClientError::Closed) => Ok(core_running(env)),
-        // Any other answer comes from a core that is there and past its start.
-        Err(_) => Ok(true),
+    let deadline = std::time::Instant::now() + cfg.start_timeout;
+    loop {
+        if !core_running(env) {
+            return Ok(false);
+        }
+        cfg.start_timeout = deadline.saturating_duration_since(std::time::Instant::now());
+        match BlockingClient::connect(&cfg) {
+            // A core answered: its handshake, or an answer refusing it.
+            Ok(_)
+            | Err(
+                ClientError::Incompatible { .. }
+                | ClientError::Refused(_)
+                | ClientError::UnknownWorkspace { .. }
+                | ClientError::Protocol(_),
+            ) => return Ok(true),
+            Err(e @ ClientError::Timeout) => return Err(cannot_run(e)),
+            Err(e) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(cannot_run(e));
+                }
+                // A pause between two looks.
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
     }
 }
 
