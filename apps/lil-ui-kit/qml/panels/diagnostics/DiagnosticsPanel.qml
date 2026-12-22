@@ -133,7 +133,8 @@ Rectangle {
 
     // Opens the finding a link names, or the list for "". A finding open already stays open under
     // the list, and is then as one the link opened. With `focus` the shell gave the panel the
-    // keyboard: an open bundle preview, which covers all of this, takes it.
+    // keyboard: an open bundle preview, which covers all of this, takes it. Not mayMoveFocus's to
+    // judge: in an inactive window it goes by the item that had the keyboard before the link.
     function showFinding(findingId, focus) {
         findingDetail.fromLink = true
         findingsList.gone = false
@@ -145,7 +146,7 @@ Rectangle {
             selectedFinding = findingId
             scroller.follow(findingDetail)
         }
-        if (focus && bundlePreview.opened && mayMoveFocus())
+        if (focus && bundlePreview.opened)
             bundlePreview.takeFocus()
     }
 
