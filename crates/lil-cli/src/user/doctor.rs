@@ -140,7 +140,14 @@ pub(super) fn run(global: &GlobalArgs) -> Result<i32, Exit> {
     let claude = find_claude(&env);
 
     // 1.
-    let blocked = state_db(global, &env, &Db::suite(&env), interactive, &mut report)?;
+    let blocked = state_db(
+        global,
+        &env,
+        &Db::suite(&env),
+        None,
+        interactive,
+        &mut report,
+    )?;
 
     // 2.
     let workspace = match inspect_suite_toml(&env) {
@@ -176,11 +183,11 @@ pub(super) fn run(global: &GlobalArgs) -> Result<i32, Exit> {
     // 2b.
     if let Some((default, id)) = &workspace {
         let blocked = match workspace_state_db(&env, default) {
-            Ok(path) => workspace_db(
+            Ok(path) => state_db(
                 global,
                 &env,
                 &Db::workspace(path),
-                (default, id),
+                Some((default, id)),
                 interactive,
                 &mut report,
             )?,
@@ -302,43 +309,41 @@ impl Db {
 /// A core that runs is first waited for until it has finished starting ([`core_started`]),
 /// since a starting core may be creating the database; one that doesn't answer in time ends
 /// the doctor with the client's words, and nothing is said about the database.
+///
+/// A database read as having a hot journal or as damaged may be one that is being made: it is
+/// read again once that is over when a core has started since the first look (its handshake
+/// comes once its suite `state.db` is open), and, for the default workspace's (`workspace`,
+/// its folder and id), when a core runs at all, after that core's open of the workspace
+/// ([`workspace_opened`]): a core that serves opens it in the background, and that open
+/// creates the database. The other states need no second look, and leftover side files never
+/// get one: an open would make a fresh database beside them.
 fn state_db(
     global: &GlobalArgs,
     env: &Env,
     db: &Db,
-    interactive: bool,
-    report: &mut Report,
-) -> Result<Option<String>, Exit> {
-    let running = core_started(global, env)?;
-    let state = inspect_state_db(&db.path, !running, db.known);
-    Ok(check_state_db(env, db, interactive, running, state, report))
-}
-
-/// Step 2b: [`state_db`] for the default workspace's `state.db` at `db`. A core that serves
-/// opens this workspace in the background once it serves, and that open creates the
-/// database: while it runs, the database may hold a rollback journal or a lock. So, with a core
-/// running, a database read as having a hot journal or as damaged is read again once the
-/// workspace's open is over ([`workspace_opened`]). The other states need no wait, and
-/// leftover side files never get one: an open would make a fresh database beside them.
-fn workspace_db(
-    global: &GlobalArgs,
-    env: &Env,
-    db: &Db,
-    (default, id): (&Path, &str),
+    workspace: Option<(&Path, &str)>,
     interactive: bool,
     report: &mut Report,
 ) -> Result<Option<String>, Exit> {
     let mut running = core_started(global, env)?;
     let mut state = inspect_state_db(&db.path, !running, db.known);
-    if running
-        && matches!(
-            state,
-            StateFileState::HotJournal | StateFileState::Damaged(_)
-        )
-    {
-        workspace_opened(global, default, id)?;
-        running = core_started(global, env)?;
-        state = inspect_state_db(&db.path, !running, db.known);
+    if matches!(
+        state,
+        StateFileState::HotJournal | StateFileState::Damaged(_)
+    ) {
+        let look_again = if running {
+            workspace.is_some()
+        } else {
+            running = core_started(global, env)?;
+            running
+        };
+        if look_again {
+            if let Some((default, id)) = workspace {
+                workspace_opened(global, default, id)?;
+                running = core_started(global, env)?;
+            }
+            state = inspect_state_db(&db.path, !running, db.known);
+        }
     }
     Ok(check_state_db(env, db, interactive, running, state, report))
 }
