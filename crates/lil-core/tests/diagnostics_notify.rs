@@ -747,9 +747,18 @@ async fn a_toast_launches_the_finding_or_the_list() {
         &codes::GIT_LOCK_STALE,
         &Place::new(Component::Workspace, WS),
     );
+    // One that passes the cap (see `fence`): the reports before it were all looked at.
+    let full = Place::new(Component::Process, "fence");
+    report(&desk.d, &codes::DISK_FILLING, &full);
+    let full = id_of(&desk.d, &codes::DISK_FILLING, &full);
+    assert_eq!(next(&mut desk.outcomes).await.0, full);
     desk.clock.advance(RATE_CAP);
     let (tag, _) = next(&mut desk.outcomes).await;
     assert_eq!(tag, SUMMARY_TAG);
+    let mut posts = desk.fake.records().into_iter();
+    let summary = posts.rfind(|r| r.op == ToastOp::Post).unwrap();
+    // The first finding, posted already, isn't counted again.
+    assert_eq!(summary.title, Some(summary_title(2)));
     let launches = |desk: &Desk| -> Vec<(String, Option<String>)> {
         let posts = desk.fake.records().into_iter();
         posts
@@ -761,6 +770,7 @@ async fn a_toast_launches_the_finding_or_the_list() {
         launches(&desk),
         [
             (id.clone(), Some(format!("{scheme}:diagnostics/{id}"))),
+            (full.clone(), Some(format!("{scheme}:diagnostics/{full}"))),
             (
                 SUMMARY_TAG.into(),
                 Some(format!("{scheme}:diagnostics/findings"))
