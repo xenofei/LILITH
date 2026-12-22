@@ -1629,13 +1629,10 @@ fn a_run_holds_the_lock_until_it_ends_or_is_cancelled() {
         .to_string();
     // Wait for restic's percent.
     let mut running = Value::Null;
-    for _ in 0..100 {
+    wait_until("restic's percent", || {
         running = status(&mut app);
-        if running["running"]["percent"] == 40 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+        running["running"]["percent"] == 40
+    });
     assert_eq!(running["state"], "running", "{running}");
     assert_eq!(running["line"], "Backing up… 40%", "{running}");
     assert_eq!(running["running"]["phase"], "backup", "{running}");
@@ -3544,6 +3541,193 @@ fn a_run_that_fails_at_once_is_announced_before_its_end() {
     );
     assert_eq!(changes.first().unwrap()["state"], "running", "{changes:?}");
     assert_eq!(changes.last().unwrap()["state"], "failed", "{changes:?}");
+    drop(app);
+    fx.stop();
+}
+
+/// A fail point action that errs (holding the core there) till `go`, after it set `reached`.
+fn hold_till(
+    reached: &Arc<AtomicBool>,
+    go: &Arc<AtomicBool>,
+) -> Box<dyn Fn() -> std::io::Result<()> + Send + Sync> {
+    let (reached, go) = (reached.clone(), go.clone());
+    Box::new(move || {
+        reached.store(true, Ordering::SeqCst);
+        if go.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("the test holds the run here"))
+        }
+    })
+}
+
+/// A run's end change has the state the run left, never that of a run started between its
+/// release and its end change: the second run is out while the first's end is sent.
+#[test] // spec: OPS-078, ARCH-032
+fn a_runs_end_change_has_its_own_state_not_the_next_runs() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let mut seen = Vec::new();
+    add_drive(&mut app);
+    next_change(&mut app, &mut seen);
+    let (reached, go) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    fx.fp.on("backup.run_ended", hold_till(&reached, &go));
+    let first = app.tool("backup.run", json!({}), Some(&next_key()));
+    assert_eq!(first["status"], "ok", "{first}");
+    let first = first["structured"]["job"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_until("the first run let go of its slot", || {
+        reached.load(Ordering::SeqCst)
+    });
+
+    // The second run is out, held in restic, while the first run's end change is queued.
+    let release = fx.env.root().join("release-second-run");
+    let mut held = row(&["backup"], &[summary(SECOND, 20)], 0);
+    held["wait_for"] = json!(release.display().to_string());
+    held["times"] = json!(1);
+    fx.drive.script(&[held]);
+    let second = app.tool("backup.run", json!({}), Some(&next_key()));
+    assert_eq!(second["status"], "ok", "{second}");
+    let second = second["structured"]["job"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(status(&mut app)["state"], "running");
+    go.store(true, Ordering::SeqCst);
+    let end = loop {
+        let change = next_change(&mut app, &mut seen);
+        if change["job"] == first.as_str() && change["phase"].is_null() {
+            break change;
+        }
+    };
+    assert_eq!(end["state"], "ok", "the first run's own end: {end}");
+    assert!(
+        !end["line"].as_str().unwrap().starts_with("Backing up"),
+        "{end}"
+    );
+
+    write_file(&release, b"");
+    for (job, what) in [(&first, "first"), (&second, "second")] {
+        let waited = app.tool("job.wait", json!({"job_id": job, "timeout_s": 60}), None);
+        assert_eq!(
+            waited["structured"]["job"]["status"], "succeeded",
+            "the {what} run: {waited}"
+        );
+    }
+    drop(app);
+    fx.stop();
+}
+
+/// A run cancelled after its claim and before its first destination reports no phase, yet
+/// while its call's announcement comes late (the call is held until the job's end was heard)
+/// its first change, (destination, staging, job), still comes before its end, and the job ends
+/// cancelled.
+#[test] // spec: OPS-078, ARCH-032
+fn a_run_cancelled_before_its_first_drive_is_announced_before_its_end() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let mut seen = Vec::new();
+    let dst = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    next_change(&mut app, &mut seen);
+    let (claimed, cancelled) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    fx.fp
+        .on("backup.run_claimed", hold_till(&claimed, &cancelled));
+    let (heard, ended) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    fx.fp.on("backup.run_submitted", hold_till(&heard, &ended));
+    let mut watcher = fx.app();
+    let watching = {
+        let ended = ended.clone();
+        std::thread::spawn(move || {
+            let mut changes = Vec::new();
+            loop {
+                let change = next_change(&mut watcher, &mut changes);
+                if change["job"].is_string() && change["phase"].is_null() {
+                    ended.store(true, Ordering::SeqCst);
+                    return watcher;
+                }
+            }
+        })
+    };
+    let mut jobs = TestApp::start_with_capabilities(
+        &fx.env,
+        Some(&fx.ws),
+        &["jobs"],
+        &backup_app_capabilities(),
+    );
+    let calling = std::thread::spawn(move || {
+        let submitted = app.tool("backup.run", json!({}), Some(&next_key()));
+        (submitted, app)
+    });
+    wait_until("the job holds after its claim", || {
+        claimed.load(Ordering::SeqCst)
+    });
+    let job = loop {
+        let event = jobs
+            .next_event(DEADLINE)
+            .expect("the run's job on the jobs topic");
+        let job = &event["data"]["job"];
+        if event["topic"] == "jobs" && job["kind"] == "backup.run" {
+            break job["job_id"].as_str().unwrap().to_string();
+        }
+    };
+    let cancel = jobs.tool("job.cancel", json!({"job_id": job}), Some(&next_key()));
+    assert_eq!(cancel["status"], "ok", "{cancel}");
+    cancelled.store(true, Ordering::SeqCst);
+    let (submitted, mut app) = calling.join().unwrap();
+    assert!(
+        ended.load(Ordering::SeqCst),
+        "the call was held until the end was heard"
+    );
+    drop(watching.join().unwrap());
+    assert_eq!(submitted["status"], "ok", "{submitted}");
+    assert_eq!(submitted["structured"]["job"]["job_id"], job.as_str());
+    let waited = app.tool("job.wait", json!({"job_id": job, "timeout_s": 60}), None);
+    assert_eq!(
+        waited["structured"]["job"]["status"], "cancelled",
+        "{waited}"
+    );
+    assert_eq!(
+        restic_calls(&fx.drive, "backup"),
+        0,
+        "no destination was begun"
+    );
+    let mut changes = vec![next_change(&mut app, &mut seen)];
+    while !changes.last().unwrap()["phase"].is_null() {
+        changes.push(next_change(&mut app, &mut seen));
+    }
+    let about: Vec<(Value, Value, Value)> = changes
+        .iter()
+        .map(|c| {
+            (
+                c["destination"].clone(),
+                c["phase"].clone(),
+                c["job"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        about,
+        [
+            (json!(dst), json!("staging"), json!(job)),
+            (json!(dst), Value::Null, json!(job)),
+        ],
+        "{about:?}"
+    );
+    drop(jobs);
     drop(app);
     fx.stop();
 }
