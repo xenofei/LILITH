@@ -479,3 +479,88 @@ fn hot_journal_recovery_then_set_aside_when_still_unusable() {
     let status = env.lil(&["status"]);
     assert_eq!(status.code, 0, "{status:?}");
 }
+
+/// The `warning:` line after the suite database is set aside while `suite.toml` lists a backup
+/// drive (Appendix L "`lil doctor`'s backup checks").
+const MARKS_SET_ASIDE: &str = "warning: a backup drive may be listed whose recovery sheet you \
+    never got — if you have the recovery sheet for your backup drives, there is nothing to do. \
+    If you don't, remove every backup drive in the Backups panel, then add them again: the \
+    first one you add shows a new sheet. Backups made before that can't be opened without the \
+    old sheet, so back up again afterwards.";
+
+/// A backup drive's record appended to `suite.toml`. No volume holds it.
+fn with_a_backup_drive(env: &TestEnv) {
+    let file = env.env.suite_toml();
+    let mut text = std::fs::read_to_string(&file).unwrap_or_default();
+    text.push_str(
+        "\n[backup.destinations.dst_0a1b2c3d]\nkind = \"drive\"\nlabel = \"BLUE\"\n\
+         created = \"2026-12-01T10:00:00Z\"\nrepo_id = \"5f1e00aa\"\n\
+         volume_guid = \"{aaaaaaaa-0000-0000-0000-000000000002}\"\nmarker = \"dst_0a1b2c3d\"\n\
+         path = 'LILITH-Backups\\5f1e00aa'\n",
+    );
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, text).unwrap();
+}
+
+/// The suite database set aside with a backup drive listed: the marks of drives whose sheet
+/// wasn't known to be seen went with it, so the doctor says what to check, as a warning that
+/// fails nothing. Not with no backup drive, not when the answer is no.
+#[test] // spec: OPS-103, CORE-004
+fn a_suite_set_aside_with_a_backup_drive_says_what_to_check() {
+    // Set aside, a drive listed: the line, and the doctor still exits 0.
+    let env = TestEnv::with_label("Ünïcödé space");
+    with_a_backup_drive(&env);
+    damaged_state_db(&env);
+    let out = env.lil_with_stdin(&["doctor"], YES);
+    assert_eq!(out.code, 0, "{out:?}");
+    let lines = printed(&out);
+    let fixed = lines
+        .iter()
+        .position(|l| l.starts_with("fixed:") && l.contains("set aside as state.db.damaged-"))
+        .unwrap_or_else(|| panic!("{out:?}"));
+    assert_eq!(lines.get(fixed + 1), Some(&MARKS_SET_ASIDE), "{out:?}");
+
+    // No backup drive: no line.
+    let env = TestEnv::with_label("Ünïcödé space");
+    damaged_state_db(&env);
+    let out = env.lil_with_stdin(&["doctor"], YES);
+    assert_eq!(out.code, 0, "{out:?}");
+    assert!(!out.stdout.contains("recovery sheet"), "{out:?}");
+
+    // Answered no: nothing set aside, no line.
+    let env = TestEnv::with_label("Ünïcödé space");
+    with_a_backup_drive(&env);
+    damaged_state_db(&env);
+    let out = env.lil_with_stdin(&["doctor"], "n\n");
+    assert_eq!(out.code, 1, "{out:?}");
+    assert!(!out.stdout.contains("recovery sheet"), "{out:?}");
+}
+
+/// A workspace database set aside, a backup drive listed: no line, since the marks are in the
+/// suite database.
+#[test] // spec: OPS-103, CORE-004
+fn a_workspace_set_aside_says_nothing_of_backup_drives() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let ws = env.make_workspace("Ünïcödé ws");
+    env.register_workspace(&ws, true);
+    with_a_backup_drive(&env);
+    let db = env
+        .env
+        .workspace_local_dir(&ws)
+        .expect("the workspace's local folder")
+        .join("state.db");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    std::fs::write(&db, vec![0xAB_u8; 4096]).unwrap();
+    let out = env.lil_with_stdin(&["doctor"], YES);
+    assert!(
+        printed(&out)
+            .iter()
+            .any(|l| l.starts_with("fixed: the workspace state database")
+                && l.contains("set aside as state.db.damaged-")),
+        "{out:?}"
+    );
+    assert!(
+        !out.stdout.contains("recovery sheet you never got"),
+        "{out:?}"
+    );
+}

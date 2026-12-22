@@ -6248,6 +6248,102 @@ fn a_failed_add_whose_record_stays_keeps_its_mark_till_the_retry() {
     fx.stop();
 }
 
+/// The stand-in's `init` answers `repo_id` from now on (each add then makes its own folder).
+fn init_as(fx: &Fx, repo_id: &str) {
+    fx.drive.script(&[row(
+        &["init"],
+        &[json!({"message_type": "initialized", "id": repo_id, "repository": "x"}).to_string()],
+        0,
+    )]);
+}
+
+/// Removes the suite `state.db` and its side files, as `lil doctor` setting it aside leaves
+/// the channel: the core starts with a fresh one.
+#[allow(clippy::disallowed_methods)] // the test's own channel, its core stopped
+fn fresh_suite_db(env: &TestEnv) {
+    let db = env.env.suite_state_db();
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = db.clone().into_os_string();
+        name.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(name));
+    }
+}
+
+/// What `lil doctor`'s warning after a suite set-aside says (Appendix L "`lil doctor`'s backup
+/// checks"), clause by clause: the marks went with the database, so an add whose sheet wasn't
+/// known to be seen is listed as any other; a second drive takes the same password and shows
+/// no sheet; removing one drive and adding it again shows none either; only once every drive
+/// is removed does an add make a new password and show its sheet, and the old repository on
+/// the drive stays as it was.
+#[test] // spec: OPS-050, OPS-103
+fn a_set_aside_suite_database_lists_an_undecided_add_and_only_removing_every_drive_gives_a_sheet() {
+    let mut fx = Fx::new();
+    let (first, _) = leave_unseen(&mut fx);
+    fresh_suite_db(&fx.env);
+    fx.start();
+    let mut app = fx.app();
+    let listed = app.tool("backup.destinations", json!({}), None);
+    assert_eq!(
+        listed["structured"]["destinations"][0]["id"],
+        json!(first),
+        "{listed}"
+    );
+    assert_eq!(
+        listed["structured"]["destinations"][0]["checking"], false,
+        "{listed}"
+    );
+    let old_password = fx.shared.secrets.get(&entry(&first)).unwrap().unwrap();
+    let old_marker = fx
+        .drive
+        .root
+        .join(BACKUPS_FOLDER)
+        .join(REPO_ID)
+        .join(MARKER_FILE);
+    let old_marker_text = std::fs::read(&old_marker).unwrap();
+    let add = |app: &mut TestApp, guid: &str| {
+        let (added, _) = approved(
+            app,
+            "backup.destination_add",
+            json!({"kind": "drive", "volume_guid": guid}),
+        );
+        assert_eq!(added["status"], "ok", "{added}");
+        added["structured"].clone()
+    };
+    let remove = |app: &mut TestApp, id: &str| {
+        let (removed, _) = approved(app, "backup.destination_remove", json!({"id": id}));
+        assert_eq!(removed["structured"], json!({"id": id}), "{removed}");
+    };
+    // A second drive: the same password, no sheet.
+    init_as(&fx, "bbbb2222");
+    let second = add(&mut app, GUID2);
+    assert_eq!(second["recovery_sheet"], Value::Null, "{second}");
+    let second = second["destination"]["id"].as_str().unwrap().to_string();
+    // Only the first removed and added again: still no sheet.
+    remove(&mut app, &first);
+    init_as(&fx, "cccc3333");
+    let again = add(&mut app, GUID);
+    assert_eq!(again["recovery_sheet"], Value::Null, "{again}");
+    let again = again["destination"]["id"].as_str().unwrap().to_string();
+    // Every drive removed: the next add makes a new password and shows its sheet.
+    remove(&mut app, &again);
+    remove(&mut app, &second);
+    init_as(&fx, "dddd4444");
+    let fresh = add(&mut app, GUID);
+    assert!(fresh["recovery_sheet"].is_object(), "{fresh}");
+    let fresh_id = fresh["destination"]["id"].as_str().unwrap().to_string();
+    shown(&mut app, &json!({"structured": fresh}));
+    let new_password = fx.shared.secrets.get(&entry(&fresh_id)).unwrap().unwrap();
+    assert_ne!(
+        new_password.expose(),
+        old_password.expose(),
+        "a new password"
+    );
+    // The old repository is untouched.
+    assert_eq!(std::fs::read(&old_marker).unwrap(), old_marker_text);
+    drop(app);
+    fx.stop();
+}
+
 /// A fail point that errs while `flag` is set: what a test arms to fail or hold a step.
 fn erring_while(fx: &Fx, name: &str, flag: &Arc<AtomicBool>) {
     let flag = flag.clone();

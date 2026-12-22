@@ -245,6 +245,9 @@ struct Db {
     fresh: &'static str,
     /// The `ok` line when there is none yet.
     missing: &'static str,
+    /// It holds the marks of the backup drives whose recovery sheet isn't known to have been
+    /// seen (the suite one): setting it aside drops them ([`MARKS_SET_ASIDE`]).
+    holds_marks: bool,
 }
 
 impl Db {
@@ -260,6 +263,7 @@ impl Db {
             explained: SET_ASIDE_EXPLAINED,
             fresh: "the core starts with a fresh database",
             missing: "no suite state database yet; the core creates one when it starts",
+            holds_marks: true,
         }
     }
 
@@ -276,6 +280,7 @@ impl Db {
             fresh: "the core makes a fresh one when it opens the workspace",
             missing: "no workspace state database yet; the core creates one when it opens the \
                  workspace",
+            holds_marks: false,
         }
     }
 }
@@ -439,6 +444,11 @@ fn state_db(env: &Env, db: &Db, interactive: bool, report: &mut Report) -> Optio
                 names.join(", "),
                 db.fresh
             ));
+            // The marks of the drives whose sheet wasn't known to be seen went with it: such a
+            // drive is now listed as any other.
+            if db.holds_marks && lists_backup_drives(env) {
+                report.warning(MARKS_SET_ASIDE);
+            }
             None
         }
         Err(e) => {
@@ -447,6 +457,17 @@ fn state_db(env: &Env, db: &Db, interactive: bool, report: &mut Report) -> Optio
         }
     }
 }
+
+/// The `warning:` after the suite database was set aside while `suite.toml` lists a backup
+/// drive (Appendix L "`lil doctor`'s backup checks"): the marks of the drives whose recovery
+/// sheet isn't known to have been seen were in it, so such a drive is listed as any other. All
+/// drives share one password; a new one (and its sheet) comes only with an add once no drive
+/// is left, and a remove deletes the password's entry, so the older backups need the old sheet.
+const MARKS_SET_ASIDE: &str = "a backup drive may be listed whose recovery sheet you never got \
+    — if you have the recovery sheet for your backup drives, there is nothing to do. If you \
+    don't, remove every backup drive in the Backups panel, then add them again: the first one \
+    you add shows a new sheet. Backups made before that can't be opened without the old sheet, \
+    so back up again afterwards.";
 
 /// The set-aside question for the database itself.
 const SET_ASIDE_QUESTION: &str =
