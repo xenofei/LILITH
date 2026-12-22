@@ -353,6 +353,8 @@ TestCase {
         for (let i = 0; i < 40; ++i)
             many.versions = many.versions.concat([Shapes.legacyVersion("sketchbook", "img_dock", "0.0." + (i + 1))])
         reread(host, "img_dock", many)
+        // The tab lays out the new rows in its next polish pass; until then it can't scroll.
+        tryVerify(() => tab.contentHeight > tab.height, 2000, "the rows are laid out")
         tab.list.forceActiveFocus(Qt.TabFocusReason)
         tab.contentY = 0
         keyClick(Qt.Key_PageDown)
