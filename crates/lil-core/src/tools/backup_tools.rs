@@ -2546,9 +2546,9 @@ impl Backups {
     /// it. A clear that reports an error is decided by the mark read back: still there, the add
     /// is undone, as an unacknowledged one is, and the acknowledgement refused
     /// (`state.unavailable`, "Nothing was added. …"); gone, the add stands (`ok`); unreadable,
-    /// it gets no answer ([`SheetAnswer::Unanswered`]). Again for an add that stands: `ok`. Refused: from another session
-    /// (`caller.not_allowed`, [`SHEET_NOT_YOURS`]); for an id that is no such add
-    /// (`params.invalid`, [`SHEET_UNKNOWN`]); late, while the add is undone (`backup.busy`,
+    /// it gets no answer ([`SheetAnswer::Unanswered`]). Again for an add that stands: `ok`.
+    /// Refused: from another session (`caller.not_allowed`, [`SHEET_NOT_YOURS`]); for an id that
+    /// is no such add (`params.invalid`, [`SHEET_UNKNOWN`]); late, while the add is undone (`backup.busy`,
     /// [`ADD_UNDOING`]) or once it is (`state.unavailable`).
     /// The fail point `backup.sheet_request_lost`: an error makes the core close the
     /// connection of a `backup/sheet_shown` before it weighs it, as if it never came.
@@ -2631,8 +2631,9 @@ impl Backups {
                     .iter()
                     .any(|(id, l)| id == destination && *l == Left::Unknown) =>
                 {
-                    // Another session's add is refused as a settled one is; only the session
-                    // that asked gets no answer.
+                    // Another session's acknowledgement is refused as a settled add's is. The
+                    // app that asked doesn't send one again: it reads `backup/add_state`. Were
+                    // one to come from its session, it gets no answer, never "not added".
                     match self
                         .settled_sheets
                         .lock()
