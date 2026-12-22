@@ -67,15 +67,27 @@
 //!    cleans them and switches this check to the whole tree. A single revision (`--range
 //!    <rev>`) gets no private-id check.
 //!
-//!    **Known limits.** These get through, by choice: an id with no hyphen (a letter and one
-//!    or two digits, `X7`), since that matches too much ordinary text and code; a label whose
-//!    only part is one lowercase letter (`T<n>-x`); an id on the keep-list, which hides a probe
-//!    row of that number (`R100`, `R128`); a probe row with other letters, or inside quotes; an
-//!    id in a commit's author or committer name; and, on a rewriting push, a second copy of an
-//!    already public line at the same path. A push from a clone that lacks the remote's old
-//!    tip can't use the reword pass, so it refuses lines the replaced commits held. An id the
-//!    check refuses is reworded or explained in plain words; one it lets through is the
-//!    reviewer's to catch.
+//!    **Known limits.** These get through, by choice:
+//!    - an id with no hyphen (a letter and one or two digits, `X7`), since that matches too
+//!      much ordinary text and code;
+//!    - a label that starts with capitals instead of a task number (`ABC-some-word`), and a
+//!      finding id that starts with a review round's number (`R9-1`): both have the shape of
+//!      ordinary text (`GPU-only`);
+//!    - a label whose only part is one lowercase letter (`T<n>-x`), a capital word (`T<n>-FOO`)
+//!      or digits (`T<n>-7`);
+//!    - a plan 6c label after `/`, `.` or `-` (inside a path or a longer name);
+//!    - in Markdown `_italics_`, any id but a probe row;
+//!    - an id on the keep-list, which hides a probe row of that number (`R100`, `R128`), a
+//!      probe row with other letters, or inside quotes;
+//!    - an id in a commit's author or committer name;
+//!    - on a rewriting push, a second copy of an already public line at the same path.
+//!
+//!    These are refused though already public: a merge that brings in a file whose name holds
+//!    an id (names get no merged-side pass), and a merge that puts already published lines
+//!    under a path the branch renamed. A push from a clone that lacks the remote's old tip
+//!    can't use the reword pass, so it refuses lines the replaced commits held. An id the check
+//!    refuses is reworded or explained in plain words; one it lets through is the reviewer's to
+//!    catch.
 //!
 //! Before paths and addresses are matched, `%5C`, `%2F`, `%40` and `%3A` are decoded, so a
 //! percent-encoded path or address is still seen.
@@ -1047,6 +1059,32 @@ pub fn has_commit(repo: &Path, sha: &str) -> bool {
             .is_ok_and(|s| s.success())
 }
 
+/// Which of `shas` [`has_commit`] would say this repository holds, with one `git cat-file
+/// --batch-check` for all of them (`<id>^{commit}`, so a tag that peels to a commit counts and
+/// anything else doesn't). An id that isn't one, or an answer that can't be read, counts as
+/// not held; so does every id when git can't run, which means scanning more, never less.
+pub fn held_commits(repo: &Path, shas: &[String]) -> HashSet<String> {
+    let asked: Vec<&String> = shas.iter().filter(|s| is_sha(s)).collect();
+    if asked.is_empty() {
+        return HashSet::new();
+    }
+    let input: String = asked.iter().map(|s| format!("{s}^{{commit}}\n")).collect();
+    let Ok(out) = git_stdin(repo, &["cat-file", "--batch-check"], input) else {
+        return HashSet::new();
+    };
+    let text = String::from_utf8_lossy(&out);
+    let answers: Vec<&str> = text.lines().collect();
+    if answers.len() != asked.len() {
+        return HashSet::new();
+    }
+    asked
+        .into_iter()
+        .zip(answers)
+        .filter(|(_, answer)| answer.split_whitespace().nth(1) == Some("commit"))
+        .map(|(sha, _)| sha.clone())
+        .collect()
+}
+
 /// Every object id the remote currently advertises (`git ls-remote <remote>`), tags and their
 /// peeled commits included. `remote` should be the push URL git passed to the hook, so that a
 /// `pushurl` or `pushInsteadOf` is honoured. A failure is an error: the caller refuses rather
@@ -1751,6 +1789,13 @@ const LOOK_ALIKES: &[LookAlike] = &[
     LookAlike::Exact("T4-class"),
     // An MRI contrast, in image papers.
     LookAlike::Exact("T2-weighted"),
+    // Google's T5 text-encoder sizes, as model cards write them.
+    LookAlike::Exact("T5-base"),
+    LookAlike::Exact("T5-large"),
+    LookAlike::Exact("T5-small"),
+    LookAlike::Exact("T5-xxl"),
+    // P-H3-Image, an image model ComfyUI supports.
+    LookAlike::Exact("P-H3"),
     // A quarter of a year (`Q3 2026`).
     LookAlike::Quarter,
     // A model quantization (`Q8 GGUF`, `Q4 quant`, `Q5 quantized`).
@@ -1806,8 +1851,9 @@ fn ids_in(line: &str, file_line: bool) -> Vec<String> {
         if s[i] == b'6'
             && let Some(end) = plan_6c_label_end(s, i, prev)
         {
+            let quoted = file_line && prev == Some(b'"') && s.get(end) == Some(&b'"');
             let id = line[i..end].to_string();
-            if !out.contains(&id) {
+            if !quoted && !out.contains(&id) {
                 out.push(id);
             }
             i = end;
@@ -5343,6 +5389,8 @@ mod tests {
             // A capital part with a further part after it.
             cat(&["T9", "4-WORDS-2"]),
             cat(&["T9", "3-U321-sample"]),
+            // A T5 name that isn't a public size.
+            cat(&["T", "5-made-up"]),
             // One capital and digits.
             cat(&["T9", "2-F3"]),
             cat(&["T9", "1-R5"]),
@@ -5376,6 +5424,7 @@ mod tests {
             // On the keep-list.
             "a T4-class GPU",
             "a T2-weighted scan",
+            "T5-base, T5-large, T5-small and T5-xxl",
         ] {
             assert!(private_ids(kept).is_empty(), "{kept}");
         }
@@ -5476,6 +5525,7 @@ mod tests {
             // On the keep-list.
             "an E-AC3 track",
             "V-JEPA2 features",
+            "the P-H3-Image model",
         ] {
             assert!(private_ids(kept).is_empty(), "{kept}");
         }
@@ -5534,6 +5584,11 @@ mod tests {
         let quoted = format!("fix \"{id}\"");
         assert!(private_ids(&quoted).is_empty(), "a file line keeps it");
         assert_eq!(message_ids(&quoted), [(1, id.clone())]);
+        // A plan 6c label too.
+        let six = cat(&["6", "c-sample-label"]);
+        let quoted = format!("let label = \"{six}\";");
+        assert!(private_ids(&quoted).is_empty(), "a file line keeps it");
+        assert_eq!(message_ids(&quoted), [(1, six)]);
         let label = cat(&["T9", "7-made-up-rule"]);
         let (head, tail) = label.split_at(4);
         let wrapped = format!("Say it plainly, as {head}\n{tail} asks.\n");
@@ -5916,6 +5971,32 @@ mod tests {
             found.contains(&(format!("tag {} message line 3", short(&tag)), id)),
             "{found:?}"
         );
+    }
+
+    #[test] // spec: QA-086
+    fn the_tips_held_are_asked_of_git_at_once_with_has_commits_meaning() {
+        let r = Repo::new();
+        let commit = r.commit("Base");
+        r.git(&["tag", "-a", "v1", "-m", "Release"]);
+        let tag = r.git(&["rev-parse", "v1"]);
+        r.write("a.txt", b"a\n");
+        r.git(&["add", "a.txt"]);
+        let blob = r.git(&["rev-parse", ":a.txt"]);
+        let missing = "1".repeat(40);
+        let asked = vec![
+            commit.clone(),
+            tag.clone(),
+            blob,
+            missing,
+            "--all".to_string(),
+        ];
+        let held = held_commits(&r.dir, &asked);
+        for sha in &asked {
+            assert_eq!(held.contains(sha), has_commit(&r.dir, sha), "{sha}");
+        }
+        assert_eq!(held, HashSet::from([commit, tag]));
+        // Git that can't run holds nothing: more is scanned, never less.
+        assert!(held_commits(&r.dir.join("no-such-folder"), &asked).is_empty());
     }
 
     // ---- the workflows in use: a clean push passes, with the names in use ------------------
