@@ -25,6 +25,8 @@ TestCase {
         id: fakeComponent
         FakeCore {
             project: "sketchbook"
+            // The core's protocol now (PROTOCOL in lil-protocol's session.rs).
+            coreProtocol: "1.5"
             startTimes: ({firstFrameMs: 377.4, interactiveMs: 414.2})
         }
     }
@@ -155,12 +157,15 @@ TestCase {
         answer(core, isTool("desktop.get"), {notifications: {}, quiet_while_fullscreen: true, fullscreen_autopause: true,
             keep_awake_gpu: true, keep_awake_available: o.keepAwake !== false,
             notification_path: o.path || {toasts: "ready", shortcut: "ok", handlers: "ok"}})
+        // Everything in order: every file recorded and every recorded file there. A missing model
+        // or an orphan file raises no finding (CORE-164: Diagnostics shows the states and
+        // `lil doctor` counts them as info), so the "All checks pass" grabs show none.
         answer(core, isTool("models.report"), o.report || {root: "D:\\comfy", refreshed: "2026-10-30T10:00:00Z", registry: "ok", models: [
             {path: "checkpoints\\example-xl.safetensors", size: 6938000000, sha256: "aa", family: "sdxl", states: [], model_id: "m_xl", model_name: "Example XL", untrusted: true},
-            {path: "loras\\style.safetensors", size: 144000000, sha256: "bb", family: null, states: ["orphan", "unknown_family"], untrusted: true},
-            {path: "loras\\style copy.safetensors", size: 144000000, sha256: "bb", family: null, states: ["orphan", "duplicate", "unknown_family"], untrusted: true},
-            {path: "vae\\placeholder.safetensors", size: 335000000, sha256: null, family: "flux", states: ["orphan"], untrusted: true}],
-            missing: [{model_id: "m_gone", model_name: "A recorded model", sha256: "cc"}]})
+            {path: "loras\\style.safetensors", size: 144000000, sha256: "bb", family: null, states: ["duplicate", "unknown_family"], model_id: "m_style", model_name: "Example style", untrusted: true},
+            {path: "loras\\style copy.safetensors", size: 144000000, sha256: "bb", family: null, states: ["duplicate", "unknown_family"], model_id: "m_style", model_name: "Example style", untrusted: true},
+            {path: "vae\\example-vae.safetensors", size: 335000000, sha256: "dd", family: "flux", states: [], model_id: "m_vae", model_name: "Example VAE", untrusted: true}],
+            missing: []})
         answer(core, isTool("telemetry.snapshot"), snapshot())
         const lanes = [{lane: "gpu-heavy", paused: !!o.paused, reasons: o.paused ? ["manual"] : [], held: o.paused ? 3 : 0, restart_held: 0, withdrawn: 0},
                        {lane: "cpu", paused: false, reasons: [], held: 0, restart_held: 0, withdrawn: 0}]
@@ -235,7 +240,7 @@ TestCase {
         load(core)
         loadDiagnostics(core, [])
         answer(core, isTool("diagnostics.thumbs"), {bytes: 151000000, entries: 1240, cap_bytes: 524288000})
-        tryVerify(() => host.panel.models.view.count === 5 && host.panel.log.view.count === 24, 5000)
+        tryVerify(() => host.panel.models.view.count === 4 && host.panel.log.view.count === 24, 5000)
         tryCompare(host.panel.statusLine, "line", "All checks pass", 5000)
         save(host, "ok")
         host.panel.scroller.contentY = Math.max(0, host.panel.scroller.contentHeight - host.panel.scroller.height)
