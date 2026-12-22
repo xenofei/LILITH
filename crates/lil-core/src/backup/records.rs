@@ -246,10 +246,10 @@ pub fn read(env: &Env) -> Result<Vec<Record>, Unreadable> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(Unreadable::File(e.kind())),
     };
-    // The parse error names the TOML's own keys and may quote the file: it goes to the log, and
-    // the words say only what is damaged and where.
+    // The parse error names the TOML's own keys and may quote the file (a path, a label): only
+    // its line goes to the log, and the words say only what is damaged and where.
     let tables = lil_schema::suite_edit::backup_destinations(&text).map_err(|e| {
-        tracing::warn!(error = %e, "suite.toml's backup destinations can't be read");
+        tracing::warn!(line = ?e.line, "suite.toml's backup destinations can't be read");
         Unreadable::Damaged(e.line)
     })?;
     Ok(tables

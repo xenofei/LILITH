@@ -2,7 +2,8 @@
 //! `events --follow`, `core stop`, `workspace init|use`, `notify`, `note`, `doctor`, `confirm-window` and `test --real`. Spec Appendix D, "The `lil` user
 //! commands", and Appendices E and F, "The `lil` commands this plan adds", are the contract for
 //! their flags, output and exit codes. `hook` runs the Claude Code plugin's hooks. `backup
-//! status|run|list` are Appendix L's "`lil backup`", and `backup password-command` is restic's.
+//! status|run|list|restore|reconnect` are Appendix L's "`lil backup`", and `backup
+//! password-command` is restic's.
 //!
 //! Every command builds its [`ClientConfig`] for the process's channel as a `cli` caller
 //! ([`config`]). `status`, `call` and `events` name the workspace the `cli` chain resolves
@@ -167,7 +168,9 @@ pub enum UserCommand {
         #[arg(value_enum)]
         event: hook::HookEvent,
     },
-    /// Backups to a drive: their status, a backup now, and a drive's list of backups.
+    /// Backups to a drive: their status, a backup now, a drive's list of backups, a restore
+    /// from one, reconnecting a drive that already holds backups, and restic's password
+    /// command.
     #[command(subcommand)]
     Backup(BackupCommand),
     /// Run the tests that need real engines and hardware, from the source checkout: the
