@@ -263,7 +263,8 @@ pub(super) fn refuse_link_at(trash: &Path, probe: &dyn Probe) -> io::Result<()> 
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "{} is a link, so the trash is not used; remove the link",
+                "a folder in the trash path is a link, so the trash is not used; remove the \
+                 link: {}",
                 trash.display()
             ),
         ));

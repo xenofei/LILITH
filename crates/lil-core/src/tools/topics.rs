@@ -82,7 +82,10 @@ impl AssetSnapshots {
         let Some([ws, project, asset_id]) = parsed.as_deref() else {
             return Err(ErrorBody::new(
                 &PARAMS_INVALID,
-                format!("{topic:?} is not asset:lil://<workspace>/<project>/<asset_id>"),
+                format!(
+                    "This is not an asset's topic, which is asset: and the asset's ref \
+                     without its version. The topic: {topic:?}"
+                ),
                 "",
             ));
         };

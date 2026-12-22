@@ -504,9 +504,9 @@ async fn restore_workspace(
                 .map_err(|mut e| {
                     // The folder is back already: say so, and how the rest gets done.
                     e.message = format!(
-                        "The asset was restored as {path}, but its redirect and manifest weren't \
-                     updated: {} Once that is fixed, asset.accept_move {{asset_id: {to}}} \
-                     finishes it.",
+                        "The asset was restored, but its redirect and manifest weren't updated; \
+                         once that is fixed, asset.accept_move {{asset_id: {to}}} finishes it. \
+                         It was restored as: {path}\n{}",
                         e.message
                     );
                     Refused::Body(Box::new(e))

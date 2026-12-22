@@ -521,7 +521,7 @@ impl Store {
             }
             if now.as_deref() != Some(m.sha256.as_str()) {
                 return Err(format!(
-                    "{to} changed or went since it was put back, so it is left as it is"
+                    "a file changed or went since it was put back, so it is left as it is: {to}"
                 ));
             }
             if before.is_some()
@@ -531,7 +531,7 @@ impl Store {
                 )
             {
                 return Err(format!(
-                    "something is at {from} now, which is never overwritten"
+                    "something is where a file was, which is never overwritten: {from}"
                 ));
             }
         }

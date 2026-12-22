@@ -321,7 +321,7 @@ impl ComfyClient {
             .await?
             .json()
             .await
-            .map_err(|e| ComfyError::Protocol(format!("/{path}: {e}")))
+            .map_err(|e| ComfyError::Protocol(format!("{e}: /{path}")))
     }
 
     /// `GET <path>` as JSON whose parts may come from an outside client (its `extra_data`,
@@ -336,7 +336,7 @@ impl ComfyClient {
             .map_err(unreachable)?;
         let text = checked(response).await?.text().await.map_err(unreachable)?;
         serde_json::from_str(&cap_depth(&text, MAX_OUTSIDE_DEPTH))
-            .map_err(|e| ComfyError::Protocol(format!("/{path}: {e}")))
+            .map_err(|e| ComfyError::Protocol(format!("{e}: /{path}")))
     }
 
     /// `GET /system_stats`: ComfyUI's version, Python, devices.

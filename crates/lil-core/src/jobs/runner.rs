@@ -1799,7 +1799,7 @@ impl Shared {
                 let mut error = ErrorBody::new(
                     &codes::STORE_DISK_FULL,
                     format!(
-                        "The job needs {need} bytes free on the volume of {shown}, and it has {free}. Free some space and retry."
+                        "The job needs {need} bytes free on its volume, and it has {free}. Free some space and retry. The folder: {shown}"
                     ),
                     &info.trace_id,
                 );

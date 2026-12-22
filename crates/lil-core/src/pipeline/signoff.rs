@@ -320,8 +320,8 @@ fn named_file<'r>(run: &'r CandidateRun, name: &str) -> Result<&'r CandidateFile
             Err(fail(
                 &PARAMS_INVALID,
                 format!(
-                    "`{name}` is not a file at the top of the run `{}`'s folder: only files at \
-                     the top of the run folder can be signed off.",
+                    "Only files at the top of the run folder can be signed off, and this file of \
+                     the run `{}` is not one: `{name}`",
                     run.run_id
                 ),
             ))
@@ -329,13 +329,16 @@ fn named_file<'r>(run: &'r CandidateRun, name: &str) -> Result<&'r CandidateFile
         [one] => Ok(one),
         [] => Err(fail(
             &ASSET_UNKNOWN,
-            format!("The run `{}` has no file `{name}`.", run.run_id),
+            format!(
+                "The run `{}` has no file of this name: `{name}`",
+                run.run_id
+            ),
         )),
         _ => Err(fail(
             &PARAMS_INVALID,
             format!(
-                "`{name}` names more than one file of the run `{}`: name the file's path in the \
-                 run folder.",
+                "This name matches more than one file of the run `{}`; name the file's path in \
+                 the run folder instead: `{name}`",
                 run.run_id
             ),
         )),
@@ -592,7 +595,7 @@ pub fn plan_signoff_with(
     for (name, record) in &chosen {
         let Some(sha256) = &record.sha256 else {
             return Err(needs_repair(format!(
-                "The run file `{name}` has no recorded sha256."
+                "A run file has no recorded sha256: `{name}`"
             )));
         };
         hashes.insert(
@@ -1380,6 +1383,86 @@ mod tests {
             ]),
         );
         m
+    }
+
+    /// Tool error texts that can become a stored recent error name their words first and a
+    /// path last, after ": ": the store's cut (Appendix M "App reports") takes a path from the
+    /// last clear break before it to the line's end, so the words survive it (plan DF).
+    #[test] // spec: Appendix M
+    fn tool_error_texts_keep_their_words_through_the_path_cut() {
+        let m = two_named_a();
+        let cli = SignedOffBy::caller(&CallerKind::Cli);
+        let plan = |name: &str| {
+            plan_signoff(&m, "r_1", &files(&[name]), None, &[], &cli, 0)
+                .unwrap_err()
+                .message
+        };
+        let run = CandidateRun {
+            run_id: "r_1".to_string(),
+            ..Default::default()
+        };
+        let take =
+            crate::tools::asset_tools::resolve_take(&run, None, Some("takes/Sample Name.png"))
+                .unwrap_err()
+                .message;
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("Sample Folder");
+        crate::store::fsops::create_dir_new(&folder).unwrap();
+        let fs = crate::store::fsops::append_line_locked(&folder, "x")
+            .unwrap_err()
+            .to_string();
+        // A ref is cut as a path too, so a ref names the thing first and comes last as well.
+        let no_version = "lil://0123456789abcdef/sample/sample_name"
+            .parse::<lil_schema::AssetRef>()
+            .unwrap_err();
+        let bad_link = "proj:sample/Sample_Name@1.0.0"
+            .parse::<lil_schema::LinkRef>()
+            .unwrap_err();
+        let unreadable = lil_protocol::ErrorBody::new(
+            &lil_protocol::codes::STORE_IO,
+            "the redirects file can't be read: `registry/redirects.yaml`",
+            "",
+        );
+        let redirects = crate::projects::staleness::redirects_error(
+            &unreadable,
+            "an input of sample_name: proj:sample/kite@1.0.0",
+        );
+        // Each sample, and for each of its lines whether the line names a path or ref (which
+        // the cut must find, last, after ": ") or holds none (a why on a line of its own, which
+        // the cut must leave whole).
+        let one = &[true][..];
+        let texts: [(String, &[bool]); 10] = [
+            (plan("sub/Sample Name.png"), one),
+            (plan("other/Sample Name.png"), one),
+            (take, one),
+            (crate::projects::unknown_project("sample").message, one),
+            (fs, one),
+            (no_version, one),
+            (bad_link, one),
+            (redirects.to_string(), &[true, true]),
+            // Two texts that name a file by its constant, the why on a line of its own.
+            (
+                crate::projects::redirects::unreadable("line 3 isn't a mapping".into()).to_string(),
+                &[true, false],
+            ),
+            (
+                crate::pipeline::collections::unreadable("line 3 isn't a mapping").to_string(),
+                &[true, false],
+            ),
+        ];
+        for (text, cuts) in &texts {
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), cuts.len(), "{text}");
+            for (line, cut_expected) in lines.iter().zip(cuts.iter()) {
+                let cut = crate::diagnostics::paths_cut(line);
+                if *cut_expected {
+                    let (words, _) = line.rsplit_once(": ").expect(line);
+                    assert_eq!(cut, format!("{words}: <path>"), "{text}");
+                } else {
+                    assert_eq!(cut, *line, "{text}");
+                }
+            }
+        }
     }
 
     #[test] // spec: CORE-026 (controller ruling 4)

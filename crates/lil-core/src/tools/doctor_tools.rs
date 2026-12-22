@@ -372,13 +372,21 @@ impl DoctorChecks {
             .map_err(|skipped| skipped.detail)?;
         let rel = WsPath::parse(CLAUDE_SETTINGS).expect("the doctor's file names are valid");
         let text = match open.store.read(&rel).await {
-            Ok(Some(bytes)) => String::from_utf8(bytes)
-                .map_err(|_| format!("{CLAUDE_SETTINGS} is not UTF-8 text"))?,
+            Ok(Some(bytes)) => String::from_utf8(bytes).map_err(|_| {
+                format!("The Claude Code settings file is not UTF-8 text: {CLAUDE_SETTINGS}")
+            })?,
             Ok(None) => String::new(),
-            Err(e) => return Err(format!("{CLAUDE_SETTINGS} can't be read: {e}")),
+            Err(e) => {
+                return Err(format!(
+                    "The Claude Code settings file can't be read ({e}): {CLAUDE_SETTINGS}"
+                ));
+            }
         };
         let placed = placed_rules(&text).ok_or_else(|| {
-            format!("{CLAUDE_SETTINGS} is not a JSON object with permissions lists")
+            format!(
+                "The Claude Code settings file is not a JSON object with permissions lists: \
+                 {CLAUDE_SETTINGS}"
+            )
         })?;
         let tools = self.doctor.tools.get().map_or(&[][..], Vec::as_slice);
         let (allow, ask) = claude_rules(tools);

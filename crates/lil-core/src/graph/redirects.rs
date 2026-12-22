@@ -83,7 +83,7 @@ fn parse_entry(entry: &Value) -> Result<Redirect, String> {
     let name = |key: &str| -> Result<(String, String), String> {
         let value = text(key)?;
         parse_name(&value).ok_or_else(|| {
-            format!("`{key}` is {value:?}, not `<project>/<asset_id>` (lowercase, as on disk)")
+            format!("`{key}` is not a project and asset id, lowercase as on disk: {value:?}")
         })
     };
     let actor = match map.get("actor") {

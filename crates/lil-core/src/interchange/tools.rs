@@ -181,12 +181,8 @@ pub fn register_interchange_tools(reg: &mut Registry, interchange: &Arc<Intercha
         move |ctx, args: LilrefArgs| {
             let ix = ix.clone();
             Box::pin(async move {
-                let parsed: AssetRef = args.r#ref.parse().map_err(|why| {
-                    ErrorBody::new(
-                        &codes::REF_INVALID,
-                        format!("`{}` is not a lil:// ref: {why}", args.r#ref),
-                        ctx.trace_id.clone(),
-                    )
+                let parsed: AssetRef = args.r#ref.parse().map_err(|why: String| {
+                    ErrorBody::new(&codes::REF_INVALID, why, ctx.trace_id.clone())
                 })?;
                 let env = ix.env().clone();
                 let title = args.title.clone();

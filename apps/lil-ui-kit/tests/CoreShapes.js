@@ -708,8 +708,8 @@ function trashFacts(dependents, total, versions, locked, lockedTotal) {
 // `store.hash_conflict` (asset_tools.rs restore_files), `manifest.needs_repair` (store/write.rs
 // StoreError::NeedsRepair), `asset.in_use` (ASSET_IN_USE_MESSAGE, `data {by}`).
 function restoreVersionExists(id, version) {
-    return refusal("version.exists", "Version " + version + " of `" + id + "` has a folder already (`v" + version
-                   + "/`); confirm another bump.")
+    return refusal("version.exists", "Version " + version + " of `" + id + "` has a folder already; confirm another "
+                   + "bump. The folder: `v" + version + "/`")
 }
 
 function repairNotNeeded() {
@@ -718,14 +718,15 @@ function repairNotNeeded() {
 }
 
 function hashConflict(project, id, version) {
-    return refusal("store.hash_conflict", "`projects/" + project + "/assets/" + id + "/v" + version + "/a.png` "
-                   + "can't be read: the sealed version " + version + " was changed outside LILITH, so it can't be "
-                   + "restored as it was.")
+    return refusal("store.hash_conflict", "The sealed version " + version + " was changed outside LILITH, so it can't "
+                   + "be restored as it was; a file can't be read: `projects/" + project + "/assets/" + id + "/v"
+                   + version + "/a.png`")
 }
 
 function needsRepair(project, id, version) {
-    return refusal("manifest.needs_repair", "`projects/" + project + "/assets/" + id + "/v" + version
-                   + "/manifest.snapshot.json` needs repair: it can't be edited as a manifest, so it was left as it is")
+    const path = "projects/" + project + "/assets/" + id + "/v" + version + "/manifest.snapshot.json"
+    return refusalWith("manifest.needs_repair", "a manifest needs repair: it can't be edited as one, so it was left as "
+                       + "it is: `" + path + "`", {path: path})
 }
 
 function inUse() {
@@ -799,8 +800,9 @@ function resolvedOutside() {
 
 // The refusals, each in the core's words and with its `data` (projects/resolve.rs).
 function hashMismatch(ref, name, version, redirectedFrom) {
-    return refusalWith("ref.hash_mismatch", "The ref names " + name + "@" + version + " with a content hash that version "
-                       + "doesn't have: it was renumbered or its files changed. asset.get lists its versions with their hashes.",
+    return refusalWith("ref.hash_mismatch", "The ref names a version with a content hash that version doesn't have: it "
+                       + "was renumbered or its files changed. asset.get lists its versions with their hashes. The "
+                       + "version: " + name + "@" + version,
                        {ref: ref, expected: "a".repeat(64), found: "b".repeat(64), redirected_from: redirectedFrom || []})
 }
 
@@ -816,8 +818,9 @@ function assetUnknownName(project, id) {
 }
 
 function redirectBroken(from, to) {
-    return refusalWith("ref.redirect_broken", "The redirect for " + from + " leads nowhere: " + to + " has no folder and "
-                       + "nothing of it is in the trash.", {chain: [from, to], reason: "target_missing", to: to})
+    return refusalWith("ref.redirect_broken", "A redirect leads nowhere: its chain ends at a name with no asset folder "
+                       + "that isn't in the trash. The chain: " + from + " → " + to,
+                       {chain: [from, to], reason: "target_missing", to: to})
 }
 
 function refInvalid(ref, why) {
@@ -825,8 +828,9 @@ function refInvalid(ref, why) {
 }
 
 function redirectsNeedRepair(why) {
-    return refusalWith("manifest.needs_repair", "registry/redirects.yaml needs repair: " + why + ". No ref can be "
-                       + "resolved through it until it is fixed by hand (or taken back from git); project.status lists it.",
+    return refusalWith("manifest.needs_repair", "The redirects file needs repair: no ref can be resolved through it "
+                       + "until it is fixed by hand (or taken back from git); project.status lists it: "
+                       + "registry/redirects.yaml\n" + why,
                        {path: "registry/redirects.yaml", why: why})
 }
 

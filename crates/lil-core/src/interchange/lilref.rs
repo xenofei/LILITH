@@ -44,8 +44,9 @@ pub fn write_lilref(env: &Env, r: &AssetRef, title: Option<&str>) -> Result<Path
         return Err(ErrorBody::new(
             &codes::REF_INVALID,
             format!(
-                "{text} is not a sealed ref with its content hash (#sha256=…): a .lilref names a \
-                 sealed version; asset.get gives the ref of an approved version."
+                "A .lilref names a sealed version, and this is not a sealed ref with its \
+                 content hash (#sha256=…); asset.get gives the ref of an approved version. The ref: \
+                 {text}"
             ),
             "",
         ));
@@ -69,7 +70,7 @@ pub fn write_lilref(env: &Env, r: &AssetRef, title: Option<&str>) -> Result<Path
         tracing::warn!(answered = true, file = %path.display(), error = %e, "a .lilref file can't be written");
         ErrorBody::new(
             &codes::STORE_IO,
-            format!("The .lilref file {} can't be written: {e}.", path.display()),
+            format!("The .lilref file can't be written ({e}): {}", path.display()),
             "",
         )
     })?;

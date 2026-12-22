@@ -226,7 +226,7 @@ fn parse_entry(entry: &Value) -> Result<Collection, String> {
                 .map(|r| match r.as_str() {
                     Some(s) if parse_name(s).is_some() => Ok(s.to_string()),
                     _ => Err(format!(
-                        "`refs` holds {r}, not a `<project>/<asset_id>` name"
+                        "`refs` holds a name that is not a project and asset id: {r}"
                     )),
                 })
                 .collect::<Result<_, _>>()?,
@@ -251,9 +251,9 @@ fn parse_entry(entry: &Value) -> Result<Collection, String> {
 }
 
 /// The error of a collections file that doesn't parse.
-fn unreadable(why: &str) -> StoreError {
+pub(crate) fn unreadable(why: &str) -> StoreError {
     StoreError::YamlUnsupported(format!(
-        "{COLLECTIONS_YAML} doesn't parse ({why}); fix it by hand first"
+        "The collections file doesn't parse; fix it by hand first: {COLLECTIONS_YAML}\n{why}"
     ))
 }
 
@@ -347,8 +347,8 @@ fn yaml_value(key: &str, v: &Value) -> Result<YamlValue, StoreError> {
         Value::Number(n) if n.is_f64() => YamlValue::Float(n.to_string()),
         Value::Number(_) => {
             return Err(StoreError::YamlUnsupported(format!(
-                "`{key}` holds {v}, which the entry's rewrite can't keep; edit \
-                 {COLLECTIONS_YAML} by hand"
+                "`{key}` holds {v}, which the entry's rewrite can't keep; edit the collections \
+                 file by hand: {COLLECTIONS_YAML}"
             )));
         }
     })
@@ -992,8 +992,9 @@ pub async fn restore(store: &Store, entry_id: &str) -> Result<Restored, ErrorBod
             return Err(refuse(restore_conflict(
                 &back.id,
                 format!(
-                    "A saved search or collection with the id {} is in {COLLECTIONS_YAML} \
-                     already, so the entry wasn't restored; nothing was replaced.",
+                    "A saved search or collection with the id {} is in the collections file \
+                     already, so the entry wasn't restored; nothing was replaced. The file: \
+                     {COLLECTIONS_YAML}",
                     back.id
                 ),
             )));

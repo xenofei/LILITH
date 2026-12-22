@@ -88,8 +88,8 @@ pub fn unknown_project(slug: &str) -> ErrorBody {
     let mut error = ErrorBody::new(
         &PROJECT_UNKNOWN,
         format!(
-            "There is no project `{slug}` in this workspace (no projects/{slug}/project.yaml); \
-             project.create makes one."
+            "There is no project `{slug}` in this workspace; project.create makes one. Its \
+             project file isn't there: projects/{slug}/project.yaml"
         ),
         "",
     );
