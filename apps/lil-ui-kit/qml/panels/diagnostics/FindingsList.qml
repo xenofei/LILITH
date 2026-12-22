@@ -5,7 +5,8 @@
 // with its cause (its accessible description names the cause: "Comes from: <its cause's title>").
 // Each row says where, its state, how often and when, in words. A row is a tab stop: Enter,
 // Return, Space or a click opens it (`selected`). Until the list's first answer a line says it
-// isn't there yet; `gone` says the finding opened last is no longer kept. No code, raw place or id is shown.
+// isn't there yet; `gone` says the finding opened last is no longer kept. No code, raw place or id
+// is shown.
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Templates as T
