@@ -87,6 +87,14 @@ pub const NAMES: &[&str] = &[
     // Plan 6c: in a `backup.run` job, after it released the run and before its end change is
     // queued: the job waits while it errs, a minute at most (a test starts a run here).
     "backup.run_ended",
+    // Plan 6c: in a `backup.run` job's completion when it never ran (cancelled while it waited
+    // in its lane), after it released the run and before its end change is queued: it waits
+    // while it errs, a minute at most (a test starts a run here).
+    "backup.run_never_ran",
+    // Plan 6c: hit when a hold at a fail point (a test's hook erring there while the core
+    // waits, a minute at most) ran out instead of being released, so a test can fail on it;
+    // its result is ignored ([`FailPoints::hold_ran_out`]).
+    "failpoints.hold_ran_out",
     // Plan 6c: when a new backup drive's sheet wasn't acknowledged by the app that asked,
     // before the core undoes the add: an error skips that undo, as if the core had stopped
     // there (its next start undoes the add).
@@ -354,6 +362,17 @@ impl FailPoints {
             Some(action) => Err(action.fire(name)),
             None => Ok(()),
         }
+    }
+
+    /// A hold at the point `name` (the core waiting while it errs, a minute at most) ran out
+    /// instead of being released by the test: says so, and runs `failpoints.hold_ran_out`, so
+    /// a test can tell it from its own release (its result is ignored).
+    pub fn hold_ran_out(&self, name: &str) {
+        tracing::warn!(
+            point = name,
+            "a fail point's hold ran out, so the core goes on"
+        );
+        let _ = self.hit("failpoints.hold_ran_out");
     }
 
     /// Adds a hook that runs at the point `name` (in-process tests).

@@ -156,6 +156,9 @@ struct Fx {
     setup: Setup,
     /// The core's fail points, for a test's own hooks.
     fp: Arc<FailPoints>,
+    /// Set when a hold at one of them ran out (`failpoints.hold_ran_out`) instead of being
+    /// released by the test.
+    hold_ran_out: Arc<AtomicBool>,
     script: PathBuf,
     log: PathBuf,
     ws: PathBuf,
@@ -222,12 +225,23 @@ impl Fx {
             ..base.backup.clone()
         };
         let setup = setup(&env, &knobs);
+        let fp = FailPoints::none();
+        let hold_ran_out = Arc::new(AtomicBool::new(false));
+        let ran_out = hold_ran_out.clone();
+        fp.on(
+            "failpoints.hold_ran_out",
+            Box::new(move || {
+                ran_out.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
         Fx {
             core: None,
             knobs,
             shared,
             setup,
-            fp: FailPoints::none(),
+            fp,
+            hold_ran_out,
             script: PathBuf::new(),
             log: PathBuf::new(),
             ws,
@@ -261,6 +275,15 @@ impl Fx {
     /// Stops the core, so its databases are closed.
     fn stop(&mut self) {
         drop(self.core.take());
+    }
+
+    /// Every hold at a fail point so far ended because the test let it go, never because its
+    /// minute ran out.
+    fn released_every_hold(&self) {
+        assert!(
+            !self.hold_ran_out.load(Ordering::SeqCst),
+            "a hold at a fail point ran out instead of being released by the test"
+        );
     }
 
     /// The stand-in's script: `front`, then a `restic init` that succeeds.
@@ -1490,6 +1513,7 @@ fn an_integrity_check_gives_way_to_a_backup_and_a_restore() {
         let ended = wait_job(&mut cli, &other_job, 60);
         assert_eq!(ended["status"], "succeeded", "{point}, {other}: {ended}");
     }
+    fx.released_every_hold();
 }
 
 /// A restore whose job is still queued when LILITH stops is never held for after the restart:

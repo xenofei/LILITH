@@ -722,14 +722,18 @@ impl Inner {
                             // before the tool is asked: it waits while the fail point errs, a
                             // minute at most.
                             let fp = self.hub.failpoints();
-                            let _ =
+                            let point = "tools.before_replay_hook";
+                            let released =
                                 tokio::time::timeout(std::time::Duration::from_secs(60), async {
-                                    while fp.hit("tools.before_replay_hook").is_err() {
+                                    while fp.hit(point).is_err() {
                                         tokio::time::sleep(std::time::Duration::from_millis(10))
                                             .await;
                                     }
                                 })
                                 .await;
+                            if released.is_err() {
+                                fp.hold_ran_out(point);
+                            }
                             if let Some(error) = refuse(&scope, key, stored, trace_id) {
                                 return Outcome::Error { error };
                             }
@@ -1729,12 +1733,16 @@ impl Drop for Unsettled {
             rt.spawn(async move {
                 // A test may hold the release here, the row still stored: it waits while the
                 // fail point errs, a minute at most.
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(60), async {
-                    while fp.hit("tools.before_unsettled_release").is_err() {
+                let point = "tools.before_unsettled_release";
+                let released = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                    while fp.hit(point).is_err() {
                         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                     }
                 })
                 .await;
+                if released.is_err() {
+                    fp.hold_ran_out(point);
+                }
                 let forgot = match fp.hit("tools.row_release") {
                     Ok(()) => db.get().idem_forget(&scope, &key).await.map_err(|e| e.to_string()),
                     Err(e) => Err(e.to_string()),

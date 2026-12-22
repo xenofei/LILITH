@@ -71,6 +71,8 @@ struct Fx {
     looks: Arc<AtomicUsize>,
     /// The cycles whose end a step saved (`integrity.cycle_done`).
     cycles: Arc<AtomicUsize>,
+    /// Set when a hold ran out (`failpoints.hold_ran_out`) instead of being released.
+    hold_ran_out: Arc<AtomicBool>,
     ws: PathBuf,
     env: TestEnv,
 }
@@ -100,6 +102,17 @@ impl Fx {
                         passes.fetch_add(1, Ordering::SeqCst);
                         Ok(())
                     }
+                }),
+            );
+        }
+        let hold_ran_out = Arc::new(AtomicBool::new(false));
+        {
+            let ran_out = hold_ran_out.clone();
+            fp.on(
+                "failpoints.hold_ran_out",
+                Box::new(move || {
+                    ran_out.store(true, Ordering::SeqCst);
+                    Ok(())
                 }),
             );
         }
@@ -147,6 +160,7 @@ impl Fx {
             passes,
             looks,
             cycles,
+            hold_ran_out,
             ws,
             env,
         }
@@ -191,10 +205,18 @@ impl Fx {
     }
 }
 
+/// Every test checks, once its core is stopped, that each hold at `integrity.mid_hash` ended
+/// because the test let it go, never because its minute ran out.
 impl Drop for Fx {
     fn drop(&mut self) {
         self.hold.store(false, Ordering::SeqCst);
         drop(self.core.take());
+        if !std::thread::panicking() {
+            assert!(
+                !self.hold_ran_out.load(Ordering::SeqCst),
+                "a hold at a fail point ran out instead of being released by the test"
+            );
+        }
     }
 }
 

@@ -428,6 +428,9 @@ struct Fx {
     away_poll: Option<Duration>,
     /// Set while [`Fx::panel`] says hello: this process is the test app then.
     as_app: Arc<AtomicBool>,
+    /// Set when a hold at one of the core's fail points ran out (`failpoints.hold_ran_out`)
+    /// instead of being released by the test: [`Fx::released_every_hold`].
+    hold_ran_out: Arc<AtomicBool>,
     drive: Drive,
     ws: PathBuf,
     env: TestEnv,
@@ -467,6 +470,15 @@ impl Fx {
                 }
             }),
         );
+        let hold_ran_out = Arc::new(AtomicBool::new(false));
+        let ran_out = hold_ran_out.clone();
+        fp.on(
+            "failpoints.hold_ran_out",
+            Box::new(move || {
+                ran_out.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
         let mut fx = Fx {
             core: None,
             clock,
@@ -480,6 +492,7 @@ impl Fx {
             left_retry: None,
             away_poll: None,
             as_app: Arc::new(AtomicBool::new(false)),
+            hold_ran_out,
             drive,
             ws,
             env,
@@ -587,6 +600,26 @@ impl Fx {
     /// Stops the core, so its databases are closed.
     fn stop(&mut self) {
         drop(self.core.take());
+    }
+
+    /// Every hold at a fail point so far ended because the test let it go, never because its
+    /// minute ran out: a test can't pass by the core going on alone.
+    fn released_every_hold(&self) {
+        assert!(
+            !self.hold_ran_out.load(Ordering::SeqCst),
+            "a hold at a fail point ran out instead of being released by the test"
+        );
+    }
+}
+
+/// Every test checks, once its core is stopped, that no hold of it ran out
+/// ([`Fx::released_every_hold`]).
+impl Drop for Fx {
+    fn drop(&mut self) {
+        self.stop();
+        if !std::thread::panicking() {
+            self.released_every_hold();
+        }
     }
 }
 
@@ -3791,6 +3824,7 @@ fn a_runs_end_change_has_its_own_state_not_the_next_runs() {
         !end["line"].as_str().unwrap().starts_with("Backing up"),
         "{end}"
     );
+    fx.released_every_hold();
 
     write_file(&release, b"");
     for (job, what) in [(&first, "first"), (&second, "second")] {
@@ -3873,6 +3907,7 @@ fn a_run_cancelled_before_its_first_drive_is_announced_before_its_end() {
         ended.load(Ordering::SeqCst),
         "the call was held until the end was heard"
     );
+    fx.released_every_hold();
     drop(watching.join().unwrap());
     assert_eq!(submitted["status"], "ok", "{submitted}");
     assert_eq!(submitted["structured"]["job"]["job_id"], job.as_str());
@@ -3908,6 +3943,101 @@ fn a_run_cancelled_before_its_first_drive_is_announced_before_its_end() {
         ],
         "{about:?}"
     );
+    drop(jobs);
+    drop(app);
+    fx.stop();
+}
+
+/// A run cancelled while its job waits in its lane ends with its own state, never that of a
+/// run reserved between its release and its end change: the second run is out while the
+/// first's end is sent.
+#[test] // spec: OPS-078, ARCH-032
+fn a_run_cancelled_in_its_lane_ends_with_its_own_state_not_the_next_runs() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let mut seen = Vec::new();
+    add_drive(&mut app);
+    next_change(&mut app, &mut seen);
+    // A job holds the lane, so the run's job waits behind it.
+    let gate = app.tool(
+        "test.job",
+        json!({"lane": "cpu", "gated": true}),
+        Some(&next_key()),
+    );
+    assert_eq!(gate["status"], "ok", "{gate}");
+    let gate = gate["structured"]["job"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (reached, go) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    fx.fp.on("backup.run_never_ran", hold_till(&reached, &go));
+    let first = app.tool("backup.run", json!({}), Some(&next_key()));
+    assert_eq!(first["status"], "ok", "{first}");
+    assert_eq!(first["structured"]["job"]["status"], "queued", "{first}");
+    let first = first["structured"]["job"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut jobs = TestApp::start_with_capabilities(
+        &fx.env,
+        Some(&fx.ws),
+        &["jobs"],
+        &backup_app_capabilities(),
+    );
+    let cancelling = {
+        let first = first.clone();
+        std::thread::spawn(move || {
+            let cancel = jobs.tool("job.cancel", json!({"job_id": first}), Some(&next_key()));
+            (cancel, jobs)
+        })
+    };
+    wait_until("the cancelled run let go of its slot", || {
+        reached.load(Ordering::SeqCst)
+    });
+
+    // The second run is out while the first run's end change is queued.
+    let second = app.tool("backup.run", json!({}), Some(&next_key()));
+    assert_eq!(second["status"], "ok", "{second}");
+    let second = second["structured"]["job"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(status(&mut app)["state"], "running");
+    go.store(true, Ordering::SeqCst);
+    let (cancel, jobs) = cancelling.join().unwrap();
+    assert_eq!(cancel["status"], "ok", "{cancel}");
+    fx.released_every_hold();
+    let end = loop {
+        let change = next_change(&mut app, &mut seen);
+        if change["job"] == first.as_str() && change["phase"].is_null() {
+            break change;
+        }
+    };
+    assert_ne!(end["state"], "running", "the first run's own end: {end}");
+    assert!(
+        !end["line"].as_str().unwrap().starts_with("Backing up"),
+        "{end}"
+    );
+
+    let released = app.tool(
+        "test.job_release",
+        json!({"job_id": gate}),
+        Some(&next_key()),
+    );
+    assert_eq!(released["status"], "ok", "{released}");
+    for (job, what, then) in [
+        (&first, "first", "cancelled"),
+        (&second, "second", "succeeded"),
+    ] {
+        let waited = app.tool("job.wait", json!({"job_id": job, "timeout_s": 60}), None);
+        assert_eq!(
+            waited["structured"]["job"]["status"], then,
+            "the {what} run: {waited}"
+        );
+    }
     drop(jobs);
     drop(app);
     fx.stop();

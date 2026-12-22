@@ -1351,10 +1351,14 @@ fn check_file(
 
 /// A test may hold a step here: after a file's first block (`integrity.mid_hash`), or as a
 /// database's check starts (`integrity.mid_check`). It waits while the fail point `name` errs,
-/// for at most [`HOLD_AT_MOST`].
+/// for at most [`HOLD_AT_MOST`] ([`FailPoints::hold_ran_out`]).
 fn hold(fp: &FailPoints, name: &str) {
     let until = std::time::Instant::now() + HOLD_AT_MOST;
-    while fp.hit(name).is_err() && std::time::Instant::now() < until {
+    while fp.hit(name).is_err() {
+        if std::time::Instant::now() >= until {
+            fp.hold_ran_out(name);
+            return;
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
 }
