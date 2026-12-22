@@ -33,6 +33,8 @@ Rectangle {
     property var preview: null
     // The finding the bundle is made from (QA-120), or "": a preview of the other form keeps it.
     property string finding
+    // That finding's title, for the line that says so; "" for a bundle of everything.
+    property string findingTitle
     // The file opened, by its index in `preview.files`.
     property int selected: 0
     // The file opened as BundleReader read it: [{text, marks: [{start, len, kind}], differs}].
@@ -94,7 +96,10 @@ Rectangle {
 
     // Shows `answer`, a preview the core made, with an empty search box; the zip goes to the
     // diagnostics folder again unless `keepDestination` (a switch of form keeps the file picked).
+    // A preview opened from closed takes the keyboard focus (its file list); one of the other
+    // form, opened in its place, leaves the focus where it is.
     function open(answer, keepDestination) {
+        const opening = preview === null
         preview = answer
         selected = 0
         hits = []
@@ -110,6 +115,8 @@ Rectangle {
         previewBanner.close()
         fileList.currentIndex = 0
         readFile()
+        if (opening)
+            fileList.forceActiveFocus(Qt.OtherFocusReason)
     }
 
     function readFile() {
@@ -331,6 +338,11 @@ Rectangle {
                     + "form you're saving, which keeps every name."
                   : "The diagnostics bundle, file by file, exactly as it will be saved. Each marked span is "
                     + "something LILITH removed; a line marked at its left is different in the full form."
+        }
+        LineText {
+            objectName: "findingLine"
+            visible: root.findingTitle !== ""
+            text: Words.findingBundleLine(root.findingTitle)
         }
         LineText {
             tone: "muted"

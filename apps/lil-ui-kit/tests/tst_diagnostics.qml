@@ -2279,8 +2279,10 @@ TestCase {
 
     // QA-120: the finding page makes a bundle from its finding: "Make a bundle for this finding"
     // (a tab stop, named) asks for a preview with the finding's id and opens it as the export
-    // does; a switch to the full form asks again with the same finding. The panel's own export
-    // names no finding, even after one.
+    // does, with a line naming the finding by its title; a switch to the full form asks again
+    // with the same finding. The panel's own export names no finding, even after one. By
+    // keyboard: the preview takes the focus as it opens, and gives it back as it closes to the
+    // button that opened it, or to the findings list when that button is gone.
     function test_a_finding_makes_a_bundle_of_its_own() { // spec: QA-120, QA-121
         const core = makeCore()
         const panel = makePanel(core)
@@ -2296,18 +2298,31 @@ TestCase {
         compare(action.Accessible.name, "Make a bundle for this finding")
         compare(action.focusPolicy, Qt.StrongFocus, "a tab stop")
         verify(action.enabled)
-
+        const preview = panel.bundlePreview
+        const dir = TestFiles.newDir("bundle-finding")
         const win = action.Window.window
         win.requestActivate()
-        action.forceActiveFocus(Qt.TabFocusReason)
-        tryVerify(() => win.active && action.activeFocus, 2000, "the action has the focus")
-        keyClick(Qt.Key_Space)
-        const dir = TestFiles.newDir("bundle-finding")
+        // Space on `button`, once it has the keyboard focus.
+        const press = button => {
+            button.forceActiveFocus(Qt.TabFocusReason)
+            tryVerify(() => win.active && button.activeFocus, 2000, button.text + " has the focus")
+            keyClick(Qt.Key_Space)
+        }
+        const findingLine = () => find(preview, i => i.objectName === "findingLine")
+
+        press(action)
         const made = answer(core, isTool("diagnostics.bundle"), ok(previewOf(dir)))
         compare(made.args, {preview: true, finding: f.id})
-        const preview = panel.bundlePreview
         tryVerify(() => preview.visible && preview.lineView.count > 0, 5000)
         verify(!action.enabled, "one bundle at a time")
+        tryVerify(() => preview.fileList.activeFocus, 2000, "the preview takes the focus")
+        const line = findingLine()
+        verify(line.visible)
+        compare(line.text, Words.findingBundleLine(Words.findingTitle(core, f.code)))
+        compare(line.text, "Made from one finding, with the logs of its time: "
+                + "The suite found an orphan: output files on disk that no asset lists, probably left by a crash "
+                + "while they were being saved.")
+        verify(line.text.indexOf(f.id) < 0, "no id")
 
         preview.fullForm.click()
         const full = answer(core, isTool("diagnostics.bundle"),
@@ -2315,16 +2330,37 @@ TestCase {
         compare(full.args, {preview: true, form: "full", finding: f.id}, "the full form keeps the finding")
         answer(core, isTool("diagnostics.bundle_discard"), ok({}))
         tryVerify(() => preview.form === "full", 5000)
-        preview.discardButton.click()
+        verify(findingLine().visible, "and still says so")
+        press(preview.discardButton)
         answer(core, isTool("diagnostics.bundle_discard"), ok({}))
         tryVerify(() => !preview.visible && action.enabled, 5000)
+        tryVerify(() => action.activeFocus, 2000, "the focus is back on the finding's button")
 
-        // The panel's export: no finding.
-        previewed(core, panel, previewOf(dir))
+        // The panel's export: no finding, no line, and the focus back on Export.
+        press(panel.exportButton)
+        compare(answer(core, isTool("diagnostics.bundle"), ok(previewOf(dir))).args, {preview: true})
+        tryVerify(() => preview.visible && preview.fileList.activeFocus, 5000, "the preview takes the focus")
+        verify(!findingLine().visible, "no finding named")
         preview.fullForm.click()
         compare(answer(core, isTool("diagnostics.bundle"),
                        ok(previewOf(dir, {preview: "bp_fedcba9876543210", form: "full"}))).args,
                 {preview: true, form: "full"})
+        answer(core, isTool("diagnostics.bundle_discard"), ok({}))
+        tryVerify(() => preview.form === "full", 5000)
+        press(preview.discardButton)
+        answer(core, isTool("diagnostics.bundle_discard"), ok({}))
+        tryVerify(() => !preview.visible && panel.exportButton.activeFocus, 5000, "the focus is back on Export")
+
+        // The finding's button gone meanwhile (no finding open): the findings list takes it.
+        press(action)
+        answer(core, isTool("diagnostics.bundle"), ok(previewOf(dir)))
+        tryVerify(() => preview.visible && preview.fileList.activeFocus, 5000)
+        panel.selectedFinding = ""
+        tryVerify(() => !action.visible, 2000)
+        press(preview.discardButton)
+        answer(core, isTool("diagnostics.bundle_discard"), ok({}))
+        const row = panel.findingsList.repeater.itemAt(0)
+        tryVerify(() => !preview.visible && row.button.activeFocus, 5000, "the focus is on the findings list")
     }
 
     function test_no_score_anywhere() { // spec: QA-116
