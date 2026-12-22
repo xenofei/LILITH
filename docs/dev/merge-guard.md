@@ -61,7 +61,7 @@ A second privacy job, `privacy-check-pr`, runs on pull requests and shows the sa
 The repository is public, so every file, path and commit is public. The scan looks for:
 
 - Windows user-profile paths (write `%USERPROFILE%` instead).
-- E-mail addresses other than GitHub no-reply addresses, the `noreply@anthropic.com` co-author trailer and reserved test domains.
+- E-mail addresses other than GitHub no-reply addresses, the `noreply@anthropic.com` co-author trailer and reserved test domains. The one exception is third-party licence text in `NOTICE` at the repository root: a line pinned by its SHA-256 in `crates/lil-cli/src/dev/privacy.rs` (today restic's copyright notice, which its licence requires to be kept) may hold an address. The same line anywhere else, or changed by one character, is a finding.
 - Commit author and committer identities that aren't GitHub no-reply addresses.
 - Anything in the **private denylist**: your real e-mail addresses, name and username forms, one per line. A denylist finding names only the entry's number and the place, never the entry.
 - In a recorded fixture (`crates/lil-testkit/fixtures/`), a model, LoRA or custom-node name that isn't on the fixtures' allow-list, `crates/lil-testkit/fixtures/allow-list.txt` (QA-067).

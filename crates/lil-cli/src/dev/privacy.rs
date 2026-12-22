@@ -19,8 +19,11 @@
 //!    (`*.invalid`, `*.example`, `*.test`, `example.com`, `example.org`, `example.net` and their
 //!    subdomains), URL userinfo (`scheme://user[:password]@host`, unless another `@` follows the
 //!    host) and the scp-style remote form `user@github.com:path`. High-DPI asset names
-//!    (`<name>@2x.png`) are file names, not addresses. Commit and tag identities are stricter
-//!    (see [`Mode::Commits`]).
+//!    (`<name>@2x.png`) are file names, not addresses. One narrow exception covers third-party
+//!    licence text: in the file `NOTICE` at the repository root, a line whose whole text
+//!    (without its line ending) has a SHA-256 pinned in [`NOTICE_LINES`] may hold addresses
+//!    (any other finding on it still counts, and the same line anywhere else is a finding).
+//!    Commit and tag identities are stricter (see [`Mode::Commits`]).
 //! 3. **The private denylist**: case-insensitive literal strings, one per line (blank lines
 //!    and `#` lines are ignored). Unicode format characters (zero-width spaces and the like) are
 //!    dropped from both sides before matching. It comes from the first of these that is there
@@ -99,6 +102,7 @@
 use super::guard::{escape_controls, normalize_path, resolve_commit, unquote_path};
 use anyhow::{Context, Result, bail};
 use lil_platform::names;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
@@ -674,6 +678,36 @@ fn email_allowed(line: &str, m: MailHit, tokens: &mut TokenCursor<'_>) -> bool {
     domain == "github.com" && matches!(line.as_bytes().get(m.end), Some(b':' | b'/'))
 }
 
+/// The one file whose pinned lines may hold e-mail addresses: `NOTICE` at the repository root.
+const NOTICE_PATH: &str = "NOTICE";
+
+/// The lines of [`NOTICE_PATH`] that may hold e-mail addresses: third-party licence text, each
+/// pinned by the SHA-256 (lowercase hex) of the whole line without its line ending, never by
+/// the address, so the scanner doesn't repeat it. Another notice is added the same way.
+const NOTICE_LINES: &[&str] = &[
+    // restic's BSD-2-Clause copyright notice, which that licence requires to be kept.
+    "f0c25b3e280c30385a3f7a44b90ef53a3134b0b4305f552a1d01695ee58a9b0a",
+];
+
+/// The SHA-256 (lowercase hex) of `line` without a trailing `\r`.
+fn line_sha256(line: &str) -> String {
+    Sha256::digest(line.strip_suffix('\r').unwrap_or(line).as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// `true` when `line` is one of the `pinned` licence lines ([`NOTICE_LINES`]).
+fn is_pinned_line(line: &str, pinned: &[&str]) -> bool {
+    pinned.contains(&line_sha256(line).as_str())
+}
+
+/// `true` when `what`, found on `line` of the file `path`, is an e-mail address of a pinned
+/// licence line in [`NOTICE_PATH`]: the one exception to the e-mail rule.
+fn notice_allows(path: &str, line: &str, what: &What, pinned: &[&str]) -> bool {
+    path == NOTICE_PATH && matches!(what, What::Email(_)) && is_pinned_line(line, pinned)
+}
+
 fn emails(line: &str) -> Vec<MailHit> {
     let mut tokens = TokenCursor::new(line, ends_mail_token);
     all_emails(line)
@@ -1098,9 +1132,17 @@ struct BlobHit {
     line: Option<usize>,
     reading: Option<&'static str>,
     what: What,
+    /// An e-mail address on a pinned licence line ([`NOTICE_LINES`]) of the UTF-8 reading:
+    /// allowed in [`NOTICE_PATH`] only ([`BlobHit::counts_in`]).
+    pinned: bool,
 }
 
 impl BlobHit {
+    /// Whether this hit is a finding in the file `path` ([`notice_allows`]).
+    fn counts_in(&self, path: &str) -> bool {
+        !(self.pinned && path == NOTICE_PATH)
+    }
+
     /// `path:3`, `path:3 (UTF-16LE, commit abc)`, `path (binary, commit abc)`. `suffix` starts
     /// with `, ` or is empty.
     fn place(&self, shown_path: &str, suffix: &str) -> String {
@@ -1159,6 +1201,7 @@ fn blob_findings(bytes: &[u8], deny: &Denylist) -> Vec<BlobHit> {
                 out.push(BlobHit {
                     line: Some(n + 1),
                     reading: None,
+                    pinned: notice_allows(NOTICE_PATH, line, &what, NOTICE_LINES),
                     what,
                 });
             }
@@ -1178,6 +1221,7 @@ fn blob_findings(bytes: &[u8], deny: &Denylist) -> Vec<BlobHit> {
                         line: Some(n + 1),
                         reading: Some(reading),
                         what,
+                        pinned: false,
                     });
                 }
             }
@@ -1195,6 +1239,7 @@ fn blob_findings(bytes: &[u8], deny: &Denylist) -> Vec<BlobHit> {
                 line: None,
                 reading: None,
                 what,
+                pinned: false,
             });
         }
     }
@@ -1775,7 +1820,7 @@ fn scan_tree(repo: &Path, rev: &str, deny: &Denylist) -> Result<Vec<Finding>> {
         let hits = blob_findings(bytes, deny);
         for path in &path_of[sha] {
             let shown = redact(path, deny);
-            for hit in &hits {
+            for hit in hits.iter().filter(|h| h.counts_in(path)) {
                 content.push(Finding {
                     place: hit.place(&shown, ""),
                     what: hit.what.clone(),
@@ -2145,7 +2190,7 @@ fn scan_history(
         if let Some(hits) = e.blob.as_ref().and_then(|b| whole.get(b)) {
             let shown = redact(&e.path, deny);
             let suffix = format!(", commit {}", short(&e.commit));
-            for hit in hits {
+            for hit in hits.iter().filter(|h| h.counts_in(&e.path)) {
                 out.push(Finding {
                     place: hit.place(&shown, &suffix),
                     what: hit.what.clone(),
@@ -2174,6 +2219,9 @@ fn scan_history(
             continue;
         }
         for what in scan_line(&a.text, deny) {
+            if notice_allows(&a.path, &a.text, &what, NOTICE_LINES) {
+                continue;
+            }
             out.push(Finding {
                 place: format!("{shown}:{} (commit {})", a.line_no, short(&a.commit)),
                 what,
@@ -4363,5 +4411,80 @@ mod tests {
         }
         assert!(files > 0, "no recorded fixtures under {RECORDED_FIXTURES}");
         assert!(found.is_empty(), "{found:#?}");
+    }
+
+    /// A licence line pinned by its hash, as [`NOTICE_LINES`] pins restic's, built at run time
+    /// so no address is written here.
+    fn licence_line() -> String {
+        format!(
+            "Copyright (c) 2014, Some Author <{}>",
+            mail("author", "corp.dev")
+        )
+    }
+
+    /// The e-mail findings of `line` that still count in `path` with `pinned`.
+    fn counted(path: &str, line: &str, pinned: &[&str]) -> usize {
+        scan_line(line, &none())
+            .iter()
+            .filter(|w| matches!(w, What::Email(_)) && !notice_allows(path, line, w, pinned))
+            .count()
+    }
+
+    /// The pinned line may hold its address in `NOTICE` at the root, with either line ending;
+    /// the same line in any other file is a finding.
+    #[test] // spec: QA-086
+    fn a_pinned_licence_line_may_hold_an_address_in_notice_only() {
+        let line = licence_line();
+        let pin = line_sha256(&line);
+        let pinned = [pin.as_str()];
+        assert_eq!(counted("NOTICE", &line, &[]), 1, "not pinned: a finding");
+        assert_eq!(counted("NOTICE", &line, &pinned), 0);
+        assert_eq!(counted("NOTICE", &format!("{line}\r"), &pinned), 0);
+        for path in [
+            "docs/NOTICE",
+            "crates/x/NOTICE",
+            "NOTICE.md",
+            "notice",
+            "LICENSE",
+        ] {
+            assert_eq!(counted(path, &line, &pinned), 1, "{path}");
+        }
+    }
+
+    /// One character changed, or a second address on the line, changes its hash: every
+    /// address on it is a finding again. Other findings on a pinned line always count.
+    #[test] // spec: QA-086
+    fn a_changed_licence_line_hides_nothing() {
+        let line = licence_line();
+        let pin = line_sha256(&line);
+        let pinned = [pin.as_str()];
+        let changed = line.replacen("2014", "2015", 1);
+        assert_eq!(counted("NOTICE", &changed, &pinned), 1);
+        let second = format!("{line} {}", mail("other", "corp.dev"));
+        assert_eq!(counted("NOTICE", &second, &pinned), 2);
+        let denied = scan_line(&line, &deny("Some Author"));
+        assert!(
+            denied.iter().any(
+                |w| !matches!(w, What::Email(_)) && !notice_allows("NOTICE", &line, w, &pinned)
+            ),
+            "{denied:?}"
+        );
+    }
+
+    /// The repository's `NOTICE` holds exactly one line for each pinned hash, so a changed
+    /// notice fails here rather than in the scan; read whole, its pinned addresses don't count
+    /// in `NOTICE` and would in any other file.
+    #[test] // spec: QA-086
+    fn each_pinned_notice_line_is_in_the_repositorys_notice_once() {
+        let bytes = std::fs::read(workspace_root().join(NOTICE_PATH)).expect("NOTICE");
+        let text = String::from_utf8(bytes.clone()).expect("NOTICE is UTF-8");
+        for pin in NOTICE_LINES {
+            let lines = text.split('\n').filter(|l| line_sha256(l) == *pin).count();
+            assert_eq!(lines, 1, "the NOTICE lines pinned by {pin}");
+        }
+        let hits = blob_findings(&bytes, &none());
+        assert!(hits.iter().any(|h| h.pinned), "{hits:?}");
+        assert!(hits.iter().all(|h| !h.counts_in("NOTICE")), "{hits:?}");
+        assert!(hits.iter().all(|h| h.counts_in("docs/NOTICE")), "{hits:?}");
     }
 }
