@@ -4641,13 +4641,10 @@ impl Backups {
             .map_err(|e| state_error(&e, trace_id))
     }
 
-    /// Removes what an add made under `root`: its temp folder, the repository folder `repo_id`
-    /// when it got that far, and `LILITH-Backups` when the add made it (`!existed`) and it is
-    /// left empty. Never another repository.
     /// Removes the folders the add `id` made on the drive of the volume `volume_guid`
     /// ([`adding::undo`]): its temporary folder, its repository folder `repo_id` once it got
-    /// that far, and `LILITH-Backups` when the add made it (`!existed`) and it is empty. The
-    /// drive is looked up again by its GUID among the volumes connected now
+    /// that far, and `LILITH-Backups` when the add made it (`!existed`) and it is empty,
+    /// never another repository. The drive is looked up again by its GUID among the volumes connected now
     /// ([`volume_here`]), never by the mount path the add saw, which another drive may have
     /// taken since: with its drive away nothing is removed on any drive.
     async fn undo(
@@ -4661,7 +4658,7 @@ impl Backups {
         let Some(volume) = volume_here(&volumes, volume_guid) else {
             tracing::warn!(
                 destination = id,
-                "a failed backup drive add's folders wait for its drive, which isn't connected"
+                "an undone backup drive add's folders are left on its drive, which isn't connected"
             );
             return Folders::Away;
         };
