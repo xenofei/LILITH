@@ -3057,7 +3057,37 @@ TestCase {
         wait(100)
     }
 
-    // With no focus asked, or the keyboard in another panel, a link under the preview moves none.
+    // The same with the window left while typing in another panel, as when a notification is
+    // clicked over another program: back in the window, the preview has the keyboard, with
+    // Diagnostics beside the field or behind a tab.
+    function test_a_link_while_away_gives_the_preview_the_keyboard() { // spec: APP-020, APP-156
+        const t = shellOnDiagnostics()
+        t.shell.shim = activateShimComponent.createObject(tc)
+        t.panel.exportButton.click()
+        answer(t.core, isTool("diagnostics.bundle"), ok(previewOf(TestFiles.newDir("bundle-link-away"))))
+        const preview = t.panel.bundlePreview
+        tryVerify(() => preview.opened, 5000)
+        for (const behind of [false, true]) {
+            for (const id of ["F-0a1b2c", ""]) {
+                const why = "a link to \"" + id + "\"" + (behind ? ", behind a tab" : "")
+                if (behind) {
+                    t.shell.docks.hardware.setAsCurrentTab()
+                    tryVerify(() => !t.panel.isOnScreen, 5000, why)
+                }
+                focusField(t)
+                const other = leaveWindow(t)
+                link(t.shell, id)
+                comeBack(t)
+                verify(t.panel.isOnScreen, why)
+                tryVerify(() => holds(preview, t.shell.activeFocusItem), 5000, why + ": " + t.shell.activeFocusItem)
+                other.destroy()
+            }
+        }
+        t.shell.destroy()
+        wait(100)
+    }
+
+    // With no focus asked, a link under the preview moves none.
     function test_a_link_under_the_preview_takes_no_keyboard() { // spec: APP-065, APP-156
         const t = shellOnDiagnostics()
         t.shell.shim = activateShimComponent.createObject(tc)
@@ -3074,8 +3104,6 @@ TestCase {
         for (const id of ["F-0a1b2d", ""]) {
             link(t.shell, id, {focus: false})
             verifyTypingReaches(t, "x", "no focus asked")
-            t.panel.showFinding(id, true)
-            verifyTypingReaches(t, "y", "the keyboard in another panel")
         }
         t.shell.destroy()
         wait(100)
