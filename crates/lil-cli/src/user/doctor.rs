@@ -472,7 +472,7 @@ const STOP_THE_CORE: &str = "a LILITH core is running and holds it open; stop it
 /// drive's backups in turn, each in at most [`PROBE_CALLS`] restic calls of [`PROBE_SECS`]
 /// (Appendix L "`lil doctor`'s backup checks").
 fn backup_checks_line() -> String {
-    let minutes = PROBE_CALLS * PROBE_SECS / 60;
+    let minutes = (PROBE_CALLS * PROBE_SECS).div_ceil(60);
     format!("Checking the backup drives\u{2026} (up to {minutes} minutes each)")
 }
 
