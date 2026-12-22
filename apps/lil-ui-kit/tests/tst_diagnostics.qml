@@ -2933,7 +2933,7 @@ TestCase {
         tryVerify(() => panel.findingsList.repeater.count === 1, 5000)
         const before = core.calls.length
         panel.showFinding("F-0fffff")
-        const unknown = failed({code: "diagnostics.finding_unknown", message: "Diagnostics holds no finding F-0fffff"})
+        const unknown = failed({code: "diagnostics.finding_unknown", message: "Diagnostics holds no finding with that id"})
         answer(core, isTool("diagnostics.finding"), unknown)
         const line = "The finding you opened is no longer kept."
         tryVerify(() => shows(panel.findingsList, line), 5000, texts(panel.findingsList).join(" | "))
@@ -2953,6 +2953,132 @@ TestCase {
         wait(0)
         compare(panel.selectedFinding, "F-0a1b2d")
         verify(!shows(panel.findingsList, line) && !shows(panel.findingDetail, "F-0fffff"), texts(panel).join(" | "))
+    }
+
+    // The line that a finding is no longer kept goes when the panel stops being shown; a link that
+    // opens the hidden panel on such a finding still says it.
+    function test_the_no_longer_kept_line_goes_with_the_panel() { // spec: APP-020, QA-113
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        loadDiagnostics(core, [Shapes.finding({state: "ongoing"})])
+        tryVerify(() => panel.findingsList.repeater.count === 1, 5000)
+        const unknown = failed({code: "diagnostics.finding_unknown", message: "Diagnostics holds no finding with that id"})
+        const line = "The finding you opened is no longer kept."
+        panel.showFinding("F-0fffff")
+        answer(core, isTool("diagnostics.finding"), unknown)
+        tryVerify(() => shows(panel.findingsList, line), 5000, texts(panel.findingsList).join(" | "))
+        panel.visible = false
+        tryVerify(() => !panel.shown, 5000, "hidden")
+        panel.visible = true
+        tryVerify(() => panel.shown, 5000, "shown again")
+        verify(!shows(panel.findingsList, line), "it went with the panel")
+
+        panel.visible = false
+        tryVerify(() => !panel.shown, 5000, "hidden again")
+        panel.visible = true
+        panel.showFinding("F-0ffffe")
+        answer(core, isTool("diagnostics.finding"), unknown)
+        tryVerify(() => panel.shown && shows(panel.findingsList, line), 5000, "a link says it")
+    }
+
+    // The core away as the finding is marked seen: nothing sends it again by itself, the next use
+    // or read does, and once it succeeds nothing more is sent.
+    function test_a_seen_that_failed_is_sent_again() { // spec: QA-113
+        const f = Shapes.finding()
+        const again = {
+            "a use": (core, panel) => panel.findingDetail.copyIdButton.click(),
+            "a read": (core, panel) => {
+                core.emit("diagnostics", "event", {kind: "failure", finding: f.id})
+                answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(f, [])))
+            }
+        }
+        for (const way in again) {
+            answered = {}
+            const core = makeCore()
+            const panel = makePanel(core)
+            load(core)
+            loadDiagnostics(core, [f])
+            tryVerify(() => panel.findingsList.repeater.count === 1, 5000)
+            panel.showFinding(f.id)
+            answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(f, [])))
+            tryVerify(() => panel.findingDetail.finding !== null, 5000)
+            const seen = () => callsOf(core, "diagnostics.seen").length
+            core.applyState({connection: "reconnecting"})
+            panel.findingDetail.copyIdButton.click()
+            answer(core, isTool("diagnostics.seen"), {status: "error", error: Shapes.unreachable("notConnected")})
+            core.applyState({connection: "ready"})
+            wait(1100)
+            compare(seen(), 1, way + ": not by itself")
+            again[way](core, panel)
+            tryVerify(() => seen() === 2, 5000, way + ": sent again")
+            answer(core, isTool("diagnostics.seen"), ok({}))
+            wait(1100)
+            for (const other in again)
+                again[other](core, panel)
+            wait(0)
+            compare(seen(), 2, way + ": marked")
+        }
+    }
+
+    // A link under the open bundle preview: the keyboard ends in the preview, never in the
+    // figures it covers, wherever it was.
+    function test_a_link_under_the_preview_keeps_the_keyboard_in_it() { // spec: APP-020, APP-156
+        const t = shellOnDiagnostics()
+        t.shell.shim = activateShimComponent.createObject(tc)
+        t.panel.exportButton.click()
+        answer(t.core, isTool("diagnostics.bundle"), ok(previewOf(TestFiles.newDir("bundle-link"))))
+        const preview = t.panel.bundlePreview
+        const inPreview = why => tryVerify(() => holds(preview, t.panel.Window.window.activeFocusItem), 5000,
+                                           why + ": " + t.panel.Window.window.activeFocusItem)
+        tryVerify(() => preview.opened, 5000)
+        inPreview("opened")
+        for (const id of ["F-0a1b2c", "F-0a1b2c", ""]) {
+            link(t.shell, id)
+            inPreview("a link to \"" + id + "\"")
+        }
+        focusField(t)
+        link(t.shell, "F-0a1b2d")
+        inPreview("from another panel")
+        t.shell.docks.hardware.setAsCurrentTab()
+        tryVerify(() => !t.panel.isOnScreen, 5000, "Diagnostics behind a tab")
+        link(t.shell, "")
+        inPreview("from behind a tab")
+        t.dock.isFloating = true
+        tryVerify(() => t.panel.Window.window && t.panel.Window.window !== t.shell && t.panel.isOnScreen, 5000, "floating")
+        t.shell.requestActivate()
+        tryVerify(() => t.shell.active, 5000)
+        link(t.shell, "F-0a1b2c")
+        tryVerify(() => t.panel.Window.window.active, 5000)
+        inPreview("floating")
+        t.dock.isFloating = false
+        tryVerify(() => !t.dock.isFloating && t.panel.Window.window === t.shell, 5000)
+        t.shell.destroy()
+        wait(100)
+    }
+
+    // With no focus asked, or the keyboard in another panel, a link under the preview moves none.
+    function test_a_link_under_the_preview_takes_no_keyboard() { // spec: APP-065, APP-156
+        const t = shellOnDiagnostics()
+        t.shell.shim = activateShimComponent.createObject(tc)
+        t.panel.exportButton.click()
+        answer(t.core, isTool("diagnostics.bundle"), ok(previewOf(TestFiles.newDir("bundle-link-quiet"))))
+        const preview = t.panel.bundlePreview
+        tryVerify(() => preview.opened, 5000)
+        preview.discardButton.forceActiveFocus(Qt.TabFocusReason)
+        for (const id of ["F-0a1b2c", ""]) {
+            link(t.shell, id, {focus: false})
+            verify(preview.discardButton.activeFocus, "it stays where it is in the preview: " + t.shell.activeFocusItem)
+        }
+        focusField(t)
+        for (const id of ["F-0a1b2d", ""]) {
+            link(t.shell, id, {focus: false})
+            verifyTypingReaches(t, "x", "no focus asked")
+            t.panel.showFinding(id, true)
+            verifyTypingReaches(t, "y", "the keyboard in another panel")
+        }
+        t.shell.destroy()
+        wait(100)
     }
 
     // Opened by hand, a finding is marked seen only while its page is on screen, and else when it

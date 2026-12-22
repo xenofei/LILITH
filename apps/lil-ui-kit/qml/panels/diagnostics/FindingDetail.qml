@@ -136,7 +136,8 @@ LCard {
         markSeen()
     }
 
-    // Marks a new or returned finding seen: once each time it is new or comes back.
+    // Marks a new or returned finding seen: once each time it is new or comes back. A call that
+    // failed (the core away) is sent again by the next read or use, never by itself.
     function markSeen() {
         if (fromLink || !onScreen || !finding || (finding.state !== "new" && finding.state !== "came_back"))
             return
@@ -144,7 +145,8 @@ LCard {
         if (_seenAsked[key])
             return
         _seenAsked[key] = true
-        CoreCall.call(core, "diagnostics.seen", {ids: [finding.id]}, {owner: root, ok: () => {}, error: () => {}})
+        CoreCall.call(core, "diagnostics.seen", {ids: [finding.id]},
+                      {owner: root, ok: () => {}, error: () => { delete root._seenAsked[key] }})
     }
 
     // A fix you approved ran: its `fix_ran` says how it went.
