@@ -2703,6 +2703,35 @@ TestCase {
         wait(100)
     }
 
+    // Diagnostics floats, and is docked into the main window, active and with a field of another
+    // panel typed in, while the bundle is made; then off to another window. Back in the window,
+    // the field still has the keyboard: the panel knows its new window's last focus item, though
+    // that never changed there.
+    function test_a_bundle_answer_after_docking_leaves_the_focus() { // spec: QA-121, APP-156
+        const t = shellOnDiagnostics()
+        t.dock.isFloating = true
+        tryVerify(() => t.panel.Window.window && t.panel.Window.window !== t.shell && t.panel.isOnScreen, 5000, "floating")
+        t.panel.Window.window.requestActivate()
+        t.panel.exportButton.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => t.panel.exportButton.activeFocus, 5000, "the keyboard is in the floating panel")
+        keyClick(Qt.Key_Space)
+        const call = nextCall(t.core, isTool("diagnostics.bundle"))
+        t.shell.requestActivate()
+        tryVerify(() => t.shell.active, 5000)
+        focusField(t)
+        t.dock.isFloating = false
+        tryVerify(() => !t.dock.isFloating && t.panel.Window.window === t.shell && t.panel.isOnScreen, 5000, "docked again")
+        verifyTypingReaches(t, "w", "docked")
+        leaveWindow(t)
+        answered[call.id] = true
+        verify(t.core.respond(call.id, ok(previewOf(TestFiles.newDir("bundle-docked")))))
+        tryVerify(() => t.panel.bundlePreview.opened, 5000)
+        comeBack(t)
+        verifyTypingReaches(t, "x", "the answer after docking")
+        t.shell.destroy()
+        wait(100)
+    }
+
     // --- A link that opens a finding (`diagnostics/`: a notification's click, or any program's) --
 
     // The shell's activate, recorded.
