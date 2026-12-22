@@ -1337,7 +1337,7 @@ fn lil_doctors_backup_lines_name_nothing_internal() {
 }
 
 /// What `lil doctor` says before its backup checks, while it waits for them.
-const CHECKING: &str = "Checking the backup drives\u{2026} (up to 2 minutes each)";
+const CHECKING: &str = "Checking the backup drives\u{2026} (up to 6 minutes each)";
 
 /// `lil --non-interactive doctor` in `env`, its stdout and stderr written to one file in the
 /// order `lil` wrote them: the lines, and its exit code.
@@ -1431,4 +1431,52 @@ fn lil_doctor_says_the_backup_checks_may_take_a_while_before_they_run() {
         "{lines:#?}"
     );
     assert!(!lines.iter().any(|l| l.contains("Checking")), "{lines:#?}");
+}
+
+/// Each `workspace.doctor` call runs the backup checks again, an offer's after a y included,
+/// so `lil doctor` says so before each one. A `suite.toml` whose backup part can't be read
+/// lists no drive to `lil`, so it says nothing of the kind, and the doctor goes on. The minutes
+/// it states are a drive check's most restic calls times each call's limit.
+#[test] // spec: OPS-103
+fn lil_doctor_says_it_before_each_call_and_nothing_for_a_damaged_suite_toml() {
+    use lil_protocol::backup::{PROBE_CALLS, PROBE_SECS};
+    assert_eq!(
+        CHECKING,
+        format!(
+            "Checking the backup drives\u{2026} (up to {} minutes each)",
+            PROBE_CALLS * PROBE_SECS / 60
+        )
+    );
+
+    let drives = Drives::new(&["BLUE"], &[]);
+    let question = "Add the LFS baseline block to .gitattributes? [y/N]";
+    let no = drives.env.lil_with_stdin(&["doctor"], "n\nn\nn\nn\n");
+    assert!(no.stderr.contains(question), "{no:?}");
+    assert_eq!(no.stderr.matches(CHECKING).count(), 1, "{no:?}");
+    let yes = drives.env.lil_with_stdin(&["doctor"], "y\nn\nn\nn\n");
+    assert!(
+        yes.stdout
+            .contains("fixed: added the LILITH LFS baseline block to .gitattributes"),
+        "{yes:?}"
+    );
+    assert_eq!(yes.stderr.matches(CHECKING).count(), 2, "{yes:?}");
+    let asked = yes.stderr.find(question).expect("asked");
+    assert!(
+        yes.stderr.rfind(CHECKING).expect("said") > asked,
+        "said again after the y: {yes:?}"
+    );
+
+    let damaged = Drives::plugged(&["BLUE"], &[], &[]);
+    let file = damaged.env.env.suite_toml();
+    let text = std::fs::read_to_string(&file).unwrap();
+    write_file(&file, format!("backup = \"damaged\"\n{text}").as_bytes());
+    let (lines, code) = doctor_merged(&damaged.env);
+    assert!(code.is_some(), "it ends: {lines:#?}");
+    assert!(!lines.iter().any(|l| l.contains("Checking")), "{lines:#?}");
+    for still in ["backup tool: ", "problem: backups: "] {
+        assert!(
+            lines.iter().any(|l| l.contains(still)),
+            "{still}: {lines:#?}"
+        );
+    }
 }

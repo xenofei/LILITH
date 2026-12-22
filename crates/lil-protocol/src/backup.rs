@@ -36,6 +36,18 @@ pub const ADD_STATE: &str = "backup/add_state";
 /// The capability the methods need (protocol 1.5).
 pub const BACKUPS_CAPABILITY: &str = "backups.v1";
 
+/// The longest, in seconds, one restic call may run when it opens a drive's backups only to
+/// check them: the `snapshots` probe of `lil doctor`'s drive checks, of `backup/reconnectable`
+/// and of `backup/reconnect`, and the `unlock` a stale lock gets between two of them
+/// (Appendix L).
+pub const PROBE_SECS: u64 = 120;
+
+/// The most restic calls one such check makes: `snapshots`, then on a stale lock `unlock` and
+/// `snapshots` once more (OPS-081). One drive's check may so run [`PROBE_CALLS`] times
+/// [`PROBE_SECS`], which `lil doctor` states before its backup checks (Appendix L "`lil
+/// doctor`'s backup checks").
+pub const PROBE_CALLS: u64 = 3;
+
 /// `backup/password` params: the destination whose repository restic is opening.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

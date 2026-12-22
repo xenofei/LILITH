@@ -36,8 +36,10 @@ use super::secret::{Recorder, SecretEnv, Started};
 pub const RUN_LIMIT: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// The longest a `snapshots` probe may run: `lil doctor`'s drive check and
-/// `backup/reconnectable`'s and `backup/reconnect`'s password checks (Appendix L).
-pub const PROBE_LIMIT: Duration = Duration::from_secs(120);
+/// `backup/reconnectable`'s and `backup/reconnect`'s password checks (Appendix L). Each run of
+/// a probe has it, the `unlock` of a stale lock and the retry included, so one probe may take
+/// [`lil_protocol::backup::PROBE_CALLS`] times it.
+pub const PROBE_LIMIT: Duration = Duration::from_secs(lil_protocol::backup::PROBE_SECS);
 
 /// The variables restic would read instead of the flags: never passed on from the core's own
 /// environment.

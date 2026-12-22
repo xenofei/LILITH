@@ -32,9 +32,10 @@
 //!    `workspace.doctor {fix: true, offers: [<offer>]}`, so the core appends the LFS baseline
 //!    block to `.gitattributes` or installs the pre-commit size guard; never with
 //!    `--non-interactive`. Its last checks open each backup drive's backups, one drive after
-//!    another, each for 2 minutes at most: when `suite.toml` lists a backup drive
-//!    ([`lists_backup_drives`], which touches no drive), [`BACKUP_CHECKS_LINE`] goes to stderr
-//!    before the call, so a wait there is explained.
+//!    another, each in at most [`PROBE_CALLS`] restic calls of [`PROBE_SECS`] (`snapshots`, and
+//!    on a stale lock `unlock` and `snapshots` once more): when `suite.toml` lists a backup drive
+//!    ([`lists_backup_drives`], which touches no drive), [`backup_checks_line`] goes to stderr
+//!    before every call, an offer's included, so a wait there is explained.
 //! 4. Claude Code (AI-114, AI-117, ARCH-104, ARCH-108): `claude.exe` on `PATH` (on a test channel
 //!    only the test kit's, in this executable's folder); the plugin `worldwright@lilith` at
 //!    1.3.1 in the default profile (the folder `CLAUDE_CONFIG_DIR` names, else Claude Code's
@@ -85,7 +86,8 @@ use lil_platform::names::{
 use lil_platform::paths::folder_key;
 use lil_platform::process::{current_exe_dir, find_on_path, run_hidden};
 use lil_platform::{Channel, ENV_CHANNEL, ENV_TEST_DOCTOR_STDIN, Env};
-use lil_protocol::Outcome;
+use lil_protocol::backup::{PROBE_CALLS, PROBE_SECS};
+use lil_protocol::{Outcome, ToolOutput};
 use serde_json::{Map, Value};
 
 use super::{EXIT_ERROR_RESULT, EXIT_OK, Exit, GlobalArgs, cannot_run, config, print_line};
@@ -467,9 +469,27 @@ const STOP_THE_CORE: &str = "a LILITH core is running and holds it open; stop it
     (lil core stop), then run lil doctor again";
 
 /// Said before `workspace.doctor` when a backup drive is listed: its backup checks open each
-/// drive's backups in turn, each for at most `restic::PROBE_LIMIT` (Appendix L "`lil doctor`'s
-/// backup checks").
-const BACKUP_CHECKS_LINE: &str = "Checking the backup drives\u{2026} (up to 2 minutes each)";
+/// drive's backups in turn, each in at most [`PROBE_CALLS`] restic calls of [`PROBE_SECS`]
+/// (Appendix L "`lil doctor`'s backup checks").
+fn backup_checks_line() -> String {
+    let minutes = PROBE_CALLS * PROBE_SECS / 60;
+    format!("Checking the backup drives\u{2026} (up to {minutes} minutes each)")
+}
+
+/// `workspace.doctor` with `args`. Every call runs the backup checks, so
+/// [`backup_checks_line`] goes before each one when a backup drive is listed (`backup_drives`).
+fn call_doctor(
+    client: &BlockingClient,
+    args: Map<String, Value>,
+    backup_drives: bool,
+) -> Result<Outcome<ToolOutput>, Exit> {
+    if backup_drives {
+        say(&backup_checks_line());
+    }
+    client
+        .call_tool("workspace.doctor", args, None)
+        .map_err(cannot_run)
+}
 
 /// Step 3: `workspace.doctor {fix: true}` in the default workspace, then the `core.autocrlf`,
 /// legacy-name, Claude Code rules and offer questions. The `claude.*` checks are left out when
@@ -500,13 +520,7 @@ fn workspace_checks(
     };
     let mut args = Map::new();
     args.insert("fix".into(), Value::Bool(true));
-    if backup_drives {
-        say(BACKUP_CHECKS_LINE);
-    }
-    let output = match client
-        .call_tool("workspace.doctor", args, None)
-        .map_err(cannot_run)?
-    {
+    let output = match call_doctor(&client, args, backup_drives)? {
         Outcome::Ok(output) => output,
         Outcome::Error { error } => return Err(cannot_run(error.message)),
         Outcome::PendingConfirmation(_) => {
@@ -562,14 +576,14 @@ fn workspace_checks(
         }
     }
     if legacy_problem && interactive {
-        legacy_names(&client, report)?;
+        legacy_names(&client, backup_drives, report)?;
     }
     if rules_missing && interactive {
-        claude_rules(&client, report)?;
+        claude_rules(&client, backup_drives, report)?;
     }
     if interactive {
         for (id, offer, problem) in &offers {
-            offered_fix(&client, report, id, offer, *problem)?;
+            offered_fix(&client, backup_drives, report, id, offer, *problem)?;
         }
     }
     Ok(())
@@ -580,6 +594,7 @@ fn workspace_checks(
 /// problem). Offers this `lil` doesn't know are not asked about.
 fn offered_fix(
     client: &BlockingClient,
+    backup_drives: bool,
     report: &mut Report,
     id: &str,
     offer: &str,
@@ -609,10 +624,7 @@ fn offered_fix(
     let mut args = Map::new();
     args.insert("fix".into(), Value::Bool(true));
     args.insert("offers".into(), Value::Array(vec![Value::from(offer)]));
-    let output = match client
-        .call_tool("workspace.doctor", args, None)
-        .map_err(cannot_run)?
-    {
+    let output = match call_doctor(client, args, backup_drives)? {
         Outcome::Ok(output) => output,
         Outcome::Error { error } => {
             report.problem(&format!(
@@ -642,7 +654,11 @@ fn offered_fix(
 
 /// The legacy-name question (owner question 1): only a `y` lists the offer, and the core then
 /// renames through its store. The lines of the offer's legacy checks replace the problem.
-fn legacy_names(client: &BlockingClient, report: &mut Report) -> Result<(), Exit> {
+fn legacy_names(
+    client: &BlockingClient,
+    backup_drives: bool,
+    report: &mut Report,
+) -> Result<(), Exit> {
     say(&format!(
         "This workspace still uses names from before LILITH's rename. Nothing has been changed. \
          The core can rename them: {LEGACY_WORKSPACE_FILE} becomes {WORKSPACE_FILE}, the \
@@ -659,10 +675,7 @@ fn legacy_names(client: &BlockingClient, report: &mut Report) -> Result<(), Exit
         "offers".into(),
         Value::Array(vec![Value::from("legacy_names")]),
     );
-    let output = match client
-        .call_tool("workspace.doctor", args, None)
-        .map_err(cannot_run)?
-    {
+    let output = match call_doctor(client, args, backup_drives)? {
         Outcome::Ok(output) => output,
         Outcome::Error { error } => {
             report.problem(&format!(
@@ -1248,7 +1261,11 @@ fn skills_inventory(report: &mut Report) {
 
 /// The Claude Code rules question (AI-114): only a `y` lists the offer, and the core then
 /// writes the missing rules into the workspace's `.claude/settings.json` through its store.
-fn claude_rules(client: &BlockingClient, report: &mut Report) -> Result<(), Exit> {
+fn claude_rules(
+    client: &BlockingClient,
+    backup_drives: bool,
+    report: &mut Report,
+) -> Result<(), Exit> {
     say(
         "The workspace's .claude/settings.json lacks Claude Code permission rules for the \
          suite's tools. Nothing has been changed. The core can add them: allow rules for the \
@@ -1264,10 +1281,7 @@ fn claude_rules(client: &BlockingClient, report: &mut Report) -> Result<(), Exit
         "offers".into(),
         Value::Array(vec![Value::from("claude_rules")]),
     );
-    let output = match client
-        .call_tool("workspace.doctor", args, None)
-        .map_err(cannot_run)?
-    {
+    let output = match call_doctor(client, args, backup_drives)? {
         Outcome::Ok(output) => output,
         Outcome::Error { error } => {
             report.problem(&format!(
