@@ -804,9 +804,14 @@ fn drive_here(drive: Option<&drive::DriveRecord>, volumes: &[Volume]) -> bool {
 
 /// `backup.destination_add`'s refusal when the drive it adds still holds folders of an earlier
 /// add undone there ([`Left::Remnants`]) that can't be removed first, or whose removal waits
-/// for its add's key ([`Backups::clear_remnants`]; Appendix L "The recovery sheet").
+/// for its add's key ([`Backups::clear_remnants`]; Appendix L "The recovery sheet"). With no
+/// record there is no card to remove it by, so its last sentence says what to do when the
+/// retry never succeeds: a drive that can't be written, or a folder, the password entry or a
+/// database something else holds.
 const REMNANTS: &str = "LILITH is still finishing undoing an earlier add of a backup drive. It \
-                        tries again every minute, so try again in a minute or two.";
+                        tries again every minute, so try again in a minute or two. If you \
+                        keep seeing this, make sure the drive isn't write-protected, then \
+                        restart this PC.";
 
 /// `backup.destination_add`'s refusal of a retry with the key of an undone add whose key is
 /// held and whose label no record gives (Appendix L "The recovery sheet").
@@ -4643,9 +4648,9 @@ impl Backups {
 
     /// Removes the folders the add `id` made on the drive of the volume `volume_guid`
     /// ([`adding::undo`]): its temporary folder, its repository folder `repo_id` once it got
-    /// that far, and `LILITH-Backups` when the add made it (`!existed`) and it is empty,
-    /// never another repository. The drive is looked up again by its GUID among the volumes connected now
-    /// ([`volume_here`]), never by the mount path the add saw, which another drive may have
+    /// that far, and `LILITH-Backups` when the add made it (`!existed`) and it is empty, never
+    /// another repository. The drive is looked up again by its GUID among the volumes connected
+    /// now ([`volume_here`]), never by the mount path the add saw, which another drive may have
     /// taken since: with its drive away nothing is removed on any drive.
     async fn undo(
         &self,

@@ -5192,7 +5192,9 @@ const NOTHING_ADDED: &str = "Nothing was added. Add the backup drive again.";
 
 /// An add of a drive whose earlier, undone add left folders that can't be removed first.
 const REMNANTS: &str = "LILITH is still finishing undoing an earlier add of a backup drive. It \
-                        tries again every minute, so try again in a minute or two.";
+                        tries again every minute, so try again in a minute or two. If you \
+                        keep seeing this, make sure the drive isn't write-protected, then \
+                        restart this PC.";
 
 /// An add left unseen whose repository lists a backup at the next start: it is kept, listed
 /// again, with its entry and folder, and its mark cleared.

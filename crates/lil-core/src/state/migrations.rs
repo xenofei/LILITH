@@ -378,9 +378,10 @@ const BACKUP_DESTINATIONS: &str = "CREATE TABLE backup_destinations (
 /// password saves the destination's record, and goes once the app that asked acknowledges its
 /// recovery sheet (`backup/sheet_shown`: the committed removal of the row is what makes the add
 /// stand), or once the add is undone; a row a stopped core left is undone at the next start. It
-/// holds what that undo needs: the drive's volume GUID, the repository folder's id, whether `LILITH-Backups` was there before (`existed`), and the
-/// add's idempotency key (`scope`, `key`, in the suite's database when `workspace` is `none`,
-/// else in that workspace's), with `key_released` 1 once that key is released.
+/// holds what that undo needs: the drive's volume GUID, the repository folder's id, whether
+/// `LILITH-Backups` was there before (`existed`), and the add's idempotency key (`scope`, `key`,
+/// in the suite's database when `workspace` is `none`, else in that workspace's), with
+/// `key_released` 1 once that key is released.
 const BACKUP_UNSEEN_SHEETS: &str = "CREATE TABLE backup_unseen_sheets (
     id TEXT PRIMARY KEY,
     volume_guid TEXT NOT NULL,
