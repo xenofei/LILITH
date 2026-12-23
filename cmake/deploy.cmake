@@ -8,14 +8,16 @@
 #      licenses\Inter-OFL.txt, the licence of the fonts the shim DLL carries;
 #   2. windeployqt with Task 0's flags plus --no-compiler-runtime (no vc_redist.x64.exe), then
 #      qtwebengine_devtools_resources.pak removed (no DevTools in the suite), and the Qt Quick
-#      Controls styles nothing can load removed: their folders and DLLs. Our QML imports Basic;
-#      Qt's dialogs, WebEngine's pop-ups and KDDockWidgets' views import plain QtQuick.Controls,
-#      which takes the platform's default, Windows on every Windows (Qt 6.12's QQuickStyleSpec),
-#      and Windows imports Fusion, which imports Basic. So Basic, Fusion, Windows, impl and
-#      Native stay; FluentWinUI3, Imagine, Material and Universal go (windeployqt's
-#      --no-quickcontrols2<style> leaves the DLLs out but not the QML folders). A removed style
-#      that isn't there, or a style folder on neither list, fails the deploy, so a Qt update
-#      can't change this silently. The dialogs' +<Style> files stay: their qmldir names them;
+#      Controls styles nothing here loads removed: their folders and DLLs. Our QML imports Basic;
+#      Qt's dialogs, WebEngine's pop-ups and one KDDockWidgets view (the app has its own in its
+#      place) import plain QtQuick.Controls, which takes the platform's default, Windows on every
+#      Windows (Qt 6.12's QQuickStyleSpec); lil-image clears every QT_* variable, so a user's
+#      setting can't pick another. Windows imports Fusion, which imports Basic. So Basic, Fusion,
+#      Windows, impl and Native stay; FluentWinUI3, Imagine, Material and Universal go
+#      (windeployqt's --no-quickcontrols2<style> leaves the DLLs out but not the QML folders).
+#      The deploy fails when a removed style isn't there or a style folder is on neither list.
+#      It can't see a changed default: check the default style again when Qt is updated. The
+#      dialogs' +<Style> files stay: their qmldir names them;
 #   3. the whole Microsoft.VC14*.CRT folder of the newest <VCINSTALLDIR>\Redist\MSVC\14.* whose
 #      version is at least 14.44, the toolset that built our binaries (tools/dev-shell.ps1):
 #      Microsoft's rule is only that the app-local runtime is never older than that toolset (M-3
