@@ -475,20 +475,24 @@ async fn bundle_holds_each_occurrence_with_env_record_diff_and_known_issue() {
 fn fake_profile_env(t: &TestEnv, leaf: &str) -> (Env, PathBuf) {
     let profile = t.root().join("Users").join("Fake").join(leaf);
     write_file(&profile.join("marker"), b"");
+    (env_with_profile(t, &profile), profile)
+}
+
+/// An `Env` on `t`'s roots whose user-profile folder is `profile`, spelled as given.
+fn env_with_profile(t: &TestEnv, profile: &Path) -> Env {
     let Channel::Test(id) = t.env.channel().clone() else {
         unreachable!("a test channel")
     };
     let roots = Roots {
         roaming: t.root().join("roaming"),
         local: t.root().join("local"),
-        user_profile: profile.clone(),
+        user_profile: profile.to_path_buf(),
     };
-    let env = Env::with_roots(
+    Env::with_roots(
         Channel::Test(id),
         roots,
         lil_platform::process_env::TEST_PIPE_SID.to_string(),
-    );
-    (env, profile)
+    )
 }
 
 /// Fills the sources a bundle from a finding reads that a test can write with `paths`, each on
@@ -3093,4 +3097,125 @@ async fn a_full_run_leaks_no_profile_path_or_project_title() {
         let at = found_in(&texts, needle);
         assert!(at.is_empty(), "{needle:?} is in {at:#?}");
     }
+}
+
+/// ARCH-121: a folder is hidden in both its names, the long one and the 8.3 short one,
+/// whichever of the two the suite is given. The environment gives the profile folder,
+/// `suite.toml` the default workspace and a `config_dir`, all by one form, and every source a
+/// bundle reads holds them by the other, with a model folder and a project named by its title.
+/// Neither form of a folder or of its last part is in any file of either bundle form or in any
+/// row of the store (the event log among them). The registry's hub file, its name kept,
+/// shows that the workspace was opened through the form given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-121, QA-084
+async fn a_folder_is_hidden_in_both_its_forms_whichever_is_given() {
+    let mut leaks = Vec::new();
+    for given_short in [true, false] {
+        let t = TestEnv::new();
+        let (_, profile) = fake_profile_env(&t, "Long Profile Name");
+        let workspace = profile.join("Long Workspace Folder");
+        write_file(
+            &workspace.join(lil_platform::names::WORKSPACE_FILE),
+            b"name: sample\n",
+        );
+        write_file(
+            &workspace.join("registry").join("models.yaml"),
+            format!(
+                "- id: hub\n  files:\n    - {{path: models/sample-alpha.safetensors, sha256: \"{}\", source: {{hub: civitai, version_id: 7}}}}\n",
+                "a".repeat(64),
+            )
+            .as_bytes(),
+        );
+        let folders = [
+            profile.clone(),
+            workspace.clone(),
+            workspace.join("Long Model Folder"),
+            workspace.join("projects").join(PROJECT_TITLE),
+            profile.join("Long Config Folder"),
+        ];
+        let forms: Vec<(PathBuf, PathBuf)> = folders
+            .iter()
+            .map(|folder| {
+                write_file(&folder.join("marker"), b"");
+                // Both asked of Windows: the temp folder may itself be given in short form.
+                (
+                    lil_platform::fs::long_name(folder).unwrap(),
+                    lil_platform::fs::short_name(folder).unwrap(),
+                )
+            })
+            .collect();
+        if forms.iter().any(|(l, s)| l.file_name() == s.file_name()) {
+            println!("8.3 names are off on this volume: the two forms can't be told apart");
+            return;
+        }
+        let pick = |i: usize, short: bool| {
+            let (long, by_short) = &forms[i];
+            let form = if short { by_short } else { long };
+            form.display().to_string()
+        };
+        let env = env_with_profile(&t, Path::new(&pick(0, given_short)));
+        let clock = FakeClock::new();
+        let (d, bus) = diagnostics_on(&env, &clock);
+        let ctx = common::ctx(&t, CallerKind::Cli, &bus);
+        let texts: Vec<String> = (0..forms.len()).map(|i| pick(i, !given_short)).collect();
+        let id = plant(&env, &t, &d, &clock, &texts);
+        t.suite_toml_set(&format!(
+            "default_workspace = {}\n[[claude_code.profiles]]\nid = \"p1\"\nlabel = \"Sample Label\"\nconfig_dir = {}\n",
+            toml_string(&pick(1, given_short)),
+            toml_string(&pick(4, given_short)),
+        ));
+        d.record_error(
+            "x.model",
+            None,
+            "Requested to load sample-alpha.safetensors",
+            1,
+        );
+        d.record_error("x.account", None, "saved by Long Profile Name", 1);
+        // Under a key the store keeps as redacted, with no path rule after it: only the two
+        // folders the redaction compares with are hidden there.
+        bus.publish(
+            "test:forms",
+            json!({"kind": "note", "at": [texts[0], texts[4]]}),
+        );
+
+        let preview = d
+            .bundle_preview(&ctx, None, Some(&id), Form::Full)
+            .await
+            .unwrap();
+        for form in [Form::Shareable, Form::Full] {
+            d.bundle_save("t_forms", &preview.preview, Some(form), None)
+                .await
+                .unwrap();
+        }
+        let whole = d.bundle(&ctx, None, None).await.unwrap();
+        d.store().flush();
+        assert!(
+            by_name(Path::new(&whole.path))["errors.json"].contains("sample-alpha.safetensors"),
+            "the workspace was opened through the form given (short: {given_short})"
+        );
+        let mut found: Vec<(String, String)> = every_file_text(&env.diagnostics_dir())
+            .into_iter()
+            .map(|(path, text)| (path.display().to_string(), text))
+            .collect();
+        found.extend(
+            every_row_text(&env.local_dir().join(STORE_FILE))
+                .into_iter()
+                .map(|(table, text)| (format!("store table {table}"), text)),
+        );
+        assert!(
+            !found_in(&found, "test:forms").is_empty(),
+            "the event is kept"
+        );
+        for (long, short) in &forms {
+            for form in [long, short] {
+                let leaf = form.file_name().unwrap().to_string_lossy().into_owned();
+                for needle in [form.display().to_string(), leaf] {
+                    let at = found_in(&found, &needle);
+                    if !at.is_empty() {
+                        leaks.push(format!("given short: {given_short}: {needle} in {at:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "{}", leaks.join("\n"));
 }

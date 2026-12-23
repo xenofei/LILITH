@@ -13,10 +13,13 @@
 //!    `&#NN;` and `&#xHH;` forms of those characters and of non-ASCII ones (a backslash stays
 //!    escaped as `\\`), so an encoded path, name or address is seen.
 //! 1. **Names**: every Claude Code profile label and profile folder (`config_dir`) of
-//!    `suite.toml`, and any other name given, as written or JSON-escaped: `<redacted>`.
+//!    `suite.toml`, and any other name given, as written or JSON-escaped: `<redacted>`. A
+//!    folder on a local drive goes in its long form and its 8.3 short form, whichever is
+//!    given; Windows isn't asked about one on a network or missing drive, matched as given.
 //! 2. **The user-profile folder**: `%USERPROFILE%`, in its long form and its 8.3 short form,
-//!    in any letter case, with any run of `\` or `/` as a separator (so escaped once or twice),
-//!    with or without a `\\?\` prefix (owner decision 2026-10-22).
+//!    whichever of them the environment gives, in any letter case, with any run of `\` or `/`
+//!    as a separator (so escaped once or twice), with or without a `\\?\` prefix (owner
+//!    decision 2026-10-22).
 //! 3. **SIDs** (`S-1-<n>-<n>…`, any case), whatever follows them: `<sid>`.
 //! 4. **`<scheme>:open/<payload>`** under a suite scheme (also `lil://open/`, and with `/`
 //!    escaped), whether the payload decodes or not: `open/<redacted>`.
@@ -40,7 +43,8 @@
 //! 7. **Credential Manager targets**: [`names::APP_NAME`] or [`names::LEGACY_APP_NAME`], an
 //!    optional `-<channel>`, then `/<name>`, in any letter case; a quoted target to its quote.
 //! 8. **E-mail addresses** (`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`).
-//! 9. **The account name** (the profile folder's last part, 4 characters or more): `<user>`.
+//! 9. **The account name** (the last part of the profile folder's long form, and of the form
+//!    the environment gives, 4 characters or more): `<user>`.
 //! 10. **The computer name** (its NetBIOS and DNS names, and their machine-id spellings):
 //!     `<machine>`.
 //! 11. **Values under scrub-word keys** ([`SCRUB_WORDS`], upper-cased). A key is a run of
@@ -82,9 +86,11 @@
 //! rule took into its own (a profile folder inside a scrub-word value) keeps its kind and spans
 //! what took it, so there is one [`Removed`] per replacement the plain pass counts.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use lil_platform::fs::drive_kind;
 use lil_platform::path_text::{Profile, ProfileForm, separator_at};
+use lil_platform::paths::{is_drive_absolute, may_hand_on};
 use lil_platform::{Env, names};
 
 /// How many decode-and-redact passes [`Redactor::text`] makes at most.
@@ -235,28 +241,54 @@ impl Redactor {
         self.compile().toml(doc)
     }
 
-    /// The forms to look for, worked out once (the 8.3 short name is asked of Windows here).
+    /// The forms to look for, worked out once (a folder's long name and its 8.3 short name are
+    /// asked of Windows here).
     pub(crate) fn compile(&self) -> Compiled {
-        self.compile_with(|long| {
-            lil_platform::fs::short_name(Path::new(long))
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned())
-        })
+        let text = |p: std::io::Result<PathBuf>| p.ok().map(|p| p.to_string_lossy().into_owned());
+        self.compile_with(
+            |dir| text(lil_platform::fs::long_name(Path::new(dir))),
+            |dir| text(lil_platform::fs::short_name(Path::new(dir))),
+        )
     }
 
-    /// [`Redactor::compile`] with the 8.3 short name of the profile folder from `short`.
-    pub(crate) fn compile_with(&self, short: impl Fn(&str) -> Option<String>) -> Compiled {
-        // The long and 8.3 forms, the more specific first; the account name from the long one.
-        let profile = Profile::with_short(self.profile_dir.as_deref(), short);
-        let user = self
+    /// [`Redactor::compile`] with a folder's long name from `long` and its 8.3 short name from
+    /// `short`. They are asked about the profile folder, and about a folder of
+    /// [`Redactor::names`] only when it is on a local drive
+    /// ([`lil_platform::paths::may_hand_on`]): this runs for every error kept, and must not
+    /// wait for a network drive.
+    pub(crate) fn compile_with(
+        &self,
+        long: impl Fn(&str) -> Option<String>,
+        short: impl Fn(&str) -> Option<String>,
+    ) -> Compiled {
+        // The long and 8.3 forms, the more specific first.
+        let given = self
             .profile_dir
             .as_deref()
-            .map(|long| long.trim_start_matches(r"\\?\"))
-            .and_then(ProfileForm::parse)
-            .and_then(|f| f.parts.last().cloned())
-            .filter(|p| p.chars().count() >= 4);
+            .map(|dir| dir.trim_start_matches(r"\\?\"))
+            .filter(|dir| !dir.trim().is_empty());
+        let long_dir = given.and_then(&long);
+        let profile = Profile::with_forms(given, |_| long_dir.clone(), &short);
+        // The account name from the long one; from the one given too, so a short one stays
+        // hidden.
+        let mut users: Vec<String> = Vec::new();
+        for dir in long_dir.as_deref().into_iter().chain(given) {
+            if let Some(user) = ProfileForm::parse(dir).and_then(|f| f.parts.last().cloned())
+                && user.chars().count() >= 4
+                && !users.iter().any(|u| same_text(u, &user))
+            {
+                users.push(user);
+            }
+        }
         let mut words: Vec<String> = Vec::new();
-        let names = self.names.iter().map(|n| path_literal(n));
+        let names = self.names.iter().flat_map(|n| {
+            let name = path_literal(n);
+            let local = is_drive_absolute(&name) && may_hand_on(&name, drive_kind, Vec::new);
+            let asked = local.then(|| [long(&name), short(&name)]);
+            let asked = asked.into_iter().flatten().flatten();
+            let forms: Vec<String> = asked.map(|form| path_literal(&form)).collect();
+            std::iter::once(name).chain(forms)
+        });
         for name in self.labels.iter().cloned().chain(names) {
             if name.trim().is_empty() {
                 continue;
@@ -291,7 +323,7 @@ impl Redactor {
         Compiled {
             profile,
             words,
-            user,
+            users,
             machines,
         }
     }
@@ -347,8 +379,8 @@ pub(crate) struct Compiled {
     profile: Profile,
     /// The labels and other names, as written and JSON-escaped, longest first.
     words: Vec<String>,
-    /// The account name (the profile folder's last part).
-    user: Option<String>,
+    /// The account name (the last part of the profile folder's long form, and of the form given).
+    users: Vec<String>,
     machines: Vec<String>,
 }
 
@@ -526,7 +558,7 @@ impl Compiled {
         let s = known_tokens(&s, cx);
         let s = targets(&s, cx);
         let mut s = emails(&s, cx);
-        if let Some(user) = &self.user {
+        for user in &self.users {
             s = replace_literal(&s, user, USER, kind::USER, cx);
         }
         for form in &self.machines {
@@ -2500,7 +2532,7 @@ mod tests {
             profile_dir: Some(r"C:\Users\Fake\Long Profile Name".into()),
             ..Redactor::default()
         };
-        let compiled = r.compile_with(|_| Some(r"C:\Users\Fake\LONGPR~1".to_string()));
+        let compiled = r.compile_with(|_| None, |_| Some(r"C:\Users\Fake\LONGPR~1".to_string()));
         for text in [r"C:\Users\Fake\LONGPR~1\x", r"c:/users/fake/longpr~1/x"] {
             let (out, n) = compiled.text(text);
             assert_eq!(n, 1, "{text} -> {out}");
@@ -2511,6 +2543,79 @@ mod tests {
             compiled.text(r"C:\Users\Fake\LONGPR~12"),
             ("%USERPROFILE%2".to_string(), 1)
         );
+    }
+
+    /// The profile folder is hidden in both its forms, whichever one the environment gives,
+    /// and the account name is the long form's last part. Without an answer from Windows the
+    /// form given is matched as it is.
+    #[test] // spec: ARCH-121
+    fn the_profile_is_hidden_in_both_forms_whichever_is_given() {
+        const LONG: &str = r"C:\Users\Fake\Long Profile Name";
+        const SHORT: &str = r"C:\Users\Fake\LONGPR~1";
+        for given in [LONG, SHORT, r"\\?\C:\Users\Fake\LONGPR~1"] {
+            let r = Redactor {
+                profile_dir: Some(given.into()),
+                ..Redactor::default()
+            };
+            let compiled = r.compile_with(|_| Some(LONG.into()), |_| Some(SHORT.into()));
+            for text in [LONG, SHORT] {
+                assert_eq!(
+                    compiled.text(&format!(r"in {text}\x")),
+                    (r"in %USERPROFILE%\x".to_string(), 1),
+                    "{given} given, {text} in the text"
+                );
+            }
+            assert_eq!(
+                compiled.text("saved by Long Profile Name").0,
+                "saved by <user>",
+                "{given} given"
+            );
+            let unanswered = r.compile_with(|_| None, |_| None);
+            assert_eq!(
+                unanswered.text(&format!(r"{given}\x")).0,
+                r"%USERPROFILE%\x"
+            );
+        }
+        // The short form's last part goes too when it is what the environment gives.
+        let r = Redactor {
+            profile_dir: Some(SHORT.into()),
+            ..Redactor::default()
+        };
+        let compiled = r.compile_with(|_| Some(LONG.into()), |_| Some(SHORT.into()));
+        assert_eq!(compiled.text("saved by LONGPR~1").0, "saved by <user>");
+    }
+
+    /// A `config_dir` on a local drive is hidden in both its forms, whichever one `suite.toml`
+    /// gives; Windows is never asked about one on a network share, matched as given.
+    #[test] // spec: ARCH-121
+    fn a_config_dir_is_hidden_in_both_forms_whichever_is_given() {
+        const LONG: &str = r"C:\Fake\Long Config Folder";
+        const SHORT: &str = r"C:\Fake\LONGCO~1";
+        const SHARE: &str = r"\\fake-server\share\Long Config Folder";
+        for given in [LONG, SHORT] {
+            let r = Redactor {
+                names: vec![given.into(), SHARE.into()],
+                ..Redactor::default()
+            };
+            let local = |dir: &str| assert!(!dir.contains("fake-server"), "asked about {dir}");
+            let compiled = r.compile_with(
+                |dir| {
+                    local(dir);
+                    Some(LONG.into())
+                },
+                |dir| {
+                    local(dir);
+                    Some(SHORT.into())
+                },
+            );
+            for text in [LONG, SHORT, SHARE] {
+                assert_eq!(
+                    compiled.text(&format!(r"in {text}\x")),
+                    (r"in <redacted>\x".to_string(), 1),
+                    "{given} given, {text} in the text"
+                );
+            }
+        }
     }
 
     #[test] // spec: ARCH-121
@@ -3670,7 +3775,13 @@ mod tests {
             machine_names: vec!["sample-pc.example.test".into()],
             names: vec![r"D:\claude\sample-dir".into()],
         }
-        .compile_with(|_| Some(r"C:\Users\Fake\SAMPLE~1".into()));
+        .compile_with(
+            |_| None,
+            |dir| {
+                dir.ends_with("Sample Name")
+                    .then(|| r"C:\Users\Fake\SAMPLE~1".into())
+            },
+        );
         let ghp = format!("ghp_{}", "A1".repeat(18));
         let mut corpus: Vec<String> = vec![
             "Sample Label wrote to C:\\Users\\Fake\\Sample Name\\x.txt as Sample Name".into(),
@@ -3760,7 +3871,7 @@ mod tests {
             machine_names: Vec::new(),
             names: Vec::new(),
         }
-        .compile_with(|_| None);
+        .compile_with(|_| None, |_| None);
         let s = "é C:\\Users\\Fake\\Sample Name\\a.txt — someone@example.test on SAMPLE-PC";
         let (text, marks) = r.marked(s, Vec::new());
         assert_eq!(text, "é %USERPROFILE%\\a.txt — <redacted> on <machine>");
@@ -3847,7 +3958,7 @@ mod shared_vectors {
             machine_names: names[1..].to_vec(),
             names: list("names"),
         };
-        let compiled = redactor.compile_with(|_| None);
+        let compiled = redactor.compile_with(|_| None, |_| None);
         let cases = v["cases"].as_array().unwrap();
         assert!(cases.len() >= 20, "{}", cases.len());
         for case in cases {
