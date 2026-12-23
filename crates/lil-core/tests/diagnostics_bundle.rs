@@ -3171,10 +3171,16 @@ async fn a_folder_is_hidden_in_both_its_forms_whichever_is_given() {
         );
         d.record_error("x.account", None, "saved by Long Profile Name", 1);
         // Under a key the store keeps as redacted, with no path rule after it: only the two
-        // folders the redaction compares with are hidden there.
+        // folders the redaction compares with are hidden there, the second one also after the
+        // profile folder's other form.
+        let mixed = |profile_short: bool| {
+            let (long, short) = &forms[4];
+            let folder = if profile_short { long } else { short };
+            Path::new(&pick(0, profile_short)).join(folder.file_name().unwrap())
+        };
         bus.publish(
             "test:forms",
-            json!({"kind": "note", "at": [texts[0], texts[4]]}),
+            json!({"kind": "note", "at": [texts[0], texts[4], mixed(true), mixed(false)]}),
         );
 
         let preview = d

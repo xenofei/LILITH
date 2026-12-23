@@ -85,7 +85,7 @@ impl Fixture {
             ("FAKE_CLAUDE_DIR".into(), self.fake.clone().into()),
             ("FAKE_CLAUDE_MODE".into(), mode.into()),
         ];
-        let scrubber = Scrubber::new(&Terms::default(), None);
+        let scrubber = Scrubber::new(&Terms::default());
         let setup = Setup {
             claude: Path::new(FAKE),
             checkout: &self.checkout,

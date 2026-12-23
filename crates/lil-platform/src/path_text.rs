@@ -29,7 +29,9 @@
 //!   (`"/home/x/Sample "SN" Name"`: the words after it) and starts one with no root after it
 //!   (`Sample "SN" Name\x.png`: the words before it).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+use crate::paths::{is_drive_absolute, may_hand_on};
 
 /// What the user-profile folder becomes.
 pub const PROFILE: &str = "%USERPROFILE%";
@@ -114,17 +116,7 @@ impl Profile {
     /// The profile folder `dir`, given in either form (none: nothing is matched), with its long
     /// and its 8.3 short name asked of Windows.
     pub fn of(dir: Option<&str>) -> Profile {
-        let text = |p: std::io::Result<PathBuf>| p.ok().map(|p| p.to_string_lossy().into_owned());
-        Profile::with_forms(
-            dir,
-            |dir| text(crate::fs::long_name(Path::new(dir))),
-            |dir| text(crate::fs::short_name(Path::new(dir))),
-        )
-    }
-
-    /// [`Profile::with_forms`] for a `dir` given in its long form.
-    pub fn with_short(dir: Option<&str>, short: impl Fn(&str) -> Option<String>) -> Profile {
-        Profile::with_forms(dir, |_| None, short)
+        Profile::with_forms(dir, long_name, short_name)
     }
 
     /// [`Profile::of`] with the long name of `dir` from `long` and its 8.3 short name from
@@ -184,6 +176,106 @@ impl Profile {
         }
         out
     }
+}
+
+/// The long name of the folder `dir`, asked of Windows; `None` when it can't answer.
+pub fn long_name(dir: &str) -> Option<String> {
+    let long = crate::fs::long_name(Path::new(dir)).ok()?;
+    Some(long.to_string_lossy().into_owned())
+}
+
+/// The 8.3 short name of the folder `dir`, asked of Windows; `None` when it can't answer.
+pub fn short_name(dir: &str) -> Option<String> {
+    let short = crate::fs::short_name(Path::new(dir)).ok()?;
+    Some(short.to_string_lossy().into_owned())
+}
+
+/// The folders of one PC a redaction hides by comparison, in every spelling it looks for: what
+/// the core's redaction and the notes' scrub both work out before they read a text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KnownFolders {
+    /// The user-profile folder.
+    pub profile: Profile,
+    /// The account name, 4 characters or more: the last part of the profile folder's long form,
+    /// and of the form given, so a short one stays hidden.
+    pub users: Vec<String>,
+    /// The other names, a name maybe more than once: each as given, without a `\\?\` prefix
+    /// (`\\?\UNC\` becoming the `\\` it stands for) and without separators at its end; one on a
+    /// local drive in its long and its 8.3 short form too; and one under the profile folder
+    /// after each form of that folder.
+    pub names: Vec<String>,
+}
+
+impl KnownFolders {
+    /// The profile folder `profile_dir` and the folders (or any other names) `names`, each
+    /// given in either form, with a folder's long name from `long` ([`long_name`]) and its 8.3
+    /// short name from `short` ([`short_name`]). They are asked about one of `names` only when
+    /// it is on a local drive ([`may_hand_on`]): the core works this out for every error it
+    /// keeps, and must not wait for a network drive.
+    pub fn with_forms(
+        profile_dir: Option<&str>,
+        names: &[String],
+        long: impl Fn(&str) -> Option<String>,
+        short: impl Fn(&str) -> Option<String>,
+    ) -> KnownFolders {
+        let given = profile_dir
+            .map(|dir| dir.trim_start_matches(r"\\?\"))
+            .filter(|dir| !dir.trim().is_empty());
+        let (long_dir, short_dir) = (given.and_then(&long), given.and_then(&short));
+        let profile = Profile::with_forms(given, |_| long_dir.clone(), |_| short_dir.clone());
+        let mut users: Vec<String> = Vec::new();
+        for dir in long_dir.as_deref().into_iter().chain(given) {
+            if let Some(user) = ProfileForm::parse(dir).and_then(|f| f.parts.last().cloned())
+                && user.chars().count() >= 4
+                && !users.contains(&user)
+            {
+                users.push(user);
+            }
+        }
+        let dirs = [given, long_dir.as_deref(), short_dir.as_deref()];
+        let names = names.iter().flat_map(|name| {
+            let name = name_literal(name);
+            let local =
+                is_drive_absolute(&name) && may_hand_on(&name, crate::fs::drive_kind, Vec::new);
+            let asked = local.then(|| [long(&name), short(&name)]);
+            let mut forms = vec![name];
+            forms.extend(
+                asked
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|f| name_literal(&f)),
+            );
+            // Under the profile folder: what follows that folder, in each form.
+            let rests: Vec<String> = forms
+                .iter()
+                .filter_map(|form| form.get(profile.match_at(form, 0)?..))
+                .filter(|rest| rest.starts_with(['\\', '/']))
+                .map(str::to_string)
+                .collect();
+            for dir in dirs.iter().flatten() {
+                let dir = dir.trim_end_matches(['\\', '/']);
+                forms.extend(rests.iter().map(|rest| format!("{dir}{rest}")));
+            }
+            forms
+        });
+        let names = names.collect();
+        KnownFolders {
+            profile,
+            users,
+            names,
+        }
+    }
+}
+
+/// `name` as it is matched ([`KnownFolders::names`]).
+fn name_literal(name: &str) -> String {
+    const UNC: &str = r"\\?\UNC\";
+    let name = match name.get(..UNC.len()) {
+        Some(head) if head.eq_ignore_ascii_case(UNC) => format!(r"\\{}", &name[UNC.len()..]),
+        _ => name.strip_prefix(r"\\?\").unwrap_or(name).to_string(),
+    };
+    name.trim_end_matches(['\\', '/']).to_string()
 }
 
 /// Whether a folder or file name can't go on at byte `j` of `s`: the end, a separator, or a
@@ -1060,7 +1152,7 @@ mod tests {
     const SHORT: &str = r"C:\Users\Fake\FAKEUS~1";
 
     fn profile() -> Profile {
-        Profile::with_short(Some(LONG), |_| Some(SHORT.to_string()))
+        Profile::with_forms(Some(LONG), |_| None, |_| Some(SHORT.to_string()))
     }
 
     #[test] // spec: ARCH-121
