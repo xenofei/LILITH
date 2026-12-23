@@ -3130,7 +3130,9 @@ async fn a_folder_is_hidden_in_both_its_forms_whichever_is_given() {
             workspace.clone(),
             workspace.join("Long Model Folder"),
             workspace.join("projects").join(PROJECT_TITLE),
-            profile.join("Long Config Folder"),
+            profile
+                .join("Long Middle Folder")
+                .join("Long Config Folder"),
         ];
         let forms: Vec<(PathBuf, PathBuf)> = folders
             .iter()
@@ -3170,13 +3172,26 @@ async fn a_folder_is_hidden_in_both_its_forms_whichever_is_given() {
             1,
         );
         d.record_error("x.account", None, "saved by Long Profile Name", 1);
+        let short_name = forms[0].1.file_name().unwrap().display();
+        d.record_error(
+            "x.account_short",
+            None,
+            &format!("saved by {short_name}"),
+            1,
+        );
         // Under a key the store keeps as redacted, with no path rule after it: only the two
-        // folders the redaction compares with are hidden there, the second one also after the
-        // profile folder's other form.
-        let mixed = |profile_short: bool| {
+        // folders the redaction compares with are hidden there, the second one also with some
+        // parts of its path in the long form and some in the short one.
+        let mixed = |ends_short: bool| {
             let (long, short) = &forms[4];
-            let folder = if profile_short { long } else { short };
-            Path::new(&pick(0, profile_short)).join(folder.file_name().unwrap())
+            let (ends, middle) = if ends_short {
+                (short, long)
+            } else {
+                (long, short)
+            };
+            Path::new(&pick(0, ends_short))
+                .join(middle.parent().unwrap().file_name().unwrap())
+                .join(ends.file_name().unwrap())
         };
         bus.publish(
             "test:forms",

@@ -435,9 +435,10 @@ impl Diagnostics {
         message: &str,
         at_ms: i64,
     ) {
-        // The redaction reads suite.toml and asks Windows for the names of a few local folders,
-        // for every error kept (a tool call's or a job's), as the caps read suite.toml at each
-        // use: brief, and only on an error path.
+        // The redaction reads suite.toml and asks Windows for the long and short names of the
+        // profile folder (its drive isn't checked) and of each config_dir on a local drive, for
+        // every error kept (a tool call's or a job's), as the caps read suite.toml at each use:
+        // brief, and only on an error path.
         let suite_toml = self.env.read_suite_toml().ok();
         let (message, _) =
             crate::redact::redactor_for(&self.env, suite_toml.as_deref()).text(message);
@@ -579,8 +580,9 @@ impl Diagnostics {
         let (env_record, run) =
             self.occurred_in(current.as_deref(), || finding_id(code.code, place));
         let span = current.as_ref().map(|s| s.id().to_string());
-        // The redaction reads suite.toml and asks Windows for a short name: done before the
-        // findings' lock is taken, and only when this report opens a row. Should another
+        // The redaction reads suite.toml and asks Windows for the long and short names of the
+        // profile folder (its drive isn't checked) and of each config_dir on a local drive: done
+        // before the findings' lock is taken, and only when this report opens a row. Should another
         // report change the finding in between so that this one opens a row after all, it is
         // done under the lock instead.
         let opens = lock(&self.findings).opens_row(code.code, place, now);

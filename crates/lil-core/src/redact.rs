@@ -14,9 +14,9 @@
 //!    escaped as `\\`), so an encoded path, name or address is seen.
 //! 1. **Names**: every Claude Code profile label and profile folder (`config_dir`) of
 //!    `suite.toml`, and any other name given, as written or JSON-escaped: `<redacted>`. A
-//!    folder on a local drive goes in its long form and its 8.3 short form, whichever is
-//!    given, and one under the user-profile folder after either form of that one too; Windows
-//!    isn't asked about one on a network or missing drive, matched as given.
+//!    folder on a local drive goes with each part of its path in its long form or its 8.3 short
+//!    form, whichever is given; Windows isn't asked about one on a network or missing drive,
+//!    matched as given (under the user-profile folder, after either form of that one).
 //! 2. **The user-profile folder**: `%USERPROFILE%`, in its long form and its 8.3 short form,
 //!    whichever of them the environment gives, in any letter case, with any run of `\` or `/`
 //!    as a separator (so escaped once or twice), with or without a `\\?\` prefix (owner
@@ -44,8 +44,8 @@
 //! 7. **Credential Manager targets**: [`names::APP_NAME`] or [`names::LEGACY_APP_NAME`], an
 //!    optional `-<channel>`, then `/<name>`, in any letter case; a quoted target to its quote.
 //! 8. **E-mail addresses** (`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`).
-//! 9. **The account name** (the last part of the profile folder's long form, and of the form
-//!    the environment gives, 4 characters or more): `<user>`.
+//! 9. **The account name** (the profile folder's last part, in its long form and its 8.3 short
+//!    form, whichever the environment gives, 4 characters or more): `<user>`.
 //! 10. **The computer name** (its NetBIOS and DNS names, and their machine-id spellings):
 //!     `<machine>`.
 //! 11. **Values under scrub-word keys** ([`SCRUB_WORDS`], upper-cased). A key is a run of
@@ -87,7 +87,10 @@
 //! rule took into its own (a profile folder inside a scrub-word value) keeps its kind and spans
 //! what took it, so there is one [`Removed`] per replacement the plain pass counts.
 
-use lil_platform::path_text::{KnownFolders, Profile, long_name, separator_at, short_name};
+use lil_platform::fs::drive_kind;
+use lil_platform::path_text::{
+    KnownFolders, Profile, ProfileForm, folder_at, long_name, separator_at, short_name,
+};
 use lil_platform::{Env, names};
 
 /// How many decode-and-redact passes [`Redactor::text`] makes at most.
@@ -255,7 +258,14 @@ impl Redactor {
             profile,
             users,
             names,
-        } = KnownFolders::with_forms(self.profile_dir.as_deref(), &self.names, long, short);
+            folders,
+        } = KnownFolders::with_forms(
+            self.profile_dir.as_deref(),
+            &self.names,
+            long,
+            short,
+            drive_kind,
+        );
         let mut words: Vec<String> = Vec::new();
         for name in self.labels.iter().cloned().chain(names) {
             if name.trim().is_empty() {
@@ -290,6 +300,7 @@ impl Redactor {
         machines.sort_by_key(|m| std::cmp::Reverse(m.len()));
         Compiled {
             profile,
+            folders,
             words,
             users,
             machines,
@@ -334,9 +345,11 @@ fn same_text(a: &str, b: &str) -> bool {
 #[derive(Debug, Clone)]
 pub(crate) struct Compiled {
     profile: Profile,
+    /// The names that are a full path, in every spelling.
+    folders: Vec<ProfileForm>,
     /// The labels and other names, as written and JSON-escaped, longest first.
     words: Vec<String>,
-    /// The account name (the last part of the profile folder's long form, and of the form given).
+    /// The account name (the profile folder's last part), in every form.
     users: Vec<String>,
     machines: Vec<String>,
 }
@@ -504,7 +517,9 @@ impl Compiled {
 
     /// One decode-and-redact pass over `s` (module docs).
     fn pass(&self, s: &str, cx: &mut Cx) -> String {
-        let mut s = decode_escapes(s, cx);
+        let s = decode_escapes(s, cx);
+        let folder_at = |s: &str, i: usize| folder_at(&self.folders, s, i);
+        let mut s = replace_folders(&s, folder_at, REDACTED, kind::NAME, cx);
         for word in &self.words {
             s = replace_literal(&s, word, REDACTED, kind::NAME, cx);
         }
@@ -603,19 +618,13 @@ impl Compiled {
         if self.profile.is_empty() {
             return s.to_string();
         }
-        let b = s.as_bytes();
-        let mut out = Out::new(s);
-        let mut i = 0;
-        while i < b.len() {
-            if let Some(end) = self.profile.match_at(s, i) {
-                out.redact(i, end, PROFILE, kind::PROFILE);
-                cx.n += 1;
-                i = end;
-                continue;
-            }
-            i += 1;
-        }
-        out.finish(cx)
+        replace_folders(
+            s,
+            |s, i| self.profile.match_at(s, i),
+            PROFILE,
+            kind::PROFILE,
+            cx,
+        )
     }
 }
 
@@ -1090,6 +1099,28 @@ fn match_literal(s: &str, j: usize, literal: &str) -> Option<usize> {
         j += got.len_utf8();
     }
     Some(j)
+}
+
+/// Every folder that `folder_at` finds the end of, from the byte it starts at, replaced by `with`.
+fn replace_folders(
+    s: &str,
+    folder_at: impl Fn(&str, usize) -> Option<usize>,
+    with: &str,
+    kind: &'static str,
+    cx: &mut Cx,
+) -> String {
+    let mut out = Out::new(s);
+    let mut i = 0;
+    while i < s.len() {
+        if let Some(end) = folder_at(s, i) {
+            out.redact(i, end, with, kind);
+            cx.n += 1;
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    out.finish(cx)
 }
 
 /// Every known literal `literal` ([`match_literal`]) replaced by `with`, never inside a
@@ -2400,7 +2431,6 @@ pub(crate) fn profile_values(doc: &str, key: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use base64::Engine as _;
-    use lil_platform::path_text::ProfileForm;
 
     use super::*;
 
@@ -2456,7 +2486,7 @@ mod tests {
             ProfileForm::parse(r"C:\Users\Fake"),
             Some(ProfileForm {
                 drive: Some(b'c'),
-                parts: vec!["Users".into(), "Fake".into()]
+                parts: vec![vec!["Users".into()], vec!["Fake".into()]]
             })
         );
         assert_eq!(ProfileForm::parse(r"C:\"), None);
@@ -2523,24 +2553,23 @@ mod tests {
                     "{given} given, {text} in the text"
                 );
             }
-            assert_eq!(
-                compiled.text("saved by Long Profile Name").0,
-                "saved by <user>",
-                "{given} given"
-            );
+            for (text, want) in [
+                ("saved by Long Profile Name", "saved by <user>"),
+                ("saved by LONGPR~1", "saved by <user>"),
+                (r"D:\backup\LONGPR~1\notes", r"D:\backup\<user>\notes"),
+                (
+                    "an ordinary long profile, LONGPR",
+                    "an ordinary long profile, LONGPR",
+                ),
+            ] {
+                assert_eq!(compiled.text(text).0, want, "{given} given");
+            }
             let unanswered = r.compile_with(|_| None, |_| None);
             assert_eq!(
                 unanswered.text(&format!(r"{given}\x")).0,
                 r"%USERPROFILE%\x"
             );
         }
-        // The short form's last part goes too when it is what the environment gives.
-        let r = Redactor {
-            profile_dir: Some(SHORT.into()),
-            ..Redactor::default()
-        };
-        let compiled = r.compile_with(|_| Some(LONG.into()), |_| Some(SHORT.into()));
-        assert_eq!(compiled.text("saved by LONGPR~1").0, "saved by <user>");
     }
 
     /// A `config_dir` on a local drive is hidden in both its forms, whichever one `suite.toml`
@@ -2576,41 +2605,45 @@ mod tests {
         }
     }
 
-    /// A `config_dir` under the profile folder is hidden with each of the two in either form,
-    /// whichever forms are given.
+    /// A `config_dir` under the profile folder is hidden with each part of its path in either
+    /// form, whichever forms are given; another folder beside it isn't.
     #[test] // spec: ARCH-121
     fn a_config_dir_under_the_profile_is_hidden_in_mixed_forms() {
-        const PROFILES: [&str; 2] = [
-            r"C:\Users\Fake\Long Profile Name",
-            r"C:\Users\Fake\LONGPR~1",
+        const PARTS: [[&str; 2]; 3] = [
+            ["Long Profile Name", "LONGPR~1"],
+            ["Middle Long Folder", "MIDDLE~1"],
+            ["Deep Config Folder", "DEEPCO~1"],
         ];
-        const FOLDERS: [&str; 2] = ["Long Config Folder", "LONGCO~1"];
-        // The form `n` of the profile folder or of the folder in it.
-        let form = |dir: &str, n: usize| {
-            Some(if FOLDERS.iter().any(|f| dir.ends_with(f)) {
-                format!(r"{}\{}", PROFILES[n], FOLDERS[n])
-            } else {
-                PROFILES[n].to_string()
+        // The first `depth` parts, part `i` in its short form when bit `i` of `short` is set.
+        let path = |depth: usize, short: usize| {
+            (0..depth).fold(r"C:\Users\Fake".to_string(), |dir, i| {
+                format!(r"{dir}\{}", PARTS[i][short >> i & 1])
             })
         };
-        for given in PROFILES {
-            for (p, f) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-                let r = Redactor {
-                    profile_dir: Some(given.into()),
-                    names: vec![format!(r"{}\{}", PROFILES[p], FOLDERS[f])],
-                    ..Redactor::default()
-                };
-                let compiled = r.compile_with(|dir| form(dir, 0), |dir| form(dir, 1));
-                for profile in PROFILES {
-                    for folder in FOLDERS {
-                        assert_eq!(
-                            compiled.text(&format!(r"in {profile}\{folder}\x")).0,
-                            r"in <redacted>\x",
-                            "{given} and {:?} given, {profile}\\{folder} in the text",
-                            r.names
-                        );
-                    }
-                }
+        let depth = |dir: &str| dir.split('\\').count() - 3;
+        for given in 0..8 {
+            let r = Redactor {
+                profile_dir: Some(path(1, given)),
+                names: vec![path(3, given), path(3, 7 - given)],
+                ..Redactor::default()
+            };
+            let compiled = r.compile_with(
+                |dir| Some(path(depth(dir), 0)),
+                |dir| Some(path(depth(dir), 7)),
+            );
+            for text in 0..8 {
+                assert_eq!(
+                    compiled.text(&format!(r"in {}\x", path(3, text))).0,
+                    r"in <redacted>\x",
+                    "{:?} given, {} in the text",
+                    r.names,
+                    path(3, text)
+                );
+                let beside = format!(r"in {}\Other", path(2, text));
+                assert_eq!(
+                    compiled.text(&beside).0,
+                    format!(r"in %USERPROFILE%\{}\Other", PARTS[1][text >> 1 & 1]),
+                );
             }
         }
     }
