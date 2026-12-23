@@ -1813,7 +1813,7 @@ mod tests {
     /// address with nothing after its host stays.
     #[test] // spec: QA-109
     fn without_paths_leaves_out_every_path() {
-        let profile = |dir: &str| Profile::with_short(Some(dir), |_| None);
+        let profile = |dir: &str| Profile::with_forms(Some(dir), |_| None, |_| None);
         let fake = profile(r"C:\Users\Fake");
         let without_paths = |line: &str| super::without_paths(line, &fake);
         assert_eq!(

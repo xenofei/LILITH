@@ -464,7 +464,7 @@ impl qobject::NotesBridge {
                     machine_names: Vec::new(),
                     names: folders,
                 };
-                Scrubber::new(&terms, None)
+                Scrubber::on_this_pc(&terms)
             }
         }
     }

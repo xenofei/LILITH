@@ -21,9 +21,13 @@
 //!    escaped as `\\`), so an encoded path, name or address is seen.
 //! 1. **Names**: every Claude Code profile label and profile folder (`config_dir`) of
 //!    the caller gives ([`Terms`]), and any other name given, as written or JSON-escaped: `<redacted>`.
+//!    A folder on a local drive goes in its long form and its 8.3 short form, whichever is
+//!    given, and one under the user-profile folder after either form of that one too; Windows
+//!    isn't asked about one on a network or missing drive, matched as given.
 //! 2. **The user-profile folder**: `%USERPROFILE%`, in its long form and its 8.3 short form,
-//!    in any letter case, with any run of `\` or `/` as a separator (so escaped once or twice),
-//!    with or without a `\\?\` prefix (owner decision 2026-10-22).
+//!    whichever of them the environment gives, in any letter case, with any run of `\` or `/`
+//!    as a separator (so escaped once or twice), with or without a `\\?\` prefix (owner
+//!    decision 2026-10-22).
 //! 3. **SIDs** (`S-1-<n>-<n>…`, any case), whatever follows them: `<sid>`.
 //! 4. **`<scheme>:open/<payload>`** under a suite scheme (also `lil://open/`, and with `/`
 //!    escaped), whether the payload decodes or not: `open/<redacted>`.
@@ -47,7 +51,8 @@
 //! 7. **Credential Manager targets**: [`names::APP_NAME`] or [`names::LEGACY_APP_NAME`], an
 //!    optional `-<channel>`, then `/<name>`, in any letter case; a quoted target to its quote.
 //! 8. **E-mail addresses** (`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`).
-//! 9. **The account name** (the profile folder's last part, 4 characters or more): `<user>`.
+//! 9. **The account name** (the last part of the profile folder's long form, and of the form
+//!    the environment gives, 4 characters or more): `<user>`.
 //! 10. **The computer name** (its NetBIOS and DNS names, and their machine-id spellings):
 //!     `<machine>`.
 //! 11. **Values under scrub-word keys** ([`SCRUB_WORDS`], upper-cased). A key is a run of
@@ -78,7 +83,7 @@
 //! value starts a word is one test for every rule ([`starts_word`]), which counts an escape
 
 use lil_platform::names;
-use lil_platform::path_text::{Profile, ProfileForm, separator_at};
+use lil_platform::path_text::{KnownFolders, Profile, long_name, separator_at, short_name};
 use serde_json::Value;
 
 /// How many decode-and-redact passes [`Scrubber::text`] makes at most.
@@ -126,20 +131,19 @@ pub struct Terms {
 }
 
 impl Terms {
-    /// The forms to look for, worked out once, with the 8.3 short name of the profile folder
-    /// from `short`.
-    fn compile_with(&self, short: impl Fn(&str) -> Option<String>) -> Compiled {
-        // The long and 8.3 forms, the more specific first; the account name from the long one.
-        let profile = Profile::with_short(self.profile_dir.as_deref(), short);
-        let user = self
-            .profile_dir
-            .as_deref()
-            .map(|long| long.trim_start_matches(r"\\?\"))
-            .and_then(ProfileForm::parse)
-            .and_then(|f| f.parts.last().cloned())
-            .filter(|p| p.chars().count() >= 4);
+    /// The forms to look for, worked out once, with a folder's long name from `long` and its 8.3
+    /// short name from `short` ([`KnownFolders::with_forms`]).
+    fn compile_with(
+        &self,
+        long: impl Fn(&str) -> Option<String>,
+        short: impl Fn(&str) -> Option<String>,
+    ) -> Compiled {
+        let KnownFolders {
+            profile,
+            users,
+            names,
+        } = KnownFolders::with_forms(self.profile_dir.as_deref(), &self.names, long, short);
         let mut words: Vec<String> = Vec::new();
-        let names = self.names.iter().map(|n| path_literal(n));
         for name in self.labels.iter().cloned().chain(names) {
             if name.trim().is_empty() {
                 continue;
@@ -174,21 +178,10 @@ impl Terms {
         Compiled {
             profile,
             words,
-            user,
+            users,
             machines,
         }
     }
-}
-
-/// The path literal `name` as it is matched: without a `\\?\` prefix (`\\?\UNC\` becoming the
-/// `\\` it stands for) and without separators at its end.
-fn path_literal(name: &str) -> String {
-    const UNC: &str = r"\\?\UNC\";
-    let name = match name.get(..UNC.len()) {
-        Some(head) if head.eq_ignore_ascii_case(UNC) => format!(r"\\{}", &name[UNC.len()..]),
-        _ => name.strip_prefix(r"\\?\").unwrap_or(name).to_string(),
-    };
-    name.trim_end_matches(['\\', '/']).to_string()
 }
 
 /// Whether `a` and `b` are the same text in any letter case.
@@ -204,8 +197,8 @@ pub(crate) struct Compiled {
     profile: Profile,
     /// The labels and other names, as written and JSON-escaped, longest first.
     words: Vec<String>,
-    /// The account name (the profile folder's last part).
-    user: Option<String>,
+    /// The account name (the last part of the profile folder's long form, and of the form given).
+    users: Vec<String>,
     machines: Vec<String>,
 }
 
@@ -318,7 +311,7 @@ impl Compiled {
         let s = known_tokens(&s, cx);
         let s = targets(&s, cx);
         let mut s = emails(&s, cx);
-        if let Some(user) = &self.user {
+        for user in &self.users {
             s = replace_literal(&s, user, USER, cx);
         }
         for form in &self.machines {
@@ -1862,29 +1855,32 @@ pub struct Scrubber {
 }
 
 impl Scrubber {
-    /// The substitution for `terms`, with `short`, the profile folder's 8.3 form, when it has one.
-    pub fn new(terms: &Terms, short: Option<&str>) -> Self {
-        let short = short.map(str::to_string);
+    /// The substitution for `terms` as given: Windows is asked nothing.
+    pub fn new(terms: &Terms) -> Self {
         Scrubber {
-            compiled: terms.compile_with(|_| short.clone()),
+            compiled: terms.compile_with(|_| None, |_| None),
+        }
+    }
+
+    /// The substitution for `terms` on this PC: Windows is asked for the long name and the 8.3
+    /// short name of the profile folder and of the folders on a local drive.
+    pub fn on_this_pc(terms: &Terms) -> Self {
+        Scrubber {
+            compiled: terms.compile_with(long_name, short_name),
         }
     }
 
     /// The substitution for this process's PC: `env`'s profile folder and computer names, and
     /// the Claude Code profile `labels` and folders (`names`) the caller knows.
     pub fn for_env(env: &lil_platform::Env, labels: &[String], names: &[String]) -> Self {
-        let profile = env.user_profile();
-        let short = lil_platform::fs::short_name(&profile)
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned());
         let terms = Terms {
             labels: labels.to_vec(),
-            profile_dir: Some(profile.to_string_lossy().into_owned()),
+            profile_dir: Some(env.user_profile().to_string_lossy().into_owned()),
             machine: env.computer_name(),
             machine_names: env.dns_host_name().into_iter().collect(),
             names: names.to_vec(),
         };
-        Scrubber::new(&terms, short.as_deref())
+        Scrubber::on_this_pc(&terms)
     }
 
     /// `s` with the substitution made (module docs).
@@ -1934,7 +1930,7 @@ mod tests {
             machine_names: names[1..].to_vec(),
             names: list("names"),
         };
-        let scrub = Scrubber::new(&terms, None);
+        let scrub = Scrubber::new(&terms);
         let cases = v["cases"]
             .as_array()
             .unwrap()
@@ -1956,6 +1952,54 @@ mod tests {
         for (input, want) in cases {
             assert_eq!(scrub.text(&input), want, "{input:?}");
         }
+    }
+
+    /// The profile folder, the account name and a Claude Code profile's folder are scrubbed in
+    /// their long form and their 8.3 short form, whichever of the two the environment and the
+    /// caller give, and so is the second folder in the first's other form.
+    #[test] // spec: ARCH-121, QA-093
+    fn a_folder_is_scrubbed_in_both_forms_whichever_is_given() {
+        use lil_platform::fs::{long_name, short_name};
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("Long Profile Name");
+        let config = profile.join("Long Config Folder");
+        std::fs::create_dir_all(&config).unwrap();
+        // Both asked of Windows: the temp folder may itself be given in short form.
+        let forms = |p| [long_name(p).unwrap(), short_name(p).unwrap()];
+        let (profiles, configs) = (forms(&profile), forms(&config));
+        if profiles[0].file_name() == profiles[1].file_name() {
+            println!("8.3 names are off on this volume: the two forms can't be told apart");
+            return;
+        }
+        let mut kept = Vec::new();
+        for given in [0, 1] {
+            let env = lil_platform::Env::with_roots(
+                lil_platform::Channel::Test("ab12cd34".into()),
+                lil_platform::Roots {
+                    roaming: tmp.path().join("roaming"),
+                    local: tmp.path().join("local"),
+                    user_profile: profiles[given].clone(),
+                },
+                "S-1-5-21-1000-2000-3000-1001".into(),
+            );
+            let folder = configs[given].display().to_string();
+            let scrub = Scrubber::for_env(&env, &[], &[folder]);
+            let mut check = |text: String, want: &str| {
+                let got = scrub.text(&text);
+                if got != want {
+                    kept.push(format!("given {given}: {text:?} -> {got:?}"));
+                }
+            };
+            check("by Long Profile Name.".into(), "by <user>.");
+            for p in &profiles {
+                check(format!(r"in {}\x", p.display()), r"in %USERPROFILE%\x");
+                for c in &configs {
+                    let c = p.join(c.file_name().unwrap());
+                    check(format!(r"in {}\x", c.display()), r"in <redacted>\x");
+                }
+            }
+        }
+        assert!(kept.is_empty(), "{}", kept.join("\n"));
     }
 
     #[test] // spec: ARCH-121

@@ -50,8 +50,9 @@
 //! with a backstop that numbers the model names the bundle doesn't know ([`Numbering`]); the
 //! full form keeps them all. Removing
 //! names is best effort: LILITH removes the names and paths it can
-//! recognise; a name in free text that is no place's and no model file's can slip through, so
-//! the preview is there to check before you share it.
+//! recognise; a name in free text that is no place's and no model file's can slip through, and
+//! so can such a file's bare 8.3 short name (`SAMPLE~1.PNG`), so the preview is there to check
+//! before you share it.
 //!
 //! **The preview** ([`Diagnostics::bundle_preview`]) builds the bundle into
 //! `<diagnostics folder>\previews\<bp_…>\files\` (with an `index.json` beside it) and

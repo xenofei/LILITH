@@ -414,16 +414,13 @@ mod tests {
 
     /// A scrubber that knows one profile folder, so a test can see it scrubbed.
     fn scrubber() -> Scrubber {
-        Scrubber::new(
-            &Terms {
-                labels: Vec::new(),
-                profile_dir: Some(r"C:\Users\Fake".into()),
-                machine: Some("PC-SAMPLE".into()),
-                machine_names: Vec::new(),
-                names: Vec::new(),
-            },
-            None,
-        )
+        Scrubber::new(&Terms {
+            labels: Vec::new(),
+            profile_dir: Some(r"C:\Users\Fake".into()),
+            machine: Some("PC-SAMPLE".into()),
+            machine_names: Vec::new(),
+            names: Vec::new(),
+        })
     }
 
     fn event(topic: &str, seq: u64) -> Value {

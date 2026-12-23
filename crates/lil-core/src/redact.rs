@@ -15,7 +15,8 @@
 //! 1. **Names**: every Claude Code profile label and profile folder (`config_dir`) of
 //!    `suite.toml`, and any other name given, as written or JSON-escaped: `<redacted>`. A
 //!    folder on a local drive goes in its long form and its 8.3 short form, whichever is
-//!    given; Windows isn't asked about one on a network or missing drive, matched as given.
+//!    given, and one under the user-profile folder after either form of that one too; Windows
+//!    isn't asked about one on a network or missing drive, matched as given.
 //! 2. **The user-profile folder**: `%USERPROFILE%`, in its long form and its 8.3 short form,
 //!    whichever of them the environment gives, in any letter case, with any run of `\` or `/`
 //!    as a separator (so escaped once or twice), with or without a `\\?\` prefix (owner
@@ -86,11 +87,7 @@
 //! rule took into its own (a profile folder inside a scrub-word value) keeps its kind and spans
 //! what took it, so there is one [`Removed`] per replacement the plain pass counts.
 
-use std::path::{Path, PathBuf};
-
-use lil_platform::fs::drive_kind;
-use lil_platform::path_text::{Profile, ProfileForm, separator_at};
-use lil_platform::paths::{is_drive_absolute, may_hand_on};
+use lil_platform::path_text::{KnownFolders, Profile, long_name, separator_at, short_name};
 use lil_platform::{Env, names};
 
 /// How many decode-and-redact passes [`Redactor::text`] makes at most.
@@ -244,51 +241,22 @@ impl Redactor {
     /// The forms to look for, worked out once (a folder's long name and its 8.3 short name are
     /// asked of Windows here).
     pub(crate) fn compile(&self) -> Compiled {
-        let text = |p: std::io::Result<PathBuf>| p.ok().map(|p| p.to_string_lossy().into_owned());
-        self.compile_with(
-            |dir| text(lil_platform::fs::long_name(Path::new(dir))),
-            |dir| text(lil_platform::fs::short_name(Path::new(dir))),
-        )
+        self.compile_with(long_name, short_name)
     }
 
     /// [`Redactor::compile`] with a folder's long name from `long` and its 8.3 short name from
-    /// `short`. They are asked about the profile folder, and about a folder of
-    /// [`Redactor::names`] only when it is on a local drive
-    /// ([`lil_platform::paths::may_hand_on`]): this runs for every error kept, and must not
-    /// wait for a network drive.
+    /// `short` ([`KnownFolders::with_forms`]).
     pub(crate) fn compile_with(
         &self,
         long: impl Fn(&str) -> Option<String>,
         short: impl Fn(&str) -> Option<String>,
     ) -> Compiled {
-        // The long and 8.3 forms, the more specific first.
-        let given = self
-            .profile_dir
-            .as_deref()
-            .map(|dir| dir.trim_start_matches(r"\\?\"))
-            .filter(|dir| !dir.trim().is_empty());
-        let long_dir = given.and_then(&long);
-        let profile = Profile::with_forms(given, |_| long_dir.clone(), &short);
-        // The account name from the long one; from the one given too, so a short one stays
-        // hidden.
-        let mut users: Vec<String> = Vec::new();
-        for dir in long_dir.as_deref().into_iter().chain(given) {
-            if let Some(user) = ProfileForm::parse(dir).and_then(|f| f.parts.last().cloned())
-                && user.chars().count() >= 4
-                && !users.iter().any(|u| same_text(u, &user))
-            {
-                users.push(user);
-            }
-        }
+        let KnownFolders {
+            profile,
+            users,
+            names,
+        } = KnownFolders::with_forms(self.profile_dir.as_deref(), &self.names, long, short);
         let mut words: Vec<String> = Vec::new();
-        let names = self.names.iter().flat_map(|n| {
-            let name = path_literal(n);
-            let local = is_drive_absolute(&name) && may_hand_on(&name, drive_kind, Vec::new);
-            let asked = local.then(|| [long(&name), short(&name)]);
-            let asked = asked.into_iter().flatten().flatten();
-            let forms: Vec<String> = asked.map(|form| path_literal(&form)).collect();
-            std::iter::once(name).chain(forms)
-        });
         for name in self.labels.iter().cloned().chain(names) {
             if name.trim().is_empty() {
                 continue;
@@ -353,17 +321,6 @@ pub(crate) fn redactor_for(env: &Env, suite_toml: Option<&str>) -> Redactor {
         machine_names: env.dns_host_name().into_iter().collect(),
         names: profiles("config_dir"),
     }
-}
-
-/// The path literal `name` as it is matched: without a `\\?\` prefix (`\\?\UNC\` becoming the
-/// `\\` it stands for) and without separators at its end.
-fn path_literal(name: &str) -> String {
-    const UNC: &str = r"\\?\UNC\";
-    let name = match name.get(..UNC.len()) {
-        Some(head) if head.eq_ignore_ascii_case(UNC) => format!(r"\\{}", &name[UNC.len()..]),
-        _ => name.strip_prefix(r"\\?\").unwrap_or(name).to_string(),
-    };
-    name.trim_end_matches(['\\', '/']).to_string()
 }
 
 /// Whether `a` and `b` are the same text in any letter case.
@@ -2443,6 +2400,7 @@ pub(crate) fn profile_values(doc: &str, key: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use base64::Engine as _;
+    use lil_platform::path_text::ProfileForm;
 
     use super::*;
 
@@ -2614,6 +2572,45 @@ mod tests {
                     (r"in <redacted>\x".to_string(), 1),
                     "{given} given, {text} in the text"
                 );
+            }
+        }
+    }
+
+    /// A `config_dir` under the profile folder is hidden with each of the two in either form,
+    /// whichever forms are given.
+    #[test] // spec: ARCH-121
+    fn a_config_dir_under_the_profile_is_hidden_in_mixed_forms() {
+        const PROFILES: [&str; 2] = [
+            r"C:\Users\Fake\Long Profile Name",
+            r"C:\Users\Fake\LONGPR~1",
+        ];
+        const FOLDERS: [&str; 2] = ["Long Config Folder", "LONGCO~1"];
+        // The form `n` of the profile folder or of the folder in it.
+        let form = |dir: &str, n: usize| {
+            Some(if FOLDERS.iter().any(|f| dir.ends_with(f)) {
+                format!(r"{}\{}", PROFILES[n], FOLDERS[n])
+            } else {
+                PROFILES[n].to_string()
+            })
+        };
+        for given in PROFILES {
+            for (p, f) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                let r = Redactor {
+                    profile_dir: Some(given.into()),
+                    names: vec![format!(r"{}\{}", PROFILES[p], FOLDERS[f])],
+                    ..Redactor::default()
+                };
+                let compiled = r.compile_with(|dir| form(dir, 0), |dir| form(dir, 1));
+                for profile in PROFILES {
+                    for folder in FOLDERS {
+                        assert_eq!(
+                            compiled.text(&format!(r"in {profile}\{folder}\x")).0,
+                            r"in <redacted>\x",
+                            "{given} and {:?} given, {profile}\\{folder} in the text",
+                            r.names
+                        );
+                    }
+                }
             }
         }
     }

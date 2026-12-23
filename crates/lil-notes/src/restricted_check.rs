@@ -614,7 +614,7 @@ mod tests {
     }
 
     fn scrubber() -> Scrubber {
-        Scrubber::new(&crate::Terms::default(), None)
+        Scrubber::new(&crate::Terms::default())
     }
 
     /// A log line of one tool call and, unless `answer` is `None`, its answer.
