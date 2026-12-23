@@ -28,7 +28,8 @@
            selected, found through the shell's window list by its folder alone, and only that
            window is closed. If it can't be told apart safely, nothing is closed and the run says
            so;
-       (d) "Open Backups" on the real windows platform: the Backups panel's empty state shows;
+       (d) "Open Backups" on the real windows platform: the Backups panel opens in a window of its own,
+           which stays until the app closes, and its empty state shows;
        (e) a link to a finding, which is what a notification's click starts: with the Hardware panel in
            front of Diagnostics, the deployed lil-image is started a second time with
            lil-test-diagcheck:diagnostics/F-000000. The second process must end by itself with exit
@@ -36,9 +37,9 @@
            that the finding is no longer kept. The app's main window must have the front; if the app's
            log says Windows refused it, its taskbar button flashes and that part counts as NOT CHECKED.
            No notification is shown, and the step registers nothing with Windows;
-       (f) a frozen interface: the GUI thread of that lil-image is suspended for 7 s and resumed. Its
-           window doesn't answer or redraw meanwhile, and Windows may dim it and add "Not responding" to
-           its title. Then Diagnostics must list the finding "A LILITH app's window didn't respond for
+       (f) a frozen interface: the GUI thread of that lil-image is suspended for 7 s and resumed. The
+           app's windows don't answer or redraw meanwhile, and Windows may dim them and add "Not
+           responding" to their titles. Then Diagnostics must list the finding "A LILITH app's window didn't respond for
            more than 5 seconds.", which the app's stall watcher reports from its own thread. The
            finding is in the test channel's data, which the cleanup removes.
      Then the app's log is read for QML errors from these panels.
@@ -72,9 +73,11 @@
   A killed script cleans nothing else up: the lil-image, its core, the temporary root and the registry
   keys stay, and the next run refuses to start until that lil-image and core are ended.
 
-  One trace stays outside the test channel, and it is left alone: the save dialog's own history
-  (ComDlg32 OpenSavePidlMRU, under the user's registry) gains an entry for the saved file. Windows
-  writes it, and this script doesn't clean the user's registry.
+  Windows' own history stays outside the test channel, and it is left alone: the save dialog's (ComDlg32
+  under the user's registry) gains an entry for the saved file (OpenSavePidlMRU) and one naming
+  lil-image.exe (CIDSizeMRU), and it may gain one for the last folder (LastVisitedPidlMRU), as Explorer's
+  folder views may for the temporary folder. Windows writes them, and this script doesn't clean the
+  user's registry.
 
   -DryRun does the disk checks' self-test, the freeze's on a hidden cmd.exe of its own (a normal release,
   one when this script fails meanwhile, one when the helper is ended, one when this script is killed), the
