@@ -7,7 +7,15 @@
 #      DLL (windeployqt doesn't copy it), the dynamic Lilith.Web module as Lilith\Web\, and
 #      licenses\Inter-OFL.txt, the licence of the fonts the shim DLL carries;
 #   2. windeployqt with Task 0's flags plus --no-compiler-runtime (no vc_redist.x64.exe), then
-#      qtwebengine_devtools_resources.pak removed (no DevTools in the suite);
+#      qtwebengine_devtools_resources.pak removed (no DevTools in the suite), and the Qt Quick
+#      Controls styles nothing can load removed: their folders and DLLs. Our QML imports Basic;
+#      Qt's dialogs, WebEngine's pop-ups and KDDockWidgets' views import plain QtQuick.Controls,
+#      which takes the platform's default, Windows on every Windows (Qt 6.12's QQuickStyleSpec),
+#      and Windows imports Fusion, which imports Basic. So Basic, Fusion, Windows, impl and
+#      Native stay; FluentWinUI3, Imagine, Material and Universal go (windeployqt's
+#      --no-quickcontrols2<style> leaves the DLLs out but not the QML folders). A removed style
+#      that isn't there, or a style folder on neither list, fails the deploy, so a Qt update
+#      can't change this silently. The dialogs' +<Style> files stay: their qmldir names them;
 #   3. the whole Microsoft.VC14*.CRT folder of the newest <VCINSTALLDIR>\Redist\MSVC\14.* whose
 #      version is at least 14.44, the toolset that built our binaries (tools/dev-shell.ps1):
 #      Microsoft's rule is only that the app-local runtime is never older than that toolset (M-3
@@ -71,6 +79,26 @@ if(NOT wdq_result EQUAL 0)
     message(FATAL_ERROR "windeployqt exited ${wdq_result}; its output is in windeployqt.log beside the deploy folder")
 endif()
 file(REMOVE "${DEPLOY_DIR}/resources/qtwebengine_devtools_resources.pak")
+set(styles_dir "${DEPLOY_DIR}/qml/QtQuick/Controls")
+set(styles_kept Basic Fusion Windows impl Native)
+set(styles_removed FluentWinUI3 Imagine Material Universal)
+file(GLOB style_names LIST_DIRECTORIES true RELATIVE "${styles_dir}" "${styles_dir}/*")
+foreach(name ${style_names})
+    if(IS_DIRECTORY "${styles_dir}/${name}" AND NOT name IN_LIST styles_kept
+       AND NOT name IN_LIST styles_removed)
+        message(FATAL_ERROR "deploy.cmake: windeployqt deployed the Qt Quick Controls style folder ${name}, which is on neither the keep nor the remove list; decide which and add it")
+    endif()
+endforeach()
+foreach(name ${styles_removed})
+    set(style_files "${styles_dir}/${name}" "${DEPLOY_DIR}/Qt6QuickControls2${name}.dll"
+        "${DEPLOY_DIR}/Qt6QuickControls2${name}StyleImpl.dll")
+    foreach(path ${style_files})
+        if(NOT EXISTS "${path}")
+            message(FATAL_ERROR "deploy.cmake: ${path} isn't there to remove; check what this Qt deploys of the ${name} style")
+        endif()
+    endforeach()
+    file(REMOVE_RECURSE ${style_files})
+endforeach()
 
 # 3. The VC++ runtime, app-local.
 file(GLOB crt_dirs LIST_DIRECTORIES true "${redist_dir}/x64/Microsoft.VC14*.CRT")
