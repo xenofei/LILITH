@@ -1039,8 +1039,9 @@ fn can_post(path: &PathWire) -> bool {
 /// them and once more after the cut ([`settled`]); and, while `handlers` isn't `ok`, a toast
 /// with a target without it, its body cut so that it always ends [`OPEN_LILITH`]. The title
 /// and the body are redacted apart (a key split between them is a known limit). The URLs are
-/// never redacted. It reads `suite.toml` and may ask Windows for a short name: call it off the
-/// runtime.
+/// never redacted. It reads `suite.toml` and asks Windows for the long and short names of the
+/// profile folder (its drive isn't checked) and of each `config_dir` on a local drive: call it
+/// off the runtime.
 fn as_posted(env: &Env, handlers: &HandlersWire, mut text: ToastText) -> ToastText {
     let suite_toml = env.read_suite_toml().ok();
     let redactor = crate::redact::redactor_for(env, suite_toml.as_deref()).compile();

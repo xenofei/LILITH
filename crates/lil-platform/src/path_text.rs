@@ -31,6 +31,7 @@
 
 use std::path::Path;
 
+use crate::fs::DriveKind;
 use crate::paths::{is_drive_absolute, may_hand_on};
 
 /// What the user-profile folder becomes.
@@ -39,15 +40,18 @@ pub const PROFILE: &str = "%USERPROFILE%";
 /// a shorter one only as a whole word.
 pub const ANYWHERE_CHARS: usize = 6;
 
-/// The user-profile folder in one spelling: its drive letter (lower-cased) and its parts.
+/// The user-profile folder, or another known folder: its drive letter (lower-cased) and its
+/// parts, each in every spelling known for it (its long name and its 8.3 short name), the
+/// longest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileForm {
     pub drive: Option<u8>,
-    pub parts: Vec<String>,
+    pub parts: Vec<Vec<String>>,
 }
 
 impl ProfileForm {
-    /// `path` (`C:\Users\<user>`, `/` or `\` separators) as a form; `None` with no part.
+    /// `path` (`C:\Users\<user>`, `/` or `\` separators) as a form, each part in the one
+    /// spelling it has there; `None` with no part.
     pub fn parse(path: &str) -> Option<ProfileForm> {
         let path = path.replace('/', "\\");
         let mut segments = path.split('\\').filter(|s| !s.is_empty()).peekable();
@@ -59,13 +63,35 @@ impl ProfileForm {
             }
             _ => None,
         };
-        let parts: Vec<String> = segments.map(str::to_string).collect();
+        let parts: Vec<Vec<String>> = segments.map(|s| vec![s.to_string()]).collect();
         (!parts.is_empty()).then_some(ProfileForm { drive, parts })
     }
 
-    /// Its length in bytes, a separator before each part.
+    /// The spellings `paths` of one folder as forms. Those with the same number of parts are one
+    /// form, which matches each part in any of their spellings: a path may be written with some
+    /// parts long and some short. The longest first.
+    fn merged(paths: impl IntoIterator<Item = String>) -> Vec<ProfileForm> {
+        let mut forms: Vec<ProfileForm> = Vec::new();
+        for form in paths.into_iter().filter_map(|p| ProfileForm::parse(&p)) {
+            let same =
+                |f: &&mut ProfileForm| f.drive == form.drive && f.parts.len() == form.parts.len();
+            let Some(known) = forms.iter_mut().find(same) else {
+                forms.push(form);
+                continue;
+            };
+            for (names, name) in known.parts.iter_mut().zip(form.parts) {
+                names.extend(name);
+                names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+                names.dedup();
+            }
+        }
+        forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+        forms
+    }
+
+    /// The length in bytes of its longest spelling, a separator before each part.
     pub fn len(&self) -> usize {
-        self.parts.iter().map(String::len).sum::<usize>() + self.parts.len()
+        self.parts.iter().map(|names| 1 + names[0].len()).sum()
     }
 
     /// Whether it has no part (never, from [`ProfileForm::parse`]).
@@ -74,9 +100,10 @@ impl ProfileForm {
     }
 
     /// The end of this form in `s` from byte `i`, if it is there: an optional `\\?\` prefix,
-    /// the drive (or, without a prefix, none), then each part after a separator, in any letter
-    /// case, a space also written `%20`; and, for a form shorter than [`ANYWHERE_CHARS`], then
-    /// a place where a name can't go on ([`name_ends_at`]). A separator is any run of `\` or
+    /// the drive (or, without a prefix, none), then each part, in any of its spellings, after a
+    /// separator, in any letter case, a space also written `%20`; and, when the spelling is
+    /// shorter than [`ANYWHERE_CHARS`], then a place where a name can't go on
+    /// ([`name_ends_at`]). A separator is any run of `\` or
     /// `/`, so a path escaped once (JSON) or twice (`Debug` text inside a JSON line) matches
     /// too, and so does the prefix in any of those spellings.
     pub fn match_at(&self, s: &str, i: usize) -> Option<usize> {
@@ -97,16 +124,21 @@ impl ProfileForm {
                 return None;
             }
         }
-        for part in &self.parts {
+        let mut len = 0;
+        for names in &self.parts {
             j += separator_at(b, j)?;
-            j = match_ignoring_case(s, j, part)?;
+            let (end, name) = names
+                .iter()
+                .find_map(|name| Some((match_ignoring_case(s, j, name)?, name)))?;
+            j = end;
+            len += 1 + name.len();
         }
-        (self.len() >= ANYWHERE_CHARS || name_ends_at(s, j)).then_some(j)
+        (len >= ANYWHERE_CHARS || name_ends_at(s, j)).then_some(j)
     }
 }
 
-/// The user-profile folder in each spelling it is matched in: its long form and its 8.3 short
-/// form, the more specific first.
+/// The user-profile folder in each spelling it is matched in: each part of its path in its long
+/// form or its 8.3 short form.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Profile {
     forms: Vec<ProfileForm>,
@@ -126,19 +158,13 @@ impl Profile {
         long: impl Fn(&str) -> Option<String>,
         short: impl Fn(&str) -> Option<String>,
     ) -> Profile {
-        let mut forms: Vec<ProfileForm> = Vec::new();
-        if let Some(dir) = dir.filter(|p| !p.trim().is_empty()) {
+        let spellings = dir.filter(|p| !p.trim().is_empty()).map(|dir| {
             let dir = dir.trim_start_matches(r"\\?\");
-            for form in [Some(dir.to_string()), long(dir), short(dir)] {
-                if let Some(form) = form.as_deref().and_then(ProfileForm::parse)
-                    && !forms.contains(&form)
-                {
-                    forms.push(form);
-                }
-            }
+            [Some(dir.to_string()), long(dir), short(dir)]
+        });
+        Profile {
+            forms: ProfileForm::merged(spellings.into_iter().flatten().flatten()),
         }
-        forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
-        Profile { forms }
     }
 
     /// Whether no form is matched.
@@ -196,27 +222,31 @@ pub fn short_name(dir: &str) -> Option<String> {
 pub struct KnownFolders {
     /// The user-profile folder.
     pub profile: Profile,
-    /// The account name, 4 characters or more: the last part of the profile folder's long form,
-    /// and of the form given, so a short one stays hidden.
+    /// The account name, 4 characters or more: the last part of the profile folder in its long
+    /// form, its 8.3 short form and the form given.
     pub users: Vec<String>,
-    /// The other names, a name maybe more than once: each as given, without a `\\?\` prefix
-    /// (`\\?\UNC\` becoming the `\\` it stands for) and without separators at its end; one on a
-    /// local drive in its long and its 8.3 short form too; and one under the profile folder
-    /// after each form of that folder.
+    /// The other names as given, each without a `\\?\` prefix (`\\?\UNC\` becoming the `\\` it
+    /// stands for) and without separators at its end.
     pub names: Vec<String>,
+    /// Those of the names that are a full path, with each part in every spelling known for it
+    /// ([`folder_at`]).
+    pub folders: Vec<ProfileForm>,
 }
 
 impl KnownFolders {
     /// The profile folder `profile_dir` and the folders (or any other names) `names`, each
     /// given in either form, with a folder's long name from `long` ([`long_name`]) and its 8.3
-    /// short name from `short` ([`short_name`]). They are asked about one of `names` only when
-    /// it is on a local drive ([`may_hand_on`]): the core works this out for every error it
-    /// keeps, and must not wait for a network drive.
+    /// short name from `short` ([`short_name`]). They are asked about the profile folder
+    /// whatever its drive, and about one of `names` only when it is on a local drive
+    /// ([`may_hand_on`], a drive's kind from `drive_kind`, [`crate::fs::drive_kind`]): the core
+    /// works this out for every error it keeps, and must not wait for a network drive. One
+    /// under the profile folder has that folder's spellings either way.
     pub fn with_forms(
         profile_dir: Option<&str>,
         names: &[String],
         long: impl Fn(&str) -> Option<String>,
         short: impl Fn(&str) -> Option<String>,
+        drive_kind: impl Fn(char) -> DriveKind,
     ) -> KnownFolders {
         let given = profile_dir
             .map(|dir| dir.trim_start_matches(r"\\?\"))
@@ -224,48 +254,51 @@ impl KnownFolders {
         let (long_dir, short_dir) = (given.and_then(&long), given.and_then(&short));
         let profile = Profile::with_forms(given, |_| long_dir.clone(), |_| short_dir.clone());
         let mut users: Vec<String> = Vec::new();
-        for dir in long_dir.as_deref().into_iter().chain(given) {
-            if let Some(user) = ProfileForm::parse(dir).and_then(|f| f.parts.last().cloned())
-                && user.chars().count() >= 4
-                && !users.contains(&user)
-            {
-                users.push(user);
+        for user in profile
+            .forms
+            .iter()
+            .filter_map(|f| f.parts.last())
+            .flatten()
+        {
+            if user.chars().count() >= 4 && !users.contains(user) {
+                users.push(user.clone());
             }
         }
-        let dirs = [given, long_dir.as_deref(), short_dir.as_deref()];
-        let names = names.iter().flat_map(|name| {
-            let name = name_literal(name);
-            let local =
-                is_drive_absolute(&name) && may_hand_on(&name, crate::fs::drive_kind, Vec::new);
-            let asked = local.then(|| [long(&name), short(&name)]);
-            let mut forms = vec![name];
-            forms.extend(
-                asked
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|f| name_literal(&f)),
-            );
-            // Under the profile folder: what follows that folder, in each form.
-            let rests: Vec<String> = forms
-                .iter()
-                .filter_map(|form| form.get(profile.match_at(form, 0)?..))
-                .filter(|rest| rest.starts_with(['\\', '/']))
-                .map(str::to_string)
-                .collect();
-            for dir in dirs.iter().flatten() {
-                let dir = dir.trim_end_matches(['\\', '/']);
-                forms.extend(rests.iter().map(|rest| format!("{dir}{rest}")));
+        let names: Vec<String> = names.iter().map(|name| name_literal(name)).collect();
+        let mut folders = Vec::new();
+        for name in &names {
+            let on_drive = is_drive_absolute(name);
+            if !on_drive && !name.starts_with(['\\', '/']) {
+                continue;
             }
-            forms
-        });
-        let names = names.collect();
+            let mut spellings = vec![name.clone()];
+            if on_drive && may_hand_on(name, &drive_kind, Vec::new) {
+                spellings.extend([long(name), short(name)].into_iter().flatten());
+            }
+            if let Some(end) = profile.match_at(name, 0)
+                && name[end..].starts_with(['\\', '/'])
+            {
+                let dirs = [given, long_dir.as_deref(), short_dir.as_deref()];
+                let dirs = dirs.into_iter().flatten();
+                spellings.extend(dirs.map(|dir| format!("{dir}{}", &name[end..])));
+            }
+            folders.extend(ProfileForm::merged(spellings));
+        }
         KnownFolders {
             profile,
             users,
             names,
+            folders,
         }
     }
+}
+
+/// The end of the longest of the known folders `folders` that starts at byte `i` of `s`: at its
+/// drive letter, or at a separator when it has none (a share).
+pub fn folder_at(folders: &[ProfileForm], s: &str, i: usize) -> Option<usize> {
+    let on_drive = drive_at(s.as_bytes(), i);
+    let here = folders.iter().filter(|f| f.drive.is_some() == on_drive);
+    here.filter_map(|f| f.match_at(s, i)).max()
 }
 
 /// `name` as it is matched ([`KnownFolders::names`]).
@@ -1161,7 +1194,7 @@ mod tests {
             ProfileForm::parse(r"C:\Users\Fake"),
             Some(ProfileForm {
                 drive: Some(b'c'),
-                parts: vec!["Users".into(), "Fake".into()]
+                parts: vec![vec!["Users".into()], vec!["Fake".into()]]
             })
         );
         assert_eq!(ProfileForm::parse(r"C:\"), None);
@@ -1186,6 +1219,90 @@ mod tests {
             let text = p.text(&format!("at {spelled}\\x.txt"));
             assert!(text.contains(PROFILE), "{spelled}: {text}");
             assert!(!text.to_lowercase().contains("fake"), "{spelled}: {text}");
+        }
+    }
+
+    /// The folders under `<drive>:\Users` made up for the tests of [`KnownFolders`], each part
+    /// in its long form and its 8.3 short form: the profile folder, and a folder two below it.
+    const PARTS: [[&str; 2]; 3] = [
+        ["Long Profile Name", "LONGPR~1"],
+        ["Middle Long Folder", "MIDDLE~1"],
+        ["Deep Config Folder", "DEEPCO~1"],
+    ];
+
+    /// The first `depth` of [`PARTS`] on `drive`, part `i` in its short form when bit `i` of
+    /// `short` is set.
+    fn made_up(drive: char, depth: usize, short: usize) -> String {
+        (0..depth).fold(format!(r"{drive}:\Users"), |dir, i| {
+            format!(r"{dir}\{}", PARTS[i][short >> i & 1])
+        })
+    }
+
+    /// The known folders for `profile` and `names` where every drive is of `kind`, with
+    /// [`made_up`] answers for Windows, and the folders it was asked about.
+    fn known(profile: &str, names: &[String], kind: DriveKind) -> (KnownFolders, Vec<String>) {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let answer = |dir: &str, short: usize| {
+            asked.borrow_mut().push(dir.to_string());
+            let drive = dir.chars().next().unwrap();
+            Some(made_up(drive, dir.split('\\').count() - 2, short))
+        };
+        let known = KnownFolders::with_forms(
+            Some(profile),
+            names,
+            |dir| answer(dir, 0),
+            |dir| answer(dir, 7),
+            |_| kind,
+        );
+        (known, asked.into_inner())
+    }
+
+    /// The profile folder, the account name and a folder under it are found with each part in
+    /// either form, whichever forms are given; the longest folder wins, and only a path that
+    /// starts at the drive is the folder.
+    #[test] // spec: ARCH-121
+    fn known_folders_are_found_with_each_part_in_either_form() {
+        for given in 0..8 {
+            let name = made_up('C', 3, given);
+            let names = [made_up('C', 2, 7 - given), name.clone()];
+            let (known, _) = known(&made_up('C', 1, given), &names, DriveKind::Fixed);
+            assert_eq!(known.users, ["Long Profile Name", "LONGPR~1"], "{name}");
+            for short in 0..8 {
+                let profile = made_up('C', 1, short);
+                assert_eq!(known.profile.match_at(&profile, 0), Some(profile.len()));
+                let folder = made_up('C', 3, short);
+                let end = folder_at(&known.folders, &format!(r"{folder}\x"), 0);
+                assert_eq!(end, Some(folder.len()), "{name} given, {folder}");
+                assert_eq!(folder_at(&known.folders, &folder[2..], 0), None);
+                assert_eq!(folder_at(&known.folders, &format!(r"{profile}\x"), 0), None);
+            }
+        }
+    }
+
+    /// Windows is asked about a folder only when its drive is a local one, and about the
+    /// profile folder whatever its drive. A folder it isn't asked about is found as given, and
+    /// under the profile folder after either form of that one.
+    #[test] // spec: ARCH-121
+    fn windows_is_asked_only_about_a_folder_on_a_local_drive() {
+        for (kind, local) in [
+            (DriveKind::Fixed, true),
+            (DriveKind::Removable, true),
+            (DriveKind::Remote, false),
+            (DriveKind::Unknown, false),
+            (DriveKind::NoRootDir, false),
+        ] {
+            let (profile, name) = (made_up('Z', 1, 0), made_up('Z', 3, 0));
+            let (known, asked) = known(&profile, std::slice::from_ref(&name), kind);
+            let mut want = vec![profile.clone(), profile];
+            if local {
+                want.extend([name.clone(), name.clone()]);
+            }
+            assert_eq!(asked, want, "{kind:?}");
+            for (short, found) in [(0, true), (1, true), (7, local)] {
+                let folder = made_up('Z', 3, short);
+                let end = folder_at(&known.folders, &folder, 0);
+                assert_eq!(end, found.then_some(folder.len()), "{kind:?}: {folder}");
+            }
         }
     }
 
