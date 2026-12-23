@@ -435,9 +435,9 @@ impl Diagnostics {
         message: &str,
         at_ms: i64,
     ) {
-        // The redaction reads suite.toml and asks Windows for one short name, for every error
-        // kept (a tool call's or a job's), as the caps read suite.toml at each use: brief, and
-        // only on an error path.
+        // The redaction reads suite.toml and asks Windows for the names of a few local folders,
+        // for every error kept (a tool call's or a job's), as the caps read suite.toml at each
+        // use: brief, and only on an error path.
         let suite_toml = self.env.read_suite_toml().ok();
         let (message, _) =
             crate::redact::redactor_for(&self.env, suite_toml.as_deref()).text(message);
@@ -1066,7 +1066,7 @@ mod tests {
     /// that gives its path last keeps its words (Appendix M "App reports").
     #[test] // spec: QA-117, QA-118
     fn only_free_text_and_path_keys_are_cut() {
-        let redactor = crate::redact::Redactor::default().compile_with(|_| None);
+        let redactor = crate::redact::Redactor::default().compile_with(|_| None, |_| None);
         let data = json!({
             "heartbeats": ["ui:image/frozen_interface"],
             "lock": ".git\\index.lock",

@@ -29,7 +29,7 @@
 //!   (`"/home/x/Sample "SN" Name"`: the words after it) and starts one with no root after it
 //!   (`Sample "SN" Name\x.png`: the words before it).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What the user-profile folder becomes.
 pub const PROFILE: &str = "%USERPROFILE%";
@@ -111,26 +111,38 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// The profile folder `dir` (none: nothing is matched), with its 8.3 short name asked of
-    /// Windows.
+    /// The profile folder `dir`, given in either form (none: nothing is matched), with its long
+    /// and its 8.3 short name asked of Windows.
     pub fn of(dir: Option<&str>) -> Profile {
-        Profile::with_short(dir, |long| {
-            crate::fs::short_name(Path::new(long))
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned())
-        })
+        let text = |p: std::io::Result<PathBuf>| p.ok().map(|p| p.to_string_lossy().into_owned());
+        Profile::with_forms(
+            dir,
+            |dir| text(crate::fs::long_name(Path::new(dir))),
+            |dir| text(crate::fs::short_name(Path::new(dir))),
+        )
     }
 
-    /// [`Profile::of`] with the 8.3 short name of `dir` from `short`.
+    /// [`Profile::with_forms`] for a `dir` given in its long form.
     pub fn with_short(dir: Option<&str>, short: impl Fn(&str) -> Option<String>) -> Profile {
+        Profile::with_forms(dir, |_| None, short)
+    }
+
+    /// [`Profile::of`] with the long name of `dir` from `long` and its 8.3 short name from
+    /// `short`. The form given is matched whatever they answer.
+    pub fn with_forms(
+        dir: Option<&str>,
+        long: impl Fn(&str) -> Option<String>,
+        short: impl Fn(&str) -> Option<String>,
+    ) -> Profile {
         let mut forms: Vec<ProfileForm> = Vec::new();
-        if let Some(long) = dir.filter(|p| !p.trim().is_empty()) {
-            let long = long.trim_start_matches(r"\\?\");
-            forms.extend(ProfileForm::parse(long));
-            if let Some(form) = short(long).as_deref().and_then(ProfileForm::parse)
-                && !forms.contains(&form)
-            {
-                forms.push(form);
+        if let Some(dir) = dir.filter(|p| !p.trim().is_empty()) {
+            let dir = dir.trim_start_matches(r"\\?\");
+            for form in [Some(dir.to_string()), long(dir), short(dir)] {
+                if let Some(form) = form.as_deref().and_then(ProfileForm::parse)
+                    && !forms.contains(&form)
+                {
+                    forms.push(form);
+                }
             }
         }
         forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
