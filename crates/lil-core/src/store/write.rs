@@ -2335,8 +2335,9 @@ impl Store {
     }
 
     /// Steps 1–8 without telling the sink; returns what the write was to the index. Boxed:
-    /// its body is large and awaited from many places, and a plain `fn` compiles it once
-    /// instead of again in each codegen unit that awaits it.
+    /// its body is large, and [`Store::write`] and the edit loop, which await it, are awaited
+    /// from many places. A plain `fn` compiles it once instead of again in each codegen unit
+    /// that reaches it.
     pub(crate) fn write_quiet<'a>(
         &'a self,
         rel: &'a WsPath,
