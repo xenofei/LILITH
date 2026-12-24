@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, UNIX_EPOCH};
 
+use futures_util::future::BoxFuture;
 use lil_platform::fs::{FileIdentity, Probe, RetryClass, classify};
 use lil_platform::names::{
     BAK_MARKER, CONFLICT_MARKER, LEGACY_BAK_MARKER, LEGACY_CONFLICT_MARKER, LEGACY_TMP_MARKER,
@@ -2333,8 +2334,20 @@ impl Store {
         Ok(want)
     }
 
-    /// Steps 1–8 without telling the sink; returns what the write was to the index.
-    pub(crate) async fn write_quiet(
+    /// Steps 1–8 without telling the sink; returns what the write was to the index. Boxed:
+    /// its body is large and awaited from many places, and a plain `fn` compiles it once
+    /// instead of again in each codegen unit that awaits it.
+    pub(crate) fn write_quiet<'a>(
+        &'a self,
+        rel: &'a WsPath,
+        bytes: Vec<u8>,
+        expect: Expect,
+        who: Writer,
+    ) -> BoxFuture<'a, Result<(Written, ChangeKind), StoreError>> {
+        Box::pin(self.write_quiet_unboxed(rel, bytes, expect, who))
+    }
+
+    async fn write_quiet_unboxed(
         &self,
         rel: &WsPath,
         bytes: Vec<u8>,
@@ -3105,8 +3118,17 @@ impl Store {
         Ok(report)
     }
 
-    /// The five rules for one pending row; the row is cleared at the end.
-    async fn resolve_row(
+    /// The five rules for one pending row; the row is cleared at the end. Boxed for the same
+    /// reason as [`Store::write_quiet`].
+    fn resolve_row<'a>(
+        &'a self,
+        row: &'a Pending,
+        report: &'a mut RecoveryReport,
+    ) -> BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(self.resolve_row_unboxed(row, report))
+    }
+
+    async fn resolve_row_unboxed(
         &self,
         row: &Pending,
         report: &mut RecoveryReport,
