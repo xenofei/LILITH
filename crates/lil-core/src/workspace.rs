@@ -61,6 +61,12 @@ pub const SET_DEFAULT_ACTION: &str = "workspace.set_default";
 /// synced folder carries besides the placeholder attributes.
 const CLOUD_PIN_ATTRIBUTES: u32 = 0x0008_0000 | 0x0010_0000;
 
+/// Test channels only: a file each workspace open waits for once it holds the workspace's
+/// locks, before it opens its `state.db`, having made `<file>.reached`; a call that joins an
+/// open still running makes `<file>.joined`. So a test holds an open mid-way and sees a call
+/// wait on it.
+pub const ENV_TEST_OPEN_GATE: &str = "LIL_TEST_OPEN_GATE";
+
 /// The warning for a folder on a network or cloud-synced volume.
 pub const NETWORK_WARNING: &str = "This folder is on a network or cloud-synced volume. A sync \
     client can change files there behind LILITH's back, and file IDs there aren't \
@@ -443,7 +449,25 @@ pub struct WorkspaceHub {
     /// Given the deleted assets each maintenance pass purged (`set_purged_assets_hook`); read
     /// at purge time, so it applies to workspaces opened before it was set too.
     purged_assets_hook: Arc<Mutex<Option<PurgedAssetsHook>>>,
+    /// Given each workspace once it is open (`set_opened_hook`).
+    opened_hook: Mutex<Option<OpenedHook>>,
+    /// Given each workspace opened read-write, before it serves anything (`set_keys_hook`).
+    keys_hook: Mutex<Option<KeysHook>>,
 }
+
+/// Given each workspace the hub opens read-write, with its own open `state.db`, at step 3a of
+/// the open, before the workspace serves anything: the backups release there the keys still
+/// pending of new drives' adds undone while it wasn't open read-write here
+/// (`Backups::release_pending`, Appendix L "The recovery sheet"). The open waits for its
+/// future; nothing it does fails or changes the open. The server sets it
+/// (`WorkspaceHub::set_keys_hook`).
+pub type KeysHook =
+    Arc<dyn Fn(String, Arc<StateDb>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// Given each workspace the hub opens, once it is open: the integrity pass notes its database,
+/// whose 14 days without a whole check count from then (OPS-109). The server sets it
+/// (`WorkspaceHub::set_opened_hook`); it must not block.
+pub type OpenedHook = Arc<dyn Fn(&OpenWorkspace) + Send + Sync>;
 
 /// Given, after a maintenance pass of a read-write workspace purged deleted assets
 /// ([`MaintenanceReport::purged_assets`](crate::store::MaintenanceReport)), the workspace's
@@ -492,6 +516,8 @@ impl WorkspaceHub {
             default: Mutex::new(None),
             opens: Mutex::new(Opens::default()),
             purged_assets_hook: Arc::new(Mutex::new(None)),
+            opened_hook: Mutex::new(None),
+            keys_hook: Mutex::new(None),
         });
         hub.refresh_default();
         hub
@@ -500,6 +526,17 @@ impl WorkspaceHub {
     /// Sets the hook each maintenance pass hands the deleted assets it purged to.
     pub fn set_purged_assets_hook(&self, hook: PurgedAssetsHook) {
         *lock(&self.purged_assets_hook) = Some(hook);
+    }
+
+    /// Sets the hook given each workspace once it is open; it doesn't see those already open.
+    pub fn set_opened_hook(&self, hook: OpenedHook) {
+        *lock(&self.opened_hook) = Some(hook);
+    }
+
+    /// Sets the hook given each workspace opened read-write before it serves; it doesn't see
+    /// those already open.
+    pub fn set_keys_hook(&self, hook: KeysHook) {
+        *lock(&self.keys_hook) = Some(hook);
     }
 
     /// The core's paths.
@@ -576,6 +613,13 @@ impl WorkspaceHub {
     ///    held by another core → [`Access::ReadOnly`];
     /// 3. the workspace `state.db` for that access: only a read-write open, which holds every
     ///    lock, copies a legacy `state.db` forward (D3);
+    ///    3a. read-write only, the keys still pending of new backup drives' adds made in this
+    ///    workspace and undone while it wasn't open read-write here (Appendix L "The recovery
+    ///    sheet"): the keys hook ([`KeysHook`]) releases them through this `state.db`, or,
+    ///    where it can't, refuses their replays, so no call is ever answered with an undone
+    ///    add's stored `ok`. Nothing it does fails or degrades the open. Read-only, they stay
+    ///    pending. The fail point `workspace.pending_keys_released` comes after this step,
+    ///    either access (a test runs code there; an error changes nothing);
     /// 4. the store, and its `recover()` (read-write only); its `maintenance()` then starts in
     ///    the background and runs every [`MAINTENANCE_PERIOD`] while the workspace stays open;
     ///    4a. the workspace id (QA-038, [`WorkspaceHub::record_id`]): read-write, a
@@ -631,6 +675,12 @@ impl WorkspaceHub {
             }
             (opens.cells.entry(ws.id.clone()).or_default().clone(), wait)
         };
+        if !cell.initialized()
+            && let Some(gate) = test_open_gate(&self.env)
+            && beside(&gate, ".reached").exists()
+        {
+            test_gate_mark(&gate, ".joined");
+        }
         cell.get_or_try_init(|| async move {
             if let Some(mut gone) = wait {
                 // Ends (with an error) once the last holder's drop has closed everything.
@@ -673,12 +723,26 @@ impl WorkspaceHub {
         } else {
             Access::ReadOnly
         };
+        if let Some(gate) = test_open_gate(&self.env) {
+            test_gate_mark(&gate, ".reached");
+            while !gate.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
         // 3.
         let state = self
             .states
             .for_workspace(ws, access)
             .await
             .map_err(|e| state_unavailable(ws, &e))?;
+        // 3a.
+        let keys = lock(&self.keys_hook).clone();
+        if access == Access::ReadWrite
+            && let Some(keys) = keys
+        {
+            keys(ws.id.clone(), state.clone()).await;
+        }
+        let _ = self.failpoints.hit("workspace.pending_keys_released");
         // 4.
         let store = Arc::new(
             Store::new(
@@ -791,6 +855,10 @@ impl WorkspaceHub {
             spawn_daily_maintenance(&open, self.purged_assets_hook.clone());
         }
         spawn_verify_ticks(&open);
+        let opened = lock(&self.opened_hook).clone();
+        if let Some(hook) = opened {
+            hook(&open);
+        }
         Ok(open)
     }
 
@@ -1173,6 +1241,21 @@ pub(crate) fn default_of(env: &Env) -> Option<WorkspaceRef> {
     Some(WorkspaceRef { id, path })
 }
 
+/// The registered workspace (default or not) whose folder has the id `id`, resolved; `None`
+/// for no file, a file that doesn't parse, or no such folder.
+pub(crate) fn registered_ref(env: &Env, id: &str) -> Option<WorkspaceRef> {
+    let text = env.read_suite_toml().ok()?;
+    let suite = SuiteToml::parse(&text).ok()?;
+    suite
+        .default_workspace
+        .iter()
+        .chain(suite.workspaces.iter().map(|w| &w.path))
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| id_of(Path::new(p)))
+        .find(|(found, _)| found == id)
+        .map(|(id, path)| WorkspaceRef { id, path })
+}
+
 /// `state.unavailable` for a workspace `state.db` that can't be opened. A damaged, newer or
 /// mid-write file needs the person: a retry can't help, and `lil doctor` offers the repair.
 fn state_unavailable(ws: &WorkspaceRef, e: &StateError) -> ErrorBody {
@@ -1192,6 +1275,33 @@ fn state_unavailable(ws: &WorkspaceRef, e: &StateError) -> ErrorBody {
         ),
         "",
     )
+}
+
+/// The gate file of [`ENV_TEST_OPEN_GATE`], on a test channel where it is set; else `None`.
+fn test_open_gate(env: &Env) -> Option<PathBuf> {
+    if !matches!(env.channel(), lil_platform::Channel::Test(_)) {
+        return None;
+    }
+    std::env::var_os(ENV_TEST_OPEN_GATE)
+        .filter(|g| !g.is_empty())
+        .map(PathBuf::from)
+}
+
+/// `gate` with `suffix` added to its name.
+fn beside(gate: &Path, suffix: &str) -> PathBuf {
+    let mut path = gate.as_os_str().to_owned();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
+/// Makes the empty file `gate` + `suffix`, once ([`ENV_TEST_OPEN_GATE`]).
+fn test_gate_mark(gate: &Path, suffix: &str) {
+    let _ = fsops::write_new_file(
+        &beside(gate, suffix),
+        "open-gate.tmp",
+        b"",
+        &FailPoints::none(),
+    );
 }
 
 #[cfg(test)]

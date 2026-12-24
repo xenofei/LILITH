@@ -175,6 +175,28 @@ impl std::error::Error for EnvError {
 /// The machine id on every test channel (ARCH-081).
 pub const TEST_MACHINE_ID: &str = "testmachine";
 
+/// The tools the suite pins and runs ([`Env::tool_path`]): each has a pin file
+/// `tools\pins\<name>.toml` in the checkout (OPS-049).
+pub const PINNED_TOOLS: [&str; 1] = ["restic"];
+
+/// The developer cache's copy of the pinned tool `name` (one of [`PINNED_TOOLS`], else
+/// `None`): `<checkout>\build\tools\<name>\<name>.exe`, in the checkout this crate was built
+/// from (`build\` is git-ignored and `cargo clean` leaves it). `lil dev fetch-tools` writes it;
+/// the dev and test channels run it ([`Env::tool_path`]).
+pub fn dev_tool_path(name: &str) -> Option<PathBuf> {
+    if !PINNED_TOOLS.contains(&name) {
+        return None;
+    }
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?.parent()?;
+    Some(guard::check_path(
+        checkout
+            .join("build")
+            .join("tools")
+            .join(name)
+            .join(format!("{name}.exe")),
+    ))
+}
+
 /// Machine-specific values for one channel.
 #[derive(Debug, Clone)]
 pub struct Env {
@@ -361,6 +383,20 @@ impl Env {
                     .join("current"),
             )),
             Channel::Dev | Channel::Test(_) => None,
+        }
+    }
+
+    /// Where the pinned tool `name` (one of [`PINNED_TOOLS`], else `None`) is run from
+    /// (OPS-049, Appendix L): `<install>\tools\<name>.exe` on the stable channel, else the
+    /// developer cache ([`dev_tool_path`]), where `lil dev fetch-tools` puts it. The file may
+    /// be missing; nothing here touches the filesystem.
+    pub fn tool_path(&self, name: &str) -> Option<PathBuf> {
+        if !PINNED_TOOLS.contains(&name) {
+            return None;
+        }
+        match self.install_dir() {
+            Some(install) => Some(install.join("tools").join(format!("{name}.exe"))),
+            None => dev_tool_path(name),
         }
     }
 
@@ -676,28 +712,7 @@ impl Env {
     /// longer host name is another spelling a diagnostics bundle replaces (ARCH-121). `None`
     /// when Windows doesn't give one.
     pub fn dns_host_name(&self) -> Option<String> {
-        use windows::Win32::System::SystemInformation::{
-            ComputerNamePhysicalDnsHostname, GetComputerNameExW,
-        };
-        use windows::core::PWSTR;
-        let mut len = 0u32;
-        // SAFETY: a null buffer with length 0 asks for the length needed, written to `len`.
-        let _ = unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, None, &mut len) };
-        if len == 0 {
-            return None;
-        }
-        let mut buf = vec![0u16; len as usize];
-        // SAFETY: `buf` holds `len` UTF-16 units, as `len` says; the call writes at most that.
-        unsafe {
-            GetComputerNameExW(
-                ComputerNamePhysicalDnsHostname,
-                Some(PWSTR(buf.as_mut_ptr())),
-                &mut len,
-            )
-        }
-        .ok()?;
-        buf.truncate(len as usize);
-        Some(String::from_utf16_lossy(&buf)).filter(|n| !n.is_empty())
+        dns_host_name()
     }
 
     /// `<user_profile>`: the user-profile folder (on a test channel `<test root>\profile`),
@@ -739,6 +754,33 @@ fn is_valid_app(app: &str) -> bool {
         && app
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The computer's DNS host name (`GetComputerNameExW(ComputerNamePhysicalDnsHostname)`), on
+/// every channel; `None` when Windows doesn't give one ([`Env::dns_host_name`]).
+pub fn dns_host_name() -> Option<String> {
+    use windows::Win32::System::SystemInformation::{
+        ComputerNamePhysicalDnsHostname, GetComputerNameExW,
+    };
+    use windows::core::PWSTR;
+    let mut len = 0u32;
+    // SAFETY: a null buffer with length 0 asks for the length needed, written to `len`.
+    let _ = unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, None, &mut len) };
+    if len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; len as usize];
+    // SAFETY: `buf` holds `len` UTF-16 units, as `len` says; the call writes at most that.
+    unsafe {
+        GetComputerNameExW(
+            ComputerNamePhysicalDnsHostname,
+            Some(PWSTR(buf.as_mut_ptr())),
+            &mut len,
+        )
+    }
+    .ok()?;
+    buf.truncate(len as usize);
+    Some(String::from_utf16_lossy(&buf)).filter(|n| !n.is_empty())
 }
 
 /// The machine id of append-log names (ARCH-081): `computer_name` lowercased, with every
@@ -1032,6 +1074,32 @@ mod tests {
             assert!(e.suite_toml().ends_with("suite.toml"));
             assert!(e.suite_state_db().ends_with("state.db"));
         }
+    }
+
+    #[test] // spec: OPS-049
+    fn tool_path_is_the_install_folder_on_stable_else_the_developer_cache() {
+        let stable = env(Channel::Stable);
+        assert_eq!(
+            stable.tool_path("restic"),
+            Some(PathBuf::from(r"C:\L\LILITHSuite\current\tools\restic.exe"))
+        );
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap();
+        let cache = checkout
+            .join("build")
+            .join("tools")
+            .join("restic")
+            .join("restic.exe");
+        assert_eq!(dev_tool_path("restic"), Some(cache.clone()));
+        for channel in [Channel::Dev, Channel::Test("ab".into())] {
+            assert_eq!(env(channel).tool_path("restic"), Some(cache.clone()));
+        }
+        // Only the tools the suite pins have a path.
+        assert_eq!(stable.tool_path("rclone"), None);
+        assert_eq!(env(Channel::Dev).tool_path("..\\restic"), None);
+        assert_eq!(dev_tool_path("git"), None);
     }
 
     #[test] // spec: ARCH-097

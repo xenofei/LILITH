@@ -3,7 +3,8 @@
 //! the `asset.get` result (`pipeline::asset_detail`), its region `notes` included, each with
 //! `counted` and the untrusted tag (CORE-180; Appendix J), and [`ProjectSnapshots`] for
 //! `project:<slug>`, whose snapshot is the `project.status` result
-//! (`projects::project_status`). They are in `tools`, not `pipeline` (CORE-010).
+//! (`projects::project_status`). They are in `tools`, not `pipeline` (CORE-010). The `backups`
+//! topic's is [`BackupSnapshots`].
 //!
 //! Both serve the workspace this core serves, the default one, opened through the hub (a
 //! workspace that is already open is shared). A topic of another workspace, a name that doesn't
@@ -23,6 +24,7 @@ use serde_json::{Value, json};
 use crate::events::SnapshotProvider;
 use crate::pipeline::asset_detail;
 use crate::projects::project_status;
+use crate::tools::backup_tools::{Backups, TOPIC as BACKUPS_TOPIC};
 use crate::workspace::{OpenWorkspace, WorkspaceHub};
 
 /// `{"error": e}`.
@@ -143,4 +145,36 @@ impl SnapshotProvider for ProjectSnapshots {
 pub fn register_snapshots(events: &crate::events::EventBus, hub: &Arc<WorkspaceHub>) {
     events.register_snapshot("asset:", Arc::new(AssetSnapshots::new(hub)));
     events.register_snapshot("project:", Arc::new(ProjectSnapshots::new(hub)));
+}
+
+/// The `backups` topic's snapshot (Appendix L): the `backup.status` answer as an agent gets it,
+/// with no path, and as a session with no workspace reads it (the newest backup of any
+/// workspace): a topic's snapshot is the same for every subscriber. It holds the backups
+/// weakly, as the providers above hold the hub.
+pub struct BackupSnapshots(Weak<Backups>);
+
+impl SnapshotProvider for BackupSnapshots {
+    fn snapshot<'a>(&'a self, _topic: &'a str) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(backups) = self.0.upgrade() else {
+                return error_value(&ErrorBody::new(
+                    &CORE_DRAINING,
+                    "The core is shutting down.",
+                    "",
+                ));
+            };
+            match backups.status(None, false, "").await {
+                Ok(s) => serde_json::to_value(s).expect("a status serialises"),
+                Err(e) => error_value(&e),
+            }
+        })
+    }
+}
+
+/// Registers the `backups` topic's snapshot on `events`.
+pub fn register_backup_snapshot(events: &crate::events::EventBus, backups: &Arc<Backups>) {
+    events.register_snapshot(
+        BACKUPS_TOPIC,
+        Arc::new(BackupSnapshots(Arc::downgrade(backups))),
+    );
 }

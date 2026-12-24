@@ -20,6 +20,10 @@
 //!   Notifications are ignored; a partial line at end-of-stream is dropped.
 //! - Cancelling `ConnCtx::close` ends the connection. Lines already queued by then (the reply
 //!   to `core/drain` among them) are still written for up to `FLUSH_GRACE`.
+//! - A line whose writing is waited for (`ConnCtx::deliver_response`) is never written once
+//!   nobody waits for it any more (its waiter gave up: the router's deadline): it is skipped
+//!   when its turn comes, and a write of it still waiting for the pipe is abandoned, which
+//!   closes the connection. So an answer counted as not delivered never reaches the client.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -30,11 +34,11 @@ use futures_util::{FutureExt as _, StreamExt as _};
 use lil_protocol::{Response, RpcError, parse_request, rpc_code};
 use tokio::io::{AsyncWriteExt as _, ReadHalf, WriteHalf};
 use tokio::net::windows::named_pipe::NamedPipeServer;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_util::codec::{FramedRead, LinesCodecError};
 use tokio_util::sync::CancellationToken;
 
-use super::{ConnCtx, MAX_IN_FLIGHT_PER_CONN, OUTBOUND_CAPACITY, Router};
+use super::{ConnCtx, MAX_IN_FLIGHT_PER_CONN, OUTBOUND_CAPACITY, OutLine, Router};
 
 /// How long a closed connection may still spend writing the lines queued before it closed.
 const FLUSH_GRACE: Duration = Duration::from_secs(1);
@@ -188,12 +192,15 @@ async fn send(ctx: &ConnCtx, response: &Response) {
     ctx.send_response(response).await;
 }
 
-/// Writes each queued line with its `\n`. Stops once the queue is empty after `close` or
-/// `finish` is cancelled. After `close`, what is still queued may take at most `FLUSH_GRACE`
-/// to write, so a client that does not read cannot hold the connection open.
+/// Writes each queued line with its `\n`, and tells a line that asks whether it was written.
+/// Stops once the queue is empty after `close` or `finish` is cancelled, or once a write
+/// fails. After `close`, what is still queued may take at most `FLUSH_GRACE` to write, so a
+/// client that does not read cannot hold the connection open. A line that asks whether it was
+/// written, and whose asker is gone, is never written: skipped before its write, or its write
+/// abandoned (the pipe's write takes a whole line or none) and `close` cancelled.
 async fn write_lines(
     mut write: WriteHalf<NamedPipeServer>,
-    mut queue: mpsc::Receiver<String>,
+    mut queue: mpsc::Receiver<OutLine>,
     close: CancellationToken,
     finish: CancellationToken,
 ) {
@@ -213,13 +220,34 @@ async fn write_lines(
             () = close.cancelled() => return,
             () = finish.cancelled() => return,
         };
+        let OutLine {
+            line,
+            written: tell,
+        } = line;
         let mut bytes = line.into_bytes();
         bytes.push(b'\n');
+        let mut tell = tell;
+        if tell.as_ref().is_some_and(oneshot::Sender::is_closed) {
+            continue;
+        }
+        let asker_gone = async {
+            match tell.as_mut() {
+                Some(tell) => tell.closed().await,
+                None => std::future::pending().await,
+            }
+        };
         let written = tokio::select! {
             biased;
             () = &mut out_of_grace => return,
+            () = asker_gone => {
+                close.cancel();
+                return;
+            }
             written = write.write_all(&bytes) => written,
         };
+        if let Some(tell) = tell {
+            let _ = tell.send(written.is_ok());
+        }
         if written.is_err() {
             return;
         }

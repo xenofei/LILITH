@@ -113,6 +113,10 @@ use crate::session::Session;
 use crate::state::{OnFatal, StateError, StateRegistry};
 use crate::store::Personal;
 use crate::telemetry::{self, HwSources, PowerSettings, Telemetry, TickMode};
+use crate::tools::backup_tools::{BackupParts, Backups, RestoreJob, RunJob, register_backup_tools};
+use crate::tools::integrity_tools::{
+    Integrity, IntegrityJob, IntegrityParts, register_integrity_tools,
+};
 use crate::tools::{
     AssetServices, Dispatcher, PipelineHooks, Registry, TestGates, TestJobHandler, ToolEstimates,
     core_registry, register_desktop_tools, register_hw_tick, register_telemetry_tools,
@@ -562,6 +566,7 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
             lifecycle.begin_drain(DrainReason::Fatal(what.to_string()));
         })
     };
+    test_start_gate(&cfg.env).await;
     let state = match open_suite_state(&cfg.env, on_fatal) {
         Ok(state) => Arc::new(state),
         Err(exit) => {
@@ -789,6 +794,41 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         &mut registry,
         &Arc::new(Resources::new(personal.clone(), cfg.clock.clone())),
     );
+    // The backups (Appendix L): their tools, the `backups` topic's snapshot, and below, once
+    // the jobs exist, `backup.run`'s job and its completion.
+    let backups = Backups::new(BackupParts {
+        env: cfg.env.clone(),
+        shared: cfg.backup.clone(),
+        setup: cfg.backup_setup.clone(),
+        states: state.clone(),
+        clock: cfg.clock.clone(),
+        events: events.clone(),
+        fp: cfg.failpoints.clone(),
+    });
+    register_backup_tools(&mut registry, &backups);
+    // Each workspace opened read-write releases the keys pending there before it serves
+    // (Appendix L "The recovery sheet"); those it can't are refused, and tried again.
+    {
+        let backups = backups.clone();
+        hub.set_keys_hook(Arc::new(move |workspace, state| {
+            let backups = backups.clone();
+            Box::pin(async move { backups.release_pending(&workspace, &state).await })
+        }));
+    }
+    crate::tools::register_backup_snapshot(&events, &backups);
+    // The integrity pass (OPS-109): its tools here; below, once the dispatcher and the jobs
+    // exist, the calls it hears of, its job and its idle-time steps.
+    let integrity = Integrity::new(IntegrityParts {
+        hub: hub.clone(),
+        states: state.clone(),
+        probe: cfg.probe.clone(),
+        fp: cfg.failpoints.clone(),
+        clock: cfg.clock.clone(),
+        events: events.clone(),
+        lock: cfg.backup.lock.clone(),
+        timing: cfg.integrity,
+    });
+    register_integrity_tools(&mut registry, &integrity);
     spawn_personal_maintenance(personal);
     let dispatcher = Dispatcher::new(
         registry,
@@ -801,6 +841,7 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         lifecycle.clone(),
     );
     dispatcher.set_error_sink(diagnostics.clone());
+    dispatcher.set_call_observer(integrity.activity());
     let active_projects = dispatcher.active_projects().clone();
     let jobs = dispatcher.jobs().clone();
     // `asset.trash`'s in-use check (P4b-R32), right after the jobs exist: until now its slot was
@@ -845,6 +886,12 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     if cfg.test_tools {
         jobs.register(Arc::new(TestJobHandler::new(test_gates.clone())));
     }
+    let backup_job = RunJob::new(&backups);
+    jobs.register(backup_job.clone());
+    let restore_job = RestoreJob::new(&backups);
+    jobs.register(restore_job.clone());
+    integrity.set_jobs(&jobs);
+    jobs.register(IntegrityJob::new(&integrity));
     jobs.set_preempt_agent_batches(preempt_agent_batches(&cfg.env));
     // The stall rule (ARCH-072): checked every 5 s while the core serves.
     jobs.set_stall_after(cfg.stall_after);
@@ -903,6 +950,9 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     jobs.add_completion(caps.clone());
     // A job's final failure is a recent error (Checkpoint A ruling).
     jobs.add_completion(diagnostics.clone());
+    // A backup run that ended without running lets the backup lock go.
+    jobs.add_completion(backup_job);
+    jobs.add_completion(restore_job);
     jobs.set_reservations(caps.clone());
     // A dead core's held reservations, decided by its calls' usage rows before the meter's
     // recovery removes them (CORE-088); then the usage rows a dead core left become `pending`
@@ -965,10 +1015,16 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     lifecycle.add_shutdown_step(jobs.persist_interrupted_step());
     lifecycle.add_shutdown_step(engines.stop_engines_step());
     let tools_dispatcher = dispatcher.clone();
+    // The backup operations and the secret store: `backup/password`'s guard (Appendix L). A
+    // test channel's store is in memory, so no test core reaches Credential Manager (OPS-090).
+    let backup_operations = cfg.backup.operations.clone();
+    let backup_secrets = cfg.backup.secrets.clone();
     let mut router = RpcRouter::new(&cfg, &pipe, dispatcher, confirm.clone())
         .with_caps(caps.clone())
         .with_desktop(desktop_settings.clone())
         .with_thumbs(thumbs.clone())
+        .with_backup(backup_operations, backup_secrets)
+        .with_backups(backups.clone())
         .with_observer(ui_apps.clone())
         .with_observer(holds)
         .with_observer(interchange)
@@ -978,6 +1034,14 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         router = router.with_observer(test_holds);
     }
     let router: Arc<dyn Router> = Arc::new(router);
+    // A new backup drive whose recovery sheet an earlier core never knew to reach the app that
+    // asked is hidden before any call can back up to it, list or restore from it, and its add's
+    // key released here when it is in the suite state.db; a workspace's key waits for that
+    // workspace's read-write open, which releases it before the workspace serves anything (the
+    // keys hook above, tried again every minute by `retry_keys`), so no retry replays the
+    // add's stored `ok`. Once the core serves, the drive is checked, as
+    // restic's password command asks the core (Appendix L "The recovery sheet").
+    let unseen = backups.hide_unseen(&hub).await;
     let stats = Arc::new(ServerStats::default());
     let stop = CancellationToken::new();
     let serving = tokio::spawn(serve_with(
@@ -987,6 +1051,19 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         stop.clone(),
         cfg.pipe_instance_fault.clone(),
     ));
+    {
+        let (backups, hub, until) = (backups.clone(), hub.clone(), lifecycle.drain_token());
+        tokio::spawn(async move { backups.retry_keys(&hub, &until).await });
+    }
+    {
+        // The left drives' retry runs for as long as the core serves: a live undo may leave one
+        // too.
+        let (backups, hub, until) = (backups.clone(), hub.clone(), lifecycle.drain_token());
+        tokio::spawn(async move {
+            backups.undo_unseen(unseen).await;
+            backups.retry_left(&hub, &until).await;
+        });
+    }
 
     if let Some(ws) = hub.default_ref() {
         let (hub, jobs, telemetry) = (hub.clone(), jobs.clone(), telemetry.clone());
@@ -1024,6 +1101,8 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
             }
         });
     }
+    // The integrity pass's idle-time steps, until the drain.
+    integrity.spawn_idle(lifecycle.drain_token());
     // The thumbnail clean-up: its first pass waits for the default workspace's first reconcile.
     thumbs.spawn_clean_up(lifecycle.drain_token());
     // At the drain, thumbnail reads, hashes and renders stop at their next check.
@@ -1354,6 +1433,31 @@ async fn start_telemetry(cfg: &CoreConfig, events: &Arc<EventBus>) -> Arc<Teleme
     })
     .await
     .expect("starting the telemetry does not panic")
+}
+
+/// Test channels only ([`crate::config::ENV_TEST_START_GATE`]): its pipe claimed and its suite
+/// `state.db` not yet opened, the core makes `<gate>.reached` and waits until `<gate>` exists,
+/// so a test holds a core mid-start. Elsewhere nothing.
+async fn test_start_gate(env: &Env) {
+    if !matches!(env.channel(), lil_platform::Channel::Test(_)) {
+        return;
+    }
+    let Some(gate) = std::env::var_os(crate::config::ENV_TEST_START_GATE).filter(|g| !g.is_empty())
+    else {
+        return;
+    };
+    let gate = std::path::PathBuf::from(gate);
+    let mut reached = gate.clone().into_os_string();
+    reached.push(".reached");
+    let _ = crate::store::fsops::write_new_file(
+        &std::path::PathBuf::from(reached),
+        "start-gate.tmp",
+        b"",
+        &crate::store::FailPoints::none(),
+    );
+    while !gate.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// Opens the suite `state.db` and maps its failures to the core's exit codes (5, 6, 7 or 2),

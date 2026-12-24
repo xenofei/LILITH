@@ -6,7 +6,20 @@
 //                                 window's close emits mainWindowClosing(name) first, from an
 //                                 application event filter, before KDDockWidgets closes its
 //                                 docks, so the shell can save; saveRequested() comes at a
-//                                 logoff, a shutdown and the application's quit);
+//                                 logoff, a shutdown and the application's quit). A main window
+//                                 whose QML function holdsClose() returns true keeps its close:
+//                                 the close event is ignored before KDDockWidgets or the shell
+//                                 sees it (its docks stay as they are, nothing is saved), and
+//                                 closeHeld(name, false) asks the window what to do. The Backups
+//                                 panel's unconfirmed recovery sheet holds it so (the shell's
+//                                 holdsClose).
+//                                 A logoff or shutdown sends no close event: the layout is saved,
+//                                 then, if a main window holds its close and the session manager
+//                                 lets the app interact, the end of the session is cancelled
+//                                 (Windows names LILITH as what stops it) and closeHeld(name, true)
+//                                 asks the window, as for a close. When it may not interact, the
+//                                 session ends unheld. sessionEnding(interactionAllowed) is the
+//                                 same step without a session manager (the test hook);
 //   2. registerDockFactory(fn)    KDDockWidgets' dock factory: fn(name) makes the dock of a panel
 //                                 a layout names that doesn't exist yet (or returns null);
 //   3. restore(kddwJson)          LayoutSaver's restore; false when it refuses the blob;
@@ -17,6 +30,8 @@
 //                                 geometry, screen and maximized state from `saved` (the layout
 //                                 file's windows) when it is listed there.
 // The layout file itself (reading, writing, setting aside) is lil_qt's (ShellState).
+
+#include <functional>
 
 #include <QJSValue>
 #include <QJsonObject>
@@ -61,11 +76,20 @@ public:
     // The screens, the primary first: [{name, available: {x, y, w, h}, scale}].
     Q_INVOKABLE QVariantList screens() const;
 
+    // The end of the session's step, as the commitDataRequest handler runs it, with the session
+    // manager's answer given: saves, then holds when a main window holds its close and
+    // `interactionAllowed`. True when it held (closeHeld was emitted); the test hook.
+    Q_INVOKABLE bool sessionEnding(bool interactionAllowed);
+
     bool eventFilter(QObject *watched, QEvent *event) override;
 
 signals:
     // Main window `name` is about to close: its docks are still where they are.
     void mainWindowClosing(const QString &name);
+    // Main window `name` was asked to close, or the session to end, and its holdsClose() kept it
+    // open.
+    // `sessionEnd`: held at a logoff or shutdown, not at a close.
+    void closeHeld(const QString &name, bool sessionEnd);
     // A press, a touch or a pen reached this window (a floating dock's is another window: a popup's own
     // close-on-press-outside never hears of it, and it may not change which window is active).
     void windowPressed(QWindow *window);
@@ -75,6 +99,10 @@ signals:
 private:
     void step(const QString &name, const QJsonObject &fields = {});
     QRect normalGeometry(QWindow *w) const;
+    static bool holdsClose(QWindow *w);
+    // Saves, then holds the end of the session for the first main window that holds its close,
+    // asking `mayInteract` only then (on Windows, asking it lets the user's input through).
+    bool endSession(const std::function<bool()> &mayInteract);
 
     QStringList m_steps;
     QVariantList m_details;

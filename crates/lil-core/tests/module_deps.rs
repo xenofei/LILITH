@@ -21,7 +21,7 @@
 //!
 //! Every module of the crate is scanned, the infrastructure ones too (`state`, `workspace`,
 //! `server`, `transport`, `rpc`, `config`, `events`, `identity`, `lifecycle`, `session`,
-//! `desktop`, `diagnostics`, `redact`), and
+//! `desktop`, `diagnostics`, `redact`, `write_gate`), and
 //! the list is checked against `src/lib.rs`, so a new module can't be missed. The store names
 //! none of them: it defines `StoreRows`, which `state` implements, and `Access`, which
 //! `workspace` re-exports; `state` holds `WorkspaceRef`. The connection types (`ConnCtx`,
@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 
 /// Every module of the crate (`pub mod` in `src/lib.rs`): the CORE-014 modules and the
 /// infrastructure.
-const MODULES: [&str; 30] = [
+const MODULES: [&str; 32] = [
     "store",
     "index",
     "watch",
@@ -64,6 +64,7 @@ const MODULES: [&str; 30] = [
     "interchange",
     "docs",
     "inbox",
+    "backup",
     "state",
     "workspace",
     "server",
@@ -77,6 +78,7 @@ const MODULES: [&str; 30] = [
     "desktop",
     "diagnostics",
     "redact",
+    "write_gate",
 ];
 
 /// The modules `src/lib.rs` declares, at any visibility: `mod`, `pub mod`, `pub(crate) mod`,
@@ -543,6 +545,14 @@ fn module_dependencies_are_acyclic_and_store_depends_on_no_consumer() {
         graph["redact"]
     );
     assert!(graph["diagnostics"].contains("redact"), "{graph:?}");
+    // The write gate (ARCH-084) is infrastructure under the store: the store's writes take its
+    // permits and a backup pauses it, so it names no module of the crate.
+    assert!(
+        graph["write_gate"].is_empty(),
+        "write_gate uses {:?}",
+        graph["write_gate"]
+    );
+    assert!(graph["store"].contains("write_gate"), "{graph:?}");
     assert!(graph["interchange"].contains("redact"), "{graph:?}");
     // `resources` is registered by the server like `engines`: no other module names it, and it
     // uses `tools` (the call context and the registry) and the store.

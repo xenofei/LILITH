@@ -30,6 +30,12 @@
 //!   on its confirmation is never sent again: the confirmation stays answerable (the
 //!   Confirmations panel, a notification), and approving it runs nothing; a cancel just after
 //!   an approval can come after the resend reached the core, which then runs the call once.
+//!   `sheetShown(destination)` is `backup/sheet_shown` (Appendix L "The recovery sheet"): the
+//!   Backups panel says the recovery sheet of the add that made `destination` is on screen; it
+//!   goes on the connection bound as a `call` is, the one that got the add's answer.
+//!   `addState(destination)` is `backup/add_state`: when that acknowledgement got no answer,
+//!   whether the add stood (`waiting`, `undoing`, `stood` or `undone`), read on the connection
+//!   there is now.
 //!   A `call` or `appCall` is bound to the workspace `workspace` shows when it is made, and is
 //!   sent only to that workspace: `setWorkspace`'s answer can come before `workspace` shows the
 //!   new one, and a call made in between fails `core.unreachable` with nothing sent.
@@ -116,6 +122,14 @@ pub mod qobject {
         /// The `app/*` method `method` with `params_json`.
         #[qinvokable]
         fn app_call(self: Pin<&mut Core>, method: &QString, params_json: &QString) -> QString;
+
+        /// `backup/sheet_shown` for `destination`: the add's recovery sheet is on screen.
+        #[qinvokable]
+        fn sheet_shown(self: Pin<&mut Core>, destination: &QString) -> QString;
+
+        /// `backup/add_state` for `destination`: whether the add stood, read only.
+        #[qinvokable]
+        fn add_state(self: Pin<&mut Core>, destination: &QString) -> QString;
 
         /// Drops request `request_id` and its outcome; `false` when it isn't open.
         #[qinvokable]
@@ -473,6 +487,20 @@ impl qobject::Core {
         let (method, params) = (method.to_string(), params_json.to_string());
         let workspace = self.shown_workspace.id().map(str::to_string);
         self.request(move |runtime, id| runtime.app_call(id, method, &params, workspace))
+    }
+
+    /// Bound as `call` is.
+    pub fn sheet_shown(self: Pin<&mut Self>, destination: &QString) -> QString {
+        let destination = destination.to_string();
+        let workspace = self.shown_workspace.id().map(str::to_string);
+        self.request(move |runtime, id| runtime.sheet_shown(id, destination, workspace))
+    }
+
+    /// Bound as `call` is.
+    pub fn add_state(self: Pin<&mut Self>, destination: &QString) -> QString {
+        let destination = destination.to_string();
+        let workspace = self.shown_workspace.id().map(str::to_string);
+        self.request(move |runtime, id| runtime.add_state(id, destination, workspace))
     }
 
     pub fn set_workspace(self: Pin<&mut Self>, ws: &QString) -> QString {

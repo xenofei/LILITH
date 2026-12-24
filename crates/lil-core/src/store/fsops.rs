@@ -949,6 +949,15 @@ pub fn remove_if(
     }
 }
 
+/// Opens the existing file `path` for reading with `FILE_SHARE_READ` only
+/// (`lil_platform::fs::open_shared`): while the handle is held nobody can write to the file,
+/// rename it or delete it. The pinned backup tool's check holds one from the hash until restic
+/// has started (`backup::pin`).
+#[allow(clippy::disallowed_methods)]
+pub fn open_read_denying_writes(path: &Path) -> std::io::Result<std::fs::File> {
+    lil_platform::fs::open_shared(path, lil_platform::fs::Share::Read)
+}
+
 /// Sets or clears `FILE_ATTRIBUTE_READONLY`.
 #[allow(clippy::disallowed_methods)]
 pub fn set_readonly(path: &Path, on: bool) -> std::io::Result<()> {
@@ -959,6 +968,38 @@ pub fn set_readonly(path: &Path, on: bool) -> std::io::Result<()> {
 #[allow(clippy::disallowed_methods)]
 pub fn copy_new(from: &Path, to: &Path) -> std::io::Result<u64> {
     lil_platform::fs::copy_new(from, to)
+}
+
+/// [`copy_new`] of the log `from` while holding its append lock ([`append_locked`],
+/// [`append_line_locked`]), so the copy never holds half of a line another process is
+/// appending. The lock is polled with the store's backoff for [`super::write::RETRY_BUDGET`];
+/// on a blocking thread, since it sleeps. `from` is never made: a missing one is `NotFound`.
+/// `on_held` runs each time the lock is found held, before the wait (a test's barrier).
+///
+/// # Errors
+/// `WouldBlock` when the lock stayed held past the budget; then the open's or the copy's error.
+#[allow(clippy::disallowed_methods)]
+pub fn copy_new_locked(from: &Path, to: &Path, on_held: &dyn Fn()) -> std::io::Result<u64> {
+    use super::write::{RETRY_BUDGET, RETRY_CAP, RETRY_FIRST};
+    let file = OpenOptions::new().read(true).open(long_path(from))?;
+    let start = std::time::Instant::now();
+    let mut pause = RETRY_FIRST;
+    loop {
+        if let Some(lock) = lil_platform::fs::try_lock_append(&file)? {
+            let copied = lil_platform::fs::copy_new(from, to);
+            drop(lock);
+            return copied;
+        }
+        on_held();
+        if start.elapsed() >= RETRY_BUDGET {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "the log's append lock stayed held past the retry budget",
+            ));
+        }
+        std::thread::sleep(pause.min(RETRY_BUDGET.saturating_sub(start.elapsed())));
+        pause = (pause * 2).min(RETRY_CAP);
+    }
 }
 
 /// Sets a damaged or foreign-version `telemetry.db` aside: it and its `-wal`, `-shm` and

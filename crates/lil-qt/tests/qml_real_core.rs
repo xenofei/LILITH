@@ -11,12 +11,22 @@
 //! test channel (the first the default), and runs the copy there with `LIL_QML_REAL_CORE=1`: its
 //! `Core` connects as lil-image's does and starts that folder's core. Afterwards the channel's core
 //! is stopped and the folder removed.
+//!
+//! `LIL_QML_REAL_CORE_BACKUPS_TEST` names a second file, `tst_real_core_backups.qml`, run the same
+//! way on a channel of its own: the real Backups panel adds a drive and its recovery sheet is
+//! acknowledged to the real core (Appendix L "The recovery sheet"). That channel's core sees a
+//! folder of the test's as its only volume (`LIL_TEST_FAKE_VOLUMES`), runs the stand-in
+//! `lil-test-restic` as restic (`LIL_TEST_RESTIC_EXE`, scripted by `LIL_TEST_RESTIC_SCRIPT`) and
+//! keeps the password in a test channel's in-memory store: nothing reaches a real drive, restic,
+//! Credential Manager, Task Scheduler or a real `suite.toml` (OPS-090).
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use lil_testkit::{TestEnv, ensure_built};
+use serde_json::json;
 
 fn var(name: &str) -> PathBuf {
     PathBuf::from(
@@ -28,14 +38,103 @@ fn var(name: &str) -> PathBuf {
 #[test] // spec: APP-006, ARCH-030, ARCH-090, ARCH-100, APP-034
 #[ignore = "CTest's tst_real_core runs it: it needs the QML test runner that CMake builds"]
 fn the_shell_s_workspace_paths_against_a_real_core() {
-    let runner = var("LIL_QML_RUNNER");
-    let qml = var("LIL_QML_REAL_CORE_TEST");
     let env = TestEnv::new();
     let a = env.make_workspace("a");
     let b = env.make_workspace("b");
     env.register_workspace(&a, true);
     env.register_workspace(&b, false);
+    // Canonical, as the core lists them: TEMP can be an 8.3 short path (GitHub's runners), and the
+    // QML compares the paths as text.
+    run_real_core(
+        "LIL_QML_REAL_CORE_TEST",
+        &env,
+        &[
+            (
+                "LIL_QML_WS_A".into(),
+                std::fs::canonicalize(&a).expect("canonical a").into(),
+            ),
+            (
+                "LIL_QML_WS_B".into(),
+                std::fs::canonicalize(&b).expect("canonical b").into(),
+            ),
+        ],
+    );
+}
 
+/// The real Backups panel against a real test-channel core: it adds a folder of the test's as a
+/// backup drive, approved through the app's own `app/confirmation.answer`, and once its recovery
+/// sheet is drawn the core hears `backup/sheet_shown` and lists the drive; not drawn (the panel
+/// hidden), the drive isn't listed (`tst_real_core_backups.qml`). The core's log then says the
+/// drive was added and its sheet heard, and never that its sheet went unacknowledged.
+#[test] // spec: OPS-050
+#[ignore = "CTest's tst_real_core runs it: it needs the QML test runner that CMake builds"]
+fn the_backups_panel_acknowledges_its_sheet_to_a_real_core() {
+    let env = TestEnv::new();
+    let ws = env.make_workspace("w");
+    env.register_workspace(&ws, true);
+    let drive = env.root().join("drives").join("BLUE");
+    std::fs::create_dir_all(&drive).expect("the drive's folder");
+    let volumes = env.root().join("volumes.json");
+    let volume = json!([{"guid": "{aaaaaaaa-0000-0000-0000-000000000001}", "label": "BLUE",
+                         "root": drive, "kind": "removable", "disk": 11}]);
+    std::fs::write(&volumes, volume.to_string()).expect("volumes.json");
+    let script = env.root().join("restic-script.json");
+    let row = |args: &[&str], stdout: &[String]| json!({"args_contain": args, "stdout": stdout, "exit": 0});
+    let init = json!({"message_type": "initialized", "id": "5f1e00aa", "repository": "x"});
+    let rows = json!([
+        row(&["init"], &[init.to_string()]),
+        row(&["unlock"], &[]),
+        row(&["snapshots"], &["[]".to_string()]),
+    ]);
+    std::fs::write(&script, rows.to_string()).expect("restic-script.json");
+    let path = |p: &Path| OsString::from(p);
+    run_real_core(
+        "LIL_QML_REAL_CORE_BACKUPS_TEST",
+        &env,
+        &[
+            ("LIL_TEST_FAKE_VOLUMES".into(), path(&volumes)),
+            (
+                "LIL_TEST_RESTIC_EXE".into(),
+                path(&ensure_built().test_restic),
+            ),
+            ("LIL_TEST_RESTIC_SCRIPT".into(), path(&script)),
+            (
+                "LIL_TEST_RESTIC_LOG".into(),
+                path(&env.root().join("restic-calls.jsonl")),
+            ),
+        ],
+    );
+    // The core's own account, from its log files.
+    let mut log = String::new();
+    for entry in std::fs::read_dir(env.env.logs_dir()).expect("the core's logs") {
+        let entry = entry.expect("a log file");
+        log.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
+    }
+    assert!(
+        log.contains("a backup drive was added"),
+        "the core added the drive:\n{log}"
+    );
+    assert!(
+        log.contains("a new backup drive's recovery sheet is on screen: the add stands"),
+        "the core heard backup/sheet_shown:\n{log}"
+    );
+    for never in [
+        "recovery sheet was never acknowledged",
+        "recovery sheet never reached",
+        "recovery sheet would never be seen",
+        "backup/sheet_shown refused",
+        "acknowledged too late",
+    ] {
+        assert!(!log.contains(never), "{never}:\n{log}");
+    }
+}
+
+/// Runs the QML file `qml_var` names in the runner, copied as `lil-image.exe` beside the test
+/// binaries' `lil-core.exe` and `lil.exe`, on `env`'s channel with `vars` besides; then stops the
+/// channel's core. Fails unless the runner ends well with 0 failed.
+fn run_real_core(qml_var: &str, env: &TestEnv, vars: &[(OsString, OsString)]) {
+    let runner = var("LIL_QML_RUNNER");
+    let qml = var(qml_var);
     let folder = tempfile::Builder::new()
         .prefix("lil-qml-real-core-")
         .tempdir()
@@ -65,16 +164,7 @@ fn the_shell_s_workspace_paths_against_a_real_core() {
         .env("PATH", path)
         .env("LIL_QML_REAL_CORE", "1")
         .env("LIL_QML_LIL", folder.path().join("lil.exe"))
-        // Canonical, as the core lists them: TEMP can be an 8.3 short path (GitHub's runners), and
-        // the QML compares the paths as text.
-        .env(
-            "LIL_QML_WS_A",
-            std::fs::canonicalize(&a).expect("canonical a"),
-        )
-        .env(
-            "LIL_QML_WS_B",
-            std::fs::canonicalize(&b).expect("canonical b"),
-        )
+        .envs(vars.iter().cloned())
         .env(
             "QT_QPA_PLATFORM",
             "offscreen:configfile=offscreen-screen.json",
@@ -112,11 +202,13 @@ fn the_shell_s_workspace_paths_against_a_real_core() {
 
     assert!(
         status.is_some_and(|s| s.success()),
-        "tst_real_core ended {status:?} (see its output above)"
+        "{} ended {status:?} (see its output above)",
+        qml.display()
     );
     assert!(
         stdout.contains("Totals: ") && stdout.contains(" 0 failed"),
-        "tst_real_core's totals (see its output above)"
+        "{}'s totals (see its output above)",
+        qml.display()
     );
     // A scanner may still hold a copy for a moment.
     for _ in 0..50 {

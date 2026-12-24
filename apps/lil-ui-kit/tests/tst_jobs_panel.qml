@@ -918,6 +918,67 @@ TestCase {
                   2000, known.titleText)
     }
 
+    // Plan 6c's job kinds and phase keys read as Appendix L's words, from the map lil
+    // reads too; a phase that is words already (the integrity check's) shows as it is, and
+    // ComfyUI's phases still read as theirs.
+    function test_backup_restore_and_integrity_jobs_read_as_words() { // spec: APP-114, APP-133
+        const t = load({jobs: [job("j1", {kind: "backup.run", phase: "staging"})]})
+        const r = row(t.panel, "j1")
+        tryVerify(() => r.titleText.indexOf("Backup") === 0, 2000, r.titleText)
+        const phases = [["backup.run", "staging", "Getting ready"],
+                        ["backup.run", "backup", "Backing up files"],
+                        ["backup.run", "second pass", "Catching files that changed"],
+                        ["backup.run", "retention", "Removing old backups"],
+                        ["backup.run", "check", "Checking the backups"],
+                        ["backup.restore", "restore", "Restoring files"],
+                        ["backup.restore", "verify", "Checking restored files"],
+                        ["backup.restore", "overlay", "Putting local data in place"],
+                        ["integrity.run", "Checking sealed files and databases",
+                         "Checking sealed files and databases"],
+                        ["comfy.prompt", "sampling", "Sampling"]]
+        const kinds = {"backup.run": "Backup", "backup.restore": "Restore from backup",
+                       "integrity.run": "Integrity check", "comfy.prompt": "ComfyUI prompt"}
+        for (const [kind, phase, words] of phases) {
+            t.core.emit("jobs", "event", {kind: "job", job: job("j1", {kind: kind, phase: phase,
+                                                                       updated: iso()})})
+            tryVerify(() => r.titleText.indexOf(kinds[kind]) === 0
+                      && r.statusText.indexOf(words) >= 0, 2000, r.titleText + " / " + r.statusText)
+            if (words !== phase)
+                verify(r.statusText.indexOf(phase) < 0, "no raw key: " + r.statusText)
+        }
+    }
+
+    // A failed job's error `detail` (restic's own text) is under its plain message in a
+    // "Details" section, collapsed till opened; never in the status line. A job with none has no
+    // such section.
+    function test_a_failed_jobs_detail_is_collapsed_under_its_message() { // spec: APP-114, OPS-076
+        const err = {code: "backup.tool", category: "external_down", retry: "after_resolve", trace_id: "t",
+                     message: "The backup tool stopped with an error. Details below.",
+                     detail: {text: "Fatal: it broke", untrusted: true}}
+        const failed = job("d1", {kind: "backup.run", status: "failed", substatus: null, finished: iso(1000),
+                                  error: err})
+        const plain = job("d2", {kind: "backup.run", status: "failed", substatus: null, finished: iso(1000),
+                                 error: Object.assign({}, err, {detail: undefined})})
+        const t = load({jobs: [failed, plain]})
+        const r = row(t.panel, "d1")
+        tryVerify(() => r.statusText.indexOf("The backup tool stopped with an error. Details below.") >= 0,
+                  2000, r.statusText)
+        verify(r.statusText.indexOf("broke") < 0, "not in the line: " + r.statusText)
+        compare(r.detailText, "Fatal: it broke")
+        verify(r.details.visible, "a Details section")
+        compare(r.details.title, "Details")
+        verify(!r.details.expanded, "collapsed")
+        // A click lands where the header is laid out: wait till the window's layout is done (a
+        // click sent before it can hit the section's old place).
+        verify(waitForPolish(t.window), "laid out")
+        tryVerify(() => r.details.header.width > 0 && r.details.header.height > 0, 2000, "sized")
+        mouseClick(r.details.header)
+        tryVerify(() => r.details.expanded, 2000, "opened")
+        const other = row(t.panel, "d2")
+        compare(other.detailText, "")
+        verify(!other.details.visible, "none without a detail")
+    }
+
     // ARCH-025's backstop: a job too large to list comes as a stub of its id and status. Its row
     // names it by its id with "too large to list", no kind or origin made up; the job's next
     // event, whole, replaces it.

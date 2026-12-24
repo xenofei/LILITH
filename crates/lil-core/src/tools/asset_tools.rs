@@ -234,7 +234,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use lil_protocol::app::{ConfirmFacts, TouchAccess};
+use lil_protocol::app::{ConfirmFacts, TouchAccess, TrashFacts};
 use lil_protocol::codes::{
     ASSET_IN_USE, ASSET_IN_USE_MESSAGE, ASSET_LINK_EXTERNAL, ASSET_UNKNOWN, CORE_BUG,
     MANIFEST_NEEDS_REPAIR, PARAMS_INVALID, REF_HASH_MISMATCH, REF_INVALID, STATE_UNAVAILABLE,
@@ -3485,14 +3485,14 @@ async fn trash_facts(
         .filter(|v| !v.unrecorded)
         .map(|v| v.version.to_string())
         .collect();
-    Ok(Some(ConfirmFacts {
+    Ok(Some(ConfirmFacts::Trash(TrashFacts {
         dependents_total: u32::try_from(dependents.len()).unwrap_or(u32::MAX),
         dependents,
         versions,
         locked_total: u32::try_from(locked.len()).unwrap_or(u32::MAX),
         locked,
         versions_truncated: false,
-    }))
+    })))
 }
 
 /// The paths the asset's manifests `locks`, workspace-relative under the folder as it is now,
@@ -3535,6 +3535,9 @@ fn trash_meta(services: &AssetServices) -> ToolMeta {
             let services = services.clone();
             Box::pin(async move { trash_facts(&services, i).await })
         })),
+        stored: None,
+        finished: None,
+        replay: None,
     }
 }
 

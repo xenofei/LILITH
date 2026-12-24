@@ -58,6 +58,133 @@ pub const NAMES: &[&str] = &[
     // After `asset.trash` moved the whole asset folder to the trash, before the index hears
     // of it (plan 4b, Task 11; CORE-157).
     "store.after_asset_trash",
+    // Plan 6c: in the dispatcher, after a call's idempotency row is finished and before its
+    // tool's `finished` hook (a test's hook panics here; an error is ignored); and an error
+    // at the line cap makes a mutating tool's `ok` count as too large to send.
+    "tools.before_finished",
+    "tools.result_too_large",
+    // Plan 6c: in the dispatcher, when a call ended before its tool's `finished` hook, before
+    // its stored idempotency row is released: the release waits while it errs, a minute at
+    // most (a test retries the key meanwhile).
+    "tools.before_unsettled_release",
+    // Plan 6c: in the dispatcher, when a retry's key finds a stored `ok` whose tool has a
+    // `replay` hook, after the row was read and before the hook is asked: the replay waits
+    // while it errs, a minute at most.
+    "tools.before_replay_hook",
+    // Plan 6c: an error makes the release of an undone call's idempotency row fail (as a
+    // database that can't be written would), in the dispatcher and in a tool's later release.
+    "tools.row_release",
+    // Plan 6c: in an add that made the password, after its answer was stored and before it
+    // waits to know the answer reached the app: the add waits while it errs, a minute at most.
+    "backup.before_delivery_wait",
+    // Plan 6c: in `backup.run`, after its job was submitted and before the call announces it:
+    // the call waits while it errs, a minute at most (a test holds it here until the job has
+    // ended).
+    "backup.run_submitted",
+    // Plan 6c: in a `backup.run` job, after it claimed the run and before its first
+    // destination: the job waits while it errs, a minute at most (a test cancels it here).
+    "backup.run_claimed",
+    // Plan 6c: in a `backup.run` job, after it released the run and before its end change is
+    // queued: the job waits while it errs, a minute at most (a test starts a run here).
+    "backup.run_ended",
+    // Plan 6c: in a `backup.run` job's completion when it never ran (cancelled while it waited
+    // in its lane), after it released the run and before its end change is queued: it waits
+    // while it errs, a minute at most (a test starts a run here).
+    "backup.run_never_ran",
+    // Plan 6c: hit when a hold at a fail point (a test's hook erring there while the core
+    // waits, a minute at most) ran out instead of being released, so a test can fail on it;
+    // its result is ignored ([`FailPoints::hold_ran_out`]).
+    "failpoints.hold_ran_out",
+    // Plan 6c: when a new backup drive's sheet wasn't acknowledged by the app that asked,
+    // before the core undoes the add: an error skips that undo, as if the core had stopped
+    // there (its next start undoes the add).
+    "backup.before_unseen_undo",
+    // Plan 6c: after the app that asked acknowledged a new backup drive's sheet
+    // (`backup/sheet_shown`), before the add drops its entry and is announced: the add waits
+    // while it errs, a minute at most.
+    "backup.before_unseen_clear",
+    // Plan 6c: an error makes `backup/sheet_shown` count as late, as if the add's wait for it
+    // had ended: it is refused and the add undone.
+    "backup.sheet_late",
+    // Plan 6c: an error makes the core close the connection of a `backup/sheet_shown` it took
+    // instead of answering it, so the app can't tell whether it was heard.
+    "backup.sheet_answer_lost",
+    // Plan 6c: an error makes the core close the connection of a `backup/sheet_shown` before it
+    // weighs it, so the add's wait ends as for a caller that left.
+    "backup.sheet_request_lost",
+    // Plan 6c: in `backup/sheet_shown`, before the acknowledgement is weighed against the end
+    // of the add's wait: it waits while it errs, a minute at most.
+    "backup.before_sheet_decision",
+    // Plan 6c: in `backup/add_state`, after it read which drives are hidden and before it
+    // reads the records (a test runs code here; an error changes nothing).
+    "backup.before_add_state_records",
+    // Plan 6c: in a replay of a stored `backup.destination_add`, after it read that the drive
+    // is hidden and before it checks it by name (a test runs code here; an error changes
+    // nothing).
+    "backup.before_gone_check",
+    // Plan 6c: in a retry of the new drives a start left, with the destinations' lock held and
+    // before anything is decided (a test runs code here; an error changes nothing).
+    "backup.before_left_retry",
+    // Plan 6c: at each look of the retry of the new drives a start left, before it reads
+    // whether one is due (a test counts the looks here; an error changes nothing).
+    "backup.left_look",
+    // Plan 6c: in `backup.destination_remove`, before it waits for the destinations' lock (a
+    // test runs code here; an error changes nothing).
+    "backup.before_remove_lock",
+    // Plan 6c: in `backup/sheet_shown`, once the add's mark is cleared and before the add is
+    // decided (a test runs code here, a fault included; erring, the clear reports an error
+    // though it committed).
+    "backup.mark_cleared",
+    // Plan 6c: as the core reads whether an open add's mark is on disk, to decide it (errs: the
+    // mark can't be read).
+    "backup.mark_read",
+    // Plan 6c: in the hub's open of a workspace, after the keys still pending of new backup
+    // drives' adds undone while it wasn't open here were released, and before the rest of the
+    // open (a test runs code here; an error changes nothing).
+    "workspace.pending_keys_released",
+    // Plan 6c: an error makes a new backup drive's mark fail to clear (as a database that
+    // can't be written would).
+    "backup.unseen_clear",
+    // Plan 6c: an error makes `backup.destination_remove`'s flag on a new drive's mark fail
+    // (as a database that can't be written would): nothing is removed.
+    "backup.unseen_flag",
+    // Plan 6c: an error makes the release of an unseen add's idempotency key fail (as a
+    // database that can't be written would): at the start or a retry, its drive is held; in a
+    // workspace's open, or its retry, the key is refused till it is released.
+    "backup.key_release",
+    // Plan 6c: once an unseen add's released key is no longer held, in a retry of the new
+    // drives a start left, or as a workspace's pending keys are released (its open, or its
+    // retry): a test runs code here; an error changes nothing.
+    "backup.key_unheld",
+    // Plan 6c: an error makes the new backup drives' marks unreadable (as a database that
+    // can't be read would), at the core's start, at `backup.destination_remove`'s read, and as
+    // a workspace opens (or its retry), where every stored add's replay is then refused.
+    "backup.unseen_read",
+    // Plan 6c: at the core's start, before its pass over the new backup drives a stopped core
+    // left marked: the pass waits while it errs, a minute at most.
+    "backup.before_unseen_pass",
+    // Plan 6c: an error makes what a backup drive's runs learned unreadable (as a database
+    // that can't be read would) for `lil doctor`'s backup checks.
+    "backup.learned_read",
+    // Plan 6c: after a restored workspace's local data was copied into its temporary folder,
+    // before that folder is renamed into place (a test fails the fill here; Appendix L
+    // "Bringing work back").
+    "restore.before_fill_rename",
+    // Plan 6c: in an integrity step, after a file's first block is read: the step waits while
+    // it errs, a minute at most (a test holds a step here, mid-hash).
+    "integrity.mid_hash",
+    // Plan 6c: in an integrity step, as a database's `quick_check` starts: the step waits while
+    // it errs, a minute at most (a test holds a step here, in its database phase).
+    "integrity.mid_check",
+    // Plan 6c: in the integrity pass's idle look, once it found nothing holding the pass off
+    // (a test runs code here; an error changes nothing).
+    "integrity.idle_look",
+    // Plan 6c: at each look of the integrity pass's idle steps, whatever holds the pass off (a
+    // test counts the looks here; an error changes nothing).
+    "integrity.look",
+    // Plan 6c: in an integrity step, once the end of its cycle was saved (a test runs code
+    // here; an error changes nothing).
+    "integrity.cycle_done",
     // After `collection.delete` put the deleted entry in the trash, before the YAML edit takes
     // it out of `registry/collections.yaml` (plan 4b, Task 9; CORE-155).
     "collections.after_payload",
@@ -251,6 +378,17 @@ impl FailPoints {
             Some(action) => Err(action.fire(name)),
             None => Ok(()),
         }
+    }
+
+    /// A hold at the point `name` (the core waiting while it errs, a minute at most) ran out
+    /// instead of being released by the test: says so, and runs `failpoints.hold_ran_out`, so
+    /// a test can tell it from its own release (its result is ignored).
+    pub fn hold_ran_out(&self, name: &str) {
+        tracing::warn!(
+            point = name,
+            "a fail point's hold ran out, so the core goes on"
+        );
+        let _ = self.hit("failpoints.hold_ran_out");
     }
 
     /// Adds a hook that runs at the point `name` (in-process tests).

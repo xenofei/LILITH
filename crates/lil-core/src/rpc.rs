@@ -51,6 +51,22 @@
 //!   outcome goes to the dispatcher's error sink (the recent errors) with the method as its
 //!   tool. A verified `ui:*` session that can answer confirmations counts in the
 //!   [`crate::confirm::UiPresence`] while its connection is open.
+//!   Protocol 1.5's `backup/password` (Appendix L "The password") is not a tool and not an
+//!   `app/*` method: it goes to the backup module's guard ([`Operations::answer`]) for a `cli`
+//!   session that shares `backups.v1`, and every other session gets `caller.not_allowed` with
+//!   [`NOT_ALLOWED`]. It is outside the dispatcher, so outside the call journal, idempotency
+//!   and the recent errors; a refusal is logged with the destination id and the client's
+//!   process id, and the answer, which holds the password, never is.
+//!   `backup/reconnectable` and `backup/reconnect` (Appendix L "`lil backup`") are not tools
+//!   either: they go to the backup services for a `cli` session whose hello said
+//!   `non_interactive: false` and that shares `backups.v1` (else `caller.not_allowed`), each
+//!   with an in-flight permit, outside the call journal and idempotency; the password is never
+//!   logged. `backup/sheet_shown` (Appendix L "The recovery sheet") goes to the backup services
+//!   for a `ui:*` session that shares `backups.v1` (else `caller.not_allowed`: only the app
+//!   adds a drive), with an in-flight permit, outside the call journal and idempotency: they
+//!   answer it only for the session that got the add's answer. `backup/add_state` goes to them
+//!   the same way, for any `ui:*` or `cli` session that shares `backups.v1`, and changes
+//!   nothing.
 //!   `core/drain` and `lil/*` run on the connection's reader ([`Router::runs_inline`]): they
 //!   are cheap and take no in-flight permit, so they are not refused or delayed for want of
 //!   one. Reading stays in order, though: one read after a request that waits for a permit
@@ -90,6 +106,19 @@
 //! `since_seq` cursor for a topic not in `topics`, is -32602; the results are
 //! `Outcome<SubscribeResult>` and `Outcome<UnsubscribeResult>`.
 //!
+//! **Delivery.** A `tools/call` of a tool with a `finished` hook (`backup.destination_add`) is
+//! written here, not by the transport: the router waits until the connection's writer has
+//! written the answer ([`ConnCtx::deliver_response`]) and tells the call's
+//! [`Delivery`](crate::tools::Delivery) whether it did. A connection that closed before the
+//! answer, a writer that stopped, a write that failed, an answer over the line cap, and an
+//! answer that hasn't reached the pipe within `CoreConfig::deliver_within` (30 s; the wait
+//! counts from the answer, so lines queued before it, events included, use it up) all count
+//! as not delivered; past that deadline the connection closes and the answer is never
+//! written. The deadline is on the answer reaching the pipe, not on the client reading it: a
+//! client that never reads is caught only once the pipe's buffer is full, and an answer the
+//! pipe takes counts as delivered. Bytes in the pipe may still go unread if the client dies
+//! before it reads them; the core can't tell. Other calls are answered as before.
+//!
 //! Hello handling follows a fixed order. `protocol` is read first and alone
 //! ([`peek_protocol`]), so a client of any version gets the frozen refusal before any other
 //! field is checked; only then are the params parsed strictly (-32602 on an unknown field).
@@ -126,6 +155,9 @@ use serde::{Deserialize as _, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::backup::secret::{
+    NOT_ALLOWED, Operations, RECONNECT_NEEDS_TERMINAL, Refusal, Store, is_destination_id,
+};
 use crate::config::CoreConfig;
 use crate::confirm::{
     ConfState, Confirm, ConfirmRequest, ConfirmationRow, ListState, can_answer,
@@ -139,6 +171,7 @@ use crate::lifecycle::{DrainReason, Lifecycle};
 use crate::meter::Caps;
 use crate::session::Session;
 use crate::store::WsPath;
+use crate::tools::backup_tools::{ADD_STATE_NOT_ALLOWED, Backups, SHEET_NOT_YOURS, SheetAnswer};
 use crate::tools::{Dispatcher, ThumbState, Thumbnails, thumbs_request_px};
 use crate::transport::{ConnCtx, ConnObserver, Router};
 use crate::workspace::{WorkspaceRef, resolve_workspace};
@@ -190,6 +223,8 @@ pub struct RpcRouter {
     trusted: TrustedDirs,
     engine_tokens: Arc<dyn EngineTokens>,
     hello_timeout: Duration,
+    /// `CoreConfig::deliver_within` (module docs, "Delivery").
+    deliver_within: Duration,
     /// `c_<16 hex>`, minted once per core.
     instance_id: String,
     core: CoreInfo,
@@ -211,12 +246,22 @@ pub struct RpcRouter {
     desktop: Option<Arc<DesktopSettingsStore>>,
     /// The thumbnail cache `app/thumbs.request` asks; `None`: the method is -32601.
     thumbs: Option<Arc<dyn Thumbnails>>,
+    /// The backup operations and the secret store `backup/password` reads; `None`: the method
+    /// is -32601.
+    backup: Option<(Arc<Operations>, Arc<dyn Store>)>,
+    /// The backup services `backup/reconnectable`, `backup/reconnect` and `backup/sheet_shown`
+    /// ask; `None`: the methods are -32601.
+    backups: Option<Arc<Backups>>,
     /// Told when a session is established and when its connection ends.
     observers: Vec<Arc<dyn ConnObserver>>,
     /// Unit tests only: requests with this method panic (`CoreConfig::panic_on_method`).
     #[cfg(test)]
     panic_on_method: Option<&'static str>,
 }
+
+/// Why `backup/password` gave no password: the guard's refusal, with the destination's label
+/// when there is no password for it and its record can be read.
+struct Unanswered(Refusal, Option<String>);
 
 impl RpcRouter {
     /// A router for the core configured by `cfg`, serving the pipe `pipe`, whose tool calls go
@@ -237,6 +282,7 @@ impl RpcRouter {
             trusted: cfg.trusted.clone(),
             engine_tokens: cfg.engine_tokens.clone(),
             hello_timeout: cfg.hello_timeout,
+            deliver_within: cfg.deliver_within,
             instance_id: cfg.ids.id("c"),
             core: CoreInfo {
                 pid: std::process::id(),
@@ -252,6 +298,8 @@ impl RpcRouter {
             caps: None,
             desktop: None,
             thumbs: None,
+            backup: None,
+            backups: None,
             observers: Vec::new(),
             #[cfg(test)]
             panic_on_method: cfg.panic_on_method,
@@ -279,6 +327,25 @@ impl RpcRouter {
         self
     }
 
+    /// Serves `backup/password` from `operations` and `secrets` (Appendix L "The password").
+    #[must_use]
+    pub fn with_backup(
+        mut self,
+        operations: Arc<Operations>,
+        secrets: Arc<dyn Store>,
+    ) -> RpcRouter {
+        self.backup = Some((operations, secrets));
+        self
+    }
+
+    /// Serves `backup/reconnectable`, `backup/reconnect` and `backup/sheet_shown` with
+    /// `backups`.
+    #[must_use]
+    pub fn with_backups(mut self, backups: Arc<Backups>) -> RpcRouter {
+        self.backups = Some(backups);
+        self
+    }
+
     /// Also tells `observer` about each session and each connection's end.
     #[must_use]
     pub fn with_observer(mut self, observer: Arc<dyn ConnObserver>) -> RpcRouter {
@@ -289,6 +356,19 @@ impl RpcRouter {
     /// The state of connection `conn_id`; `None` once it has closed.
     pub fn state(&self, conn_id: u64) -> Option<ConnState> {
         self.conns().get(&conn_id).map(|c| c.state.clone())
+    }
+
+    /// Cancelled once the connection `conn_id` has ended (its `closed`), however it ends; one
+    /// already cancelled when it has ended already.
+    fn ended(&self, conn_id: u64) -> CancellationToken {
+        self.conns()
+            .get(&conn_id)
+            .map(|c| c.ended.clone())
+            .unwrap_or_else(|| {
+                let ended = CancellationToken::new();
+                ended.cancel();
+                ended
+            })
     }
 
     fn conns(&self) -> MutexGuard<'_, HashMap<u64, Conn>> {
@@ -507,6 +587,38 @@ impl RpcRouter {
             }
             (ConnState::Ready(session), method::TOOLS_CALL) => {
                 match parse_params::<ToolCallParams>(req.params) {
+                    // A tool whose `finished` hook settles each call learns whether the answer
+                    // was written to this connection (module docs, "Delivery").
+                    Ok(params)
+                        if self
+                            .dispatcher
+                            .registry()
+                            .meta(&params.name)
+                            .finished
+                            .is_some() =>
+                    {
+                        let (tell, delivery) =
+                            crate::tools::Delivery::told(self.ended(conn.conn_id));
+                        let answered = self
+                            .dispatcher
+                            .call_answered(session, params, delivery)
+                            .await;
+                        let response = outcome(id, answered);
+                        let delivered = tokio::time::timeout(
+                            self.deliver_within,
+                            conn.deliver_response(&response),
+                        )
+                        .await;
+                        if delivered.is_err() {
+                            tracing::warn!(
+                                conn_id = conn.conn_id,
+                                "an answer didn't reach the pipe in time; the connection closes"
+                            );
+                            conn.close.cancel();
+                        }
+                        let _ = tell.send(delivered.unwrap_or(false));
+                        return None;
+                    }
                     Ok(params) => outcome(id, self.dispatcher.call(session, params).await),
                     Err(error) => Response::Error {
                         id: Some(id),
@@ -521,6 +633,24 @@ impl RpcRouter {
             (ConnState::Ready(_), method::UNSUBSCRIBE) => self.unsubscribe(conn, id, req.params),
             (ConnState::Ready(session), m) if m.starts_with(method::APP_PREFIX) => {
                 self.admitted_app(conn, id, &session, m, req.params).await
+            }
+            (ConnState::Ready(session), lil_protocol::backup::PASSWORD) => {
+                self.backup_password(conn, id, &session, req.params).await
+            }
+            (
+                ConnState::Ready(session),
+                m @ (lil_protocol::backup::RECONNECTABLE | lil_protocol::backup::RECONNECT),
+            ) => {
+                self.backup_reconnect(conn, id, &session, m, req.params)
+                    .await
+            }
+            (ConnState::Ready(session), lil_protocol::backup::SHEET_SHOWN) => {
+                return self
+                    .backup_sheet_shown(conn, id, &session, req.params)
+                    .await;
+            }
+            (ConnState::Ready(session), lil_protocol::backup::ADD_STATE) => {
+                self.backup_add_state(conn, id, &session, req.params).await
             }
             (ConnState::Ready(_), _) => not_found(id),
         };
@@ -885,6 +1015,386 @@ impl RpcRouter {
         outcome(id, Outcome::Ok(state))
     }
 
+    /// `backup/sheet_shown` (Appendix D; Appendix L "The recovery sheet"): the app that asked
+    /// for an add that made the password shows its recovery sheet. For a `ui:*` session (only
+    /// the app adds a drive) that shares `backups.v1`, else `caller.not_allowed` with
+    /// [`SHEET_NOT_YOURS`]; the backup services answer it only for the session that got the
+    /// add's answer. It counts as a call in flight until it is answered, and a draining core
+    /// answers `core.draining`.
+    /// Outside the call journal and idempotency.
+    async fn backup_sheet_shown(
+        &self,
+        conn: &ConnCtx,
+        id: Id,
+        session: &Session,
+        params: Option<Value>,
+    ) -> Option<Response> {
+        use lil_protocol::backup::{
+            BACKUPS_CAPABILITY, BackupSheetShownParams, BackupSheetShownResult,
+        };
+        let Some(backups) = self.backups.clone() else {
+            return Some(not_found(id));
+        };
+        let p: BackupSheetShownParams = match parse_params(params) {
+            Ok(p) => p,
+            Err(error) => {
+                return Some(Response::Error {
+                    id: Some(id),
+                    error,
+                });
+            }
+        };
+        let trace_id = self.ids.id("t");
+        let refused = |error: ErrorBody| {
+            outcome::<BackupSheetShownResult>(id.clone(), Outcome::Error { error })
+        };
+        // Only the app adds a drive, so only an app's session can have a sheet to confirm.
+        let app = matches!(session.caller, CallerKind::Ui(_));
+        if !app || !session.capabilities.iter().any(|c| c == BACKUPS_CAPABILITY) {
+            tracing::warn!(conn_id = conn.conn_id, caller = %session.caller, destination = %p.destination, trace_id, "backup/sheet_shown refused: the caller can't have a sheet");
+            return Some(refused(ErrorBody::new(
+                &codes::CALLER_NOT_ALLOWED,
+                SHEET_NOT_YOURS,
+                trace_id,
+            )));
+        }
+        let Some(_in_flight) = self.lifecycle.try_call_started() else {
+            tracing::info!(
+                conn_id = conn.conn_id,
+                trace_id,
+                "backup/sheet_shown refused: the core is draining"
+            );
+            return Some(refused(ErrorBody::new(
+                &codes::CORE_DRAINING,
+                "The core is shutting down, so this was not done. Call it again once a core runs.",
+                trace_id,
+            )));
+        };
+        // A test may lose the acknowledgement itself: the connection closes before the core
+        // weighs it, so the add's wait ends as for a caller that left.
+        if backups.sheet_request_lost() {
+            tracing::warn!(conn_id = conn.conn_id, destination = %p.destination, "the fail point closes the connection instead of taking backup/sheet_shown");
+            conn.close.cancel();
+            return None;
+        }
+        match backups
+            .sheet_shown(&session.id, &p.destination, &trace_id)
+            .await
+        {
+            // A test may lose the answer of an acknowledgement taken: the connection closes
+            // instead, so the app can't tell whether it was heard.
+            Ok(SheetAnswer::Answered) if backups.sheet_answer_lost() => {
+                tracing::warn!(conn_id = conn.conn_id, destination = %p.destination, "the fail point closes the connection instead of answering backup/sheet_shown");
+                conn.close.cancel();
+                None
+            }
+            Ok(SheetAnswer::Answered) => Some(outcome(id, Outcome::Ok(BackupSheetShownResult {}))),
+            // Whether the add stands isn't known: closed, as an answer lost is, so the app reads
+            // `backup/add_state` instead of taking a refusal as "not added".
+            Ok(SheetAnswer::Unanswered) => {
+                conn.close.cancel();
+                None
+            }
+            Err(error) => Some(refused(error)),
+        }
+    }
+
+    /// `backup/add_state` (Appendix D; Appendix L "The recovery sheet"): where the add that made
+    /// a destination is, read only. For a `ui:*` or `cli` session that shares `backups.v1`, any
+    /// such session (the app reads it on a new connection), else `caller.not_allowed` with
+    /// [`ADD_STATE_NOT_ALLOWED`]. It counts as a call in flight until it is answered, and a
+    /// draining core answers `core.draining`. Outside the call journal and idempotency.
+    async fn backup_add_state(
+        &self,
+        conn: &ConnCtx,
+        id: Id,
+        session: &Session,
+        params: Option<Value>,
+    ) -> Response {
+        use lil_protocol::backup::{
+            BACKUPS_CAPABILITY, BackupAddStateParams, BackupAddStateResult,
+        };
+        let Some(backups) = self.backups.clone() else {
+            return not_found(id);
+        };
+        let p: BackupAddStateParams = match parse_params(params) {
+            Ok(p) => p,
+            Err(error) => {
+                return Response::Error {
+                    id: Some(id),
+                    error,
+                };
+            }
+        };
+        let trace_id = self.ids.id("t");
+        let refused = |error: ErrorBody| {
+            outcome::<BackupAddStateResult>(id.clone(), Outcome::Error { error })
+        };
+        let owner = matches!(session.caller, CallerKind::Ui(_) | CallerKind::Cli);
+        if !owner || !session.capabilities.iter().any(|c| c == BACKUPS_CAPABILITY) {
+            tracing::warn!(conn_id = conn.conn_id, caller = %session.caller, destination = %p.destination, trace_id, "backup/add_state refused: the caller can't read it");
+            return refused(ErrorBody::new(
+                &codes::CALLER_NOT_ALLOWED,
+                ADD_STATE_NOT_ALLOWED,
+                trace_id,
+            ));
+        }
+        let Some(_in_flight) = self.lifecycle.try_call_started() else {
+            tracing::info!(
+                conn_id = conn.conn_id,
+                trace_id,
+                "backup/add_state refused: the core is draining"
+            );
+            return refused(ErrorBody::new(
+                &codes::CORE_DRAINING,
+                "The core is shutting down, so this was not done. Call it again once a core runs.",
+                trace_id,
+            ));
+        };
+        match backups.add_state(&p.destination, &trace_id).await {
+            Ok(read) => outcome(id, Outcome::Ok(read)),
+            Err(error) => refused(error),
+        }
+    }
+
+    /// `backup/reconnectable` and `backup/reconnect` (Appendix D; Appendix L "`lil backup`"),
+    /// for `lil backup reconnect` alone: a `cli` session whose hello said
+    /// `non_interactive: false` and that shares `backups.v1`, else `caller.not_allowed` with
+    /// [`RECONNECT_NEEDS_TERMINAL`]. Each counts as a call in flight until it is answered, and a
+    /// draining core answers `core.draining`. Outside the call journal and idempotency; the
+    /// password is never logged.
+    async fn backup_reconnect(
+        &self,
+        conn: &ConnCtx,
+        id: Id,
+        session: &Session,
+        m: &str,
+        params: Option<Value>,
+    ) -> Response {
+        use lil_protocol::backup::{
+            BACKUPS_CAPABILITY, BackupReconnectParams, BackupReconnectResult,
+            BackupReconnectableParams, BackupReconnectableResult, RECONNECT,
+        };
+        let Some(backups) = self.backups.clone() else {
+            return not_found(id);
+        };
+        let trace_id = self.ids.id("t");
+        let refused = |error: ErrorBody| {
+            if m == RECONNECT {
+                outcome::<BackupReconnectResult>(id.clone(), Outcome::Error { error })
+            } else {
+                outcome::<BackupReconnectableResult>(id.clone(), Outcome::Error { error })
+            }
+        };
+        let why = if session.caller != CallerKind::Cli {
+            Some("the caller isn't cli")
+        } else if session.non_interactive {
+            Some("the session is non-interactive")
+        } else if !session.capabilities.iter().any(|c| c == BACKUPS_CAPABILITY) {
+            Some("the session doesn't share backups.v1")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            tracing::warn!(conn_id = conn.conn_id, caller = %session.caller, method = m, why, trace_id, "backup reconnect refused");
+            return refused(ErrorBody::new(
+                &codes::CALLER_NOT_ALLOWED,
+                RECONNECT_NEEDS_TERMINAL,
+                trace_id,
+            ));
+        }
+        let Some(_in_flight) = self.lifecycle.try_call_started() else {
+            tracing::info!(
+                conn_id = conn.conn_id,
+                method = m,
+                trace_id,
+                "backup reconnect refused: the core is draining"
+            );
+            return refused(ErrorBody::new(
+                &codes::CORE_DRAINING,
+                "The core is shutting down, so this was not done. Call it again once a core runs.",
+                trace_id,
+            ));
+        };
+        if m == RECONNECT {
+            let mut p: BackupReconnectParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(error) => {
+                    return Response::Error {
+                        id: Some(id),
+                        error,
+                    };
+                }
+            };
+            let answer = backups
+                .reconnect(&p.volume_guid, &p.repo_id, &p.password, &trace_id)
+                .await;
+            zeroize::Zeroize::zeroize(&mut p.password);
+            match answer {
+                Ok(result) => outcome(id, Outcome::Ok(result)),
+                Err(error) => refused(error),
+            }
+        } else {
+            if let Err(error) = parse_params::<BackupReconnectableParams>(params) {
+                return Response::Error {
+                    id: Some(id),
+                    error,
+                };
+            }
+            match backups.reconnectable(&trace_id).await {
+                Ok(result) => outcome(id, Outcome::Ok(result)),
+                Err(error) => refused(error),
+            }
+        }
+    }
+
+    /// `backup/password` (module docs; Appendix L "The password"): the guard's answer for a
+    /// `cli` session sharing `backups.v1`. A refusal is `caller.not_allowed` with
+    /// [`NOT_ALLOWED`], logged with the destination id (when the params hold one) and the
+    /// client's process id; a destination that isn't an id is `params.invalid`. The guard comes
+    /// before any lookup of the destination, so a well-formed id that no destination has gets the
+    /// guard's refusal too (no operation can be open for it), and no caller it refuses learns
+    /// which ids exist. The right restic with no password on this PC is
+    /// `backup.wrong_password`, naming the destination's label (its id when its record can't
+    /// be read); a store that fails is `store.io`. The answer is never logged.
+    async fn backup_password(
+        &self,
+        conn: &ConnCtx,
+        id: Id,
+        session: &Session,
+        params: Option<Value>,
+    ) -> Response {
+        use lil_protocol::backup::{
+            BACKUPS_CAPABILITY, BackupPasswordParams, BackupPasswordResult,
+        };
+        let Some((operations, secrets)) = self.backup.clone() else {
+            return not_found(id);
+        };
+        let trace_id = self.ids.id("t");
+        // An early refusal still names the destination asked for, when it is an id.
+        let asked = params
+            .as_ref()
+            .and_then(|p| p.get("destination"))
+            .and_then(Value::as_str)
+            .filter(|d| is_destination_id(d))
+            .unwrap_or("-")
+            .to_string();
+        let refuse = |why: &str, destination: &str| {
+            tracing::warn!(
+                conn_id = conn.conn_id,
+                client_pid = session.client_pid,
+                caller = %session.caller,
+                destination,
+                why,
+                trace_id,
+                "backup/password refused"
+            );
+            let error = ErrorBody::new(&codes::CALLER_NOT_ALLOWED, NOT_ALLOWED, trace_id.clone());
+            outcome::<BackupPasswordResult>(id.clone(), Outcome::Error { error })
+        };
+        if session.caller != CallerKind::Cli {
+            return refuse("the caller isn't cli", &asked);
+        }
+        if !session.capabilities.iter().any(|c| c == BACKUPS_CAPABILITY) {
+            return refuse("the session doesn't share backups.v1", &asked);
+        }
+        let p: BackupPasswordParams = match parse_params(params) {
+            Ok(p) => p,
+            Err(error) => {
+                return Response::Error {
+                    id: Some(id),
+                    error,
+                };
+            }
+        };
+        if !is_destination_id(&p.destination) {
+            let error = ErrorBody::new(
+                &codes::PARAMS_INVALID,
+                "That isn't a backup drive's id.",
+                trace_id,
+            );
+            return outcome::<BackupPasswordResult>(id, Outcome::Error { error });
+        }
+        let destination = p.destination.clone();
+        let inspector = self.inspector.clone();
+        let client_pid = session.client_pid;
+        let env = self.env.clone();
+        // The guard first: `suite.toml` is read only for a caller it lets through, and only for
+        // the label of a destination with no password on this PC.
+        let answered = tokio::task::spawn_blocking(move || {
+            operations
+                .answer(&destination, client_pid, &*inspector, &*secrets)
+                .map_err(|refusal| {
+                    let label = matches!(refusal, Refusal::NoPassword)
+                        .then(|| crate::backup::records::find(&env, &destination))
+                        .and_then(|found| found.ok().flatten())
+                        .map(|record| record.label);
+                    Unanswered(refusal, label)
+                })
+        })
+        .await;
+        let answered = match answered {
+            Ok(answered) => answered,
+            // A panic there is this handler's panic (see `transport::conn`).
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => {
+                let error = hello_stopped(&e, trace_id);
+                return outcome::<BackupPasswordResult>(id, Outcome::Error { error });
+            }
+        };
+        let error = match answered {
+            Ok(password) => {
+                tracing::info!(
+                    conn_id = conn.conn_id,
+                    client_pid,
+                    destination = p.destination,
+                    trace_id,
+                    "backup/password answered"
+                );
+                let result = BackupPasswordResult {
+                    password: password.expose().to_string(),
+                };
+                return outcome(id, Outcome::Ok(result));
+            }
+            Err(Unanswered(Refusal::NotAllowed(why), _)) => {
+                return refuse(why, &p.destination);
+            }
+            Err(Unanswered(Refusal::NoPassword, label)) => {
+                tracing::warn!(
+                    conn_id = conn.conn_id,
+                    client_pid,
+                    destination = p.destination,
+                    trace_id,
+                    "backup/password: no password for the destination on this PC"
+                );
+                ErrorBody::new(
+                    &codes::BACKUP_WRONG_PASSWORD,
+                    format!(
+                        "The backup password on this PC doesn't open the backups on {}. Reconnect them with your recovery sheet: lil backup reconnect.",
+                        label.as_deref().unwrap_or(&p.destination)
+                    ),
+                    trace_id,
+                )
+            }
+            Err(Unanswered(Refusal::Store(e), _)) => {
+                tracing::warn!(
+                    conn_id = conn.conn_id,
+                    client_pid,
+                    destination = p.destination,
+                    error = %e,
+                    trace_id,
+                    "backup/password: the secret store failed"
+                );
+                ErrorBody::new(
+                    &codes::STORE_IO,
+                    "The backup password could not be read from Credential Manager.",
+                    trace_id,
+                )
+            }
+        };
+        outcome::<BackupPasswordResult>(id, Outcome::Error { error })
+    }
+
     /// `core/hello`, in the order of the module docs. `None`: the reply is already queued
     /// and the connection is closing (an invalid engine token).
     async fn hello(&self, conn: &ConnCtx, id: Id, params: Option<Value>) -> Option<Response> {
@@ -1036,9 +1546,16 @@ impl RpcRouter {
             CallerKind::Ui(_) => lil_platform::process::open(session.client_pid).ok(),
             _ => None,
         };
+        // A caller that may not see paths gets a 6c job's error as its plain line, with no
+        // detail (Appendix L "Paths"), in events as in the job tools.
+        let shape: Option<crate::events::LineShape> =
+            (!matches!(session.caller, CallerKind::Ui(_) | CallerKind::Cli)).then(|| {
+                Arc::new(crate::backup::run::path_blind_event) as crate::events::LineShape
+            });
         self.settle_ready(conn.conn_id, session, &p.build_id, app);
         // Events can reach the connection from now on.
-        self.events.attach(conn.conn_id, conn.outbound.clone());
+        self.events
+            .attach_shaped(conn.conn_id, conn.outbound.clone(), shape);
         // 9. The reply.
         Some(outcome(id, Outcome::Ok(result)))
     }
@@ -1560,6 +2077,7 @@ fn confirmation_get_page(
     let versions = view
         .facts
         .as_mut()
+        .and_then(app::ConfirmFacts::trash_mut)
         .map(|f| std::mem::take(&mut f.versions))
         .unwrap_or_default();
     let total = files.len() + versions.len();
@@ -1628,7 +2146,7 @@ fn confirmation_get_page(
     if let Some(page) = view.files.as_mut() {
         *page = files[skip.min(split)..end.min(split)].to_vec();
     }
-    if let Some(facts) = view.facts.as_mut() {
+    if let Some(facts) = view.facts.as_mut().and_then(app::ConfirmFacts::trash_mut) {
         facts.versions = versions[skip.max(split) - split..end.max(split) - split].to_vec();
     }
     let page = app::ConfirmationGetResult {
@@ -1791,10 +2309,12 @@ mod tests {
                     })
                     .collect(),
             ),
-            facts: Some(lil_protocol::app::ConfirmFacts {
-                versions: (0..200_000).map(|i| format!("1.0.{i}")).collect(),
-                ..lil_protocol::app::ConfirmFacts::default()
-            }),
+            facts: Some(lil_protocol::app::ConfirmFacts::Trash(
+                lil_protocol::app::TrashFacts {
+                    versions: (0..200_000).map(|i| format!("1.0.{i}")).collect(),
+                    ..lil_protocol::app::TrashFacts::default()
+                },
+            )),
             ..confirmation(0, 10)
         };
         let whole = serde_json::to_string(&huge.view()).unwrap().len();
@@ -1811,7 +2331,11 @@ mod tests {
             files[0].path, "projects/p/assets/a000000/",
             "the first ones"
         );
-        let facts = listed.facts.as_ref().unwrap();
+        let facts = listed
+            .facts
+            .as_ref()
+            .and_then(app::ConfirmFacts::trash)
+            .unwrap();
         assert!(facts.versions_truncated);
         assert_eq!(facts.versions.len(), app::ITEMS_LISTED);
         let wire = serde_json::to_value(listed).unwrap();
@@ -1869,6 +2393,7 @@ mod tests {
         let want_versions: Vec<Value> = huge
             .facts
             .as_ref()
+            .and_then(app::ConfirmFacts::trash)
             .unwrap()
             .versions
             .iter()

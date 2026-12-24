@@ -184,16 +184,15 @@ pub fn cap_share_permille(e: &Estimate, caps: &CapsView) -> Option<u32> {
 }
 
 /// A job kind's words, or `None` for a kind this build doesn't name: that one shows as it is
-/// (P4a-R40).
+/// (P4a-R40). The map is `lil-protocol`'s, which `lil` reads too.
 pub fn kind_word(kind: &str) -> Option<&'static str> {
-    match kind {
-        "comfy.prompt" => Some("ComfyUI prompt"),
-        "comfy.inventory" => Some("ComfyUI inventory"),
-        "comfy.install_node" => Some("Node pack install"),
-        "test.job" => Some("Test job"),
-        "assistant_task" => Some("Director task"),
-        _ => None,
-    }
+    lil_protocol::words::job_kind_word(kind)
+}
+
+/// A job phase key's words, or `None` for one this build doesn't name: that one shows as it
+/// is. The map is `lil-protocol`'s, which `lil` reads too.
+pub fn phase_word(phase: &str) -> Option<&'static str> {
+    lil_protocol::words::job_phase_word(phase)
 }
 
 /// An RFC 3339 time (`YYYY-MM-DDTHH:MM:SS`, an optional fraction, then `Z` or `±HH:MM`) as

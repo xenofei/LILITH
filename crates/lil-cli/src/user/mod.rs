@@ -1,7 +1,9 @@
 //! The `lil` user commands over `lil-client` (ARCH-016, ARCH-018, ARCH-030): `status`, `call`,
 //! `events --follow`, `core stop`, `workspace init|use`, `notify`, `note`, `doctor`, `confirm-window` and `test --real`. Spec Appendix D, "The `lil` user
 //! commands", and Appendices E and F, "The `lil` commands this plan adds", are the contract for
-//! their flags, output and exit codes. `hook` runs the Claude Code plugin's hooks.
+//! their flags, output and exit codes. `hook` runs the Claude Code plugin's hooks. `backup
+//! status|run|list|restore|reconnect` are Appendix L's "`lil backup`", and `backup
+//! password-command` is restic's.
 //!
 //! Every command builds its [`ClientConfig`] for the process's channel as a `cli` caller
 //! ([`config`]). `status`, `call` and `events` name the workspace the `cli` chain resolves
@@ -18,6 +20,7 @@
 //! A [`ClientError`] (about 250 bytes) never crosses a function boundary here: each command
 //! maps it where it occurs to its plain message on stderr and exit code 2 ([`cannot_run`]).
 
+mod backup;
 mod call;
 mod confirm_window;
 mod core;
@@ -165,6 +168,11 @@ pub enum UserCommand {
         #[arg(value_enum)]
         event: hook::HookEvent,
     },
+    /// Backups to a drive: their status, a backup now, a drive's list of backups, a restore
+    /// from one, reconnecting a drive that already holds backups, and restic's password
+    /// command.
+    #[command(subcommand)]
+    Backup(BackupCommand),
     /// Run the tests that need real engines and hardware, from the source checkout: the
     /// `real_*` tests, attached to the ComfyUI on the configured port. Exits 2 outside the
     /// checkout.
@@ -196,6 +204,55 @@ pub enum WorkspaceCommand {
     Use {
         /// A workspace folder (it holds lilith.yaml).
         path: PathBuf,
+    },
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum BackupCommand {
+    /// Show the backup status line, then each backup drive: its last backup and whether it is
+    /// connected.
+    Status {
+        /// Print the whole backup state as JSON, each backup drive's id included.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Back up now, to every backup drive in turn or to the one named. Needs LILITH running:
+    /// it starts no core. Exits 0 when every backup is whole, 3 when one is partial and none
+    /// failed, else 1.
+    Run {
+        /// Back up to this backup drive only: its id, as lil backup status --json shows it.
+        #[arg(long, value_name = "ID")]
+        destination: Option<String>,
+    },
+    /// List the backups on a backup drive, newest first.
+    List {
+        /// The backup drive's id, as lil backup status --json shows it.
+        destination: String,
+    },
+    /// Restore the whole workspace, or the one file --path names, from a backup into an empty
+    /// or new folder outside the workspace; nothing in the workspace changes. Exits 0, 3 when a
+    /// restored file doesn't match its record, else 1.
+    Restore {
+        /// The backup drive's id, as lil backup status --json shows it.
+        destination: String,
+        /// The backup's id, short or full, as lil backup list shows it.
+        backup_id: String,
+        /// One file to restore, by its path relative to the workspace.
+        #[arg(long, value_name = "WORKSPACE-RELATIVE PATH")]
+        path: Option<String>,
+        /// The folder to restore into: empty or new, outside the workspace and LILITH's own
+        /// folders.
+        #[arg(long, value_name = "FOLDER")]
+        to: PathBuf,
+    },
+    /// Take back a drive that already holds LILITH backups, from your recovery sheet: pick the
+    /// drive, then type the sheet's password (it isn't shown). Needs a terminal.
+    Reconnect,
+    /// restic's password command, not for people: prints the backup password for a restic
+    /// LILITH started, and nothing for anyone else.
+    PasswordCommand {
+        /// The backup drive's id, as lil backup status --json shows it.
+        destination: String,
     },
 }
 
@@ -245,6 +302,23 @@ pub fn run(cmd: UserCommand, global: &GlobalArgs) -> i32 {
         UserCommand::ConfirmWindow { id } => confirm_window::run(global, id.as_deref()),
         UserCommand::Hook { event } => Ok(hook::run(event, global)),
         UserCommand::Test { real: _, record } => test_real::run(record.as_deref()),
+        UserCommand::Backup(BackupCommand::Status { json }) => backup::status(global, json),
+        UserCommand::Backup(BackupCommand::Run { destination }) => {
+            backup::run(global, destination.as_deref())
+        }
+        UserCommand::Backup(BackupCommand::List { destination }) => {
+            backup::list(global, &destination)
+        }
+        UserCommand::Backup(BackupCommand::Restore {
+            destination,
+            backup_id,
+            path,
+            to,
+        }) => backup::restore(global, &destination, &backup_id, path.as_deref(), &to),
+        UserCommand::Backup(BackupCommand::Reconnect) => backup::reconnect(global),
+        UserCommand::Backup(BackupCommand::PasswordCommand { destination }) => {
+            Ok(backup::password_command(global, &destination))
+        }
     };
     match result {
         Ok(code) | Err(Exit(code)) => code,
@@ -676,6 +750,39 @@ mod tests {
             Cli::try_parse_from(["lil", "doctor", "extra"]).is_err(),
             "doctor takes no argument"
         );
+    }
+
+    #[test] // spec: OPS-078
+    fn backup_commands_parse() {
+        assert!(matches!(
+            user(parse(&["lil", "backup", "status", "--json"])),
+            UserCommand::Backup(BackupCommand::Status { json: true })
+        ));
+        assert!(matches!(
+            user(parse(&["lil", "backup", "run"])),
+            UserCommand::Backup(BackupCommand::Run { destination: None })
+        ));
+        assert!(matches!(
+            user(parse(&["lil", "backup", "run", "--destination", "dst_0123abcd"])),
+            UserCommand::Backup(BackupCommand::Run { destination: Some(d) }) if d == "dst_0123abcd"
+        ));
+        assert!(matches!(
+            user(parse(&["lil", "backup", "list", "dst_0123abcd"])),
+            UserCommand::Backup(BackupCommand::List { destination }) if destination == "dst_0123abcd"
+        ));
+        assert!(matches!(
+            user(parse(&["lil", "backup", "reconnect"])),
+            UserCommand::Backup(BackupCommand::Reconnect)
+        ));
+        for bad in [
+            &["lil", "backup"][..],
+            &["lil", "backup", "list"],
+            &["lil", "backup", "run", "dst_0123abcd"],
+            // The password is never an argument.
+            &["lil", "backup", "reconnect", "ABCD EFGH"],
+        ] {
+            assert!(Cli::try_parse_from(bad).is_err(), "{bad:?} parsed");
+        }
     }
 
     #[test] // spec: ARCH-016

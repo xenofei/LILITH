@@ -1468,12 +1468,14 @@ mod tests {
             crate::watch::WatchConfig::default(),
         );
         let gates = Arc::new(TestGates::new());
-        gates.set_facts(Ok(Some(ConfirmFacts {
-            dependents: vec!["sketchbook/b".into(), "sketchbook/a".into()],
-            dependents_total: 0,
-            versions: vec!["1.0.0".into()],
-            ..ConfirmFacts::default()
-        })));
+        gates.set_facts(Ok(Some(ConfirmFacts::Trash(
+            lil_protocol::app::TrashFacts {
+                dependents: vec!["sketchbook/b".into(), "sketchbook/a".into()],
+                dependents_total: 0,
+                versions: vec!["1.0.0".into()],
+                ..lil_protocol::app::TrashFacts::default()
+            },
+        ))));
         let reg = core_registry(
             true,
             &gates,
@@ -1550,6 +1552,7 @@ mod tests {
         assert_eq!(pending[0].id, p.confirmation_id);
         assert_eq!(pending[0].confirmed_via, None, "not Claude Code's answer");
         let facts = pending[0].view().facts.unwrap();
+        let facts = facts.trash().unwrap();
         assert_eq!(facts.dependents, ["sketchbook/a", "sketchbook/b"]);
         assert_eq!(facts.dependents_total, 2);
         assert!(

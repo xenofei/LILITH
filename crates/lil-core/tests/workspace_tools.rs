@@ -2621,3 +2621,148 @@ fn a_held_workspace_cant_move_and_the_next_core_serves_the_moved_folder() {
     assert!(moved.join(r"notes\a.txt").is_file());
     assert!(!first.exists(), "nothing is written at the old path");
 }
+
+/// A restored side folder `<root>\<name>\` (Appendix L "Bringing work back") whose workspace
+/// has no local data folder yet: its `workspace\` folder, and its staged local data file.
+fn restored(env: &TestEnv, name: &str) -> (PathBuf, PathBuf) {
+    use lil_core::backup::restore::{RESTORE_VERSION, RestoreFile, write_restore_file};
+    let side = env.root().join(name);
+    let made = env.make_workspace(name);
+    let ws = side.join("workspace");
+    lil_core::store::fsops::ensure_dir(&side).unwrap();
+    #[allow(clippy::disallowed_methods)] // the test's own folder, moved into the side folder
+    std::fs::rename(&made, &ws).unwrap();
+    write_restore_file(
+        &side,
+        &RestoreFile {
+            version: RESTORE_VERSION,
+            destination: "dst_0123abcd".into(),
+            backup_id: "ab".repeat(32),
+            backup_time: "2026-12-19T00:00:00Z".into(),
+            workspace_id: None,
+            made: "2026-12-19T00:00:00Z".into(),
+        },
+    )
+    .unwrap();
+    let staged = side
+        .join("local-data")
+        .join("workspace")
+        .join("snapshots")
+        .join("s1");
+    write_file(&staged, b"snap");
+    (ws, staged)
+}
+
+/// `local`'s temporary folder of a fill.
+fn filling_of(local: &Path) -> PathBuf {
+    local.with_file_name(format!(
+        "{}.filling",
+        local.file_name().unwrap().to_string_lossy()
+    ))
+}
+
+/// A restored workspace whose local data fill fails part way leaves no local data folder and
+/// no temporary one. A `workspace.create` that doesn't open it goes on with a warning; a call
+/// that would open it (`workspace.set_default`, a `workspace.create` that makes it the default)
+/// is refused, with nothing registered or opened; each call tried again fills it (OPS-087).
+#[test] // spec: OPS-087, CORE-110
+fn a_failed_fill_of_a_restored_workspace_is_reported_and_tried_again() {
+    let env = TestEnv::new();
+    let (ws, staged) = restored(&env, "beside");
+    // The next `failures` fills fail before their rename, as a full disk part way would.
+    let fp = FailPoints::none();
+    let failures = Arc::new(AtomicU64::new(2));
+    {
+        let failures = failures.clone();
+        fp.on(
+            "restore.before_fill_rename",
+            Box::new(move || {
+                match failures.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                {
+                    Ok(_) => Err(io::Error::from(io::ErrorKind::StorageFull)),
+                    Err(_) => Ok(()),
+                }
+            }),
+        );
+    }
+    let _core = core_with(&env, Arc::new(SystemProbe), fp);
+    let mut pipe = none(&env);
+    let local = env.workspace_local_dir(&ws);
+    let gone = |local: &Path| {
+        assert!(!local.exists(), "no local data folder after a failed fill");
+        assert!(
+            !filling_of(local).exists(),
+            "no temporary folder after a failed fill"
+        );
+    };
+    let why = format!("a copy failed: {}", io::ErrorKind::StorageFull);
+
+    // Not opened: a warning.
+    let out = create(&mut pipe, json!({"path": arg(&ws), "default": false}));
+    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(
+        out["structured"]["warnings"],
+        json!([format!(
+            "The restored local data couldn't be put in place ({why}). It is tried again when \
+             this workspace is next added or made the default."
+        )]),
+        "{out}"
+    );
+    gone(&local);
+    assert_eq!(registration(&env, &ws), (true, false));
+
+    // Opened: refused, and the default stays as it was.
+    let refusal = format!(
+        "The restored local data couldn't be put in place ({why}). Check the drive, then try again."
+    );
+    let out = pipe.tool(
+        "workspace.set_default",
+        json!({"path": arg(&ws)}),
+        Some(&key()),
+    );
+    assert_eq!(out["status"], "error", "{out}");
+    assert_eq!(out["error"]["code"], "store.io", "{out}");
+    assert_eq!(out["error"]["message"], refusal.as_str(), "{out}");
+    gone(&local);
+    assert_eq!(registration(&env, &ws), (true, false));
+
+    // Tried again: filled, and the default.
+    let out = pipe.tool(
+        "workspace.set_default",
+        json!({"path": arg(&ws)}),
+        Some(&key()),
+    );
+    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(out["structured"]["warnings"], json!([]), "{out}");
+    assert_eq!(registration(&env, &ws), (true, true));
+    assert_eq!(
+        std::fs::read(local.join("snapshots").join("s1")).unwrap(),
+        b"snap"
+    );
+    assert!(!filling_of(&local).exists());
+    assert_eq!(
+        std::fs::read(&staged).unwrap(),
+        b"snap",
+        "the side folder keeps it"
+    );
+
+    // A create that makes another one the default: refused with nothing registered, then
+    // filled when tried again.
+    let (other, _) = restored(&env, "other");
+    let other_local = env.workspace_local_dir(&other);
+    failures.store(1, Ordering::SeqCst);
+    let out = create(&mut pipe, json!({"path": arg(&other), "default": true}));
+    assert_eq!(out["status"], "error", "{out}");
+    assert_eq!(out["error"]["code"], "store.io", "{out}");
+    assert_eq!(out["error"]["message"], refusal.as_str(), "{out}");
+    gone(&other_local);
+    assert_eq!(registration(&env, &other), (false, false));
+    assert_eq!(registration(&env, &ws), (true, true));
+    let out = create(&mut pipe, json!({"path": arg(&other), "default": true}));
+    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(registration(&env, &other), (true, true));
+    assert_eq!(
+        std::fs::read(other_local.join("snapshots").join("s1")).unwrap(),
+        b"snap"
+    );
+}

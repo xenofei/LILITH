@@ -3,6 +3,9 @@
 //! Without a key, `lil-client` mints one, so the call runs once. An `app/*` name is sent as
 //! that method, so the core answers it as it answers a `cli` caller (`caller.not_allowed` for
 //! an app's own method); it takes no key, so `--idempotency-key` with one is a usage error.
+//!
+//! A `backup.destination_add` is refused for `lil` (Appendix L "Tools"): only the app adds a
+//! drive, so a recovery sheet never reaches a terminal.
 
 use std::io::Read as _;
 

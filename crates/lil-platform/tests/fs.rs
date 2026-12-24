@@ -399,3 +399,171 @@ fn flush_and_probe_open_read_work_on_plain_files() {
     assert_eq!(probe.identity(&path).unwrap().size, 7);
     assert!(probe.volume_info(&path).unwrap().stable_ids());
 }
+
+// ---------------------------------------------------------------------------------------------
+// The synced-folder check (OPS-061 to OPS-063; Appendix L "Drives that could be a destination").
+// Every source is a fixture folder in a temp folder; nothing reads this PC's sync programs.
+// ---------------------------------------------------------------------------------------------
+
+/// A path under a synced root is synced at any depth, existing or not; the root itself is too;
+/// a sibling whose name only starts like the root's is not.
+#[test] // spec: OPS-062
+fn synced_by_finds_each_configured_folder_at_any_depth() {
+    use lil_platform::fs::{SyncProvider, SyncSources, synced_by_in};
+    let dir = tempfile::tempdir().unwrap();
+    let one = dir.path().join("OneDrive - Fixture");
+    let drop = dir.path().join("Dropbox");
+    let google = dir.path().join("My Drive");
+    for d in [&one, &drop, &google] {
+        std::fs::create_dir_all(d.join("a").join("b")).unwrap();
+    }
+    let sources = SyncSources {
+        onedrive: vec![one.clone()],
+        dropbox: vec![drop.clone()],
+        google_drive: vec![google.clone()],
+    };
+    for (root, want) in [
+        (&one, SyncProvider::OneDrive),
+        (&drop, SyncProvider::Dropbox),
+        (&google, SyncProvider::GoogleDrive),
+    ] {
+        assert_eq!(synced_by_in(root, &sources), Some(want.clone()), "{root:?}");
+        let deep = root.join("a").join("b");
+        assert_eq!(
+            synced_by_in(&deep, &sources),
+            Some(want.clone()),
+            "{deep:?}"
+        );
+        let missing = deep.join("LILITH-Backups").join("not-yet").join("deeper");
+        assert_eq!(synced_by_in(&missing, &sources), Some(want), "{missing:?}");
+    }
+    let sibling = dir.path().join("Dropbox-old").join("x");
+    std::fs::create_dir_all(&sibling).unwrap();
+    assert_eq!(synced_by_in(&sibling, &sources), None);
+    assert_eq!(synced_by_in(dir.path(), &sources), None);
+}
+
+/// The same folder spelled through its 8.3 short name, or in another case, is still found.
+#[test] // spec: OPS-062
+fn synced_by_compares_the_real_path() {
+    use lil_platform::fs::{SyncProvider, SyncSources, synced_by_in};
+    let dir = tempfile::tempdir().unwrap();
+    let one = dir.path().join("OneDrive Long Folder Name");
+    std::fs::create_dir_all(one.join("sub")).unwrap();
+    let sources = SyncSources {
+        onedrive: vec![one.clone()],
+        ..SyncSources::default()
+    };
+    let upper = PathBuf::from(one.to_string_lossy().to_uppercase()).join("sub");
+    assert_eq!(synced_by_in(&upper, &sources), Some(SyncProvider::OneDrive));
+    if let Ok(short) = fs::short_name(&one)
+        && short != one
+    {
+        assert_eq!(
+            synced_by_in(&short.join("sub"), &sources),
+            Some(SyncProvider::OneDrive),
+            "{short:?}"
+        );
+    }
+}
+
+/// Dropbox's `info.json` names one folder per account kind; a broken file names none.
+#[test] // spec: OPS-062
+fn dropbox_folders_come_from_its_info_json() {
+    use lil_platform::fs::{SyncProvider, SyncSources, dropbox_folders, synced_by_in};
+    let dir = tempfile::tempdir().unwrap();
+    let personal = dir.path().join("Dropbox");
+    let business = dir.path().join("Dropbox (Team)");
+    std::fs::create_dir_all(personal.join("deep").join("er")).unwrap();
+    std::fs::create_dir_all(&business).unwrap();
+    let info = serde_json::json!({
+        "personal": {"path": personal, "host": 1, "is_team": false, "subscription_type": "Basic"},
+        "business": {"path": business, "host": 2, "is_team": true},
+    });
+    let fixture = dir.path().join("info.json");
+    std::fs::write(&fixture, info.to_string()).unwrap();
+    let folders = dropbox_folders(&std::fs::read_to_string(&fixture).unwrap());
+    assert_eq!(folders.len(), 2, "{folders:?}");
+    assert!(folders.contains(&personal) && folders.contains(&business));
+    let sources = SyncSources {
+        dropbox: folders,
+        ..SyncSources::default()
+    };
+    assert_eq!(
+        synced_by_in(&personal.join("deep").join("er"), &sources),
+        Some(SyncProvider::Dropbox)
+    );
+    assert_eq!(
+        synced_by_in(&business.join("new"), &sources),
+        Some(SyncProvider::Dropbox)
+    );
+    assert!(dropbox_folders("not json").is_empty());
+    assert!(dropbox_folders(r#"{"personal": {"host": 1}}"#).is_empty());
+}
+
+/// Google Drive's settings name its drive (a letter or a folder) and each account's mount
+/// point (best effort, OPS-062).
+#[test] // spec: OPS-062
+fn google_drive_folders_come_from_its_settings() {
+    use lil_platform::fs::google_drive_folders;
+    let dir = tempfile::tempdir().unwrap();
+    let mirror = dir.path().join("My Drive");
+    let per_account = serde_json::json!({
+        "per_account_preferences": [
+            {"key": "1", "value": {"mount_point_path": "R"}},
+            {"key": "2", "value": {"mount_point_path": mirror}},
+            {"key": "3", "value": {}},
+        ]
+    })
+    .to_string();
+    let got = google_drive_folders(Some("Q"), Some(&per_account));
+    assert_eq!(
+        got,
+        vec![PathBuf::from(r"Q:\"), PathBuf::from(r"R:\"), mirror.clone()]
+    );
+    assert_eq!(
+        google_drive_folders(Some(&mirror.to_string_lossy()), None),
+        vec![mirror]
+    );
+    assert!(google_drive_folders(None, Some("not json")).is_empty());
+    assert!(google_drive_folders(Some(""), None).is_empty());
+}
+
+/// A folder that carries an online-only attribute is synced by "another program", and so is
+/// a path below it that doesn't exist yet.
+#[test] // spec: OPS-062
+fn online_only_attributes_on_the_folder_mark_it_synced() {
+    use lil_platform::fs::{SyncProvider, SyncSources, synced_by_in};
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("pinned");
+    std::fs::create_dir_all(folder.join("inner")).unwrap();
+    let none = SyncSources::default();
+    assert_eq!(synced_by_in(&folder, &none), None);
+    // FILE_ATTRIBUTE_PINNED (winnt.h), as a cloud-files provider sets it on its folders.
+    let pinned = 0x0008_0000;
+    set_attributes(&folder, FILE_ATTRIBUTE_DIRECTORY.0 | pinned);
+    assert_ne!(attributes(&folder).unwrap() & pinned, 0);
+    assert_eq!(synced_by_in(&folder, &none), Some(SyncProvider::Other));
+    assert_eq!(
+        synced_by_in(&folder.join("inner").join("LILITH-Backups"), &none),
+        Some(SyncProvider::Other)
+    );
+    set_attributes(&folder, FILE_ATTRIBUTE_DIRECTORY.0);
+    assert_eq!(synced_by_in(&folder, &none), None);
+}
+
+/// The names the panel shows (Appendix L: "This folder is synced by <provider>").
+#[test] // spec: OPS-062
+fn sync_providers_have_their_shown_names() {
+    use lil_platform::fs::SyncProvider;
+    assert_eq!(SyncProvider::OneDrive.name(), "OneDrive");
+    assert_eq!(SyncProvider::Dropbox.name(), "Dropbox");
+    assert_eq!(SyncProvider::GoogleDrive.name(), "Google Drive");
+    assert_eq!(SyncProvider::CloudFiles("Box".into()).name(), "Box");
+    assert_eq!(
+        SyncProvider::CloudFiles(String::new()).name(),
+        "another program"
+    );
+    assert_eq!(SyncProvider::Other.name(), "another program");
+}

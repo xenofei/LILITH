@@ -46,7 +46,7 @@ QtObject {
     property bool sourceStamped: false
 
     // What the code under test asked.
-    property var calls: []        // {id, kind: "call" | "appCall" | "setWorkspace", name, args}
+    property var calls: []        // {id, kind: "call" | "appCall" | "sheetShown" | "addState" | "setWorkspace", name, args}
     property var cancelled: []    // request ids
     property var subscribed: []   // the topics followed, in the order they were first followed
     property var resends: []      // {id, retryToken}
@@ -71,6 +71,12 @@ QtObject {
 
     function call(tool, argsJson) { return _request("call", tool, argsJson) }
     function appCall(method, paramsJson) { return _request("appCall", method, paramsJson) }
+    function sheetShown(destination) {
+        return _request("sheetShown", "backup/sheet_shown", JSON.stringify({destination: destination}))
+    }
+    function addState(destination) {
+        return _request("addState", "backup/add_state", JSON.stringify({destination: destination}))
+    }
     function setWorkspace(id) { return _request("setWorkspace", id, "") }
     function useDefaultWorkspace() { return _request("useDefaultWorkspace", "", "") }
 

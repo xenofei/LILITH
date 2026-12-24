@@ -5,21 +5,23 @@
 //! checks its arguments and runs. [`typed_tool`] builds one from a typed async function: its
 //! schemas come from `schemars`, and its arguments are checked by deserialising them.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use lil_protocol::app::{ConfirmFacts, Touch, TouchAccess};
 use lil_protocol::{
-    CallerKind, EffectClass, ErrorBody, MAX_DESCRIPTION_CHARS, ToolDescriptor, ToolOutput, codes,
+    CallerKind, EffectClass, ErrorBody, MAX_DESCRIPTION_CHARS, Outcome, ToolDescriptor, ToolOutput,
+    codes,
 };
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::dispatcher::Redispatch;
+use super::dispatcher::{KeyRelease, Redispatch};
 use super::stages::{ConfirmInput, ConfirmedVia, Settings};
 use crate::events::EventBus;
 use crate::jobs::{EstimateKey, JobCaller, JobId, JobOrigin, Jobs, SubmittedSlot};
@@ -69,6 +71,8 @@ pub struct CallCtx {
     pub retry_of: Option<JobId>,
     /// The dispatcher, for `job.retry`; `None` outside one.
     pub redispatch: Option<Redispatch>,
+    /// What the tool leaves for its own [`ToolMeta::finished`] hook ([`CallHold`]).
+    pub hold: CallHold,
 }
 
 impl CallCtx {
@@ -83,7 +87,7 @@ impl CallCtx {
     pub fn job_caller(&self) -> JobCaller {
         JobCaller {
             caller: self.session.caller.clone(),
-            idem_scope: format!("{}|{}", self.session.caller, self.session.workspace_id()),
+            idem_scope: self.session.idem_scope(),
             workspace: self.workspace.clone(),
             trace_id: self.trace_id.clone(),
             idem_key: self.idem_key.clone(),
@@ -401,14 +405,219 @@ where
     Arc::new(f)
 }
 
+/// What the idempotency row keeps of a tool's `ok` answer, when that differs from what the
+/// caller gets once ([`ToolMeta::stored`]).
+pub type StoredFn = fn(&ToolOutput) -> ToolOutput;
+
+/// What a tool's [`ToolMeta::finished`] hook is told about one call.
+#[derive(Debug)]
+pub struct FinishedCall {
+    /// What the tool left in its call's hold, for the hook to take.
+    pub hold: CallHold,
+    /// The call's `ok` answer, as sent; `None` for any other outcome.
+    pub output: Option<ToolOutput>,
+    /// `false` only when the tool ran and its idempotency row couldn't be finished (the answer
+    /// is `state.unavailable` with `data.ran: true`).
+    pub saved: bool,
+    /// The call's idempotency scope (`<caller>|<workspace id>`) and key, which tell one call
+    /// from every other.
+    pub scope: String,
+    pub key: Option<String>,
+    pub trace_id: String,
+    /// Whether the answer reaches the caller, told once the hook has run and the answer has
+    /// been written to the caller's connection (or couldn't be).
+    pub delivery: Delivery,
+    /// Releases the call's idempotency row, for a hook that undoes the call's work later
+    /// (once the answer turned out not to reach its caller).
+    pub release: KeyRelease,
+}
+
+/// Whether a call's answer reached its caller ([`FinishedCall::delivery`]), and when the
+/// caller's connection closes.
+#[derive(Debug)]
+pub struct Delivery {
+    heard: Option<tokio::sync::oneshot::Receiver<bool>>,
+    closed: Option<tokio_util::sync::CancellationToken>,
+}
+
+impl Delivery {
+    /// For a caller without a connection to write to (an in-process call): the answer is
+    /// delivered as it is returned, and there is no connection to close.
+    pub fn assumed() -> Delivery {
+        Delivery {
+            heard: None,
+            closed: None,
+        }
+    }
+
+    /// A delivery the caller's connection tells through the sender: `true` once the answer is
+    /// written to it, `false` when it can't be. `closed` is cancelled when that connection
+    /// ends.
+    pub fn told(
+        closed: tokio_util::sync::CancellationToken,
+    ) -> (tokio::sync::oneshot::Sender<bool>, Delivery) {
+        let (tell, heard) = tokio::sync::oneshot::channel();
+        (
+            tell,
+            Delivery {
+                heard: Some(heard),
+                closed: Some(closed),
+            },
+        )
+    }
+
+    /// Cancelled when the caller's connection ends; `None` for a caller without one.
+    pub fn closed(&self) -> Option<tokio_util::sync::CancellationToken> {
+        self.closed.clone()
+    }
+
+    /// Whether the answer was delivered; a teller gone without a word: it wasn't.
+    pub async fn delivered(self) -> bool {
+        match self.heard {
+            None => true,
+            Some(heard) => heard.await.unwrap_or(false),
+        }
+    }
+}
+
+/// What a tool leaves for its own [`ToolMeta::finished`] hook: one value, which the dispatcher
+/// keeps for the whole call, so whatever ends the call drops it, the hook taking it, an error,
+/// a panic or a dropped future. A value whose work must not outlast an unsettled call undoes
+/// that work in its `Drop`; once a tool has put one, a call that ends before its hook has run
+/// also has its idempotency row released, before that value is dropped, so no stored answer
+/// names work that was undone.
+#[derive(Clone, Default)]
+pub struct CallHold {
+    held: Arc<Mutex<Option<Box<dyn Any + Send>>>>,
+    used: Arc<std::sync::atomic::AtomicBool>,
+    ended: Arc<std::sync::atomic::AtomicBool>,
+    row_kept: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl std::fmt::Debug for CallHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallHold")
+            .field("used", &self.used())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CallHold {
+    /// Holds `value` for the rest of the call, in place of anything held before.
+    pub fn put<T: Any + Send>(&self, value: T) {
+        self.used.store(true, std::sync::atomic::Ordering::SeqCst);
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(value));
+    }
+
+    /// The value held, when it is a `T`.
+    pub fn take<T: Any>(&self) -> Option<T> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if !held.as_ref().is_some_and(|v| v.is::<T>()) {
+            return None;
+        }
+        held.take().and_then(|v| v.downcast::<T>().ok()).map(|v| *v)
+    }
+
+    /// The value held, whatever it is.
+    pub fn take_any(&self) -> Option<Box<dyn Any + Send>> {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// Whether the tool has put a value during the call.
+    pub fn used(&self) -> bool {
+        self.used.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Told by the dispatcher when the call ends before its tool's `finished` hook ran, before
+    /// it releases the call's row and drops what is held: that work is being undone.
+    pub fn end_unsettled(&self) {
+        self.ended.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Told by the dispatcher when the row of a call that ended before its hook couldn't be
+    /// released, before it drops what is held: a retry with the key would replay that row.
+    pub fn keep_row(&self) {
+        self.row_kept
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Tells whether the call ended before its tool's `finished` hook ran
+    /// ([`CallHold::end_unsettled`]), and whether its row was kept
+    /// ([`CallHold::keep_row`]), without keeping what is held alive.
+    pub fn end_watch(&self) -> CallEnd {
+        CallEnd {
+            ended: self.ended.clone(),
+            row_kept: self.row_kept.clone(),
+        }
+    }
+}
+
+/// Whether a call ended before its tool's `finished` hook ran ([`CallHold::end_watch`]).
+#[derive(Clone, Debug)]
+pub struct CallEnd {
+    ended: Arc<std::sync::atomic::AtomicBool>,
+    row_kept: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CallEnd {
+    /// The call ended before its hook: what it held is being undone.
+    pub fn unsettled(&self) -> bool {
+        self.ended.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The call ended before its hook and its row couldn't be released: its key still
+    /// answers with what it stored.
+    pub fn row_kept(&self) -> bool {
+        self.row_kept.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// A tool's [`ToolMeta::finished`] hook. `Some` replaces what the caller gets.
+pub type FinishedFn = Arc<
+    dyn Fn(FinishedCall) -> Pin<Box<dyn Future<Output = Option<Outcome<ToolOutput>>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// A tool's [`ToolMeta::replay`] hook: given the call's idempotency scope, key, stored `ok` and
+/// trace id, `Some` refuses the replay of that `ok` with that error.
+pub type ReplayFn = Arc<dyn Fn(&str, &str, &ToolOutput, &str) -> Option<ErrorBody> + Send + Sync>;
+
 /// What the core keeps beside a tool's descriptor and never puts on the wire (P4b-R33): its
-/// confirmation policy, the paths its calls touch and its facts function. The default:
-/// `AgentsOnly`, no touches, no facts.
+/// confirmation policy, the paths its calls touch, its facts function, and what its stored
+/// outcome keeps. The default: `AgentsOnly`, no touches, no facts, the answer stored as given.
 #[derive(Clone, Default)]
 pub struct ToolMeta {
     pub confirm_policy: ConfirmPolicy,
     pub touches: Vec<TouchDecl>,
     pub facts: Option<FactsFn>,
+    /// What the dispatcher writes to the idempotency row for an `ok` answer, in place of the
+    /// answer itself: every replay of the key gets that, while the call that ran got the
+    /// whole answer once (Appendix L: `backup.destination_add`'s recovery sheet is stored as
+    /// `null`). `None`: the answer is stored as given.
+    pub stored: Option<StoredFn>,
+    /// Runs at the end of every call of the tool that reached stages 3–9 (a fresh call, or one
+    /// resumed once its confirmation was answered), after the dispatcher finished or released
+    /// the call's row, whatever the outcome: also when the call answered
+    /// `pending_confirmation` or a stage refused it before the tool ran, so the hook tells its
+    /// own call from others by [`FinishedCall::scope`] and [`FinishedCall::key`]. It is not
+    /// run for a call that ended before stage 3 (invalid arguments, no key, a read-only
+    /// workspace, a key already running, or a replay of a stored outcome). Its `Some`
+    /// replaces the answer; when the row couldn't be finished, the dispatcher then releases
+    /// it, so a retry with the same key runs as a new call. `backup.destination_add` undoes
+    /// an add whose recovery sheet would otherwise never be seen (Appendix L), also later,
+    /// once [`FinishedCall::delivery`] says its answer never reached the caller. `job.retry`
+    /// refuses a job such a tool made (`job.not_retryable`): the retry is not a call of the
+    /// tool's own, so the hook couldn't settle it.
+    pub finished: Option<FinishedFn>,
+    /// Asked before a stored `ok` of the tool is replayed for a retry with its key; its `Some`
+    /// answers instead, and the row stays as it is. `backup.destination_add` refuses the
+    /// replay of an add a stopped core left unseen while its key can't be released yet, and of
+    /// any whose destination has no record now (Appendix L "The recovery sheet").
+    pub replay: Option<ReplayFn>,
 }
 
 impl std::fmt::Debug for ToolMeta {
@@ -417,6 +626,9 @@ impl std::fmt::Debug for ToolMeta {
             .field("confirm_policy", &self.confirm_policy)
             .field("touches", &self.touches)
             .field("facts", &self.facts.is_some())
+            .field("stored", &self.stored.is_some())
+            .field("finished", &self.finished.is_some())
+            .field("replay", &self.replay.is_some())
             .finish()
     }
 }
@@ -426,6 +638,9 @@ static DEFAULT_META: ToolMeta = ToolMeta {
     confirm_policy: ConfirmPolicy::AgentsOnly,
     touches: Vec::new(),
     facts: None,
+    stored: None,
+    finished: None,
+    replay: None,
 };
 
 /// Every tool the core serves, by name.
@@ -436,6 +651,9 @@ pub struct Registry {
     metas: BTreeMap<String, ToolMeta>,
     /// Every tool's descriptor, set once by [`Registry::seal`].
     all_tools: Arc<OnceLock<Vec<ToolDescriptor>>>,
+    /// The backup services, set once the backup tools are registered
+    /// ([`Registry::backups`]).
+    backups: Arc<OnceLock<Arc<super::backup_tools::Backups>>>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -500,6 +718,8 @@ impl Registry {
         if meta.confirm_policy != ConfirmPolicy::AgentsOnly
             || !meta.touches.is_empty()
             || meta.facts.is_some()
+            || meta.stored.is_some()
+            || meta.finished.is_some()
         {
             self.metas.insert(name.clone(), meta);
         }
@@ -517,6 +737,12 @@ impl Registry {
     /// rules, AI-114).
     pub fn all_tools(&self) -> Arc<OnceLock<Vec<ToolDescriptor>>> {
         self.all_tools.clone()
+    }
+
+    /// A handle to the backup services, set when the backup tools are registered: for
+    /// `workspace.doctor`'s backup checks, which a registry without them leaves out.
+    pub fn backups(&self) -> Arc<OnceLock<Arc<super::backup_tools::Backups>>> {
+        self.backups.clone()
     }
 
     /// Fills [`Registry::all_tools`] with [`Registry::descriptors`]; the dispatcher calls it

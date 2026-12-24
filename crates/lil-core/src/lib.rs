@@ -2,7 +2,7 @@
 //! SQLite databases are [`state`] (CORE-004, CORE-005).
 //!
 //! `config`, `server`, `transport`, `rpc`, `identity`, `workspace`, `session`, `events`,
-//! `lifecycle`, `desktop` and `diagnostics` (P4a-R24) are infrastructure, not CORE-014 modules. The registry and the dispatcher are the [`tools`]
+//! `lifecycle`, `desktop`, `diagnostics` (P4a-R24) and `write_gate` (ARCH-084) are infrastructure, not CORE-014 modules. The registry and the dispatcher are the [`tools`]
 //! module.
 //!
 //! Lint policy: `clippy::result_large_err` is allowed crate-wide. The plan fixes many
@@ -13,6 +13,7 @@
     reason = "ErrorBody is the wire error result the plan's signatures return; see the crate docs"
 )]
 
+pub mod backup;
 pub mod config;
 pub mod confirm;
 pub mod desktop;
@@ -43,6 +44,7 @@ pub mod tools;
 pub mod transport;
 pub mod watch;
 pub mod workspace;
+pub mod write_gate;
 
 pub use config::{CoreConfig, CoreExit};
 pub use lifecycle::{DrainReason, Lifecycle, ShutdownReport};

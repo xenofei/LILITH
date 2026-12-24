@@ -31,9 +31,9 @@ pub struct ProtocolVersion {
     pub minor: u16,
 }
 
-/// The protocol this build speaks: 1.4 (Appendix D; plan 4b, P4b-R7). 1.0 to 1.3 clients keep
-/// working.
-pub const PROTOCOL: ProtocolVersion = ProtocolVersion { major: 1, minor: 4 };
+/// The protocol this build speaks: 1.5 (Appendix D; plan 6c, Appendix L). 1.0 to 1.4 clients
+/// keep working.
+pub const PROTOCOL: ProtocolVersion = ProtocolVersion { major: 1, minor: 5 };
 
 /// The capabilities this build offers. A minor version adds features only as new strings:
 /// 1.0 had `events.v1` and `tools.v1`; 1.1 adds `jobs.v1`, `confirmations.v1` and `caps.v1`
@@ -42,7 +42,9 @@ pub const PROTOCOL: ProtocolVersion = ProtocolVersion { major: 1, minor: 4 };
 /// (`app/desktop.set` needs it) and `context.v1` (`app/set_context` needs it), and plan 4a's
 /// later capabilities follow them; 1.3 adds `proof.v1`, which says the core answers `core/prove`
 /// (no call needs it: `core/prove` comes before a hello can share anything); 1.4 adds
-/// `assets.v1` (`app/thumbs.request`, `app/asset.trust` and `app/asset.ai_edit` need it).
+/// `assets.v1` (`app/thumbs.request`, `app/asset.trust` and `app/asset.ai_edit` need it); 1.5
+/// adds `backups.v1` (`backup/password`, `backup/reconnect`, `backup/sheet_shown` and
+/// `backup/add_state` need it, Appendix L).
 pub const CAPABILITIES: &[&str] = &[
     "events.v1",
     "tools.v1",
@@ -54,6 +56,7 @@ pub const CAPABILITIES: &[&str] = &[
     "context.v1",
     "proof.v1",
     "assets.v1",
+    "backups.v1",
 ];
 
 /// `<CARGO_PKG_VERSION>+<LIL_BUILD_ID or "local">`; the suffix is fixed at compile time by
@@ -193,6 +196,18 @@ pub fn schema_hash() -> String {
             // Unreleased within 1.4: the confirmation list bounded in bytes (ARCH-025).
             schemars::schema_for!(crate::app::ConfirmationGetParams),
             schemars::schema_for!(crate::app::ConfirmationGetResult),
+            // Protocol 1.5 (plan 6c, Appendix L).
+            schemars::schema_for!(crate::backup::BackupPasswordParams),
+            schemars::schema_for!(crate::backup::BackupPasswordResult),
+            schemars::schema_for!(crate::backup::BackupReconnectParams),
+            schemars::schema_for!(crate::backup::BackupReconnectResult),
+            // Unreleased within 1.5 (plan 6c, Appendix L "`lil backup`", "The recovery sheet").
+            schemars::schema_for!(crate::backup::BackupReconnectableParams),
+            schemars::schema_for!(crate::backup::BackupReconnectableResult),
+            schemars::schema_for!(crate::backup::BackupSheetShownParams),
+            schemars::schema_for!(crate::backup::BackupSheetShownResult),
+            schemars::schema_for!(crate::backup::BackupAddStateParams),
+            schemars::schema_for!(crate::backup::BackupAddStateResult),
         ];
         let all = serde_json::Value::Array(
             schemas
@@ -509,13 +524,33 @@ mod tests {
         assert_eq!(serde_json::from_value::<HelloResult>(wire).unwrap(), result);
     }
 
-    /// Protocol 1.4 (Appendix D, P4b-R7): 1.3's list, then `assets.v1`, by content and in
-    /// order; a 1.3 client keeps working and never shares `assets.v1`.
-    #[test] // spec: ARCH-029, APP-039, APP-043
-    fn protocol_is_1_4_and_offers_assets_v1() {
-        assert_eq!(PROTOCOL.to_string(), "1.4");
+    /// Protocol 1.5 (Appendix D, Appendix L): 1.4's list, then `backups.v1`, by content and in
+    /// order; a 1.4 client keeps working and never shares `backups.v1`.
+    #[test] // spec: ARCH-029, OPS-050
+    fn protocol_is_1_5_and_offers_backups_v1() {
+        assert_eq!(PROTOCOL.to_string(), "1.5");
         assert_eq!(
-            CAPABILITIES,
+            CAPABILITIES.last(),
+            Some(&crate::backup::BACKUPS_CAPABILITY)
+        );
+        let of_1_4: Vec<String> = CAPABILITIES[..10].iter().map(|s| s.to_string()).collect();
+        assert_eq!(of_1_4.last().map(String::as_str), Some("assets.v1"));
+        let shared = shared_capabilities(&of_1_4, CAPABILITIES);
+        assert_eq!(shared, of_1_4, "a 1.4 client shares what it offers");
+        assert!(!shared.iter().any(|c| c == "backups.v1"));
+        assert_eq!(
+            negotiate(v(1, 4), PROTOCOL),
+            Negotiation::Compatible { minor: 4 }
+        );
+    }
+
+    /// Protocol 1.4 (Appendix D, P4b-R7): 1.3's list, then `assets.v1`, by content and in
+    /// order (later capabilities follow it); a 1.3 client keeps working and never shares
+    /// `assets.v1`.
+    #[test] // spec: ARCH-029, APP-039, APP-043
+    fn protocol_1_4_offers_assets_v1() {
+        assert_eq!(
+            &CAPABILITIES[..10],
             [
                 "events.v1",
                 "tools.v1",
@@ -700,8 +735,22 @@ mod tests {
         // `id` and `state` with `row_cut`), `55d598549493d1b6` before. Also unreleased within
         // 1.4: `app/confirmation.get` pages within the line cap (ARCH-025), with
         // `ConfirmationGetParams.cursor` and `ConfirmationGetResult.next_cursor`,
-        // `870d94c6b94750e9` before.
-        assert_eq!(h, "534ae80f73ba1792");
+        // `870d94c6b94750e9` before. 1.5 (plan 6c, Appendix L) added `backup/password`'s
+        // `BackupPasswordParams` and `BackupPasswordResult` and `backup/reconnect`'s
+        // `BackupReconnectParams` and `BackupReconnectResult`, `534ae80f73ba1792` before. Also
+        // unreleased within 1.5 (plan 6c, Appendix L "Their confirmations"): `ConfirmFacts`
+        // became an untagged choice of `TrashFacts` (`asset.trash`'s, its wire unchanged),
+        // `BackupAddFacts` (with `SheetTo`) and `BackupRemoveFacts`, `122cde268010c58f` before.
+        // Also unreleased within 1.5 (plan 6c, Appendix L "`lil backup`" and "The recovery
+        // sheet"): `BackupReconnectParams.repo_id`, and, hashed only from then though added
+        // before, `backup/reconnectable`'s `BackupReconnectableParams` and
+        // `BackupReconnectableResult` (with `ReconnectableDrive`) and `backup/sheet_shown`'s
+        // `BackupSheetShownParams` and `BackupSheetShownResult`, `d0c4046d42c1672e` before
+        // (`5500c619fc99c432` with `repo_id` alone). Then `backup/add_state`'s
+        // `BackupAddStateParams` and `BackupAddStateResult` (with `AddState`), `3fb2c27cf38da4e6`
+        // before. Then `BackupAddStateResult`'s optional `reason` (`AddStateReason`),
+        // `6aed95f30d1a9663` before.
+        assert_eq!(h, "540b1c6ac1aac273");
     }
 
     #[test] // spec: ARCH-029

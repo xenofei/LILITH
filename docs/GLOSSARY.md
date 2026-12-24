@@ -221,6 +221,10 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | `store` (module) | The one core module that writes workspace files. | storage, the large-file store | ARCH-002, ARCH-112 |
 | Large-file store | Where Git LFS objects live besides this PC: none ("This PC only"), an external or second drive, or S3-compatible cloud (M1.5). | store (alone), destination | §7.2, OPS-008 |
 | Destination | A backup target, a restic repository: the local primary drive plus optional cloud destinations. | store, remote | OPS-001, OPS-058 |
+| Repository | The encrypted, deduplicated restic folder at a destination that holds its backups. | repo (alone: the suite's git repository), store, archive | OPS-050, OPS-051, Appendix L |
+| Backup | One kept copy of the workspace, the settings and the local data as they were at one moment, in a repository; the UI names it by its time ("Backup of 12 December, 14:03"). restic calls it a snapshot, a word only code that maps restic's output uses. | snapshot (an autosave's), version, checkpoint | OPS-071, OPS-074, Appendix L |
+| Restore (from a backup) | Bringing a backup's files back, always into a side folder of its own; what you want then comes back into the workspace through the usual import paths. | restore (alone, where a trash or version restore could be meant), rollback | OPS-075, OPS-087, Appendix L |
+| Recovery sheet | The backup password, shown once when it is made so you can print it or save it off this PC; without it no backup can be restored. | recovery key, backup key | OPS-050, Appendix L |
 | Snapshot store | The per-workspace content-addressed store of a document's rolling autosave snapshots. | version, backup | APP-090, CORE-005 |
 | Chunk store | Where a document's layers live: content-addressed chunks of tiles. | tile cache | IMG-024, IMG-028 |
 | Sync | The button that commits the workspace on this PC and, with a drive store, pushes to that drive. A workspace lives on one PC, so Sync never means a second PC or a git host. | sync between machines (withdrawn), push to GitHub | OPS-037, §7.3 |
