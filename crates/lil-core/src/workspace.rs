@@ -701,8 +701,9 @@ impl WorkspaceHub {
             .at(PlaceComponent::Workspace, &ws.id)
     }
 
-    /// Boxed: its body is large and awaited from many places, and a plain `fn` compiles it
-    /// once instead of again in each codegen unit that awaits it.
+    /// Boxed: its body is large, and [`WorkspaceHub::open`], which awaits it, is awaited from
+    /// many places. A plain `fn` compiles it once instead of again in each codegen unit that
+    /// reaches it.
     fn open_now<'a>(
         &'a self,
         ws: &'a WorkspaceRef,
