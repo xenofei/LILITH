@@ -83,6 +83,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use lil_platform::desktop::{Desktop, HandlerState, real_desktop};
 use lil_platform::desktop_fake::FakeDesktop;
 use lil_platform::session_end::{PowerEvent, SessionEnd, SessionEndSim, SessionEndWatcher};
@@ -635,8 +636,22 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     started
 }
 
-/// The rest of [`start_claimed`], in the core start's span.
-async fn start_serving(
+/// The rest of [`start_claimed`], in the core start's span. Boxed: its body is large, and a
+/// plain `fn` compiles it here once instead of again in the binary that awaits it.
+fn start_serving(
+    cfg: CoreConfig,
+    listener: Listener,
+    pipe: String,
+    lifecycle: Arc<Lifecycle>,
+    on_fatal: OnFatal,
+    events: Arc<EventBus>,
+) -> BoxFuture<'static, Result<RunningCore, CoreExit>> {
+    Box::pin(start_serving_unboxed(
+        cfg, listener, pipe, lifecycle, on_fatal, events,
+    ))
+}
+
+async fn start_serving_unboxed(
     cfg: CoreConfig,
     listener: Listener,
     pipe: String,

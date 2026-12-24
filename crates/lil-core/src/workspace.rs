@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use lil_platform::fs::{LockedFile, PLACEHOLDER_ATTRIBUTES, Probe};
 use lil_platform::names::{LEGACY_WORKSPACE_DIR, WORKSPACE_DIR};
 use lil_platform::paths::{folder_key, strip_verbatim};
@@ -700,7 +701,16 @@ impl WorkspaceHub {
             .at(PlaceComponent::Workspace, &ws.id)
     }
 
-    async fn open_now(&self, ws: &WorkspaceRef) -> Result<Arc<OpenWorkspace>, ErrorBody> {
+    /// Boxed: its body is large and awaited from many places, and a plain `fn` compiles it
+    /// once instead of again in each codegen unit that awaits it.
+    fn open_now<'a>(
+        &'a self,
+        ws: &'a WorkspaceRef,
+    ) -> BoxFuture<'a, Result<Arc<OpenWorkspace>, ErrorBody>> {
+        Box::pin(self.open_now_unboxed(ws))
+    }
+
+    async fn open_now_unboxed(&self, ws: &WorkspaceRef) -> Result<Arc<OpenWorkspace>, ErrorBody> {
         // 1.
         check_workspace(&ws.path);
         // 2. Both locks (D4) before anything else: the access follows from holding both.
