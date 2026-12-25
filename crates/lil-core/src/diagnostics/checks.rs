@@ -60,7 +60,7 @@ use super::{Component, DIAGNOSTICS_TOPIC, Diagnostics, Finding, Place, lock};
 use crate::engines::comfyui::client::TorchBuild;
 use crate::events::EventBus;
 use crate::events::span::Span;
-use crate::store::git_config::{GitRunError, run_git_whole};
+use crate::store::git_config::{GIT_FLOOR, GIT_RUN_LIMIT, GitRunError, run_git_whole};
 use crate::telemetry::format_ts;
 pub use crate::tools::doctor_tools::CHECK_IDS;
 use crate::tools::{DoctorCheck, DoctorChecks, DoctorResults};
@@ -258,14 +258,15 @@ pub type TorchBuildFuture = Pin<Box<dyn Future<Output = Result<TorchBuild, Strin
 pub type ReadTorchBuild = Arc<dyn Fn() -> TorchBuildFuture + Send + Sync>;
 
 /// What the checks run with: the doctor's checks (`None`: every workspace check is skipped),
-/// whether the engine is ready, the core's git environment (`git_floor`'s, `CoreConfig.git_env`),
-/// on a test channel the versions `git_floor` takes instead of running git, and how ComfyUI's
-/// PyTorch build is read (`torch_build`'s).
+/// whether the engine is ready, the core's git environment (`git_floor`'s, `CoreConfig.git_env`)
+/// and how long each of its runs may take, on a test channel the versions `git_floor` takes
+/// instead of running git, and how ComfyUI's PyTorch build is read (`torch_build`'s).
 #[derive(Clone)]
 pub struct CheckSources {
     pub doctor: Option<DoctorChecks>,
     pub engine_ready: EngineReady,
     pub git_env: Vec<(OsString, OsString)>,
+    pub git_limit: Duration,
     /// Test channels only (`CoreConfig.git_versions`, `LIL_TEST_GIT_VERSIONS`): `<git>|<lfs>`,
     /// each a version as git prints it or `missing`; `git_floor` then runs no git
     /// ([`fixed_git_floor`]).
@@ -279,6 +280,7 @@ impl Default for CheckSources {
             doctor: None,
             engine_ready: Arc::new(|| false),
             git_env: Vec::new(),
+            git_limit: GIT_RUN_LIMIT,
             git_versions: None,
             torch_build: Arc::new(|| Box::pin(async { Err("no engine is set up".to_string()) })),
         }
@@ -505,7 +507,7 @@ impl Diagnostics {
                 CheckRun::Own(run) => run().await,
                 CheckRun::GitFloor => match &sources.git_versions {
                     Some(versions) => fixed_git_floor(versions),
-                    None => git_floor(&sources.git_env).await,
+                    None => git_floor(&sources.git_env, sources.git_limit).await,
                 },
                 CheckRun::TorchBuild => match (sources.torch_build)().await {
                     Ok(build) => torch_build_of(&build),
@@ -615,34 +617,34 @@ impl Diagnostics {
     }
 }
 
-/// The Git floor (OPS-006): 2.38 or later.
-pub const GIT_FLOOR: (u32, u32) = (2, 38);
 /// The git-lfs floor (OPS-006): 3.8 or later.
 pub const GIT_LFS_FLOOR: (u32, u32) = (3, 8);
 /// The CUDA floor of ComfyUI's PyTorch build (IMG-116, IMG-111): 13 or later.
 pub const CUDA_FLOOR: u32 = 13;
-/// What one `git` run printed: `Ok(stdout)` when it exited 0, `Err(why)` when `git` is missing
-/// or the run failed (the first line of what it said). The outer `Err(why)` when it couldn't be
-/// started or ran past its time limit.
+/// What one `git` run printed: `Ok(stdout)` when it exited 0, `Err(why)` when `git` is missing,
+/// can't be started or failed (the first line of what it said). The outer `Err(why)` when it ran
+/// past its time limit.
 type GitSaid = Result<Result<String, String>, String>;
 
 /// `git_floor` (module docs): `git version`, then `git lfs version` when Git answered, each read
 /// now with `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0` (QA-108) through the store's git
 /// runner in the temporary folder, then [`git_floor_of`]. It only reads: nothing is installed
-/// or changed. `skipped` when `git` can't be started or a run passes its time limit.
-async fn git_floor(git_env: &[(OsString, OsString)]) -> (CheckState, String) {
+/// or changed. `skipped` when a run passes its time limit, unless the other one shows a version
+/// below its floor. Git that is missing or can't be started is this check's to report, for
+/// every check that needs git.
+async fn git_floor(git_env: &[(OsString, OsString)], limit: Duration) -> (CheckState, String) {
     let mut env = git_env.to_vec();
     env.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));
     let skipped = |why: String| (CheckState::Skipped, format!("{why}; skipped"));
-    let git = match git_says(&["--no-optional-locks", "version"], &env).await {
+    let git = match git_says(&["--no-optional-locks", "version"], &env, limit).await {
         Ok(said) => said,
         Err(why) => return skipped(why),
     };
     // git-lfs runs through Git: without an answering Git it isn't read.
     let lfs = match &git {
-        Ok(_) => match git_says(&["--no-optional-locks", "lfs", "version"], &env).await {
+        Ok(_) => match git_says(&["--no-optional-locks", "lfs", "version"], &env, limit).await {
             Ok(said) => Some(said),
-            Err(why) => return skipped(why),
+            Err(why) => return lfs_silent(git.as_deref().map_err(String::as_str), &why),
         },
         Err(_) => None,
     };
@@ -650,6 +652,15 @@ async fn git_floor(git_env: &[(OsString, OsString)]) -> (CheckState, String) {
         git.as_deref().map_err(String::as_str),
         lfs.as_ref().map(|l| l.as_deref().map_err(String::as_str)),
     )
+}
+
+/// `git_floor` when Git answered (`git`) and `git lfs version` ran past its limit (`why`): an
+/// old Git is a `problem` all the same.
+fn lfs_silent(git: Result<&str, &str>, why: &str) -> (CheckState, String) {
+    match git_floor_of(git, None) {
+        (CheckState::Problem, below) => (CheckState::Problem, format!("{below}\n{why}")),
+        _ => (CheckState::Skipped, format!("{why}; skipped")),
+    }
 }
 
 /// What `git_floor` says when there is no `git` on `PATH`.
@@ -684,11 +695,12 @@ pub fn fixed_git_floor(versions: &str) -> (CheckState, String) {
 
 /// Runs `git <args>` through the store's runner ([`run_git_whole`]: a `git-lfs` that hangs ends
 /// with it) in the temporary folder: no workspace is needed to read a version.
-async fn git_says(args: &[&str], env: &[(OsString, OsString)]) -> GitSaid {
+async fn git_says(args: &[&str], env: &[(OsString, OsString)], limit: Duration) -> GitSaid {
     let shown = format!("git {}", args.join(" "));
-    let out = match run_git_whole(&std::env::temp_dir(), args, env).await {
+    let out = match run_git_whole(&std::env::temp_dir(), args, env, limit).await {
         Ok(out) => out,
         Err(GitRunError::Missing) => return Ok(Err(GIT_MISSING.to_string())),
+        Err(GitRunError::Start(e)) => return Ok(Err(format!("Git couldn't be started ({e})"))),
         Err(e) => return Err(e.why(&shown)),
     };
     Ok(match out.code {
@@ -749,14 +761,20 @@ async fn git_versions(fixed: Option<&str>, git_env: &[(OsString, OsString)]) -> 
             .ok()
             .and_then(|printed| version_after(&printed, prefix).map(str::to_string))
     };
-    let git = match git_says(&["--no-optional-locks", "version"], &env).await {
+    let git = match git_says(&["--no-optional-locks", "version"], &env, GIT_RUN_LIMIT).await {
         Ok(Err(why)) if why == GIT_MISSING => return (Some(NOT_INSTALLED.to_string()), None),
         said => read(said, "git version "),
     };
     if git.is_none() {
         return (None, None);
     }
-    let lfs = match git_says(&["--no-optional-locks", "lfs", "version"], &env).await {
+    let lfs = match git_says(
+        &["--no-optional-locks", "lfs", "version"],
+        &env,
+        GIT_RUN_LIMIT,
+    )
+    .await
+    {
         Ok(Err(why)) if why.contains("is not a git command") => Some(NOT_INSTALLED.to_string()),
         said => read(said, "git-lfs/"),
     };
@@ -778,7 +796,7 @@ fn version_after<'a>(printed: &'a str, prefix: &str) -> Option<&'a str> {
 /// them (`git version 2.47.1.windows.1`, `git-lfs/3.6.1 (GitHub; windows amd64; go 1.23.3)`);
 /// `Err(why)` for one that is missing or failed. `lfs` is `None` when it wasn't read because Git
 /// didn't answer: then only Git is named. Below either floor, or either missing, is a
-/// `problem`; a version that can't be read is `skipped`.
+/// `problem`; else a version that can't be read is `skipped`.
 pub fn git_floor_of(
     git: Result<&str, &str>,
     lfs: Option<Result<&str, &str>>,
@@ -813,7 +831,9 @@ pub fn git_floor_of(
     };
     let git = read(git, "git version ", "Git", GIT_FLOOR);
     let lfs = lfs.map(|lfs| read(lfs, "git-lfs/", "Git LFS", GIT_LFS_FLOOR));
-    if matches!(git, Err(None)) || matches!(lfs, Some(Err(None))) {
+    let unread = matches!(git, Err(None)) || matches!(lfs, Some(Err(None)));
+    let below = matches!(git, Err(Some(_))) || matches!(lfs, Some(Err(Some(_))));
+    if unread && !below {
         return (
             CheckState::Skipped,
             "the Git or Git LFS version printed can't be read; skipped".to_string(),
@@ -957,5 +977,24 @@ pub async fn run_by_themselves(
             () = kick.notified() => START,
             () = tokio::time::sleep(every) => if is_idle() { IDLE } else { &[] },
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A slow git-lfs doesn't hide an old Git.
+    #[test] // spec: OPS-006, QA-108
+    fn an_old_git_is_a_problem_also_when_git_lfs_does_not_answer() {
+        let why = "`git lfs version` didn't answer in time";
+        let (state, detail) = lfs_silent(Ok("git version 2.37.3.windows.1\n"), why);
+        assert_eq!(state, CheckState::Problem, "{detail}");
+        assert!(
+            detail.contains("2.37.3") && detail.contains(why),
+            "{detail}"
+        );
+        let (state, detail) = lfs_silent(Ok("git version 2.47.1.windows.1\n"), why);
+        assert_eq!(state, CheckState::Skipped, "{detail}");
     }
 }

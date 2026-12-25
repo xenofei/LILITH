@@ -844,6 +844,7 @@ async fn start_serving_unboxed(
                     }
                 })
             }),
+            ..CheckSources::default()
         },
     );
     register_thumbs_tools(&mut registry, &thumbs);
