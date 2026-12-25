@@ -743,6 +743,34 @@ fn set_default_closes_the_old_workspace() {
     states.close();
 }
 
+/// The old default is let go of too when its folder can't be found any more, so that it counts as
+/// no default: its `core.lock` is free after the switch.
+#[test] // spec: ARCH-028, ARCH-090
+fn set_default_closes_an_old_workspace_whose_folder_is_gone() {
+    let env = TestEnv::new();
+    let (a, b) = (env.make_workspace("a"), env.make_workspace("b"));
+    env.register_workspace(&a, true);
+    let core = core(&env);
+    drop(session(&env, &a));
+    let hub = core.core().hub().clone();
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + DEADLINE;
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    until("the default opens", &|| !hub.opened().is_empty());
+    // An open workspace's folder can't be moved away here, so `suite.toml` names one that isn't.
+    env.suite_toml_set(&format!("default_workspace = '{}'", arg(&a.join("gone"))));
+
+    let mut admin = none(&env);
+    let args = json!({"path": arg(&b)});
+    admin.tool_ok("workspace.set_default", args, Some(&key()));
+    // The core's own start may still hold it for a moment.
+    until("the old workspace is let go of", &|| lock_is_free(&a));
+}
+
 /// Carry (Task 7): a workspace the hub let go of while a call held it, opened again in the
 /// same core, is taken back as it is: its running idempotency rows are never released, so a
 /// retry of the in-flight call doesn't run it twice.

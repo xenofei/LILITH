@@ -81,8 +81,9 @@
 //! `workspace.create`. The workspace id is written and a copy re-keyed as in
 //! `workspace.create`'s step 3, and a move is recognised as in its step 5. It is registered as
 //! the default, the hub re-reads the default,
-//! `{kind: "default_changed", id, path}` goes out on the `workspace` topic, and the old default
-//! is let go of: it closes once no call holds it.
+//! `{kind: "default_changed", id, path}` goes out on the `workspace` topic, and every other
+//! workspace still open is let go of, the old default also when its folder is gone: it closes
+//! once no call holds it.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -1148,8 +1149,9 @@ async fn write_layout(
 }
 
 /// After `suite.toml` named `new` the default: `{kind: "default_changed"}` on the `workspace`
-/// topic, and the old default is let go of (it closes once no call holds it). Nothing when
-/// the default didn't change.
+/// topic, and every other open workspace is let go of (it closes once no call holds it): the core
+/// serves only the default, and an old one whose folder is gone is no `old` here. Nothing when the
+/// default didn't change.
 async fn default_switched(
     t: &Tools,
     ctx: &CallCtx,
@@ -1163,9 +1165,7 @@ async fn default_switched(
         "workspace",
         json!({"kind": "default_changed", "id": new.id, "path": new.path.display().to_string()}),
     );
-    if let Some(old) = old {
-        t.hub.close(&old.id).await;
-    }
+    t.hub.close_others(&new.id).await;
 }
 
 /// After a registration moved from the gone folder `from` to `ws` (ruling R4): the hub lets go
