@@ -154,6 +154,7 @@ Rectangle {
         sections.forceLayout()
         _leavingRow = !findingDetail.headingInView
         scroller.follow(_leavingRow ? findingDetail : null)
+        scroller.stayed = !_leavingRow
         Qt.callLater(_leaveRow)
     }
 
@@ -518,6 +519,8 @@ Rectangle {
         // fill, until the view is scrolled any other way; null for none.
         property Item _followed: null
         property bool _following: false
+        // A row was pressed with its page in view, and the view wasn't scrolled since.
+        property bool stayed: false
         readonly property real _followedY: _followed ? Math.max(0, Math.min(_followed.y, contentHeight - height)) : -1
 
         function follows(section) {
@@ -539,15 +542,17 @@ Rectangle {
 
         on_FollowedYChanged: _toFollowed()
         onContentYChanged: {
-            if (!_following)
-                _followed = null
+            if (_following)
+                return
+            _followed = null
+            stayed = false
         }
 
         function scrollBy(dy) {
             contentY = Math.max(0, Math.min(contentHeight - height, contentY + dy))
         }
 
-        // A tab stop in the cards that is scrolled away comes into view.
+        // A tab stop in the cards that is scrolled away comes into view when the focus moves to it.
         function reveal(item) {
             if (!item || item === scroller)
                 return
@@ -583,9 +588,14 @@ Rectangle {
             target: root.Window.window
             function onActiveFocusItemChanged() {
                 const item = root.Window.window.activeFocusItem
-                if (item)
-                    root._lastFocus = item
-                scroller.reveal(item)
+                if (!item)
+                    return
+                // Only given back, by the list read again or by the window in front again: the view
+                // stays where you scrolled it.
+                const back = item === root._lastFocus || findingsList.givingBack
+                root._lastFocus = item
+                if (!back)
+                    scroller.reveal(item)
             }
         }
 
@@ -637,7 +647,7 @@ Rectangle {
                 onBundleAsked: findingId => root.exportBundle(findingId)
                 onUnknown: {
                     // Opened by a link or its row, and not scrolled away from since.
-                    const led = scroller.follows(findingDetail)
+                    const led = scroller.follows(findingDetail) || scroller.stayed
                     root.selectedFinding = ""
                     findingsList.gone = true
                     if (led)
