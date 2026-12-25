@@ -269,9 +269,16 @@ reason = "not an event: answered 5 (in an ok result's warnings 2, through a help
 [[allow]]
 check = "background-warning"
 file = "crates/lil-core/src/tools/backup_tools.rs"
-count = 19
+count = 17
 plan = "none"
-reason = "not an event: answered 19 (by a backup drive's shown state, a job's or an add's own result, or a doctor check 19)"
+reason = "not an event: answered 17 (by a backup drive's shown state, or a job's or an add's own result 17)"
+
+[[allow]]
+check = "background-warning"
+file = "crates/lil-core/src/tools/backup_tools/doctor.rs"
+count = 2
+plan = "none"
+reason = "not an event: answered 2 (by a doctor check 2)"
 
 [[allow]]
 check = "background-warning"
