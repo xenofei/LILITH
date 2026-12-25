@@ -46,7 +46,7 @@ pub use fsops::ensure_dir;
 pub use git_gate::{GIT_WAIT, GitGate};
 pub use logs::{LogKind, append_local_line, append_loose_usage};
 pub use order::asset_manifests;
-pub use order::{CommitOp, CommitReport, ManifestEdit, OutputMove, TextEdit};
+pub use order::{CommitOp, CommitReport, ManifestEdit, OrphanWalk, OutputMove, TextEdit};
 pub use paths::{
     DOCTOR_EXEMPT_PATH, Writer, WsPath, from_file, instruction_component, instruction_ok,
     is_instruction_name, name_key, names_instruction, path_data, path_key, writable,

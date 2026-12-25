@@ -55,7 +55,7 @@ pub use crate::state::WorkspaceRef;
 use crate::state::{StateDb, StateError, StateRegistry};
 pub use crate::store::Access;
 use crate::store::{
-    FailPoints, PurgedAsset, PutBack, Store, Writer, WsPath, fsops, record_workspace_id,
+    FailPoints, OrphanWalk, PurgedAsset, PutBack, Store, Writer, WsPath, fsops, record_workspace_id,
 };
 use crate::watch::{WatchConfig, Watcher};
 
@@ -446,8 +446,8 @@ pub fn take_core_locks(
     } else {
         None
     };
-    // Every lock is held, so the workspace is read-write now: this one success is conclusive.
-    diagnostics.settled(&WORKSPACE_READ_ONLY, Op::of("workspace.lock"));
+    // Every lock is held, so the workspace is read-write now: that verifies at once.
+    diagnostics.passed(&WORKSPACE_READ_ONLY, Op::of("workspace.lock"));
     Ok(Some(CoreLocks {
         _new: new,
         _legacy: legacy,
@@ -801,7 +801,7 @@ impl WorkspaceHub {
                     store
                         .diagnostics()
                         .passed(&CORE_UPKEEP_FAILED, Op::of("workspace.recover"));
-                    conflicts = Some(recovered.conflict_copies);
+                    conflicts = Some((recovered.conflict_copies, recovered.unlisted));
                     put_back = recovered.put_back;
                 }
                 Err(e) => {
@@ -823,16 +823,23 @@ impl WorkspaceHub {
         // 5. The conflict copies come from recovery's walk (plan-2b Minor 9); only without one
         // (read-only, or a recovery that stopped) does the orphan scan walk the tree itself.
         let orphans = match conflicts {
-            Some(conflicts) => store.orphans_with_conflicts(conflicts).await,
-            None => store.orphans().await,
+            Some((conflicts, unlisted)) => {
+                let walk = store.orphans_with_conflicts(conflicts).await;
+                walk.map(|mut walk| {
+                    walk.skipped.extend(unlisted);
+                    walk
+                })
+            }
+            None => store.orphan_walk().await,
         };
         let orphans = match orphans {
-            Ok(orphans) => {
+            Ok(OrphanWalk { orphans, skipped }) => {
                 store
                     .diagnostics()
                     .passed(&CORE_UPKEEP_FAILED, Op::of("workspace.list_orphans"));
-                // Nothing left to review. What recovery put back just now is claimed below.
-                if access == Access::ReadWrite && orphans.is_empty() && put_back.is_empty() {
+                // Everything was looked at (never so in a read-only open), and nothing is left to
+                // review. What recovery put back just now is claimed below.
+                if orphans.is_empty() && skipped.is_empty() && put_back.is_empty() {
                     store
                         .diagnostics()
                         .passed(&STORE_ORPHAN, Op::of("workspace.list_orphans"));

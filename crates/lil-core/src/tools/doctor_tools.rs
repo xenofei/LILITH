@@ -120,8 +120,8 @@ use crate::session::Session;
 use crate::store::versions::SNAPSHOT;
 use crate::store::write::Expect;
 use crate::store::{
-    DOCTOR_EXEMPT_PATH, Store, StoreError, Writer, WsPath, fsops, instruction_component,
-    names_instruction, path_key,
+    DOCTOR_EXEMPT_PATH, OrphanWalk, Store, StoreError, Writer, WsPath, fsops,
+    instruction_component, names_instruction, path_key,
 };
 use crate::workspace::{OpenWorkspace, WorkspaceHub, volume_warnings};
 
@@ -1548,8 +1548,17 @@ fn watcher_check(open: &OpenWorkspace) -> DoctorCheck {
 /// `workspace.orphans`, `workspace.needs_repair` and `workspace.missing` (CORE-038): listed,
 /// never fixed.
 async fn listed_checks(open: &OpenWorkspace) -> Vec<DoctorCheck> {
-    let orphans = match open.store.orphans().await {
-        Ok(found) => {
+    let orphans = match open.store.orphan_walk().await {
+        Ok(OrphanWalk {
+            orphans: found,
+            skipped,
+        }) => {
+            // None is left, as far as the finding goes, only when everything was looked at.
+            if found.is_empty() && skipped.is_empty() {
+                open.store
+                    .diagnostics()
+                    .passed(&codes::STORE_ORPHAN, Op::of("doctor.list_orphans"));
+            }
             // Each orphan is listed in the workspace's `store.orphan` finding, whose fixes put
             // it back or move it to the trash (CORE-038; Appendix M "Orphans").
             if !found.is_empty() {

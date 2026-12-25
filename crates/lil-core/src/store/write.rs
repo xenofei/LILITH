@@ -3107,7 +3107,7 @@ impl Store {
         copies.dedup();
         // The orphans whose every file matches an open run go back where they belong (PDF-R19).
         let put_back = match self.orphans_with_conflicts(copies.clone()).await {
-            Ok(listed) => self.put_back_listed(&listed).await,
+            Ok(walk) => self.put_back_listed(&walk.orphans).await,
             Err(e) => Err(e.to_string()),
         };
         match put_back {

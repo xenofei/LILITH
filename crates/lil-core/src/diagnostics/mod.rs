@@ -810,11 +810,13 @@ impl ErrorSink for Diagnostics {
 }
 
 /// The codes whose pass through the route verifies at once, claimed or not: a cap back below
-/// its alert level, a hardware alert's clear, and an open of a workspace that lists no orphan.
+/// its alert level, a hardware alert's clear, a walk of a workspace that looked at everything
+/// and lists no orphan, and an open that takes a workspace's locks, so serves it read-write.
 pub const VERIFIED_AT_ONCE: &[&CodeSpec] = &[
     &codes::CAP_ALERT,
     &codes::HARDWARE_ALERT,
     &codes::STORE_ORPHAN,
+    &codes::WORKSPACE_READ_ONLY,
 ];
 
 /// The place of what the route reports or passes of `code`: a `core.bug`'s names its operation

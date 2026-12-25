@@ -247,9 +247,9 @@ fn remove_outside(dir: &Path) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A workspace's next open tells what the one before it couldn't: its lock taken closes a
-/// claimed `workspace.read_only`, and a read-write open that lists no orphan closes its
-/// `store.orphan`, claimed or not.
+/// A workspace's next open tells what the one before it couldn't, claimed or not: its lock
+/// taken closes `workspace.read_only`, and a read-write open that lists no orphan closes its
+/// `store.orphan`, but only when it looked at every asset.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-114, CORE-038
 async fn a_healthy_open_closes_the_opens_findings() {
     let env = TestEnv::new();
@@ -290,14 +290,25 @@ async fn a_healthy_open_closes_the_opens_findings() {
     let outside = open_with_delete_access(&at(&ws.path, ".lilith/core.lock"));
     assert_eq!(open().await, Access::ReadOnly);
     drop(outside);
-    d.mark_fixed(&id(&codes::WORKSPACE_READ_ONLY)).unwrap();
     assert_eq!(state(&codes::STORE_ORPHAN), Some(State::New), "still there");
 
-    remove_outside(&at(&ws.path, STRAY));
+    // The asset's manifest can't be read: the open can't say whether its folder is an orphan.
+    let manifest = at(&ws.path, &format!("{ASSET}/chr_paper_crane.manifest.json"));
+    let good = std::fs::read(&manifest).unwrap();
+    write_file(&manifest, b"{ not json");
     assert_eq!(open().await, Access::ReadWrite);
     assert_eq!(
         state(&codes::WORKSPACE_READ_ONLY),
         Some(State::VerifiedFixed)
     );
+    assert_eq!(
+        state(&codes::STORE_ORPHAN),
+        Some(State::New),
+        "not looked at"
+    );
+
+    write_file(&manifest, &good);
+    remove_outside(&at(&ws.path, STRAY));
+    assert_eq!(open().await, Access::ReadWrite);
     assert_eq!(state(&codes::STORE_ORPHAN), Some(State::VerifiedFixed));
 }
