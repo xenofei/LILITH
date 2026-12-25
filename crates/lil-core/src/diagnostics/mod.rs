@@ -109,6 +109,7 @@ pub mod envrecord;
 pub mod findings;
 pub mod fixes;
 pub mod health;
+pub mod kept_logs;
 pub mod known;
 pub mod notify;
 pub mod place;
@@ -230,6 +231,8 @@ pub struct Diagnostics {
     apps: Mutex<BTreeMap<String, String>>,
     /// Every bundle path handed out (lower-cased): never handed out again.
     handed: Arc<Mutex<HashSet<PathBuf>>>,
+    /// When the incidents' log lines were last kept ([`kept_logs`]), by the monotonic clock.
+    logs_kept: Mutex<Option<Duration>>,
     /// Every finding (module docs). Its rows are written, and its events published, under
     /// this lock, so the store and the topic see its changes in order.
     findings: Mutex<Findings>,
@@ -363,6 +366,7 @@ impl Diagnostics {
             store: Arc::new(store),
             apps: Mutex::new(BTreeMap::new()),
             handed: Arc::new(Mutex::new(HashSet::new())),
+            logs_kept: Mutex::new(None),
             findings,
             claimed,
             timer: Arc::new(Timer::default()),

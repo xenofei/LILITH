@@ -12,19 +12,21 @@
 //! - `hardware.json`: the telemetry `Snapshot`;
 //! - `engines.json`: `{status: engines.status, environment: engines.environment}`;
 //! - from a finding, `finding.json`: `{finding, known_issue, what_changed, occurrences,
-//!   left_out?}`, the finding as `diagnostics.finding` shows it with its newest 100 occurrence
+//!   left_out?, logs_not_kept?}`, the finding as `diagnostics.finding` shows it with its newest 100 occurrence
 //!   rows, oldest first, each with its environment record (`record`), its "what changed"
 //!   (the fields of its record that differ from the record of the run the finding's
 //!   `what_changed` compares against) and the known issue its record matches. Each "what
 //!   changed" names its run as `against: {kind, run, ended}`, `run` being the first 12 hex
-//!   digits of the SHA-256 of the run's key (a job's id, a core start's span id), never the key;
+//!   digits of the SHA-256 of the run's key (a job's id, a core start's span id), never the key.
+//!   `logs_not_kept` lists the times of the occurrences whose day has no log left;
 //! - with a job, `job.json`: `{job: {kind, status, code, created, updated, started?,
 //!   finished?}}`, never its arguments, and, in the full form only, `job_full.json`:
 //!   `{job, tool, arguments, untrusted: true}` (the `JobSummary` and the tool call's arguments);
 //! - `logs/<file>`: without a finding, the newest [`LOG_TAIL_BYTES`] of each process's newest
 //!   `<process>.<YYYY-MM-DD>.log`; from a finding, every process's lines within
 //!   [`INCIDENT_MARGIN`] of one of the occurrences shown, from every day file that time
-//!   covers (the newest [`LOG_TAIL_BYTES`] of each); cut at a line start and redacted line by
+//!   covers, or the lines kept of it once it is gone ([`super::kept_logs`]) (the newest
+//!   [`LOG_TAIL_BYTES`] of each); cut at a line start and redacted line by
 //!   line, at most [`LOGS_TOTAL_BYTES`] in all (`lil-core`'s first, then by name and date).
 //!
 //! **Two forms** (QA-084): the **shareable** bundle, the default, holds every entry but
@@ -107,6 +109,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::envrecord::{EnvRecord, NoComparison, WhatChanged, diff};
+use super::kept_logs::incident_files;
 use super::place::{MAX_EXTENSION_CHARS, MAX_SUBJECT_CHARS};
 use super::{
     Component, Diagnostics, MAX_MESSAGE_CHARS, MAX_RECENT, Place, STORE_PROCESS, cut_message,
@@ -876,6 +879,21 @@ impl Diagnostics {
         if detail.left_out > 0 {
             entry["left_out"] = json!(detail.left_out);
         }
+        // The occurrences of a day no process's log is left of.
+        let logs = incident_files(&self.env, &times);
+        let days: HashSet<&str> = logs
+            .iter()
+            .filter_map(|f| Some(log_name(f.file_name()?.to_str()?)?.1))
+            .collect();
+        let gone: Vec<&str> = detail
+            .occurrences
+            .iter()
+            .map(|o| o.at.as_str())
+            .filter(|at| at.get(..10).is_some_and(|day| !days.contains(day)))
+            .collect();
+        if !gone.is_empty() {
+            entry["logs_not_kept"] = json!(gone);
+        }
         Some((entry, times))
     }
 }
@@ -1208,7 +1226,7 @@ fn gather(diagnostics: &Diagnostics, parts: Parts) -> std::io::Result<Gathered> 
     let dir = env.logs_dir();
     let times = parts.incident.filter(|t| !t.is_empty());
     let logs = match &times {
-        Some(times) => incident_logs(&dir, times),
+        Some(times) => incident_files(env, times),
         None => newest_logs(&dir),
     };
     let mut budget = LOGS_TOTAL_BYTES;
@@ -2833,7 +2851,7 @@ fn without_paths(
 }
 
 /// The process and date of a log's file name `<process>.<YYYY-MM-DD>.log`, when it is one.
-fn log_name(name: &str) -> Option<(&str, &str)> {
+pub(super) fn log_name(name: &str) -> Option<(&str, &str)> {
     let (process, date) = name.strip_suffix(".log")?.rsplit_once('.')?;
     let valid = !process.is_empty()
         && process
@@ -2844,7 +2862,7 @@ fn log_name(name: &str) -> Option<(&str, &str)> {
 }
 
 /// Every log file of `dir` with its process and date.
-fn log_files(dir: &Path) -> Vec<(String, String)> {
+pub(super) fn log_files(dir: &Path) -> Vec<(String, String)> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         if !entry.file_type().is_ok_and(|t| t.is_file()) {
@@ -2885,7 +2903,7 @@ fn newest_logs(dir: &Path) -> Vec<PathBuf> {
 
 /// Every log file of `dir` whose (UTC) day holds part of the time within [`INCIDENT_MARGIN`]
 /// of one of `times` (Unix ms).
-fn incident_logs(dir: &Path, times: &[i64]) -> Vec<PathBuf> {
+pub(super) fn incident_logs(dir: &Path, times: &[i64]) -> Vec<PathBuf> {
     let margin = i64::try_from(INCIDENT_MARGIN.as_millis()).unwrap_or(i64::MAX);
     // The margin is shorter than a day: each time's window covers its two ends' days.
     let days: BTreeSet<String> = times
@@ -2915,7 +2933,7 @@ fn line_time(line: &[u8]) -> Option<i64> {
 /// The lines of the log at `path` within [`INCIDENT_MARGIN`] of one of `times` (Unix ms,
 /// ascending), a line without a time going with the line before it; the newest `max` bytes of
 /// them, from a line start.
-fn read_near(path: &Path, times: &[i64], max: u64) -> std::io::Result<Vec<u8>> {
+pub(super) fn read_near(path: &Path, times: &[i64], max: u64) -> std::io::Result<Vec<u8>> {
     let margin = i64::try_from(INCIDENT_MARGIN.as_millis()).unwrap_or(i64::MAX);
     let near = |at: i64| {
         let i = times.partition_point(|t| *t < at.saturating_sub(margin));
