@@ -22,7 +22,9 @@
 //
 // Adding and removing a drive ask a confirmation of every caller (CORE-109): the shell's
 // Confirmations panel shows it (`shell.openPanelOn`), and the call stays open until it is
-// answered. A refusal says the core's words in the banner. Nothing here logs anything: a label, a
+// answered. A refusal says the core's words in the banner. A remove can wait for an add or a check
+// of another drive, which take as long as that drive does: 15 s after its confirmation was answered
+// it says so (SlowWait), with "Hide"; its answer is still taken. Nothing here logs anything: a label, a
 // path and the recovery sheet's words reach only the screen, as plain text.
 pragma ComponentBehavior: Bound
 import QtQuick
@@ -45,8 +47,9 @@ Rectangle {
     // fake.
     property var sheetOut: SheetOut
 
-    // How long a slow call is waited on before the add and restore views say so (SlowWait): 15 s.
-    property int slowAfter: 15000
+    // How long a slow call is waited on before the panel or its add and restore views say so
+    // (SlowWait).
+    property int slowAfter: CoreCall.SLOW_WAIT_MS
 
     // "main", "add", "restore" or "sheet".
     property string view: "main"
@@ -88,6 +91,11 @@ Rectangle {
 
     // The destination whose remove is out, "" for none.
     property string removingId: ""
+    // The confirmation that remove waits for, and whether its slow line was hidden.
+    readonly property ConfirmationWait removeConfirmation: ConfirmationWait {
+        core: root.core
+    }
+    property bool _removeWaitHidden: false
 
     // The add whose recovery sheet is open: its destination's id and label (as shown).
     property string sheetDestination: ""
@@ -142,6 +150,7 @@ Rectangle {
     readonly property alias addButton: addButton
     readonly property alias restoreButton: restoreButton
     readonly property alias cardRepeater: cardRepeater
+    readonly property alias removeWait: removeWait
     readonly property alias addDrive: addDrive
     readonly property alias restoreView: restoreView
     readonly property alias sheetLoader: sheetLoader
@@ -277,21 +286,29 @@ Rectangle {
             return
         banner.close()
         removingId = id
+        _removeWaitHidden = false
         CoreCall.call(core, "backup.destination_remove", {id: id}, {
             owner: root,
             pending: p => {
-                if (p && typeof p.confirmation_id === "string")
+                if (p && typeof p.confirmation_id === "string") {
+                    root.removeConfirmation.start(p.confirmation_id)
                     root.askConfirmation(p.confirmation_id)
+                }
             },
             ok: () => {
-                root.removingId = ""
+                root.removeEnded()
                 root.statusRead.request()
             },
             error: e => {
-                root.removingId = ""
+                root.removeEnded()
                 root.showProblem(e)
             }
         })
+    }
+
+    function removeEnded() {
+        removeConfirmation.end()
+        removingId = ""
     }
 
     function showView(v) {
@@ -434,7 +451,7 @@ Rectangle {
 
     // 15 s of reads that don't decide the add: the slow line (`ackNote`).
     Timer {
-        interval: 15000
+        interval: CoreCall.SLOW_WAIT_MS
         running: root._ackUnsure
         onTriggered: root._ackSlow = true
     }
@@ -635,6 +652,16 @@ Rectangle {
                         enabled: root.usable.length > 0
                         onClicked: root.showView("restore")
                     }
+                }
+
+                SlowWait {
+                    id: removeWait
+                    width: parent.width
+                    waiting: root.removingId !== "" && root.removeConfirmation.awaited === ""
+                             && !root._removeWaitHidden
+                    after: root.slowAfter
+                    action: "Hide"
+                    onActed: root._removeWaitHidden = true
                 }
 
                 Repeater {
