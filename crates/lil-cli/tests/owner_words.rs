@@ -14,7 +14,8 @@
 //! Comments, log calls (`tracing::…!(…)`, to the parenthesis that closes the one it opens) and
 //! test modules are not read. A literal that must name something internal (a message only for
 //! a bug report, or a reason only logged) is listed in [`EXCEPTIONS`] by its exact text, with
-//! the reason. Files shared with other plans are read only in their backup parts.
+//! the reason. Files shared with other plans are read only in their backup parts. The
+//! diagnostics' files are read too, for runs of spaces only ([`diagnostics_sources`]).
 //!
 //! # Checked at run time
 //!
@@ -238,13 +239,10 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
 }
 
-/// The files read (module docs).
-fn sources() -> Vec<Source> {
+/// Every file with one of the extensions right in each folder.
+fn whole_folders(folders: &[(&str, &[&str])]) -> Vec<Source> {
     let mut out = Vec::new();
-    for (dir, exts) in [
-        ("apps/lil-ui-kit/qml/panels/backups", &["qml", "js"][..]),
-        ("crates/lil-core/src/backup", &["rs"][..]),
-    ] {
+    for (dir, exts) in folders {
         let mut names: Vec<PathBuf> = std::fs::read_dir(repo().join(dir))
             .unwrap_or_else(|e| panic!("{dir}: {e}"))
             .map(|e| e.unwrap().path())
@@ -257,6 +255,31 @@ fn sources() -> Vec<Source> {
             out.push(whole(&format!("{dir}/{file}"), rust));
         }
     }
+    out
+}
+
+/// The diagnostics' files, whose words are read for runs of spaces only: most of what their
+/// sources hold is an agent's (tool descriptions, refusals), which names tools and fields.
+fn diagnostics_sources() -> Vec<Source> {
+    let mut out = whole_folders(&[
+        ("apps/lil-ui-kit/qml/panels/diagnostics", &["qml", "js"]),
+        ("crates/lil-core/src/diagnostics", &["rs"]),
+        ("crates/lil-core/src/diagnostics/detectors", &["rs"]),
+    ]);
+    out.extend([
+        whole("crates/lil-core/src/tools/doctor_tools.rs", true),
+        whole("crates/lil-cli/src/user/doctor.rs", true),
+    ]);
+    out
+}
+
+/// The files read (module docs).
+fn sources() -> Vec<Source> {
+    let mut out = whole_folders(&[
+        ("apps/lil-ui-kit/qml/panels/backups", &["qml", "js"]),
+        ("crates/lil-core/src/backup", &["rs"]),
+        ("crates/lil-core/src/tools/backup_tools", &["rs"]),
+    ]);
     out.extend([
         whole(
             "apps/lil-ui-kit/qml/panels/diagnostics/StatusLines.qml",
@@ -570,6 +593,24 @@ fn offenders() -> Vec<String> {
         }
     }
     out
+}
+
+/// The words of the Diagnostics panel, the checks, the detectors and `lil doctor` hold no run of
+/// two or more spaces either.
+#[test] // spec: OPS-103, QA-108
+fn the_diagnostics_words_hold_no_run_of_spaces() {
+    let mut read = 0;
+    let mut found = Vec::new();
+    for source in diagnostics_sources() {
+        for piece in pieces(&source) {
+            read += 1;
+            for run in space_runs(&piece.text) {
+                found.push(format!("{}:{}: {run:?}", source.path, piece.line));
+            }
+        }
+    }
+    assert!(read > 500, "only {read} pieces read");
+    assert!(found.is_empty(), "runs of spaces:\n{}", found.join("\n"));
 }
 
 #[test] // spec: OPS-087, OPS-103, OPS-109
