@@ -55,7 +55,7 @@ use lil_protocol::{CodeSpec, SpanKind, SpanStatus, codes};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-pub use disk::{DISK_LOW_BYTES, FULL_WITHIN, RATE_WINDOW, VOLUME_READ_TIMEOUT};
+pub use disk::{DISK_LOW_BYTES, FULL_WITHIN, MODEL_FOLDER, RATE_WINDOW, VOLUME_READ_TIMEOUT};
 pub use queue::JOB_HELD_AFTER;
 
 use super::checks::SpanGuard;
@@ -155,7 +155,7 @@ pub fn raises(code: &str) -> bool {
 }
 
 /// The folders whose volumes `disk_filling` watches, each with what it is ("the workspace",
-/// "the local data", "the model folder").
+/// "the local data", [`MODEL_FOLDER`]).
 pub type Folders = Arc<dyn Fn() -> Vec<(&'static str, PathBuf)> + Send + Sync>;
 /// Reads the volume that holds a folder: its id and the bytes free (`Err`: why it can't).
 pub type ReadVolume = Arc<dyn Fn(&Path) -> Result<VolumeRead, String> + Send + Sync>;

@@ -96,8 +96,8 @@ const BACKGROUND: CodeMeta = CodeMeta {
     ..QUIET
 };
 /// A background failure (QA-106) the suite doesn't recover from by itself, so it needs you: an
-/// engine that exited (QA-115's example of a finding that causes others), a folder watch lost or
-/// a rescan failed (both last until the workspace is opened again), hardware readings kept in
+/// engine that exited, a folder watch lost or a rescan failed (both last until the workspace is
+/// opened again, as the core's next start does), hardware readings kept in
 /// memory or reserved spending left unsettled (both until the core restarts), a change the core
 /// couldn't write down (settled at the next start, or lost), a file the suite can't use or a
 /// sealed file left unprotected (until it is mended), keep-awake refused, a file an app keeps its
@@ -123,9 +123,10 @@ impl CodeMeta {
     }
 }
 
-/// Every code's metadata, in [`codes::ALL`](crate::codes::ALL)'s order. `causes` is empty for
-/// every code until a task of plan DF names a cause (inhibition, QA-115): `store.orphan` causes
-/// `check.workspace.orphans` (the check lists the orphans the finding holds).
+/// Every code's metadata, in [`codes::ALL`](crate::codes::ALL)'s order. Three codes cause others
+/// (inhibition, QA-115): `store.orphan` and `watch.lost`, each the check that finds the same
+/// problem, and `disk.filling`, what the suite then can't write. No finding follows from
+/// `engine.exited` yet.
 pub const META: &[(&CodeSpec, CodeMeta)] = &[
     (&c::CONFIRM_DENIED, QUIET),
     (&c::CONFIRM_EXPIRED, QUIET),
@@ -224,8 +225,17 @@ pub const META: &[(&CodeSpec, CodeMeta)] = &[
     // too big for it. A bundle that leaves nothing out passes it for the files it read again.
     (&c::DIAGNOSTICS_BUNDLE_INCOMPLETE, QUIET),
     (&c::INDEX_UNAVAILABLE, BACKGROUND),
-    (&c::WATCH_LOST, BACKGROUND_NEEDS_YOU),
-    (&c::WATCH_RESCAN_FAILED, BACKGROUND_NEEDS_YOU),
+    (
+        &c::WATCH_LOST,
+        CodeMeta {
+            causes: &["check.workspace.watcher"],
+            ..BACKGROUND_NEEDS_YOU.with_fixes(&[FixId::RestartCore])
+        },
+    ),
+    (
+        &c::WATCH_RESCAN_FAILED,
+        BACKGROUND_NEEDS_YOU.with_fixes(&[FixId::RestartCore]),
+    ),
     (
         &c::TELEMETRY_MEMORY_ONLY,
         BACKGROUND_NEEDS_YOU.with_fixes(&[FixId::RestartCore]),
@@ -246,7 +256,20 @@ pub const META: &[(&CodeSpec, CodeMeta)] = &[
     (&c::CORE_RECORD_FAILED, BACKGROUND_NEEDS_YOU),
     (&c::LOG_CAPPED, BACKGROUND),
     (&c::ENGINE_EXITED, BACKGROUND_NEEDS_YOU),
-    (&c::DISK_FILLING, IMMINENT_LOSS),
+    // What the suite can't write once a drive is full. A place doesn't name its drive, so these
+    // are linked by code, to any full drive that holds the workspace or the local data.
+    (
+        &c::DISK_FILLING,
+        CodeMeta {
+            causes: &[
+                "core.record_failed",
+                "diagnostics.store_unavailable",
+                "telemetry.memory_only",
+                "app.state_unusable",
+            ],
+            ..IMMINENT_LOSS
+        },
+    ),
     (&c::JOB_HELD, NEEDS_YOU.with_fixes(&[FixId::ShowJob])),
     (&c::UI_FROZEN, QUIET.by_app()),
     (&c::UI_QT_WARNING, QUIET.by_app()),
@@ -327,7 +350,7 @@ pub const META: &[(&CodeSpec, CodeMeta)] = &[
     ),
     (
         &c::CHECK_WORKSPACE_WATCHER,
-        NEEDS_YOU.with_fixes(&[FixId::RunCheckAgain]),
+        NEEDS_YOU.with_fixes(&[FixId::RestartCore, FixId::RunCheckAgain]),
     ),
     (
         &c::CHECK_WORKSPACE_ORPHANS,

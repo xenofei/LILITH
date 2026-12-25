@@ -433,12 +433,12 @@ todo = "Nothing to do: the suite recovers by itself."
 ["watch.lost"]
 happened = "The suite isn't watching the workspace folder: the watch didn't start, or it was lost. It doesn't hear about outside changes."
 matters = "Edits made outside the suite are found later, when the workspace next opens, and are still never overwritten."
-todo = "Reopen the workspace after editing its contents with other programs."
+todo = "Choose \"Restart the core\": it ends the work in progress, opens the workspace again and watches it. If this comes back, read the reason in the details."
 
 ["watch.rescan_failed"]
 happened = "A full scan of the workspace, after many outside changes at once or after Git, didn't finish."
 matters = "Some outside changes may not be recorded yet, but the suite still never overwrites an outside edit."
-todo = "Reopen the workspace so it is scanned again."
+todo = "Choose \"Restart the core\": it ends the work in progress, opens the workspace again and scans it. If this comes back, read the reason in the details."
 
 ["telemetry.memory_only"]
 happened = "The suite couldn't open its database of hardware readings, so it keeps them in memory only until the core exits."
@@ -488,7 +488,7 @@ todo = "Keep the PC awake yourself during long jobs, for example in its power se
 ["core.record_failed"]
 happened = "The suite couldn't write down something it keeps track of. That can be a job's state, a paid call's usage, hardware readings, spending set aside or an edit you made outside it."
 matters = "Jobs, Usage, the Hardware panel, your spending caps or an asset's list of edits may show an old or incomplete state. Usage and spending set aside are settled the next time the core starts, and an outside edit is written at a later scan. A record that was lost, such as a job's log line or a hardware reading, isn't written later."
-todo = "Wait; the next start settles what it can. If it keeps happening, save a shareable bundle from the Diagnostics panel so the cause can be looked at."
+todo = "Wait for the core's next start, which settles what it can. Then choose \"Mark as fixed\": this closes once the same kind of record is written again without trouble. If it keeps happening, save a shareable bundle from the Diagnostics panel so the cause can be looked at."
 
 ["log.capped"]
 happened = "A suite program filled today's 64 MiB log file, so its further lines are dropped until tomorrow."
@@ -613,7 +613,7 @@ todo = "Open a terminal and type lil doctor, which adds it, then choose \"Run th
 ["check.lfs.baseline"]
 happened = "The workspace's Git attributes lack the suite's Git LFS rows for images, audio and other large files."
 matters = "Large files would then go into Git itself, which makes the repository slow and very large."
-todo = "Use the fix button to add the rows; it asks you first."
+todo = "Use the fix button to add the rows; it asks you first. If it says a begin or end line is missing, repair the file yourself. Then choose \"Run the check again\"."
 
 ["check.git.pre_commit"]
 happened = "The workspace's Git repository has no guard against adding very large files to Git outside Git LFS."
@@ -638,7 +638,7 @@ todo = "Move the workspace to a local disk outside synced folders, then choose \
 ["check.workspace.watcher"]
 happened = "The workspace folder isn't being watched for changes made outside the suite."
 matters = "Outside edits are found only when the workspace opens or when they are reported to the suite."
-todo = "Reopen the workspace, then choose \"Run the check again\"."
+todo = "Choose \"Restart the core\": it ends the work in progress, opens the workspace again and watches it. Then choose \"Run the check again\"."
 
 ["check.workspace.orphans"]
 happened = "The workspace has orphans: output files that no asset lists, probably left by a crash."

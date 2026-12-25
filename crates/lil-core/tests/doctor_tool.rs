@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use lil_core::diagnostics::State;
 use lil_core::identity::{MCP_EXE, TrustedDirs};
 use lil_core::store::FailPoints;
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
@@ -615,6 +616,45 @@ fn doctor_reports_a_missing_watcher() {
     assert!(
         detail.contains("outside edits are found only by `lil notify` and at open"),
         "{detail}"
+    );
+}
+
+/// A lost folder watch is one problem, which `watch.lost` names: its check's finding is listed
+/// under it. The next core that watches the folder closes both, with no claim.
+#[test] // spec: QA-113, QA-114, QA-115
+fn a_lost_watch_is_one_problem_and_closes_once_the_folder_is_watched() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let ws = env.make_workspace("Ünïcödé unwatched");
+    env.register_workspace(&ws, true);
+    let place = format!("workspace:{}", env.workspace_id(&ws));
+    let found = |running: &CoreThread| {
+        let d = running
+            .core()
+            .diagnostics()
+            .expect("the core's diagnostics");
+        let mut pipe = session(&env, &ws);
+        pipe.tool_ok(
+            "diagnostics.check_run",
+            json!({"id": "workspace.watcher"}),
+            Some(&key()),
+        );
+        let listed = d.findings(None, None).findings;
+        let of = |code: &str| listed.iter().find(|f| f.code == code).unwrap().clone();
+        let (lost, checked) = (of("watch.lost"), of("check.workspace.watcher"));
+        assert_eq!(lost.place, place);
+        (lost, checked, d.needs_you())
+    };
+    let unwatched = core_with(&env, FailPoints::parse("watch.start=unsupported").unwrap());
+    let (lost, checked, needs_you) = found(&unwatched);
+    assert_eq!(checked.caused_by.as_deref(), Some(lost.id.as_str()));
+    assert_eq!((lost.state, needs_you), (State::New, 1));
+    drop(unwatched);
+
+    let watched = core(&env);
+    let (lost, checked, needs_you) = found(&watched);
+    assert_eq!(
+        (lost.state, checked.state, needs_you),
+        (State::VerifiedFixed, State::VerifiedFixed, 0)
     );
 }
 

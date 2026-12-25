@@ -1,5 +1,5 @@
 //! `engine_exited` (QA-109): an engine that went when the suite didn't stop it, at
-//! `engine:comfyui`, keyed by the engine. The supervisor records the exit
+//! `engine:comfyui`, keyed by the engine and which exit it is. The supervisor records the exit
 //! ([`EngineExit`]): an owned engine's exit code and the last lines of its error output, paths
 //! left out; for an attached one, that it stopped answering. Each exit is one fault, at the run
 //! that first sees it; an engine that answers is healthy; a stopped one is neither.
@@ -9,7 +9,7 @@ use serde_json::json;
 use super::{Component, DetectorFuture, Diagnostics, Observed, Seen, lock};
 use crate::engines::comfyui::supervisor::{EngineExit, ExitKind};
 
-/// The engine's id: its place's subject and its key.
+/// The engine's id: its place's subject, and the start of its key.
 const ENGINE: &str = "comfyui";
 
 pub(super) fn run(d: &Diagnostics) -> DetectorFuture<'_> {
@@ -20,25 +20,24 @@ pub(super) fn run(d: &Diagnostics) -> DetectorFuture<'_> {
         let comfy = engines.comfy();
         let exit = comfy.last_exit();
         let ready = comfy.ready_rx().borrow().1;
-        let observed = {
+        let (key, observed) = {
             let mut memory = lock(&d.detectors.memory);
             match exit {
                 Some(exit) if exit.seq > memory.exit_seen => {
                     memory.exit_seen = exit.seq;
-                    Some(fault(&exit))
+                    // A key of its own: an exit at the very next run is a new fault too.
+                    (format!("{ENGINE}:{}", exit.seq), fault(&exit))
                 }
-                _ => ready.then_some(Observed::Healthy),
+                _ if ready => (ENGINE.to_string(), Observed::Healthy),
+                _ => return Vec::new(),
             }
         };
-        observed
-            .map(|observed| Seen {
-                component: Component::Engine,
-                subject: ENGINE.to_string(),
-                key: ENGINE.to_string(),
-                observed,
-            })
-            .into_iter()
-            .collect()
+        vec![Seen {
+            component: Component::Engine,
+            subject: ENGINE.to_string(),
+            key,
+            observed,
+        }]
     })
 }
 

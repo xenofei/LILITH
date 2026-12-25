@@ -639,8 +639,24 @@ fn owned_engine_exit_names_code_and_last_lines_without_paths() {
         "{data}"
     );
 
-    lil_core::store::fsops::remove_file(&root.join("fake-exit")).unwrap();
+    // Started again, it exits again before the next run: a second fault, not the first going on.
     until_engine(&mut pipe, "the engine stopped", |e| e["state"] == "stopped");
+    pipe.tool_ok(
+        "engines.start",
+        json!({"engine": "comfyui"}),
+        Some("start-again"),
+    );
+    until_engine(&mut pipe, "the engine stopped again", |e| {
+        e["state"] == "stopped"
+    });
+    run_until(&d, "engine_exited", "the second exit's occurrence", |d| {
+        the_finding(d, codes::ENGINE_EXITED.code, "engine:comfyui")
+            .0
+            .occurrences
+            == 2
+    });
+
+    lil_core::store::fsops::remove_file(&root.join("fake-exit")).unwrap();
     pipe.tool_ok(
         "engines.start",
         json!({"engine": "comfyui"}),

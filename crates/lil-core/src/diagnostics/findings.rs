@@ -65,7 +65,9 @@
 //!   finding names its cause (`caused_by`) and the cause lists it (`causes`), only while both
 //!   are open; it is held back from notifying ([`Findings::toast_due`]) and doesn't count apart
 //!   among those that need you ([`Findings::needs_you`]), so one problem counts once. When the
-//!   cause closes, the findings it held back may notify ([`Findings::release`]).
+//!   cause closes, the findings it held back may notify ([`Findings::release`]). A volume about
+//!   to fill causes nothing unless it holds the workspace or the local data
+//!   ([`Findings::written_volumes`]).
 //!
 //! [`Findings`] holds every finding in memory, loaded from the store at start; each change is
 //! written whole to the store, so the store's rows follow the memory's.
@@ -650,6 +652,9 @@ pub(crate) struct Findings {
     /// The finding ids this build's commits name (`Fixes:`), which a build's claim needs for a
     /// good run to count.
     pub fixed_here: HashSet<String>,
+    /// The places of the volumes the suite writes its records to ([`Findings::written_volumes`]);
+    /// `None` until `disk_filling` has run.
+    written: Option<BTreeSet<String>>,
 }
 
 impl Findings {
@@ -668,6 +673,7 @@ impl Findings {
                 })
                 .collect(),
             fixed_here: HashSet::new(),
+            written: None,
         }
     }
 
@@ -1274,6 +1280,24 @@ impl Findings {
         Ok(self.linked(views))
     }
 
+    /// `places` are those of the volumes that hold the workspace or the suite's local data, as
+    /// `disk_filling` knows them now. Another one about to fill, such as one that holds only the
+    /// model folder, keeps no record of the suite from being written, so it causes nothing: what
+    /// it held back may notify now.
+    pub fn written_volumes(&mut self, places: BTreeSet<String>, fx: &mut Effects) {
+        if self.written.as_ref() != Some(&places) {
+            self.written = Some(places);
+            let full = codes_meta::meta(codes::DISK_FILLING.code);
+            fx.released.extend(full.map_or(&[][..], |m| m.causes));
+        }
+    }
+
+    /// Whether `e` is a full volume the suite writes no records to ([`Findings::written_volumes`]).
+    fn unwritten(&self, e: &Entry) -> bool {
+        e.code == codes::DISK_FILLING.code
+            && self.written.as_ref().is_some_and(|w| !w.contains(&e.place))
+    }
+
     /// The open findings that cause others (module docs, "Inhibition"), by the code of the
     /// findings they cause, each list oldest first. Only a finding whose code needs you holds
     /// others back.
@@ -1282,7 +1306,7 @@ impl Findings {
         for e in self
             .by_key
             .values()
-            .filter(|e| e.state.is_open() && e.needs_you())
+            .filter(|e| e.state.is_open() && e.needs_you() && !self.unwritten(e))
         {
             for caused in codes_meta::meta(&e.code).map_or(&[][..], |m| m.causes) {
                 by.entry(*caused).or_default().push(e);
