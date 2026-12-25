@@ -615,6 +615,36 @@ async fn partial_match_stays_listed() {
     assert_eq!(files_of(&ws.root), before, "an extra file: nothing moved");
 }
 
+/// `workspace.doctor` closes the `store.orphan` finding when it lists no orphan, but only when
+/// it looked at every asset: one whose manifest can't be read may still have its orphan.
+#[test] // spec: CORE-038, QA-114
+fn a_doctor_that_skips_an_asset_leaves_the_finding_open() {
+    let env = TestEnv::new();
+    let ws = served_workspace(&env, "doctor");
+    write_file(&at(&ws, &format!("{STRAY}/left.png")), b"left by a crash");
+    let _core = core(&env);
+    let mut pipe = cli_pipe(&env, &ws);
+    let id = orphan_finding(&mut pipe).expect("a store.orphan finding")["id"].clone();
+    let mut state_after_doctor = |key: &str| {
+        pipe.tool_ok("workspace.doctor", json!({"fix": false}), Some(key));
+        let detail = pipe.tool_ok("diagnostics.finding", json!({"id": id}), None);
+        detail["finding"]["state"].clone()
+    };
+
+    let manifest = at(&ws, &format!("{ASSET}/chr_paper_crane.manifest.json"));
+    let good = std::fs::read(&manifest).unwrap();
+    write_file(&manifest, b"{ not json");
+    assert_eq!(
+        state_after_doctor("k-1"),
+        "new",
+        "the asset wasn't looked at"
+    );
+
+    write_file(&manifest, &good);
+    move_dir(&ws, STRAY, "r_stray");
+    assert_eq!(state_after_doctor("k-2"), "verified_fixed");
+}
+
 /// The trash fix asks first, its `will` naming the orphan; approved, the orphan is in the
 /// workspace trash, and undoing the run restores it exactly.
 #[test] // spec: CORE-038, QA-112
