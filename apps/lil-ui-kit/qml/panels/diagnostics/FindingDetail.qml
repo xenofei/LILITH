@@ -178,6 +178,11 @@ LCard {
     function _keepFocus() {
         if (!_focusInside || running || !visible || !finding || (_focused && _focused.visible))
             return
+        takeFocus()
+    }
+
+    // Gives the keyboard focus to the page's heading.
+    function takeFocus() {
         const heading = pageSection.visible ? pageSection.header : copyIdButton
         heading.forceActiveFocus(Qt.TabFocusReason)
     }

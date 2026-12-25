@@ -3497,19 +3497,61 @@ TestCase {
         }
     }
 
-    // A long list: the page of the row pressed comes into view, as a link's does.
-    function test_a_rows_page_comes_into_view() { // spec: QA-113
+    // Space on `row`, which gets the keyboard focus first.
+    function pressRow(row) {
+        row.button.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => row.button.activeFocus, 2000)
+        keyClick(Qt.Key_Space)
+    }
+
+    // A long list: the page of the row pressed comes into view, as a link's does, and the keyboard
+    // goes with it, so the next Tab goes on from the page.
+    function test_a_rows_page_comes_into_view() { // spec: QA-113, APP-156
         const core = makeCore()
         const panel = makePanel(core)
-        panel.Window.window.height = 400
+        const host = panel.Window.window
+        host.height = 400
         load(core)
-        const all = manyFindings()
-        loadDiagnostics(core, all)
+        loadDiagnostics(core, manyFindings())
         tryVerify(() => panel.findingsList.repeater.count === 20, 5000)
-        findingRows(panel)[0].button.click()
-        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(all[0], [])))
-        tryVerify(() => panel.findingDetail.y > panel.scroller.height, 5000, "laid out under the list")
-        tryVerify(() => inView(panel, panel.findingDetail), 5000)
+        host.requestActivate()
+        tryVerify(() => host.active, 5000)
+        const detail = panel.findingDetail
+        const row = findingRows(panel)[0]
+        pressRow(row)
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(row.finding, [])))
+        tryVerify(() => detail.y > panel.scroller.height, 5000, "laid out under the list")
+        tryVerify(() => inView(panel, detail), 5000)
+        const header = find(detail, i => i.objectName === "findingPage").header
+        tryVerify(() => header.activeFocus, 5000, "the keyboard: " + host.activeFocusItem)
+        verify(inView(panel, header))
+        keyClick(Qt.Key_Tab)
+        verify(holds(detail, host.activeFocusItem), "Tab goes on in the page: " + host.activeFocusItem)
+        verify(inView(panel, host.activeFocusItem))
+    }
+
+    // A short list, its page under it in view: rows are pressed one after another, and neither the
+    // list nor the keyboard moves.
+    function test_a_page_in_view_leaves_the_list_where_it_is() { // spec: QA-113, APP-156
+        const core = makeCore()
+        const panel = makePanel(core)
+        const host = panel.Window.window
+        host.height = 700
+        load(core)
+        loadDiagnostics(core, manyFindings().slice(0, 3))
+        tryVerify(() => panel.findingsList.repeater.count === 3, 5000)
+        host.requestActivate()
+        tryVerify(() => host.active, 5000)
+        for (const n of [0, 1, 2]) {
+            const row = findingRows(panel)[n]
+            pressRow(row)
+            answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(row.finding, [])))
+            tryVerify(() => panel.findingDetail.finding && panel.findingDetail.finding.id === row.findingId, 5000)
+            wait(50)
+            compare(panel.scroller.contentY, 0, "row " + n)
+            verify(inView(panel, panel.findingDetail))
+            verify(row.button.activeFocus, "row " + n + ", the keyboard: " + host.activeFocusItem)
+        }
     }
 
     // The link's finding comes into view as the panel fills, until you scroll: then it stays
