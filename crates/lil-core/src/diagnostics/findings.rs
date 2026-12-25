@@ -33,20 +33,25 @@
 //!   a claim ([`Findings::pass`]), and sets `verified_fixed_at`; a claim it carries stays, so a
 //!   later occurrence says what it came back after. A finding no detector or check can test is
 //!   verified by good runs of the operation that failed, counted only while it carries a
-//!   claim, so only in builds that hold the fix ([`Findings::good_run`]). A finding keeps the
+//!   claim, and for a build's claim only in a build whose commits name the finding
+//!   ([`Findings::good_run`]). A finding keeps the
 //!   keys of the operations that met it in its current episode (`events::Op::key`: an
 //!   operation id and a hash of its whole subject, within its workspace), the first
 //!   [`MAX_KEYS`] of them, and a claim holds every key it keeps; a good run counts only for a
 //!   key the claim holds, and the finding is verified once each has [`GOOD_RUNS`] (an
 //!   operation that runs once for good passes settled: its one run counts as all of them). So
 //!   a run of another operation, or of the same operation on another subject, that reports the
-//!   same code at the same place never counts; a claim on a finding met by more than
+//!   same code at the same place never counts, except a `core.bug`'s: that is a fault in the
+//!   operation's own code, so its run counts whatever the subject, and the claim says
+//!   `failed_ran` once a subject that failed was among them; a claim on a finding met by more than
 //!   [`MAX_KEYS`] keys verifies on the keys kept. The keys clear when the finding is verified
 //!   fixed or dismissed, so a later episode counts only its own. The keys and their counts are
 //!   internal (the store's `finding_keys`, so they count across core starts; never shown);
 //!   the claim shows `good_runs`, the fewest any key has. An occurrence while it carries a
 //!   claim makes it `came_back` after that fix or build, its key joining the finding's, so the
-//!   next claim holds it too. Nothing is verified by time alone. Undoing the fix run that
+//!   next claim holds it too. The three codes an app reports with no operation have no pass: a
+//!   finished session of the app that ran what failed is their good run
+//!   ([`Findings::app_session`]). Nothing is verified by time alone. Undoing the fix run that
 //!   claimed it takes the claim back, whatever its state ([`Findings::withdraw`]).
 //! - **The list** (`diagnostics.findings`) holds the findings not yet aged out (every open one,
 //!   and a closed one whose last occurrence is within the store's 90 days, or that was verified
@@ -69,7 +74,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
-use lil_protocol::codes_meta;
+use lil_protocol::{codes, codes_meta};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -80,7 +85,7 @@ use super::recent::{MAX_MESSAGE_CHARS, cut_message};
 use super::store::{
     FindingRow, KEEP_FOR, KeyRow, KeyRunsRow, OccurrenceRow, PINNED_AFTER_FIX, RepeatsRow, Row,
 };
-use crate::telemetry::format_ts;
+use crate::telemetry::{format_ts, parse_ts};
 
 /// The repeats of one finding within this time are one occurrence row (Appendix M "Values").
 pub const OCCURRENCE_WINDOW: Duration = Duration::from_millis(100);
@@ -642,6 +647,9 @@ fn changed(id: &str, state: State, was: Option<State>) -> Value {
 #[derive(Debug, Default)]
 pub(crate) struct Findings {
     by_key: HashMap<String, Entry>,
+    /// The finding ids this build's commits name (`Fixes:`), which a build's claim needs for a
+    /// good run to count.
+    pub fixed_here: HashSet<String>,
 }
 
 impl Findings {
@@ -659,6 +667,7 @@ impl Findings {
                     (row.key.clone(), Entry::load(row, its))
                 })
                 .collect(),
+            fixed_here: HashSet::new(),
         }
     }
 
@@ -853,7 +862,9 @@ impl Findings {
     /// its claim holds has [`GOOD_RUNS`]; the claim's `good_runs` is the fewest any of them has,
     /// and the finding's row is written again only when that changes. `None`, with nothing
     /// changed, when it has no open finding there with a claim, or its claim doesn't hold
-    /// `op_key`: a run before a claim, or of another operation or subject, doesn't count.
+    /// `op_key`: a run before a claim, or of another operation or subject, doesn't count. Nor
+    /// does a run in a build that doesn't hold the fix a build claimed. A `core.bug`'s place names
+    /// its operation, so a run there counts for every key of the claim, whatever its subject.
     pub fn good_run(
         &mut self,
         code: &str,
@@ -863,22 +874,55 @@ impl Findings {
         now_ms: i64,
         fx: &mut Effects,
     ) -> Option<Finding> {
-        let entry = self.by_key.get_mut(&finding_key(code, place))?;
+        let key = finding_key(code, place);
+        self.good_run_of(&key, op_key, settled, now_ms, fx)
+    }
+
+    fn good_run_of(
+        &mut self,
+        key: &str,
+        op_key: &str,
+        settled: bool,
+        now_ms: i64,
+        fx: &mut Effects,
+    ) -> Option<Finding> {
+        let entry = self.by_key.get_mut(key)?;
         // No claim of this key, no count: it is left as it is, nothing written or published.
-        entry.claim.as_ref()?;
-        let had = *entry.runs.get(op_key)?;
-        let woke = entry.wake(now_ms, fx);
+        let claim = entry.claim.as_mut()?;
+        if claim["by"] == "build" && !self.fixed_here.contains(&entry.id) {
+            return None;
+        }
+        let any_subject = entry.code == codes::CORE_BUG.code;
+        let failed_ran = entry.runs.contains_key(op_key);
+        if entry.runs.is_empty() || !(failed_ran || any_subject) {
+            return None;
+        }
+        let told = any_subject && failed_ran && claim.get("failed_ran").is_none();
+        if told {
+            claim["failed_ran"] = Value::from(true);
+        }
+        let woke = entry.wake(now_ms, fx) || told;
         if !entry.state.is_open() {
             return None;
         }
-        let runs = if settled { had.max(GOOD_RUNS) } else { had + 1 };
-        if runs != had {
-            entry.runs.insert(op_key.to_string(), runs);
-            fx.rows.push(Row::KeyRuns(KeyRunsRow {
-                finding: entry.key.clone(),
-                op_key: Some(op_key.to_string()),
-                runs,
-            }));
+        for (key, runs) in &mut entry.runs {
+            let its = key == op_key;
+            if !its && !any_subject {
+                continue;
+            }
+            let had = *runs;
+            *runs = if settled && its {
+                had.max(GOOD_RUNS)
+            } else {
+                had + 1
+            };
+            if *runs != had {
+                fx.rows.push(Row::KeyRuns(KeyRunsRow {
+                    finding: entry.key.clone(),
+                    op_key: Some(key.clone()),
+                    runs: *runs,
+                }));
+            }
         }
         let fewest = entry.runs.values().copied().min().unwrap_or(0);
         let shown = entry
@@ -896,6 +940,46 @@ impl Findings {
             entry.write(fx);
         }
         Some(entry.view())
+    }
+
+    /// A finished session of the app `app`, which began at `began_ms`: a good run of each open
+    /// finding whose claim holds the key `ran(code, place)` gives (none when the session didn't
+    /// run what failed there, or met it), when it began after the claim. Each session counts
+    /// once, though an app may send it twice: the claim keeps the start of the last one counted
+    /// (`sessions`, by app), and they come in order.
+    pub fn app_session(
+        &mut self,
+        app: &str,
+        began_ms: i64,
+        ran: impl Fn(&str, &str) -> Option<String>,
+        now_ms: i64,
+        fx: &mut Effects,
+    ) {
+        let mut good = Vec::new();
+        for entry in self.by_key.values_mut().filter(|e| e.state.is_open()) {
+            let Some(claim) = entry.claim.as_mut() else {
+                continue;
+            };
+            let Some(op_key) = ran(&entry.code, &entry.place) else {
+                continue;
+            };
+            let claimed = claim["at"].as_str().and_then(parse_ts);
+            let counted = claim
+                .get("sessions")
+                .and_then(|s| s.get(app))
+                .and_then(Value::as_i64);
+            if entry.runs.contains_key(&op_key)
+                && claimed.is_some_and(|at| at.max(counted.unwrap_or(at)) < began_ms)
+                && began_ms <= now_ms
+            {
+                claim["sessions"][app] = Value::from(began_ms);
+                entry.write(fx);
+                good.push((entry.key.clone(), op_key));
+            }
+        }
+        for (key, op_key) in good {
+            self.good_run_of(&key, &op_key, false, now_ms, fx);
+        }
     }
 
     /// The finding of store key `key`, if there is one.

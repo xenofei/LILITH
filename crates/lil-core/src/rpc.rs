@@ -139,7 +139,7 @@ use crate::confirm::{
     has_confirmation_capability,
 };
 use crate::desktop::{DesktopSettingsStore, unknown_category};
-use crate::events::{DiagnosticsSink, EventBus, Op, PlaceComponent};
+use crate::events::{DiagnosticsSink, EventBus, PlaceComponent, app_op, app_op_subject};
 use crate::identity::{EngineSession, EngineTokens, TrustedDirs, resolve_caller};
 use crate::jobs::{Lane, PauseReason};
 use crate::lifecycle::{DrainReason, Lifecycle};
@@ -273,8 +273,8 @@ struct AppReportLine {
     code: &'static CodeSpec,
     component: PlaceComponent,
     subject: String,
-    /// What the route keys it by when the app named its operation ([`app_op_subject`]).
-    key: Option<String>,
+    /// What the route keys it by ([`app_op_subject`]).
+    key: String,
     message: String,
     data: Map<String, Value>,
 }
@@ -541,28 +541,11 @@ impl AppReports {
             r.code,
             r.component,
             &r.subject,
-            app_op(r.key.as_deref()),
+            app_op(&r.key),
             &r.message,
             Value::Object(r.data),
         );
     }
-}
-
-/// The operation of an app's report or pass (Appendix M "App reports"): `app.report`, keyed by
-/// `key` ([`app_op_subject`]: the app, its own operation and the place's subject) when the app
-/// named its operation, else by the place's subject alone, as a detector's report is.
-fn app_op(key: Option<&str>) -> Op<'_> {
-    match key {
-        Some(key) => Op::new("app.report", key),
-        None => Op::of("app.report"),
-    }
-}
-
-/// The subject the app `caller`'s operation `op` at the place's `subject` is keyed by: all
-/// three, so a pass of one operation, or of another app, never counts toward another's failure
-/// at the same place.
-fn app_op_subject(caller: &CallerKind, op: &str, subject: &str) -> String {
-    format!("{caller}\n{op}\n{subject}")
 }
 
 /// `code` when an app may report it (`codes_meta`'s `app`), else why not.
@@ -1407,7 +1390,9 @@ impl RpcRouter {
     /// it. A pass `{pass, place, op, settled?}`: a background code an app may raise, at such a
     /// place, goes through the route's `passed` (`settled`: its `settled`) at once, never held
     /// back, a good run of that operation toward a claimed finding there (QA-114). A background
-    /// code's place is `file:` or `process:`, and a `process:` place names the app's own process. A heartbeat `{heartbeat}`: one of
+    /// code's place is `file:` or `process:`, and a `process:` place names the app's own process.
+    /// A finished session `{session}` goes to the observers, Diagnostics among them, which counts
+    /// it ([`ConnObserver::app_session`]). A heartbeat `{heartbeat}`: one of
     /// [`app::APP_HEARTBEATS`], else `params.invalid`, recorded for the caller in the bus's
     /// [`crate::events::AppHeartbeats`], which Diagnostics reads to tell a late one. Each is
     /// answered `{}`.
@@ -1431,12 +1416,18 @@ impl RpcRouter {
                 let (component, subject) =
                     app_place(&session.caller, code, &p.place).map_err(invalid)?;
                 checked_app_op(Some(&p.op)).map_err(invalid)?;
-                let key = app_op_subject(&session.caller, &p.op, subject);
+                let key = app_op_subject(&session.caller, Some(&p.op), subject);
                 let sink = self.events.diagnostics_sink();
                 if p.settled {
-                    sink.settled(code, component, subject, app_op(Some(&key)));
+                    sink.settled(code, component, subject, app_op(&key));
                 } else {
-                    sink.passed(code, component, subject, app_op(Some(&key)));
+                    sink.passed(code, component, subject, app_op(&key));
+                }
+                return Ok(app::DiagnosticsReportResult {});
+            }
+            app::DiagnosticsReportParams::Session(s) => {
+                for observer in &self.observers {
+                    observer.app_session(&session.caller, &s.session);
                 }
                 return Ok(app::DiagnosticsReportResult {});
             }
@@ -1479,9 +1470,7 @@ impl RpcRouter {
                     .to_string(),
             ));
         }
-        let key =
-            p.op.as_deref()
-                .map(|op| app_op_subject(&session.caller, op, subject));
+        let key = app_op_subject(&session.caller, p.op.as_deref(), subject);
         self.app_reports.report(AppReportLine {
             code,
             component,
@@ -2860,7 +2849,7 @@ mod app_report_tests {
             code: &codes::UI_FROZEN,
             component: PlaceComponent::Process,
             subject: subject.to_string(),
-            key: None,
+            key: "ui:test\ntest".into(),
             message: format!("report {n}"),
             data: json!({"n": n}).as_object().unwrap().clone(),
         }

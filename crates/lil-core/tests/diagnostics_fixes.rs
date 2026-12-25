@@ -34,10 +34,11 @@ use lil_core::session::Session;
 use lil_core::state::{StateDb, StateRegistry, StateScope};
 use lil_core::store::{FailPoints, GitGate};
 use lil_core::telemetry::PowerSettings;
+use lil_core::transport::ConnObserver as _;
 use lil_platform::desktop_fake::FakeDesktop;
 use lil_platform::fs::SystemProbe;
 use lil_platform::{Clock, IdSource};
-use lil_protocol::app::{Answer, ConfirmationAnswerParams};
+use lil_protocol::app::{Answer, AppSessionRun, ConfirmationAnswerParams};
 use lil_protocol::codes_meta::FixId;
 use lil_protocol::commit_trailers::fixes_in_message;
 use lil_protocol::{CallerKind, CodeSpec, ErrorBody, PendingConfirmation, codes};
@@ -1099,16 +1100,21 @@ fn the_routes_pass_is_a_good_run_for_a_background_failure() {
     assert_eq!(state(&cap_id).state, State::VerifiedFixed);
 }
 
-/// The route's pass of a code that is no background failure is one too: one good operation
-/// closes neither an unclaimed finding nor another operation's.
+/// The route's pass is a good run, of a background code or not: it closes neither an unclaimed
+/// finding nor what the operation met on another subject.
 #[test] // spec: QA-114
 fn the_routes_pass_never_closes_what_another_operation_met() {
+    for code in [&codes::CORE_UPKEEP_FAILED, &codes::MANIFEST_NEEDS_REPAIR] {
+        never_closes_what_another_operation_met(code);
+    }
+}
+
+fn never_closes_what_another_operation_met(code: &'static CodeSpec) {
     let env = TestEnv::new();
     let clock = FakeClock::new();
     let (d, bus) = diagnostics(&env, &clock);
     bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
     let sink = bus.diagnostics_sink().at(Component::Process, CORE_PROCESS);
-    let code = &codes::CORE_BUG;
     let (one, other) = (
         Op::new("tools.dispatch", "a"),
         Op::new("tools.dispatch", "b"),
@@ -1116,7 +1122,7 @@ fn the_routes_pass_never_closes_what_another_operation_met() {
     sink.report(code, one, "a fault", Value::Null);
     clock.advance(Duration::from_secs(1));
     sink.report(code, other, "a fault", Value::Null);
-    let place = Place::met_by(Component::Process, CORE_PROCESS, one.id());
+    let place = Place::new(Component::Process, CORE_PROCESS);
     let id = lil_core::diagnostics::finding_id(code.code, &place);
     let state = || d.finding(&id).unwrap().finding.state;
     sink.passed(code, one);
@@ -1130,6 +1136,97 @@ fn the_routes_pass_never_closes_what_another_operation_met() {
         sink.passed(code, other);
     }
     assert_eq!(state(), State::VerifiedFixed);
+}
+
+/// A fault in the core's own code is the operation's, whatever it ran on: its good runs on other
+/// files verify the finding, once it is claimed and only in a build that holds the fix. The claim
+/// says whether a subject that failed was among them.
+#[test] // spec: QA-114
+fn a_core_faults_good_runs_count_on_any_subject() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let code = &codes::CORE_BUG;
+    let on = |file: &'static str| Op::new("thumbs.render", file);
+    let place = Place::met_by(Component::Process, CORE_PROCESS, "thumbs.render");
+    let id = lil_core::diagnostics::finding_id(code.code, &place);
+    let start = || {
+        let (d, bus) = diagnostics(&env, &clock);
+        bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+        let sink = bus.diagnostics_sink().at(Component::Process, CORE_PROCESS);
+        (d, sink)
+    };
+    let others = ["b", "c", "d", "e", "f"];
+    let fix = (id.clone(), ms(clock.utc_now()) + 60_000, 1);
+
+    let (d, sink) = start();
+    sink.report(code, on("a"), "a fault", Value::Null);
+    for file in others {
+        sink.passed(code, on(file));
+    }
+    assert_eq!(d.finding(&id).unwrap().finding.state, State::New);
+    clock.advance(Duration::from_secs(120));
+    assert_eq!(
+        d.claim_from_build(std::slice::from_ref(&fix), "0.2.0+fix")
+            .len(),
+        1
+    );
+    d.store().flush();
+    drop((d, sink));
+
+    // A core whose build doesn't hold the fix, over the same store.
+    let (d, sink) = start();
+    d.claim_from_build(&[], "0.1.0+before");
+    for file in others {
+        sink.passed(code, on(file));
+    }
+    assert_eq!(d.finding(&id).unwrap().finding.state, State::Verifying);
+    drop((d, sink));
+
+    let (d, sink) = start();
+    d.claim_from_build(&[fix], "0.2.0+fix");
+    for file in &others[1..] {
+        sink.passed(code, on(file));
+    }
+    let finding = d.finding(&id).unwrap().finding;
+    assert_eq!(finding.state, State::Verifying);
+    assert_eq!(finding.claim.unwrap().get("failed_ran"), None);
+    sink.passed(code, on("a"));
+    let finding = d.finding(&id).unwrap().finding;
+    assert_eq!(finding.state, State::VerifiedFixed);
+    assert_eq!(finding.claim.unwrap()["failed_ran"], true);
+}
+
+/// Two apps share the QML files of the kit, so a warning's place is one finding: a session counts
+/// only toward what its own app met there.
+#[test] // spec: QA-114, QA-118
+fn another_apps_sessions_never_count() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics(&env, &clock);
+    bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+    let code = &codes::UI_QT_WARNING;
+    let sink = bus.diagnostics_sink().at(Component::Qml, "Main.qml:3");
+    let met = Op::new("app.report", "ui:image\nMain.qml:3");
+    sink.report(code, met, "a warning", Value::Null);
+    let place = Place::new(Component::Qml, "Main.qml:3");
+    let id = lil_core::diagnostics::finding_id(code.code, &place);
+    d.mark_fixed(&id).unwrap();
+    let five_of = |app: &str| {
+        for _ in 0..GOOD_RUNS {
+            clock.advance(Duration::from_secs(60));
+            let run = AppSessionRun {
+                build: lil_protocol::BUILD_ID.into(),
+                began_ms: ms(clock.utc_now()),
+                core_answered: true,
+                files: vec!["Main.qml".into()],
+                met: Vec::new(),
+            };
+            d.app_session(&app.parse().unwrap(), &run);
+        }
+        d.finding(&id).unwrap().finding.state
+    };
+    assert_eq!(five_of("ui:other"), State::Verifying);
+    assert_eq!(five_of("ui:image"), State::VerifiedFixed);
 }
 
 /// Two operations of the core that meet a fault in its code are two findings, each closed by its

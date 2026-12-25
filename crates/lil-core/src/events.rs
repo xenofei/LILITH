@@ -150,6 +150,7 @@ pub use heartbeats::{AppHeartbeat, AppHeartbeats};
 pub use report::{
     CORE_PROCESS, DiagnosticsSink, FailureLatch, Op, PlaceComponent, PlacedSink, Reporter,
 };
+pub(crate) use report::{app_op, app_op_subject};
 
 /// The history a `preview:` topic keeps (Appendix G "Events").
 pub const PREVIEW_HISTORY: usize = 1;

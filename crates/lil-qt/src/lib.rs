@@ -114,6 +114,7 @@ pub mod preview;
 pub mod requests;
 pub mod retry;
 pub mod series;
+pub mod session_run;
 pub mod setup;
 pub mod shared_state;
 pub mod shortcuts;

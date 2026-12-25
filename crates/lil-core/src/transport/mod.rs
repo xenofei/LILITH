@@ -20,7 +20,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use lil_platform::pipe::{CreateError, client_pid, create_instance};
-use lil_protocol::{Id, Request, Response, encode_response_capped};
+use lil_protocol::app::AppSessionRun;
+use lil_protocol::{CallerKind, Id, Request, Response, encode_response_capped};
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -118,6 +119,10 @@ pub trait ConnObserver: Send + Sync + 'static {
     /// [`ConnObserver::ready`]: the diagnostics bundle's app versions (ARCH-121).
     fn said_hello(&self, conn_id: u64, session: &Session, build_id: &str) {
         let _ = (conn_id, session, build_id);
+    }
+    /// The app `app` sent a finished session of its own (`app/diagnostics.report`).
+    fn app_session(&self, app: &CallerKind, run: &AppSessionRun) {
+        let _ = (app, run);
     }
     /// Connection `conn_id` ended (also one that never said hello).
     fn closed(&self, conn_id: u64);

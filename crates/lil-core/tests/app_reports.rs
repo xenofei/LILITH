@@ -56,6 +56,22 @@ fn frozen(place: &str) -> Value {
     })
 }
 
+/// A finished session of the app that began at `began_ms`, as an app of this build sends it at
+/// its next start: `qml:Main.qml` was loaded and the core answered; `with` adds to it.
+fn session(app: &mut TestApp, began_ms: i64, with: Value) {
+    let mut run = json!({
+        "build": lil_protocol::BUILD_ID,
+        "began_ms": began_ms,
+        "core_answered": true,
+        "files": ["Main.qml"],
+    });
+    for (key, value) in with.as_object().expect("an object") {
+        run[key] = value.clone();
+    }
+    let answer = app.call("app/diagnostics.report", json!({"session": run}));
+    assert_eq!(answer["result"], json!({"status": "ok"}), "{answer}");
+}
+
 /// The error code of an `app/*` answer that is an error outcome.
 fn refused_with(answer: &Value) -> &str {
     assert_eq!(answer["result"]["status"], "error", "{answer}");
@@ -495,6 +511,113 @@ fn pass(app: &mut TestApp, code: &str, place: &str, op: &str) {
         json!({"pass": code, "place": place, "op": op}),
     );
     assert_eq!(answer["result"], json!({"status": "ok"}), "{answer}");
+}
+
+/// Appendix M "App sessions" (QA-114): the three codes an app reports with no pass of their own
+/// are verified by five sessions of the app that began after the claim, in a build that holds the
+/// fix, ran what failed and didn't meet it.
+#[test] // spec: QA-114, QA-118
+fn an_apps_sessions_verify_its_claimed_findings() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let _core = core(&env, &clock);
+    let mut app = app(&env);
+    let process = "process:lil-test";
+    let codes = [
+        ("ui.frozen", process),
+        ("core.not_answering", process),
+        ("ui.qt_warning", "qml:Main.qml:3"),
+    ];
+    let problem = |app: &mut TestApp, (code, place): (&str, &str)| {
+        // Past the place's second.
+        clock.advance(Duration::from_secs(2));
+        let report = json!({"code": code, "place": place, "message": "It happened.", "data": {}});
+        let answer = app.call("app/diagnostics.report", report);
+        assert_eq!(answer["result"], json!({"status": "ok"}), "{answer}");
+    };
+    let states = |app: &mut TestApp| -> Vec<String> {
+        let found = findings(app);
+        let state = |(code, _)| {
+            let f = found.iter().find(|f| f["code"] == code);
+            f.unwrap()["state"].as_str().unwrap().to_string()
+        };
+        codes.map(state).to_vec()
+    };
+    let all = |state: &str| vec![state.to_string(); 3];
+    let now = || {
+        clock.advance(Duration::from_secs(60));
+        lil_core::diagnostics::store::ms(clock.utc_now())
+    };
+    let claim = |app: &mut TestApp, n: u32| {
+        for f in findings(app) {
+            let key = format!("k{n}_{}", f["id"]).replace(['"', '-'], "");
+            let marked = app.tool("diagnostics.mark_fixed", json!({"id": f["id"]}), Some(&key));
+            assert_eq!(marked["status"], "ok", "{marked}");
+        }
+    };
+
+    // Unclaimed, no session closes them.
+    let before = now();
+    for at in codes {
+        problem(&mut app, at);
+    }
+    for _ in 0..5 {
+        session(&mut app, now(), json!({}));
+    }
+    assert_eq!(states(&mut app), all("new"));
+
+    // Claimed, none of these counts: one that began before the claim, one of another build, one
+    // that met the problem (its report may have been dropped); nor one twice.
+    claim(&mut app, 1);
+    let met = codes.map(|(code, place)| json!({"code": code, "place": place}));
+    let once = now();
+    for _ in 0..5 {
+        session(&mut app, before, json!({}));
+        session(&mut app, now(), json!({"build": "0.0.1+another"}));
+        session(&mut app, now(), json!({"met": met.clone()}));
+        session(&mut app, once, json!({}));
+    }
+    // One that never loaded the file, or whose core didn't answer throughout, counts for the
+    // others alone.
+    for _ in 0..3 {
+        session(
+            &mut app,
+            now(),
+            json!({"files": [], "core_answered": false}),
+        );
+    }
+    assert_eq!(states(&mut app), all("verifying"), "four good sessions");
+    session(
+        &mut app,
+        now(),
+        json!({"files": ["Main"], "core_answered": false}),
+    );
+    assert_eq!(
+        states(&mut app),
+        ["verified_fixed", "verifying", "verifying"]
+    );
+    for _ in 0..3 {
+        session(&mut app, now(), json!({}));
+    }
+    assert_eq!(
+        states(&mut app),
+        ["verified_fixed", "verifying", "verifying"]
+    );
+    session(&mut app, now(), json!({}));
+    assert_eq!(states(&mut app), all("verified_fixed"));
+
+    // A session with the problem brings it back, and a claimed one too.
+    for at in codes {
+        problem(&mut app, at);
+    }
+    assert_eq!(states(&mut app), all("came_back"));
+    claim(&mut app, 2);
+    session(&mut app, now(), json!({}));
+    now();
+    for at in codes {
+        problem(&mut app, at);
+    }
+    assert_eq!(states(&mut app), all("came_back"));
 }
 
 /// An app's settled pass of `code` at `place` in its operation `op`: the operation ran once

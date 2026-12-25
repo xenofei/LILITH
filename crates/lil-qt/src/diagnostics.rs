@@ -28,7 +28,8 @@
 //!   ([`save_unsent`]) with the app's build id, each report with the time it was made
 //!   (`data.made_at_ms`, which [`enqueue`] adds). The next start loads it first
 //!   ([`load_unsent`]) and removes it once its reports are sent; a fix is judged per build, so
-//!   it drops and counts the reports of another build.
+//!   it drops and counts the reports of another build. Behind them goes this session, when you
+//!   used it and it ends cleanly ([`crate::session_run`]).
 //!
 //! The Qt bridge's runtime installs the link ([`install`]); without it (the Qt-free tests, an app
 //! that hasn't started its runtime yet) reports and passes wait.
@@ -43,6 +44,8 @@ use std::time::{Duration, Instant};
 use lil_platform::path_text::{self, Profile};
 use lil_protocol::CodeSpec;
 use serde_json::{Map, Value, json};
+
+use crate::session_run;
 
 /// The most reports kept while the app has no core link (Appendix M "Values").
 pub const OFFLINE_REPORTS: usize = 256;
@@ -109,12 +112,7 @@ impl At {
             "" => message_location(message).unwrap_or(("", 0)),
             file => (file, line),
         };
-        let loc = lil_notes::repo_path(file.trim());
-        let file = if loc.unmapped {
-            loc.file.rsplit(['/', '\\']).next().unwrap_or_default()
-        } else {
-            loc.file.as_str()
-        };
+        let file = qml_file(file);
         let place = match (file.trim(), line) {
             ("", _) => format!("qt:{category}"),
             (file, line) if line > 0 => format!("qml:{file}:{line} ({category})"),
@@ -133,6 +131,16 @@ impl At {
     pub fn op(&self) -> Option<&'static str> {
         self.op
     }
+}
+
+/// The QML file at `url` as a Qt message's place names it ([`At::qt_message`]).
+pub fn qml_file(url: &str) -> String {
+    let loc = lil_notes::repo_path(url.trim());
+    if loc.unmapped {
+        let name = loc.file.rsplit(['/', '\\']).next();
+        return name.unwrap_or_default().to_string();
+    }
+    loc.file
 }
 
 /// The file and line a Qt message's text starts with, as the QML engine writes a warning:
@@ -316,6 +324,14 @@ pub fn enqueue(report: Value) {
     let Some(mut report) = test_route::route(report) else {
         return;
     };
+    // A code with no operation has no pass: the session that met it is no good run of it.
+    if let (None, Some(code), Some(place)) = (
+        report.get("op"),
+        report["code"].as_str(),
+        report["place"].as_str(),
+    ) {
+        session_run::run().met(code, place);
+    }
     let made_at_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
@@ -380,10 +396,15 @@ pub fn load_unsent(path: &Path) {
 }
 
 /// At close, after the link's last flush: the reports still unsent (the one in flight among
-/// them) and the count of those dropped, written to `path` with this build's id for the next
-/// start; `path` is removed when nothing is left. Returns how many reports were written.
-pub fn save_unsent(path: &Path) -> std::io::Result<usize> {
-    lock(&OFFLINE).save(path, lil_protocol::session::BUILD_ID)
+/// them), then `session`, this session when it counts ([`crate::session_run`]), and the count of
+/// those dropped, written to `path` with this build's id for the next start; `path` is removed
+/// when nothing is left. Returns how many reports were written.
+pub fn save_unsent(path: &Path, session: Option<Value>) -> std::io::Result<usize> {
+    let mut offline = lock(&OFFLINE);
+    if let Some(session) = session {
+        offline.push(session);
+    }
+    offline.save(path, lil_protocol::session::BUILD_ID)
 }
 
 /// The report [`next`] gave may not have reached the core (its call failed other than by a
@@ -481,10 +502,11 @@ impl Offline {
         };
         if self.dropped > 0 {
             let total = carried(&report) + self.dropped;
+            // A session has no data: the next report carries the count.
             if let Some(data) = report.get_mut("data").and_then(Value::as_object_mut) {
                 data.insert("offline_dropped".into(), json!(total));
+                self.dropped = 0;
             }
-            self.dropped = 0;
         }
         self.in_flight = Some(report.clone());
         Some(report)
@@ -588,8 +610,11 @@ impl Offline {
         }
     }
 
-    /// Drops `report`, with the drops it carried.
+    /// Drops `report`, with the drops it carried. A session is no report: it isn't counted.
     fn drop_one(&mut self, report: &Value) {
+        if report.get("session").is_some() {
+            return;
+        }
         let n = 1 + carried(report);
         self.dropped += n;
         DROPPED.fetch_add(n, Ordering::Relaxed);
@@ -598,18 +623,19 @@ impl Offline {
 
 /// `text`, an [`UNSENT_FILE`] read to one byte past [`UNSENT_MAX_BYTES`], when it is what
 /// [`Offline::save`] writes: no larger than that, `{build, reports, offline_dropped}` with each
-/// report `{code, place, op?, message, data}`.
+/// report `{code, place, op?, message, data}` or `{session}`.
 fn unsent_file(text: &str) -> Option<Value> {
     if text.len() as u64 > UNSENT_MAX_BYTES {
         return None;
     }
     let kept: Value = serde_json::from_str(text).ok()?;
     let is_report = |r: &Value| {
-        ["code", "place", "message"]
+        let report = ["code", "place", "message"]
             .iter()
             .all(|k| r[k].is_string())
             && (r["op"].is_null() || r["op"].is_string())
-            && r["data"].is_object()
+            && r["data"].is_object();
+        report || r["session"].is_object()
     };
     let fits = kept["build"].is_string()
         && kept["offline_dropped"].is_u64()
@@ -1034,6 +1060,36 @@ mod tests {
         assert!(empty.is_empty());
         assert_eq!(empty.save(&path, "1.0.0+a").unwrap(), 0);
         assert!(!path.exists());
+    }
+
+    /// Appendix M "App sessions": the session goes behind its own reports and before the next
+    /// run's; it carries no count of drops, and isn't one when another build finds it.
+    #[test] // spec: QA-106, QA-114
+    fn a_session_goes_after_its_own_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(UNSENT_FILE);
+        let session = json!({"session": {"began_ms": 1}});
+        let close = |reports: u64| {
+            let mut closing = Offline::new();
+            (0..reports).for_each(|n| closing.push(report_n(n)));
+            closing.push(session.clone());
+            closing.save(&path, "1.0.0+a").unwrap();
+        };
+        close(1);
+        let mut next = Offline::new();
+        next.load(&path, "1.0.0+a");
+        next.push(report_n(10));
+        assert_eq!(next.pop(), Some(report_n(0)));
+        next.dropped = 3;
+        assert_eq!(next.pop(), Some(session.clone()));
+        next.lose_in_flight();
+        assert_eq!(next.pop().unwrap()["data"]["offline_dropped"], 3);
+
+        close(0);
+        let mut other = Offline::new();
+        other.load(&path, "1.0.1+b");
+        assert!(other.is_empty());
+        assert_eq!(other.dropped, 0);
     }
 
     /// Appendix M "App reports": a fix is judged per build, so the reports another build kept

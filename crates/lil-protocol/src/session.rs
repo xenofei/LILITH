@@ -756,8 +756,10 @@ mod tests {
         // passes its background codes, settled or not (`AppPass`; Appendix C's
         // `app/diagnostics.report` row, Appendix M "App reports"), `6629dc72b789d3ab` before. Also
         // within 1.5, before its release: `core/ping`'s `PingParams` and `PingResult` (Appendix
-        // M "`core/ping`", PDF-R16), `ac4016782e93ee62` before.
-        assert_eq!(h, "2fee692dfb97fe2e");
+        // M "`core/ping`", PDF-R16), `ac4016782e93ee62` before. Also within 1.5, before its
+        // release: an app's finished session (`AppSession`, `AppSessionRun` and `AppMet`;
+        // Appendix M "App sessions"), `2fee692dfb97fe2e` before.
+        assert_eq!(h, "b49d72bbc744e369");
     }
 
     #[test] // spec: ARCH-029
