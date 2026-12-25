@@ -501,16 +501,7 @@ async fn restore_workspace(
             let who = Some(actor_of(&ctx.session.caller));
             let done = restored_as(&open.index, store, &project, &old_id, to, by.as_str(), who)
                 .await
-                .map_err(|mut e| {
-                    // The folder is back already: say so, and how the rest gets done.
-                    e.message = format!(
-                        "The asset was restored, but its redirect and manifest weren't updated; \
-                         once that is fixed, asset.accept_move {{asset_id: {to}}} finishes it. \
-                         It was restored as: {path}\n{}",
-                        e.message
-                    );
-                    Refused::Body(Box::new(e))
-                })?;
+                .map_err(|e| Refused::Body(Box::new(half_restored(e, &project, to, &path))))?;
             drop(guard);
             let (from, to_name) = (format!("{project}/{old_id}"), format!("{project}/{to}"));
             let event = json!({"kind": "moved", "from": from, "to": to_name});
@@ -648,6 +639,18 @@ fn resource_of(scope: TrashScope, path: &str) -> Option<(&str, &str)> {
     (!kind.is_empty() && !id.is_empty() && !id.contains('/')).then_some((kind, id))
 }
 
+/// The error `e` of the redirect or manifest of an asset whose folder is back already, at
+/// `path`, as `asset_id` of `project`: it says so, and how the rest gets done, and names the
+/// asset in its data (`ErrorBody::about`).
+fn half_restored(mut e: ErrorBody, project: &str, asset_id: &str, path: &WsPath) -> ErrorBody {
+    e.message = format!(
+        "The asset was restored, but its redirect and manifest weren't updated; once that is \
+         fixed, asset.accept_move of its new name finishes it. It was restored as: {path}\n{}",
+        e.message
+    );
+    e.about(json!({"project": project, "asset_id": asset_id}))
+}
+
 /// Registers `trash.list` and `trash.restore` (module `workspace`); `personal` is the personal
 /// resource trash, `services` the late-bound services (the resource id rewrite).
 pub fn register_trash_tools(
@@ -677,4 +680,27 @@ pub fn register_trash_tools(
             Box::pin(async move { restore(ctx, &p, &services, args).await })
         },
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use lil_protocol::codes::STORE_IO;
+
+    use super::*;
+
+    /// The new name is in the data, with what the error said already, and in the message only
+    /// in the path, which the store and the bundles cut.
+    #[test] // spec: QA-084, CORE-037
+    fn a_half_done_restore_names_the_asset_in_its_data() {
+        let e = ErrorBody::new(&STORE_IO, "It can't be written.", "").about(json!({"path": "p"}));
+        let path = WsPath::parse("projects/sample-slug/assets/sample_new").unwrap();
+        let e = half_restored(e, "sample-slug", "sample_new", &path);
+        assert_eq!(
+            e.data,
+            Some(json!({"path": "p", "project": "sample-slug", "asset_id": "sample_new"}))
+        );
+        let kept = crate::diagnostics::paths_cut(&e.message);
+        assert!(!kept.contains("sample_new"), "{kept}");
+        assert!(kept.ends_with("It can't be written."), "{kept}");
+    }
 }

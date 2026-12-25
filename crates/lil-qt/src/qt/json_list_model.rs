@@ -91,6 +91,7 @@ use serde_json::Value;
 
 use super::core_object::qobject::json_variant;
 use crate::paging::{Change, PageState, Rows, row_id};
+use crate::requests::Logged;
 
 /// The newest events the event log keeps, and its first page.
 pub const EVENT_LOG_ROWS: usize = 1000;
@@ -664,7 +665,8 @@ impl qobject::JsonListModel {
 
     pub fn core_call_failed(mut self: Pin<&mut Self>, id: &QString, error_json: &QString) {
         if let Some(first) = self.as_mut().answered(id) {
-            tracing::warn!(tool = %self.tool, error = %error_json, "a list page failed");
+            let said = Logged::of(&error_json.to_string());
+            tracing::warn!(tool = %self.tool, code = said.code, trace_id = said.trace_id, "a list page failed");
             self.page_failed(first, error_json);
         }
     }
@@ -673,7 +675,8 @@ impl qobject::JsonListModel {
     pub fn core_call_pending(mut self: Pin<&mut Self>, id: &QString, pending_json: &QString) {
         if let Some(first) = self.as_mut().answered(id) {
             qobject::core_cancel(&self.link, id);
-            tracing::warn!(tool = %self.tool, pending = %pending_json, "a list page asked for a confirmation");
+            let said = Logged::of(&pending_json.to_string());
+            tracing::warn!(tool = %self.tool, confirmation = said.confirmation_id, "a list page asked for a confirmation");
             self.page_failed(first, pending_json);
         }
     }
@@ -1242,7 +1245,12 @@ impl qobject::EventLogModel {
     pub fn core_call_failed(mut self: Pin<&mut Self>, id: &QString, error_json: &QString) {
         if let Some(older) = self.as_mut().answered(id) {
             // The core records the error outcome itself (`diagnostics.recent`).
-            tracing::info!(error = %error_json, "the event log's history failed");
+            let said = Logged::of(&error_json.to_string());
+            tracing::info!(
+                code = said.code,
+                trace_id = said.trace_id,
+                "the event log's history failed"
+            );
             if older.is_none() {
                 let mut rust = self.as_mut().rust_mut();
                 rust.failed = true;

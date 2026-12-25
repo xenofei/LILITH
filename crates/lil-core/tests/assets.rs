@@ -3113,6 +3113,8 @@ async fn a_file_path_picks_its_take_and_a_shared_name_is_params_invalid() {
         .await;
     assert_eq!(e.code, "params.invalid", "{e:?}");
     assert!(e.message.contains("more than one take"), "{e:?}");
+    assert!(!e.message.contains("a.png"), "{e:?}");
+    assert_eq!(e.data.as_ref().unwrap()["file"], "a.png", "{e:?}");
     assert_eq!(std::fs::read(manifest_file(&fx.ws, KITE)).unwrap(), bytes);
     // A path that names no entry is unknown.
     let e = fx
@@ -4058,7 +4060,7 @@ async fn a_style_bible_that_is_not_a_path_warns() {
     assert_eq!(
         r["warnings"],
         json!([
-            "the run has no style input: the style version of sketchbook can't be read \
+            "the run has no style input: the project's style version can't be read \
              (project.yaml's style_bible [\"a\"] is not a path)"
         ]),
         "{r}"

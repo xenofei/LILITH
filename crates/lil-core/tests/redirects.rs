@@ -1753,8 +1753,15 @@ async fn a_restore_refusal_names_the_asset_and_the_input_that_needed_the_file() 
                 json!({"project": P, "status": "active"}),
             )
             .await;
+        // In its data: a message holds no name (Appendix M "Bundles and the redaction preview").
+        let data = e.data.as_ref().unwrap();
+        assert_eq!(
+            (&data["project"], &data["asset_id"], &data["ref"]),
+            (&json!(P), &json!(LAMP), &json!(named)),
+            "{e:?}"
+        );
         assert!(
-            e.message.contains(LAMP) && e.message.contains(named),
+            !e.message.contains(LAMP) && !e.message.contains(named),
             "{named}: {}",
             e.message
         );
@@ -1790,7 +1797,8 @@ async fn a_restore_refusal_names_the_asset_and_the_input_that_needed_the_file() 
         "the path once: {}",
         e.message
     );
-    assert!(e.message.contains("chr_gone@1.0.0"), "{}", e.message);
+    assert_eq!(e.data.as_ref().unwrap()["ref"], "chr_gone@1.0.0", "{e:?}");
+    assert!(!e.message.contains("chr_gone"), "{}", e.message);
     fx.shutdown().await;
 }
 

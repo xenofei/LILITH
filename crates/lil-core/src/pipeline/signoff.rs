@@ -1422,7 +1422,8 @@ mod tests {
         );
         let redirects = crate::projects::staleness::redirects_error(
             &unreadable,
-            "an input: proj:sample/kite@1.0.0 of sample_name",
+            "an input of an asset",
+            json!({"asset_id": "sample_name"}),
         );
         // Each sample, and for each of its lines whether the line names a path or ref (which
         // the cut must find, last, after ": ") or holds none (a why on a line of its own, which
@@ -1437,7 +1438,7 @@ mod tests {
             (fs, one),
             (no_version, one),
             (bad_link, one),
-            (redirects.to_string(), &[true, true]),
+            (redirects.message, &[false, true]),
             // Two texts that name a file by its constant, the why on a line of its own.
             (
                 crate::projects::redirects::unreadable("line 3 isn't a mapping".into()).to_string(),

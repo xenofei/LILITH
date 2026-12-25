@@ -358,7 +358,7 @@ async fn style_of(store: &Store, project: &str, warnings: &mut Vec<String>) -> O
     };
     tracing::warn!(project, why, "the run gets no style input");
     warnings.push(format!(
-        "the run has no style input: the style version of {project} can't be read ({why})"
+        "the run has no style input: the project's style version can't be read ({why})"
     ));
     None
 }

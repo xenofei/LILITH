@@ -320,7 +320,10 @@ impl DiagnosticsSink {
             None => tracing::warn!(
                 code = code.code,
                 place = %format!("{}:{subject}", component.as_str()),
-                %data,
+                // Of the data, only the names, under their own keys: a whole value would hide
+                // them from the shareable bundle's numbering.
+                project = data["project"].as_str(),
+                asset_id = data["asset_id"].as_str(),
                 "{message} (no route to Diagnostics yet, or any more: kept in this log)"
             ),
         }

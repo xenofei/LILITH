@@ -15,6 +15,12 @@
 //!
 //! What it can't see: the text of a message built elsewhere and passed in as a variable. Those
 //! sites are counted per file ([`PASSED_ON`]), so a new one is looked at.
+//!
+//! [`no_log_line_holds_a_whole_value`] holds the log lines to the rule the shareable bundle
+//! needs (Appendix M "Bundles and the redaction preview"; QA-084): a project's, asset's or
+//! collection's name is numbered by the key it stands under, so a line that writes a whole
+//! value in one string (a call's JSON, an error's data, a list of warnings, a struct's debug
+//! form) hides the names in it.
 
 use std::collections::BTreeMap;
 
@@ -69,6 +75,94 @@ const PASSED_ON: &[(&str, usize)] = &[
     ("crates/lil-core/src/tools/pick_log.rs", 1),
     ("crates/lil-core/src/watch/mod.rs", 1),
     ("crates/lil-qt/src/diagnostics.rs", 2),
+];
+
+/// The sources whose log lines a bundle holds.
+const LOGGED: &[&str] = &[
+    "crates/lil-core/src",
+    "crates/lil-qt/src",
+    "crates/lil-mcp/src",
+    "crates/lil-cli/src",
+    "crates/lil-client/src",
+    "crates/lil-notes/src",
+    "crates/lil-platform/src",
+];
+
+/// The debug forms (`?value`) log lines write, by file: each a number, a time or a word of a
+/// fixed set, an id, a name ComfyUI gave a file, or workspace paths, which the path rule cuts.
+/// None has a field for the name of a project, an asset or a collection.
+const DEBUGGED: &[(&str, &[&str])] = &[
+    ("crates/lil-core/src/docs/holds.rs", &["e"]),
+    (
+        "crates/lil-core/src/engines/comfyui/handler.rs",
+        &["file.filename", "file.subfolder"],
+    ),
+    (
+        "crates/lil-core/src/engines/comfyui/supervisor.rs",
+        &["found"],
+    ),
+    ("crates/lil-core/src/inbox/mod.rs", &["trashed"]),
+    ("crates/lil-core/src/interchange/notify.rs", &["outcome"]),
+    (
+        "crates/lil-core/src/interchange/thumbs/service.rs",
+        &["self.deadline"],
+    ),
+    (
+        "crates/lil-core/src/jobs/runner.rs",
+        &[
+            "after.substatus",
+            "row.external_id",
+            "existing.first().map(|e| &e.job_id)",
+            "outcome",
+            "to",
+        ],
+    ),
+    ("crates/lil-core/src/lifecycle.rs", &["step.phase()"]),
+    ("crates/lil-core/src/meter/caps.rs", &["outside", "spent"]),
+    ("crates/lil-core/src/resources/mod.rs", &["purged"]),
+    ("crates/lil-core/src/rpc.rs", &["timeout"]),
+    (
+        "crates/lil-core/src/server/mod.rs",
+        &["outcome", "report.steps"],
+    ),
+    ("crates/lil-core/src/store/order.rs", &["unlisted"]),
+    ("crates/lil-core/src/store/suite_toml.rs", &["moved_from"]),
+    ("crates/lil-core/src/store/versions.rs", &["stays"]),
+    ("crates/lil-core/src/store/write.rs", &["unlisted"]),
+    ("crates/lil-core/src/tools/doctor_tools.rs", &["renamed"]),
+    ("crates/lil-core/src/watch/mod.rs", &["code"]),
+    (
+        "crates/lil-core/src/workspace.rs",
+        &["recovered", "put_back", "warnings", "access"],
+    ),
+    ("crates/lil-qt/src/exports.rs", &["e.kind()"]),
+    (
+        "crates/lil-qt/src/qt/confirm_input.rs",
+        &["kind", "msg.origin", "msg.device"],
+    ),
+    ("crates/lil-qt/src/qt/csv_export.rs", &["e.kind()"]),
+    ("crates/lil-qt/src/qt/exports_bridge.rs", &["e.kind()"]),
+    ("crates/lil-qt/src/qt/layout.rs", &["e.kind()"]),
+    ("crates/lil-qt/src/qt/setup_bridge.rs", &["e.kind()"]),
+    ("crates/lil-qt/src/setup.rs", &["e.kind()"]),
+];
+
+/// What a whole value is called where a log line writes it, but for the end `_json`: any of
+/// these but a part of it that is asked for (`warnings.len()`, `data["project"]`).
+const WHOLE: &[&str] = &[
+    "args",
+    "arguments",
+    "body",
+    "data",
+    "json",
+    "output",
+    "params",
+    "pending",
+    "request",
+    "response",
+    "result",
+    "structured",
+    "warnings",
 ];
 
 /// A reason as the core's errors spell one: its words, then a path that may follow them.
@@ -151,6 +245,122 @@ fn the_shapes_read_as_they_are_kept() {
     ] {
         assert!(lost(&site(cut)).is_some(), "{cut}");
     }
+}
+
+#[test] // spec: QA-084
+fn no_log_line_holds_a_whole_value() {
+    let mut whole = Vec::new();
+    let mut read = 0;
+    for (file, code) in LOGGED.iter().flat_map(|d| production_sources(d)) {
+        let debugged = DEBUGGED
+            .iter()
+            .find(|(f, _)| *f == file)
+            .map_or(&[][..], |(_, list)| *list);
+        for (at, args) in log_lines(&code) {
+            read += 1;
+            for value in written(&args) {
+                if holds_whole(&value, file.starts_with("crates/lil-qt/"), debugged) {
+                    let line = code[..at].matches('\n').count() + 1;
+                    whole.push(format!("{file}:{line}: {value}"));
+                }
+            }
+        }
+    }
+    assert!(read > 500, "the log lines are read ({read})");
+    assert!(
+        whole.is_empty(),
+        "These log lines write a whole value in one string, where the shareable bundle can't \
+         number the names in it. Log its ids or its count, and a name under `project`, \
+         `asset_id` or `collection` (or, when a debug form can hold no name, list it in \
+         DEBUGGED):\n{}",
+        whole.join("\n")
+    );
+}
+
+/// The rule for log lines, on the shapes it must tell apart.
+#[test] // spec: QA-084
+fn the_whole_values_are_told_from_their_parts() {
+    let whole = |source: &str| {
+        let (_, args) = log_lines(source).remove(0);
+        written(&args)
+            .iter()
+            .any(|v| holds_whole(v, true, &["e.kind()"]))
+    };
+    for bad in [
+        r#"tracing::warn!(error = %error_json, "failed");"#,
+        r#"tracing::warn!(pending = %pending_json.to_string(), "asked");"#,
+        r#"tracing::warn!(error = %error, "failed");"#,
+        r#"tracing::warn!(warnings = ?recorded.warnings, "recorded");"#,
+        r#"tracing::warn!(%data, "{message}");"#,
+        r#"tracing::warn!(?error, "failed");"#,
+        r#"tracing::warn!("failed: {error:?}");"#,
+        r#"tracing::warn!("failed: {}", args.result);"#,
+        r#"tracing::warn!("failed: {data}");"#,
+    ] {
+        assert!(whole(bad), "{bad}");
+    }
+    for good in [
+        r#"tracing::warn!(code = %error.code, trace_id, "failed");"#,
+        r#"tracing::warn!(warnings = recorded.warnings.len(), "recorded");"#,
+        r#"tracing::warn!(kind = ?e.kind(), error = %e, "failed");"#,
+        r#"tracing::warn!(project = data["project"].as_str(), "{message}: {}", e.message);"#,
+    ] {
+        assert!(!whole(good), "{good}");
+    }
+}
+
+/// Every `tracing::<level>!(…)` of `code`: where, and its arguments.
+fn log_lines(code: &str) -> Vec<(usize, Vec<String>)> {
+    let mut out = Vec::new();
+    for (at, name) in code.match_indices("tracing::") {
+        let after = &code[at + name.len()..];
+        let line = code[..at].rsplit('\n').next().unwrap_or_default();
+        let level = ["trace!(", "debug!(", "info!(", "warn!(", "error!("]
+            .into_iter()
+            .find(|l| after.starts_with(l));
+        if let Some(level) = level.filter(|_| !line.trim_start().starts_with("//")) {
+            out.push((at, arguments(&after[level.len()..]).0));
+        }
+    }
+    out
+}
+
+/// The values a log line writes, each with its sigil: a field's (`name = %value`, `?value`), a
+/// placeholder's in its message, and one its message is given.
+fn written(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for arg in args.iter().map(|a| a.trim()) {
+        if arg.starts_with('"') {
+            let (text, _) = literal(arg);
+            for part in text.replace("{{", "").split('{').skip(1) {
+                let inside = part.split('}').next().unwrap_or(part);
+                let (name, format) = inside.split_once(':').unwrap_or((inside, ""));
+                let sigil = if format.contains('?') { '?' } else { '%' };
+                if !name.is_empty() {
+                    out.push(format!("{sigil}{name}"));
+                }
+            }
+            continue;
+        }
+        let field = arg.split_once(" = ").filter(|(name, _)| {
+            name.chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+        });
+        out.push(field.map_or(arg, |(_, value)| value.trim()).to_string());
+    }
+    out
+}
+
+/// Whether `value` writes a whole value: a debug form `debugged` doesn't list, or one of
+/// [`WHOLE`]. In the app (`app`) an `error` is the core's JSON too.
+fn holds_whole(value: &str, app: bool, debugged: &[&str]) -> bool {
+    if let Some(expr) = value.strip_prefix('?') {
+        return !debugged.contains(&expr);
+    }
+    let expr = value.trim_start_matches(['%', '&']);
+    let expr = expr.strip_suffix(".to_string()").unwrap_or(expr);
+    let last = expr.rsplit('.').next().unwrap_or(expr);
+    last.ends_with("_json") || WHOLE.contains(&last) || (app && last == "error")
 }
 
 /// `text` as the store keeps it: each line through the one path rule.

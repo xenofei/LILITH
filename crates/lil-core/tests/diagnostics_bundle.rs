@@ -3188,6 +3188,7 @@ fn names_given_to_the_tools_are_numbered_in_the_shareable_bundle() {
     const SLUG: &str = "sample-slug";
     const OTHER: &str = "second-slug";
     const ASSET: &str = "sample_asset";
+    const SECOND_ASSET: &str = "sample_second";
     const COLLECTION: &str = "Sample Collection";
     let env = TestEnv::new();
     let ws = env.make_workspace("names");
@@ -3228,17 +3229,28 @@ fn names_given_to_the_tools_are_numbered_in_the_shareable_bundle() {
     refused(&mut pipe, "asset.get", gone, "gone");
     let list = json!({"name": COLLECTION, "refs": [format!("{SLUG}/{ASSET}")]});
     pipe.tool_ok("collection.save", list.clone(), Some("save"));
-    let e = refused(&mut pipe, "collection.save", list, "again");
-    assert_eq!(e["data"]["collection"], COLLECTION, "{e}");
+    let taken = refused(&mut pipe, "collection.save", list, "again");
+    assert_eq!(taken["data"]["collection"], COLLECTION, "{taken}");
 
     // Two projects whose settings files don't parse, each met by a call.
     for slug in [SLUG, OTHER] {
         let yaml = ws.join("projects").join(slug).join("project.yaml");
         write_file(&yaml, b"a: [");
         pipe.tool("project.status", json!({"project": slug}), None);
-        // Repeats within 100 ms are one occurrence row (Appendix M "Values").
-        std::thread::sleep(Duration::from_millis(150));
     }
+    // A call that succeeds with a warning: the import can't read the project's style version.
+    let imported = pipe.tool_ok(
+        "asset.import",
+        json!({"project": SLUG, "asset_id": SECOND_ASSET, "type": "image", "mode": "copy",
+               "files": [source.display().to_string()]}),
+        Some("import-warned"),
+    );
+    assert!(
+        imported["warnings"]
+            .as_array()
+            .is_some_and(|w| !w.is_empty()),
+        "{imported}"
+    );
     let id = finding_id(
         codes::STORE_FILE_UNUSABLE.code,
         &Place::new(Component::File, "project.yaml"),
@@ -3252,11 +3264,33 @@ fn names_given_to_the_tools_are_numbered_in_the_shareable_bundle() {
         .collect();
     assert_eq!(named, BTreeSet::from([SLUG, OTHER]), "{detail}");
 
+    // The app's log of a refused and of a pending call, as `lil-qt` writes them (`Logged` in
+    // its requests.rs): their ids. `report_texts` holds the app's lines to that.
+    let at = detail["occurrences"][0]["at"].as_str().unwrap();
+    let app_line = |fields: Value| {
+        json!({"timestamp": at, "level": "WARN", "fields": fields, "target": "lil_qt"}).to_string()
+    };
+    let lines = [
+        app_line(
+            json!({"message": "a list page failed", "code": taken["code"],
+                        "trace_id": taken["trace_id"]}),
+        ),
+        app_line(json!({"message": "a list page asked for a confirmation",
+                        "confirmation": "c_1"})),
+    ];
+    write_file(
+        &env.env
+            .logs_dir()
+            .join(format!("lil-image.{}.log", &at[..10])),
+        format!("{}\n", lines.join("\n")).as_bytes(),
+    );
+
     // Any text of the bundle's parts: what the person gave, and its log's field for it.
     let names = [
         SLUG,
         OTHER,
         ASSET,
+        SECOND_ASSET,
         "sample_other",
         COLLECTION,
         PROJECT_TITLE,
@@ -3281,6 +3315,11 @@ fn names_given_to_the_tools_are_numbered_in_the_shareable_bundle() {
             "{name:?} is in {at:#?} of the shareable bundle"
         );
     }
+    assert!(
+        !found_in(&shareable, "collection.name_taken").is_empty()
+            && !found_in(&shareable, "a list page asked").is_empty(),
+        "the app's log is in the bundle"
+    );
     let full = save("full");
     for name in [SLUG, OTHER, "project.yaml"] {
         assert!(
