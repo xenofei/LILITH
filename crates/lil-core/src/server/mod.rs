@@ -555,7 +555,7 @@ impl RunningCore {
                     CORE_PROCESS,
                     Op::of("server.shutdown"),
                     &format!("The core's shutdown ended abnormally: {e}"),
-                    Value::Null,
+                    crate::events::panics::joined(&e, Value::Null),
                 );
                 ShutdownReport {
                     reason: DrainReason::Fatal(format!("the shutdown supervisor ended: {e}")),
@@ -592,6 +592,7 @@ pub async fn start(cfg: CoreConfig) -> Result<RunningCore, CoreExit> {
 /// handed over; the first is the claimed one); a test parent that is running but cannot be
 /// watched (opening it fails other than with `NotFound`, or waiting for it fails).
 pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<RunningCore, CoreExit> {
+    crate::events::panics::install();
     let pipe = listener.name().to_string();
     let lifecycle = Lifecycle::new(cfg.clock.clone(), cfg.idle_after);
     let on_fatal: OnFatal = {
@@ -1689,13 +1690,24 @@ async fn supervise(s: Supervised) -> ShutdownReport {
 
     // The state databases close before the pipe is released (module docs).
     let closing = state.clone();
-    if let Err(e) = tokio::task::spawn_blocking(move || closing.close()).await {
-        tracing::error!(error = %e, "closing the state databases failed");
-        diagnostics.report(
+    let closed = tokio::task::spawn_blocking(move || closing.close()).await;
+    if closed.is_ok() {
+        sink.pass(
             &codes::CORE_BUG,
-            crate::diagnostics::Place::new(PlaceComponent::Process, CORE_PROCESS),
+            PlaceComponent::Process,
+            CORE_PROCESS,
+            Op::of("server.close_state"),
+        );
+    }
+    if let Err(e) = closed {
+        tracing::error!(error = %e, "closing the state databases failed");
+        sink.report(
+            &codes::CORE_BUG,
+            PlaceComponent::Process,
+            CORE_PROCESS,
+            Op::of("server.close_state"),
             &format!("Closing the core's databases failed: {e}"),
-            Value::Null,
+            crate::events::panics::joined(&e, Value::Null),
         );
     }
     report.steps.push("state.close");
@@ -1710,6 +1722,13 @@ async fn supervise(s: Supervised) -> ShutdownReport {
         }
     }
     report.steps.push("pipe.close");
+    // As late as the store takes it: what is left can hardly end the shutdown abnormally.
+    sink.pass(
+        &codes::CORE_BUG,
+        PlaceComponent::Process,
+        CORE_PROCESS,
+        Op::of("server.shutdown"),
+    );
     // No call is left to record an error: the store commits what it holds and closes.
     let _ = tokio::task::spawn_blocking(move || diagnostics.store().close()).await;
 

@@ -84,18 +84,25 @@ impl RecordStage for WorkspaceRecord {
                     if !recorded.warnings.is_empty() {
                         tracing::warn!(tool = %d.name, trace_id = %ctx.trace_id, warnings = recorded.warnings.len(), "the call is recorded with warnings");
                     }
+                    let sink = ctx.events.diagnostics_sink();
+                    let op = Op::new("tools.record_stage", &d.name);
                     match &mut output.structured {
                         Value::Object(map) => {
                             map.insert("handoff".into(), handoff);
                             merge_warnings(map, recorded.warnings);
+                            sink.passed(
+                                &codes::CORE_BUG,
+                                PlaceComponent::Process,
+                                CORE_PROCESS,
+                                op,
+                            );
                         }
                         other => {
                             tracing::error!(tool = %d.name, "a recorded result that isn't an object gets no hand-off block");
-                            let sink = ctx.events.diagnostics_sink();
                             sink.report(
                                 &codes::CORE_BUG,
                                 PlaceComponent::Process,
-                                CORE_PROCESS, Op::of("tools.record_stage"),
+                                CORE_PROCESS, op,
                                 &format!("The tool {} recorded a result that isn't an object, so it gets no hand-off block.", d.name),
                                 serde_json::json!({"tool": d.name}),
                             );

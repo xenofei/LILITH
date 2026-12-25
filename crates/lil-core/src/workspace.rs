@@ -49,7 +49,7 @@ use lil_schema::yaml_edit::YamlEdit;
 use serde_json::{Value, json};
 use tokio::sync::{OnceCell, watch};
 
-use crate::events::{CORE_PROCESS, EventBus, FailureLatch, Op, PlaceComponent, PlacedSink};
+use crate::events::{CORE_PROCESS, EventBus, FailureLatch, Op, PlaceComponent, PlacedSink, panics};
 use crate::index::{Index, IndexError};
 pub use crate::state::WorkspaceRef;
 use crate::state::{StateDb, StateError, StateRegistry};
@@ -446,6 +446,8 @@ pub fn take_core_locks(
     } else {
         None
     };
+    // Every lock is held, so the workspace is read-write now: this one success is conclusive.
+    diagnostics.settled(&WORKSPACE_READ_ONLY, Op::of("workspace.lock"));
     Ok(Some(CoreLocks {
         _new: new,
         _legacy: legacy,
@@ -829,6 +831,12 @@ impl WorkspaceHub {
                 store
                     .diagnostics()
                     .passed(&CORE_UPKEEP_FAILED, Op::of("workspace.list_orphans"));
+                // Nothing left to review. What recovery put back just now is claimed below.
+                if access == Access::ReadWrite && orphans.is_empty() && put_back.is_empty() {
+                    store
+                        .diagnostics()
+                        .passed(&STORE_ORPHAN, Op::of("workspace.list_orphans"));
+                }
                 orphans
             }
             Err(e) => {
@@ -1246,17 +1254,27 @@ impl WorkspaceHub {
             tracing::info!(workspace = %open.ws.path.display(), "workspace let go of; it closes when its last call ends");
         }
         // The last reference closes it as it drops: on a blocking thread when that is this one.
-        if let Err(e) = tokio::task::spawn_blocking(move || drop(open)).await {
-            tracing::error!(error = %e, "closing a workspace failed");
-            let sink = self.events.diagnostics_sink();
-            sink.report(
-                &CORE_BUG,
-                PlaceComponent::Process,
-                CORE_PROCESS,
-                Op::of("workspace.close"),
-                &format!("Closing a workspace failed: {e}"),
-                Value::Null,
-            );
+        let ended = tokio::task::spawn_blocking(move || drop(open)).await;
+        self.close_ended(id, ended);
+    }
+
+    /// The close of the workspace `id` ended: a fault is a `core.bug`, else a good run of it.
+    fn close_ended(&self, id: &str, ended: Result<(), tokio::task::JoinError>) {
+        let sink = self.events.diagnostics_sink();
+        let op = Op::new("workspace.close", id);
+        match ended {
+            Ok(()) => sink.passed(&CORE_BUG, PlaceComponent::Process, CORE_PROCESS, op),
+            Err(e) => {
+                tracing::error!(error = %e, "closing a workspace failed");
+                sink.report(
+                    &CORE_BUG,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    op,
+                    &format!("Closing a workspace failed: {e}"),
+                    panics::joined(&e, Value::Null),
+                );
+            }
         }
     }
 
@@ -1276,18 +1294,9 @@ impl WorkspaceHub {
                 .collect()
         };
         for open in opens {
-            if let Err(e) = tokio::task::spawn_blocking(move || open.close_now()).await {
-                tracing::error!(error = %e, "closing a workspace failed");
-                let sink = self.events.diagnostics_sink();
-                sink.report(
-                    &CORE_BUG,
-                    PlaceComponent::Process,
-                    CORE_PROCESS,
-                    Op::of("workspace.close"),
-                    &format!("Closing a workspace failed: {e}"),
-                    Value::Null,
-                );
-            }
+            let id = open.ws.id.clone();
+            let ended = tokio::task::spawn_blocking(move || open.close_now()).await;
+            self.close_ended(&id, ended);
         }
     }
 }

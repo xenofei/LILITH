@@ -60,7 +60,6 @@ mod migrations;
 pub use migrations::{SUITE_MIGRATIONS, WORKSPACE_MIGRATIONS};
 
 use std::collections::HashMap;
-use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::JoinHandle;
@@ -74,7 +73,7 @@ use rusqlite::{
 };
 use tokio::sync::{OnceCell, mpsc, oneshot};
 
-use crate::events::{CORE_PROCESS, DiagnosticsSink, Op, PlaceComponent};
+use crate::events::{CORE_PROCESS, DiagnosticsSink, Op, PlaceComponent, panics};
 use crate::store::fsops;
 use crate::store::paths::path_key;
 pub use crate::store::{Access, Pending};
@@ -917,28 +916,31 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The actor: runs jobs in order until every sender is gone. A panicking job ends it:
 /// `on_fatal("state")` once, then the inbox is dropped, so every queued and later call gets
 /// [`StateError::ActorGone`] (a caller waiting for room too). The panic is reported to
-/// `diagnostics` as `core.bug` first.
+/// `diagnostics` as `core.bug` first; ending without one is a good run of this database's actor.
 fn run_actor(
     mut conn: Connection,
     inbox: &mut mpsc::Receiver<Job>,
     on_fatal: &OnFatal,
     diagnostics: &DiagnosticsSink,
 ) {
+    let database = conn.path().unwrap_or_default().to_string();
+    let op = Op::new("state.actor", &database);
     while let Some(job) = inbox.blocking_recv() {
-        if std::panic::catch_unwind(AssertUnwindSafe(|| job(&mut conn))).is_err() {
+        if let Err(panic) = panics::catch(|| job(&mut conn)) {
             let thread = std::thread::current().name().unwrap_or("?").to_string();
             tracing::error!(thread, "the state actor panicked; its database is closed");
             diagnostics.report(
                 &codes::CORE_BUG,
                 PlaceComponent::Process,
-                CORE_PROCESS, Op::of("state.actor"),
+                CORE_PROCESS, op,
                 "The core's database worker met a fault in its own code and stopped, so the core stops too.",
-                serde_json::json!({"thread": thread}),
+                panics::with(panic, serde_json::json!({"thread": thread})),
             );
             on_fatal("state");
             return;
         }
     }
+    diagnostics.passed(&codes::CORE_BUG, PlaceComponent::Process, CORE_PROCESS, op);
 }
 
 /// Step 1 of the open order: an existing file with a hot rollback journal beside it is

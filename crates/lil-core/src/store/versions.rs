@@ -1147,17 +1147,22 @@ impl Store {
         let asset = WsPath::parse(&format!("projects/{project}/assets/{asset_id}"))?;
         let manifest = asset.join(&format!("{asset_id}.manifest.json"))?;
         // Only a manifest that parsed can leave a sealed folder unrecorded (review M-1).
+        let read_manifest = Op::new("versions.read_manifest", manifest.as_str());
         let (view, parsed) = match self.read(&manifest).await {
-            Ok(Some(bytes)) => std::str::from_utf8(&bytes)
-                .ok()
-                .and_then(|t| Manifest::parse(t).ok())
-                .map_or((ManifestView::default(), false), |(m, _)| (m.view(), true)),
+            Ok(Some(bytes)) => {
+                self.diagnostics()
+                    .passed(&codes::MANIFEST_NEEDS_REPAIR, read_manifest);
+                std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|t| Manifest::parse(t).ok())
+                    .map_or((ManifestView::default(), false), |(m, _)| (m.view(), true))
+            }
             Ok(None) => (ManifestView::default(), false),
             Err(e) => {
                 tracing::warn!(manifest = %manifest, error = %e, "a manifest can't be read; its versions are read without it");
                 let diagnostics = self.diagnostics();
                 diagnostics.report(
-                    &codes::MANIFEST_NEEDS_REPAIR, Op::of("versions.read_manifest"),
+                    &codes::MANIFEST_NEEDS_REPAIR, read_manifest,
                     &format!("A manifest can't be read, so its asset's versions are listed without it: {e}"),
                     json!({"manifest": manifest.as_str()}),
                 );

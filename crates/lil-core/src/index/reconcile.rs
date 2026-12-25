@@ -1660,6 +1660,10 @@ fn followed_redirects(bytes: Option<&[u8]>, diagnostics: &PlacedSink) -> Vec<(Na
     };
     match read {
         Ok(entries) => {
+            diagnostics.passed(
+                &codes::MANIFEST_NEEDS_REPAIR,
+                Op::of("index.read_redirects"),
+            );
             let mut followed: Vec<(Name, Name)> =
                 newest_by_from(entries.iter().map(|r| (&r.from, r.moved_utc.as_str())))
                     .into_iter()

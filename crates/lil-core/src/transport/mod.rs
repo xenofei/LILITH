@@ -240,19 +240,28 @@ pub(crate) async fn serve_with(
 }
 
 /// A connection's task ended: one that panicked (a request handler on its reader) met a fault
-/// in the core's own code, reported here, after the unwind, as `core.bug`.
+/// in the core's own code, reported here, after the unwind, as `core.bug`; one that ended by
+/// itself is a good run.
 fn connection_ended(joined: Result<(), tokio::task::JoinError>, router: &Arc<dyn Router>) {
+    let sink = router.diagnostics_sink();
+    if joined.is_ok() {
+        sink.passed(
+            &lil_protocol::codes::CORE_BUG,
+            crate::events::PlaceComponent::Process,
+            crate::events::CORE_PROCESS,
+            crate::events::Op::of("transport.connection"),
+        );
+    }
     if let Err(e) = joined
         && e.is_panic()
     {
         tracing::error!(error = %e, "a connection's task panicked; the connection ended");
-        let sink = router.diagnostics_sink();
         sink.report(
             &lil_protocol::codes::CORE_BUG,
             crate::events::PlaceComponent::Process,
             crate::events::CORE_PROCESS, crate::events::Op::of("transport.connection"),
             "A request the core handles in order met a fault in the core's own code, so its connection ended.",
-            serde_json::Value::Null,
+            crate::events::panics::joined(&e, serde_json::Value::Null),
         );
     }
 }

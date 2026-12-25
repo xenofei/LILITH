@@ -122,9 +122,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use lil_platform::{Clock, Env};
-use lil_protocol::{
-    CallerKind, CodeSpec, ErrorBody, EventParams, Outcome, ToolOutput, codes, codes_meta,
-};
+use lil_protocol::{CallerKind, CodeSpec, ErrorBody, EventParams, Outcome, ToolOutput, codes};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -800,6 +798,24 @@ impl ErrorSink for Diagnostics {
     }
 }
 
+/// The codes whose pass through the route verifies at once, claimed or not: a cap back below
+/// its alert level, a hardware alert's clear, and an open of a workspace that lists no orphan.
+pub const VERIFIED_AT_ONCE: &[&CodeSpec] = &[
+    &codes::CAP_ALERT,
+    &codes::HARDWARE_ALERT,
+    &codes::STORE_ORPHAN,
+];
+
+/// The place of what the route reports or passes of `code`: a `core.bug`'s names its operation
+/// too, for any fault of the core's own code has that code, so two of them are two findings.
+fn route_place(code: &CodeSpec, component: PlaceComponent, subject: &str, op: Op<'_>) -> Place {
+    if code.code == codes::CORE_BUG.code {
+        Place::met_by(component, subject, op.id())
+    } else {
+        Place::new(component, subject)
+    }
+}
+
 /// The core's reporting route ends here (`EventBus::set_reporter`): a background failure of
 /// any module becomes a `failure` event and opens or updates its finding.
 impl Reporter for Diagnostics {
@@ -812,25 +828,25 @@ impl Reporter for Diagnostics {
         message: &str,
         data: Value,
     ) {
-        let place = Place::new(component, subject);
+        let place = route_place(code, component, subject, op);
         self.occur(code, &place, Some(&op.key(subject)), message, &data, true);
     }
 
-    /// A module's `passed` (QA-114). Which it is comes from the code's diagnostics metadata
-    /// (`codes_meta`) and the detector registry ([`detectors::raises`]):
+    /// A module's `passed` (QA-114). Which it is comes from the detector registry
+    /// ([`detectors::raises`]) and [`VERIFIED_AT_ONCE`]:
     /// - a code a detector raises is verified only by that detector's healthy run, at once and
     ///   with or without a claim ([`detectors`], as a check's pass is): any other pass of it
     ///   does nothing, also when the code is a background one (`engine.exited`, `log.capped`,
     ///   `telemetry.memory_only`);
-    /// - a background failure (`background`, QA-106) is a module's own operation that failed,
-    ///   so its pass is a good run of that operation ([`Findings::good_run`]): it counts only
-    ///   for a claimed finding whose claim holds `op`'s key, verified once each key its claim
-    ///   holds has [`GOOD_RUNS`]; an unclaimed one is left as it is;
-    /// - any other code is reported only by something that tests its condition again, an
-    ///   alert's clear (`cap.alert`, `hardware.alert`) or a check (`check.<id>`), so its pass
-    ///   verifies at once ([`Findings::pass`]).
+    /// - a code of [`VERIFIED_AT_ONCE`] is passed only by something that tests the whole
+    ///   condition its place names again, so its pass verifies at once ([`Findings::pass`]);
+    /// - any other code is a module's own operation that failed, a background failure's or not
+    ///   (`core.bug`, `manifest.needs_repair`), so its pass is a good run of that operation
+    ///   ([`Findings::good_run`]): it counts only for a claimed finding whose claim holds
+    ///   `op`'s key, verified once each key its claim holds has [`GOOD_RUNS`]; an unclaimed one
+    ///   is left as it is.
     ///
-    /// Every site that reports a background code passes it with the same operation each time
+    /// Every site that reports a code passes it with the same operation each time
     /// that operation succeeds (Appendix M), so the pass is cheap when its operation's key isn't
     /// claimed there: it checks the claimed keys and returns, with no event, no store write, no
     /// log line and no findings' lock.
@@ -838,8 +854,8 @@ impl Reporter for Diagnostics {
         self.route_pass(code, component, subject, op, false);
     }
 
-    /// [`Reporter::pass`] of an operation that runs once for good on its subject: for a
-    /// background failure, its key has all [`GOOD_RUNS`] at once ([`Findings::good_run`]).
+    /// [`Reporter::pass`] of an operation that runs once for good on its subject: its key has
+    /// all [`GOOD_RUNS`] at once ([`Findings::good_run`]).
     fn settle(&self, code: &CodeSpec, component: PlaceComponent, subject: &str, op: Op<'_>) {
         self.route_pass(code, component, subject, op, true);
     }
@@ -855,7 +871,10 @@ impl Diagnostics {
         op: Op<'_>,
         settled: bool,
     ) {
-        if codes_meta::meta(code.code).is_some_and(|m| m.background) {
+        if VERIFIED_AT_ONCE.iter().any(|c| c.code == code.code) {
+            let place = Place::new(component, subject);
+            self.change(|f, now_ms, fx| f.pass(code.code, &place, now_ms, fx));
+        } else {
             // Nothing claimed anywhere, the usual case: nothing to build.
             if lock(&self.claimed).is_empty() {
                 return;
@@ -866,7 +885,7 @@ impl Diagnostics {
             }
             // The place and its entry are made before the claimed findings' lock is taken
             // again, so a pass holds that lock only to look.
-            let place = Place::new(component, subject);
+            let place = route_place(code, component, subject, op);
             let entry = claimed_entry(code.code, &place.to_string());
             let key = {
                 let claimed = lock(&self.claimed);
@@ -880,9 +899,6 @@ impl Diagnostics {
                 key
             };
             self.change(|f, now_ms, fx| f.good_run(code.code, &place, &key, settled, now_ms, fx));
-        } else if !detectors::raises(code.code) {
-            let place = Place::new(component, subject);
-            self.change(|f, now_ms, fx| f.pass(code.code, &place, now_ms, fx));
         }
     }
 }
@@ -922,13 +938,13 @@ pub(crate) fn paths_cut(text: &str) -> String {
 /// The keys of an occurrence's or an event's data whose values may hold a user's or a
 /// project's path, the one list of them: a file or folder the core names by its path (`path`,
 /// `file`, `files`, `folder`, `folders`; a workspace path names a project), the two ends of a
-/// move (`from`, `to`: a moved asset's event) and the orphans a `store.orphan` lists
-/// (`orphans`). The core reads none of them back from the store. The store cuts the paths in each string under one of them,
+/// move (`from`, `to`: a moved asset's event), the orphans a `store.orphan` lists
+/// (`orphans`) and what a panic said (`panic`). The core reads none of them back from the store. The store cuts the paths in each string under one of them,
 /// at any depth (Appendix M "App reports"). Every other value is kept as redacted: the core
 /// reads some back (a heartbeat's id, an operation key, a lock file a fix acts on), and a place
 /// (a `place` key) is kept whole, so a file's place keeps its exact file name.
 pub(crate) const PATH_KEYS: &[&str] = &[
-    "file", "files", "folder", "folders", "from", "orphans", "path", "to",
+    "file", "files", "folder", "folders", "from", "orphans", "panic", "path", "to",
 ];
 
 /// An event's free-text fields, at any depth of its data: cut as a message is.

@@ -2248,6 +2248,7 @@ impl Store {
         let Some(bytes) = self.read(&manifest).await? else {
             return Ok(());
         };
+        let read_locks = Op::new("write.read_locks", manifest.as_str());
         let Some((m, _)) = std::str::from_utf8(&bytes)
             .ok()
             .and_then(|t| Manifest::parse(t).ok())
@@ -2256,12 +2257,14 @@ impl Store {
             let diagnostics = &self.diagnostics;
             diagnostics.report(
                 &codes::MANIFEST_NEEDS_REPAIR,
-                Op::of("write.read_locks"),
+                read_locks,
                 "A manifest doesn't parse, so the files it locks aren't known.",
                 json!({"manifest": manifest.as_str()}),
             );
             return Ok(());
         };
+        self.diagnostics
+            .passed(&codes::MANIFEST_NEEDS_REPAIR, read_locks);
         let locks = m.view().locks;
         let locked = locks.iter().any(|entry| {
             let entry = super::paths::path_key(&super::paths::lock_entry_path(entry));
