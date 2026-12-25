@@ -3049,6 +3049,7 @@ TestCase {
         const read = answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(f, [])))
         compare(read.args, {id: f.id})
         tryVerify(() => panel.findingDetail.finding !== null, 5000, "opened once the core is there")
+        compare(answer(core, isTool("diagnostics.seen"), ok({})).args, {ids: [f.id]}, "its page shows in the window in front")
         compare(shim.activations, [], "a start of its own comes forward by itself")
 
         // Closed.
@@ -3071,7 +3072,6 @@ TestCase {
         verify(dock.isFloating && panel.isOnScreen, "where it floats")
         tryVerify(() => panel.Window.window.active && holds(panel, panel.Window.window.activeFocusItem), 5000,
                   "with the keyboard, as the other links")
-        compare(callsOf(core, "diagnostics.seen"), [])
         dock.isFloating = false
         tryVerify(() => !dock.isFloating && panel.Window.window === shell, 5000)
         shell.destroy()
@@ -3094,79 +3094,49 @@ TestCase {
         wait(100)
     }
 
-    // A link shows its finding and marks nothing seen, nor does a later read of its page. Using
-    // its row does, also the row of the finding open already, and so does any control on its page.
-    function test_a_link_marks_nothing_seen_until_you_use_it() { // spec: QA-113, APP-020
-        // By hand on another finding: seen, as always.
-        const start = () => {
-            answered = {}
-            const core = makeCore()
-            const panel = makePanel(core, {shell: fakeShellComponent.createObject(tc)})
-            load(core)
-            const f = Shapes.finding()
-            const other = Shapes.finding({id: "F-0a1b2d", place: "workspace:fedcba9876543210"})
-            loadDiagnostics(core, [f, other])
-            tryVerify(() => panel.findingsList.repeater.count === 2, 5000)
-            findingRows(panel).find(r => r.findingId === other.id).button.click()
-            answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(other, [])))
-            compare(answer(core, isTool("diagnostics.seen"), ok({})).args, {ids: [other.id]})
-            panel.showFinding(f.id)
-            const detail = Shapes.findingDetail(f, [Shapes.fixOffer("show_job", "Show the job", false, "none"),
-                                                    Shapes.fixOffer("orphan_put_back", "Put the orphan back", false, "undoable")],
-                {fix_runs: [Shapes.fixRun("fr_0123456789abcdef", f.id, "orphan_put_back", "done")]})
-            answer(core, isTool("diagnostics.finding"), ok(detail))
-            tryVerify(() => panel.findingDetail.finding && panel.findingDetail.undoRepeater.count === 1, 5000)
-            return {core: core, panel: panel, detail: panel.findingDetail, f: f, answer: detail}
-        }
-        const seen = s => callsOf(s.core, "diagnostics.seen").map(c => c.args.ids[0]).filter(id => id === s.f.id)
-        let s = start()
-        tryVerify(() => inView(s.panel, s.detail), 5000, "its page is in view")
-        compare(seen(s), [], "opened by the link")
-        // It happened again: the page is read again, still opened by the link.
-        s.core.emit("diagnostics", "event", {kind: "failure", finding: s.f.id})
-        answer(s.core, isTool("diagnostics.finding"),
-               ok(Object.assign({}, s.answer, {finding: Object.assign({}, s.f, {last_at: "2026-12-20T11:00:00.000Z", occurrences: 2})})))
-        tryVerify(() => s.detail.finding.occurrences === 2, 5000)
-        compare(seen(s), [], "read again")
-        // Its row, though it is the open one.
-        findingRows(s.panel).find(r => r.findingId === s.f.id).button.click()
-        compare(seen(s), [s.f.id], "its row used")
-        compare(s.panel.selectedFinding, s.f.id)
-
-        // A row of another finding says nothing of the link's.
-        s = start()
-        findingRows(s.panel).find(r => r.findingId !== s.f.id).button.click()
-        wait(0)
-        compare(seen(s), [], "you went to another one")
-
-        const controls = {
-            "a fix": d => d.fixRepeater.itemAt(0).click(),
-            "undo": d => d.undoRepeater.itemAt(0).click(),
-            "snooze": d => d.actionRepeater.itemAt(0).click(),
-            "the bundle": d => d.bundleButton.click(),
-            "copy": d => d.copyIdButton.click(),
-            "an error's page": d => {
-                d.said("", {code: "store.io", message: "The disk is full."}, "It wasn't dismissed: ")
-                d.fixError.page.header.click()
-            },
-            "the page's section": d => find(d, i => i.objectName === "findingPage").header.click()
-        }
-        for (const name in controls) {
-            s = start()
-            compare(seen(s), [], name + ": not yet")
-            controls[name](s.detail)
-            compare(seen(s), [s.f.id], name)
-        }
+    // A link's finding is seen as any other, once its page shows in the window in front; the link
+    // runs, answers and closes nothing: its page is read and marked seen, and the finding stays
+    // open and listed.
+    function test_a_link_marks_its_finding_seen_and_does_nothing_else() { // spec: QA-113, APP-020
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const f = Shapes.finding()
+        loadDiagnostics(core, [f, Shapes.finding({id: "F-0a1b2d", place: "workspace:fedcba9876543210"})])
+        tryVerify(() => panel.findingsList.repeater.count === 2, 5000)
+        answer(core, isTool("workspaces.list"), ok({workspaces: [], next_cursor: null}))
+        panel.Window.window.requestActivate()
+        tryVerify(() => panel.Window.window.active, 5000)
+        wait(50)
+        compare(callsOf(core, "diagnostics.seen"), [], "the panel and its list mark nothing")
+        const before = core.calls.length
+        panel.showFinding(f.id)
+        answer(core, isTool("diagnostics.finding"),
+               ok(Shapes.findingDetail(f, [Shapes.fixOffer("orphan_put_back", "Put the orphan back", false, "undoable")])))
+        compare(answer(core, isTool("diagnostics.seen"), ok({})).args, {ids: [f.id]})
+        const ongoing = Object.assign({}, f, {state: "ongoing"})
+        core.emit("diagnostics", "event", {kind: "finding_changed", finding: f.id, state: "ongoing", was: "new"})
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(ongoing, [])))
+        answer(core, isTool("diagnostics.findings"), ok({findings: [ongoing]}))
+        tryVerify(() => panel.findingDetail.finding.state === "ongoing", 5000)
+        compare(core.calls.slice(before).map(c => c.name)
+                .filter(n => !/^diagnostics\.(finding|findings|recent|seen)$/.test(n)), [], "it reads, and marks seen")
+        compare(callsOf(core, "diagnostics.seen").length, 1)
+        verify(panel.findingDetail.findingOpen, "still open")
+        verify(findingRows(panel).some(r => r.findingId === f.id), "and listed")
     }
 
-    // A link to the list opens no finding, and one you left open isn't marked by it.
+    // A link to the list opens no finding and marks none; one you left open stays open, and is
+    // seen when it comes back while its page is up.
     function test_a_link_to_the_list_shows_the_list() { // spec: APP-020, QA-113
         const core = makeCore()
         const panel = makePanel(core)
         load(core)
         const f = Shapes.finding({state: "ongoing"})
-        loadDiagnostics(core, [f])
-        tryVerify(() => panel.findingsList.repeater.count === 1, 5000)
+        loadDiagnostics(core, [f, Shapes.finding({id: "F-0a1b2d", place: "workspace:fedcba9876543210"})])
+        tryVerify(() => panel.findingsList.repeater.count === 2, 5000)
+        panel.Window.window.requestActivate()
+        tryVerify(() => panel.Window.window.active, 5000)
         panel.showFinding("")
         tryVerify(() => inView(panel, panel.findingsList), 5000)
         compare(callsOf(core, "diagnostics.finding"), [])
@@ -3176,10 +3146,10 @@ TestCase {
         panel.showFinding("")
         compare(panel.selectedFinding, f.id, "it stays open")
         wait(1100)
+        compare(callsOf(core, "diagnostics.seen"), [], "a new one only listed isn't seen")
         core.emit("diagnostics", "event", {kind: "finding_changed", finding: f.id, state: "came_back", was: "ongoing"})
         answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(Object.assign({}, f, {state: "came_back"}), [])))
-        tryVerify(() => panel.findingDetail.finding.state === "came_back", 5000)
-        compare(callsOf(core, "diagnostics.seen"), [])
+        compare(answer(core, isTool("diagnostics.seen"), ok({})).args, {ids: [f.id]})
     }
 
     // A finding no longer kept, or an id somebody made up: the list, and one plain line without
@@ -3242,43 +3212,44 @@ TestCase {
         tryVerify(() => panel.shown && shows(panel.findingsList, line), 5000, "a link says it")
     }
 
-    // The core away as the finding is marked seen: nothing sends it again by itself, the next use
-    // or read does, and once it succeeds nothing more is sent.
+    // Marking it seen failed: it is sent again once when the core is back, and after another failure
+    // by the next read, never over and over by itself; marked, nothing more is sent.
     function test_a_seen_that_failed_is_sent_again() { // spec: QA-113
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
         const f = Shapes.finding()
-        const again = {
-            "a use": (core, panel) => panel.findingDetail.copyIdButton.click(),
-            "a read": (core, panel) => {
-                core.emit("diagnostics", "event", {kind: "failure", finding: f.id})
-                answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(f, [])))
-            }
-        }
-        for (const way in again) {
-            answered = {}
-            const core = makeCore()
-            const panel = makePanel(core)
-            load(core)
-            loadDiagnostics(core, [f])
-            tryVerify(() => panel.findingsList.repeater.count === 1, 5000)
-            panel.showFinding(f.id)
+        loadDiagnostics(core, [f])
+        tryVerify(() => panel.findingsList.repeater.count === 1, 5000)
+        panel.Window.window.requestActivate()
+        tryVerify(() => panel.Window.window.active, 5000)
+        panel.findingsList.selected(f.id)
+        const read = nextCall(core, isTool("diagnostics.finding"))
+        answered[read.id] = true
+        core.respond(read.id, ok(Shapes.findingDetail(f, [])))
+        const seen = () => callsOf(core, "diagnostics.seen").length
+        core.applyState({connection: "reconnecting"})
+        answer(core, isTool("diagnostics.seen"), {status: "error", error: Shapes.unreachable("notConnected")})
+        wait(200)
+        compare(seen(), 1, "not while the core is away")
+        core.applyState({connection: "ready"})
+        tryVerify(() => seen() === 2, 5000, "the core is back")
+        answer(core, isTool("diagnostics.seen"), failed({code: "state.unavailable", message: "The store is busy."}))
+        wait(1100)
+        compare(seen(), 2, "not by itself")
+        const again = () => {
+            core.emit("diagnostics", "event", {kind: "failure", finding: f.id})
             answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(f, [])))
-            tryVerify(() => panel.findingDetail.finding !== null, 5000)
-            const seen = () => callsOf(core, "diagnostics.seen").length
-            core.applyState({connection: "reconnecting"})
-            panel.findingDetail.copyIdButton.click()
-            answer(core, isTool("diagnostics.seen"), {status: "error", error: Shapes.unreachable("notConnected")})
-            core.applyState({connection: "ready"})
-            wait(1100)
-            compare(seen(), 1, way + ": not by itself")
-            again[way](core, panel)
-            tryVerify(() => seen() === 2, 5000, way + ": sent again")
-            answer(core, isTool("diagnostics.seen"), ok({}))
-            wait(1100)
-            for (const other in again)
-                again[other](core, panel)
-            wait(0)
-            compare(seen(), 2, way + ": marked")
         }
+        again()
+        tryVerify(() => seen() === 3, 5000, "the next read")
+        answer(core, isTool("diagnostics.seen"), ok({}))
+        wait(1100)
+        again()
+        core.applyState({connection: "reconnecting"})
+        core.applyState({connection: "ready"})
+        wait(50)
+        compare(seen(), 3, "marked")
     }
 
     // A link under the open bundle preview: the keyboard ends in the preview, never in the
@@ -3369,10 +3340,10 @@ TestCase {
         wait(100)
     }
 
-    // Opened by hand, a finding is marked seen only while its page is on screen, and else when it
-    // next is: not by a read answered behind a tab, in a minimised window or under the bundle's
-    // preview.
-    function test_a_finding_is_seen_only_on_screen() { // spec: QA-113
+    // However it was opened, a finding is marked seen only while its page shows in the window in
+    // front, and else when it next does: not by a read answered behind a tab, in a minimised or
+    // inactive window, under a confirmation or under the bundle's preview.
+    function test_a_finding_is_seen_only_in_front() { // spec: QA-113
         const core = makeCore()
         const panel = makePanel(core)
         const host = panel.Window.window
@@ -3380,6 +3351,8 @@ TestCase {
         const f = Shapes.finding()
         loadDiagnostics(core, [f])
         tryVerify(() => panel.findingsList.repeater.count === 1, 5000)
+        host.requestActivate()
+        tryVerify(() => host.active, 5000)
         findingRows(panel)[0].button.click()
         const call = nextCall(core, isTool("diagnostics.finding"))
         const seen = () => callsOf(core, "diagnostics.seen").length
@@ -3404,16 +3377,34 @@ TestCase {
         cameBack("2026-12-20T12:00:00.000Z")
         compare(seen(), 1, "minimised")
         host.visibility = Window.Windowed
+        host.requestActivate()
         tryVerify(() => seen() === 2, 5000, "the window is back")
+
+        const other = createTemporaryObject(otherWindowComponent, tc)
+        other.requestActivate()
+        tryVerify(() => host.activeFocusItem === null, 5000)
+        cameBack("2026-12-20T12:10:00.000Z")
+        compare(seen(), 2, "another window in front")
+        host.requestActivate()
+        tryVerify(() => seen() === 3, 5000, "this window in front again")
+
+        OpenPrompts.count += 1
+        cameBack("2026-12-20T12:20:00.000Z")
+        compare(seen(), 3, "a confirmation open")
+        OpenPrompts.count -= 1
+        tryVerify(() => seen() === 4, 5000, "the confirmation is answered")
+
+        cameBack("2026-12-20T12:30:00.000Z")
+        tryVerify(() => seen() === 5, 5000, "it came back while its page was up")
 
         panel.exportButton.click()
         answer(core, isTool("diagnostics.bundle"), ok(previewOf(TestFiles.newDir("bundle-over-finding"))))
         tryVerify(() => panel.bundlePreview.opened, 5000)
         cameBack("2026-12-20T13:00:00.000Z")
-        compare(seen(), 2, "under the preview")
+        compare(seen(), 5, "under the preview")
         panel.bundlePreview.discardButton.click()
         answer(core, isTool("diagnostics.bundle_discard"), ok({}))
-        tryVerify(() => seen() === 3, 5000, "the preview is gone")
+        tryVerify(() => seen() === 6, 5000, "the preview is gone")
 
         // Back on screen by a link to another finding: that marks nothing.
         wait(1100)
@@ -3426,7 +3417,7 @@ TestCase {
         panel.visible = true
         panel.showFinding("F-0a1b2d")
         wait(50)
-        compare(seen(), 3, "a link brought the panel back")
+        compare(seen(), 6, "a link brought the panel back on another finding")
     }
 
     // The link's finding comes into view as the panel fills, until you scroll: then it stays
@@ -3583,6 +3574,33 @@ TestCase {
         verify(shows(panel.telemetry, "The state database is busy."))
     }
 
+    // The newest read of the findings failed: the line keeps its words (QA-116's three forms) but
+    // isn't shown as good, the error says why, nothing claims that no finding is open, and the
+    // panel reads again by itself.
+    function test_a_failed_reread_isnt_shown_as_all_clear() { // spec: QA-116, APP-033
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        loadDiagnostics(core, [])
+        tryCompare(panel.statusLine, "line", "All checks pass", 5000)
+        const line = find(panel.statusLine, i => i.objectName === "statusLine")
+        verify(Qt.colorEqual(line.color, Theme.ok))
+        const none = "Nothing is open: Diagnostics has found no problem."
+        verify(shows(panel.findingsList, none))
+        core.emit("diagnostics", "event", {kind: "finding_changed", finding: "F-0a1b2c", state: "new", was: null})
+        answer(core, isTool("diagnostics.findings"), failed({code: "state.unavailable", message: "The state database is busy."}))
+        const error = panel.statusLine.errorLine
+        tryVerify(() => error.visible && error.text.indexOf("The state database is busy.") >= 0, 5000, error.text)
+        verify(error.page.visible, "its page")
+        compare(panel.statusLine.line, "All checks pass")
+        verify(!Qt.colorEqual(line.color, Theme.ok), "not in the good colour")
+        verify(!shows(panel.findingsList, none), texts(panel.findingsList).join(" | "))
+        // No event follows: it reads again once its wait is over.
+        answer(core, isTool("diagnostics.findings"), ok({findings: []}))
+        tryVerify(() => !error.visible && Qt.colorEqual(line.color, Theme.ok), 5000)
+        verify(shows(panel.findingsList, none))
+    }
+
     // Diagnostics' own health in plain words: a drop's reason as what happened, a late check
     // counted, never named by its id.
     function test_the_health_card_is_in_plain_words() { // spec: QA-117
@@ -3661,6 +3679,22 @@ TestCase {
         verifyPlainWords(detailTexts(panel), ["store.orphan", "diagnostics.fix_failed"])
     }
 
+    // The suggestion's button is off while its call is open: two presses ask once.
+    function test_a_suggestion_is_asked_for_once() { // spec: QA-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        loadDiagnostics(core, [], null, [Shapes.checkInfo({state: "info", suggestion: Shapes.claudeRulesSuggestion()})])
+        tryVerify(() => panel.suggestedSetup.visible, 5000)
+        const add = button(panel.suggestedSetup, "Add the Claude Code rules")
+        add.click()
+        verify(!add.enabled, "off while it is asked")
+        add.click()
+        compare(callsOf(core, "diagnostics.fix").length, 1)
+        answer(core, isTool("diagnostics.fix"), failed({code: "caller.not_allowed", message: "Only you can run it."}))
+        verify(add.enabled, "and back")
+    }
+
     // A suggestion you approved that didn't work says why, with its error's page; the line after
     // asking stays true whatever you answer.
     function test_a_failed_suggestion_says_why() { // spec: QA-112, QA-111
@@ -3734,6 +3768,103 @@ TestCase {
         core.emit("diagnostics", "event", {kind: "finding_changed", finding: f.id, state: "dismissed", was: "verifying"})
         answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(Object.assign({}, f, {state: "dismissed"}), [])))
         tryVerify(() => button(panel.findingDetail, "Dismiss") === null, 5000)
+    }
+
+    // APP-034: what needs the core is off while it is away or doesn't answer, and back with it;
+    // "Copy" and "Show in Explorer" don't need it.
+    function test_the_cores_buttons_wait_for_the_core() { // spec: APP-034, QA-114
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const f = Shapes.finding({state: "ongoing"})
+        loadDiagnostics(core, [f], null, [Shapes.checkInfo({state: "info", suggestion: Shapes.claudeRulesSuggestion()})])
+        tryVerify(() => panel.findingsList.repeater.count === 1 && panel.suggestedSetup.visible, 5000)
+        panel.exportedPath = "C:/Users/Fake/b.zip"
+        panel.findingsList.selected(f.id)
+        answer(core, isTool("diagnostics.finding"),
+               ok(Shapes.findingDetail(f, [Shapes.fixOffer("orphan_put_back", "Put the orphan back", false, "undoable")],
+                                       {fix_runs: [Shapes.fixRun("fr_0123456789abcdef", f.id, "orphan_put_back", "done")]})))
+        const detail = panel.findingDetail
+        tryVerify(() => detail.undoRepeater.count === 1, 5000)
+        const needs = () => [panel.exportButton, detail.fixRepeater.itemAt(0), detail.undoRepeater.itemAt(0),
+                             detail.bundleButton, button(panel.suggestedSetup, "Add the Claude Code rules")]
+                            .concat([0, 1, 2, 3, 4].map(i => detail.actionRepeater.itemAt(i)))
+        for (const away of ["not_answering", "reconnecting"]) {
+            core.applyState({connection: away})
+            for (const b of needs())
+                verify(!b.enabled, away + ": " + b.text)
+            verify(detail.copyIdButton.enabled && panel.explorerButton.enabled, away)
+            core.applyState({connection: "ready"})
+            for (const b of needs())
+                verify(b.enabled, "ready: " + b.text)
+        }
+        const preview = previewed(core, panel, previewOf(TestFiles.newDir("bundle-away-core")))
+        preview.saveButton.click()
+        answer(core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
+        core.applyState({connection: "not_answering"})
+        verify(!preview.confirmSaveButton.enabled && !preview.fullForm.enabled)
+        verify(preview.backButton.enabled && preview.chooseButton.enabled)
+        core.applyState({connection: "ready"})
+        verify(preview.confirmSaveButton.enabled && preview.fullForm.enabled)
+    }
+
+    // A button that goes with what it did (Dismiss, Undo, a check's "Stop waiting") leaves the
+    // keyboard on the page's heading, and what it did is told to a screen reader.
+    function test_an_action_leaves_the_keyboard_on_the_page() { // spec: APP-156, QA-114
+        const start = (over, fixes) => {
+            answered = {}
+            const core = makeCore()
+            const panel = makePanel(core)
+            load(core)
+            const f = Shapes.finding({state: "ongoing"})
+            loadDiagnostics(core, [f])
+            tryVerify(() => panel.findingsList.repeater.count === 1, 5000)
+            const win = panel.Window.window
+            win.requestActivate()
+            tryVerify(() => win.active, 5000)
+            panel.findingsList.selected(f.id)
+            answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(f, fixes, over)))
+            tryVerify(() => panel.findingDetail.finding !== null && panel.findingDetail.fixRepeater.count === fixes.length, 5000)
+            return {core: core, detail: panel.findingDetail, f: f, win: win}
+        }
+        const press = button => {
+            button.forceActiveFocus(Qt.TabFocusReason)
+            tryVerify(() => button.activeFocus, 2000, button.text + " has the focus")
+            keyClick(Qt.Key_Space)
+        }
+        const onHeading = (s, why) => {
+            const header = find(s.detail, i => i.objectName === "findingPage").header
+            tryVerify(() => header.activeFocus && header.visible, 5000, why + ": " + s.win.activeFocusItem)
+        }
+        const putBack = Shapes.fixOffer("orphan_put_back", "Put the orphan back", false, "undoable")
+
+        let s = start({}, [])
+        const told = []
+        s.detail.announced.connect(text => told.push(text))
+        press(button(s.detail, "Dismiss"))
+        answer(s.core, isTool("diagnostics.dismiss"), failed({code: "params.invalid", message: "It is busy."}))
+        tryVerify(() => button(s.detail, "Dismiss").activeFocus, 2000, "it stays, with the focus")
+        keyClick(Qt.Key_Space)
+        answer(s.core, isTool("diagnostics.dismiss"), ok({}))
+        answer(s.core, isTool("diagnostics.finding"),
+               ok(Shapes.findingDetail(Object.assign({}, s.f, {state: "dismissed"}), [])))
+        onHeading(s, "Dismiss is gone")
+        compare(told, ["It wasn't dismissed: It is busy.", "Dismissed: it comes back if it happens again."])
+
+        const run = Shapes.fixRun("fr_0123456789abcdef", "F-0a1b2c", "orphan_put_back", "done")
+        s = start({fix_runs: [run]}, [putBack])
+        press(s.detail.undoRepeater.itemAt(0))
+        answer(s.core, isTool("diagnostics.undo"), ok({}))
+        answer(s.core, isTool("diagnostics.finding"),
+               ok(Shapes.findingDetail(s.f, [putBack], {fix_runs: [Object.assign({}, run, {result: "undone"})]})))
+        onHeading(s, "Undo is gone")
+
+        s = start({}, [Shapes.fixOffer("run_check_again", "Run the check again", false, "none")])
+        s.detail.slowWaitMs = 100
+        press(s.detail.fixRepeater.itemAt(0))
+        tryVerify(() => s.detail.slowLine.visible, 5000)
+        press(s.detail.slowLine.button)
+        onHeading(s, "Stop waiting is gone")
     }
 
     // A snoozed finding still counts (Appendix M "The status line"; QA-113: it waits behind the
@@ -3834,33 +3965,6 @@ TestCase {
     readonly property var pathStart: /^[^A-Za-z0-9]*(?:[A-Za-z]:[\\\/]|(?:projects|checkpoints|loras|vae)[\\\/])/
 
     function verifyNoIds(list, state) {
-    // The newest read of the findings failed: the line keeps its words (QA-116's three forms) but
-    // isn't shown as good, the error says why, nothing claims that no finding is open, and the
-    // panel reads again by itself.
-    function test_a_failed_reread_isnt_shown_as_all_clear() { // spec: QA-116, APP-033
-        const core = makeCore()
-        const panel = makePanel(core)
-        load(core)
-        loadDiagnostics(core, [])
-        tryCompare(panel.statusLine, "line", "All checks pass", 5000)
-        const line = find(panel.statusLine, i => i.objectName === "statusLine")
-        verify(Qt.colorEqual(line.color, Theme.ok))
-        const none = "Nothing is open: Diagnostics has found no problem."
-        verify(shows(panel.findingsList, none))
-        core.emit("diagnostics", "event", {kind: "finding_changed", finding: "F-0a1b2c", state: "new", was: null})
-        answer(core, isTool("diagnostics.findings"), failed({code: "state.unavailable", message: "The state database is busy."}))
-        const error = panel.statusLine.errorLine
-        tryVerify(() => error.visible && error.text.indexOf("The state database is busy.") >= 0, 5000, error.text)
-        verify(error.page.visible, "its page")
-        compare(panel.statusLine.line, "All checks pass")
-        verify(!Qt.colorEqual(line.color, Theme.ok), "not in the good colour")
-        verify(!shows(panel.findingsList, none), texts(panel.findingsList).join(" | "))
-        // No event follows: it reads again once its wait is over.
-        answer(core, isTool("diagnostics.findings"), ok({findings: []}))
-        tryVerify(() => !error.visible && Qt.colorEqual(line.color, Theme.ok), 5000)
-        verify(shows(panel.findingsList, none))
-    }
-
         const hits = []
         for (const t0 of list) {
             const t = String(t0).replace(/[\u200E\u2068\u2069\uFEFF\u200B]/g, "")

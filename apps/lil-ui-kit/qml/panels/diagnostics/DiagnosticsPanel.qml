@@ -14,9 +14,10 @@
 // nothing, and with no `eventLog` the panel keeps its own EventLogModel.
 //
 // A `diagnostics/` link (APP-020: a notification's click, or any program's) opens a finding or the
-// list (showFinding), scrolled into view until you scroll. It marks nothing seen (FindingDetail);
-// a finding Diagnostics doesn't hold leaves the list with a line that says so, until the panel is
-// no longer shown.
+// list (showFinding), scrolled into view until you scroll. It runs, answers and closes nothing; a
+// finding Diagnostics doesn't hold leaves the list with a line that says so, until the panel is
+// no longer shown. However a finding was opened, it is seen once its page shows in the window in
+// front (FindingDetail's `inFront`): opening the panel or its list marks nothing.
 //
 // The export (QA-121): "Export diagnostics bundle" makes a preview (`diagnostics.bundle` with
 // `preview: true`, nothing written outside the diagnostics folder) and opens it over the panel
@@ -58,13 +59,13 @@ Rectangle {
     // The error the banner shows, whose page is folded under it; null for none.
     property var bannerError: null
     property bool exporting: false
-    // The button that asked for the preview open now, which gets the focus back as it closes.
     // The bundle being made has waited `slowWaitMs` (CoreCall.SLOW_WAIT_MS; a test sets less): a
     // long call (PDF-R22), so the panel says so, and "Stop waiting" lets go of it (PDF-R23).
     property bool exportSlow: false
     property int slowWaitMs: CoreCall.SLOW_WAIT_MS
     // The last bundle asked for: one no longer waited for is removed when it comes.
     property int _exportAsked: 0
+    // The button that asked for the preview open now, which gets the focus back as it closes.
     property Item _bundleOpener: null
     // The window's last focus item, which it gives the keyboard back to once it is active again
     // (mayMoveFocus); null once that item is destroyed. The panel keeps its own: the shell's
@@ -91,8 +92,8 @@ Rectangle {
     readonly property alias banner: panelBanner
     readonly property alias bannerErrorPage: bannerErrorPage
     readonly property alias exportButton: exportButton
-    readonly property alias explorerButton: explorerButton
     readonly property alias exportSlowLine: exportSlowLine
+    readonly property alias explorerButton: explorerButton
     readonly property alias fixButton: fixButton
     readonly property alias bundlePreview: bundlePreview
     readonly property alias scroller: scroller
@@ -141,11 +142,10 @@ Rectangle {
     }
 
     // Opens the finding a link names, or the list for "". A finding open already stays open under
-    // the list, and is then as one the link opened. With `focus` the shell gave the panel the
+    // the list. With `focus` the shell gave the panel the
     // keyboard: an open bundle preview, which covers all of this, takes it. Not mayMoveFocus's to
     // judge: in an inactive window it goes by the item that had the keyboard before the link.
     function showFinding(findingId, focus) {
-        findingDetail.fromLink = true
         findingsList.gone = false
         if (findingId === "") {
             scroller.follow(findingsList)
@@ -436,6 +436,7 @@ Rectangle {
 
         LButton {
             id: exportButton
+            requiresCore: true
             text: root.exporting ? "Making the bundle…" : "Export diagnostics bundle"
             enabled: !root.exporting && !bundlePreview.opened
             onClicked: root.exportBundle()
@@ -454,7 +455,6 @@ Rectangle {
             text: "Show the job"
             onClicked: root.showJob(root.fixJobId)
         }
-    }
 
         SlowWaitLine {
             id: exportSlowLine
@@ -463,14 +463,15 @@ Rectangle {
             buttonDescription: "Stops waiting for the bundle. The core carries on with it, and nothing is saved."
             onChosen: root.stopExport()
         }
+    }
 
     Flickable {
         id: scroller
 
-        readonly property bool wide: width >= 900
         visible: !bundlePreview.opened
         enabled: visible
 
+        readonly property bool wide: width >= 900
 
         anchors.top: header.bottom
         anchors.left: parent.left
@@ -493,6 +494,10 @@ Rectangle {
         property Item _followed: null
         property bool _following: false
         readonly property real _followedY: _followed ? Math.max(0, Math.min(_followed.y, contentHeight - height)) : -1
+
+        function follows(section) {
+            return _followed === section
+        }
 
         function follow(section) {
             _followed = section
@@ -582,10 +587,7 @@ Rectangle {
                 readFailed: !!root.findingsRead.error
                 selectedId: root.selectedFinding
                 workspaceNames: root.workspaceNames
-                onSelected: findingId => {
-                    root.selectedFinding = findingId
-                    findingDetail.used()
-                }
+                onSelected: findingId => root.selectedFinding = findingId
             }
 
             FindingDetail {
@@ -593,17 +595,23 @@ Rectangle {
                 width: parent.width
                 core: root.core
                 active: root.shown
-                onScreen: root.isOnScreen && root.Window.window.visibility !== Window.Minimized
-                          && !bundlePreview.opened
+                // By the window's focus item, which only the window with the keyboard has:
+                // `Window.active` also holds while a window over it (a floating panel) is the
+                // active one.
+                inFront: root.isOnScreen && root.Window.activeFocusItem !== null
+                         && root.Window.window.visibility !== Window.Minimized
+                         && OpenPrompts.count === 0 && !bundlePreview.opened
                 findingId: root.selectedFinding
                 workspaceNames: root.workspaceNames
                 onShowJob: jobId => root.showJob(jobId)
                 bundleEnabled: !root.exporting && !bundlePreview.opened
                 onBundleAsked: findingId => root.exportBundle(findingId)
                 onUnknown: {
+                    // Opened by a link, and not scrolled away from since.
+                    const led = scroller.follows(findingDetail)
                     root.selectedFinding = ""
                     findingsList.gone = true
-                    if (fromLink)
+                    if (led)
                         scroller.follow(findingsList)
                 }
             }
@@ -751,6 +759,7 @@ Rectangle {
     // The bundle's preview, over the panel while it is open.
     BundlePreview {
         id: bundlePreview
+        slowWaitMs: root.slowWaitMs
         anchors.fill: parent
         z: 10
         core: root.core
@@ -758,4 +767,3 @@ Rectangle {
         onClosed: root.bundleClosed()
     }
 }
-        slowWaitMs: root.slowWaitMs

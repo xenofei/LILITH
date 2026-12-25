@@ -2,8 +2,8 @@
 // 2026-12-20), apart from the findings, since no finding is opened. The suggestions are the core's
 // (`diagnostics.checks` rows with a `suggestion`): one line saying what is missing and one button,
 // which calls `diagnostics.fix {check, fix}`. That always asks first, naming exactly what it adds;
-// nothing changes without your yes. A run you approved that didn't work says why (the suggestion's
-// `failed`), with its error's page. Hidden when there are none.
+// nothing changes without your yes. The button is off while its call is open. A run you approved
+// that didn't work says why (the suggestion's `failed`), with its error's page. Hidden when there are none.
 pragma ComponentBehavior: Bound
 import QtQuick
 import Lilith.Core
@@ -23,6 +23,8 @@ LCard {
     // What the last button did, by check id: {text, error, prefix}, `error` an ErrorBody that
     // failed after `prefix`.
     property var outcomes: ({})
+    // The checks whose button's call is open, by id.
+    property var _asking: ({})
 
     function setOutcome(check, text, error, prefix, waitingFor) {
         const next = Object.assign({}, outcomes)
@@ -42,12 +44,20 @@ LCard {
         }
     }
 
+    function _setAsking(check, open) {
+        const next = Object.assign({}, _asking)
+        next[check] = open
+        _asking = next
+    }
+
     function run(check) {
         const fix = check.suggestion.fix
         setOutcome(check.id, "")
+        _setAsking(check.id, true)
         CoreCall.call(core, "diagnostics.fix", {check: check.id, fix: fix.id}, {
             owner: root,
             ok: r => {
+                root._setAsking(check.id, false)
                 const s = r.structured || {}
                 if (s.pending_confirmation) {
                     // Shown until the confirmation ends, whatever the answer.
@@ -59,7 +69,10 @@ LCard {
                     root.setOutcome(check.id, "Done: " + fix.label + ".")
                 }
             },
-            error: e => root.setOutcome(check.id, "", e, "\"" + fix.label + "\" didn't run: ")
+            error: e => {
+                root._setAsking(check.id, false)
+                root.setOutcome(check.id, "", e, "\"" + fix.label + "\" didn't run: ")
+            }
         })
     }
 
@@ -85,6 +98,8 @@ LCard {
                 }
                 LButton {
                     objectName: "suggestionButton"
+                    requiresCore: true
+                    enabled: !root._asking[entry.modelData.id]
                     text: entry.modelData.suggestion.fix.label
                     Accessible.description: "Asks you first"
                     onClicked: root.run(entry.modelData)
