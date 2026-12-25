@@ -3234,7 +3234,7 @@ fn names_given_to_the_tools_are_numbered_in_the_shareable_bundle() {
     // Two projects whose settings files don't parse, each met by a call.
     for slug in [SLUG, OTHER] {
         let yaml = ws.join("projects").join(slug).join("project.yaml");
-        std::fs::write(yaml, "a: [").unwrap();
+        write_file(&yaml, b"a: [");
         pipe.tool("project.status", json!({"project": slug}), None);
         // Repeats within 100 ms are one occurrence row (Appendix M "Values").
         std::thread::sleep(Duration::from_millis(150));

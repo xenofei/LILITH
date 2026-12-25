@@ -89,7 +89,10 @@ pub type RemoveToast = Arc<dyn Fn(String) -> BoxFuture<'static, ()> + Send + Syn
 /// What a queued finding is when its turn comes.
 enum Turn {
     /// Due a notification now, or once the rate cap ends.
-    Due { finding: Finding, held_back: bool },
+    Due {
+        finding: Box<Finding>,
+        held_back: bool,
+    },
     /// Closed, with its id; whether nothing needs you any more.
     Closed { id: String, last: bool },
 }
@@ -241,7 +244,10 @@ impl Diagnostics {
                     if !held_back {
                         f.settle(&key);
                     }
-                    Some(Turn::Due { finding, held_back })
+                    Some(Turn::Due {
+                        finding: Box::new(finding),
+                        held_back,
+                    })
                 });
                 drop(d);
                 let (finding, held_back) = match turn {

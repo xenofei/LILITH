@@ -363,6 +363,7 @@ fn recovery_puts_back_when_every_hash_matches_and_records_an_undo() {
 /// What you undid at one open isn't repeated for the same files alone: with other files at the
 /// same path, recovery puts the orphan back again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-038
+#[allow(clippy::disallowed_methods)] // the test arranges its own files
 async fn recovery_repeats_an_undone_put_back_only_for_other_files() {
     let ws = workspace("undone");
     move_dir(&ws.root, RUN, MOVED);
@@ -387,6 +388,7 @@ async fn recovery_repeats_an_undone_put_back_only_for_other_files() {
 /// No file of a put-back, or of its undo, goes through a linked folder, where it would leave
 /// the workspace: recovery, the fix and the undo each refuse before the first move.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-038
+#[allow(clippy::disallowed_methods)] // the test arranges its own files
 async fn nothing_is_put_back_through_a_linked_folder() {
     const LEFT: &str = ".lilith/staging/r_left";
     let ws = workspace("linked");
@@ -396,10 +398,6 @@ async fn nothing_is_put_back_through_a_linked_folder() {
     std::fs::create_dir_all(at(&ws.root, ".lilith/staging")).unwrap();
     move_dir(&ws.root, RUN, LEFT);
     let link_candidates = || {
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "a test moves a folder as a person would"
-        )]
         std::fs::rename(at(&ws.root, &candidates), &outside).unwrap();
         lil_platform::fs::create_junction(&at(&ws.root, &candidates), &outside).unwrap();
     };
@@ -423,10 +421,6 @@ async fn nothing_is_put_back_through_a_linked_folder() {
 
     // The undo of a put-back made before the folder became a link.
     std::fs::remove_dir(at(&ws.root, &candidates)).unwrap();
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "a test moves a folder as a person would"
-    )]
     std::fs::rename(&outside, at(&ws.root, &candidates)).unwrap();
     let done = ws
         .store
@@ -470,6 +464,7 @@ async fn a_file_that_cant_be_checked_after_its_move_goes_back() {
 /// Every call to a workspace waits for its recovery: it reads no orphan that can't match, and
 /// it leaves the put-backs for the next open while git works, instead of waiting for it.
 #[tokio::test(start_paused = true)] // spec: CORE-038, ARCH-083
+#[allow(clippy::disallowed_methods)] // the test arranges its own files
 async fn recovery_reads_no_orphan_in_vain_and_never_waits_for_git() {
     let reads = Arc::new(Reads::default());
     let ws = workspace_with("quick", |_| reads.clone());
@@ -905,6 +900,7 @@ async fn undo_refuses_when_a_file_changed_or_its_place_is_taken() {
 /// The trash fix's undo is all or nothing too: when one entry's old place is taken, no entry
 /// is restored.
 #[test] // spec: CORE-038
+#[allow(clippy::disallowed_methods)] // the test arranges its own files
 fn the_trash_undo_restores_nothing_when_one_place_is_taken() {
     let env = TestEnv::new();
     let ws = served_workspace(&env, "trash-undo");
@@ -960,10 +956,6 @@ fn the_trash_undo_restores_nothing_when_one_place_is_taken() {
     // Nor when one's folder is reached through a link now.
     let candidates = at(&ws, &format!("{ASSET}/candidates"));
     let outside = env.root().join("outside");
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "a test moves a folder as a person would"
-    )]
     std::fs::rename(&candidates, &outside).unwrap();
     std::fs::remove_dir_all(outside.join("r_stray_two")).unwrap();
     lil_platform::fs::create_junction(&candidates, &outside).unwrap();
