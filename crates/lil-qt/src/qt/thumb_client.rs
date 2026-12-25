@@ -58,6 +58,7 @@ use super::json_list_model::qobject::{
     core_bound, core_cancel, core_connection, core_subscribe, core_unsubscribe, new_core_link,
 };
 use crate::diagnostics;
+use crate::requests::Logged;
 use crate::thumbs::{
     FALLBACK_MS, Listener, ListenerId, ThumbClient, ThumbKey, ThumbSize, ThumbState, notify,
     state_map,
@@ -508,13 +509,17 @@ impl qobject::Thumbs {
     /// snapshot or a `resync_required` (never in a loop).
     pub fn core_call_failed(mut self: Pin<&mut Self>, id: &QString, error_json: &QString) {
         if let Some(serial) = self.as_mut().answered(id) {
-            tracing::warn!(error = %error_json, "a thumbnail batch failed");
-            let error: Value = serde_json::from_str(&error_json.to_string()).unwrap_or_default();
+            let said = Logged::of(&error_json.to_string());
+            tracing::warn!(
+                code = said.code,
+                trace_id = said.trace_id,
+                "a thumbnail batch failed"
+            );
             diagnostics::report(
                 &APP_CORE_CALL_FAILED,
                 &thumbs_at(),
                 "A batch of thumbnails failed.",
-                json!({"code": error["code"]}),
+                json!({"code": said.code}),
             );
             self.failed(serial);
         }
@@ -523,7 +528,11 @@ impl qobject::Thumbs {
     /// `app/thumbs.request` never waits on a confirmation: as a failure.
     pub fn core_call_pending(mut self: Pin<&mut Self>, id: &QString, pending_json: &QString) {
         if let Some(serial) = self.as_mut().answered(id) {
-            tracing::warn!(pending = %pending_json, "a thumbnail batch asked for a confirmation");
+            let said = Logged::of(&pending_json.to_string());
+            tracing::warn!(
+                confirmation = said.confirmation_id,
+                "a thumbnail batch asked for a confirmation"
+            );
             diagnostics::report(
                 &APP_CORE_CALL_FAILED,
                 &thumbs_at(),

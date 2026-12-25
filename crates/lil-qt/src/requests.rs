@@ -137,11 +137,13 @@ impl ShownWorkspace {
 pub fn named(mut error: ErrorBody) -> ErrorBody {
     let name = |key: &str| {
         let name = error.data.as_ref()?.get(key)?.as_str()?;
-        (!name.is_empty() && !error.message.contains(name)).then(|| name.to_string())
+        (!name.is_empty() && !says(&error.message, name)).then(|| name.to_string())
     };
+    // The input or pin of the asset the error is about.
+    let link = name("ref").map_or_else(String::new, |link| format!(" ({link})"));
     let what = match (name("project"), name("asset_id")) {
-        (Some(project), Some(asset)) => format!("Asset {project}/{asset}"),
-        (None, Some(asset)) => format!("Asset {asset}"),
+        (Some(project), Some(asset)) => format!("Asset {project}/{asset}{link}"),
+        (None, Some(asset)) => format!("Asset {asset}{link}"),
         (Some(project), None) => format!("Project {project}"),
         (None, None) => match (name("collection"), name("file")) {
             (Some(collection), _) => format!("\u{201c}{collection}\u{201d}"),
@@ -151,6 +153,36 @@ pub fn named(mut error: ErrorBody) -> ErrorBody {
     };
     error.message = format!("{what}: {}", error.message);
     error
+}
+
+/// Whether `text` holds `name` as a word of its own: a project "art" isn't named by "part" or
+/// "art-old".
+fn says(text: &str, name: &str) -> bool {
+    let inside = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    text.match_indices(name).any(|(at, _)| {
+        !text[..at].ends_with(inside) && !text[at + name.len()..].starts_with(inside)
+    })
+}
+
+/// What a log line says of a call's error or of its pending confirmation, from the JSON the
+/// panels get: ids only. The whole JSON names projects, assets and collections, and in one
+/// string the shareable bundle can't number them (Appendix M "Bundles and the redaction
+/// preview").
+#[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct Logged {
+    /// The error's code; empty for a pending call.
+    pub code: String,
+    /// The call's trace id; empty for a pending call.
+    pub trace_id: String,
+    /// The pending confirmation's id; empty for an error.
+    pub confirmation_id: String,
+}
+
+impl Logged {
+    pub fn of(json: &str) -> Logged {
+        serde_json::from_str(json).unwrap_or_default()
+    }
 }
 
 /// The error result for a call the core couldn't take or finish (module docs). `trace_id` is
@@ -233,6 +265,13 @@ mod tests {
             "said already"
         );
         assert_eq!(
+            shown(
+                "It was needed for an input of an asset.",
+                json!({"project": "sketchbook", "asset_id": "crane", "ref": "kite@1.0.0"})
+            ),
+            "Asset sketchbook/crane (kite@1.0.0): It was needed for an input of an asset."
+        );
+        assert_eq!(
             shown("Taken.", json!({"project": "harbor"})),
             "Project harbor: Taken."
         );
@@ -241,6 +280,42 @@ mod tests {
             "\u{201c}Mood\u{201d}: Taken."
         );
         assert_eq!(shown("Busy.", json!({"project": 7, "why": "x"})), "Busy.");
+        // Only a word of its own is the name.
+        for message in [
+            "It can't start: part of it is gone.",
+            "Not in art-old or art_2.",
+        ] {
+            assert_eq!(
+                shown(message, json!({"project": "art"})),
+                format!("Project art: {message}")
+            );
+        }
+        assert_eq!(
+            shown("Not in `art`.", json!({"project": "art"})),
+            "Not in `art`."
+        );
+    }
+
+    /// A log line says which error or confirmation it was, and nothing of what the call named.
+    #[test] // spec: QA-084
+    fn a_logged_call_holds_its_ids_alone() {
+        let error = named(
+            ErrorBody::new(&CORE_UNREACHABLE, "Taken.", "tr_1").about(json!({"project": "art"})),
+        );
+        let logged = Logged::of(&serde_json::to_string(&error).unwrap());
+        assert_eq!(
+            (&*logged.code, &*logged.trace_id, &*logged.confirmation_id),
+            (CORE_UNREACHABLE.code, "tr_1", "")
+        );
+        let pending = json!({"confirmation_id": "c_1", "retry_token": "rt", "covers": ["cap"]});
+        assert_eq!(
+            Logged::of(&pending.to_string()),
+            Logged {
+                confirmation_id: "c_1".to_string(),
+                ..Logged::default()
+            }
+        );
+        assert_eq!(Logged::of("no JSON"), Logged::default());
     }
 
     #[test] // spec: APP-028

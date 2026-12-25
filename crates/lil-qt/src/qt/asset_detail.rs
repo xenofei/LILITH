@@ -88,6 +88,7 @@ use crate::asset_detail::{
     REF_WAIT_MS, Rows, RowsChange, TAKE_ROLES, TAKE_THUMB_ROLE, TIMELINE_ROLES, TakeRow, Target,
     ThumbWant, USE_ROLES, USED_BY_ROLES, VERSION_ROLES, changed_thumbs, diff, event_effect,
 };
+use crate::requests::Logged;
 use crate::thumbs::{ListenerId, ThumbKey, ThumbSize};
 
 /// `Qt::UserRole`: the first role.
@@ -1036,7 +1037,12 @@ impl qobject::AssetDetail {
     fn apply(self: Pin<&mut Self>, result: Value, reset: bool) {
         let detail = Detail::from_value(result);
         if let Some(error) = detail.failed() {
-            tracing::warn!(error = %error, "an asset read failed");
+            let said = Logged::of(&error.to_string());
+            tracing::warn!(
+                code = said.code,
+                trace_id = said.trace_id,
+                "an asset read failed"
+            );
             let error = json_variant(&error.to_string());
             self.set_error_to(error);
             return;

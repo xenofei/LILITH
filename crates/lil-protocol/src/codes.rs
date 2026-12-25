@@ -33,13 +33,18 @@ impl ErrorBody {
         }
     }
 
-    /// This error with `data`. A project's, asset's, collection's or file's name goes here,
+    /// This error with `data`, added to the data it has. A project's, asset's, collection's or file's name goes here,
     /// under `project`, `asset_id`, `collection` or `file`, never into the message: the message
     /// is kept in Diagnostics and goes into its shareable bundle, and an app shows the name from
     /// here (Appendix M "Bundles and the redaction preview").
     #[must_use]
     pub fn about(mut self, data: serde_json::Value) -> ErrorBody {
-        self.data = Some(data);
+        match (&mut self.data, data) {
+            (Some(serde_json::Value::Object(has)), serde_json::Value::Object(more)) => {
+                has.extend(more);
+            }
+            (has, data) => *has = Some(data),
+        }
         self
     }
 }

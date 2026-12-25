@@ -353,7 +353,11 @@ async fn set_status(
     // the status edit. A retry after a failed edit finds the status already set and the
     // assets already marked stay as they are.
     let plan = if args.status != StatusArg::Archived {
-        Some(plan_staleness(open, &slug).await.map_err(error)?)
+        Some(
+            plan_staleness(open, &slug)
+                .await
+                .map_err(|e| traced(ctx, e))?,
+        )
     } else {
         None
     };

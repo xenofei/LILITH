@@ -82,7 +82,7 @@ impl RecordStage for WorkspaceRecord {
                     let handoff = serde_json::to_value(&recorded.handoff)
                         .expect("a hand-off block serialises");
                     if !recorded.warnings.is_empty() {
-                        tracing::warn!(tool = %d.name, trace_id = %ctx.trace_id, warnings = ?recorded.warnings, "the call is recorded with warnings");
+                        tracing::warn!(tool = %d.name, trace_id = %ctx.trace_id, warnings = recorded.warnings.len(), "the call is recorded with warnings");
                     }
                     match &mut output.structured {
                         Value::Object(map) => {

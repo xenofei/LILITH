@@ -794,13 +794,13 @@ impl WorkspaceHub {
         let mut put_back = Vec::new();
         if access == Access::ReadWrite {
             match store.recover().await {
-                Ok(report) => {
-                    tracing::info!(workspace = %ws.path.display(), ?report, "workspace recovered");
+                Ok(recovered) => {
+                    tracing::info!(workspace = %ws.path.display(), report = ?recovered, "workspace recovered");
                     store
                         .diagnostics()
                         .passed(&CORE_UPKEEP_FAILED, Op::of("workspace.recover"));
-                    conflicts = Some(report.conflict_copies);
-                    put_back = report.put_back;
+                    conflicts = Some(recovered.conflict_copies);
+                    put_back = recovered.put_back;
                 }
                 Err(e) => {
                     tracing::warn!(workspace = %ws.path.display(), error = %e, "the workspace recovery stopped; it runs again at the next open");
@@ -1334,7 +1334,7 @@ fn spawn_daily_maintenance(open: &Arc<OpenWorkspace>, hook: Arc<Mutex<Option<Pur
                         .diagnostics()
                         .passed(&CORE_UPKEEP_FAILED, Op::of("workspace.maintain"));
                     if !report.purged.is_empty() || !report.runs_trashed.is_empty() {
-                        tracing::info!(workspace = %path.display(), ?report, "workspace maintenance");
+                        tracing::info!(workspace = %path.display(), purged = report.purged.len(), purged_assets = report.purged_assets.len(), runs_trashed = report.runs_trashed.len(), "workspace maintenance");
                     }
                     if let Some(local) = local.clone()
                         && !report.purged_assets.is_empty()

@@ -2899,11 +2899,12 @@ pub(crate) fn resolve_take(
                     &PARAMS_INVALID,
                     format!(
                         "This name matches files in more than one take of the run `{}`; name the \
-                         take, or the file's path in the run folder: `{file}`",
+                         take, or the file's path in the run folder.",
                         run.run_id
                     ),
                     "",
-                )),
+                )
+                .about(json!({ "file": file }))),
             }
         }
         _ => Err(ErrorBody::new(
