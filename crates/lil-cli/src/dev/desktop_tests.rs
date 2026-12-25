@@ -11,11 +11,13 @@
 //!   `tools/sandbox/nextest-sandbox.toml`, the three VC++ runtime DLLs and
 //!   `tools/sandbox/run-inside.ps1`), writes `build\sandbox\lilith-desktop.wsb` from
 //!   `tools/sandbox/lilith-desktop.wsb.in`, starts the Sandbox, waits for `started.json` and
-//!   `done.json` in `build\sandbox\out`, reads the JUnit files, copies them to
-//!   `build\sandbox\results` and closes the Sandbox and its viewer. The bundle and the deploy
-//!   folder are mapped read-only and only the results folder is writable, so nothing in the
-//!   Sandbox can write to the source or build tree. The host set (below) is left out there:
-//!   every token in the Sandbox is elevated (Task 1's S1.9), and the suite never runs elevated.
+//!   `done.json` in `build\sandbox\out`, reads the JUnit files and closes the Sandbox and its
+//!   viewer. However the run ended, everything it left in `out` (its log, a failed test's logs
+//!   and screenshots) is then kept in `build\sandbox\results`, which the command names. The
+//!   bundle and the deploy folder are mapped read-only and only the results folder is writable,
+//!   so nothing in the Sandbox can write to the source or build tree. The host set (below) is
+//!   left out there: every token in the Sandbox is elevated (Task 1's S1.9), and the suite never
+//!   runs elevated.
 //! - **`--suite qml` / `--suite grabs`** (P4a-R35, only if Task 0's S0.9 failed): the CTest
 //!   commands of that preset, exported with `ctest --show-only=json-v1` and run on the
 //!   Sandbox's own screen, with the build tree and the Qt pair's folder mapped read-only at
@@ -489,20 +491,21 @@ fn copy(from: &Path, to: &Path) -> Result<(), RunError> {
         .or_else(|e| fail(format!("couldn't copy {}: {e}", from.display())))
 }
 
-/// Copies everything below `from` into `to`.
-fn copy_tree(from: &Path, to: &Path) -> Result<(), RunError> {
-    let entries = std::fs::read_dir(from)
-        .or_else(|e| fail(format!("couldn't read {}: {e}", from.display())))?;
-    for entry in entries {
-        let entry = entry.or_else(|e| fail(format!("couldn't read {}: {e}", from.display())))?;
+/// Copies everything below `from` into `to`; what can't be copied is named in `lost`, and the
+/// rest goes on.
+fn keep_tree(from: &Path, to: &Path, lost: &mut Vec<String>) {
+    let entries = match std::fs::read_dir(from) {
+        Ok(entries) => entries,
+        Err(e) => return lost.push(format!("couldn't read {}: {e}", from.display())),
+    };
+    for entry in entries.flatten() {
         let target = to.join(entry.file_name());
         if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            copy_tree(&entry.path(), &target)?;
-        } else {
-            copy(&entry.path(), &target)?;
+            keep_tree(&entry.path(), &target, lost);
+        } else if let Err(e) = copy(&entry.path(), &target) {
+            lost.push(e.0);
         }
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -694,13 +697,41 @@ fn run_sandbox(
         handle,
         armed: true,
     };
-    let outcome = wait_and_collect(l, cfg, host, clock);
+    let outcome = wait_done(l, cfg, host, clock);
     if cfg.keep_open && !host.interrupted() {
         guard.armed = false;
         println!("--keep-open: the Sandbox stays open; close its window when you are done.");
     }
     drop(guard);
-    outcome
+    // The next run empties `out`: what this one left there is kept, however it ended.
+    let mut lost = Vec::new();
+    let mut left_in = &l.results;
+    if let Err(e) = reset_dir(&l.results) {
+        left_in = &l.out_dir;
+        lost.push(format!(
+            "{}; the next run empties {}",
+            e.0,
+            left_in.display()
+        ));
+    } else {
+        keep_tree(&l.out_dir, &l.results, &mut lost);
+    }
+    let kept = |why: String| {
+        let mut said = format!(
+            "{why} What the run left, its run-inside.log first, is in {}.",
+            left_in.display()
+        );
+        if !lost.is_empty() {
+            said.push_str(&format!(" Not all of it was kept: {}.", lost.join("; ")));
+        }
+        RunError(said)
+    };
+    let mut summary = outcome
+        .and_then(|done| summary_of(l, done))
+        .map_err(|e| kept(format!("{}.", e.0.trim_end_matches('.'))))?;
+    summary.problems.extend(lost);
+    summary.results = Some(left_in.clone());
+    Ok(summary)
 }
 
 /// Stops the Sandbox it holds when dropped, unless disarmed.
@@ -891,12 +922,13 @@ struct Done {
     error: Option<String>,
 }
 
-fn wait_and_collect(
+/// Waits for the Sandbox to start and to finish; `done.json`.
+fn wait_done(
     l: &Layout,
     cfg: &RunConfig,
     host: &dyn HostOps,
     clock: &dyn Clock,
-) -> Result<Summary, RunError> {
+) -> Result<Done, RunError> {
     let t0 = clock.now();
     let started = l.out_dir.join("started.json");
     while !started.is_file() {
@@ -941,11 +973,14 @@ fn wait_and_collect(
         }
         clock.sleep(Duration::from_secs(1));
     }
-    let Some(done) = parsed else {
-        return fail(format!("{} isn't valid JSON", done.display()));
-    };
-    reset_dir(&l.results)?;
-    copy_tree(&l.out_dir, &l.results)?;
+    match parsed {
+        Some(done) => Ok(done),
+        None => fail(format!("{} isn't valid JSON", done.display())),
+    }
+}
+
+/// The run's results, from the JUnit files in `out` and `done`.
+fn summary_of(l: &Layout, done: Done) -> Result<Summary, RunError> {
     let mut summary = Summary {
         nextest_version: done.nextest_version,
         results: Some(l.results.clone()),
@@ -979,9 +1014,8 @@ fn wait_and_collect(
     }
     if summary.tests.is_empty() {
         return fail(format!(
-            "no test results came back (done.json: exit {:?}; see {}).",
-            done.exit,
-            l.results.join("run-inside.log").display()
+            "no test results came back (done.json: exit {:?})",
+            done.exit
         ));
     }
     if done.exit != Some(0) && summary.failed() == 0 {
@@ -2482,6 +2516,7 @@ mod tests {
             r"$env:LIL_SANDBOX = '1'",
             r"$env:LIL_DEPLOY_DIR = 'C:\lil\deploy'",
             r"Copy-Item -LiteralPath $junit -Destination $Out",
+            r"$env:LIL_KEEP_DIR = Join-Path $Out 'kept'",
             "shutdown /s /t 0",
         ] {
             assert!(script.contains(needed), "run-inside.ps1 lacks {needed}");
@@ -2492,6 +2527,11 @@ mod tests {
             .expect("creates C:\\lil\\work\\bin");
         let nextest = script.find("'nextest', 'run'").unwrap();
         assert!(mkdir < nextest);
+        // What a killed test left is kept, also when the script failed, before done.json ends
+        // the runner's wait.
+        let end = script.rfind("} finally {").unwrap();
+        let keep = script.rfind("Copy-TestLeftovers").unwrap();
+        assert!(end < keep && keep < script.find("Write-Json 'done.json'").unwrap());
         // The guard comes before anything else runs.
         let guard = script
             .find("if ($env:USERNAME -ne 'WDAGUtilityAccount'")
@@ -2868,6 +2908,91 @@ mod tests {
         assert!(result.unwrap_err().0.contains("didn't finish within 5 s"));
         assert_eq!(launcher.stops.get(), 1);
         assert!(fx.clock.now() >= Duration::from_secs(5));
+    }
+
+    /// Whatever ends the run once it was started, what it left in `out` is kept in `results`, and
+    /// the message names that folder: the next run empties `out`.
+    #[test] // spec: QA-042
+    fn what_the_run_left_is_kept_however_it_ended() {
+        let left = |out: &Path| {
+            std::fs::create_dir_all(out.join(r"kept\a test")).unwrap();
+            std::fs::write(out.join("run-inside.log"), "log").unwrap();
+            std::fs::write(out.join(r"kept\a test\failure.png"), "png").unwrap();
+        };
+        let start = |out: &Path| std::fs::write(out.join("started.json"), "{}").unwrap();
+        type End = fn(&Path);
+        let ways: [(&str, End); 5] = [
+            ("Windows Sandbox didn't start", |_| {}),
+            ("the tests didn't finish within 5 s", |_| {}),
+            (INTERRUPTED, |_| {}),
+            ("isn't valid JSON", |out| {
+                std::fs::write(out.join("done.json"), "{\"exit\":").unwrap();
+            }),
+            ("no test results came back", |out| {
+                std::fs::write(out.join("done.json"), r#"{"exit":4}"#).unwrap();
+            }),
+        ];
+        for (n, (said, end)) in ways.into_iter().enumerate() {
+            let fx = Fx::new();
+            let l = fx.layout();
+            std::fs::create_dir_all(&l.results).unwrap();
+            std::fs::write(l.results.join("earlier.log"), "of an earlier run").unwrap();
+            let interrupt = fx.host.interrupt.clone();
+            let launcher = fx.launcher(Box::new(move |out: &Path| {
+                left(out);
+                if n > 0 {
+                    start(out);
+                }
+                interrupt.set(n == 2);
+                end(out);
+            }));
+            let mut c = cfg(Suite::Desktop);
+            c.timeout = Duration::from_secs(5);
+            let why = fx.run(&c, &launcher).unwrap_err().0;
+            assert!(why.contains(said), "{why}");
+            assert!(why.contains(&l.results.display().to_string()), "{why}");
+            for f in ["run-inside.log", r"kept\a test\failure.png"] {
+                assert!(l.results.join(f).is_file(), "{said}: {f}");
+            }
+            assert!(!l.results.join("earlier.log").exists(), "{said}");
+            assert_eq!(launcher.stops.get(), 1);
+        }
+    }
+
+    /// With a file of `results` held open, nothing is kept there: the message and the summary
+    /// name `out`, where the files still are.
+    #[test] // spec: QA-042
+    fn files_that_cant_be_kept_are_named_where_they_are() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        for finished in [false, true] {
+            let fx = Fx::new();
+            let l = fx.layout();
+            std::fs::create_dir_all(&l.results).unwrap();
+            let mut open = std::fs::File::options();
+            let held = open.write(true).create(true).share_mode(0);
+            let _held = held.open(l.results.join("open.log")).unwrap();
+            let launcher = fx.launcher(Box::new(move |out: &Path| {
+                if finished {
+                    finishes()(out);
+                }
+            }));
+            let out = l.out_dir.display().to_string();
+            let said = match fx.run(&cfg(Suite::Desktop), &launcher) {
+                Ok(summary) => {
+                    assert_eq!(summary.results.as_deref(), Some(l.out_dir.as_path()));
+                    summary.problems.join("; ")
+                }
+                Err(e) => {
+                    assert!(e.0.contains(&format!("is in {out}.")), "{e:?}");
+                    e.0
+                }
+            };
+            assert!(said.contains("couldn't empty"), "{said}");
+            assert!(
+                said.contains(&format!("the next run empties {out}")),
+                "{said}"
+            );
+        }
     }
 
     #[test] // spec: QA-042
@@ -3366,7 +3491,7 @@ mod tests {
         c.keep_open = true;
         let result = fx.run(&c, &launcher);
         assert_eq!(exit_code(&result), 2);
-        assert_eq!(result.unwrap_err().0, INTERRUPTED);
+        assert!(result.unwrap_err().0.starts_with(INTERRUPTED));
         assert_eq!(
             launcher.stops.get(),
             1,

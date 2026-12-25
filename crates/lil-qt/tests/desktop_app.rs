@@ -8,10 +8,18 @@
 //! only in the Windows Sandbox (`lil dev desktop-tests`, not `--host`), because it registers a
 //! test channel's scheme under the shell's classes root; it uses `lil-fake-image` and no
 //! deploy folder, core or window, and is not in the host set.
+//!
+//! The tests that run in the Sandbox keep what tells of a failure ([`evidence`]). One ordinary
+//! test, `the_session_tests_steps_pass_with_a_stand_in`, rehearses the longest of them.
+
+mod evidence;
+mod used_session;
 
 use std::ffi::c_void;
+use std::fs::File;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lil_platform::desktop::DESKTOP_TEST_ID_PREFIX;
@@ -19,7 +27,7 @@ use lil_platform::guard::require_desktop_group;
 use lil_platform::hello::{OwnerWindow, Raise};
 use lil_platform::{Channel, Env, Roots};
 use lil_testkit::{CoreFixture, TestEnv, ensure_built, version_content_hash_of};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -30,11 +38,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetSystemMetrics,
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
-    IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
-    SwitchToThisWindow, WindowFromPoint,
+    IsIconic, IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetWindowPos, SwitchToThisWindow, WM_CLOSE, WindowFromPoint,
 };
 use windows::core::BOOL;
+
+use evidence::Evidence;
+use used_session::stand_in::StandIn;
 
 /// A failure deadline for each wait, never a measurement.
 const DEADLINE: Duration = Duration::from_secs(60);
@@ -57,12 +68,17 @@ impl Drop for Running {
 }
 
 fn start_app(env: &TestEnv, args: &[&str]) -> Child {
+    start_app_with(env, args, Stdio::null())
+}
+
+/// [`start_app`], with its stderr, where it writes its events, going to `stderr`.
+fn start_app_with(env: &TestEnv, args: &[&str], stderr: Stdio) -> Child {
     Command::new(deployed_app())
         .args(args)
         .envs(env.child_env())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .spawn()
         .expect("start lil-image.exe")
 }
@@ -258,10 +274,17 @@ fn front_report(env: &TestEnv, app: u32) -> String {
     )
 }
 
-fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
-    let until = Instant::now() + DEADLINE;
+fn wait_until(what: &str, ready: impl FnMut() -> bool) {
+    wait_by(Instant::now() + DEADLINE, what, ready);
+}
+
+/// [`wait_until`], and at most until `end`, where all the waits of a test end.
+fn wait_by(end: Instant, what: &str, mut ready: impl FnMut() -> bool) {
+    let from = Instant::now();
+    let until = end.min(from + DEADLINE);
     while !ready() {
-        assert!(Instant::now() < until, "{what} within {DEADLINE:?}");
+        let within = until.saturating_duration_since(from);
+        assert!(Instant::now() < until, "{what} within {within:?}");
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -529,6 +552,8 @@ fn desktop_a_link_started_by_windows_reaches_the_app_as_one_argument() {
 
     require_desktop_group(false);
     let dir = tempfile::tempdir().unwrap();
+    let test = "desktop_a_link_started_by_windows_reaches_the_app_as_one_argument";
+    let _evidence = Evidence::of(test, dir.path());
     // A fresh id per run, so a killed run's leftovers are swept by name.
     let id = {
         use std::hash::{BuildHasher, RandomState};
@@ -657,6 +682,7 @@ fn desktop_open_routes_to_inspector() {
         env.workspace_id(&ws)
     );
     let deploy = deployed_app().parent().unwrap().to_path_buf();
+    let _evidence = Evidence::of("desktop_open_routes_to_inspector", env.root());
     let _core = CoreFixture::start_exe(&env, &deploy.join("lil-core.exe"));
     let link = lil_parse::open_url(&env.env.activation_scheme(), &sealed);
 
@@ -666,4 +692,99 @@ fn desktop_open_routes_to_inspector() {
     wait_until("the shell's line for a sealed open", || {
         app_logged(&env, "open request: sealed")
     });
+}
+
+/// The deployed app of the session test.
+struct Deployed<'a> {
+    env: &'a TestEnv,
+    running: Option<Running>,
+    window: Option<HWND>,
+}
+
+impl used_session::App for Deployed<'_> {
+    fn start(&mut self, events: File) {
+        self.window = None;
+        self.running = Some(Running(start_app_with(self.env, &[], events.into())));
+    }
+
+    fn shown(&mut self) -> bool {
+        let pid = self.running.as_ref().expect("it was started").0.id();
+        self.window = self.window.or_else(|| app_window(pid));
+        // SAFETY: plain queries.
+        self.window
+            .is_some_and(|w| unsafe { IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() })
+    }
+
+    fn click(&mut self) {
+        click(self.window.expect("its window").0 as isize);
+    }
+
+    fn close(&mut self) {
+        // SAFETY: a posted message with no pointers in it.
+        unsafe { PostMessageW(self.window, WM_CLOSE, WPARAM(0), LPARAM(0)) }.expect("WM_CLOSE");
+    }
+
+    fn ended(&mut self) -> Option<Option<i32>> {
+        let app = &mut self.running.as_mut().expect("it was started").0;
+        app.try_wait().unwrap().map(|status| status.code())
+    }
+}
+
+/// A session of the real app counts toward a finding you marked as fixed, once, at the app's
+/// next start: the shell's window shown its full 5 minutes ([`lil_qt::session_run::USED_FOR`]),
+/// a real click, a close through the window, and the session kept for the next start. Its parts
+/// are tested apart (`session_run.rs`, `SessionWatch.cpp`, the core's `app_reports.rs`), and its
+/// steps by [`the_session_tests_steps_pass_with_a_stand_in`]; only this runs them in the
+/// deployed app. Sandbox only, with a limit of its own in `nextest-sandbox.toml`.
+///
+/// The finding is a Qt warning at the first line, a comment, of a file every session loads: only
+/// a warning at that very line would keep the session from counting, where a slow Sandbox could
+/// report a frozen window or a silent core for real.
+///
+/// All its waits together end [`WAITS`] after its start, the 5 minutes aside, a call of the
+/// core's gives up after 30 s and a screenshot after 5 s: so a failing run says why within about
+/// 14 minutes, before its limit of 15.
+#[test] // spec: QA-114
+#[ignore = "desktop"]
+fn desktop_a_used_session_counts_at_the_next_start() {
+    /// How long all the waits may take together.
+    const WAITS: Duration = Duration::from_secs(300);
+    /// How long the session lasts: past the time after which it counts.
+    const SESSION: Duration = lil_qt::session_run::USED_FOR.saturating_add(Duration::from_secs(1));
+
+    require_desktop_group(false);
+    // SAFETY: a plain call, before this process makes any window.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let end = Instant::now() + WAITS;
+    let env = TestEnv::new();
+    let ws = env.copy_fixture_workspace("session");
+    env.register_workspace(&ws, true);
+    let deploy = deployed_app().parent().unwrap().to_path_buf();
+    let test = "desktop_a_used_session_counts_at_the_next_start";
+    let evidence = Evidence::of(test, env.root());
+    let _core = CoreFixture::start_exe(&env, &deploy.join("lil-core.exe"));
+    let mut app = Deployed {
+        env: &env,
+        running: None,
+        window: None,
+    };
+    used_session::counts_at_the_next_start(&env, &mut app, end, SESSION, &evidence);
+}
+
+/// The steps of [`desktop_a_used_session_counts_at_the_next_start`] against the real core, with
+/// a stand-in for the app and a session of 2 s: a mistake in them shows here, not in a run of
+/// the Sandbox. What the stand-in can't show is in its module's docs.
+#[test] // spec: QA-114
+fn the_session_tests_steps_pass_with_a_stand_in() {
+    const SESSION: Duration = Duration::from_secs(2);
+    let env = Arc::new(TestEnv::new());
+    let ws = env.copy_fixture_workspace("session");
+    env.register_workspace(&ws, true);
+    let evidence = Evidence::of("rehearsal", env.root());
+    let _core = CoreFixture::start(&env);
+    // Its clock is past the 5 minutes only once the session has lasted its whole time.
+    let faster = lil_qt::session_run::USED_FOR.as_secs() / SESSION.as_secs() + 1;
+    let mut app = StandIn::new(&env, u32::try_from(faster).unwrap());
+    let end = Instant::now() + DEADLINE;
+    used_session::counts_at_the_next_start(&env, &mut app, end, SESSION, &evidence);
 }

@@ -10,9 +10,13 @@ and vcrt\ (the three VC++ runtime DLLs); for the desktop suite also cargo-nextes
 desktop.tar.zst (the nextest archive), src\ (the tracked source files, for --workspace-remap),
 testbins\ (the test kit's binaries) and nextest-sandbox.toml; for qml and grabs ctest.json.
 C:\lil\deploy (read-only) is the deploy folder, when there is one. C:\lil\out (writable) gets
-started.json at once, then the JUnit files, run-inside.log and done.json
+started.json at once, then the JUnit files, run-inside.log, kept\ and, last, done.json
 {suite, exit, tests, passed, failed, nextest_version}. Then the Sandbox shuts itself down,
 unless config.json says keep_open.
+
+kept\ (LIL_KEEP_DIR for the tests) says what happened in a test that failed: a failing test puts
+its logs, its diagnostics files and screenshots there itself, in a folder with its name; for a
+test that was killed, whose own folder is still there, this script does (Copy-TestLeftovers).
 
 desktop: copies src\ to C:\lil\work\src (nextest's store must be writable), creates
 C:\lil\work\bin (--extract-to fails on a missing folder) and runs the archive's ignored
@@ -65,6 +69,38 @@ function Get-JunitCounts([string]$Path) {
     [pscustomobject]@{ total = $cases.Count; failed = $failed }
 }
 
+# Copies what tells of a test from every test folder still in $Temp, one that a killed test left,
+# to $Into\<the folder's name>: the logs, the app's events or recorded launches, its unsent
+# reports and the diagnostics database, never a workspace copy. What can't be copied is said in
+# the log and stops nothing. The names are those of crates/lil-qt/tests/evidence/mod.rs.
+function Copy-TestLeftovers([string]$Temp, [string]$Into) {
+    $folders = @()
+    try {
+        $folders = @(Get-ChildItem -LiteralPath $Temp -Directory -Force -ErrorAction Stop |
+            Where-Object { $_.Name -like 'lil-testenv-*' -or $_.Name -like '.tmp*' })
+    } catch { Say "not kept: ${Temp}: $_" }
+    foreach ($folder in $folders) {
+        $unread = @()
+        $files = @(Get-ChildItem -LiteralPath $folder.FullName -Recurse -File -Force `
+                -ErrorAction SilentlyContinue -ErrorVariable unread |
+            Where-Object { $_.Name -like '*.log' -or $_.Name -like 'app-events-*.jsonl' -or
+                $_.Name -eq 'fake-image-args.jsonl' -or
+                $_.Name -like 'unsent-reports.json*' -or $_.Name -like 'diagnostics.db*' })
+        foreach ($e in $unread) { Say "not kept: $e" }
+        $kept = 0
+        foreach ($file in $files) {
+            try {
+                $rest = $file.FullName.Substring($folder.FullName.Length + 1)
+                $target = Join-Path (Join-Path $Into $folder.Name) $rest
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) -ErrorAction Stop | Out-Null
+                Copy-Item -LiteralPath $file.FullName -Destination $target -ErrorAction Stop
+                $kept++
+            } catch { Say "not kept: $($file.FullName): $_" }
+        }
+        if ($files.Count) { Say "kept $kept of $($files.Count) file(s) of $($folder.Name), which a killed test left" }
+    }
+}
+
 Write-Json 'started.json' ([ordered]@{ started = (Get-Date).ToUniversalTime().ToString('o') })
 
 $config = Get-Content -Raw -LiteralPath (Join-Path $In 'config.json') | ConvertFrom-Json
@@ -80,6 +116,7 @@ try {
 $env:LIL_SANDBOX = '1'
 $env:LIL_DEPLOY_DIR = 'C:\lil\deploy'
 $env:LIL_TESTBINS_DIR = Join-Path $In 'testbins'
+$env:LIL_KEEP_DIR = Join-Path $Out 'kept'
 $env:PATH = (Join-Path $In 'vcrt') + ';' + $env:PATH
 
 try {
@@ -147,6 +184,7 @@ try {
     Say "run-inside.ps1 failed: $_"
     $done.error = "$_"
 } finally {
+    try { Copy-TestLeftovers ([System.IO.Path]::GetTempPath()) $env:LIL_KEEP_DIR } catch { Say "not kept: $_" }
     Write-Json 'done.json' $done
     if (-not $config.keep_open) { shutdown /s /t 0 }
 }

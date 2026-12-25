@@ -620,6 +620,43 @@ fn an_apps_sessions_verify_its_claimed_findings() {
     assert_eq!(states(&mut app), all("came_back"));
 }
 
+/// The core's side of the desktop test `desktop_a_used_session_counts_at_the_next_start`, which
+/// runs the real app and only in Windows Sandbox: a warning reported, marked as fixed over a
+/// `cli` connection, and a session that loaded its file, which counts once, though told twice.
+#[test] // spec: QA-114
+fn a_session_told_at_the_next_start_counts_once() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let _core = core(&env, &clock);
+    let mut app = app(&env);
+    let file = "apps/lil-ui-kit/qml/shell/TopBar.qml";
+    let place = format!("qml:{file}:1 (qml)");
+    let report =
+        json!({"code": "ui.qt_warning", "place": place, "message": "a warning", "data": {}});
+    let answer = app.call("app/diagnostics.report", report);
+    assert_eq!(answer["result"], json!({"status": "ok"}), "{answer}");
+
+    let mut cli = RawPipe::connect(&env);
+    cli.hello(json!({}));
+    let finding = |cli: &mut RawPipe| {
+        let listed = cli.tool_ok("diagnostics.findings", json!({}), None);
+        let found = listed["findings"].as_array().unwrap().iter();
+        found.into_iter().find(|f| f["place"] == *place).cloned()
+    };
+    let id = finding(&mut cli).expect("the finding")["id"].clone();
+    cli.tool_ok("diagnostics.mark_fixed", json!({"id": id}), Some("k-fixed"));
+    clock.advance(Duration::from_secs(1));
+    let began = lil_core::diagnostics::store::ms(clock.utc_now());
+    clock.advance(Duration::from_secs(5 * 60));
+    assert!(finding(&mut cli).unwrap()["claim"]["good_runs"].is_null());
+    for _ in 0..2 {
+        session(&mut app, began, json!({"files": [file]}));
+        let found = finding(&mut cli).unwrap();
+        assert_eq!(found["state"], "verifying", "{found}");
+        assert_eq!(found["claim"]["good_runs"], 1, "{found}");
+    }
+}
+
 /// An app's settled pass of `code` at `place` in its operation `op`: the operation ran once
 /// for good there. Answered `{}`.
 fn settled(app: &mut TestApp, code: &str, place: &str, op: &str) {
