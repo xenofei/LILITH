@@ -1,5 +1,5 @@
 {
-  "about": "ARCH-121 test vectors: lil-notes' scrub (what a note captures) and lil-core's redact (the diagnostics bundle) must both turn each case's first text into its second. Made-up values only.",
+  "about": "ARCH-121 test vectors: lil-notes' scrub (what a note captures) and lil-core's redact (the diagnostics bundle) must both turn each case's first text into its second. Made-up values only. A made-up key a code host's secret scan would know has its first letter written as an escape, so no whole key stands in this file.",
   "profile_dir": "C:\\Users\\Fake",
   "machine_names": ["PC-SAMPLE", "pc-sample.home.invalid"],
   "labels": ["Work account"],
@@ -21,6 +21,11 @@
     ["hf_abcdefghijklmnopqrstuvwxyz", "<redacted>"],
     ["key sk-ant-api03-abcdefghijklmnop", "key <redacted>"],
     ["AKIAABCDEFGHIJKLMNOP", "<redacted>"],
+    ["The API key \u0041IzaSyFake0example-1fake2example_3fake4 was refused.", "The API key <redacted> was refused."],
+    ["Key \u0041Q.Ab8Fake0example1fake2.example-3fake_4example5fake6 isn't valid (400)", "Key <redacted> isn't valid (400)"],
+    ["Answered every question in the AQ.", "Answered every question in the AQ."],
+    ["See AQ.5 first", "See AQ.5 first"],
+    ["Saved AQ.report.txt", "Saved AQ.report.txt"],
     ["Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJlMTIz", "Bearer <redacted>"],
     ["api_key=abc123secret", "api_key=<redacted>"],
     ["password: \"hunter22\"", "password: \"<redacted>\""],

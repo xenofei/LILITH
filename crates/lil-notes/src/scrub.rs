@@ -35,7 +35,8 @@
 //!    token.
 //! 6. **Well-known secret formats**, with no key before them: GitHub tokens (`gh[pousr]_…`,
 //!    `github_pat_…`), Hugging Face (`hf_…`), Anthropic and OpenAI keys (`sk-ant-…`, `sk-…`),
-//!    age secret keys (`AGE-SECRET-KEY-1…`), Slack (`xox[abpr]-…`), AWS key ids (`AKIA…`) and
+//!    age secret keys (`AGE-SECRET-KEY-1…`), Slack (`xox[abpr]-…`), AWS key ids (`AKIA…`),
+//!    Google API keys (`AIza…`, `AQ.…`) and
 //!    JWT-shaped tokens (`eyJ….….…`): where a word starts, and glued to a word too
 //!    (`j_sk-ant-…`; Checkpoint A walkthrough) with a body of [`GLUED_BODY`] or more that
 //!    looks like a secret ([`looks_secret`]; a JWT needs only the length). Each body is read
@@ -1063,8 +1064,8 @@ fn body_run(b: &[u8], from: usize, ok: fn(u8) -> bool) -> usize {
         .count()
 }
 
-/// A byte a JWT-shaped token may hold: base64url or the `.` between its parts.
-fn jwt_byte(c: u8) -> bool {
+/// A byte a JWT-shaped token or an `AQ.` key may hold: base64url or a `.` between its parts.
+fn alnum_dash_under_dot(c: u8) -> bool {
     alnum_dash_under(c) || c == b'.'
 }
 
@@ -1160,6 +1161,19 @@ const TOKEN_FORMATS: &[TokenFormat] = &[
         body: upper_digit,
         min: 16,
     },
+    TokenFormat {
+        prefix: "AIza",
+        body: alnum_dash_under,
+        min: 35,
+    },
+    // Google's newer API keys. Google documents the key type but not its prefix or length:
+    // `AQ.` comes from two user reports. The body may hold a further `.`, and 30 characters
+    // leave a sentence's end, a number and a file name such as `AQ.report.txt` alone.
+    TokenFormat {
+        prefix: "AQ.",
+        body: alnum_dash_under_dot,
+        min: 30,
+    },
 ];
 
 /// The shortest body (after its prefix) of a well-known secret glued to a word, such as an
@@ -1168,15 +1182,15 @@ const TOKEN_FORMATS: &[TokenFormat] = &[
 pub const GLUED_BODY: usize = 32;
 
 /// Whether a body glued to a word looks like a secret rather than a name (CA-walk review):
-/// at least two digits and two letters, and one part between `-` and `_` of 16 characters or
-/// more holding both letters and digits. A hyphenated name (`task-generate-…-batch-01`) has
+/// at least two digits and two letters, and one part between `-`, `_` and `.` of 16 characters
+/// or more holding both letters and digits. A hyphenated name (`task-generate-…-batch-01`) has
 /// no such part. Whatever fails this, every suffix of it fails too.
 fn looks_secret(body: &[u8]) -> bool {
     let digits = body.iter().filter(|c| c.is_ascii_digit()).count();
     let letters = body.iter().filter(|c| c.is_ascii_alphabetic()).count();
     digits >= 2
         && letters >= 2
-        && body.split(|c| matches!(c, b'-' | b'_')).any(|part| {
+        && body.split(|c| matches!(c, b'-' | b'_' | b'.')).any(|part| {
             part.len() >= 16
                 && part.iter().any(u8::is_ascii_digit)
                 && part.iter().any(u8::is_ascii_alphabetic)
@@ -1266,14 +1280,14 @@ fn known_tokens(s: &str, cx: &mut Cx) -> String {
                     let cut = if i < jwt_run_end {
                         jwt_run_end
                     } else {
-                        i + run(i, jwt_byte)
+                        i + run(i, alnum_dash_under_dot)
                     };
                     jwt_run_end = cut;
                     if cut != jwt_cut_dead
                         && let Some(q) = cut_at(s, cut, cx, &mut runs)
                     {
                         let mut joined = b[i..cut].to_vec();
-                        joined.extend_from_slice(&b[q..q + run(q, jwt_byte)]);
+                        joined.extend_from_slice(&b[q..q + run(q, alnum_dash_under_dot)]);
                         match jwt_at(&joined) {
                             Ok(e) if e > cut - i && long_enough(e) => {
                                 end = Some(q + e - (cut - i));
