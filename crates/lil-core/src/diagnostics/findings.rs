@@ -49,7 +49,8 @@
 //!   next claim holds it too. Nothing is verified by time alone. Undoing the fix run that
 //!   claimed it takes the claim back, whatever its state ([`Findings::withdraw`]).
 //! - **The list** (`diagnostics.findings`) holds the findings not yet aged out (every open one,
-//!   and a closed one whose last occurrence is within the store's 90 days), those that need you
+//!   and a closed one whose last occurrence is within the store's 90 days, or that was verified
+//!   fixed within the 14 days its evidence stays), those that need you
 //!   first, then by code and place. It is cut at [`MAX_LISTED`], which keeps its answer far
 //!   under the line cap (a finding is well under 1 KB): those that need you, then the open,
 //!   then the newest are kept, and the answer says how many were left out.
@@ -76,7 +77,9 @@ use sha2::{Digest as _, Sha256};
 
 use super::place::Place;
 use super::recent::{MAX_MESSAGE_CHARS, cut_message};
-use super::store::{FindingRow, KEEP_FOR, KeyRow, KeyRunsRow, OccurrenceRow, RepeatsRow, Row};
+use super::store::{
+    FindingRow, KEEP_FOR, KeyRow, KeyRunsRow, OccurrenceRow, PINNED_AFTER_FIX, RepeatsRow, Row,
+};
 use crate::telemetry::format_ts;
 
 /// The repeats of one finding within this time are one occurrence row (Appendix M "Values").
@@ -349,6 +352,7 @@ struct Entry {
     last_at_ms: i64,
     occurrences: u64,
     verified_fixed_at_ms: Option<i64>,
+    dismissed_at_ms: Option<i64>,
     snoozed_until_ms: Option<i64>,
     claim: Option<Value>,
     came_back_after: Option<Value>,
@@ -403,6 +407,7 @@ impl Entry {
             last_at_ms: row.last_at_ms,
             occurrences: row.occurrences,
             verified_fixed_at_ms: row.verified_fixed_at_ms,
+            dismissed_at_ms: row.dismissed_at_ms,
             snoozed_until_ms: row.snoozed_until_ms,
             claim,
             came_back_after: json(row.came_back_after),
@@ -473,6 +478,7 @@ impl Entry {
             claim: self.claim.as_ref().map(Value::to_string),
             came_back_after: self.came_back_after.as_ref().map(Value::to_string),
             ops: (!self.ops.is_empty()).then(|| json!(self.ops).to_string()),
+            dismissed_at_ms: self.dismissed_at_ms,
         })
     }
 
@@ -699,6 +705,7 @@ impl Findings {
                 last_at_ms: now_ms,
                 occurrences: 0,
                 verified_fixed_at_ms: None,
+                dismissed_at_ms: None,
                 snoozed_until_ms: None,
                 claim: None,
                 came_back_after: None,
@@ -722,11 +729,14 @@ impl Findings {
                 Value::Object(after)
             });
             entry.verified_fixed_at_ms = None;
+            entry.dismissed_at_ms = None;
             entry.windows.clear();
             entry.set(State::CameBack, fx);
         }
         entry.occurrences += 1;
-        entry.last_at_ms = entry.last_at_ms.max(now_ms);
+        // As the wall clock says, also when it was set back: an occurrence under a clock that
+        // stood ahead doesn't hold the time there.
+        entry.last_at_ms = now_ms;
         if let Some(key) = op_key {
             entry.met_by(key, now_ms, fx);
         }
@@ -1037,11 +1047,18 @@ impl Findings {
     /// The findings not yet aged out as of `now_ms`, in `state` and with `needs_you` when
     /// given, and how many were left out past [`MAX_LISTED`] (module docs).
     pub fn list(&self, state: Option<State>, needs_you: Option<bool>, now_ms: i64) -> Listed {
-        let aged = now_ms.saturating_sub(i64::try_from(KEEP_FOR.as_millis()).unwrap_or(i64::MAX));
+        let ago =
+            |d: Duration| now_ms.saturating_sub(i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        let (aged, unpinned) = (ago(KEEP_FOR), ago(PINNED_AFTER_FIX));
         let mut kept: Vec<&Entry> = self
             .by_key
             .values()
-            .filter(|e| e.state.is_open() || e.last_at_ms >= aged)
+            .filter(|e| {
+                e.state.is_open()
+                    || e.last_at_ms >= aged
+                    || (e.state == State::VerifiedFixed
+                        && e.verified_fixed_at_ms.is_some_and(|at| at > unpinned))
+            })
             .filter(|e| state.is_none_or(|s| e.state == s))
             .filter(|e| needs_you.is_none_or(|n| e.needs_you() == n))
             .collect();
@@ -1142,13 +1159,29 @@ impl Findings {
         Ok(self.linked(views))
     }
 
-    /// `diagnostics.dismiss`: `dismissed`, its keys cleared.
-    pub fn dismiss(&mut self, id: &str, fx: &mut Effects) -> Result<Vec<Finding>, Refused> {
+    /// The store pruned the closed findings of `keys` ([`super::Store::take_forgotten`]): they
+    /// go here too, but for one that came back meanwhile.
+    pub fn forget(&mut self, keys: &[String]) {
+        for key in keys {
+            if self.by_key.get(key).is_some_and(|e| !e.state.is_open()) {
+                self.by_key.remove(key);
+            }
+        }
+    }
+
+    /// `diagnostics.dismiss`: `dismissed` as of `now_ms`, its keys cleared.
+    pub fn dismiss(
+        &mut self,
+        id: &str,
+        now_ms: i64,
+        fx: &mut Effects,
+    ) -> Result<Vec<Finding>, Refused> {
         let entries = self.with_ids(&[id.to_string()])?;
         let views = entries
             .into_iter()
             .map(|e| {
                 if e.set(State::Dismissed, fx) {
+                    e.dismissed_at_ms = Some(now_ms);
                     e.clear_keys(fx);
                     e.write(fx);
                 }
