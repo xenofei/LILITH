@@ -3574,6 +3574,33 @@ TestCase {
     readonly property var pathStart: /^[^A-Za-z0-9]*(?:[A-Za-z]:[\\\/]|(?:projects|checkpoints|loras|vae)[\\\/])/
 
     function verifyNoIds(list, state) {
+    // The newest read of the findings failed: the line keeps its words (QA-116's three forms) but
+    // isn't shown as good, the error says why, nothing claims that no finding is open, and the
+    // panel reads again by itself.
+    function test_a_failed_reread_isnt_shown_as_all_clear() { // spec: QA-116, APP-033
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        loadDiagnostics(core, [])
+        tryCompare(panel.statusLine, "line", "All checks pass", 5000)
+        const line = find(panel.statusLine, i => i.objectName === "statusLine")
+        verify(Qt.colorEqual(line.color, Theme.ok))
+        const none = "Nothing is open: Diagnostics has found no problem."
+        verify(shows(panel.findingsList, none))
+        core.emit("diagnostics", "event", {kind: "finding_changed", finding: "F-0a1b2c", state: "new", was: null})
+        answer(core, isTool("diagnostics.findings"), failed({code: "state.unavailable", message: "The state database is busy."}))
+        const error = panel.statusLine.errorLine
+        tryVerify(() => error.visible && error.text.indexOf("The state database is busy.") >= 0, 5000, error.text)
+        verify(error.page.visible, "its page")
+        compare(panel.statusLine.line, "All checks pass")
+        verify(!Qt.colorEqual(line.color, Theme.ok), "not in the good colour")
+        verify(!shows(panel.findingsList, none), texts(panel.findingsList).join(" | "))
+        // No event follows: it reads again once its wait is over.
+        answer(core, isTool("diagnostics.findings"), ok({findings: []}))
+        tryVerify(() => !error.visible && Qt.colorEqual(line.color, Theme.ok), 5000)
+        verify(shows(panel.findingsList, none))
+    }
+
         const hits = []
         for (const t0 of list) {
             const t = String(t0).replace(/[\u200E\u2068\u2069\uFEFF\u200B]/g, "")

@@ -19,7 +19,8 @@ LCard {
     required property var core
     // diagnostics.findings' list, null before its first answer.
     property var findings: null
-    // Reading the list failed (the status line says why, with its page).
+    // The newest read of the list failed (the status line says why, with its page): the rows are
+    // from the read before it.
     property bool readFailed: false
     // The finding opened last isn't one Diagnostics holds.
     property bool gone: false
@@ -92,16 +93,19 @@ LCard {
             text: Words.findingGoneLine
         }
         LineText {
-            visible: root.findings !== null && root.rows.length === 0
+            visible: root.findings !== null && root.rows.length === 0 && !root.readFailed
             tone: "muted"
             text: "Nothing is open: Diagnostics has found no problem."
         }
-        // Before the list's first answer: an empty card would read as "nothing found".
+        // Before the list's first answer, or after a failed read: an empty card would read as
+        // "nothing found".
         LineText {
             objectName: "notYetLine"
-            visible: root.findings === null
+            visible: root.findings === null || root.readFailed
             tone: "muted"
-            text: root.readFailed ? "The findings couldn't be read, so none are listed here."
+            text: root.readFailed ? (root.rows.length > 0
+                                     ? "The findings couldn't be read just now: these are from an earlier read."
+                                     : "The findings couldn't be read, so none are listed here.")
                                   : "Diagnostics hasn't answered yet, so no findings are listed here."
         }
 
