@@ -398,6 +398,7 @@ impl Diagnostics {
                 .spawn(move || snooze_timer(&weak, &timer))
                 .expect("the diagnostics snooze timer starts");
         }
+        diagnostics.change(|f, _, fx| f.unsettled(fx));
         // The server sets it before the bus has the store's sink; set again here for a store
         // opened elsewhere.
         diagnostics

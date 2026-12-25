@@ -9,7 +9,8 @@
 //!   ([`Findings::toast_due`](super::findings::Findings::toast_due)): one seen, claimed,
 //!   verified or dismissed meanwhile posts nothing, and neither does one whose notification for
 //!   this change is settled already (posted, refused by the notifier, or in a summary), however
-//!   often it is queued again.
+//!   often it is queued again. The store keeps whether it is settled: a finding still held back
+//!   when the core exits is queued again at the next start, and one settled notifies no more.
 //! - **Inhibition.** A finding an open finding caused (`caused_by`, the findings module docs) is
 //!   held back: its cause's notification stands for it, and it waits in Diagnostics under its
 //!   cause. When the cause closes, the findings it held back are looked at again, and one still
@@ -207,11 +208,11 @@ impl Diagnostics {
                     };
                     let now = d.clock.monotonic();
                     if !capped(last, now, false) {
-                        let due = d.change(|f, _, _| {
+                        let due = d.change(|f, _, fx| {
                             let mut due = Vec::new();
                             for k in held.drain(..) {
                                 if let Some((finding, _)) = f.toast_due(&k) {
-                                    f.settle(&k);
+                                    f.settle(&k, fx);
                                     due.push(finding);
                                 }
                             }
@@ -233,7 +234,7 @@ impl Diagnostics {
                 };
                 let now = d.clock.monotonic();
                 // Settled under the findings' lock with the look at it, unless the cap holds it.
-                let turn = d.change(|f, _, _| {
+                let turn = d.change(|f, _, fx| {
                     d.toasts.taken(&key);
                     let Some((finding, imminent)) = f.toast_due(&key) else {
                         let id = f.closed(&key)?;
@@ -242,7 +243,7 @@ impl Diagnostics {
                     };
                     let held_back = capped(last, now, imminent);
                     if !held_back {
-                        f.settle(&key);
+                        f.settle(&key, fx);
                     }
                     Some(Turn::Due {
                         finding: Box::new(finding),

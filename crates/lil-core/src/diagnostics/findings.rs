@@ -375,9 +375,9 @@ struct Entry {
     /// claim holds.
     runs: BTreeMap<String, u64>,
     /// Its notification for its current change into `new` or `came_back` is settled (posted,
-    /// refused by the notifier, or in a summary): no other is due until it changes again. In
-    /// memory only; a finding loaded at start was settled by the run of the core that changed
-    /// it.
+    /// refused by the notifier, or in a summary): no other is due until it changes again. Kept
+    /// in the store (`notified`), so one still held back when the core exits is due after a
+    /// restart, and one settled isn't.
     toasted: bool,
 }
 
@@ -425,7 +425,7 @@ impl Entry {
                 .unwrap_or_default(),
             keys: keys.into_iter().map(|k| k.op_key).collect(),
             runs,
-            toasted: true,
+            toasted: row.notified,
         }
     }
 
@@ -486,6 +486,7 @@ impl Entry {
             came_back_after: self.came_back_after.as_ref().map(Value::to_string),
             ops: (!self.ops.is_empty()).then(|| json!(self.ops).to_string()),
             dismissed_at_ms: self.dismissed_at_ms,
+            notified: self.toasted,
         })
     }
 
@@ -1404,9 +1405,21 @@ impl Findings {
     /// The notification of the finding of store key `key` for its current change is settled:
     /// posted, refused by the notifier, or in a summary; [`Findings::toast_due`] says `None` until
     /// it changes again.
-    pub fn settle(&mut self, key: &str) {
+    pub fn settle(&mut self, key: &str, fx: &mut Effects) {
         if let Some(entry) = self.by_key.get_mut(key) {
             entry.toasted = true;
+            fx.rows.push(entry.row());
+        }
+    }
+
+    /// The findings loaded at start whose notification an earlier run of the core left held back
+    /// may notify, the oldest first; [`Findings::toast_due`] decides, as their causes may still
+    /// be open.
+    pub(crate) fn unsettled(&self, fx: &mut Effects) {
+        let mut due: Vec<&Entry> = self.by_key.values().filter(|e| !e.toasted).collect();
+        due.sort_by_key(|e| (e.last_at_ms, e.key.as_str()));
+        for e in due {
+            e.may_notify(fx);
         }
     }
 
