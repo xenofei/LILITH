@@ -36,10 +36,14 @@
 //! and never waits for git: while git works, the put-backs are left for the next open. An orphan
 //! whose last put-back you undid, whoever made it, isn't put back again
 //! ([`Store::with_undone_put_backs`]); it stays listed. Nor is any orphan when a put-back can't
-//! be recorded as a fix run you can undo.
+//! be recorded as a fix run you can undo. When the record of what you undid was lost
+//! ([`Store::with_undone_known_since`]), it puts back only an orphan made since: each of its
+//! files was both created and last changed after that. A move keeps both times and a copy the
+//! second, so an old file moved or copied since counts as old and stays listed for the button.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use lil_platform::names::LEGACY_WORKSPACE_DIR;
 use lil_schema::{Manifest, ManifestView};
@@ -168,6 +172,18 @@ fn name_of(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// Whether the file at `path` was created and last changed after `since` (ms since the Unix
+/// epoch); a time that can't be read says no.
+fn made_after(path: &Path, since: i64) -> bool {
+    let after = |t: std::io::Result<SystemTime>| {
+        t.is_ok_and(|t| {
+            t.duration_since(UNIX_EPOCH)
+                .is_ok_and(|d| i64::try_from(d.as_millis()).is_ok_and(|ms| ms > since))
+        })
+    };
+    std::fs::symlink_metadata(path).is_ok_and(|m| after(m.created()) && after(m.modified()))
+}
+
 impl Store {
     /// Puts the orphan `orphan` back (module docs), when it is one of `listed` (as
     /// [`Store::orphans`] lists them) and every file of it matches one open run.
@@ -228,6 +244,16 @@ impl Store {
             return Err(format!(
                 "you undid its last put-back, so it stays listed: {orphan}"
             ));
+        }
+        if let (Some(_), Some(since)) = (recovery, self.undone_known_since) {
+            let paths: Vec<_> = files.iter().map(|f| f.rel.abs(self.root())).collect();
+            let made_since = move || Ok(paths.iter().all(|path| made_after(path, since)));
+            if !blocking(made_since).await.unwrap_or(false) {
+                return Err(format!(
+                    "it was there before the record of what you undid was lost, so it stays \
+                     listed: {orphan}"
+                ));
+            }
         }
         let matched = self
             .match_run(orphan, &files, recovery.map(|r| &*r.runs))

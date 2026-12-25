@@ -16,7 +16,11 @@
 //!   the run it happened in (`run`, internal), which "what changed" starts from.
 //! - **`meta`** keeps `env_key`, this install's random key for the environment records'
 //!   HMACs ([`Store::env_key`]): made the first time a record is taken, never bundled and
-//!   never shown.
+//!   never shown; and `replaced_at`, when this file was made though the suite had been used
+//!   before ([`Store::replaced_at`]): the earlier file was damaged and set aside, or is gone,
+//!   and what it knew with it. A value that isn't a time becomes the time of the open that
+//!   finds it, and so does one later than now, once [`clock_settled`] says that the clock is
+//!   right: a clock that stood ahead wrote it, and every orphan would look older for good.
 //! - **`finding_keys`** holds, for each finding, the keys of the operations that met it in its
 //!   current episode (at most [`super::findings::MAX_KEYS`]; a key is a 64-bit hash of the
 //!   operation's whole subject, a path or an id, with its operation's id), and while it carries
@@ -87,7 +91,8 @@
 //!   Diagnostics sets ([`Store::set_unavailable_hook`]), which raises
 //!   `diagnostics.store_unavailable`.
 //! - **A damaged file** (one that isn't a database, or is malformed: at its open, in the rows a
-//!   start loads, or at a later write) is also set aside, as `diagnostics.db.damaged-<utc>`
+//!   start loads, or at a later write; or one with a fix run that holds a value it can't have,
+//!   as which put-backs you undid is then not known) is also set aside, as `diagnostics.db.damaged-<utc>`
 //!   beside it with its side files (`fsops::set_aside_db`), so the next start makes a new one;
 //!   the reason handed to the hook names it. This run stays in memory. Nothing is deleted, and
 //!   any other file that can't be used stays where it is.
@@ -681,6 +686,10 @@ pub struct Store {
     /// This install's key for the environment records' HMACs, once asked for
     /// ([`Store::env_key`]).
     env_key: std::sync::OnceLock<[u8; 32]>,
+    /// [`Store::replaced_at`].
+    replaced_at: Option<i64>,
+    /// The fix runs the file held at the open, until [`Store::take_fix_runs`].
+    fix_runs: Mutex<Vec<FixRunRow>>,
 }
 
 impl std::fmt::Debug for Store {
@@ -739,8 +748,15 @@ impl Store {
     /// prunes first as of `clock`'s wall time. Never fails: a file that can't be had gives a
     /// store in memory for the run (module docs), [`Store::is_memory_only`].
     pub fn open(path: &Path, clock: Arc<dyn Clock>) -> Store {
-        let (conn, why) = match open_file(path) {
-            Ok(conn) => (conn, None),
+        Store::open_after(path, clock, false)
+    }
+
+    /// [`Store::open`]; `used_before`: the suite ran on this PC before this start, so a file made
+    /// now replaces an earlier one (module docs, `replaced_at`).
+    pub fn open_after(path: &Path, clock: Arc<dyn Clock>, used_before: bool) -> Store {
+        let opened = open_file(path, ms(clock.utc_now()), used_before);
+        let (opened, why) = match opened {
+            Ok(opened) => (opened, None),
             Err(Unusable { why, damaged }) => {
                 let aside = if damaged {
                     set_aside(path, &*clock)
@@ -748,7 +764,11 @@ impl Store {
                     String::new()
                 };
                 (
-                    memory().expect("SQLite opens in memory"),
+                    Opened {
+                        conn: memory().expect("SQLite opens in memory"),
+                        replaced_at: None,
+                        fix_runs: Vec::new(),
+                    },
                     Some(format!(
                         "{STORE_FILE} can't be opened ({why}); this run's diagnostics are kept \
                          in memory{aside}"
@@ -756,6 +776,11 @@ impl Store {
                 )
             }
         };
+        let Opened {
+            conn,
+            replaced_at,
+            fix_runs,
+        } = opened;
         // `events` is AUTOINCREMENT: a new row's id is above every id the table ever gave, so
         // above this one, even once the writer's first prune (after this) has emptied the table.
         let highest: i64 = conn
@@ -809,6 +834,8 @@ impl Store {
             path: path.to_path_buf(),
             run_from,
             env_key: std::sync::OnceLock::new(),
+            replaced_at,
+            fix_runs: Mutex::new(fix_runs),
         }
     }
 
@@ -823,6 +850,13 @@ impl Store {
                 Some(conn) => env_key_of(conn),
                 None => new_env_key().0,
             })
+    }
+
+    /// When this file replaced an earlier one, damaged or gone (module docs), ms since the Unix
+    /// epoch; `None` when it is the first, or the store is in memory. Read at the open, so a
+    /// failed read is a file that can't be opened and never looks like a first file.
+    pub fn replaced_at(&self) -> Option<i64> {
+        self.replaced_at
     }
 
     /// Queues `batch` for the writer; never waits.
@@ -1129,29 +1163,9 @@ impl Store {
             .unwrap_or_default()
     }
 
-    /// Every fix run committed, oldest first.
-    pub(crate) fn fix_runs(&self) -> Vec<FixRunRow> {
-        let guard = self.shared.conn();
-        let Some(conn) = guard.as_ref() else {
-            return Vec::new();
-        };
-        conn.prepare_cached(
-            "SELECT id, finding, fix, at, result, undo FROM fix_runs ORDER BY at, id",
-        )
-        .and_then(|mut stmt| {
-            stmt.query_map([], |r| {
-                Ok(FixRunRow {
-                    id: r.get(0)?,
-                    finding: r.get(1)?,
-                    fix: r.get(2)?,
-                    at_ms: r.get(3)?,
-                    result: r.get(4)?,
-                    undo: r.get(5)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()
-        })
-        .unwrap_or_default()
+    /// The fix runs the file held at the open, oldest first; the second call gives none.
+    pub(crate) fn take_fix_runs(&self) -> Vec<FixRunRow> {
+        std::mem::take(&mut *self.fix_runs.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// The newest `n` occurrence rows committed of the finding whose key is `key`, oldest
@@ -1509,8 +1523,18 @@ fn set_aside(path: &Path, clock: &dyn Clock) -> String {
     }
 }
 
-/// The file at `path`, opened, migrated forward and checked; `Err` says why it can't be used.
-fn open_file(path: &Path) -> Result<Connection, Unusable> {
+/// What [`open_file`] gives: the file's connection, and what recovery must know for certain,
+/// read with the open's own checks.
+struct Opened {
+    conn: Connection,
+    replaced_at: Option<i64>,
+    fix_runs: Vec<FixRunRow>,
+}
+
+/// The file at `path`, opened at `now_ms`, migrated forward and checked; `Err` says why it can't
+/// be used. A file made now though the suite was `used_before` replaces an earlier one
+/// ([`Store::replaced_at`]).
+fn open_file(path: &Path, now_ms: i64, used_before: bool) -> Result<Opened, Unusable> {
     if let Some(parent) = path.parent() {
         fsops::ensure_dir(parent).map_err(|e| format!("its folder can't be made: {e}"))?;
     }
@@ -1547,7 +1571,7 @@ fn open_file(path: &Path) -> Result<Connection, Unusable> {
         if !fresh {
             copy_before_migration(&conn, path, version)?;
         }
-        migrate(&mut conn, version)?;
+        migrate(&mut conn, version, (fresh && used_before).then_some(now_ms))?;
         let vacuum: i64 = conn.pragma_query_value(None, "auto_vacuum", |r| r.get(0))?;
         if vacuum != 2 {
             // An older file takes the vacuum mode of a new one with a VACUUM.
@@ -1569,11 +1593,70 @@ fn open_file(path: &Path) -> Result<Connection, Unusable> {
     for table in LOADED {
         read_whole(&conn, table).map_err(|e| in_table(table, &e))?;
     }
-    Ok(conn)
+    let fix_runs = read_fix_runs(&conn).map_err(|e| Unusable {
+        // An error that isn't SQLite's is about a value (module docs, "A damaged file").
+        damaged: is_damaged(&e) || e.sqlite_error_code().is_none(),
+        ..in_table("fix_runs", &e)
+    })?;
+    let replaced_at = read_replaced_at(&conn, now_ms).map_err(|e| in_table("meta", &e))?;
+    Ok(Opened {
+        conn,
+        replaced_at,
+        fix_runs,
+    })
 }
 
-/// The tables a start reads whole: Diagnostics' own state, and `meta` with the install's key.
-const LOADED: [&str; 5] = ["findings", "finding_keys", "fix_runs", "heartbeats", "meta"];
+/// `replaced_at` as of `now_ms`, written again as `now_ms` where it can't be right (module docs).
+fn read_replaced_at(conn: &Connection, now_ms: i64) -> rusqlite::Result<Option<i64>> {
+    let kept: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'replaced_at'",
+            [],
+            |r| Ok(r.get_ref(0)?.as_str().ok().and_then(|at| at.parse().ok())),
+        )
+        .optional()?;
+    match kept {
+        None => return Ok(None),
+        Some(Some(at)) if at <= now_ms || !clock_settled(conn, now_ms)? => return Ok(Some(at)),
+        Some(_) => {}
+    }
+    conn.execute(
+        "UPDATE meta SET value = ?1 WHERE key = 'replaced_at'",
+        [now_ms.to_string()],
+    )?;
+    Ok(Some(now_ms))
+}
+
+/// Every fix run, oldest first; a value one can't have is an error.
+fn read_fix_runs(conn: &Connection) -> rusqlite::Result<Vec<FixRunRow>> {
+    let wrong = |column: usize, why: String| {
+        rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, why.into())
+    };
+    conn.prepare("SELECT id, finding, fix, at, result, undo FROM fix_runs ORDER BY at, id")?
+        .query_map([], |r| {
+            let run = FixRunRow {
+                id: r.get(0)?,
+                finding: r.get(1)?,
+                fix: r.get(2)?,
+                at_ms: r.get(3)?,
+                result: r.get(4)?,
+                undo: r.get(5)?,
+            };
+            if !matches!(run.result.as_str(), "done" | "failed" | "undone") {
+                return Err(wrong(4, "no result of a fix run".to_string()));
+            }
+            if let Some(undo) = &run.undo {
+                serde_json::from_str::<serde::de::IgnoredAny>(undo)
+                    .map_err(|e| wrong(5, e.to_string()))?;
+            }
+            Ok(run)
+        })?
+        .collect()
+}
+
+/// The tables a start reads whole, with [`read_fix_runs`]: Diagnostics' own state, and `meta`
+/// with the install's key.
+const LOADED: [&str; 4] = ["findings", "finding_keys", "heartbeats", "meta"];
 
 /// Reads every value of `table`.
 fn read_whole(conn: &Connection, table: &str) -> rusqlite::Result<()> {
@@ -1623,8 +1706,9 @@ fn copy_before_migration(conn: &Connection, path: &Path, version: i64) -> Result
 }
 
 /// Brings `conn` from `from` to [`USER_VERSION`], each step and its `user_version` in one
-/// transaction.
-fn migrate(conn: &mut Connection, from: i64) -> Result<(), Unusable> {
+/// transaction; a new file's first step keeps `replaces` in it too ([`Store::replaced_at`]), so
+/// a file with its tables always has it.
+fn migrate(conn: &mut Connection, from: i64, mut replaces: Option<i64>) -> Result<(), Unusable> {
     for version in from..USER_VERSION {
         let step = usize::try_from(version)
             .ok()
@@ -1632,6 +1716,13 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), Unusable> {
             .ok_or_else(|| format!("no migration from user_version {version}"))?;
         let tx = conn.transaction()?;
         tx.execute_batch(step)
+            .and_then(|()| match replaces.take() {
+                Some(at) => {
+                    let keep = "INSERT INTO meta (key, value) VALUES ('replaced_at', ?1)";
+                    tx.execute(keep, [at.to_string()]).map(drop)
+                }
+                None => Ok(()),
+            })
             .and_then(|()| tx.pragma_update(None, "user_version", version + 1))
             .and_then(|()| tx.commit())
             .map_err(|e| {
@@ -2371,6 +2462,28 @@ fn trim_to_cap(conn: &Connection, fixed: i64) -> rusqlite::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A core that dies as it makes a new store file leaves one without tables, which the next
+    /// start makes anew, or one that says when it replaced an earlier file: both come in one
+    /// commit, so a file with its version set always has the moment.
+    #[test] // spec: QA-105
+    fn a_new_files_tables_come_with_the_moment_it_replaced_another() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        assert!(migrate(&mut conn, 0, Some(1_234)).is_ok());
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, USER_VERSION);
+        let kept: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'replaced_at'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(kept.as_deref(), Some("1234"));
+    }
 
     /// QA-110: the install's key is kept once and never replaced: a store with none keeps a
     /// new one and gives it again; a kept key is given as kept; a value that isn't a key (not

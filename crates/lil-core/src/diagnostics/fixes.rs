@@ -942,6 +942,8 @@ impl Fixes {
 }
 
 /// A fix run's result.
+// A new word needs a higher `USER_VERSION` of the store, or an older build would set the file
+// aside as damaged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FixResult {
@@ -1779,6 +1781,10 @@ impl Diagnostics {
         run.result = FixResult::Undone;
         self.keep_run(&recorded.key, &run, None);
         self.change(|f, _, fx| f.withdraw(&recorded.key, &run.id, fx));
+        // Kept before it is answered: a core killed now would forget it, and recovery would make
+        // a put-back you undid again.
+        let store = self.store.clone();
+        let _ = tokio::task::spawn_blocking(move || store.flush()).await;
         Ok(run)
     }
 

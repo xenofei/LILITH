@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use lil_core::events::{EventBus, Op, PlaceComponent, Reporter};
 use lil_core::identity::TrustedDirs;
@@ -388,6 +388,136 @@ fn recovery_leaves_an_orphan_whose_put_back_by_the_button_you_undid() {
     let mut pipe = cli_pipe(&env, &ws);
     assert_eq!(files_of(&ws), before, "recovery doesn't make it again");
     orphan_finding(&mut pipe).expect("still listed");
+}
+
+/// The put-backs you undid are recorded in the diagnostics store only. When its file was
+/// damaged and replaced, or is gone, alone or with the whole local folder, recovery can't know
+/// them: it leaves an orphan that was there before the new file for the button, and puts back
+/// one made since.
+#[test] // spec: CORE-038, QA-105
+#[allow(clippy::disallowed_methods)] // the test damages the store's file
+fn recovery_repeats_no_undone_put_back_after_the_store_was_lost() {
+    for lost in ["damaged", "gone", "gone with its folder"] {
+        let env = TestEnv::new();
+        let ids = Arc::new(SeqIds::new());
+        let ws = served_workspace(&env, "store-lost");
+        let before = undone_at_recovery(&env, &ids, &ws);
+        let open = || {
+            let core = core_with(&env, &ids);
+            (cli_pipe(&env, &ws), core)
+        };
+        date_orphan(&ws, 1_000_000_000);
+        let db = store_file(&env);
+        match lost {
+            "damaged" => {
+                std::fs::write(&db, b"not a database, but text of some length").unwrap();
+                // This run is in memory, and sets the file aside.
+                drop(open());
+            }
+            "gone" => std::fs::remove_file(&db).unwrap(),
+            _ => std::fs::remove_dir_all(env.env.local_dir()).unwrap(),
+        }
+        for _ in 0..2 {
+            let (mut pipe, _core) = open();
+            assert!(db.is_file(), "a new store");
+            assert_eq!(files_of(&ws), before, "{lost}: not repeated");
+            orphan_finding(&mut pipe).expect("listed for the button");
+        }
+
+        // The same files, made since.
+        date_orphan(&ws, 4_000_000_000);
+        let _open = open();
+        assert!(!at(&ws, MOVED).exists(), "put back as before");
+        assert!(at(&ws, &format!("{RUN}/{}", FILES[0])).is_file());
+    }
+}
+
+/// The diagnostics store's file.
+fn store_file(env: &TestEnv) -> PathBuf {
+    env.env
+        .local_dir()
+        .join(lil_core::diagnostics::store::STORE_FILE)
+}
+
+/// When what the store keeps of the put-backs you undid can't be read, recovery doesn't guess: a
+/// moment that isn't one is taken as now, and fix runs with a value that can't be are a damaged
+/// file, which Diagnostics shows. Neither stops recovery for good: it still puts back an orphan
+/// made since.
+#[test] // spec: CORE-038, QA-105
+fn recovery_repeats_nothing_when_the_stores_record_is_unreadable() {
+    for (unreadable, damaged) in [
+        ("INSERT INTO meta VALUES ('replaced_at', 'soon')", false),
+        ("INSERT INTO meta VALUES ('replaced_at', X'00ff')", false),
+        ("UPDATE fix_runs SET at = 'soon'", true),
+        ("UPDATE fix_runs SET result = 'undoneX'", true),
+        ("UPDATE fix_runs SET undo = '{'", true),
+    ] {
+        let env = TestEnv::new();
+        let ids = Arc::new(SeqIds::new());
+        let ws = served_workspace(&env, "store-unsure");
+        let before = undone_at_recovery(&env, &ids, &ws);
+        let open = || {
+            let core = core_with(&env, &ids);
+            (cli_pipe(&env, &ws), core)
+        };
+        date_orphan(&ws, 1_000_000_000);
+        {
+            let conn = rusqlite::Connection::open(store_file(&env)).unwrap();
+            conn.execute("DELETE FROM fix_runs WHERE ?1", [!damaged])
+                .unwrap();
+            assert_eq!(conn.execute(unreadable, []).unwrap(), 1);
+        }
+        for start in 0..2 {
+            let (mut pipe, _core) = open();
+            assert_eq!(files_of(&ws), before, "{unreadable}: not repeated");
+            orphan_finding(&mut pipe).expect("listed for the button");
+            let shown = pipe.tool_ok("diagnostics.findings", json!({}), None);
+            let shown = shown["findings"].as_array().unwrap().iter();
+            let shown = shown
+                .filter(|f| f["code"] == "diagnostics.store_unavailable")
+                .count();
+            let expected = usize::from(damaged && start == 0);
+            assert_eq!(shown, expected, "{unreadable}: start {start}");
+        }
+        date_orphan(&ws, 4_000_000_000);
+        let _open = open();
+        assert!(!at(&ws, MOVED).exists(), "{unreadable}: put back as before");
+    }
+}
+
+/// Recovery's put-back of the moved run of `ws`, undone; its files then.
+fn undone_at_recovery(env: &TestEnv, ids: &Arc<SeqIds>, ws: &Path) -> BTreeMap<String, String> {
+    move_dir(ws, RUN, MOVED);
+    let before = files_of(ws);
+    let _core = core_with(env, ids);
+    let mut pipe = cli_pipe(env, ws);
+    let finding = orphan_finding(&mut pipe).expect("recovery put it back");
+    let detail = pipe.tool_ok("diagnostics.finding", json!({"id": finding["id"]}), None);
+    let run = json!({"fix_run": detail["fix_runs"][0]["id"]});
+    pipe.tool_ok("diagnostics.undo", run, Some("k-u"));
+    // It is in the file once the undo answered: a core killed now doesn't forget it.
+    let kept: String = rusqlite::Connection::open(store_file(env))
+        .unwrap()
+        .query_row("SELECT result FROM fix_runs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, "undone");
+    assert_eq!(files_of(ws), before);
+    before
+}
+
+/// Gives the moved run's files the times of a file made at `secs` by the clock.
+#[allow(clippy::disallowed_methods)] // the test dates the files
+fn date_orphan(ws: &Path, secs: u64) {
+    use std::os::windows::fs::FileTimesExt;
+    let at_time = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+    let times = std::fs::FileTimes::new()
+        .set_created(at_time)
+        .set_modified(at_time);
+    for file in FILES {
+        let path = at(ws, &format!("{MOVED}/{file}"));
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_times(times).unwrap();
+    }
 }
 
 /// With the diagnostics store in memory only, a put-back's record would be lost with the core,

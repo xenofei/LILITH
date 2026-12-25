@@ -501,9 +501,11 @@ pub struct WorkspaceHub {
 pub type PutBackHook = Arc<dyn Fn(&WorkspaceRef, Vec<PutBack>) + Send + Sync>;
 
 /// Gives the put-backs of the workspace you undid, or `None` when Diagnostics, which keeps
-/// their fix runs, can't record one now (`Store::with_undone_put_backs`). The server sets it
-/// (`WorkspaceHub::set_undone_put_backs_hook`).
-pub type UndonePutBacksHook = Arc<dyn Fn(&WorkspaceRef) -> Option<Vec<PutBack>> + Send + Sync>;
+/// their fix runs, can't record one now (`Store::with_undone_put_backs`); and since when it
+/// knows them, when earlier ones were lost (`Store::with_undone_known_since`). The server sets
+/// it (`WorkspaceHub::set_undone_put_backs_hook`).
+pub type UndonePutBacksHook =
+    Arc<dyn Fn(&WorkspaceRef) -> (Option<Vec<PutBack>>, Option<i64>) + Send + Sync>;
 
 /// Given, after a maintenance pass of a read-write workspace purged deleted assets
 /// ([`MaintenanceReport::purged_assets`](crate::store::MaintenanceReport)), the workspace's
@@ -779,6 +781,8 @@ impl WorkspaceHub {
             .map_err(|e| state_unavailable(ws, &e))?;
         // 4.
         let undone = lock(&self.undone_put_backs_hook).clone();
+        let (undone, known_since) =
+            undone.map_or_else(|| (Some(Vec::new()), None), |hook| hook(ws));
         let store = Arc::new(
             Store::new(
                 ws.path.clone(),
@@ -790,7 +794,8 @@ impl WorkspaceHub {
             )
             .with_access(access)
             .with_machine(&self.env.machine_id())
-            .with_undone_put_backs(undone.map_or_else(|| Some(Vec::new()), |hook| hook(ws)))
+            .with_undone_put_backs(undone)
+            .with_undone_known_since(known_since)
             .with_diagnostics(self.placed(ws)),
         );
         let mut conflicts = None;

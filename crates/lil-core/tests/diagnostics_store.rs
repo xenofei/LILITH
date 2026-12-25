@@ -1439,3 +1439,34 @@ fn a_findings_last_time_follows_a_clock_set_right() {
         "{listed:?}"
     );
 }
+
+/// A moment written while the clock stood ahead would make every orphan look older than it for
+/// good. Once the store knows that the clock is right (it holds a row of the days before), the
+/// moment is now; until then a clock that stands behind moves nothing.
+#[test] // spec: QA-105
+fn a_replaced_at_later_than_now_becomes_now_once_the_clock_is_known() {
+    const HOUR: u64 = 3600;
+    let env = TestEnv::new();
+    let path = store_path(&env);
+    let clock = FakeClock::new();
+    clock.advance(Duration::from_secs(400 * 24 * HOUR));
+    let ahead = ms(clock.utc_now());
+    drop(Store::open_after(&path, clock, true));
+    let clock = FakeClock::new();
+    let moment = || {
+        let store = Store::open_after(&path, clock.clone(), true);
+        store.write(vec![error(
+            ms(clock.utc_now()),
+            "a row of this start".into(),
+        )]);
+        store.replaced_at()
+    };
+    assert_eq!(moment(), Some(ahead));
+    clock.advance(Duration::from_secs(HOUR));
+    assert_eq!(moment(), Some(ahead), "the clock may stand behind");
+    clock.advance(Duration::from_secs(48 * HOUR));
+    let now = ms(clock.utc_now());
+    assert_eq!(moment(), Some(now));
+    clock.advance(Duration::from_secs(HOUR));
+    assert_eq!(moment(), Some(now), "kept");
+}
