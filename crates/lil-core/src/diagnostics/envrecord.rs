@@ -45,8 +45,13 @@
 //!   still belong to it, its row written again (through the writer) the first time each finding
 //!   joins it. "Ended without that finding" so covers a core start's whole session. The
 //!   occurrence row keeps the run's row id ([`super::store::OccurrenceRow::run`]).
+//! - **A part that doesn't answer** is null: the engine's part, Git's versions and telemetry's
+//!   first sample (the driver) each get [`PART_LIMIT`].
+//! - **The newest record** is the last one taken, without the model files of the job it was
+//!   taken for ([`Diagnostics::run_recorded`]): a core start, a job's run, or the end of an
+//!   inventory, which read ComfyUI's version and nodes again.
 //! - **An occurrence's record** is the record of its run when it is in a run open in its span
-//!   or an ancestor's, else the newest record taken. One reported in a run's span
+//!   or an ancestor's, else the newest record. One reported in a run's span
 //!   before the run's record is taken (early in a core start) is written without one and given
 //!   it once it is taken ([`super::store::Row::EnvFill`], always queued after the occurrence's
 //!   row). One whose run ended between its report and its row being queued keeps none, and
@@ -54,6 +59,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -69,6 +75,8 @@ use crate::telemetry::format_ts;
 
 /// A core start's run kind.
 pub const CORE_START: &str = "core_start";
+/// How long a record waits for one of its parts (module docs).
+const PART_LIMIT: Duration = Duration::from_secs(5);
 /// This build's commit, as `build.rs` read HEAD (empty with no git).
 pub const SUITE_COMMIT: &str = env!("LIL_SUITE_COMMIT");
 /// This build's commit time in Unix seconds, as `build.rs` read HEAD (empty with no git).
@@ -375,6 +383,13 @@ impl EnvRecord {
         }
     }
 
+    /// Whether `other` holds the same kinds of things: both list model files or neither does (a
+    /// job's record against a core start's), and so for the connected apps.
+    fn same_kinds(&self, other: &EnvRecord) -> bool {
+        self.models.is_empty() == other.models.is_empty()
+            && self.apps.is_empty() == other.apps.is_empty()
+    }
+
     /// Its JSON, as stored.
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()
@@ -427,6 +442,11 @@ impl EnvRecord {
         }
         out
     }
+}
+
+/// What `part` gives, or `None` when it takes longer than [`PART_LIMIT`].
+async fn within<T>(part: impl Future<Output = T>) -> Option<T> {
+    tokio::time::timeout(PART_LIMIT, part).await.ok()
 }
 
 /// How a field differs ([`FieldChange`]).
@@ -519,8 +539,8 @@ pub struct Against {
     pub ended: String,
 }
 
-/// A finding's "what changed" (QA-110; module docs): the fields that differ between the record
-/// of its first occurrence and the record of the newest earlier run of the same kind that ended
+/// A finding's "what changed" (QA-110; [`Diagnostics::what_changed`]): the fields that differ
+/// between the record of its first occurrence and the record of the newest earlier run of the same kind that ended
 /// without it (`against`); with no such run, `against` is null, `fields` empty and `reason`
 /// says why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -627,35 +647,41 @@ impl Diagnostics {
             Ok(key) => key,
             Err(_) => self.store.env_key(),
         };
-        inputs.apps = self.apps();
         inputs.windows_build = self
             .envs
             .windows_build
             .get_or_init(lil_platform::desktop::windows_build)
             .clone();
-        inputs.driver = self
-            .sources
-            .telemetry
-            .as_ref()
-            .and_then(|t| t.snapshot().gpu.map(|g| g.driver));
+        if let Some(telemetry) = &self.sources.telemetry {
+            // Early in a core start no sample is in yet.
+            let _ = within(telemetry.first_sample()).await;
+            inputs.driver = telemetry.snapshot().gpu.map(|g| g.driver);
+        }
         let engines = self
             .sources
             .engines
             .as_ref()
             .and_then(|slot| slot.get().cloned());
         if let Some(engines) = engines {
-            let part = environment::record_part(&engines, graph).await;
+            let part = match within(environment::record_part(&engines, graph)).await {
+                Some(part) => part,
+                // Its graph's models took too long: ComfyUI's own part, without them.
+                None => within(environment::record_part(&engines, None))
+                    .await
+                    .unwrap_or_default(),
+            };
             inputs.capture = part.capture;
             inputs.models = part.models;
         }
-        let (git, git_lfs) = self
-            .envs
-            .git
-            .get_or_init(|| self.git_versions())
-            .await
-            .clone();
-        inputs.git = git;
-        inputs.git_lfs = git_lfs;
+        // Past the limit they are read again for the next record.
+        if let Some((git, git_lfs)) =
+            within(self.envs.git.get_or_init(|| self.git_versions())).await
+        {
+            inputs.git.clone_from(git);
+            inputs.git_lfs.clone_from(git_lfs);
+        }
+        // Read last: an app that starts the core says hello while the rest is read.
+        inputs.apps = self.apps();
         inputs.suite_toml = self.env.read_suite_toml().ok();
         EnvRecord::of(&inputs)
     }
@@ -720,11 +746,16 @@ impl Diagnostics {
     /// Takes the environment record now for run `key` of `kind` ([`Diagnostics::environment`]
     /// with the graph it runs, [`Diagnostics::keep_record`]) and writes the run's row, ended
     /// when its end came first; the occurrences written in it before get the record; its hash.
-    /// With no such run open, the record is only kept.
+    /// With no such run open, the record is only kept. The newest record from then on is the
+    /// same without the models the run uses: they are its own, not the rest of the core's.
     pub async fn run_recorded(&self, kind: &str, key: &str, graph: Option<&Value>) -> String {
         self.run_recording(kind, key);
-        let record = self.environment(graph).await;
+        let mut record = self.environment(graph).await;
         let hash = self.keep_record(&record);
+        if !record.models.is_empty() {
+            record.models.clear();
+            self.keep_record(&record);
+        }
         let mut rows = Vec::new();
         {
             let mut open = lock(&self.envs.open);
@@ -848,10 +879,11 @@ impl Diagnostics {
     }
 
     /// The "what changed" of the finding of key `key` and id `id` ([`WhatChanged`]): the record
-    /// of its first occurrence's run (the occurrence's own when the run has none) against the
-    /// record of the newest earlier run of that run's kind that ended without it, so a core
-    /// start's record is compared with a core start's. Each field, value and name
-    /// is redacted as an occurrence's message is. It reads the store as committed: flush first.
+    /// of its first occurrence against the record of the newest earlier run of that occurrence's
+    /// run's kind that ended without it, so a core start's session is compared with a core
+    /// start's. When the occurrence's record doesn't hold the same kinds of things as the one it
+    /// is compared with ([`EnvRecord::same_kinds`]), its run's stands in, so no model file reads
+    /// as added because one of the two is a job's. Each field, value and name is redacted as an occurrence's message is. It reads the store as committed: flush first.
     pub(super) fn what_changed(&self, key: &str, id: &str) -> WhatChanged {
         let Some(runs) = self.store.changed_runs(key, id) else {
             return WhatChanged::none(NoComparison::FirstRunUnknown);
@@ -865,8 +897,15 @@ impl Diagnostics {
         let record = |hash: Option<&str>| {
             serde_json::from_str::<EnvRecord>(&self.store.env_record(hash?)?).ok()
         };
-        let now = record(first.env_hash.as_deref().or(runs.record.as_deref()));
-        let (Some(was), Some(now)) = (record(base.env_hash.as_deref()), now) else {
+        let Some(was) = record(base.env_hash.as_deref()) else {
+            return WhatChanged::none(NoComparison::RecordUnknown);
+        };
+        let own = record(runs.record.as_deref());
+        let now = match own {
+            Some(own) if own.same_kinds(&was) => Some(own),
+            own => record(first.env_hash.as_deref()).or(own),
+        };
+        let Some(now) = now else {
             return WhatChanged::none(NoComparison::RecordUnknown);
         };
         let mut fields = diff(&was, &now);
@@ -957,6 +996,15 @@ mod tests {
             hmac(b"Jefe", b"what do ya want for nothing?"),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
+    }
+
+    /// A part that never answers is given up after its limit, and read again for the next record.
+    #[tokio::test(start_paused = true)] // spec: QA-110
+    async fn a_part_that_does_not_answer_is_unknown() {
+        let git = tokio::sync::OnceCell::new();
+        let hung = within(git.get_or_init(std::future::pending::<u8>)).await;
+        assert_eq!(hung, None);
+        assert_eq!(within(git.get_or_init(async || 7)).await, Some(&7));
     }
 
     #[test] // spec: QA-110
