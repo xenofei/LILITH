@@ -829,11 +829,14 @@ impl Index {
     /// [`IndexError::Io`] naming why the first run failed.
     pub async fn ready_result(&self) -> Result<(), IndexError> {
         let mut ready = self.ready.subscribe();
-        let state = ready
-            .wait_for(|r| *r != Readiness::Pending)
-            .await
-            .map(|s| s.clone())
-            .unwrap_or_else(|_| Readiness::Failed("the index has stopped".to_string()));
+        let settled = async {
+            ready
+                .wait_for(|r| *r != Readiness::Pending)
+                .await
+                .map(|s| s.clone())
+                .unwrap_or_else(|_| Readiness::Failed("the index has stopped".to_string()))
+        };
+        let state = lil_platform::timing::waited("index ready", settled).await;
         match state {
             Readiness::Failed(why) => Err(IndexError::Io(format!(
                 "the workspace could not be indexed yet ({why})"

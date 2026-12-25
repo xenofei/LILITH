@@ -18,7 +18,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::env::Env;
+use tracing::level_filters::LevelFilter;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
+
+use crate::env::{Channel, Env};
+use crate::timing;
 
 /// A day's file stops at this size (ARCH-117).
 pub const LOG_CAP_BYTES: u64 = 64 * 1024 * 1024;
@@ -30,12 +36,14 @@ pub const LOG_FILES_KEPT: usize = 14;
 #[derive(Debug)]
 pub struct LogGuard;
 
-/// Logs `process` to [`Env::logs_dir`] with the 64 MiB cap, and installs the panic hook.
+/// Logs `process` to [`Env::logs_dir`] with the 64 MiB cap, and installs the panic hook. On a
+/// test channel the log also holds the [`timing`] lines.
 ///
 /// # Errors
 /// If the folder can't be made, or the process already has a global `tracing` subscriber.
 pub fn init(env: &Env, process: &str) -> io::Result<LogGuard> {
-    init_at(&env.logs_dir(), process, LOG_CAP_BYTES)
+    let writer = DailyWriter::new(&env.logs_dir(), process, LOG_CAP_BYTES, utc_today)?;
+    start(writer, process, matches!(env.channel(), Channel::Test(_)))
 }
 
 /// [`init`] in `dir` with a cap of `cap_bytes` (tests).
@@ -52,10 +60,27 @@ pub fn init_at(dir: &Path, process: &str, cap_bytes: u64) -> io::Result<LogGuard
 /// # Errors
 /// If the process already has a global `tracing` subscriber.
 pub fn init_with(writer: DailyWriter, process: &str) -> io::Result<LogGuard> {
+    start(writer, process, false)
+}
+
+/// Info and up, and with `timings` the [`timing`] lines too.
+fn start(writer: DailyWriter, process: &str, timings: bool) -> io::Result<LogGuard> {
+    let most = if timings {
+        LevelFilter::DEBUG
+    } else {
+        LevelFilter::INFO
+    };
     tracing_subscriber::fmt()
         .json()
         .with_ansi(false)
+        .with_max_level(most)
         .with_writer(writer)
+        .finish()
+        .with(
+            Targets::new()
+                .with_default(LevelFilter::INFO)
+                .with_target(timing::TARGET, most),
+        )
         .try_init()
         .map_err(|e| io::Error::other(format!("cannot start logging: {e}")))?;
     let previous = std::panic::take_hook();

@@ -66,7 +66,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use lil_platform::Env;
-use lil_platform::sqlite_files;
+use lil_platform::{sqlite_files, timing};
 use lil_protocol::codes;
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension as _, TransactionBehavior, params,
@@ -889,15 +889,22 @@ impl StateDb {
         F: FnOnce(&mut Connection) -> Result<T, StateError> + Send + 'static,
     {
         let (reply, answer) = oneshot::channel();
+        let asked = std::time::Instant::now();
         let job: Job = Box::new(move |conn| {
-            let _ = reply.send(f(conn));
+            let waited = asked.elapsed();
+            let _ = reply.send((waited, f(conn)));
         });
         // A clone, so the lock is not held across the wait for room; it is dropped as soon as
         // the job is in, so it never keeps a closed actor running.
         let jobs = lock(&self.jobs).clone().ok_or(StateError::ActorGone)?;
         jobs.send(job).await.map_err(|_| StateError::ActorGone)?;
         drop(jobs);
-        answer.await.map_err(|_| StateError::ActorGone)?
+        let (waited, done) = answer.await.map_err(|_| StateError::ActorGone)?;
+        let ms = timing::ms(waited);
+        if ms > 0 {
+            tracing::debug!(target: timing::TARGET, id = "state database", ms, "wait");
+        }
+        done
     }
 }
 

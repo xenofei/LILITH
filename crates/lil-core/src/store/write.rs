@@ -1358,7 +1358,7 @@ impl Store {
                 }
             }
         };
-        held.lock_owned().await
+        lil_platform::timing::waited("path lock", held.lock_owned()).await
     }
 
     /// One blocking file call, after the fail point `point` (whose error stands for the

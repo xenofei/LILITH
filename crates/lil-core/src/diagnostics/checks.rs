@@ -483,7 +483,7 @@ impl Diagnostics {
     /// Runs `check`, one at a time, inside an `internal` span (module docs). The span ends
     /// when the run does, also when it is dropped mid-run (a drain stops the loop).
     async fn run_one(&self, check: &Check) -> CheckRan {
-        let _one = self.checks.one.lock().await;
+        let _one = lil_platform::timing::waited("another check", self.checks.one.lock()).await;
         let span = SpanGuard {
             events: &self.events,
             span: self.events.open_span(SpanKind::Internal, Vec::new()),
