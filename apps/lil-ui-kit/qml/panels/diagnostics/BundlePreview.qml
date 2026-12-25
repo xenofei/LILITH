@@ -143,8 +143,7 @@ Rectangle {
         if (!file)
             return
         reading = true
-        root._readRequest = reader.open(String(preview.dir), String(file.name),
-                                         JSON.stringify(file.marks || []))
+        root._readRequest = reader.open(String(preview.dir), String(file.name))
     }
 
     function select(index) {
@@ -262,8 +261,15 @@ Rectangle {
                     root.slowFor = "form"
             },
             ok: r => {
+                const made = Words.isPreview(r.structured)
                 if (asked !== root._formAsked) {
-                    root.discardQuietly(String(r.structured.preview))
+                    if (made)
+                        root.discardQuietly(String(r.structured.preview))
+                    return
+                }
+                if (!made) {
+                    root.stopForm()
+                    root.problem("The " + wanted + " bundle wasn't made: " + Words.cutPreviewLine)
                     return
                 }
                 root._ended(fullForm)
@@ -449,6 +455,11 @@ Rectangle {
             objectName: "findingLine"
             visible: root.findingTitle !== ""
             text: Words.findingBundleLine(root.findingTitle)
+        }
+        LineText {
+            objectName: "crashMessageLine"
+            visible: root.form !== "full" && (root.totals.crash_message || 0) > 0
+            text: Words.crashMessageLine
         }
         LineText {
             tone: "muted"

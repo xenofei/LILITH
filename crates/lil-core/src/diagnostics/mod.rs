@@ -118,13 +118,16 @@ pub mod store;
 pub mod tools;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use lil_platform::{Clock, Env};
 use lil_protocol::app::AppSessionRun;
-use lil_protocol::{CallerKind, CodeSpec, ErrorBody, EventParams, Outcome, ToolOutput, codes};
+use lil_protocol::{
+    CallerKind, CodeSpec, ErrorBody, EventParams, LIST_ROWS_BYTES, Outcome, ToolOutput, codes,
+};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -191,6 +194,10 @@ pub const MAX_DATA_BYTES: usize = 8 * 1024;
 pub struct EventHistory {
     /// At most `limit` events, oldest first.
     pub events: Vec<LoggedEvent>,
+    /// The page stopped before `limit` so as to fit one line ([`LIST_ROWS_BYTES`]): older
+    /// events may follow, read with `before` its oldest one's id.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
     /// For a first page (no `before`): each topic's seq when the history was read, for every
     /// live topic asked for and every topic of this run's events in the page (one the bus has
     /// forgotten since included). Every event of the topic at or below it is in the history,
@@ -206,6 +213,10 @@ pub struct LoggedEvent {
     pub id: i64,
     /// When it was published (RFC 3339 UTC).
     pub at: String,
+    /// The event alone would fill an answer's line ([`LIST_ROWS_BYTES`]), so its data is left
+    /// out (`data` is null): the bytes of the event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_left_out: Option<usize>,
     /// Its `lil/event` params as it was published: topic, seq, kind, data, `v` and `span`.
     #[serde(flatten)]
     pub event: EventParams,
@@ -519,23 +530,43 @@ impl Diagnostics {
         let run_from = self.store.run_from();
         // This run's topics in the page: their seqs are said even once the bus forgot them.
         let mut paged: BTreeSet<String> = BTreeSet::new();
+        // What the page's events take, and whether that ended it.
+        let (mut bytes, mut more) = (0, false);
         // Kept, and parsed, as the rows are read, so a row past the cut or that doesn't parse
         // doesn't make the page short.
         let events = self.store.events(before, topics, limit, |row| {
             let this_run = row.id >= run_from;
             if this_run && seqs.as_ref().is_some_and(|s| row.seq > s.of(&row.topic)) {
-                return None;
+                return ControlFlow::Continue(None);
             }
-            let mut message: Value = serde_json::from_str(&row.line).ok()?;
-            let event = serde_json::from_value(message.get_mut("params")?.take()).ok()?;
+            let event = serde_json::from_str(&row.line)
+                .ok()
+                .and_then(|mut message: Value| Some(message.get_mut("params")?.take()))
+                .and_then(|params| serde_json::from_value(params).ok());
+            let Some(mut event): Option<EventParams> = event else {
+                return ControlFlow::Continue(None);
+            };
+            // The stored line's envelope is about as long as the page's `id` and `at`.
+            let mut size = row.line.len();
+            let data_left_out = (size > LIST_ROWS_BYTES).then_some(size);
+            if data_left_out.is_some() {
+                event.data = Value::Null;
+                size = serde_json::to_string(&event).map_or(0, |left| left.len());
+            }
+            bytes += size;
+            if bytes > LIST_ROWS_BYTES {
+                more = true;
+                return ControlFlow::Break(());
+            }
             if this_run {
                 paged.insert(row.topic);
             }
-            Some(LoggedEvent {
+            ControlFlow::Continue(Some(LoggedEvent {
                 id: row.id,
                 at: format_ts(row.at_ms),
+                data_left_out,
                 event,
-            })
+            }))
         });
         let seqs = seqs.map(|s| {
             s.live()
@@ -545,7 +576,7 @@ impl Diagnostics {
                 .map(|topic| (topic.clone(), s.of(topic)))
                 .collect()
         });
-        EventHistory { events, seqs }
+        EventHistory { events, more, seqs }
     }
 
     /// One occurrence of `code` at `place` (module docs), with `message` and `data` (`null`

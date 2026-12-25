@@ -279,6 +279,37 @@ TestCase {
         compare(shown(log), ["jobs#5", "jobs#1", "jobs#2"])
     }
 
+    // A page that large events ended early says `more`: what is older can still be read.
+    function test_a_page_cut_short_has_older_rows() { // spec: APP-134, QA-106, ARCH-025
+        const core = createTemporaryObject(fakeComponent, tc)
+        const log = createTemporaryObject(logComponent, tc, {core: core})
+        started(core)
+        core.respond(historyCalls(core)[0].id, {status: "ok", structured: {
+            events: [row(9, "jobs", 9, {kind: "job"})], more: true, seqs: {jobs: 9}}})
+        verify(log.hasOlder)
+        log.fetchOlder()
+        core.respond(historyCalls(core)[1].id, {status: "ok", structured: {
+            events: [row(8, "jobs", 8, {kind: "job"})], more: true}})
+        verify(log.hasOlder)
+        log.fetchOlder()
+        core.respond(historyCalls(core)[2].id, {status: "ok", structured: {events: [row(7, "jobs", 7, {kind: "job"})]}})
+        compare(log.rowCount(), 3)
+        verify(!log.hasOlder)
+    }
+
+    // An event too large for an answer has its row, which says that its data was left out.
+    function test_an_event_too_large_to_show_says_so() { // spec: ARCH-025, QA-106
+        const core = createTemporaryObject(fakeComponent, tc)
+        const log = createTemporaryObject(logComponent, tc, {core: core})
+        started(core)
+        core.respond(historyCalls(core)[0].id, {status: "ok", structured: {
+            events: [Object.assign(row(9, "jobs", 9, null), {data_left_out: 4194000})], seqs: {jobs: 9}}})
+        compare(log.rowCount(), 1)
+        compare(log.get(0).topic, "jobs")
+        verify(log.get(0).text.indexOf("4.0 MiB") >= 0, log.get(0).text)
+        verify(log.get(0).text.indexOf("null") < 0, log.get(0).text)
+    }
+
     // Older rows: a full first page has more before it; fetchOlder reads the page before the oldest
     // row held, by its id, and puts it first; a page that isn't full is the last.
     function test_older_rows_load_on_request() { // spec: APP-134, QA-106

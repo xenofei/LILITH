@@ -34,6 +34,16 @@ LCard {
         return list.indexAt(10, list.contentY + list.height - 2) >= list.count - 2
     }
 
+    // A page cut short by large events can leave the view unfilled, so nothing scrolls to its top:
+    // the older rows are read until it is full.
+    function fillView() {
+        if (!list.visible || !root.model.hasOlder)
+            return
+        list.forceLayout()
+        if (list.contentHeight < list.height)
+            root.model.fetchOlder()
+    }
+
     title: "Event log"
 
     // Not `count`: at the cap a row goes as one comes, and the count stays.
@@ -41,9 +51,11 @@ LCard {
         target: root.model
         function onRowsInserted() {
             Qt.callLater(root.followNewest)
+            Qt.callLater(root.fillView)
         }
         function onModelReset() {
             Qt.callLater(root.followNewest)
+            Qt.callLater(root.fillView)
         }
     }
 
@@ -103,8 +115,10 @@ LCard {
                 }
 
                 onVisibleChanged: {
-                    if (visible)
+                    if (visible) {
                         Qt.callLater(root.followNewest)
+                        Qt.callLater(root.fillView)
+                    }
                 }
                 onMovementEnded: root.following = root.lastRowIsShown()
                 // Older rows from the history at the top.

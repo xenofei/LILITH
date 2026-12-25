@@ -3,8 +3,9 @@
 //! - [`file_lines`]: a preview file's text as the panel shows it, every line of it, whole. A
 //!   character a reader couldn't see (a control but the tab, a bidirectional or zero-width
 //!   character) is shown as `⟨U+XXXX⟩`, so nothing in the file is hidden; each span the core
-//!   marked as replaced (UTF-8 bytes of the file) is given in UTF-16 units of its line as shown,
-//!   as QML counts; and a line the full form's copy holds otherwise is flagged.
+//!   marked as replaced in the preview's `index.json` (UTF-8 bytes of the file) is given in
+//!   UTF-16 units of its line as shown, as QML counts; and a line the full form's copy holds
+//!   otherwise is flagged.
 //! - [`search`]: the search box's match, a literal one ignoring case, over every file of the
 //!   form the preview is made for: the shareable form's `files` folder, or for the full form each
 //!   file's hidden full copy where there is one, and `job_full.json`.
@@ -23,8 +24,24 @@ pub const MAX_HITS: usize = 1000;
 const FULL_DIR: &str = "full";
 /// The full form's own file.
 const JOB_FULL: &str = "job_full.json";
+/// The preview's list of its files with each one's marks, beside its `files` folder.
+const INDEX: &str = "index.json";
 
-/// A replaced span as the core answers it: `start` and `len` in UTF-8 bytes of the file.
+/// What is read of [`INDEX`].
+#[derive(Deserialize)]
+struct Index {
+    files: Vec<IndexFile>,
+}
+
+#[derive(Deserialize)]
+struct IndexFile {
+    name: String,
+    /// Left out when the file has none.
+    #[serde(default)]
+    marks: Vec<Mark>,
+}
+
+/// A replaced span as the core writes it: `start` and `len` in UTF-8 bytes of the file.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Mark {
     pub kind: String,
@@ -189,12 +206,25 @@ pub fn shown_lines(text: &str, full: Option<&str>, marks: &[Mark]) -> Vec<Line> 
     shown_lines
 }
 
+/// The marks of file `name` of the preview whose `files` folder is `dir`, from its [`INDEX`].
+fn marks_of(dir: &Path, name: &str) -> std::io::Result<Vec<Mark>> {
+    let index = std::fs::read(dir.with_file_name(INDEX))?;
+    let index: Index = serde_json::from_slice(&index)?;
+    index
+        .files
+        .into_iter()
+        .find(|f| f.name == name)
+        .map(|f| f.marks)
+        .ok_or_else(|| std::io::Error::other("the preview's index doesn't list it"))
+}
+
 /// File `name` of the preview whose `files` folder is `dir`, as the panel shows it
-/// ([`shown_lines`]), with its `marks` and the lines its full copy holds otherwise.
+/// ([`shown_lines`]), with its marks and the lines its full copy holds otherwise.
 ///
 /// # Errors
-/// When `name` isn't a preview file's name or the file can't be read.
-pub fn file_lines(dir: &Path, name: &str, marks: &[Mark]) -> std::io::Result<Vec<Line>> {
+/// When `name` isn't a preview file's name, or the file or its marks can't be read: a file is
+/// never shown as if nothing was removed from it.
+pub fn file_lines(dir: &Path, name: &str) -> std::io::Result<Vec<Line>> {
     let path = under(dir, name).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -202,10 +232,11 @@ pub fn file_lines(dir: &Path, name: &str, marks: &[Mark]) -> std::io::Result<Vec
         )
     })?;
     let text = String::from_utf8_lossy(&std::fs::read(path)?).into_owned();
+    let marks = marks_of(dir, name)?;
     let full = full_copy(dir, name)
         .and_then(|p| std::fs::read(p).ok())
         .map(|b| String::from_utf8_lossy(&b).into_owned());
-    Ok(shown_lines(&text, full.as_deref(), marks))
+    Ok(shown_lines(&text, full.as_deref(), &marks))
 }
 
 /// Every line of the preview's files that holds `needle`, ignoring case (a literal match, no
@@ -316,6 +347,28 @@ mod tests {
         // A long line is shown whole.
         let long = "a".repeat(100_000);
         assert_eq!(shown_lines(&long, None, &[])[0].text.len(), 100_000);
+    }
+
+    /// QA-121: a file opens with the marks the preview's index holds for it; without an index
+    /// that reads and lists it, it is an error and never a file with nothing removed.
+    #[test] // spec: QA-121
+    fn a_file_opens_with_its_marks_or_not_at_all() {
+        let (_root, dir) = preview(&[("a.json", "é <path>\n"), ("b.json", "none\n")], &[]);
+        let index = dir.with_file_name(INDEX);
+        assert!(file_lines(&dir, "a.json").is_err(), "no index");
+        std::fs::write(
+            &index,
+            r#"{"created":1,"files":[{"name":"a.json","redactions":1,
+                "marks":[{"kind":"path","start":3,"len":6}]},{"name":"b.json","redactions":0}]}"#,
+        )
+        .unwrap();
+        let marks = file_lines(&dir, "a.json").unwrap().remove(0).marks;
+        assert_eq!((marks[0].start, marks[0].len), (2, 6));
+        assert!(file_lines(&dir, "b.json").unwrap()[0].marks.is_empty());
+        std::fs::write(&index, r#"{"created":1,"files":[]}"#).unwrap();
+        assert!(file_lines(&dir, "a.json").is_err(), "not listed");
+        std::fs::write(&index, "{").unwrap();
+        assert!(file_lines(&dir, "a.json").is_err(), "a cut index");
     }
 
     /// QA-121: the search finds the text in every file of the form, ignoring case: a shown
@@ -466,8 +519,8 @@ mod tests {
                         .is_empty()
                 );
             }
-            let _ = file_lines(&dir, "errors.json", &[]);
-            let _ = file_lines(&dir, TYPED, &[]);
+            let _ = file_lines(&dir, "errors.json");
+            let _ = file_lines(&dir, TYPED);
         });
         let worker = {
             let dir = dir.clone();

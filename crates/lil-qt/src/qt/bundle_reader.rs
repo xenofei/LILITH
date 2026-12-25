@@ -3,8 +3,8 @@
 //! never the GUI thread (QA-026), and answers by a signal on the GUI thread with the number the
 //! call returned, so the panel keeps only the newest answer.
 //!
-//! - `open(dir, name, marks)`: file `name` of the preview whose `files` folder is `dir`, with
-//!   `marks` (the core's answer's, as JSON); `opened(request, lines, failed)`, `lines` a JSON
+//! - `open(dir, name)`: file `name` of the preview whose `files` folder is `dir`, with its marks
+//!   from the preview's `index.json`; `opened(request, lines, failed)`, `lines` a JSON
 //!   array of `{text, marks: [{start, len, kind}], differs}` (UTF-16 units), `failed` why it
 //!   couldn't be read, or "".
 //! - `search(dir, names, full, text)`: every line of the preview's files `names` (JSON array) of
@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 
-use crate::bundle_preview::{self, Mark};
+use crate::bundle_preview;
 
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -37,12 +37,7 @@ pub mod qobject {
 
         /// Reads a preview file off the GUI thread (module docs); the request's number.
         #[qinvokable]
-        fn open(
-            self: Pin<&mut BundleReader>,
-            dir: &QString,
-            name: &QString,
-            marks: &QString,
-        ) -> i32;
+        fn open(self: Pin<&mut BundleReader>, dir: &QString, name: &QString) -> i32;
 
         /// Searches the preview's files off the GUI thread (module docs); the request's number.
         #[qinvokable]
@@ -77,13 +72,12 @@ impl qobject::BundleReader {
         this.last
     }
 
-    fn open(mut self: Pin<&mut Self>, dir: &QString, name: &QString, marks: &QString) -> i32 {
+    fn open(mut self: Pin<&mut Self>, dir: &QString, name: &QString) -> i32 {
         let request = self.as_mut().next();
         let (dir, name) = (PathBuf::from(dir.to_string()), name.to_string());
-        let marks: Vec<Mark> = serde_json::from_str(&marks.to_string()).unwrap_or_default();
         let thread = self.qt_thread();
         let read = move || {
-            let (lines, failed) = match bundle_preview::file_lines(&dir, &name, &marks) {
+            let (lines, failed) = match bundle_preview::file_lines(&dir, &name) {
                 Ok(lines) => (
                     serde_json::to_string(&lines).unwrap_or_default(),
                     String::new(),

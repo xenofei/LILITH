@@ -52,8 +52,10 @@
 //! of a finding at such a place are swapped for their labels wherever their exact text stands,
 //! with a backstop that numbers the model names the bundle doesn't know ([`Numbering`]), and
 //! each project's, asset's and collection's name becomes `project <n>`, `asset <n>` or
-//! `collection <n>` by the key it stands under ([`NameFields`]); the
-//! full form keeps them all. Removing
+//! `collection <n>` by the key it stands under ([`NameFields`]); and what a crash said, which
+//! can quote a prompt or a title, becomes [`CRASH_LEFT_OUT`] ([`without_crash_messages`]); the
+//! full form keeps them all. Where a crash happened stays in both forms when it is in the
+//! suite's own source or a library's ([`shared_location`]). Removing
 //! names is best effort: LILITH removes the names and paths it can
 //! recognise; a name in free text that is no place's and no model file's can slip through, and
 //! so can the bare 8.3 short name (`SAMPLE~1.PNG`) of a file whose full name it does recognise,
@@ -62,7 +64,9 @@
 //! **The preview** ([`Diagnostics::bundle_preview`]) builds the bundle into
 //! `<diagnostics folder>\previews\<bp_…>\files\` (with an `index.json` beside it) and
 //! answers each file's name, size and redactions: the shareable form's files, and
-//! `job_full.json` too in a preview made for the full form. A file
+//! `job_full.json` too in a preview made for the full form. Where each replacement is (its
+//! marks) is in `index.json` only: 32 MiB of logs can hold more marks than one line takes, so
+//! the app reads them from there. A file
 //! the full form holds otherwise (its names not numbered), and `job_full.json` in a preview
 //! made for the shareable form, is kept beside them in the preview's hidden `full\` folder,
 //! neither listed nor shown. Nothing is written outside the diagnostics folder until
@@ -117,6 +121,7 @@ use super::{
     known, lock,
 };
 use crate::engines::comfyui::environment;
+use crate::events::panics::shared_location;
 use crate::events::{CORE_PROCESS, DiagnosticsSink, Op, PlaceComponent};
 use crate::jobs::{JobId, JobSummary};
 use crate::redact::{Compiled, Edit, Removed, kind, move_marks, redactor_for};
@@ -260,21 +265,17 @@ pub struct PreviewFile {
     /// How many values were replaced, by kind (`crate::redact::kind`); empty for none. They add
     /// up to the file's redactions.
     pub redactions: BTreeMap<String, u32>,
-    /// The replaced spans still in the file's text (what stands in for each), in order: `start`
-    /// and `len` in bytes of its UTF-8 text. A replacement whose text a cut took, or that was
-    /// in a log file's name, is counted and not marked.
-    pub marks: Vec<Mark>,
     /// Only the full form holds it (`job_full.json`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub full_only: bool,
 }
 
 /// A replaced span of a preview's file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct Mark {
-    pub kind: String,
-    pub start: u64,
-    pub len: u64,
+#[derive(Serialize, Deserialize)]
+struct Mark {
+    kind: String,
+    start: u64,
+    len: u64,
 }
 
 /// One file of a bundle, redacted.
@@ -344,7 +345,9 @@ struct IndexFile {
     /// Its redactions by kind, as [`PreviewFile::redactions`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     kinds: BTreeMap<String, u32>,
-    /// The replaced spans in its text, as [`PreviewFile::marks`].
+    /// The replaced spans still in its text (what stands in for each), in order: `start` and
+    /// `len` in bytes of its UTF-8 text. A replacement whose text a cut took, or that was in a
+    /// log file's name, is counted and not marked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     marks: Vec<Mark>,
     #[serde(default)]
@@ -467,7 +470,6 @@ impl Diagnostics {
                     name: e.name.clone(),
                     bytes: e.text.len() as u64,
                     redactions: by_kind(&e.marks),
-                    marks: shown_marks(&e.marks),
                     full_only: e.full_only,
                 })
                 .collect();
@@ -1126,7 +1128,7 @@ struct Gathered {
 }
 
 /// [`assemble`]'s entries, each file left out reported.
-fn gather(diagnostics: &Diagnostics, parts: Parts) -> std::io::Result<Gathered> {
+fn gather(diagnostics: &Diagnostics, mut parts: Parts) -> std::io::Result<Gathered> {
     let env = &diagnostics.env;
     let sink = diagnostics.events.diagnostics_sink();
     let mut left_out = 0u32;
@@ -1171,6 +1173,7 @@ fn gather(diagnostics: &Diagnostics, parts: Parts) -> std::io::Result<Gathered> 
         }
     }
     let sentinels = Sentinels::free(&texts)?;
+    let locations = crash_locations(&mut parts.entries);
     // The shareable form's entries: each custom node, each model file not from a hub and each
     // file place numbered.
     let mut shared = parts.entries.clone();
@@ -1179,6 +1182,8 @@ fn gather(diagnostics: &Diagnostics, parts: Parts) -> std::io::Result<Gathered> 
     let (hub, mut seen) = registry_models(env);
     seen.extend(parts.models.iter().cloned());
     numbering.number_models(&mut shared, &hub, &seen, sentinels);
+    // The strings the path rule leaves whole.
+    let keep = &numbering.places | &locations;
     let mut names = NameFields::default();
     let none = HashSet::new();
     let mut entries: Vec<Entry> = Vec::new();
@@ -1197,8 +1202,9 @@ fn gather(diagnostics: &Diagnostics, parts: Parts) -> std::io::Result<Gathered> 
             });
             continue;
         }
-        let full = rendered(name, value, &redactor, Some(&numbering.places), sentinels)?;
-        let shareable = rendered(name, shared, &redactor, Some(&numbering.places), sentinels)?;
+        let full = rendered(name, value, &redactor, Some(&keep), sentinels)?;
+        let shareable = rendered(name, shared, &redactor, Some(&keep), sentinels)?;
+        let shareable = without_crash_messages(&shareable.text, shareable.marks, false);
         let shareable = names.entry(&shareable.text, shareable.marks);
         let (text, marks) = numbering.marked(&shareable.text, shareable.marks);
         push_forms(&mut entries, name, Marked { text, marks }, full);
@@ -1288,7 +1294,8 @@ fn gather(diagnostics: &Diagnostics, parts: Parts) -> std::io::Result<Gathered> 
             let date = log_name(&file).map_or("unknown", |(_, date)| date);
             format!("logs/redacted-{renamed}.{date}.log")
         };
-        let shared = names.lines(&full.text, full.marks.clone());
+        let shared = without_crash_messages(&full.text, full.marks.clone(), true);
+        let shared = names.lines(&shared.text, shared.marks);
         let (shared, marks) = numbering.marked(&shared.text, shared.marks);
         push_forms(
             &mut entries,
@@ -1491,7 +1498,7 @@ fn write_preview(
                 })
                 .collect(),
         };
-        let index = serde_json::to_vec_pretty(&index).map_err(std::io::Error::other)?;
+        let index = serde_json::to_vec(&index).map_err(std::io::Error::other)?;
         fsops::write_new_file(&dir.join(PREVIEW_INDEX), ".index.tmp", &index, &none)
     })();
     if let Err(e) = written {
@@ -2693,8 +2700,128 @@ fn each_model(entry: &str, value: &mut Value, f: &mut dyn FnMut(&mut String, &[S
     }
 }
 
+/// What the shareable form shows in place of what a crash said.
+const CRASH_LEFT_OUT: &str = "<crash message left out>";
+
+/// Where the crashes of a `core.bug` finding in `finding.json` happened, each made the location
+/// a bundle keeps ([`shared_location`]) in the entry; any other goes through the path rule.
+fn crash_locations(entries: &mut [(&'static str, Value, bool)]) -> HashSet<String> {
+    let mut kept = HashSet::new();
+    for (_, value, _) in entries
+        .iter_mut()
+        .filter(|(name, ..)| *name == "finding.json")
+    {
+        if value["finding"]["code"] != codes::CORE_BUG.code {
+            continue;
+        }
+        for occurrence in value["occurrences"].as_array_mut().into_iter().flatten() {
+            if let Some(Value::String(at)) = occurrence.pointer_mut("/data/location")
+                && let Some(shared) = shared_location(at)
+            {
+                at.clone_from(&shared);
+                kept.insert(shared);
+            }
+        }
+    }
+    kept
+}
+
+/// The log line `line`, when a panic hook wrote it, with its location as a bundle keeps it,
+/// and that location; `None` for any other line and any other location.
+fn crash_line(line: &str) -> Option<(String, String)> {
+    if !line.contains(r#""location":"#) {
+        return None;
+    }
+    let read: Value = serde_json::from_str(line).ok()?;
+    let fields = &read["fields"];
+    if fields["message"] != "panic" {
+        return None;
+    }
+    let written = fields["location"].as_str()?;
+    let shared = shared_location(written)?;
+    let key = |at: &str| format!(r#""location":{}"#, Value::from(at));
+    Some((line.replacen(&key(written), &key(&shared), 1), shared))
+}
+
+/// Where the message of a crash starts in the log line `line`, when the line isn't whole JSON
+/// (a write that was cut) and holds one.
+fn cut_crash_message(line: &str) -> Option<usize> {
+    const BEFORE: [&str; 2] = [r#""panic":""#, "panicked with message "];
+    let starts = BEFORE.map(|words| line.find(words).map(|i| i + words.len()));
+    let start = starts.into_iter().flatten().min()?;
+    let whole = serde_json::from_str::<serde::de::IgnoredAny>(line).is_ok();
+    (!whole).then_some(start)
+}
+
+/// `text` (JSON, or a log's lines), its replacements `marks`, without what a crash said, which
+/// is free text and can quote a prompt or a title: the whole value of a `panic` key (a finding's
+/// data, a log line's field), and in any string what a task's end quotes of its panic
+/// (`panicked with message "…"`, Tokio's words): there the rest of the string goes, as the path
+/// rule may have taken the closing quote. Each is [`CRASH_LEFT_OUT`], marked; a replacement
+/// inside it goes with it. In a `log`, a line that isn't whole JSON (a write that was cut)
+/// loses everything from where the message starts: its quotes don't say where that ends.
+fn without_crash_messages(text: &str, mut marks: Vec<Removed>, log: bool) -> Marked {
+    /// Tokio's words before the message, as a JSON string holds them.
+    const QUOTED: &str = r#"panicked with message \""#;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        if let Some(start) = log.then(|| cut_crash_message(body)).flatten() {
+            spans.push((at + start, at + body.len()));
+            at += line.len();
+            continue;
+        }
+        let (mut from, mut is_panic) = (0, None);
+        while let Some(open) = line[from..].find('"').map(|i| from + i) {
+            let Some(end) = string_end(line, open) else {
+                break;
+            };
+            from = end;
+            let (start, close) = (open + 1, end - 1);
+            let after = line[end..].trim_start();
+            if let Some(rest) = after.strip_prefix(':') {
+                is_panic =
+                    (&line[start..close] == "panic").then(|| line.len() - rest.trim_start().len());
+            } else if is_panic.take() == Some(open) {
+                spans.push((at + start, at + close));
+            } else if let Some(i) = line[start..close].find(QUOTED) {
+                spans.push((at + start + i + QUOTED.len() - 2, at + close));
+            }
+        }
+        at += line.len();
+    }
+    // Both are in the text's order.
+    let mut next = spans.iter().peekable();
+    marks.retain(|m| {
+        while next.next_if(|(_, end)| *end <= m.start).is_some() {}
+        next.peek().is_none_or(|(start, _)| m.start < *start)
+    });
+    let mut out = String::with_capacity(text.len());
+    let mut edits: Vec<Edit> = Vec::new();
+    let mut placed: Vec<Removed> = Vec::new();
+    let mut copied = 0;
+    for (start, end) in spans {
+        out.push_str(&text[copied..start]);
+        placed.push(Removed {
+            kind: kind::CRASH_MESSAGE,
+            start: out.len(),
+            len: CRASH_LEFT_OUT.len(),
+        });
+        out.push_str(CRASH_LEFT_OUT);
+        edits.push((start, end, CRASH_LEFT_OUT.len()));
+        copied = end;
+    }
+    out.push_str(&text[copied..]);
+    move_marks(&mut marks, &edits);
+    marks.append(&mut placed);
+    marks.sort_by_key(|m| (m.start, m.len));
+    Marked { text: out, marks }
+}
+
 /// `text` redacted line by line, and then each line's paths left out ([`without_paths`]; a
-/// JSON line's strings each on its own), each value replaced marked.
+/// JSON line's strings each on its own, but for where a crash happened, [`crash_line`]), each
+/// value replaced marked.
 fn redact_lines(redactor: &Compiled, text: &str) -> Marked {
     let mut out = Marked {
         text: String::with_capacity(text.len()),
@@ -2705,15 +2832,31 @@ fn redact_lines(redactor: &Compiled, text: &str) -> Marked {
             Some(body) => (body, "\n"),
             None => (line, ""),
         };
+        let crash = crash_line(body);
+        let body = crash.as_ref().map_or(body, |(line, _)| line);
+        let keep = crash.iter().map(|(_, at)| at.clone()).collect();
         let (redacted, marks) = redactor.marked(body, Vec::new());
         let json = serde_json::from_str::<serde::de::IgnoredAny>(&redacted).is_ok();
-        let cut = without_paths(&redacted, json, &HashSet::new(), marks);
-        let at = out.text.len();
-        out.marks.extend(cut.marks.into_iter().map(|m| Removed {
-            start: at + m.start,
+        // A cut crash message goes through the path rule apart from what is before it, or a path
+        // in it could take the words that tell where it starts ([`without_crash_messages`]).
+        let split = cut_crash_message(&redacted).unwrap_or(0);
+        let (before, after): (Vec<_>, Vec<_>) = marks.into_iter().partition(|m| m.start < split);
+        let after = after.into_iter().map(|m| Removed {
+            start: m.start - split,
             ..m
-        }));
-        out.text.push_str(&cut.text);
+        });
+        for (part, marks) in [
+            (&redacted[..split], before),
+            (&redacted[split..], after.collect()),
+        ] {
+            let cut = without_paths(part, json, &keep, marks);
+            let at = out.text.len();
+            out.marks.extend(cut.marks.into_iter().map(|m| Removed {
+                start: at + m.start,
+                ..m
+            }));
+            out.text.push_str(&cut.text);
+        }
         out.text.push_str(end);
     }
     out

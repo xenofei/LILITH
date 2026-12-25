@@ -312,6 +312,7 @@ function waitingLine(rest) {
 // redaction preview"): one and many. A kind this build doesn't know is shown by its own name.
 const removedKinds = {
     path: ["path", "paths"],
+    crash_message: ["crash message", "crash messages"],
     profile: ["user folder", "user folders"],
     name: ["profile name or folder", "profile names or folders"],
     user: ["account name", "account names"],
@@ -343,6 +344,19 @@ function removedText(counts) {
         return grouped(counts[k]) + " " + (counts[k] === 1 ? words[0] : words[1])
     }).join(", ")
 }
+
+// Whether `answer` is a whole preview. The core cuts an answer too long for one line, and a preview
+// with no files is never shown as if it were the bundle.
+function isPreview(answer) {
+    return !!answer && typeof answer.preview === "string" && typeof answer.dir === "string"
+        && Array.isArray(answer.files) && answer.files.length > 0
+}
+const cutPreviewLine = "the core's answer came without the bundle's files. Nothing was saved."
+
+// The shareable form's line when a crash's message was left out of it.
+const crashMessageLine = "What LILITH said when it crashed was left out, as it can quote your prompts or titles; "
+    + "where it crashed is shown only if that is in LILITH's own code or a library's. If someone who helps you "
+    + "needs the message, the full form keeps it."
 
 // The kind of a mark in words, as a screen reader says it.
 function removedKind(kind) {

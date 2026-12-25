@@ -709,6 +709,38 @@ TestCase {
         tryVerify(() => panel.log.following, 2000, "back at the newest, it follows again")
     }
 
+    // A page that very large events cut short doesn't fill the view, so nothing scrolls to its top:
+    // the older rows are read by themselves until it is full, and no further.
+    function test_event_log_fills_its_view_past_a_page_cut_short() { // spec: APP-134, QA-106
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        core.topicSubscribed("*")
+        panel.log.rawEvents.expanded = true
+        const page = (from, to, more) => {
+            const events = []
+            for (let n = from; n <= to; ++n)
+                events.push({id: n, at: "2026-12-20T10:00:00.000Z", topic: "things", seq: n, kind: "event", data: {n: n}})
+            return ok({events: events, more: more, seqs: {things: 40}})
+        }
+        const asks = isTool("diagnostics.events")
+        answer(core, asks, page(40, 40, true))
+        const second = answer(core, asks, page(38, 39, true))
+        compare(second.args.before, 40)
+        const third = answer(core, asks, page(18, 37, true))
+        compare(third.args.before, 38)
+        const view = panel.log.view
+        tryVerify(() => view.count === 23 && view.contentHeight > view.height, 5000)
+        tryVerify(() => lastRowShown(view) >= 21, 5000, "still at the newest")
+        wait(50)
+        compare(callsOf(core, "diagnostics.events").length, 3, "a full view asks for no more")
+        // The rest at the top, as before.
+        view.positionViewAtBeginning()
+        view.movementEnded()
+        verify(!panel.log.following)
+        verify(panel.log.model.hasOlder)
+    }
+
     function test_event_log_says_what_it_leaves_out() { // spec: APP-134
         const core = makeCore()
         const panel = makePanel(core)
@@ -764,7 +796,7 @@ TestCase {
     // --- The bundle and its preview (QA-121) ------------------------------------------------------
 
     // A preview as the core writes one, under `dir`: its files, a hidden full copy of
-    // engines.json, and the answer's `files` with their marks (UTF-8 bytes).
+    // engines.json and its index.json, which holds each file's marks (UTF-8 bytes); and the answer.
     function previewOf(dir, over) {
         const files = dir + "/bp_0123456789abcdef/files"
         const full = dir + "/bp_0123456789abcdef/full"
@@ -776,14 +808,18 @@ TestCase {
         verify(TestFiles.write(files + "/engines.json", engines))
         verify(TestFiles.write(full + "/engines.json", "{\n  \"root\": \"<path>\",\n  \"node\": \"sample-nodes\"\n}\n"))
         verify(TestFiles.write(files + "/logs/lil-core.2027-01-15.log", log))
+        verify(TestFiles.write(dir + "/bp_0123456789abcdef/index.json", JSON.stringify({created: 1, files: [
+            {name: "health.json", redactions: 0},
+            {name: "engines.json", redactions: 2,
+             marks: [{kind: "path", start: 13, len: 6}, {kind: "custom_node", start: 33, len: 13}]},
+            {name: "logs/lil-core.2027-01-15.log", redactions: 1, marks: [{kind: "profile", start: 15, len: 13}]}
+        ]})))
         return Object.assign({
             preview: "bp_0123456789abcdef", dir: files, form: "shareable",
             files: [
-                {name: "health.json", bytes: health.length, redactions: {}, marks: []},
-                {name: "engines.json", bytes: engines.length, redactions: {path: 1, custom_node: 1},
-                 marks: [{kind: "path", start: 13, len: 6}, {kind: "custom_node", start: 33, len: 13}]},
-                {name: "logs/lil-core.2027-01-15.log", bytes: log.length, redactions: {profile: 1},
-                 marks: [{kind: "profile", start: 15, len: 13}]}
+                {name: "health.json", bytes: health.length, redactions: {}},
+                {name: "engines.json", bytes: engines.length, redactions: {path: 1, custom_node: 1}},
+                {name: "logs/lil-core.2027-01-15.log", bytes: log.length, redactions: {profile: 1}}
             ]
         }, over || {})
     }
@@ -978,6 +1014,58 @@ TestCase {
         preview.search("nowhere in it")
         tryVerify(() => !preview.searching && preview.hits.length === 0, 5000)
         verify(shows(preview, "Not found in the bundle's files."))
+    }
+
+    // An answer the core had to cut holds no preview: the panel says so in words, for the first
+    // preview and for a switch of form, and never opens one with no files. A preview whose index
+    // can't be read says that too, instead of showing a file with no marks.
+    function test_a_cut_answer_is_an_error_and_never_an_empty_preview() { // spec: QA-121, ARCH-025
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        panel.exportButton.click()
+        answer(core, isTool("diagnostics.bundle"), ok({truncated: true}))
+        tryVerify(() => panel.banner.visible, 5000)
+        compare(panel.banner.kind, "danger")
+        verify(panel.banner.text.indexOf(Words.cutPreviewLine) >= 0, panel.banner.text)
+        verify(!panel.bundlePreview.visible, "no empty preview")
+        verify(panel.exportButton.enabled)
+
+        const made = previewOf(TestFiles.newDir("bundle-cut"))
+        const preview = previewed(core, panel, made)
+        preview.saveButton.click()
+        answer(core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
+        preview.fullForm.click()
+        answer(core, isTool("diagnostics.bundle"), ok({truncated: true}))
+        tryVerify(() => preview.banner.visible, 5000)
+        verify(preview.banner.text.indexOf(Words.cutPreviewLine) >= 0, preview.banner.text)
+        compare(preview.form, "shareable")
+        compare(preview.files.length, 3, "the preview there was stays")
+        compare(callsOf(core, "diagnostics.bundle_discard"), [])
+
+        preview.backButton.click()
+        verify(TestFiles.write(made.dir + "/../index.json", "{"))
+        preview.fileList.currentIndex = 1
+        tryVerify(() => !preview.reading && preview.readFailed !== "", 5000)
+        verify(shows(preview, "This file can't be read"), texts(preview).join(" | "))
+    }
+
+    // A crash's message is left out of the shareable form: the preview counts it and says why, and
+    // that the full form keeps it. Without one, or in the full form, it says nothing of it.
+    function test_a_left_out_crash_message_is_said() { // spec: QA-121
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const made = previewOf(TestFiles.newDir("bundle-crash"))
+        const preview = previewed(core, panel, made)
+        const line = find(preview, i => i.objectName === "crashMessageLine")
+        verify(!line.visible)
+        made.files[2].redactions = {profile: 1, crash_message: 2}
+        preview.open(made)
+        verify(line.visible)
+        verify(shows(preview, "2 crash messages"), texts(preview).join(" | "))
+        preview.open(Object.assign({}, made, {form: "full"}))
+        verify(!line.visible)
     }
 
     // A switch of form that fails leaves the box, the warnings and the save on the form there is.
@@ -1242,8 +1330,6 @@ TestCase {
         const rows = n => Array.from({length: 400}, (_, i) => i === n ? "a needle" : "row " + i).join("\n") + "\n"
         verify(TestFiles.write(made.dir + "/health.json", rows(300)))
         verify(TestFiles.write(made.dir + "/logs/lil-core.2027-01-15.log", rows(-1)))
-        for (const f of made.files)
-            f.marks = []
         const preview = previewed(core, panel, made)
         tryVerify(() => preview.lineView.count >= 400, 5000)
         preview.search("needle")
@@ -1265,8 +1351,6 @@ TestCase {
         const rows = n => Array.from({length: 400}, (_, i) => i === n ? "a needle" : "row " + i).join("\n") + "\n"
         verify(TestFiles.write(made.dir + "/engines.json", rows(300)))
         verify(TestFiles.write(made.dir + "/logs/lil-core.2027-01-15.log", rows(-1)))
-        for (const f of made.files)
-            f.marks = []
         const preview = previewed(core, panel, made)
         const view = preview.lineView
         preview.search("needle")

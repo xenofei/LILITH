@@ -95,6 +95,7 @@
 //! Every other module reports through `Diagnostics`; none names the store.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -988,13 +989,14 @@ impl Store {
     /// The newest `limit` events committed whose row id is below `before` (when given), of
     /// `topics` (when given), that `keep` keeps (and maps), oldest first. Rows are read newest
     /// first and only as far as `limit` kept ones: one query for every topic, or one per topic
-    /// of `topics` on `events_topic`, merged by id, so no read sorts what it skips.
+    /// of `topics` on `events_topic`, merged by id, so no read sorts what it skips. `keep` ends
+    /// the read, its row left out, by breaking.
     pub fn events<T>(
         &self,
         before: Option<i64>,
         topics: Option<&[String]>,
         limit: usize,
-        mut keep: impl FnMut(StoredEvent) -> Option<T>,
+        mut keep: impl FnMut(StoredEvent) -> ControlFlow<(), Option<T>>,
     ) -> Vec<T> {
         let guard = self.shared.reads();
         let Some(conn) = guard.as_ref() else {
@@ -1037,7 +1039,10 @@ impl Store {
                 let Some((_, i)) = newest else { break };
                 let event = heads[i].take().expect("the newest head is there");
                 heads[i] = next_stored(&mut streams[i])?;
-                kept.extend(keep(event));
+                match keep(event) {
+                    ControlFlow::Continue(event) => kept.extend(event),
+                    ControlFlow::Break(()) => break,
+                }
             }
             Ok(kept)
         };

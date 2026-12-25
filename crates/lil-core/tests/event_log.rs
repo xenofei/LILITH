@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use lil_core::diagnostics::{Diagnostics, DiagnosticsSources, STORE_FILE, Store};
+use lil_core::diagnostics::{Diagnostics, DiagnosticsSources, EventHistory, STORE_FILE, Store};
 use lil_core::events::EventBus;
 use lil_platform::Clock;
 use lil_testkit::{CoreFixture, FakeClock, RawPipe, TestEnv};
@@ -166,6 +166,75 @@ fn per_job_watchdog_and_retrying_events_are_kept() {
     assert_eq!(caps.events.len(), 1);
     assert_eq!(caps.events[0].event.topic, "caps");
     assert_eq!(caps.seqs.unwrap().keys().collect::<Vec<_>>(), ["caps"]);
+}
+
+/// ARCH-025: a page of large events stops before its answer passes one line, says that older ones
+/// may follow, and the page before its oldest goes on from there.
+#[test] // spec: ARCH-025, QA-106
+fn a_page_of_large_events_fits_one_line_and_says_there_are_more() {
+    let env = TestEnv::new();
+    let (bus, d) = diagnostics(&env);
+    let text = "x".repeat(1024 * 1024);
+    for n in 1..=5 {
+        bus.publish("workspace", json!({"kind": "rescan", "n": n, "text": text}));
+    }
+    let mut before = None;
+    let mut read = Vec::new();
+    loop {
+        let page = d.event_history(before, None, 1000);
+        let answer = serde_json::to_string(&page).unwrap();
+        assert!(answer.len() < lil_protocol::jsonrpc::MAX_LINE_BYTES);
+        let ns = page
+            .events
+            .iter()
+            .map(|e| e.event.data["n"].as_i64().unwrap());
+        read.splice(0..0, ns);
+        before = page.events.first().map(|e| e.id);
+        let more = serde_json::from_str::<Value>(&answer).unwrap()["more"] == true;
+        assert_eq!(more, read.len() < 5, "{read:?}");
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(read, [1, 2, 3, 4, 5]);
+}
+
+/// ARCH-025: an event about as long as a line may be has no room in an answer. Its row stands
+/// without its data and says how much that was; one within the page's budget is whole.
+#[test] // spec: ARCH-025, QA-106
+fn an_event_too_large_for_an_answer_keeps_its_row() {
+    use lil_protocol::{LIST_ROWS_BYTES, MAX_LINE_BYTES};
+    let env = TestEnv::new();
+    let (bus, d) = diagnostics(&env);
+    // Each line is a little under its limit: the envelope takes less than the rest.
+    let text = |line: usize| "x".repeat(line - 512);
+    let sizes = [LIST_ROWS_BYTES, MAX_LINE_BYTES];
+    for (n, size) in sizes.iter().enumerate() {
+        bus.publish(
+            "workspace",
+            json!({"kind": "rescan", "n": n, "text": text(*size)}),
+        );
+    }
+    assert_eq!(bus.dropped().payload_too_large, 0, "each was sent");
+    let fits = |page: &EventHistory| {
+        lil_protocol::jsonrpc::fits_line(&serde_json::to_string(page).unwrap())
+    };
+    let page = d.event_history(None, None, 1);
+    assert!(fits(&page), "the newest alone");
+    let page = d.event_history(None, None, 1000);
+    assert!(fits(&page));
+    let rows: Vec<Value> = page
+        .events
+        .iter()
+        .map(|e| serde_json::to_value(e).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2, "each has its row");
+    assert_eq!(rows[0]["data"]["text"], text(LIST_ROWS_BYTES));
+    assert!(rows[0].get("data_left_out").is_none());
+    assert_eq!(rows[1]["data"], Value::Null);
+    assert_eq!(rows[1]["topic"], "workspace");
+    let left_out = rows[1]["data_left_out"].as_u64().unwrap() as usize;
+    assert!((MAX_LINE_BYTES - 512..MAX_LINE_BYTES).contains(&left_out));
 }
 
 #[test] // spec: APP-134, QA-106
