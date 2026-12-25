@@ -210,7 +210,7 @@ mod tests {
             .to_vec();
         let files = session["files"].as_array().unwrap().iter();
         let named: Vec<String> = files
-            .map(|f| format!("qml:{}:7", f.as_str().unwrap()))
+            .map(|f| format!("qml:{}:7 (qml)", f.as_str().unwrap()))
             .collect();
         assert_eq!(named, places);
         assert_eq!(
