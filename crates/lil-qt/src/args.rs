@@ -702,8 +702,18 @@ fn lilref_on(arg: &str, drive_kind: impl FnOnce(char) -> DriveKind) -> Result<Op
         "This .lilref file isn't one LILITH opens: it isn't UTF-8 text.".to_string()
     })?;
     let parsed = lil_schema::parse_lilref(&text).map_err(|why| {
+        // The reason doesn't name the ref, so the card does; no log line has this text.
+        let about = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| {
+                Some(format!(
+                    " The ref: {}",
+                    shown_outside(v["ref"].as_str()?, 120)
+                ))
+            })
+            .unwrap_or_default();
         format!(
-            "This .lilref file isn't one LILITH opens: {}",
+            "This .lilref file isn't one LILITH opens: {}{about}",
             shown_outside(&why, 200)
         )
     })?;
@@ -1052,6 +1062,19 @@ mod tests {
             message.starts_with("This .lilref file isn't one LILITH opens: "),
             "{message}"
         );
+        // And which asset it was for, from the file's own `ref`.
+        assert!(
+            message.contains(" The ref: lil://0123456789abcdef/sketchbook/chr_paper_crane@1.0.0"),
+            "{message}"
+        );
+        // One with no ref to read has the reason alone.
+        for no_ref in ["no JSON", r#"{"lilref": 1}"#, r#"{"lilref": 1, "ref": 7}"#] {
+            std::fs::write(&bad, no_ref).unwrap();
+            let message = plan(&format!("\"{}\"", bad.display()))
+                .link_refused
+                .unwrap();
+            assert!(!message.contains("The ref: "), "{no_ref}: {message}");
+        }
         // No hash at all, and not JSON.
         let none = dir.path().join("none.lilref");
         std::fs::write(
@@ -1403,7 +1426,8 @@ mod tests {
                     .unwrap_or_else(|| panic!("{what} {rest}: not refused"));
                 assert_no_token(&rest, &message);
             };
-            // Its ref, its version and a field of its own: parse_lilref repeats the last two.
+            // Its ref, its version and a field of its own: the card shows the first after the
+            // reason, and parse_lilref repeats the last two.
             refused(json!({"lilref": 1, "ref": rest}), "ref");
             refused(json!({"lilref": rest, "ref": sealed()}), "version");
             refused(
