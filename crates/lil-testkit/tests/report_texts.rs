@@ -46,7 +46,10 @@ const PLAIN: &[(&str, &[&str])] = &[
         "crates/lil-core/src/meter/caps.rs",
         &["cap", "level", "named"],
     ),
-    ("crates/lil-core/src/meter/mod.rs", &["when", PROVIDER]),
+    (
+        "crates/lil-core/src/meter/mod.rs",
+        &["what", "when", PROVIDER],
+    ),
     ("crates/lil-core/src/projects/staleness.rs", &["version"]),
     ("crates/lil-core/src/server/mod.rs", &["section"]),
     ("crates/lil-core/src/tools/dispatcher.rs", &["d.name"]),

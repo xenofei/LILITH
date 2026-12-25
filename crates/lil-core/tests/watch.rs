@@ -12,11 +12,11 @@
 //! `lil_testkit::files::write_file`; the other outside-writer steps carry their own allowance.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lil_core::events::EventBus;
+use lil_core::events::{EventBus, Op, PlaceComponent, Reporter};
 use lil_core::index::FileState;
 use lil_core::pipeline::asset_detail;
 use lil_core::state::StateRegistry;
@@ -25,6 +25,7 @@ use lil_core::watch::{CLAIM_WINDOW, WatchConfig, Watcher};
 use lil_core::workspace::{OpenWorkspace, WorkspaceHub, WorkspaceRef};
 use lil_platform::fs::{Probe, Share, SystemProbe};
 use lil_platform::{Clock, Env};
+use lil_protocol::CodeSpec;
 use lil_testkit::files::write_file;
 use lil_testkit::{
     CoreFixture, FakeClock, GitOps, HandleHolder, RawPipe, SeqIds, TestEnv, failpoints,
@@ -1762,6 +1763,98 @@ async fn an_agent_report_inside_the_window_claims_the_edit() {
     let edits = core.crane_edits(CANDIDATE_INSIDE);
     assert_eq!(edits.len(), 1, "{edits:?}");
     assert_eq!(edits[0]["actor"], agent().to_value(), "{edits:?}");
+}
+
+/// What the route is told of `core.record_failed`: the operation's key, and how it went.
+#[derive(Default)]
+struct Records(Mutex<Vec<(String, &'static str)>>);
+
+impl Records {
+    fn add(&self, code: &CodeSpec, op: Op<'_>, subject: &str, how: &'static str) {
+        if code.code == "core.record_failed" {
+            self.0.lock().unwrap().push((op.key(subject), how));
+        }
+    }
+
+    /// How each run of the operation `id` went since the last look, and their keys.
+    fn take(&self, id: &str) -> (Vec<&'static str>, Vec<String>) {
+        let mut told = self.0.lock().unwrap();
+        let (these, rest) = told
+            .drain(..)
+            .partition(|(key, _)| key.starts_with(&format!("{id}:")));
+        *told = rest;
+        let these: Vec<(String, &'static str)> = these;
+        these.into_iter().map(|(key, how)| (how, key)).unzip()
+    }
+}
+
+impl Reporter for Records {
+    fn report(
+        &self,
+        code: &CodeSpec,
+        _component: PlaceComponent,
+        subject: &str,
+        op: Op<'_>,
+        _message: &str,
+        _data: Value,
+    ) {
+        self.add(code, op, subject, "failed");
+    }
+
+    fn pass(&self, code: &CodeSpec, _component: PlaceComponent, subject: &str, op: Op<'_>) {
+        self.add(code, op, subject, "ran");
+    }
+
+    fn settle(&self, code: &CodeSpec, _component: PlaceComponent, subject: &str, op: Op<'_>) {
+        self.add(code, op, subject, "settled");
+    }
+}
+
+/// An outside edit, or the agent that made it, that can't be written to its asset's manifest is
+/// reported, and the edit written later settles the report about that file.
+#[tokio::test(flavor = "multi_thread")] // spec: CORE-034, QA-106, QA-114
+async fn an_outside_edit_that_cant_be_recorded_is_reported() {
+    let (fp, refuse) = (FailPoints::none(), Arc::new(AtomicBool::new(false)));
+    let refused = refuse.clone();
+    fp.on(
+        "store.replace",
+        Box::new(move || match refused.load(Ordering::SeqCst) {
+            true => Err(std::io::Error::other("fail point store.replace: test")),
+            false => Ok(()),
+        }),
+    );
+    let env = TestEnv::new();
+    let ws = env.copy_fixture_workspace("watch");
+    let core = Core::open(env, ws, fast(), fp).await;
+    let records = Arc::new(Records::default());
+    core.events
+        .set_reporter(&(records.clone() as Arc<dyn Reporter>));
+    core.fence().await;
+
+    refuse.store(true, Ordering::SeqCst);
+    edit_outside(&core.path(CANDIDATE), b"an edit that can't be written down");
+    core.fence().await;
+    assert!(core.crane_edits(CANDIDATE_INSIDE).is_empty());
+    let (how, failed) = records.take("watch.record_edit");
+    assert!(
+        !how.is_empty() && how.iter().all(|h| *h == "failed"),
+        "{how:?}"
+    );
+
+    refuse.store(false, Ordering::SeqCst);
+    edit_outside(&core.path(CANDIDATE), b"an edit that can");
+    core.fence().await;
+    assert_eq!(core.crane_edits(CANDIDATE_INSIDE).len(), 1);
+    let (how, settled) = records.take("watch.record_edit");
+    assert_eq!(how, ["settled"]);
+    assert_eq!(settled[0], failed[0], "the same file's key");
+
+    refuse.store(true, Ordering::SeqCst);
+    core.watch().notify(vec![p(CANDIDATE)], Some(agent())).await;
+    assert_eq!(records.take("watch.record_author").0, ["failed"]);
+    refuse.store(false, Ordering::SeqCst);
+    core.watch().notify(vec![p(CANDIDATE)], Some(agent())).await;
+    assert_eq!(records.take("watch.record_author").0, ["ran"]);
 }
 
 /// I2: a claim needs the entry's hash to be the file's current one: an earlier edit of the file

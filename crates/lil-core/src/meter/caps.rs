@@ -122,6 +122,9 @@ pub const ALERT_LEVELS: [u32; 3] = [50, 80, 100];
 /// One micro-unit per micro-unit: the rate of the display currency itself.
 const ONE: i64 = 1_000_000;
 
+/// The one problem of a `suite.toml` that can't be read, among those [`Caps`] reports once.
+const UNREAD: &str = "\u{0}unread";
+
 /// What the caps say about an estimate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapCheck {
@@ -491,6 +494,8 @@ pub struct Caps {
     reported_outside: Mutex<Vec<String>>,
     /// The `[caps]` keys that aren't caps the last read found ([`super::newly_found`]).
     reported_ignored: Mutex<Vec<String>>,
+    /// The caps the last read of `suite.toml` couldn't use, or [`UNREAD`], likewise.
+    reported_unusable: Mutex<Vec<String>>,
     /// One `app/caps.set` at a time.
     setting: tokio::sync::Mutex<()>,
     /// Each cap's last alert evaluation this run: at or above its lowest alert level
@@ -539,6 +544,7 @@ impl Caps {
             reported_invalid: Mutex::new(Vec::new()),
             reported_outside: Mutex::new(Vec::new()),
             reported_ignored: Mutex::new(Vec::new()),
+            reported_unusable: Mutex::new(Vec::new()),
             setting: tokio::sync::Mutex::new(()),
             alerting: Mutex::new(BTreeMap::new()),
         })
@@ -576,44 +582,64 @@ impl Caps {
     }
 
     /// `suite.toml`'s caps and money settings, read now. A missing file is no caps; one that
-    /// can't be read fails closed.
+    /// can't be read fails closed. Read on every reserve, settle and view, so each problem is
+    /// reported once, when a read first finds it: a key that is no cap, and a cap (or the whole
+    /// file) that can't be used and so blocks what it caps.
     fn file_settings(&self) -> CapsSettings {
         let path = self.env.suite_toml_to_read();
-        match self.env.read_suite_toml() {
-            Ok(text) => {
-                let settings = CapsSettings::from_suite_toml(&text);
-                // Read on every reserve, settle and view: each key once, when it first appears.
-                for key in super::newly_found(&self.reported_ignored, &settings.ignored) {
-                    tracing::warn!(key = %key, "suite.toml: [caps] has a key that is not a cap; it is ignored");
-                    let diagnostics = self.diagnostics().file("suite.toml");
-                    diagnostics.report(
-                        &codes::STORE_FILE_UNUSABLE, Op::of("caps.read_settings"),
-                        &format!("suite.toml's [caps] has a key that is not a cap, so it is ignored: {key}"),
-                        json!({"file": "suite.toml", "key": key}),
-                    );
-                }
-                // Read, parsed and every key a cap: a good run of the caps' reading (QA-114).
-                if settings.ignored.is_empty() && settings.invalid.is_empty() {
-                    self.diagnostics()
-                        .file("suite.toml")
-                        .passed(&codes::STORE_FILE_UNUSABLE, Op::of("caps.read_settings"));
-                }
-                settings
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.diagnostics()
-                    .file("suite.toml")
-                    .passed(&codes::STORE_FILE_UNUSABLE, Op::of("caps.read_settings"));
-                CapsSettings::default()
-            }
+        let (settings, unread) = match self.env.read_suite_toml() {
+            Ok(text) => (CapsSettings::from_suite_toml(&text), None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (CapsSettings::default(), None),
             Err(e) => {
-                tracing::info!(file = %path.display(), error = %e, "suite.toml can't be read; the caps fail closed");
-                CapsSettings {
+                let closed = CapsSettings {
                     invalid: vec![MONTHLY.to_string(), PER_CALL_MAX.to_string()],
                     ..CapsSettings::default()
-                }
+                };
+                (closed, Some(e))
+            }
+        };
+        let diagnostics = self.diagnostics().file("suite.toml");
+        let op = Op::of("caps.read_settings");
+        for key in super::newly_found(&self.reported_ignored, &settings.ignored) {
+            tracing::warn!(key = %key, "suite.toml: [caps] has a key that is not a cap; it is ignored");
+            diagnostics.report(
+                &codes::STORE_FILE_UNUSABLE,
+                op,
+                &format!(
+                    "suite.toml's [caps] has a key that is not a cap, so it is ignored: {key}"
+                ),
+                json!({"file": "suite.toml", "key": key}),
+            );
+        }
+        let unusable = match &unread {
+            Some(_) => vec![UNREAD.to_string()],
+            None => settings.invalid.clone(),
+        };
+        // One report however many caps one change made unusable.
+        if !super::newly_found(&self.reported_unusable, &unusable).is_empty() {
+            if let Some(e) = &unread {
+                tracing::warn!(file = %path.display(), error = %e, "suite.toml can't be read; the caps fail closed");
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE, op,
+                    &format!("suite.toml can't be read, so every spending cap counts as exceeded until it can: {e}"),
+                    json!({"file": "suite.toml"}),
+                );
+            } else {
+                let caps = settings.invalid.join(", ");
+                tracing::warn!(%caps, "suite.toml: caps that can't be used count as exceeded");
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE, op,
+                    &format!("Spending caps in suite.toml can't be used, so they count as exceeded until they are corrected: {caps}"),
+                    json!({"file": "suite.toml", "caps": settings.invalid}),
+                );
             }
         }
+        // No file, or read, parsed and every key a usable cap: a good run of the caps' reading
+        // (QA-114).
+        if settings.ignored.is_empty() && unusable.is_empty() {
+            diagnostics.passed(&codes::STORE_FILE_UNUSABLE, op);
+        }
+        settings
     }
 
     /// The caps in force now: `suite.toml`'s, read now, under the caps last set through
