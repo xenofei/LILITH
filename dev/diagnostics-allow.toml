@@ -57,24 +57,18 @@ reason = "not an event: the kind of the alert object inside a telemetry alert ev
 #   the catalogue's own test and `codes.rs`'s table test) and no row of the failure-mode table
 #   (`crates/lil-core/tests/failure_modes.toml`) forces.
 # Every code has an explanation page, so `explanations.toml` has no row. Every code is defined in
-# `codes.rs`, and a file has one row per check, so its row names plan DF, whose Tasks 10 to 30
-# make 19 of its codes; the other 6 come with later plans. Its reason names every code it lets
-# through with its task or plan, and the test holds the reason to exactly those codes: a task that
-# adds a test making a code lowers the count and takes the code out of the reason.
+# `codes.rs`, and a file has one row per check, so its row names the first of the later plans its
+# 6 codes come with. Its reason names every code it lets through with its plan, and the test holds
+# the reason to exactly those codes: a plan that adds a test making a code lowers the count and
+# takes the code out of the reason.
 
 [[allow]]
 check = "error-catalogue"
 file = "crates/lil-protocol/src/codes.rs"
-count = 25
-plan = "plan DF"
+count = 6
+plan = "plan 6a"
 reason = '''
-codes no test makes yet, each named by the task or plan that first returns it:
-plan DF Task 13: check.git.repository, check.git.core_longpaths,
-check.git.lfs_setlockablereadonly, check.git.core_autocrlf, check.gitattributes.entries,
-check.lfs.baseline, check.git.pre_commit, check.git.plain_binaries, check.sealed.readonly,
-check.workspace.volume, check.workspace.watcher, check.workspace.needs_repair,
-check.workspace.missing, check.legacy.names, check.legacy.unreadable, check.legacy.stray_file,
-check.legacy.sealed_refs, check.claude.rules, check.instruction.workspace_folder;
+codes no test makes yet, each named by the plan that first returns it:
 plan 6a: model.missing;
 plan 6b: provider.spend_limit, provider.content_refused;
 the M1b series' Engine A plan (AI-074, AI-100, AI-194): engine.claude_code.untested_version,
@@ -91,12 +85,11 @@ engine.claude_code.not_signed_in, quota.plan_limit
 # crates/lil-mcp/src that neither reports to Diagnostics at its block's own level nor carries
 # `answered = true` (logged beside an error the call returns: an `Err`, `ErrorBody` or
 # `Outcome::Error` after it at its block's level, outside any call's or macro's arguments). Each row's reason counts its file's sites by
-# who fixes them: plan DF Task 15 codes the background failures of QA-106 still without a
-# code; Tasks 17, 18, 26, 29 and 30 code their own; a later plan codes the sites of the module it
-# owns. Sites answered to the caller or the person another way (in the
-# app, in an ok result's warnings, through a helper or a non-`Err` value, in a job's own error,
-# by the process's exit code) are no background failure: they are counted as "not an event:
-# answered", and a row with only those has `plan = "none"`.
+# who fixes them: a later plan codes the sites of the module it owns. Sites answered to the
+# caller or the person another way (in the app, in an ok result's warnings, through a helper or a
+# non-`Err` value, in a job's own error, by the process's exit code, to an event's subscriber) are
+# no background failure: they are counted as "not an event: answered", and a row with only those
+# has `plan = "none"`.
 
 [[allow]]
 check = "background-warning"
@@ -158,8 +151,8 @@ reason = "plan 6a: 1 (ComfyUI engine work)"
 check = "background-warning"
 file = "crates/lil-core/src/events.rs"
 count = 1
-plan = "plan DF Task 18"
-reason = "plan DF Task 18: 1"
+plan = "none"
+reason = "not an event: answered 1 (the subscriber gets resync_required, and Diagnostics' health counts it as payload_too_large 1)"
 
 [[allow]]
 check = "background-warning"
