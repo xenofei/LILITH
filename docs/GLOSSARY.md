@@ -67,6 +67,8 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | Document | A hand-edited working file in the LILITH document format: a folder in a workspace, or a `.lildoc` outside one. | asset (a document is not versioned by sign-off), canvas file | APP-083, APP-085, CORE-137 |
 | Proposal | A staged change to a document, such as an inpaint result, that you accept or discard. | candidate | CORE-043, APP-057 |
 | Proposal run | One generation for a document, kept under the document's `proposals/<run_id>/`, separate from candidate runs. | candidate run | CORE-043 |
+| Region detail pass | Redrawing small detected regions of a picture, such as faces and hands, each in its own frame, pasted back exactly. | detailer, face fix, ADetailer | IMG-186 |
+| Refine pass | A second, low-denoise image-to-image pass over an upscaled generation, recorded as part of the same recipe. | hires fix, upscale (an upscale alone redraws nothing) | IMG-187 |
 | Staging bar | The Image studio's bar where a document's proposals wait for you to accept, keep as a hidden layer or discard. | staging (alone: `.lilith\staging\` is another thing), inbox, tray | IMG-086 |
 | Library resource | A typed reusable resource (swatch, palette, preset, model profile, workflow) in the workspace or personal scope. | library item, asset | APP-078, APP-079, APP-080 |
 | Library item | A promoted asset in `library/<kind>/`, referenced with `lib:` links (Later). | library resource | Appendix E, workspace format I7 |
@@ -144,6 +146,7 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | Reservation | The upper-bound cost a call holds against the caps until it settles to the actual cost. | hold, charge | CORE-086, CORE-088 |
 | Cost and time chip | The estimate shown before an action that spends GPU time or money. | price tag, quote | APP-140, CORE-161 |
 | Price ceiling | A per-million-token price you set for a route whose price is unknown or zero; the route runs only under it, and it is used as the price. | ceiling (alone: a task ceiling limits child tasks), cap | AI-217 |
+| Model status check | The read-only daily and weekly checks that flag model entries whose status, price or shutdown date changed; they never change a default. | add-on check (the hubs'), dependency check (`lil dev deps-check`), update check | AI-257 |
 | Assistant | The suite's built-in AI with its three surfaces, ORACLE, TETHER and MAGI Core, which share one conversation store, the engines and the tool registry. | helper (a helper call isn't the assistant), co-pilot, mode | AI-003 |
 | ORACLE | The general chat surface, which never acts and makes no tool calls. | co-pilot, assistant mode | AI-200, AI-003 |
 | TETHER | The tool-using assistant inside a studio, a level of its Assistant panel. | co-pilot (its former name) | AI-039, AI-003 |
@@ -209,10 +212,15 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 
 | Term | Meaning | Avoid | Defined in |
 |---|---|---|---|
-| Add-on | A file used on top of a base model (a LoRA or slider, an embedding, an upscaler, a ControlNet, a detailer model, a VAE or a wildcard list), with one or more kinds and one base family. | LoRA (one kind of add-on), extension, plugin | (not yet specified; roadmap N55) |
-| Character | A saved character for pictures: body traits as plain values mapped per base family to add-ons and weights, pinned add-ons, trigger words and optional reference pictures. | avatar (the Avatar studio's), persona | (not yet specified; roadmap N55, N57) |
-| Template | A saved picture setup: characters by link, scene, look, effects, the add-on stack with weights, prompt, model settings and a seed rule. | preset (a style or prompt preset is a Library resource), recipe (the exact record of one run) | (not yet specified; roadmap N55) |
+| Add-on | A file used on top of a base model (a LoRA or slider, an embedding, an upscaler, a ControlNet, a detailer model, a VAE or a wildcard list, which is stored as the Libraries `wildcard` resource), with one or more kinds and one base family. | LoRA (one kind of add-on), extension, plugin | IMG-162 (wildcard lists); otherwise not yet specified (roadmap N55) |
+| Character | A saved character for pictures: body traits as plain values mapped per base family to add-ons and strengths, pinned add-ons, trigger words and optional reference pictures. | avatar (the Avatar studio's), persona | (not yet specified; roadmap N55, N57) |
+| Template | A saved picture setup: characters by link, scene, look, effects, the add-on stack with strengths, prompt, model settings and a seed rule. | preset (a style or prompt preset is a Library resource), recipe (the exact record of one run) | (not yet specified; roadmap N55) |
 | Add-on check | The opt-in weekly look, or "Check now", for updates, new add-ons and better replacements on the hubs; it suggests and never installs without your tick. | auto-update, update check | (not yet specified; roadmap N56) |
+| Architecture (model) | The hard part of a model file's base family: what it loads with, read from its header. A file of another architecture won't load or does nothing. | family (alone), base model | IMG-183 |
+| Lineage (model) | The soft part of a model file's base family: the fine-tune line it was made for, such as Pony, Illustrious or NoobAI on SDXL. | family (alone), architecture | IMG-183 |
+| Weights hash | The SHA-256 of a safetensors file's tensor bytes with the header excluded, so files with the same weights match whatever their metadata. | model hash, file hash (the whole file's SHA-256) | CORE-183 |
+| Strength (add-on) | How strongly an add-on acts on a generation; a LoRA has two, one on the model and one on the text encoder. | weight (that word is for prompt weighting, such as `(text:1.2)`) | IMG-107, IMG-184 |
+| Family fit | How an add-on matches the current model: by architecture (hard), lineage (soft), or unknown. | compatibility, base match | IMG-109 |
 
 ## Storage and backup
 
