@@ -7,7 +7,13 @@
 //!   does ([`DoctorChecks`]), so it changes nothing, and every git command it runs carries
 //!   `GIT_OPTIONAL_LOCKS=0` and `--no-optional-locks`. The cheap ones run at start and when
 //!   idle ([`Runs::Start`]); those that read the whole workspace or its history only when idle
-//!   ([`Runs::Idle`]). Two are the core's own, both at start and when idle: `git_floor`
+//!   ([`Runs::Idle`]). The backup checks ([`BACKUP_CHECK_IDS`]; Appendix L) open no drive and run
+//!   at start and when idle too, but for `backup.drive`: opening a drive's backups wakes it,
+//!   writes the tool's lock files there and can take minutes, so that runs only when asked
+//!   ([`Runs::DoctorOnly`]). It stands for each drive's, `backup.drive.<destination id>`, by which
+//!   one is listed, run and has its finding; the finding of a drive that isn't listed any more is
+//!   not checked any more ([`super::findings`]), and its check is `skipped`. Two are the core's
+//!   own, both at start and when idle: `git_floor`
 //!   (OPS-006; [`git_floor_of`]) reads `git version` and `git lfs version` at each run and
 //!   fails below Git [`GIT_FLOOR`] or git-lfs [`GIT_LFS_FLOOR`] (or when either is missing); it
 //!   only reports, as every check does, and the upgrade stays OPS-007's offer, made only after
@@ -21,7 +27,8 @@
 //!   code doesn't need you ([`Severity::Info`]): an `info` never opens a finding that needs
 //!   you. `ok`, `fixed`, and an `info` of a check whose code needs you, pass: an open finding
 //!   of the check becomes `verified_fixed` (QA-114). `skipped` (a check that couldn't start, or
-//!   couldn't look at what it checks) does neither. A workspace check's finding names the
+//!   couldn't look at what it checks) does neither, nor does a `warning` (you should act, but
+//!   nothing fails). A workspace check's finding names the
 //!   workspace, as its place, `check:<id>`, doesn't. Each run publishes one
 //!   `check_ran {check, state, finding?}` on the `diagnostics` topic; a run that isn't
 //!   `skipped` writes the check's heartbeat (`heartbeats`: its last counted run, kept across
@@ -30,8 +37,10 @@
 //!   of quiet time (quiet for [`IDLE_AFTER`] with an app connected) is late
 //!   ([`super::health`]).
 //! - **`workspace.doctor`'s results** (and so `lil doctor`'s): each check it reports that
-//!   passes verifies that check's open finding, through `tools`' [`DoctorResults`] slot; it
-//!   opens none. Only a pass in the default workspace counts: the findings are about it.
+//!   passes verifies that check's open finding, through `tools`' [`DoctorResults`] slot. It
+//!   opens one only for a `problem` of a check that never runs by itself
+//!   ([`Runs::DoctorOnly`]): nothing else would. Only a pass in the default workspace counts:
+//!   the findings are about it.
 //! - **By themselves** ([`run_by_themselves`]): at the core's start and when an app says hello,
 //!   the [`Runs::Start`] checks; when the core has been quiet for [`IDLE_AFTER`] with an app
 //!   connected (the lifecycle's quiet signal), the [`Runs::Start`] and [`Runs::Idle`] ones. A
@@ -68,7 +77,7 @@ use crate::events::EventBus;
 use crate::events::span::Span;
 use crate::store::git_config::{GIT_FLOOR, GIT_RUN_LIMIT, GitRunError, run_git_whole};
 use crate::telemetry::format_ts;
-pub use crate::tools::doctor_tools::CHECK_IDS;
+pub use crate::tools::doctor_tools::{BACKUP_CHECK_IDS, CHECK_IDS};
 use crate::tools::{DoctorCheck, DoctorChecks, DoctorResults, SharedReads};
 
 /// How often each check runs by itself at most (Appendix M "Values").
@@ -106,6 +115,9 @@ pub enum CheckState {
     Ok,
     Fixed,
     Problem,
+    /// You should act, but nothing fails.
+    Warning,
+    /// A neutral fact.
     Info,
     Skipped,
 }
@@ -117,6 +129,7 @@ impl CheckState {
             CheckState::Ok => "ok",
             CheckState::Fixed => "fixed",
             CheckState::Problem => "problem",
+            CheckState::Warning => "warning",
             CheckState::Info => "info",
             CheckState::Skipped => "skipped",
         }
@@ -127,6 +140,7 @@ impl CheckState {
         match word {
             "ok" => CheckState::Ok,
             "fixed" => CheckState::Fixed,
+            "warning" => CheckState::Warning,
             "info" => CheckState::Info,
             "skipped" => CheckState::Skipped,
             _ => CheckState::Problem,
@@ -152,6 +166,8 @@ pub type CheckFn = Arc<dyn Fn() -> CheckFuture + Send + Sync>;
 pub enum CheckRun {
     /// `workspace.doctor`'s check of the same id, in the default workspace.
     Workspace,
+    /// `workspace.doctor`'s backup check of the same id ([`DoctorChecks::backup`]).
+    Backup,
     /// A run of its own.
     Own(CheckFn),
     /// `git_floor`: the Git and git-lfs versions ([`git_floor_of`]), with the sources' git
@@ -165,6 +181,7 @@ pub enum CheckRun {
 /// interval, run}`).
 #[derive(Clone)]
 pub struct Check {
+    /// Its id; [`DRIVES`] is every drive's (module docs).
     pub id: &'static str,
     /// `check.<id>`.
     pub code: &'static CodeSpec,
@@ -187,6 +204,15 @@ impl std::fmt::Debug for Check {
 }
 
 impl Check {
+    /// Whether check run `id` is one of this check's: its own id, or for [`DRIVES`] a drive's.
+    fn covers(&self, id: &str) -> bool {
+        match id.strip_prefix(self.id) {
+            Some("") => self.id != DRIVES,
+            Some(drive) => self.id == DRIVES && drive.len() > 1 && drive.starts_with('.'),
+            None => false,
+        }
+    }
+
     /// Check `id` with `runs` and `run`, its code `check.<id>`, its severity from the code's
     /// `needs_you`, needing no engine, at most every [`CHECK_INTERVAL`]. `None` when no code
     /// is `check.<id>`.
@@ -208,6 +234,9 @@ impl Check {
         })
     }
 }
+
+/// The check that stands for every drive's, `backup.drive.<destination id>`.
+const DRIVES: &str = "backup.drive";
 
 /// The code of check `id`: `check.<id>`.
 pub fn code_of(id: &str) -> Option<&'static CodeSpec> {
@@ -232,8 +261,8 @@ const IDLE_ONLY: [&str; 10] = [
 /// How long a check that couldn't start waits before it is tried again (module docs).
 pub const RETRY_SKIPPED: Duration = Duration::from_secs(60);
 
-/// Every check (module docs): `workspace.doctor`'s, in its order, then `git_floor` and
-/// `torch_build`.
+/// Every check (module docs): `workspace.doctor`'s, in its order, the backup checks last, then
+/// `git_floor` and `torch_build`.
 pub fn registry() -> Vec<Check> {
     let mut list: Vec<Check> = CHECK_IDS
         .iter()
@@ -246,6 +275,15 @@ pub fn registry() -> Vec<Check> {
             Check::new(id, runs, CheckRun::Workspace).expect("every doctor check has its code")
         })
         .collect();
+    for id in BACKUP_CHECK_IDS {
+        let runs = if id == DRIVES {
+            Runs::DoctorOnly
+        } else {
+            Runs::Start
+        };
+        let check = Check::new(id, runs, CheckRun::Backup);
+        list.push(check.expect("every backup check has its code"));
+    }
     list.push(Check::new("git_floor", Runs::Start, CheckRun::GitFloor).expect("its code"));
     let mut torch = Check::new("torch_build", Runs::Start, CheckRun::TorchBuild).expect("its code");
     torch.needs_engine = true;
@@ -447,17 +485,22 @@ impl Diagnostics {
             .then(|| lock(&self.checks.last).get(id).and_then(|r| r.state))
     }
 
-    /// `diagnostics.checks`: every check, with its last run.
+    /// `diagnostics.checks`: every check, with its last run; each drive's by its own id.
     pub fn checks(&self) -> Vec<CheckInfo> {
+        let drives = self.doctor().and_then(DoctorChecks::backup_drives);
         let last = lock(&self.checks.last);
         self.check_set()
             .list
             .iter()
-            .map(|c| {
-                let run = last.get(c.id);
+            .flat_map(|c| match c.id {
+                DRIVES => drives.iter().flatten().map(|id| (id.clone(), c)).collect(),
+                id => vec![(id.to_string(), c)],
+            })
+            .map(|(id, c)| {
+                let run = last.get(&id);
                 let state = run.and_then(|r| r.state);
                 CheckInfo {
-                    id: c.id.to_string(),
+                    id,
                     code: c.code.code.to_string(),
                     severity: c.severity,
                     fixes: codes_meta::meta(c.code.code)
@@ -488,7 +531,11 @@ impl Diagnostics {
                 id: c.id,
                 runs: c.runs,
                 interval: c.interval,
-                last_run_ms: last.get(c.id).and_then(|r| r.counted_ms),
+                last_run_ms: last
+                    .iter()
+                    .filter(|(id, _)| c.covers(id))
+                    .filter_map(|(_, r)| r.counted_ms)
+                    .max(),
             })
             .collect()
     }
@@ -498,15 +545,28 @@ impl Diagnostics {
         self.checks.app_started.notify_one();
     }
 
-    /// Runs check `id` (module docs); `None` when no check has that id.
+    /// Runs check `id` (module docs); `None` when no check has that id. A drive's check has it
+    /// while the drive is listed, or can't be told, or a finding of it is held.
     pub async fn run_check(&self, id: &str) -> Option<CheckRan> {
-        let check = self.check_set().list.iter().find(|c| c.id == id)?.clone();
-        Some(self.run_one(&check, &mut SharedReads::default()).await)
+        let check = self.check_set().list.iter().find(|c| c.covers(id))?.clone();
+        if check.id == DRIVES {
+            let place = Place::new(Component::Check, id);
+            let known = self
+                .doctor()
+                .and_then(DoctorChecks::backup_drives)
+                .is_none_or(|drives| drives.iter().any(|d| d == id))
+                || self.change(|f, _, _| f.of(check.code.code, &place).is_some());
+            if !known {
+                return None;
+            }
+        }
+        Some(self.run_one(&check, id, &mut SharedReads::default()).await)
     }
 
-    /// Runs `check`, one at a time, inside an `internal` span (module docs). The span ends
-    /// when the run does, also when it is dropped mid-run (a drain stops the loop).
-    async fn run_one(&self, check: &Check, shared: &mut SharedReads) -> CheckRan {
+    /// Runs `check` as `id` (its own, or a drive's), one at a time, inside an `internal` span
+    /// (module docs). The span ends when the run does, also when it is dropped mid-run (a drain
+    /// stops the loop).
+    async fn run_one(&self, check: &Check, id: &str, shared: &mut SharedReads) -> CheckRan {
         let _one = lil_platform::timing::waited("another check", self.checks.one.lock()).await;
         // Another run or a `workspace.doctor` report since this pass's last check read anew: a
         // result of before it could undo what it verified.
@@ -521,7 +581,7 @@ impl Diagnostics {
         let ran = span
             .span
             .clone()
-            .scope(self.run_in_span(check, shared))
+            .scope(self.run_in_span(check, id, shared))
             .await;
         span.span.set_status(SpanStatus::Ok);
         // With a report in the meantime, `after` stays behind and the next check reads anew.
@@ -532,7 +592,7 @@ impl Diagnostics {
         ran
     }
 
-    async fn run_in_span(&self, check: &Check, shared: &mut SharedReads) -> CheckRan {
+    async fn run_in_span(&self, check: &Check, id: &str, shared: &mut SharedReads) -> CheckRan {
         let sources = &self.check_set().sources;
         let mut started = true;
         let mut workspace = None;
@@ -556,6 +616,25 @@ impl Diagnostics {
                         format!("ComfyUI's PyTorch build can't be read: {why}; skipped"),
                     ),
                 },
+                CheckRun::Backup => match &sources.doctor {
+                    Some(doctor) => {
+                        let ran = match doctor.backup(id).await {
+                            Ok((about, ran)) => {
+                                workspace = about;
+                                ran
+                            }
+                            Err(skipped) => {
+                                started = false;
+                                skipped
+                            }
+                        };
+                        (CheckState::of(&ran.state), ran.detail)
+                    }
+                    None => (
+                        CheckState::Skipped,
+                        "this core runs no backup checks; skipped".to_string(),
+                    ),
+                },
                 CheckRun::Workspace => match &sources.doctor {
                     Some(doctor) => {
                         let ran = match doctor.run(check.id, shared).await {
@@ -577,31 +656,15 @@ impl Diagnostics {
                 },
             }
         };
-        let place = Place::new(Component::Check, check.id);
-        let code = check.code.code;
-        let raises = state == CheckState::Problem
-            || (state == CheckState::Info && check.severity == Severity::Info);
-        let finding = if raises {
-            // On a line of its own: a path in the detail runs to the end of its line.
-            let message = match &workspace {
-                Some(id) => format!("{detail}\nThis is about the workspace {id}."),
-                None => detail.clone(),
-            };
-            self.report(check.code, place.clone(), &message, Value::Null);
-            self.change(|f, _, _| f.of(code, &place))
-        } else if passes(check, state) {
-            self.change(|f, now_ms, fx| f.pass(code, &place, now_ms, fx))
-        } else {
-            None
-        };
+        let finding = self.raise_or_pass(check, id, state, &detail, workspace.as_deref());
         // A `skipped` run doesn't count towards the interval (module docs): no heartbeat.
         let at_ms = ms(self.clock.utc_now());
         let counted = state != CheckState::Skipped;
         {
             let mut last = lock(&self.checks.last);
-            let before = last.get(check.id).and_then(|r| r.counted_ms);
+            let before = last.get(id).and_then(|r| r.counted_ms);
             last.insert(
-                check.id.to_string(),
+                id.to_string(),
                 LastRun {
                     counted_ms: if counted { Some(at_ms) } else { before },
                     tried_ms: at_ms,
@@ -610,26 +673,56 @@ impl Diagnostics {
                 },
             );
         }
-        self.check_tried(check.id);
+        self.check_tried(id);
         if counted {
             self.store.write(vec![Row::Heartbeat(HeartbeatRow {
-                id: check.id.to_string(),
+                id: id.to_string(),
                 last_run_ms: at_ms,
                 interval_s: check.interval.as_secs(),
             })]);
         }
-        let mut data = json!({"kind": "check_ran", "check": check.id, "state": state.as_str()});
+        let mut data = json!({"kind": "check_ran", "check": id, "state": state.as_str()});
         if let Some(f) = &finding {
             data["finding"] = json!(f.id);
         }
         self.events.publish(DIAGNOSTICS_TOPIC, data);
         CheckRan {
             check: CheckResult {
-                id: check.id.to_string(),
+                id: id.to_string(),
                 state,
                 detail,
             },
             finding,
+        }
+    }
+
+    /// What a run of `check` as `id` that gave `state` does to its finding (module docs): a
+    /// failing one opens or adds to it, naming the workspace it is about, and a pass verifies
+    /// it.
+    fn raise_or_pass(
+        &self,
+        check: &Check,
+        id: &str,
+        state: CheckState,
+        detail: &str,
+        workspace: Option<&str>,
+    ) -> Option<Finding> {
+        let place = Place::new(Component::Check, id);
+        let code = check.code.code;
+        let raises = state == CheckState::Problem
+            || (state == CheckState::Info && check.severity == Severity::Info);
+        if raises {
+            // On a line of its own: a path in the detail runs to the end of its line.
+            let message = match workspace {
+                Some(id) => format!("{detail}\nThis is about the workspace {id}."),
+                None => detail.to_string(),
+            };
+            self.report(check.code, place.clone(), &message, Value::Null);
+            self.change(|f, _, _| f.of(code, &place))
+        } else if passes(check, state) {
+            self.change(|f, now_ms, fx| f.pass(code, &place, now_ms, fx))
+        } else {
+            None
         }
     }
 
@@ -662,19 +755,20 @@ impl Diagnostics {
 
     /// `workspace.doctor` reported `checks` of the workspace `workspace_id` (module docs): when
     /// that is the default one, each that passes verifies its check's open finding, as a run of
-    /// the check would. It opens none and publishes no `check_ran`.
+    /// the check would, and a `problem` of a check that never runs by itself opens one. It
+    /// publishes no `check_ran`.
     fn doctor_reported(&self, workspace_id: &str, checks: &[DoctorCheck]) {
         if self.doctor().and_then(DoctorChecks::default_id).as_deref() != Some(workspace_id) {
             return;
         }
         self.checks.runs.fetch_add(1, Ordering::SeqCst);
         for c in checks {
-            let Some(check) = self.check_set().list.iter().find(|k| k.id == c.id) else {
+            let Some(check) = self.check_set().list.iter().find(|k| k.covers(&c.id)) else {
                 continue;
             };
-            if passes(check, CheckState::of(&c.state)) {
-                let place = Place::new(Component::Check, check.id);
-                self.change(|f, now_ms, fx| f.pass(check.code.code, &place, now_ms, fx));
+            let state = CheckState::of(&c.state);
+            if check.runs == Runs::DoctorOnly || passes(check, state) {
+                self.raise_or_pass(check, &c.id, state, &c.detail, None);
             }
         }
     }
@@ -972,12 +1066,12 @@ pub fn torch_build_of(build: &TorchBuild) -> (CheckState, String) {
 }
 
 /// Whether `state` is a pass of `check`: `ok`, `fixed`, or an `info` of a check whose finding
-/// needs you (module docs).
+/// needs you (module docs), never a `warning`.
 fn passes(check: &Check, state: CheckState) -> bool {
     match state {
         CheckState::Ok | CheckState::Fixed => true,
         CheckState::Info => check.severity == Severity::Problem,
-        CheckState::Problem | CheckState::Skipped => false,
+        CheckState::Problem | CheckState::Warning | CheckState::Skipped => false,
     }
 }
 
@@ -1031,7 +1125,7 @@ pub async fn run_by_themselves(
             }
             tokio::select! {
                 () = stop.cancelled() => return,
-                _ = d.run_one(&check, &mut shared) => {}
+                _ = d.run_one(&check, check.id, &mut shared) => {}
             }
         }
         let kick = d.checks.app_started.clone();

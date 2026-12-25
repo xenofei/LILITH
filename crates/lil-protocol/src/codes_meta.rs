@@ -404,6 +404,22 @@ pub const META: &[(&CodeSpec, CodeMeta)] = &[
         &c::CHECK_INSTRUCTION_FILES,
         QUIET.with_fixes(&[FixId::RunCheckAgain]),
     ),
+    (
+        &c::CHECK_BACKUP_RESTIC,
+        NEEDS_YOU.with_fixes(&[FixId::RunCheckAgain]),
+    ),
+    (
+        &c::CHECK_BACKUP_DESTINATIONS,
+        NEEDS_YOU.with_fixes(&[FixId::RunCheckAgain]),
+    ),
+    (
+        &c::CHECK_BACKUP_DRIVE,
+        NEEDS_YOU.with_fixes(&[FixId::RunCheckAgain]),
+    ),
+    (
+        &c::CHECK_BACKUP_AGE,
+        NEEDS_YOU.with_fixes(&[FixId::RunCheckAgain]),
+    ),
 ];
 
 /// `code`'s metadata, or `None` for a code that has none.

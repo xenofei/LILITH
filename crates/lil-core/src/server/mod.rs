@@ -829,12 +829,15 @@ async fn start_serving_unboxed(
     diagnostics.set_checks(
         crate::diagnostics::checks::registry(),
         CheckSources {
-            doctor: Some(DoctorChecks::new(
-                hub.clone(),
-                cfg.probe.clone(),
-                &cfg.git_env,
-                registry.all_tools(),
-            )),
+            doctor: Some(
+                DoctorChecks::new(
+                    hub.clone(),
+                    cfg.probe.clone(),
+                    &cfg.git_env,
+                    registry.all_tools(),
+                )
+                .with_backups(registry.backups()),
+            ),
             engine_ready: Arc::new(move || {
                 ready_slot
                     .get()

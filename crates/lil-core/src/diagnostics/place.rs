@@ -43,8 +43,9 @@
 //!   as they are.
 //! - A run of other characters keeps its first; none is left at either end.
 //! - **The subject that is an id.** A volume's subject is its GUID (lower case), and a
-//!   workspace's its id (16 lower-case hex digits): they are the place itself, and stay. A QML
-//!   warning's `:<line>` stays.
+//!   workspace's its id (16 lower-case hex digits): they are the place itself, and stay. So does
+//!   the destination id that ends a backup drive's check (`check:backup.drive.<destination id>`),
+//!   so two drives are two findings. A QML warning's `:<line>` stays.
 //! - At most [`MAX_SUBJECT_CHARS`] characters are kept; a subject that comes out empty is `-`.
 //!   A longer file or QML file name keeps its extension and loses the end of its stem:
 //!   `<first characters of the stem>.png`.
@@ -52,6 +53,8 @@
 use std::fmt;
 
 use lil_platform::path_text::{PATH, kept_file_name};
+
+use crate::backup::secret::is_destination_id;
 
 /// A place's component (Appendix M). `events` defines it, so that the reporting route every
 /// module uses names no type of this module.
@@ -72,6 +75,7 @@ impl Place {
         let subject = subject.trim();
         let subject = match component {
             Component::Workspace if is_workspace_id(subject) => subject.to_string(),
+            Component::Check if is_drive_check(subject) => subject.to_string(),
             Component::Volume => volume_guid(subject).unwrap_or_else(|| clean(subject)),
             Component::Qml => qml(subject),
             Component::File => exact_file_name(subject),
@@ -156,6 +160,12 @@ fn absolute(s: &str) -> bool {
 /// A workspace id: 16 lower-case hex digits.
 fn is_workspace_id(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A backup drive's check: `backup.drive.<destination id>`.
+fn is_drive_check(s: &str) -> bool {
+    s.strip_prefix("backup.drive.")
+        .is_some_and(is_destination_id)
 }
 
 /// The first GUID (`8-4-4-4-12` hex digits) in `s`, in lower case.
@@ -467,6 +477,18 @@ mod tests {
             "qml:Main.qml:7"
         );
         assert_eq!(place(Component::Engine, ""), "engine:-");
+    }
+
+    #[test] // spec: QA-113
+    fn each_backup_drives_check_is_a_place_of_its_own() {
+        for id in ["backup.drive.dst_0a1b2c3d", "backup.drive.dst_90817263"] {
+            assert_eq!(place(Component::Check, id), format!("check:{id}"));
+        }
+        // An id at any other check's place goes, as from any subject.
+        assert_eq!(
+            place(Component::Check, "backup.age.dst_0a1b2c3d"),
+            "check:backup.age.dst"
+        );
     }
 
     #[test] // spec: QA-113

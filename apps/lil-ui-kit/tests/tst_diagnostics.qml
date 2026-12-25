@@ -2832,6 +2832,11 @@ TestCase {
                                      offered), "To have LILITH check this again, make this workspace the default.")
         compare(Words.notCheckedTodo(core, Shapes.notCheckedFindings()[1], offered), "", "a full drive's page names no button")
         compare(Words.notCheckedTodo(core, f, []), "", "not listed, or the list isn't read")
+        const removed = Shapes.notCheckedFindings()[2]
+        verify(Words.notCheckedText(removed).indexOf("this backup drive was removed") > 0)
+        verify(Words.notCheckedTodo(core, removed, []).indexOf("there is nothing to do: dismiss this") > 0)
+        compare(Words.placeText(core, removed.place, {}), "a backup drive")
+        compare(Words.placeText(core, "check:backup.restic", {}), "a setup check")
         const actions = [0, 1, 2, 3, 4].map(i => detail.actionRepeater.itemAt(i)).filter(b => b.visible)
         compare(actions.map(b => b.text), ["Dismiss"])
         verifyPlainWords(ownTexts(panel), counted.findings.map(f => f.code))

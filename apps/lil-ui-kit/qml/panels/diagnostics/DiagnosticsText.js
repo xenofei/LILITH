@@ -176,7 +176,7 @@ function ownerText(core, place, names) {
     case "qt":
         return "the app's interface"
     case "check":
-        return "a setup check"
+        return subject.startsWith("backup.drive.") ? "a backup drive" : "a setup check"
     case "cap":
         return subject === "monthly" ? "the monthly spending cap" : "a spending cap"
     case "hardware":
@@ -226,13 +226,16 @@ function onlyDismissedText(finding) {
 }
 
 // The last group's heading and its line: the open findings at a drive or a workspace LILITH doesn't
-// look at any more (`not_checked`; Appendix M "Not checked any more").
+// look at any more, or of a backup drive that was removed (`not_checked`; Appendix M "Not checked
+// any more").
 const notCheckedHeading = "Not checked any more"
 const notCheckedLine = "LILITH no longer looks at these places, so it can't tell whether these problems are still there."
 // Such a finding's page's line, by its place, or "".
 function notCheckedText(finding) {
     if (!finding || !finding.not_checked)
         return ""
+    if (finding.code === "check.backup.drive")
+        return "LILITH no longer checks this, because this backup drive was removed. It stays here until you dismiss it."
     return String(finding.place).startsWith("volume:")
          ? "LILITH no longer checks this, because it doesn't use this drive any more. It stays here until you dismiss it or LILITH uses the drive again."
          : "LILITH no longer checks this, because this workspace isn't open and isn't the default. It stays here until you dismiss it or LILITH looks there again."
@@ -240,9 +243,14 @@ function notCheckedText(finding) {
 
 // The way back for one at a workspace, under its page's "What to do", or "": only the default one's
 // buttons work, and only one of `offered` (ids) can be made the default. A page names its buttons in
-// quotes, as findings.rs checks. A drive's page names none, so nothing is said there.
+// quotes, as findings.rs checks. A full drive's page names none, so nothing is said there; a removed
+// backup drive's page asks for what is over with the drive.
 function notCheckedTodo(core, finding, offered) {
-    if (!finding || !finding.not_checked || !offered.some(id => finding.place === "workspace:" + id))
+    if (!finding || !finding.not_checked)
+        return ""
+    if (finding.code === "check.backup.drive")
+        return "You removed this drive, so there is nothing to do: dismiss this. If you add or reconnect the drive, LILITH checks it again as a new one."
+    if (!offered.some(id => finding.place === "workspace:" + id))
         return ""
     const shipped = page(core, finding.code)
     return shipped && String(shipped.todo).indexOf('"') >= 0

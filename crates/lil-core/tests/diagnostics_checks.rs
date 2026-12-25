@@ -599,6 +599,8 @@ fn a_failing_check_opens_its_finding_and_passing_verifies_it() {
     let want: Vec<&str> = CHECK_IDS
         .iter()
         .copied()
+        // No drive's, as there is none.
+        .chain(["backup.restic", "backup.destinations", "backup.age"])
         .chain(["git_floor", "torch_build"])
         .collect();
     assert_eq!(ids, want);

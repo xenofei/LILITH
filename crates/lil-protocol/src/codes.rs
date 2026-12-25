@@ -598,6 +598,14 @@ pub const CHECK_INSTRUCTION_WORKSPACE_FOLDER: CodeSpec = spec(
 );
 pub const CHECK_INSTRUCTION_FILES: CodeSpec =
     spec("check.instruction.files", C::UserFixable, R::Never, false);
+// Its backup checks (OPS-103), `check.backup.drive` for every drive's.
+pub const CHECK_BACKUP_RESTIC: CodeSpec =
+    spec("check.backup.restic", C::UserFixable, R::Never, false);
+pub const CHECK_BACKUP_DESTINATIONS: CodeSpec =
+    spec("check.backup.destinations", C::UserFixable, R::Never, false);
+pub const CHECK_BACKUP_DRIVE: CodeSpec =
+    spec("check.backup.drive", C::UserFixable, R::Never, false);
+pub const CHECK_BACKUP_AGE: CodeSpec = spec("check.backup.age", C::UserFixable, R::Never, false);
 
 /// Every code, in table order.
 pub const ALL: &[&CodeSpec] = &[
@@ -747,6 +755,10 @@ pub const ALL: &[&CodeSpec] = &[
     &CHECK_CLAUDE_RULES,
     &CHECK_INSTRUCTION_WORKSPACE_FOLDER,
     &CHECK_INSTRUCTION_FILES,
+    &CHECK_BACKUP_RESTIC,
+    &CHECK_BACKUP_DESTINATIONS,
+    &CHECK_BACKUP_DRIVE,
+    &CHECK_BACKUP_AGE,
 ];
 
 #[cfg(test)]
@@ -1108,6 +1120,10 @@ mod tests {
             false,
         ),
         ("check.instruction.files", C::UserFixable, R::Never, false),
+        ("check.backup.restic", C::UserFixable, R::Never, false),
+        ("check.backup.destinations", C::UserFixable, R::Never, false),
+        ("check.backup.drive", C::UserFixable, R::Never, false),
+        ("check.backup.age", C::UserFixable, R::Never, false),
     ];
 
     /// `^[a-z_]+(\.[a-z_]+)+$`
@@ -1121,7 +1137,7 @@ mod tests {
 
     #[test] // spec: QA-003, QA-004, QA-005
     fn code_specs_follow_the_table() {
-        assert_eq!(TABLE.len(), 146);
+        assert_eq!(TABLE.len(), 150);
         assert_eq!(ALL.len(), TABLE.len());
         for (spec, (code, category, retry, provisional)) in ALL.iter().zip(TABLE) {
             assert_eq!(spec.code, *code);

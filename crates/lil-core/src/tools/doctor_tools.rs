@@ -110,7 +110,9 @@
 //! `workspace.doctor {fix: false}` does, so it changes nothing; Diagnostics' checks registry
 //! runs them by themselves and for `diagnostics.check_run`. A check that `workspace.doctor`
 //! leaves out when it doesn't apply (`legacy.unreadable`, `legacy.stray_file`,
-//! `legacy.sealed_refs`, `instruction.*`) is `ok` there, saying so.
+//! `legacy.sealed_refs`, `instruction.*`) is `ok` there, saying so. The backup checks are named
+//! checks too ([`BACKUP_CHECK_IDS`]; [`DoctorChecks::backup`]): one runs alone, so asking for the
+//! tool opens no drive, and none needs the workspace's folder.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -132,7 +134,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::backup_tools::Backups;
+use super::backup_tools::{Backups, DRIVE_CHECK};
 use super::registry::{CallCtx, Registry, typed_tool};
 use super::workspace_tools::{
     GITATTRIBUTES_ENTRY, GITIGNORE_ENTRIES, HookState, LFS_BEGIN, LFS_CLASSES, LFS_END, LfsBlock,
@@ -172,7 +174,7 @@ const OK: &str = "ok";
 /// The `fixed` state.
 const FIXED: &str = "fixed";
 /// The `problem` state.
-const PROBLEM: &str = "problem";
+pub(crate) const PROBLEM: &str = "problem";
 /// The `info` state: worth knowing, nothing to do.
 const INFO: &str = "info";
 /// The `skipped` state: left as it is on purpose.
@@ -203,6 +205,15 @@ pub const CHECK_IDS: [&str; 22] = [
     "claude.rules",
     "instruction.workspace_folder",
     "instruction.files",
+];
+
+/// The backup checks' ids in the registry, in `workspace.doctor`'s order after [`CHECK_IDS`]:
+/// `backup.drive` is every drive's, `backup.drive.<destination id>` each.
+pub const BACKUP_CHECK_IDS: [&str; 4] = [
+    "backup.restic",
+    "backup.destinations",
+    "backup.drive",
+    "backup.age",
 ];
 
 /// Git's global option that skips the operations that take optional locks (QA-108).
@@ -294,7 +305,7 @@ pub type DoctorResultsSlot = Arc<OnceLock<Arc<dyn DoctorResults>>>;
 /// What the tool keeps: the core's probe and git environment (with `GIT_OPTIONAL_LOCKS=0`), how
 /// long one git run may take, every registered tool's descriptor (set once every tool is
 /// registered), where its results go, and the backup services (set when the backup tools are
-/// registered; empty for the named checks, which run none of the backup checks).
+/// registered; empty in a core that serves none).
 struct Doctor {
     probe: Arc<dyn Probe>,
     git_env: Arc<Vec<(OsString, OsString)>>,
@@ -384,16 +395,60 @@ impl DoctorChecks {
 
     /// These checks with `limit` for each git run, in place of [`GIT_RUN_LIMIT`].
     #[must_use]
-    pub fn with_git_limit(mut self, limit: Duration) -> DoctorChecks {
-        self.doctor = Arc::new(Doctor {
+    pub fn with_git_limit(self, limit: Duration) -> DoctorChecks {
+        self.with(|d| d.git_limit = limit)
+    }
+
+    /// These checks with the backup services' slot ([`Registry::backups`]), for the backup
+    /// checks.
+    #[must_use]
+    pub fn with_backups(self, backups: Arc<OnceLock<Arc<Backups>>>) -> DoctorChecks {
+        self.with(|d| d.backups = backups)
+    }
+
+    fn with(mut self, set: impl FnOnce(&mut Doctor)) -> DoctorChecks {
+        let mut doctor = Doctor {
             probe: self.doctor.probe.clone(),
             git_env: self.doctor.git_env.clone(),
-            git_limit: limit,
+            git_limit: self.doctor.git_limit,
             tools: self.doctor.tools.clone(),
             results: self.doctor.results.clone(),
             backups: self.doctor.backups.clone(),
-        });
+        };
+        set(&mut doctor);
+        self.doctor = Arc::new(doctor);
         self
+    }
+
+    /// Runs the backup check `id` alone (module docs): the drives are looked at, not the
+    /// workspace's folder. The default workspace's id comes with `backup.age`'s result, which is
+    /// about it.
+    ///
+    /// # Errors
+    /// The check couldn't start, `skipped`: the core serves no backups, or `backup.age` has no
+    /// default workspace.
+    pub async fn backup(&self, id: &str) -> Result<(Option<String>, DoctorCheck), DoctorCheck> {
+        let cant_start = |why| Err(DoctorCheck::new(id, SKIPPED, why));
+        let Some(backups) = self.doctor.backups.get() else {
+            return cant_start("this core serves no backups; skipped");
+        };
+        let about = if id == "backup.age" {
+            let Some(workspace) = self.hub.default_id() else {
+                return cant_start("no default workspace; skipped");
+            };
+            Some(workspace)
+        } else {
+            None
+        };
+        let (id, state, detail) = backups.doctor_check(id, about.as_deref()).await;
+        Ok((about, DoctorCheck::new(&id, state, detail)))
+    }
+
+    /// The ids of the drives' checks now (`backup.drive.<destination id>`); `None` when they can't
+    /// be told: the list of drives can't be read, or the core serves no backups (yet).
+    pub fn backup_drives(&self) -> Option<Vec<String>> {
+        let drives = self.doctor.backups.get()?.doctor_drives()?;
+        Some(drives.iter().map(|d| format!("{DRIVE_CHECK}{d}")).collect())
     }
 
     /// Runs check `id` ([`CHECK_IDS`]) in the default workspace as `workspace.doctor {fix:
@@ -744,7 +799,14 @@ async fn run(
     )
     .await;
     if let Some(results) = d.results.get() {
-        results.reported(&open.ws.id, &checks);
+        let ran = |id: &str| checks.iter().any(|c| c.id == id);
+        // Left out when there is a drive: the list was read, which is this check's pass.
+        if ran("backup.age") && !ran("backup.destinations") {
+            let listed = DoctorCheck::new("backup.destinations", OK, "");
+            results.reported(&open.ws.id, &[checks.as_slice(), &[listed]].concat());
+        } else {
+            results.reported(&open.ws.id, &checks);
+        }
     }
     let count = |state: &str| checks.iter().filter(|c| c.state == state).count();
     let summary = format!(

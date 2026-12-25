@@ -739,3 +739,23 @@ todo = "Move the workspace out of that folder and register it again, then choose
 happened = "The workspace contains files that Claude Code loads as instructions or settings."
 matters = "Anything there shapes what Claude Code does when it works in the workspace."
 todo = "Look through the list in the details and remove what you don't want there, then choose \"Run the check again\"."
+
+["check.backup.restic"]
+happened = "The program LILITH makes backups with is missing, isn't the one that came with it, or can't be read."
+matters = "Nothing can be backed up or restored until it is back."
+todo = "Install LILITH again, then choose \"Run the check again\". If the details say that another program may be using it, try that button first."
+
+["check.backup.destinations"]
+happened = "The list of your backup drives can't be read, because the settings file it is in is damaged or can't be read."
+matters = "Nothing is backed up while LILITH can't tell which drives to use. The backups already on them are not touched."
+todo = "Repair the part of the file that the details name, then choose \"Run the check again\"."
+
+["check.backup.drive"]
+happened = "A backup drive needs you: its backups can't be read, a test of them found a problem, or another drive is in its place."
+matters = "New backups may not reach this drive, and those already on it may be of no use when you need them."
+todo = "Read the details in the Diagnostics panel. If they name the password, open a terminal and type lil backup reconnect; if they name a problem in the backups, back up again. Then choose \"Run the check again\"."
+
+["check.backup.age"]
+happened = "LILITH's own record of when this workspace was last backed up can't be read."
+matters = "It can't tell you how old your newest backup is. The backups on your drives are not touched."
+todo = "Choose \"Run the check again\". If it comes back, back up in the Backups panel, which writes the record anew."

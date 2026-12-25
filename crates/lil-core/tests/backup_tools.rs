@@ -10,6 +10,8 @@
 //! durations are failure deadlines only (QA-031).
 
 mod common;
+#[path = "backup_tools/doctor.rs"]
+mod doctor;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -440,6 +442,9 @@ struct Fx {
     /// The next start's `Setup::left_retry` and `Setup::away_poll`, when a test changes them.
     left_retry: Option<Duration>,
     away_poll: Option<Duration>,
+    /// The next start's `CoreConfig::checks_every`: how often the diagnostics checks run by
+    /// themselves, `None` for never.
+    checks_every: Option<Duration>,
     /// Set while [`Fx::panel`] says hello: this process is the test app then.
     as_app: Arc<AtomicBool>,
     /// Set when a hold at one of the core's fail points ran out (`failpoints.hold_ran_out`)
@@ -505,6 +510,7 @@ impl Fx {
             sheet_ack_within: None,
             left_retry: None,
             away_poll: None,
+            checks_every: None,
             as_app: Arc::new(AtomicBool::new(false)),
             hold_ran_out,
             drive,
@@ -528,6 +534,7 @@ impl Fx {
             ids: self.ids.clone(),
             deliver_within: self.deliver_within.unwrap_or(base.deliver_within),
             test_parent_pid: None,
+            checks_every: self.checks_every,
             inspector: Arc::new(McpHere {
                 dir: self.env.root().join("mcp"),
                 as_app: self.as_app.clone(),
@@ -9051,7 +9058,7 @@ fn reconnect_holds_the_backup_lock_and_a_draining_core_refuses_new_ones() {
         drive_line(&fx, &blue),
         line(
             &format!("backup.drive.{blue}"),
-            "ok",
+            "skipped",
             "backup drive BLUE: connected; its backups aren't opened while LILITH reconnects \
              a backup drive"
         )
@@ -9600,7 +9607,7 @@ fn the_doctor_warns_of_old_backups_and_leaves_a_running_drive_unopened() {
         drive_line(&fx, &id),
         line(
             &format!("backup.drive.{id}"),
-            "ok",
+            "skipped",
             "backup drive BLUE: connected; its backups aren't opened while a backup or a \
              restore runs"
         )

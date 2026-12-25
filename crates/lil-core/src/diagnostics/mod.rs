@@ -722,14 +722,18 @@ impl Diagnostics {
         findings
     }
 
-    /// Runs `change` on the findings, told which workspaces the core looks at now, after the
-    /// snoozes whose time has come end, and applies what it did.
+    /// Runs `change` on the findings, told which workspaces and backup drives the core looks at
+    /// now, after the snoozes whose time has come end, and applies what it did.
     fn change<T>(&self, change: impl FnOnce(&mut Findings, i64, &mut Effects) -> T) -> T {
         let now_ms = store::ms(self.clock.utc_now());
         let workspaces = self.sources.workspaces.as_ref().and_then(|ids| ids());
+        // The drives' list is read from `suite.toml` each time, so only while it can matter.
+        let drives = lock(&self.findings).at_a_backup_drive();
+        let drives = drives.then(|| self.doctor()?.backup_drives()).flatten();
         let mut findings = self.kept_findings();
         let mut fx = Effects::default();
         findings.workspaces(workspaces, &mut fx);
+        findings.backup_drives(drives.map(BTreeSet::from_iter), &mut fx);
         findings.wake(now_ms, &mut fx);
         let out = change(&mut findings, now_ms, &mut fx);
         self.apply(&findings, fx);
