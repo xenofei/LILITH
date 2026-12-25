@@ -1408,7 +1408,7 @@ mod tests {
         let fs = crate::store::fsops::append_line_locked(&folder, "x")
             .unwrap_err()
             .to_string();
-        // A ref is cut as a path too, so a ref names the thing first and comes last as well.
+        // A ref is cut as a path too, so a parser's reason holds nothing of the ref.
         let no_version = "lil://0123456789abcdef/sample/sample_name"
             .parse::<lil_schema::AssetRef>()
             .unwrap_err();
@@ -1425,9 +1425,8 @@ mod tests {
             "an input of an asset",
             json!({"asset_id": "sample_name"}),
         );
-        // Each sample, and for each of its lines whether the line names a path or ref (which
-        // the cut must find, last, after ": ") or holds none (a why on a line of its own, which
-        // the cut must leave whole).
+        // Each sample, and for each of its lines whether the line names a path (which the cut
+        // must find, last, after ": ") or holds none (which the cut must leave whole).
         let one = &[true][..];
         let texts: [(String, &[bool]); 10] = [
             // A run file's name is in the error's data alone.
@@ -1436,8 +1435,8 @@ mod tests {
             (take, &[false]),
             (crate::projects::unknown_project("sample").message, one),
             (fs, one),
-            (no_version, one),
-            (bad_link, one),
+            (no_version, &[false]),
+            (bad_link, &[false]),
             (redirects.message, &[false, true]),
             // Two texts that name a file by its constant, the why on a line of its own.
             (
