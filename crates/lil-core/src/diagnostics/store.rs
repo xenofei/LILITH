@@ -54,31 +54,29 @@
 //!   clock's monotonic time:
 //!   first the rows of `occurrences`, `errors`, `events` and `runs` older than [`KEEP_FOR`],
 //!   and the environment records stored that long ago that no occurrence or run names any more,
-//!   and each closed finding, with its keys and fix runs (but [`undone_put_backs`]), once its close and its last occurrence
-//!   are both that old and none of its occurrences is left (the same problem met again is a new
-//!   finding; [`Store::take_forgotten`] tells Diagnostics);
-//!   then the oldest of `occurrences`, `errors` and `events` until the file's pages are under
-//!   [`STORE_CAP`]. A pinned row is never
-//!   pruned by these: an occurrence of an open finding (any state but `verified_fixed` and
-//!   `dismissed`) or of one verified fixed less than [`PINNED_AFTER_FIX`] ago; nor is a run
-//!   a kept occurrence happened in, or the run such a finding's "what changed" compares
-//!   against, and so neither is their record. When pinned
-//!   evidence passes [`PINNED_CAP`], the largest finding's middle occurrences go first (it
-//!   keeps its first [`KEEP_FIRST`] and last [`KEEP_LAST`]), then the next largest's, until
-//!   it is under the cap or every finding is down to its ends. Each finding's middle goes
-//!   oldest first, only as much of it as brings the evidence under the cap.
-//!   The events within [`INCIDENT_MARGIN`] of a pinned occurrence are evidence too, and so are
-//!   the log lines ([`super::kept_logs`]): kept as long as it is, in what the occurrences leave
-//!   of [`PINNED_CAP`], the events first, the newest of each first. The freed pages
-//!   are given back to the file system (`auto_vacuum = INCREMENTAL`).
+//!   and each closed finding, with its keys and fix runs (but [`undone_put_backs`]), once its close
+//!   and its last occurrence are both that old and none of its occurrences is left (the same
+//!   problem met again is a new finding; [`Store::take_forgotten`] tells Diagnostics); then the
+//!   oldest of `occurrences`, `errors` and `events` until the file's pages are under [`STORE_CAP`].
+//!   A pinned row is never pruned by these: an occurrence of an open finding (any state but
+//!   `verified_fixed` and `dismissed`) or of one verified fixed less than [`PINNED_AFTER_FIX`] ago;
+//!   nor is a run a kept occurrence happened in, or the run such a finding's "what changed"
+//!   compares against, and so neither is their record. When pinned evidence passes [`PINNED_CAP`],
+//!   the largest finding's middle occurrences go first (it keeps its first [`KEEP_FIRST`] and last
+//!   [`KEEP_LAST`]), then the next largest's, until it is under the cap or every finding is down to
+//!   its ends. Each finding's middle goes oldest first, only as much of it as brings the evidence
+//!   under the cap. The events within [`INCIDENT_MARGIN`] of a pinned occurrence are evidence too,
+//!   and so are the log lines ([`super::kept_logs`]): kept as long as it is, in what the
+//!   occurrences leave of [`PINNED_CAP`], the events first, the newest of each first. The freed
+//!   pages are given back to the file system (`auto_vacuum = INCREMENTAL`).
 //! - **A wrong wall clock** costs no history when it is more than [`CLOCK_KNOWN`] off and is
 //!   set right within a day. Pruning by age waits until the store holds a row
 //!   between [`CLOCK_SETTLED`] and [`CLOCK_KNOWN`] old, so for a day after the clock jumped far
 //!   (or nothing was kept for that long). A clock less far ahead can't be told from a PC that
 //!   was off that long, so it prunes by that much too early, and one that stays wrong is
-//!   trusted once the store has kept rows under it for a day. A row goes by age only when every row written before
-//!   it is that old too, and by size in the order the rows were written, so a row stamped while
-//!   the clock stood behind is never the oldest.
+//!   trusted once the store has kept rows under it for a day. A row goes by age only when every row
+//!   written before it is that old too, and by size in the order the rows were written, so a row
+//!   stamped while the clock stood behind is never the oldest.
 //! - **A store that can't open or write** (Appendix M): [`Store::open`] never fails. A file
 //!   that can't be opened, is read-only, is of a newer version or fails its migration gives a
 //!   store with the same tables in memory (SQLite `:memory:`) for the run; a write that fails

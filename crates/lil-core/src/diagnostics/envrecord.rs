@@ -544,9 +544,9 @@ pub struct Against {
 }
 
 /// A finding's "what changed" (QA-110; [`Diagnostics::what_changed`]): the fields that differ
-/// between the record of its first occurrence and the record of the newest earlier run of the same kind that ended
-/// without it (`against`); with no such run, `against` is null, `fields` empty and `reason`
-/// says why.
+/// between the record of its first occurrence and the record of the newest earlier run of the same
+/// kind that ended without it (`against`); with no such run, `against` is null, `fields` empty and
+/// `reason` says why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct WhatChanged {
     #[schemars(required)]
@@ -905,7 +905,8 @@ impl Diagnostics {
     /// run's kind that ended without it, so a core start's session is compared with a core
     /// start's. When the occurrence's record doesn't hold the same kinds of things as the one it
     /// is compared with ([`EnvRecord::same_kinds`]), its run's stands in, so no model file reads
-    /// as added because one of the two is a job's. Each field, value and name is redacted as an occurrence's message is. It reads the store as committed: flush first.
+    /// as added because one of the two is a job's. Each field, value and name is redacted as an
+    /// occurrence's message is. It reads the store as committed: flush first.
     pub(super) fn what_changed(&self, key: &str, id: &str) -> WhatChanged {
         let Some(runs) = self.store.changed_runs(key, id) else {
             return WhatChanged::none(NoComparison::FirstRunUnknown);

@@ -12,14 +12,14 @@
 //! - `hardware.json`: the telemetry `Snapshot`;
 //! - `engines.json`: `{status: engines.status, environment: engines.environment}`;
 //! - from a finding, `finding.json`: `{finding, known_issue, what_changed, occurrences,
-//!   left_out?, logs_not_kept?}`, the finding as `diagnostics.finding` shows it with its newest 100 occurrence
-//!   rows, oldest first, each with its environment record (`record`), its "what changed"
-//!   (the fields of its record that differ from the record of the run the finding's
-//!   `what_changed` compares against) and the known issue its record matches. Each "what
-//!   changed" names its run as `against: {kind, run, ended}`, `run` being the first 12 hex
-//!   digits of the SHA-256 of the run's key (a job's id, a core start's span id), never the key.
-//!   `logs_not_kept` lists the times of the occurrences whose own time's lines of the core's log
-//!   are gone (its day file, and any kept one that covers it);
+//!   left_out?, logs_not_kept?}`, the finding as `diagnostics.finding` shows it with its newest 100
+//!   occurrence rows, oldest first, each with its environment record (`record`), its "what changed"
+//!   (the fields of its record that differ from the record of the run the finding's `what_changed`
+//!   compares against) and the known issue its record matches. Each "what changed" names its run as
+//!   `against: {kind, run, ended}`, `run` being the first 12 hex digits of the SHA-256 of the run's
+//!   key (a job's id, a core start's span id), never the key. `logs_not_kept` lists the times of
+//!   the occurrences whose own time's lines of the core's log are gone (its day file, and any kept
+//!   one that covers it);
 //! - with a job, `job.json`: `{job: {kind, status, code, created, updated, started?,
 //!   finished?}}`, never its arguments, and, in the full form only, `job_full.json`:
 //!   `{job, tool, arguments, untrusted: true}` (the `JobSummary` and the tool call's arguments);
