@@ -643,7 +643,7 @@ todo = "Reopen the workspace, then choose \"Run the check again\"."
 ["check.workspace.orphans"]
 happened = "The workspace has orphans: output files that no asset lists, probably left by a crash."
 matters = "They take space and stay hidden from your projects, and the suite never removes them by itself."
-todo = "Put each orphan back or move it to the trash from its own finding, then choose \"Run the check again\"."
+todo = "Put each orphan back or move it to the trash from its own finding, then choose \"Run the check again\". One in a sealed version folder or a workspace data folder can't be moved this way; look at it yourself."
 
 ["check.workspace.needs_repair"]
 happened = "Some manifests or other files in the workspace can't be read, so the suite leaves them untouched."
@@ -676,7 +676,7 @@ matters = "Sealed versions are never rewritten, and those links still work."
 todo = "Leave them as they are; nothing needs to change. Choose \"Run the check again\" to look at the workspace anew."
 
 ["check.claude.rules"]
-happened = "Claude Code's settings file in the workspace can't be read, or isn't in the form the suite expects."
+happened = "Claude Code's settings file in the workspace isn't in the form the suite expects."
 matters = "The suite can't see or add its permission rules there, so Claude Code may ask you about everyday tools; the suite's own confirmations still apply."
 todo = "Repair the file or take it back from Git, then choose \"Run the check again\"."
 

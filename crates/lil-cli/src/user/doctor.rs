@@ -12,7 +12,8 @@
 //!    core can't start, so step 3 is skipped (`problem: workspace checks skipped — the core
 //!    can't start`).
 //! 2. `suite.toml` ([`inspect_suite_toml`]), never through the `cli` workspace chain, so a stale
-//!    default is reported, not refused. Without a default workspace step 3 is skipped.
+//!    default is reported, not refused. Without a default workspace step 3 is skipped, and so
+//!    it is when its folder can't be found or can't be listed, which is a `problem:`.
 //!
 //!    Step 2b: the default workspace's `state.db` in its local folder ([`workspace_state_db`];
 //!    plan-2b Minor 7), checked and set aside exactly as in step 1. While a problem remains the
@@ -175,16 +176,28 @@ pub(super) fn run(global: &GlobalArgs) -> Result<i32, Exit> {
         }
         SuiteTomlState::DefaultMissing(path) => {
             report.problem(&format!(
-                "the default workspace {} no longer exists — run lil workspace use \"<path>\" \
-                 with the workspace to use",
+                "the default workspace {} can't be found — if it is on a drive that isn't \
+                 connected, connect the drive; else choose the workspace to use with lil \
+                 workspace use \"<path>\"",
                 path.display()
             ));
             None
         }
-        SuiteTomlState::Ok { default, id } => {
-            report.ok(&format!("default workspace: {}", default.display()));
-            Some((default, id))
-        }
+        // The workspace checks can look at nothing then, and each is `skipped`.
+        SuiteTomlState::Ok { default, id } => match std::fs::read_dir(&default) {
+            Ok(_) => {
+                report.ok(&format!("default workspace: {}", default.display()));
+                Some((default, id))
+            }
+            Err(e) => {
+                report.problem(&format!(
+                    "the default workspace {} can't be read: {e} — check that your Windows \
+                     account may open the folder, then run lil doctor again",
+                    default.display()
+                ));
+                None
+            }
+        },
     };
     if let Some(skipped) = blocked {
         report.problem(&skipped);

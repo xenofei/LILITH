@@ -79,7 +79,8 @@ pub const NO_FILE_IDS_WARNING: &str = "This volume can't track files by ID, so c
 /// remote or a cloud sync root, or the folder carries the cloud-files attributes. `None` when the
 /// volume's facts or the folder's attributes can't be read and the other doesn't say that it is.
 /// The diagnostics bundle's save step (`diagnostics.bundle_destination`) asks it; the workspace
-/// check ([`volume_warnings`]) makes the same test, and takes what it can't read as not synced.
+/// check asks it too, and an open's warnings ([`volume_warnings`]) make the same test, taking what
+/// they can't read as not synced.
 pub(crate) fn synced(probe: &dyn Probe, path: &Path) -> Option<bool> {
     let volume = probe.volume_info(path).map(|i| volume_synced(&i));
     let folder = cloud_attributes(probe, path);

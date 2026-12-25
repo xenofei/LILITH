@@ -213,6 +213,7 @@ fn doctor_with_a_stale_default_reports_it_and_still_runs() {
             .iter()
             .any(|l| l.starts_with("problem: the default workspace")
                 && l.contains(&gone.display().to_string())
+                && l.contains("connect the drive")
                 && l.contains("lil workspace use \"")),
         "{out:?}"
     );
@@ -220,6 +221,37 @@ fn doctor_with_a_stale_default_reports_it_and_still_runs() {
         lines.contains(&"ok: no suite state database yet; the core creates one when it starts"),
         "{out:?}"
     );
+}
+
+/// A workspace folder that is there but can't be listed is one `problem`, and no check that
+/// could look at nothing runs.
+#[test] // spec: CORE-040, QA-108
+fn doctor_reports_a_workspace_folder_it_cannot_list() {
+    let env = TestEnv::new();
+    let ws = env.make_workspace("shut");
+    env.register_workspace(&ws, true);
+    let icacls = |args: [&str; 2]| {
+        let done = std::process::Command::new("icacls")
+            .arg(&ws)
+            .args(args)
+            .output()
+            .expect("icacls");
+        assert!(done.status.success(), "{done:?}");
+    };
+    icacls(["/deny", "*S-1-1-0:(RD)"]);
+    let out = env.lil(&["doctor"]);
+    icacls(["/remove:d", "*S-1-1-0"]);
+
+    assert_eq!(out.code, 1, "{out:?}");
+    let shown = ws.display().to_string();
+    let lines = printed(&out);
+    let named: Vec<_> = lines
+        .iter()
+        .filter(|l| l.starts_with("problem:") && l.contains(&shown))
+        .collect();
+    assert_eq!(named.len(), 1, "{out:?}");
+    assert!(named[0].contains("can't be read"), "{out:?}");
+    assert!(!out.stdout.contains("skipped: "), "{out:?}");
 }
 
 #[test] // spec: CORE-004, ARCH-018

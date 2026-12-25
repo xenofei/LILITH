@@ -11,6 +11,8 @@
 //! (QA-031).
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,18 +32,21 @@ use lil_core::identity::TrustedDirs;
 use lil_core::lifecycle::{DrainReason, IDLE_EXIT_AFTER, Lifecycle};
 use lil_core::state::StateRegistry;
 use lil_core::store::FailPoints;
-use lil_core::tools::DoctorChecks;
+use lil_core::tools::{DoctorCheck, DoctorChecks, DoctorResults, Registry, register_doctor_tools};
 use lil_core::watch::WatchConfig;
 use lil_core::workspace::WorkspaceHub;
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
 use lil_platform::Clock;
 use lil_platform::fs::SystemProbe;
+use lil_protocol::CallerKind;
 use lil_protocol::codes_meta::{self, FixId};
 use lil_testkit::files::write_file;
 use lil_testkit::{FakeClock, FakeComfy, RawPipe, SeqIds, TestApp, TestEnv, ensure_built};
 use serde_json::{Value, json};
 use tokio::net::windows::named_pipe::ServerOptions;
 use tokio_util::sync::CancellationToken;
+
+mod common;
 
 const DEADLINE: Duration = Duration::from_secs(60);
 /// The loop's look in the in-process tests.
@@ -250,44 +255,63 @@ async fn each_check_at_most_every_6_hours() {
     looping.await.unwrap();
 }
 
+/// A check that couldn't start (the engine it needs is stopped) is tried again a minute on, not
+/// 6 hours on, and not in a tight loop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-108
-async fn a_skipped_run_does_not_count_and_is_retried_later() {
+async fn a_check_that_could_not_start_is_tried_again_in_a_minute() {
     let env = TestEnv::new();
     let clock = FakeClock::new();
     let (d, _events) = diagnostics(&env, &clock).await;
-    let (check, count, state) = switched("git.core_longpaths", Runs::Start);
-    d.set_checks(vec![check], CheckSources::default());
+    let (mut check, count) = counted("torch_build", Runs::Start, CheckState::Ok);
+    check.needs_engine = true;
+    let ready = Arc::new(AtomicBool::new(false));
+    let read = ready.clone();
+    let sources = CheckSources {
+        engine_ready: Arc::new(move || read.load(Ordering::SeqCst)),
+        ..CheckSources::default()
+    };
+    d.set_checks(vec![check], sources);
     let (stop, looping) = loop_start_checks(&d);
-    wait_for("the check at start", || runs(&count) == 1).await;
+    let skipped = || d.checks()[0].state == Some(CheckState::Skipped);
+    wait_for("the check skipped", skipped).await;
 
-    // 6 hours on it is due again, and skipped (no default workspace, say).
-    clock.advance(CHECK_INTERVAL);
-    *state.lock().unwrap() = CheckState::Skipped;
-    d.app_started();
-    wait_for("the check skipped", || runs(&count) == 2).await;
-
-    // Not tried again in a tight loop: each app's start looks, nothing runs for a minute.
+    ready.store(true, Ordering::SeqCst);
     for _ in 0..3 {
         d.app_started();
         tokio::time::sleep(PAUSE / 3).await;
     }
-    assert_eq!(
-        runs(&count),
-        2,
-        "a skipped check waits before it is tried again"
-    );
-
-    // A minute on it is tried again: the skipped run didn't count towards the 6 hours.
+    assert_eq!(runs(&count), 0, "tried again at once");
     clock.advance(RETRY_SKIPPED);
-    *state.lock().unwrap() = CheckState::Ok;
     d.app_started();
-    wait_for("the check tried again", || runs(&count) == 3).await;
+    wait_for("the check tried again", || runs(&count) == 1).await;
 
     // That run counted: not due again.
     clock.advance(RETRY_SKIPPED);
     d.app_started();
     tokio::time::sleep(PAUSE).await;
-    assert_eq!(runs(&count), 3, "ran a minute ago");
+    assert_eq!(runs(&count), 1, "ran a minute ago");
+    stop.cancel();
+    looping.await.unwrap();
+}
+
+/// A check that did its work and couldn't tell costs as much as one that could: it waits its
+/// interval too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-108
+async fn a_check_that_ran_and_was_skipped_waits_its_interval() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, _events) = diagnostics(&env, &clock).await;
+    let (check, count) = counted("sealed.readonly", Runs::Start, CheckState::Skipped);
+    d.set_checks(vec![check], CheckSources::default());
+    let (stop, looping) = loop_start_checks(&d);
+    wait_for("the check at start", || runs(&count) == 1).await;
+    clock.advance(CHECK_INTERVAL - Duration::from_secs(1));
+    d.app_started();
+    tokio::time::sleep(PAUSE).await;
+    assert_eq!(runs(&count), 1, "a second short of 6 h");
+    clock.advance(Duration::from_secs(1));
+    d.app_started();
+    wait_for("the check at 6 h", || runs(&count) == 2).await;
     stop.cancel();
     looping.await.unwrap();
 }
@@ -741,6 +765,116 @@ fn a_report_only_doctor_pass_makes_at_most_four_git_runs() {
     assert!(runs.len() <= 4, "{} runs: {runs:#?}", runs.len());
 }
 
+/// A hub over `env`'s workspaces, in process.
+fn hub(env: &TestEnv, clock: &Arc<FakeClock>) -> Arc<WorkspaceHub> {
+    let fatal = Arc::new(|what: &str| panic!("unexpected fatal report: {what}"));
+    let states = Arc::new(StateRegistry::open(&env.env, fatal).expect("the suite state.db"));
+    WorkspaceHub::new(
+        env.env.clone(),
+        states,
+        Arc::new(EventBus::new(clock.clone())),
+        clock.clone(),
+        Arc::new(SeqIds::new()),
+        FailPoints::none(),
+        Arc::new(SystemProbe),
+        WatchConfig::default(),
+    )
+}
+
+/// The doctor's named checks over `env`'s default workspace, in process.
+fn doctor_checks(
+    env: &TestEnv,
+    clock: &Arc<FakeClock>,
+    git_env: &[(OsString, OsString)],
+) -> DoctorChecks {
+    DoctorChecks::new(
+        hub(env, clock),
+        Arc::new(SystemProbe),
+        git_env,
+        Arc::default(),
+    )
+}
+
+/// The checks that share what they read are computed once in a pass that runs by itself, not
+/// once for each of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-108
+#[allow(clippy::disallowed_methods)] // the test makes git's trace folder
+async fn a_pass_by_itself_reads_the_git_config_once() {
+    let env = TestEnv::new();
+    let ws = git_fixture(&env);
+    let trace = env.root().join("git trace");
+    std::fs::create_dir_all(&trace).unwrap();
+    let clock = FakeClock::new();
+    let (d, _events) = diagnostics(&env, &clock).await;
+    let mut git_env = env.git_env();
+    git_env.push(("GIT_TRACE2_EVENT".into(), trace.clone().into()));
+    let (last, ended) = counted("git_floor", Runs::Start, CheckState::Ok);
+    let mut list: Vec<Check> = registry()
+        .into_iter()
+        .filter(|c| c.id.starts_with("git."))
+        .map(|c| Check {
+            runs: Runs::Start,
+            ..c
+        })
+        .collect();
+    let ids: Vec<&str> = list.iter().map(|c| c.id).collect();
+    list.push(last);
+    let sources = CheckSources {
+        doctor: Some(doctor_checks(&env, &clock, &git_env)),
+        ..CheckSources::default()
+    };
+    d.set_checks(list, sources);
+    let (stop, looping) = loop_start_checks(&d);
+    wait_for("the pass at start", || runs(&ended) == 1).await;
+    stop.cancel();
+    looping.await.unwrap();
+
+    let listed = d.checks();
+    for id in ids {
+        let check = listed.iter().find(|c| c.id == id).unwrap();
+        assert!(check.state.is_some(), "{id} never ran");
+    }
+    let configs = git_runs(&trace)
+        .into_iter()
+        .filter(|(argv, _)| argv.iter().any(|a| a == "config"))
+        .count();
+    assert_eq!(configs, 1, "reads of the git config");
+
+    // A check's place doesn't name the workspace, so its finding's message does.
+    let place = Place::new(Component::Check, "git.pre_commit");
+    let code = code_of("git.pre_commit").expect("its code");
+    let found = d.finding(&finding_id(code.code, &place)).expect("no hook");
+    let message = &found.occurrences[0].message;
+    assert!(message.contains(&env.workspace_id(&ws)), "{message}");
+}
+
+/// A pass of `workspace.doctor` in another workspace than the default one says nothing about
+/// the default one's findings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-108, QA-114
+async fn a_doctor_pass_elsewhere_verifies_nothing() {
+    let env = TestEnv::new();
+    let ws = git_fixture(&env);
+    let clock = FakeClock::new();
+    let (d, _events) = diagnostics(&env, &clock).await;
+    let sources = CheckSources {
+        doctor: Some(doctor_checks(&env, &clock, &env.git_env())),
+        ..CheckSources::default()
+    };
+    d.set_checks(registry(), sources);
+    let ran = d.run_check("gitignore.entries").await.expect("a check");
+    let finding = ran.finding.expect("the fixture lacks the entries");
+    let passed: DoctorCheck = serde_json::from_value(
+        json!({"id": "gitignore.entries", "state": "ok", "detail": "it has them"}),
+    )
+    .unwrap();
+    let state = || d.finding(&finding.id).expect("it is there").finding.state;
+
+    d.reported("00000000000000ab", std::slice::from_ref(&passed));
+    assert_eq!(state(), State::New, "another workspace's pass");
+    d.reported(&env.workspace_id(&ws), &[passed]);
+    assert_eq!(state(), State::VerifiedFixed, "the default one's");
+}
+
 /// Git run through a trace pipe that nobody reads never gets past its first line: a git that
 /// doesn't answer, without any wait but the limit given.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-108, QA-114
@@ -760,21 +894,8 @@ async fn a_git_that_does_not_answer_in_time_skips_its_checks_and_opens_nothing()
         .collect();
     let mut git_env = env.git_env();
     git_env.push(("GIT_TRACE2_EVENT".into(), pipe.replace('\\', "/").into()));
-    let fatal = Arc::new(|what: &str| panic!("unexpected fatal report: {what}"));
-    let states = Arc::new(StateRegistry::open(&env.env, fatal).expect("the suite state.db"));
-    let hub = WorkspaceHub::new(
-        env.env.clone(),
-        states,
-        Arc::new(EventBus::new(clock.clone())),
-        clock.clone(),
-        Arc::new(SeqIds::new()),
-        FailPoints::none(),
-        Arc::new(SystemProbe),
-        WatchConfig::default(),
-    );
     let limit = Duration::from_millis(300);
-    let doctor = DoctorChecks::new(hub, Arc::new(SystemProbe), &git_env, Arc::default())
-        .with_git_limit(limit);
+    let doctor = doctor_checks(&env, &clock, &git_env).with_git_limit(limit);
     d.set_checks(
         registry(),
         CheckSources {
@@ -821,6 +942,128 @@ async fn a_git_that_does_not_answer_in_time_skips_its_checks_and_opens_nothing()
         );
     }
     drop(unread);
+}
+
+/// With the workspace folder gone while the core keeps it open (its drive unplugged), no check
+/// can look: each is skipped, alone or in `workspace.doctor`, and what was found stays open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-108, QA-114
+#[allow(clippy::disallowed_methods)] // the test holds a lock and moves the folder away
+async fn with_the_workspace_folder_gone_no_check_looks() {
+    let env = TestEnv::new();
+    let ws = git_fixture(&env);
+    let clock = FakeClock::new();
+    let hub = hub(&env, &clock);
+    // Opened read-only (another core has the lock), so no open file keeps the folder there.
+    let lock = ws.join(".lilith").join("core.lock");
+    write_file(&lock, b"");
+    let other_core = std::fs::OpenOptions::new()
+        .write(true)
+        .share_mode(0)
+        .open(&lock)
+        .unwrap();
+    let default = hub.default_ref().expect("the default workspace");
+    let open = hub.open(&default).await.expect("the workspace");
+    open.index.ready().await;
+    drop(other_core);
+    let (d, _events) = diagnostics(&env, &clock).await;
+    let doctor = DoctorChecks::new(hub, Arc::new(SystemProbe), &env.git_env(), Arc::default());
+    let sources = CheckSources {
+        doctor: Some(doctor),
+        ..CheckSources::default()
+    };
+    d.set_checks(registry(), sources);
+    let found: Vec<String> = CHECK_IDS
+        .iter()
+        .map(|id| {
+            let (code, place) = (
+                code_of(id).expect("its code"),
+                Place::new(Component::Check, id),
+            );
+            d.report(code, place.clone(), "it is wrong", Value::Null);
+            finding_id(code.code, &place)
+        })
+        .collect();
+    std::fs::rename(&ws, env.root().join("unplugged")).unwrap();
+
+    for (id, finding) in CHECK_IDS.iter().zip(found) {
+        let ran = d.run_check(id).await.expect("a check");
+        assert_eq!(ran.check.state, CheckState::Skipped, "{:?}", ran.check);
+        let finding = d.finding(&finding).expect("it is there").finding;
+        assert_eq!((finding.state, finding.occurrences), (State::New, 1));
+    }
+
+    let mut reg = Registry::new();
+    register_doctor_tools(
+        &mut reg,
+        Arc::new(SystemProbe),
+        Arc::new(env.git_env()),
+        Arc::default(),
+    );
+    let events = Arc::new(EventBus::new(clock));
+    let mut ctx = common::ctx(&env, CallerKind::Cli, &events);
+    ctx.workspace = Some(open);
+    let args = json!({"fix": true});
+    let done = common::call(&reg, &ctx, "workspace.doctor", args)
+        .await
+        .unwrap();
+    let checks = done["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), CHECK_IDS.len());
+    assert!(checks.iter().all(|c| c["state"] == "skipped"), "{done}");
+    assert!(!ws.exists(), "nothing was written there");
+}
+
+/// What a pass read before `workspace.doctor` reported anew is dropped: it doesn't bring back
+/// what the report verified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-108, QA-114
+async fn a_pass_drops_its_reads_when_the_doctor_reported_in_between() {
+    const FIXED: &str = "git.core_autocrlf";
+    let env = TestEnv::new();
+    let ws = git_fixture(&env);
+    let config = ws.join(".git").join("config");
+    let healthy = std::fs::read(&config).unwrap();
+    write_file(
+        &config,
+        &[healthy.as_slice(), b"[core]\n autocrlf = true\n"].concat(),
+    );
+    let clock = FakeClock::new();
+    let (d, _events) = diagnostics(&env, &clock).await;
+    let (code, place) = (
+        code_of(FIXED).expect("its code"),
+        Place::new(Component::Check, FIXED),
+    );
+    d.report(code, place.clone(), "core.autocrlf is true", Value::Null);
+
+    // The pass reads the config for `git.repository`; then you repair it and run `lil doctor`.
+    let (weak, id) = (Arc::downgrade(&d), env.workspace_id(&ws));
+    let repair = CheckRun::Own(Arc::new(move || -> CheckFuture {
+        write_file(&config, &healthy);
+        let passed = json!({"id": FIXED, "state": "ok", "detail": "it isn't set"});
+        let passed: DoctorCheck = serde_json::from_value(passed).unwrap();
+        weak.upgrade().unwrap().reported(&id, &[passed]);
+        Box::pin(async { (CheckState::Ok, "repaired".to_string()) })
+    }));
+    let (last, ended) = counted("torch_build", Runs::Start, CheckState::Ok);
+    let list = vec![
+        Check::new("git.repository", Runs::Start, CheckRun::Workspace).unwrap(),
+        Check::new("git_floor", Runs::Start, repair).unwrap(),
+        Check::new(FIXED, Runs::Start, CheckRun::Workspace).unwrap(),
+        last,
+    ];
+    let sources = CheckSources {
+        doctor: Some(doctor_checks(&env, &clock, &env.git_env())),
+        ..CheckSources::default()
+    };
+    d.set_checks(list, sources);
+    let (stop, looping) = loop_start_checks(&d);
+    wait_for("the pass at start", || runs(&ended) == 1).await;
+    stop.cancel();
+    looping.await.unwrap();
+    let found = d.finding(&finding_id(code.code, &place)).unwrap().finding;
+    assert_eq!(
+        (found.state, found.occurrences),
+        (State::VerifiedFixed, 1),
+        "{found:?}"
+    );
 }
 
 /// What Git for Windows and git-lfs print, at or above the floor.
