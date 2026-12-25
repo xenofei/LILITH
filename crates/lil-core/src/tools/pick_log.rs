@@ -74,7 +74,7 @@ use serde_json::{Value, json};
 
 use super::registry::CallCtx;
 use super::services::Thumbnails;
-use crate::events::{CORE_PROCESS, Op, PlaceComponent, PlacedSink};
+use crate::events::{CORE_PROCESS, Op, PlaceComponent, PlacedSink, panics};
 use crate::graph::redirects::{MAX_HOPS, Name, Redirect, instant};
 use crate::pipeline::Chosen;
 
@@ -428,6 +428,12 @@ pub fn register_purge_hook(hub: &WorkspaceHub) {
             let diagnostics = store.diagnostics().clone();
             let redirects = crate::projects::read_redirects(&store)
                 .await
+                .inspect(|_| {
+                    diagnostics.passed(
+                        &codes::MANIFEST_NEEDS_REPAIR,
+                        Op::of("pick_log.read_redirects"),
+                    );
+                })
                 .unwrap_or_else(|e| {
                     tracing::warn!(workspace = %store.root().display(), error = %e, "the redirects couldn't be read; only the pick log lines of a deleted asset's last name are cleaned up");
                     diagnostics.report(
@@ -479,16 +485,24 @@ async fn forget_pick_copies(
         }
     })
     .await;
+    let sink = diagnostics.route();
+    if done.is_ok() {
+        sink.passed(
+            &codes::CORE_BUG,
+            PlaceComponent::Process,
+            CORE_PROCESS,
+            Op::of("pick_log.cleanup"),
+        );
+    }
     if let Err(e) = done {
         tracing::warn!(error = %e, "the pick log clean-up stopped");
-        let sink = diagnostics.route();
         sink.report(
             &codes::CORE_BUG,
             PlaceComponent::Process,
             CORE_PROCESS,
             Op::of("pick_log.cleanup"),
             &format!("The pick log clean-up stopped: {e}"),
-            Value::Null,
+            panics::joined(&e, Value::Null),
         );
     }
 }

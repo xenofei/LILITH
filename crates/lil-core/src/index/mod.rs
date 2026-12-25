@@ -32,7 +32,6 @@ mod schema;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
-use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,7 +46,7 @@ use lil_protocol::codes::{self, STORE_IO};
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::events::{Op, PlacedSink};
+use crate::events::{Op, PlacedSink, panics};
 use crate::store::{ChangeSink, StoreEvent, WsPath, path_key};
 
 pub use query::{
@@ -450,17 +449,20 @@ impl Db {
             .name(name)
             .spawn(move || {
                 while let Some(job) = inbox.blocking_recv() {
-                    if std::panic::catch_unwind(AssertUnwindSafe(|| job(&mut conn))).is_err() {
+                    if let Err(panic) = panics::catch(|| job(&mut conn)) {
                         tracing::error!("the index actor panicked; the index is closed");
                         let diagnostics = lock(&sink).clone();
                         diagnostics.report(
                             &codes::CORE_BUG, Op::of("index.actor"),
                             "The index's database thread panicked, so the index is closed until the workspace opens again",
-                            serde_json::json!({"thread": "index"}),
+                            panics::with(panic, serde_json::json!({"thread": "index"})),
                         );
                         return;
                     }
                 }
+                // Closed as it should be: a good run of the whole actor.
+                let diagnostics = lock(&sink).clone();
+                diagnostics.passed(&codes::CORE_BUG, Op::of("index.actor"));
             })
             .map_err(|e| IndexError::Io(format!("cannot start the index actor: {e}")))?;
         Ok(Db {

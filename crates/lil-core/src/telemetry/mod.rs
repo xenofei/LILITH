@@ -64,6 +64,7 @@ use self::sampler::{FitTracker, Sampler, StepIn};
 pub use self::sampler::{GpuOpener, SizesProbe};
 use crate::events::{
     CORE_PROCESS, DiagnosticsSink, EventBus, FailureLatch, Op, PlaceComponent, SnapshotProvider,
+    panics,
 };
 
 /// The module the telemetry tools declare.
@@ -1255,6 +1256,9 @@ impl Telemetry {
             }
         })
         .await;
+        if done.is_ok() {
+            self.inner.sampled();
+        }
         if let Err(e) = done {
             tracing::error!(error = %e, "a manual telemetry sample failed");
             let sink = self.inner.events.diagnostics_sink();
@@ -1264,7 +1268,7 @@ impl Telemetry {
                 CORE_PROCESS,
                 Op::of("telemetry.sample"),
                 &format!("A hardware sample stopped on a fault: {e}"),
-                json!({"thread": "telemetry"}),
+                panics::joined(&e, json!({"thread": "telemetry"})),
             );
         }
         self.snapshot()
@@ -1359,7 +1363,16 @@ impl Telemetry {
         })
         .await;
         match slice {
-            Ok(Ok(slice)) => slice,
+            Ok(Ok(slice)) => {
+                let sink = self.inner.events.diagnostics_sink();
+                sink.passed(
+                    &codes::CORE_BUG,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    Op::of("telemetry.energy"),
+                );
+                slice
+            }
             Ok(Err(e)) if db::is_closed_error(&e) => {
                 tracing::debug!("a job's energy is not read: telemetry.db is closed");
                 EnergySlice::default()
@@ -1379,7 +1392,7 @@ impl Telemetry {
                     &format!(
                         "Reading a job's energy stopped on a fault, so its figures are missing: {e}"
                     ),
-                    json!({"thread": "telemetry"}),
+                    panics::joined(&e, json!({"thread": "telemetry"})),
                 );
                 EnergySlice::default()
             }
@@ -1590,6 +1603,19 @@ impl Telemetry {
     }
 }
 
+impl Inner {
+    /// A sample ran without a fault: a good run (QA-114).
+    fn sampled(&self) {
+        let sink = self.events.diagnostics_sink();
+        sink.passed(
+            &codes::CORE_BUG,
+            PlaceComponent::Process,
+            CORE_PROCESS,
+            Op::of("telemetry.sample"),
+        );
+    }
+}
+
 /// The real sampler: a step each second, on a blocking thread (the sources block).
 async fn run_real(inner: Arc<Inner>, cancel: CancellationToken) {
     let mut every = tokio::time::interval(Duration::from_secs(1));
@@ -1601,7 +1627,10 @@ async fn run_real(inner: Arc<Inner>, cancel: CancellationToken) {
         }
         let step = inner.clone();
         match tokio::task::spawn_blocking(move || step.sample_once()).await {
-            Ok(()) => inner.sample_latch.succeeded(),
+            Ok(()) => {
+                inner.sample_latch.succeeded();
+                inner.sampled();
+            }
             Err(e) if inner.sample_latch.failed() => {
                 tracing::error!(error = %e, "a telemetry sample failed");
                 let sink = inner.events.diagnostics_sink();
@@ -1611,7 +1640,7 @@ async fn run_real(inner: Arc<Inner>, cancel: CancellationToken) {
                     CORE_PROCESS,
                     Op::of("telemetry.sample"),
                     &format!("A hardware sample stopped on a fault: {e}"),
-                    json!({"thread": "telemetry"}),
+                    panics::joined(&e, json!({"thread": "telemetry"})),
                 );
             }
             Err(e) => tracing::debug!(error = %e, "telemetry samples still fail"),

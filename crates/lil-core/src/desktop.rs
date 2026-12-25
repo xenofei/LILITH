@@ -50,7 +50,7 @@ use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::events::{CORE_PROCESS, DiagnosticsSink, EventBus, Op, PlaceComponent};
+use crate::events::{CORE_PROCESS, DiagnosticsSink, EventBus, Op, PlaceComponent, panics};
 use crate::jobs::{Jobs, Lane, PauseReason};
 use crate::session::Session;
 use crate::store::FailPoints;
@@ -441,21 +441,27 @@ impl DesktopSettingsStore {
             (desktop.power_request_available(), path.get(fresh))
         })
         .await;
+        let sink = self.events.diagnostics_sink();
         match read {
             Ok((available, path)) => {
                 settings.keep_awake_available = available;
                 settings.notification_path = path;
+                sink.passed(
+                    &codes::CORE_BUG,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    Op::of("desktop.read_state"),
+                );
             }
             Err(e) => {
                 tracing::error!(error = %e, "reading the desktop failed");
-                let sink = self.events.diagnostics_sink();
                 sink.report(
                     &codes::CORE_BUG,
                     PlaceComponent::Process,
                     CORE_PROCESS,
                     Op::of("desktop.read_state"),
                     &format!("Reading the desktop's state failed: {e}"),
-                    serde_json::Value::Null,
+                    panics::joined(&e, serde_json::Value::Null),
                 );
             }
         }

@@ -34,10 +34,10 @@
 //!   second.
 //! - **A problem that is over** (a Hardware alert cleared, a cap back below its alert level;
 //!   QA-098, QA-114) is told with [`DiagnosticsSink::passed`]: its open finding at that place is
-//!   verified fixed. A background failure's pass is a good run of its operation instead, which
+//!   verified fixed. Any other code's pass is a good run of its operation instead, which
 //!   counts toward a claimed finding only when its operation's key is one the claim holds (5
-//!   for each verify it; Diagnostics decides, from the code's metadata). So every site that
-//!   reports a background code passes it, at the same place and with the same operation, each
+//!   for each verify it; Diagnostics decides, from the code). So every site that
+//!   reports a code passes it, at the same place and with the same operation, each
 //!   time that operation succeeds; Diagnostics makes that cost nothing visible unless a
 //!   claimed finding is open there. An operation that runs once for good on its subject, and
 //!   whose one success settles it, passes with [`DiagnosticsSink::settled`] instead: that one
@@ -147,6 +147,11 @@ impl<'a> Op<'a> {
             subject: Some(subject),
             scope: None,
         }
+    }
+
+    /// Its id.
+    pub const fn id(&self) -> &'static str {
+        self.id
     }
 
     /// This operation, run within `scope` (a workspace id) when it names none yet.
@@ -329,8 +334,8 @@ impl DiagnosticsSink {
         }
     }
 
-    /// What `code` at `component`:`subject` watches is over (module docs): its open finding
-    /// there is verified fixed, or for a background failure `op` ran without failing, a good
+    /// What `code` at `component`:`subject` watches is over (module docs): an alert's open
+    /// finding there is verified fixed; for any other code `op` ran without failing, a good
     /// run. Never waits on a disk.
     ///
     /// Modules pass on every success, a loop once a second, so it is cheap: Diagnostics does
@@ -351,7 +356,7 @@ impl DiagnosticsSink {
     }
 
     /// [`DiagnosticsSink::passed`] of an operation that runs once for good on its subject
-    /// (module docs): its one success settles the subject, so for a background failure it
+    /// (module docs): its one success settles the subject, so it
     /// counts as all the good runs `op`'s key needs (QA-114). For an operation that runs again
     /// on the same subject, [`DiagnosticsSink::passed`].
     pub fn settled(

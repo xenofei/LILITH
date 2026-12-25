@@ -88,7 +88,7 @@ use lil_protocol::{
 };
 use serde_json::{Value, json};
 
-use crate::events::{CORE_PROCESS, EventBus, Op, PlaceComponent, PlacedSink};
+use crate::events::{CORE_PROCESS, EventBus, Op, PlaceComponent, PlacedSink, panics};
 use crate::lifecycle::IdleBlocker;
 use crate::meter::Caps;
 use crate::session::Session;
@@ -517,18 +517,26 @@ impl Confirm {
             return true;
         }
         let notify = self.notify.clone();
+        let sink = self.events.diagnostics_sink();
         tokio::task::spawn_blocking(move || notify.reachable())
             .await
+            .inspect(|_| {
+                sink.passed(
+                    &codes::CORE_BUG,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    Op::of("confirm.notify_reachable"),
+                );
+            })
             .unwrap_or_else(|e| {
                 tracing::error!(error = %e, "reading the notification path failed");
-                let sink = self.events.diagnostics_sink();
                 sink.report(
                     &codes::CORE_BUG,
                     PlaceComponent::Process,
                     CORE_PROCESS,
                     Op::of("confirm.notify_reachable"),
                     &format!("Reading whether a notification can reach you failed: {e}"),
-                    serde_json::Value::Null,
+                    panics::joined(&e, serde_json::Value::Null),
                 );
                 false
             })

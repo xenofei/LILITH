@@ -1214,13 +1214,20 @@ impl Inner {
         }
         // A call that submitted a job leaves 8 and 9 to the job's completion (CORE-015 step 7).
         if let Some(job) = ctx.submitted.get() {
-            if ctx.record.take().is_some() {
+            let sink = self.events.diagnostics_sink();
+            if ctx.record.take().is_none() {
+                sink.passed(
+                    &lil_protocol::codes::CORE_BUG,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    Op::new("tools.dispatch", &d.name),
+                );
+            } else {
                 tracing::error!(tool = %d.name, job_id = %job, "a tool that submitted a job also left a record plan; it is dropped");
-                let sink = self.events.diagnostics_sink();
                 sink.report(
                     &lil_protocol::codes::CORE_BUG,
                     PlaceComponent::Process,
-                    CORE_PROCESS, Op::of("tools.dispatch"),
+                    CORE_PROCESS, Op::new("tools.dispatch", &d.name),
                     &format!("The tool {} submitted a job and also left a record plan; the plan is dropped.", d.name),
                     serde_json::json!({"tool": d.name}),
                 );

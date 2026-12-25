@@ -802,10 +802,9 @@ impl Findings {
     /// finding becomes `verified_fixed` (QA-114, module docs). `None`, with nothing changed,
     /// when it has no finding there or its finding is closed.
     ///
-    /// It verifies at once, with or without a claim. The checks call it, and so does the
-    /// route's `passed` for every code that isn't a background failure (an alert's clear); the
-    /// route sends a background failure's pass to [`Findings::good_run`] instead
-    /// (`Diagnostics`' `Reporter::pass`).
+    /// It verifies at once, with or without a claim. The checks and detectors call it, and so
+    /// does the route's `passed` for the codes of [`super::VERIFIED_AT_ONCE`] (an alert's
+    /// clear); the route sends any other code's pass to [`Findings::good_run`] instead.
     pub fn pass(
         &mut self,
         code: &str,

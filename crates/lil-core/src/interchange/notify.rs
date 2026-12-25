@@ -80,7 +80,7 @@ use tokio_util::sync::CancellationToken;
 use super::toast_xml::{SHOWN_CHARS, ToastActions, ToastText, cut_token, shown_plain, toast_xml};
 use crate::confirm::{Confirm, ListState, NotificationPath};
 use crate::desktop::{DesktopSettingsStore, DesktopWatch, UiApps};
-use crate::events::{CORE_PROCESS, ClientId, EventBus, Op, PlaceComponent};
+use crate::events::{CORE_PROCESS, ClientId, EventBus, Op, PlaceComponent, panics};
 use crate::jobs::{BatchJob, JobId, JobStatus, Jobs, Priority, Surface};
 use crate::state::{StateDb, StateError};
 
@@ -815,16 +815,24 @@ impl Notifier {
             desktop.remove(&tag, group);
         })
         .await;
+        let sink = self.events.diagnostics_sink();
+        if removed.is_ok() {
+            sink.passed(
+                &codes::CORE_BUG,
+                PlaceComponent::Process,
+                CORE_PROCESS,
+                Op::of("notify.remove_toast"),
+            );
+        }
         if let Err(e) = removed {
             tracing::warn!(tag = %id, group, error = %e, "a toast could not be removed");
-            let sink = self.events.diagnostics_sink();
             sink.report(
                 &codes::CORE_BUG,
                 PlaceComponent::Process,
                 CORE_PROCESS,
                 Op::of("notify.remove_toast"),
                 &format!("Removing a notification stopped on a fault, so it may stay: {e}"),
-                json!({"thread": "toast"}),
+                panics::joined(&e, json!({"thread": "toast"})),
             );
         }
     }
@@ -986,16 +994,24 @@ impl Notifier {
             }
         })
         .await;
+        let sink = self.events.diagnostics_sink();
+        if matches!(posted, Ok((NotifyOutcome::Posted, _))) {
+            sink.passed(
+                &codes::CORE_BUG,
+                PlaceComponent::Process,
+                CORE_PROCESS,
+                Op::of("notify.post_toast"),
+            );
+        }
         posted.unwrap_or_else(|e| {
             tracing::error!(error = %e, "posting a toast failed");
-            let sink = self.events.diagnostics_sink();
             sink.report(
                 &codes::CORE_BUG,
                 PlaceComponent::Process,
                 CORE_PROCESS,
                 Op::of("notify.post_toast"),
                 &format!("Posting a toast stopped on a fault, so it was not shown: {e}"),
-                json!({"thread": "toast"}),
+                panics::joined(&e, json!({"thread": "toast"})),
             );
             (NotifyOutcome::Unavailable, false)
         })

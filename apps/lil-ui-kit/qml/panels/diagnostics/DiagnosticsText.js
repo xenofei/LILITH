@@ -119,7 +119,10 @@ function placeText(core, place, names) {
     const text = String(place || "")
     const at = text.indexOf(":")
     const component = at < 0 ? "" : text.slice(0, at)
-    const subject = at < 0 ? "" : text.slice(at + 1)
+    let subject = at < 0 ? "" : text.slice(at + 1)
+    // A fault of the core's own code names its operation too (`process:lil-core:index.actor`).
+    if (component === "process" || component === "workspace")
+        subject = subject.split(":")[0]
     switch (component) {
     case "engine":
         return subject === "comfyui" ? "ComfyUI" : "an engine"

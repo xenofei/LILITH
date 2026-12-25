@@ -93,7 +93,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
-use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -132,7 +131,9 @@ enum Pass {
     /// The default workspace exists but can't be opened.
     Unopened,
 }
-use crate::events::{CORE_PROCESS, DiagnosticsSink, EventBus, Op, PlaceComponent, PlacedSink};
+use crate::events::{
+    CORE_PROCESS, DiagnosticsSink, EventBus, Op, PlaceComponent, PlacedSink, panics,
+};
 use crate::index::{FileState, Scope};
 use crate::store::{WsPath, fsops, path_key};
 use crate::tools::{THUMB_ORIGINAL_ABOVE, ThumbState, Thumbnails};
@@ -797,6 +798,7 @@ impl ThumbService {
                 // Made before: nothing to do for a healthy item, a good run (QA-114).
                 self.diagnostics(&job)
                     .passed(&codes::THUMBS_FAILED, job.make_op());
+                renderer_ran(&self.events.diagnostics_sink(), &job.abs);
                 return self.ready_outcome(&job, sha, entry, None, original);
             }
             known = Some(sha);
@@ -845,7 +847,16 @@ impl ThumbService {
         // The permit goes back now, also when the blocking thread is still running (P4b-R36).
         drop(permit);
         let work = match worked {
-            Ok(Ok(work)) => work,
+            Ok(Ok(work)) => {
+                let sink = self.events.diagnostics_sink();
+                sink.passed(
+                    &codes::CORE_BUG,
+                    PlaceComponent::Process,
+                    CORE_PROCESS,
+                    Op::new("thumbs.work", &job.abs.to_string_lossy()),
+                );
+                work
+            }
             Ok(Err(e)) => {
                 tracing::warn!(path = %job.path, error = %e, "a thumbnail render stopped; the item gets the icon");
                 let sink = self.events.diagnostics_sink();
@@ -853,12 +864,12 @@ impl ThumbService {
                     &codes::CORE_BUG,
                     PlaceComponent::Process,
                     CORE_PROCESS,
-                    Op::of("thumbs.render"),
+                    Op::new("thumbs.work", &job.abs.to_string_lossy()),
                     &format!(
                         "A preview's thread stopped on a fault, so a file shows a placeholder ({e}): {}",
                         job.path
                     ),
-                    json!({"thread": "thumbnail"}),
+                    panics::joined(&e, json!({"thread": "thumbnail"})),
                 );
                 return self.icon_outcome(&job, known);
             }
@@ -1720,6 +1731,7 @@ fn work(i: &Inputs<'_>, stop: &Stop) -> Work {
         } else {
             None
         };
+        renderer_ran(i.diagnostics, i.abs);
         return Work::Cached(sha, entry, original);
     }
     if let Some(slow) = i.slow {
@@ -1735,25 +1747,40 @@ fn work(i: &Inputs<'_>, stop: &Stop) -> Work {
     if stop.stopped() {
         return Work::Unreadable;
     }
-    match std::panic::catch_unwind(AssertUnwindSafe(|| renderer.render(&bytes, i.px))) {
-        Ok(Ok(png)) => Work::Rendered(sha, png),
+    match panics::catch(|| renderer.render(&bytes, i.px)) {
+        Ok(Ok(png)) => {
+            renderer_ran(i.diagnostics, i.abs);
+            Work::Rendered(sha, png)
+        }
         Ok(Err(e)) => {
+            renderer_ran(i.diagnostics, i.abs);
             tracing::debug!(file = %i.abs.display(), error = %e, "no thumbnail; the item gets the icon");
             Work::Icon(sha)
         }
-        Err(_) => {
+        Err(panic) => {
             tracing::warn!(file = %i.abs.display(), "a thumbnail renderer panicked; the item gets the icon");
             let diagnostics = i.diagnostics;
             diagnostics.report(
                 &codes::CORE_BUG,
                 PlaceComponent::Process,
-                CORE_PROCESS, Op::of("thumbs.render"),
+                CORE_PROCESS, Op::new("thumbs.render", &i.abs.to_string_lossy()),
                 &format!("A preview renderer ({}) stopped on a fault, so the picture shows a placeholder.", i.renderer.id()),
-                json!({"thread": "thumbnail", "renderer": i.renderer.id()}),
+                panics::with(panic, json!({"thread": "thumbnail", "renderer": i.renderer.id()})),
             );
             Work::Icon(sha)
         }
     }
+}
+
+/// The renderer of the picture `abs` ran without a fault, now or when its cached preview was
+/// made: a good run of it (QA-114).
+fn renderer_ran(sink: &DiagnosticsSink, abs: &Path) {
+    sink.passed(
+        &codes::CORE_BUG,
+        PlaceComponent::Process,
+        CORE_PROCESS,
+        Op::new("thumbs.render", &abs.to_string_lossy()),
+    );
 }
 
 impl Thumbnails for ThumbService {

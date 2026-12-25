@@ -141,6 +141,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 pub mod heartbeats;
+pub mod panics;
 pub mod report;
 pub mod span;
 

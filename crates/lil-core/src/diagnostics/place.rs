@@ -4,7 +4,9 @@
 //! `check:<check id>`, `cap:<cap>` (`cap:monthly`, `cap:provider:<id>`),
 //! `hardware:<alert id>` (`hardware:gpu_spill`) or `file:<file name>` (`file:suite.toml`);
 //! QA-098's alerts are per cap and per alert id, and a finding about one file the core reads
-//! (`store.file_unusable`) is per file name.
+//! (`store.file_unusable`) is per file name. A background `core.bug`'s place also names the
+//! operation that met the fault ([`Place::met_by`]): `process:lil-core:confirm.notify_reachable`,
+//! `workspace:<workspace id>:index.actor`.
 //!
 //! A place is built only by [`Place::new`] from typed parts, so the same problem has the same
 //! place, and so the same finding, every time (one problem never splits into many findings):
@@ -81,6 +83,12 @@ impl Place {
             subject
         };
         Place(format!("{}:{subject}", component.as_str()))
+    }
+
+    /// The place of `subject` under `component` with the operation `op` that met the fault
+    /// there, a fixed id such as `index.actor`: `<component>:<subject>:<op>`.
+    pub fn met_by(component: Component, subject: &str, op: &'static str) -> Place {
+        Place(format!("{}:{op}", Place::new(component, subject)))
     }
 
     /// `<component>:<subject>`.

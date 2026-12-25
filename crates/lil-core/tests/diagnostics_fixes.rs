@@ -27,7 +27,7 @@ use lil_core::diagnostics::{
     Diagnostics, DiagnosticsSources, Finding, FixAnswer, FixResult, FixWork, Fixes, GOOD_RUNS,
     NotBuilt, Place, Ran, Refused, STORE_FILE, State, Store, fixes_at,
 };
-use lil_core::events::{CORE_PROCESS, EventBus, Op, Reporter};
+use lil_core::events::{CORE_PROCESS, EventBus, Op, Reporter, panics};
 use lil_core::index::{Index, Scope};
 use lil_core::interchange::load_registrations;
 use lil_core::session::Session;
@@ -1097,6 +1097,147 @@ fn the_routes_pass_is_a_good_run_for_a_background_failure() {
     assert_eq!(state(&cap_id).state, State::New);
     cap.passed(&codes::CAP_ALERT, OP);
     assert_eq!(state(&cap_id).state, State::VerifiedFixed);
+}
+
+/// The route's pass of a code that is no background failure is one too: one good operation
+/// closes neither an unclaimed finding nor another operation's.
+#[test] // spec: QA-114
+fn the_routes_pass_never_closes_what_another_operation_met() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics(&env, &clock);
+    bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+    let sink = bus.diagnostics_sink().at(Component::Process, CORE_PROCESS);
+    let code = &codes::CORE_BUG;
+    let (one, other) = (
+        Op::new("tools.dispatch", "a"),
+        Op::new("tools.dispatch", "b"),
+    );
+    sink.report(code, one, "a fault", Value::Null);
+    clock.advance(Duration::from_secs(1));
+    sink.report(code, other, "a fault", Value::Null);
+    let place = Place::met_by(Component::Process, CORE_PROCESS, one.id());
+    let id = lil_core::diagnostics::finding_id(code.code, &place);
+    let state = || d.finding(&id).unwrap().finding.state;
+    sink.passed(code, one);
+    assert_eq!(state(), State::New, "nobody claimed it");
+    d.mark_fixed(&id).unwrap();
+    for _ in 0..GOOD_RUNS {
+        sink.passed(code, one);
+    }
+    assert_eq!(state(), State::Verifying, "the other one hasn't run");
+    for _ in 0..GOOD_RUNS {
+        sink.passed(code, other);
+    }
+    assert_eq!(state(), State::VerifiedFixed);
+}
+
+/// Two operations of the core that meet a fault in its code are two findings, each closed by its
+/// own good runs; one that meets it again is an occurrence of its own finding.
+#[test] // spec: QA-113, QA-114
+fn a_core_fault_is_a_finding_of_its_operation() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics(&env, &clock);
+    bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+    let code = &codes::CORE_BUG;
+    let core = bus.diagnostics_sink().at(Component::Process, CORE_PROCESS);
+    let workspaces = ["0123456789abcdef", "fedcba9876543210"]
+        .map(|ws| bus.diagnostics_sink().at(Component::Workspace, ws));
+    let (read, post) = (Op::of("desktop.read_state"), Op::of("notify.post_toast"));
+    for _ in 0..2 {
+        core.report(code, read, "a fault", Value::Null);
+        clock.advance(Duration::from_secs(1));
+    }
+    core.report(code, post, "a fault", Value::Null);
+    for ws in &workspaces {
+        ws.report(code, Op::of("index.actor"), "a fault", Value::Null);
+    }
+    let found = |d: &Diagnostics| -> Vec<(String, u64, State)> {
+        let listed = d.findings(None, None).findings;
+        listed
+            .into_iter()
+            .map(|f| (f.place, f.occurrences, f.state))
+            .collect()
+    };
+    let new = |place: &str, n: u64| (place.to_string(), n, State::New);
+    assert_eq!(
+        found(&d),
+        [
+            new("process:lil-core:desktop.read_state", 2),
+            new("process:lil-core:notify.post_toast", 1),
+            new("workspace:0123456789abcdef:index.actor", 1),
+            new("workspace:fedcba9876543210:index.actor", 1),
+        ]
+    );
+    for f in d.findings(None, None).findings {
+        d.mark_fixed(&f.id).unwrap();
+    }
+    for _ in 0..GOOD_RUNS {
+        core.passed(code, read);
+        workspaces[0].passed(code, Op::of("index.actor"));
+    }
+    let states: Vec<State> = found(&d).into_iter().map(|(_, _, state)| state).collect();
+    assert_eq!(
+        states,
+        [
+            State::VerifiedFixed,
+            State::Verifying,
+            State::VerifiedFixed,
+            State::Verifying
+        ]
+    );
+}
+
+/// What each of two tasks that panicked said, and where, is in its own finding's data, whichever
+/// is reported first; a path in it is cut, the profile folder's too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-113, QA-120
+async fn a_panics_message_and_place_are_in_its_findings_data() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics(&env, &clock);
+    bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+    panics::install();
+    let core = bus.diagnostics_sink().at(Component::Process, CORE_PROCESS);
+    let profile = std::env::var("USERPROFILE").unwrap();
+    let said = format!("no such file: {profile}\\Sample\\a.png");
+    let line = line!() + 1;
+    let first = tokio::task::spawn_blocking(move || panic!("{said}")).await;
+    let second = tokio::spawn(async { panic!("the second") }).await;
+    let caught = panics::catch(|| panic!("the third"));
+
+    let data = |op: &'static str, data: Value| {
+        core.report(&codes::CORE_BUG, Op::of(op), "a fault", data);
+        let place = Place::met_by(Component::Process, CORE_PROCESS, op);
+        let id = lil_core::diagnostics::finding_id("core.bug", &place);
+        d.finding(&id).unwrap().occurrences[0].data.clone().unwrap()
+    };
+    let second = data(
+        "notify.post_toast",
+        panics::joined(&second.unwrap_err(), json!({"thread": "toast"})),
+    );
+    assert_eq!(second["panic"], "the second");
+    assert_eq!(second["thread"], "toast");
+    let first = data(
+        "desktop.read_state",
+        panics::joined(&first.unwrap_err(), Value::Null),
+    );
+    assert_eq!(first["panic"], "no such file: <path>");
+    assert_eq!(
+        first["location"],
+        format!("{}:{line}", file!().replace('\\', "/"))
+    );
+    let third = data(
+        "index.actor",
+        panics::with(caught.unwrap_err(), Value::Null),
+    );
+    assert_eq!(third["panic"], "the third");
+
+    // A task that was cancelled panicked nowhere.
+    let cancelled = tokio::spawn(std::future::pending::<()>());
+    cancelled.abort();
+    let e = cancelled.await.unwrap_err();
+    assert_eq!(panics::joined(&e, Value::Null), Value::Null);
 }
 
 /// How many `diagnostics` events `d`'s store in `env` kept.

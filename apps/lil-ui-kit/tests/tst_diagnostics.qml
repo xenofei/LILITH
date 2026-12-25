@@ -2364,6 +2364,15 @@ TestCase {
             verifyPlainWords([LilShim.accessibleOf(row.button).name], ["store.orphan", "confirm.denied", "check.workspace.orphans"])
     }
 
+    // A fault of the core's own code names its operation in its place; in words it is left out.
+    function test_an_operations_place_reads_as_its_owner() { // spec: QA-113
+        const core = makeCore()
+        const names = {"0123456789abcdef": "Sample"}
+        compare(Words.placeText(core, "process:lil-core:confirm.notify_reachable", names), "the core")
+        compare(Words.placeText(core, "workspace:0123456789abcdef:index.actor", names),
+                Words.placeText(core, "workspace:0123456789abcdef", names))
+    }
+
     // The workspace's orphans standing alone (no orphan finding above them): the same short title
     // heads their group and their page, and the page's "What happened" keeps its whole sentence.
     function test_the_workspace_orphans_title_reads_alone() { // spec: QA-111, QA-113

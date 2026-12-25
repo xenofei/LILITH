@@ -590,6 +590,7 @@ impl Store {
             }
         };
         let manifest_rel = WsPath::from_disk(format!("{asset_rel}/{name}"));
+        let read_manifest = Op::new("orphans.read_manifest", manifest_rel.as_str());
         let view = match self.read(&manifest_rel).await {
             Ok(None) => ManifestView::default(),
             Ok(Some(bytes)) => {
@@ -597,13 +598,17 @@ impl Store {
                     .ok()
                     .and_then(|t| Manifest::parse(t).ok())
                 {
-                    Some((manifest, _)) => manifest.view(),
+                    Some((manifest, _)) => {
+                        self.diagnostics()
+                            .passed(&codes::MANIFEST_NEEDS_REPAIR, read_manifest);
+                        manifest.view()
+                    }
                     None => {
                         tracing::warn!(manifest = %manifest_rel, "a manifest that doesn't parse; its folders aren't checked for orphans");
                         let diagnostics = self.diagnostics();
                         diagnostics.report(
                             &codes::MANIFEST_NEEDS_REPAIR,
-                            Op::new("orphans.read_manifest", manifest_rel.as_str()),
+                            read_manifest,
                             "A manifest doesn't parse, so its asset's folders aren't checked for orphans",
                             json!({"manifest": manifest_rel.as_str()}),
                         );
@@ -616,7 +621,7 @@ impl Store {
                 let diagnostics = self.diagnostics();
                 diagnostics.report(
                     &codes::MANIFEST_NEEDS_REPAIR,
-                    Op::new("orphans.read_manifest", manifest_rel.as_str()),
+                    read_manifest,
                     &format!("A manifest can't be read, so its asset's folders aren't checked for orphans: {e}"),
                     json!({"manifest": manifest_rel.as_str()}),
                 );

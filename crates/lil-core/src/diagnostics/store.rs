@@ -1377,7 +1377,8 @@ fn memory_from(file: Option<&Path>) -> rusqlite::Result<Connection> {
     if let Some(file) = file
         && let Err(e) = copy_into(&conn, file)
     {
-        tracing::warn!(error = %e, "{STORE_FILE} can't be read into memory");
+        // Part of the store's fall to memory, which is a finding of its own.
+        tracing::info!(error = %e, "{STORE_FILE} can't be read into memory");
     }
     Ok(conn)
 }
@@ -1394,7 +1395,7 @@ fn copy_into(conn: &Connection, file: &Path) -> rusqlite::Result<()> {
             &format!("INSERT INTO main.{table} SELECT * FROM disk.{table}"),
             [],
         ) {
-            tracing::warn!(table, error = %e, "a table of {STORE_FILE} can't be read");
+            tracing::info!(table, error = %e, "a table of {STORE_FILE} can't be read");
         }
     }
     // The ids the file gave, so the copy never gives one again (an emptied table's too).
@@ -1467,7 +1468,7 @@ fn set_aside(path: &Path, clock: &dyn Clock) -> String {
              {STORE_FILE}.damaged-{stamp}, and the next start makes a new one"
         ),
         Err(e) => {
-            tracing::warn!(error = %e, "the damaged {STORE_FILE} can't be set aside");
+            tracing::info!(error = %e, "the damaged {STORE_FILE} can't be set aside");
             format!(
                 ". The file is damaged and can't be set aside ({})",
                 e.kind()

@@ -1875,7 +1875,7 @@ impl Diagnostics {
         subject: &str,
         op: crate::events::Op<'_>,
     ) -> Option<Finding> {
-        let place = Place::new(component, subject);
+        let place = super::route_place(code, component, subject, op);
         self.change(|f, now_ms, fx| {
             f.good_run(code.code, &place, &op.key(subject), false, now_ms, fx)
         })
