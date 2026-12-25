@@ -59,18 +59,21 @@
 //!   core sends them, it asks `diagnostics.events` for the newest [`EVENT_LOG_ROWS`]. It asks again
 //!   on a `snapshot` or a `resync_required` (a core restart, or events a full queue lost: the store
 //!   has them), and whenever the connection becomes `ready` (what came while it was away is in the
-//!   store). Live rows go on showing meanwhile; when the page lands, it replaces the rows, followed
+//!   store). A core that didn't answer for a while (`not_answering`) was never away: its events
+//!   come live, late or not, so the rows stay, the older ones read back too, and nothing is read.
+//!   Live rows go on showing meanwhile; when the page lands, it replaces the rows, followed
 //!   by the held rows it doesn't hold. `loaded` says a first page is in. When the model goes, or
 //!   its `core` changes, it unsubscribes `*` there.
 //! - **No gap and no repeat** (by seq). The page holds every event published before the core
 //!   read it, and says each topic's seq it stands for (`seqs`); every event published after came
 //!   live, as `*` was subscribed before the call. A live event at or below its topic's seq is in
 //!   the page already (or left out), and is dropped; a later one follows it. The seqs go at a
-//!   `snapshot` or `resync_required` and when the connection leaves `ready`: a new core's seqs
+//!   `snapshot` or `resync_required` and when the connection is lost: a new core's seqs
 //!   start again, and its first events are no repeats.
 //! - **Bounds.** It holds the newest [`EVENT_LOG_ROWS`] (a live row past them pushes the oldest
 //!   out); `fetchOlder()` (the view at its top) reads the [`EVENT_LOG_PAGE`] before the oldest held
-//!   while `hasOlder`, and those raise the bound, up to [`EVENT_LOG_MAX_ROWS`].
+//!   while `hasOlder`, and those raise the bound, up to [`EVENT_LOG_MAX_ROWS`]. While that page
+//!   is on its way nothing is pushed out, as it ends right before the oldest row held.
 //! - **Rows.** Roles `topic`, `kind`, `seq`, `text` (the event's data as JSON, cut to
 //!   [`EVENT_LOG_TEXT_CHARS`] characters, with no image bytes: a preview shows its format and
 //!   size, never `data_b64`) and `receivedMs` (Unix ms: when it was published, for a row of the
@@ -847,6 +850,11 @@ impl Entry {
 /// The log's roles, in [`Entry::field`]'s order.
 const EVENT_LOG_ROLES: [&str; 5] = ["topic", "kind", "seq", "text", "receivedMs"];
 
+/// Whether `connection` (Core's) is up: `not_answering` is the same connection as `ready`.
+fn is_up(connection: &str) -> bool {
+    matches!(connection, "ready" | crate::qt::runtime::NOT_ANSWERING)
+}
+
 /// Whether the log leaves an event out: a `telemetry` `sample`, a `job:<id>` `progress` or `status`,
 /// or a frame of `preview:<job_id>` (APP-134). Each repeats state it already carries, and the
 /// Telemetry card and the Jobs panel show them; a `status` is the same summary as that change's
@@ -919,8 +927,9 @@ pub struct EventLogModelRust {
     /// (`topicSubscribed`).
     following: bool,
     subscribed: bool,
-    /// The connection was `ready` when last told.
-    ready: bool,
+    /// The connection was up when last told: `ready`, or `not_answering`, which is the same
+    /// connection.
+    up: bool,
     /// From a subscribe or a first page asked for until that page lands: the live rows that came
     /// meanwhile are held too, and whether more came than it holds ([`EVENT_BUFFER_MAX`]): it
     /// then loads once more.
@@ -952,7 +961,7 @@ impl Default for EventLogModelRust {
             seqs: HashMap::new(),
             following: false,
             subscribed: false,
-            ready: false,
+            up: false,
             holding: false,
             held: Vec::new(),
             overflowed: false,
@@ -981,6 +990,11 @@ impl EventLogModelRust {
     /// The `before` of the next older page: the oldest row's id, else [`Self::floor`].
     fn next_before(&self) -> Option<i64> {
         self.entries.front().and_then(|e| e.id).or(self.floor)
+    }
+
+    /// Whether an older page is on its way (module docs, "Bounds").
+    fn reads_older(&self) -> bool {
+        matches!(self.asked, Some((_, Some(_))))
     }
 
     /// Drops the oldest row; a row of the history leaves an older page to read.
@@ -1012,12 +1026,12 @@ impl qobject::EventLogModel {
     /// once it is answered, and the live rows are held from now.
     fn follow(mut self: Pin<&mut Self>) {
         let bound = qobject::core_bound(&self.link);
-        let ready = bound && qobject::core_connection(&self.link) == QString::from("ready");
+        let up = bound && is_up(&qobject::core_connection(&self.link).to_string());
         {
             let mut rust = self.as_mut().rust_mut();
             rust.following = bound;
             rust.subscribed = false;
-            rust.ready = ready;
+            rust.up = up;
             rust.holding = bound;
             rust.held.clear();
             rust.overflowed = false;
@@ -1041,6 +1055,23 @@ impl qobject::EventLogModel {
         if let Some((id, _)) = self.as_mut().rust_mut().asked.take() {
             qobject::core_cancel(&self.link, &id);
         }
+    }
+
+    /// Pushes the oldest rows out until at most `most` are held.
+    fn trim(mut self: Pin<&mut Self>, most: usize) {
+        let over = self.entries.len().saturating_sub(most);
+        if over == 0 {
+            return;
+        }
+        // SAFETY: the removal is begun and ended around the change, on the GUI thread.
+        unsafe {
+            self.as_mut()
+                .begin_remove_rows(&QModelIndex::default(), 0, to_i32(over) - 1)
+        };
+        for _ in 0..over {
+            self.as_mut().rust_mut().pop_oldest();
+        }
+        unsafe { self.as_mut().end_remove_rows() };
     }
 
     fn queue_reload(mut self: Pin<&mut Self>) {
@@ -1201,6 +1232,8 @@ impl qobject::EventLogModel {
                     rust.bound = rust.bound.max(rust.entries.len()).min(EVENT_LOG_MAX_ROWS);
                     unsafe { self.as_mut().end_insert_rows() };
                 }
+                let bound = self.bound;
+                self.as_mut().trim(bound);
                 self.update_has_older();
             }
         }
@@ -1216,6 +1249,10 @@ impl qobject::EventLogModel {
                 rust.holding = false;
                 rust.held.clear();
                 rust.overflowed = false;
+            } else {
+                let bound = self.bound;
+                self.as_mut().trim(bound);
+                self.update_has_older();
             }
         }
     }
@@ -1231,15 +1268,17 @@ impl qobject::EventLogModel {
     /// A connection that becomes `ready` reads the history again: events published while it
     /// was away come from there (the session subscribes `*` again before it is ready, and puts
     /// a reload mark on `*` in the stream as well, should `ready` never seem to leave). One that
-    /// leaves `ready` lets go of the page's seqs: they are that connection's, and a new core's
-    /// first events, which may come before `ready`, are no repeats of them.
+    /// is lost lets go of the page's seqs: they are that connection's, and a new core's
+    /// first events, which may come before `ready`, are no repeats of them. `not_answering` is
+    /// neither: the connection is up, and the rows stay.
     pub fn core_connection_changed(mut self: Pin<&mut Self>) {
-        let ready = qobject::core_connection(&self.link) == QString::from("ready");
-        let again = ready && (!self.ready || self.failed);
-        if !ready && self.ready {
+        let connection = qobject::core_connection(&self.link).to_string();
+        let up = is_up(&connection);
+        let again = connection == "ready" && (!self.up || self.failed);
+        if !up {
             self.as_mut().rust_mut().seqs.clear();
         }
-        self.as_mut().rust_mut().ready = ready;
+        self.as_mut().rust_mut().up = up;
         if again {
             self.reload();
         }
@@ -1282,16 +1321,16 @@ impl qobject::EventLogModel {
                 rust.overflowed = true;
             }
         }
-        if self.entries.len() >= self.bound {
-            // SAFETY: each change is begun and ended around it, on the GUI thread.
-            unsafe {
-                self.as_mut()
-                    .begin_remove_rows(&QModelIndex::default(), 0, 0)
-            };
-            self.as_mut().rust_mut().pop_oldest();
-            unsafe { self.as_mut().end_remove_rows() };
+        if self.reads_older() && self.entries.len() >= EVENT_LOG_MAX_ROWS {
+            // No room to wait for it.
+            self.as_mut().give_up_page();
+        }
+        if !self.reads_older() {
+            let most = self.bound - 1;
+            self.as_mut().trim(most);
         }
         let at = to_i32(self.entries.len());
+        // SAFETY: the insert is begun and ended around the change, on the GUI thread.
         unsafe {
             self.as_mut()
                 .begin_insert_rows(&QModelIndex::default(), at, at)
