@@ -526,7 +526,7 @@ fn an_apps_sessions_verify_its_claimed_findings() {
     let codes = [
         ("ui.frozen", process),
         ("core.not_answering", process),
-        ("ui.qt_warning", "qml:Main.qml:3"),
+        ("ui.qt_warning", "qml:Main.qml:3 (qml)"),
     ];
     let problem = |app: &mut TestApp, (code, place): (&str, &str)| {
         // Past the place's second.

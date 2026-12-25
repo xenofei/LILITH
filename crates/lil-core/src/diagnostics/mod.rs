@@ -941,7 +941,7 @@ impl ConnObserver for Diagnostics {
             } else if code == codes::CORE_NOT_ANSWERING.code {
                 run.core_answered
             } else if code == codes::UI_QT_WARNING.code {
-                let file = place.strip_prefix("qml:")?;
+                let (file, _) = place::qml_category(place.strip_prefix("qml:")?);
                 let file = match file.rsplit_once(':') {
                     Some((file, line)) if line.parse::<u32>().is_ok() => file,
                     _ => file,
