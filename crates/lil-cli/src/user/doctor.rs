@@ -1,6 +1,8 @@
 //! `lil doctor` (CORE-004, CORE-040, ARCH-085, QA-060; owner decision 5): one line per check on
 //! stdout, `ok: …`, `fixed: …` or `problem: … — <what to do>`; questions and explanations go to
-//! stderr. Exit code 0 when no problem remains, 1 when one does, 2 when it couldn't run.
+//! stderr. Exit code 0 when no problem remains, 1 when one does, 2 when it couldn't run. A check
+//! may take minutes on a slow PC: the doctor says that it checks, again every 15 s, and waits as
+//! long as the core answers `core/ping` ([`STILL_CHECKING`]).
 //!
 //! In order:
 //! 1. The suite `state.db` ([`inspect_suite_state`]). A damaged or newer one is explained and
@@ -388,11 +390,12 @@ fn state_db(
 /// Waits until the running core's open of the workspace `id` (at `default`) is over, or isn't
 /// happening: one light read in it (`projects.list`), never starting a core. A call in the
 /// workspace joins its open when one runs, and an open that fails answers an error; either
-/// answer, or the core going away, ends the wait. The connect and the read together have the
-/// client's start limit (`start_timeout`).
+/// answer, or the core going away, ends the wait. A first open can take long, so the read is
+/// waited for as [`STILL_CHECKING`] says, in words of its own.
 ///
 /// # Errors
-/// The client's words for a core that doesn't answer in time ([`ClientError::Timeout`]).
+/// The client's words for a core that doesn't answer in time ([`ClientError::Timeout`]): not
+/// its connect within the client's start limit, or not its pings while the read waits.
 fn workspace_opened(global: &GlobalArgs, default: &Path, id: &str) -> Result<(), Exit> {
     let mut cfg = config(global, StartPolicy::NoStart)?;
     cfg.start = StartPolicy::NoStart;
@@ -401,24 +404,16 @@ fn workspace_opened(global: &GlobalArgs, default: &Path, id: &str) -> Result<(),
         path: default.to_path_buf(),
         source: WorkspaceSource::Default,
     });
-    let limit = cfg.start_timeout;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let timed_out = match BlockingClient::connect(&cfg) {
-            Ok(client) => matches!(
-                client.call_tool("projects.list", Map::new(), None),
-                Err(ClientError::Timeout)
-            ),
-            Err(e) => matches!(e, ClientError::Timeout),
-        };
-        let _ = tx.send(timed_out);
-    });
-    match rx.recv_timeout(limit) {
-        Ok(true) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            Err(cannot_run(ClientError::Timeout))
-        }
+    say("Waiting for LILITH to open the workspace\u{2026}");
+    let still = &mut || say("Still waiting for LILITH to open the workspace\u{2026}");
+    let answer = match BlockingClient::connect(&cfg) {
+        Ok(client) => client.call_tool_while_answering("projects.list", Map::new(), still),
+        Err(e) => Err(e),
+    };
+    match answer {
+        Err(e @ ClientError::Timeout) => Err(cannot_run(e)),
         // Answered (an error answer included), or the core went away: the open is over.
-        Ok(false) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(()),
+        _ => Ok(()),
     }
 }
 
@@ -715,20 +710,27 @@ fn backup_checks_line() -> String {
     format!("Checking the backup drives\u{2026} (up to {minutes} minutes each)")
 }
 
-/// `workspace.doctor` with `args`. Every call runs the backup checks, so
-/// [`backup_checks_line`] goes before each one when a backup drive is listed (`backup_drives`).
+/// `workspace.doctor` with `args`, waited for as [`STILL_CHECKING`] says. Every call runs the
+/// backup checks, so [`backup_checks_line`] goes before each one when a backup drive is listed
+/// (`backup_drives`).
 fn call_doctor(
     client: &BlockingClient,
     args: Map<String, Value>,
     backup_drives: bool,
 ) -> Result<Outcome<ToolOutput>, Exit> {
+    say("Checking the workspace\u{2026}");
     if backup_drives {
         say(&backup_checks_line());
     }
     client
-        .call_tool("workspace.doctor", args, None)
+        .call_tool_while_answering("workspace.doctor", args, &mut || say(STILL_CHECKING))
         .map_err(cannot_run)
 }
+
+/// Said every 15 s ([`lil_client::waiting::STILL_EVERY`]) while a check runs, which on a slow PC
+/// can take long: it is waited for as long as the core answers `core/ping`, and only a core that
+/// stops answering ends the doctor (exit 2).
+const STILL_CHECKING: &str = "Still checking\u{2026}";
 
 /// Step 3: `workspace.doctor {fix: true}` in the default workspace and the `git_floor` check,
 /// then the `core.autocrlf`, legacy-name, Claude Code rules and offer questions. The `claude.*` checks are left out when
@@ -1937,13 +1939,15 @@ fn checks_client(global: &GlobalArgs) -> Result<BlockingClient, Exit> {
     }
 }
 
-/// The structured result of `tool` called with `args`; an error result can't run the command.
+/// The structured result of `tool` called with `args`, waited for as [`STILL_CHECKING`] says; an
+/// error result can't run the command.
 fn checks_call(
     client: &BlockingClient,
     tool: &str,
     args: Map<String, Value>,
 ) -> Result<Value, Exit> {
-    match client.call_tool(tool, args, None).map_err(cannot_run)? {
+    let answer = client.call_tool_while_answering(tool, args, &mut || say(STILL_CHECKING));
+    match answer.map_err(cannot_run)? {
         Outcome::Ok(output) => Ok(output.structured),
         Outcome::Error { error } => Err(cannot_run(error.message)),
         Outcome::PendingConfirmation(_) => Err(cannot_run(format!(
@@ -1985,6 +1989,7 @@ pub(super) fn list(global: &GlobalArgs) -> Result<i32, Exit> {
 /// nothing, and prints `<state>: <detail>`; a `problem` exits 1, as `lil doctor` does.
 pub(super) fn check(global: &GlobalArgs, id: &str) -> Result<i32, Exit> {
     let client = checks_client(global)?;
+    say("Checking\u{2026}");
     let mut report = Report::default();
     run_check(&client, id, &mut report)?;
     Ok(if report.problems > 0 {

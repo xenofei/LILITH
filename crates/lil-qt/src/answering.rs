@@ -38,14 +38,10 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+pub use lil_client::waiting::{PING_EVERY, PING_WITHIN, PINGS_MISSED};
+
 /// "Not answering": the app's oldest call has waited this long (Appendix M "Values").
 pub const OLDEST_CALL: Duration = Duration::from_secs(15);
-/// How often the app pings while a call waits (Appendix M "Values").
-pub const PING_EVERY: Duration = Duration::from_secs(5);
-/// A ping not answered within this is missed (Appendix M "Values").
-pub const PING_WITHIN: Duration = Duration::from_secs(3);
-/// "Not answering": this many pings missed in a row (Appendix M "Values").
-pub const PINGS_MISSED: u32 = 2;
 /// While a call waits or the core isn't answering, the app looks at least this often, so that a
 /// gap of its own shows ([`Answering::ran`]).
 pub const WATCH_EVERY: Duration = Duration::from_millis(500);
