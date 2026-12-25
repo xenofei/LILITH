@@ -27,6 +27,11 @@
 //! - **A core that isn't pinged** (it doesn't share `diagnostics.v1`): once no call waits, nothing
 //!   can tell that it answers again, so the silence ends unanswered ([`Answering::ping_skipped`]),
 //!   for the app's log only, as on a lost connection.
+//! - **A gap of the app's own** (the PC slept, or the process was suspended): when the app itself
+//!   didn't run for over [`WATCH_GAP`] while it watched, that time isn't the core's, so every age
+//!   starts again from then ([`Answering::ran`]): the calls', the pings', the probe's and a
+//!   silence's; a ping on its way across the gap counts neither as missed nor as answered. The
+//!   stall watchdog has the same rule (`kWatcherGapMs`).
 //! - **A lost connection** ends it all ([`Answering::lost`]): its calls ended with it, and a
 //!   silence the core never answered is the app's log's, not a report to another core.
 
@@ -41,6 +46,12 @@ pub const PING_EVERY: Duration = Duration::from_secs(5);
 pub const PING_WITHIN: Duration = Duration::from_secs(3);
 /// "Not answering": this many pings missed in a row (Appendix M "Values").
 pub const PINGS_MISSED: u32 = 2;
+/// While a call waits or the core isn't answering, the app looks at least this often, so that a
+/// gap of its own shows ([`Answering::ran`]).
+pub const WATCH_EVERY: Duration = Duration::from_millis(500);
+/// The app didn't run for longer than this: a gap of its own (Appendix M "App reports"), as the
+/// stall watchdog's `kWatcherGapMs`.
+pub const WATCH_GAP: Duration = Duration::from_secs(1);
 
 /// The tools whose calls may rightly wait longer than [`OLDEST_CALL`] (Appendix M "App reports",
 /// "Not answering"): the core does their work inline, and it grows with the files they handle.
@@ -144,7 +155,8 @@ pub struct Answering {
     ping_from: Option<Instant>,
     /// The epoch of the ping on its way, if one is.
     ping_out: Option<u64>,
-    /// Counts connections: a ping's outcome from an earlier one is ignored.
+    /// Counts connections, and gaps ([`Answering::ran`]): a ping's outcome from before either is
+    /// ignored.
     epoch: u64,
     missed: u32,
     last_answer: Option<Instant>,
@@ -154,6 +166,8 @@ pub struct Answering {
 }
 
 impl Answering {
+    /// When the app last ran ([`Answering::ran`]).
+    ran_at: Option<Instant>,
     pub fn new(limits: Limits) -> Answering {
         Answering {
             limits,
@@ -169,6 +183,7 @@ impl Answering {
         }
     }
 
+            ran_at: None,
     pub fn limits(&self) -> Limits {
         self.limits
     }
@@ -181,6 +196,32 @@ impl Answering {
     /// A call was sent at `now`, a long one ([`LONG_CALLS`]) or not: its id, for
     /// [`Answering::call_answered`] or [`Answering::call_dropped`].
     pub fn call_started(&mut self, now: Instant, long: bool) -> u64 {
+    /// The app runs at `now`; the runtime says so before each thing it tells of, and every
+    /// [`WATCH_EVERY`] while it watches. After a gap of over [`WATCH_GAP`] every age starts again
+    /// at `now` (module docs).
+    pub fn ran(&mut self, now: Instant) {
+        let last = self.ran_at.replace(now);
+        if last.is_none_or(|at| now.saturating_duration_since(at) <= WATCH_GAP) {
+            return;
+        }
+        for call in self.calls.values_mut() {
+            call.made = now;
+        }
+        for since in [
+            &mut self.ping_from,
+            &mut self.last_probe,
+            &mut self.last_answer,
+        ] {
+            *since = since.map(|_| now);
+        }
+        if let Some(silence) = &mut self.silence {
+            silence.since = now;
+        }
+        self.ping_out = None;
+        self.epoch += 1;
+        self.missed = 0;
+    }
+
         self.next_call += 1;
         if self.calls.is_empty() && self.ping_from.is_none() {
             self.ping_from = Some(now);
@@ -316,6 +357,15 @@ impl Answering {
     /// The connection ended at `now` (lost, left or replaced): everything starts again, and a
     /// silence the core never answered is returned for the app's log.
     pub fn lost(&mut self, now: Instant) -> Option<Unanswered> {
+    /// When to look again: at [`Answering::next_wake`], and every [`WATCH_EVERY`] at the latest
+    /// while a call waits or the core isn't answering, a ping on its way among them, so that only
+    /// a gap of the app's own shows as one ([`Answering::ran`]). `None` when nothing is watched.
+    pub fn next_look(&self, now: Instant) -> Option<Instant> {
+        let latest = now + WATCH_EVERY;
+        (!self.calls.is_empty() || self.silence.is_some())
+            .then(|| self.next_wake().map_or(latest, |at| at.min(latest)))
+    }
+
         let silence = self.silence.take();
         self.calls.clear();
         self.last_probe = None;
@@ -681,6 +731,77 @@ mod tests {
     /// A core that isn't pinged (no `diagnostics.v1`): its oldest call's age alone tells; once
     /// that call is cancelled nothing could end the silence, so it ends at the next ping it
     /// skips, for the app's log, never a report.
+    /// Runs `a` from `from` to `to`, `t0` being 0, as the runtime does while it watches.
+    fn run(a: &mut Answering, t0: Instant, from: u64, to: u64) {
+        for ms in (from..=to).step_by(500) {
+            a.ran(at(t0, ms));
+        }
+    }
+
+    /// Appendix M "App reports": the PC slept for an hour with a call waiting and a ping on its
+    /// way. The hour isn't the core's: awake, neither the call's age nor that ping tells, and
+    /// both rules count from then on.
+    #[test] // spec: APP-034
+    fn a_pc_that_slept_isnt_a_core_that_doesnt_answer() {
+        const HOUR: u64 = 3_600_000;
+        let t0 = Instant::now();
+        let mut a = Answering::new(Limits::SPEC);
+        a.ran(t0);
+        let call = a.call_started(t0, false);
+        run(&mut a, t0, 0, 5_000);
+        let e = a.ping_sent(at(t0, 5_000));
+        run(&mut a, t0, 5_500, 8_000);
+        // One miss before it slept, and the next ping out.
+        assert_eq!(a.ping_missed(e, at(t0, 8_000)), None);
+        run(&mut a, t0, 8_000, 10_000);
+        let e = a.ping_sent(at(t0, 10_000));
+
+        let t1 = at(t0, HOUR);
+        a.ran(t1);
+        assert_eq!(a.ping_missed(e, t1), None, "sent before it slept");
+        assert_eq!(a.tick(t1), None, "the call's hour isn't the core's");
+        assert!(!a.not_answering());
+        assert!(!a.ping_due(at(t1, 4_999)) && a.ping_due(at(t1, 5_000)));
+        run(&mut a, t1, 500, 14_500);
+        assert_eq!(a.tick(at(t1, 14_999)), None);
+        assert_eq!(
+            a.tick(at(t1, 15_000)),
+            Some(Change::Stopped(By::OldestCall)),
+            "the core really doesn't answer"
+        );
+
+        // A ping on its way sets no time of its own, and the app looks all the same.
+        a.ping_sent(at(t1, 15_000));
+        assert_eq!(a.next_wake(), None);
+        assert_eq!(a.next_look(at(t1, 15_000)), Some(at(t1, 15_500)));
+
+        // Asleep again meanwhile: the silence told is the time awake since.
+        let t2 = at(t1, HOUR);
+        a.ran(t2);
+        assert!(a.not_answering(), "still no answer");
+        run(&mut a, t2, 500, 2_000);
+        assert_eq!(
+            a.call_answered(call, at(t2, 2_000)),
+            Some(Change::Answered {
+                silent: Duration::from_secs(2),
+                by: By::OldestCall
+            })
+        );
+    }
+
+    /// A long call's probe waits a full interval after a sleep too.
+    #[test] // spec: APP-034, PDF-R22
+    fn a_probe_is_due_a_full_interval_after_a_sleep() {
+        let t0 = Instant::now();
+        let mut a = Answering::new(Limits::SPEC);
+        a.ran(t0);
+        a.call_started(t0, true);
+        let t1 = at(t0, 3_600_000);
+        a.ran(t1);
+        assert!(!a.probe_due(at(t1, 14_999)));
+        assert!(a.probe_due(at(t1, 15_000)));
+    }
+
     #[test] // spec: APP-034
     fn a_silence_no_ping_can_end_is_for_the_log() {
         let t0 = Instant::now();
