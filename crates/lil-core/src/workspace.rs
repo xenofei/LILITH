@@ -487,6 +487,9 @@ pub struct WorkspaceHub {
     purged_assets_hook: Arc<Mutex<Option<PurgedAssetsHook>>>,
     /// Given the orphans each read-write open's recovery put back (`set_put_back_hook`).
     put_back_hook: Mutex<Option<PutBackHook>>,
+    /// Asked, before each read-write open's recovery, what it must not put back again
+    /// (`set_undone_put_backs_hook`).
+    undone_put_backs_hook: Mutex<Option<UndonePutBacksHook>>,
 }
 
 /// Given, after a read-write open's recovery put orphans back (CORE-038, PDF-R19:
@@ -494,6 +497,11 @@ pub struct WorkspaceHub {
 /// put-backs. The server sets it (`WorkspaceHub::set_put_back_hook`): Diagnostics records them
 /// as a fix run you can undo.
 pub type PutBackHook = Arc<dyn Fn(&WorkspaceRef, Vec<PutBack>) + Send + Sync>;
+
+/// Gives the put-backs earlier opens' recovery made in the workspace and you undid
+/// (`Store::with_undone_put_backs`). The server sets it
+/// (`WorkspaceHub::set_undone_put_backs_hook`): Diagnostics keeps their fix runs.
+pub type UndonePutBacksHook = Arc<dyn Fn(&WorkspaceRef) -> Vec<PutBack> + Send + Sync>;
 
 /// Given, after a maintenance pass of a read-write workspace purged deleted assets
 /// ([`MaintenanceReport::purged_assets`](crate::store::MaintenanceReport)), the workspace's
@@ -543,6 +551,7 @@ impl WorkspaceHub {
             opens: Mutex::new(Opens::default()),
             purged_assets_hook: Arc::new(Mutex::new(None)),
             put_back_hook: Mutex::new(None),
+            undone_put_backs_hook: Mutex::new(None),
         });
         hub.refresh_default();
         hub
@@ -586,6 +595,11 @@ impl WorkspaceHub {
     /// Sets the hook each read-write open hands the orphans its recovery put back to.
     pub fn set_put_back_hook(&self, hook: PutBackHook) {
         *lock(&self.put_back_hook) = Some(hook);
+    }
+
+    /// Sets the hook that says which put-backs a read-write open's recovery doesn't repeat.
+    pub fn set_undone_put_backs_hook(&self, hook: UndonePutBacksHook) {
+        *lock(&self.undone_put_backs_hook) = Some(hook);
     }
 
     /// The id of the default workspace, as last read from `suite.toml`.
@@ -761,6 +775,7 @@ impl WorkspaceHub {
             .await
             .map_err(|e| state_unavailable(ws, &e))?;
         // 4.
+        let undone = lock(&self.undone_put_backs_hook).clone();
         let store = Arc::new(
             Store::new(
                 ws.path.clone(),
@@ -772,6 +787,7 @@ impl WorkspaceHub {
             )
             .with_access(access)
             .with_machine(&self.env.machine_id())
+            .with_undone_put_backs(undone.map_or_else(Vec::new, |hook| hook(ws)))
             .with_diagnostics(self.placed(ws)),
         );
         let mut conflicts = None;

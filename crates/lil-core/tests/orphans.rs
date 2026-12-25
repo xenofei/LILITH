@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use lil_core::events::{EventBus, Op, PlaceComponent, Reporter};
 use lil_core::identity::TrustedDirs;
 use lil_core::state::{StateDb, StateRegistry, StateScope};
-use lil_core::store::{FailPoints, Pending, Store, StoreError, Writer, WsPath, fsops};
+use lil_core::store::{FailPoints, Pending, PutBack, Store, StoreError, Writer, WsPath, fsops};
 use lil_core::tools::{ORPHAN_TRASH_REASON, OrphanWork};
 use lil_core::workspace::{WorkspaceHub, WorkspaceRef};
 use lil_core::{CoreConfig, start_in_thread};
@@ -147,6 +147,32 @@ impl Probe for Unlistable {
     }
 }
 
+/// The real probe, except that reading the file `fails` fails (error 5); it keeps what was
+/// read.
+#[derive(Debug, Default)]
+struct Reads {
+    fails: Option<PathBuf>,
+    read: Mutex<Vec<PathBuf>>,
+}
+
+impl Probe for Reads {
+    fn identity(&self, path: &Path) -> io::Result<FileIdentity> {
+        SystemProbe.identity(path)
+    }
+
+    fn volume_info(&self, path: &Path) -> io::Result<VolumeInfo> {
+        SystemProbe.volume_info(path)
+    }
+
+    fn open_read(&self, path: &Path) -> io::Result<std::fs::File> {
+        self.read.lock().unwrap().push(path.to_path_buf());
+        if self.fails.as_deref() == Some(path) {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        SystemProbe.open_read(path)
+    }
+}
+
 /// A copy of the fixture workspace and a store over it, whose reports `reports` keeps.
 struct Ws {
     root: PathBuf,
@@ -155,6 +181,22 @@ struct Ws {
     reports: Arc<Reports>,
     _bus: Arc<EventBus>,
     _env: TestEnv,
+}
+
+impl Ws {
+    /// A store over the same workspace, as its next open makes it, with the put-backs `undone`
+    /// since.
+    fn reopened(&self, undone: Vec<PutBack>) -> Store {
+        Store::new(
+            self.root.clone(),
+            self.state.clone(),
+            FailPoints::none(),
+            FakeClock::new(),
+            Arc::new(SeqIds::new()),
+            Arc::new(SystemProbe),
+        )
+        .with_undone_put_backs(undone)
+    }
 }
 
 fn workspace(name: &str) -> Ws {
@@ -267,10 +309,11 @@ async fn put_back_matches_every_hash_of_the_open_run() {
 #[test] // spec: CORE-038
 fn recovery_puts_back_when_every_hash_matches_and_records_an_undo() {
     let env = TestEnv::new();
+    let ids = Arc::new(SeqIds::new());
     let ws = served_workspace(&env, "recovery");
     move_dir(&ws, RUN, MOVED);
     let before = files_of(&ws);
-    let _core = core(&env);
+    let core = core_with(&env, &ids);
     let mut pipe = cli_pipe(&env, &ws);
 
     for file in FILES {
@@ -303,6 +346,159 @@ fn recovery_puts_back_when_every_hash_matches_and_records_an_undo() {
         before,
         "the undo puts the orphan where it was"
     );
+
+    // The next core leaves it where you put it, listed, and the button still puts it back.
+    drop(pipe);
+    drop(core);
+    let _core = core_with(&env, &ids);
+    let mut pipe = cli_pipe(&env, &ws);
+    assert_eq!(files_of(&ws), before, "recovery doesn't repeat it");
+    let finding = orphan_finding(&mut pipe).expect("still listed");
+    assert_ne!(finding["state"], "verifying", "{finding}");
+    let run = pipe.tool_ok("orphan.put_back", json!({"orphan": MOVED}), Some("k-pb"));
+    assert_eq!(run["result"], "done", "{run}");
+    assert!(!at(&ws, MOVED).exists());
+}
+
+/// What you undid at one open isn't repeated for the same files alone: with other files at the
+/// same path, recovery puts the orphan back again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-038
+async fn recovery_repeats_an_undone_put_back_only_for_other_files() {
+    let ws = workspace("undone");
+    move_dir(&ws.root, RUN, MOVED);
+    let done = ws.store.recover().await.unwrap().put_back;
+    assert_eq!(done.len(), 1, "{done:?}");
+    ws.store.undo_put_back(&done[0]).await.unwrap();
+    let before = files_of(&ws.root);
+
+    let next = ws.reopened(done.clone());
+    let report = next.recover().await.unwrap();
+    assert!(report.put_back.is_empty(), "{report:?}");
+    assert_eq!(files_of(&ws.root), before);
+    assert!(next.orphans().await.unwrap().contains(&p(MOVED)));
+
+    // One of its files gone since: not the orphan whose put-back you undid.
+    std::fs::remove_file(at(&ws.root, &format!("{MOVED}/{}", FILES[1]))).unwrap();
+    let report = ws.reopened(done).recover().await.unwrap();
+    assert_eq!(report.put_back.len(), 1, "{report:?}");
+    assert!(at(&ws.root, &format!("{RUN}/{}", FILES[0])).is_file());
+}
+
+/// No file of a put-back, or of its undo, goes through a linked folder, where it would leave
+/// the workspace: recovery, the fix and the undo each refuse before the first move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-038
+async fn nothing_is_put_back_through_a_linked_folder() {
+    const LEFT: &str = ".lilith/staging/r_left";
+    let ws = workspace("linked");
+    let candidates = format!("{ASSET}/candidates");
+    let outside = ws.root.parent().unwrap().join("outside");
+    // The run's files are a staging leftover, and `candidates` is a folder outside.
+    std::fs::create_dir_all(at(&ws.root, ".lilith/staging")).unwrap();
+    move_dir(&ws.root, RUN, LEFT);
+    let link_candidates = || {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a test moves a folder as a person would"
+        )]
+        std::fs::rename(at(&ws.root, &candidates), &outside).unwrap();
+        lil_platform::fs::create_junction(&at(&ws.root, &candidates), &outside).unwrap();
+    };
+    link_candidates();
+    let before = files_of(&outside);
+
+    let report = ws.store.recover().await.unwrap();
+    assert!(report.put_back.is_empty(), "{report:?}");
+    let listed = ws.store.orphans().await.unwrap();
+    assert!(listed.contains(&p(LEFT)), "{listed:?}");
+    let why = ws
+        .store
+        .put_back_orphan(&p(LEFT), &listed)
+        .await
+        .unwrap_err();
+    assert!(why.contains("link or junction"), "{why}");
+    assert_eq!(files_of(&outside), before, "nothing left the workspace");
+    for file in FILES {
+        assert!(at(&ws.root, &format!("{LEFT}/{file}")).is_file(), "{file}");
+    }
+
+    // The undo of a put-back made before the folder became a link.
+    std::fs::remove_dir(at(&ws.root, &candidates)).unwrap();
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test moves a folder as a person would"
+    )]
+    std::fs::rename(&outside, at(&ws.root, &candidates)).unwrap();
+    let done = ws
+        .store
+        .put_back_orphan(&p(LEFT), &listed)
+        .await
+        .expect("no link now");
+    link_candidates();
+    let before = files_of(&outside);
+    let why = ws.store.undo_put_back(&done).await.unwrap_err();
+    assert!(
+        why.contains("nothing was moved") && why.contains("link or junction"),
+        "{why}"
+    );
+    assert_eq!(files_of(&outside), before);
+    assert!(!at(&ws.root, LEFT).exists());
+}
+
+/// A file that can't be read once it has moved goes back with the others, as the message says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-038
+async fn a_file_that_cant_be_checked_after_its_move_goes_back() {
+    let unreadable = format!("{RUN}/{}", FILES[1]);
+    let ws = workspace_with("unchecked", |root| {
+        Arc::new(Reads {
+            fails: Some(at(root, &unreadable)),
+            read: Mutex::default(),
+        })
+    });
+    move_dir(&ws.root, RUN, MOVED);
+    let before = files_of(&ws.root);
+    let listed = ws.store.orphans().await.unwrap();
+    let why = ws
+        .store
+        .put_back_orphan(&p(MOVED), &listed)
+        .await
+        .unwrap_err();
+    assert!(why.contains("the files moved so far went back"), "{why}");
+    assert_eq!(files_of(&ws.root), before);
+    assert!(!at(&ws.root, RUN).exists(), "the folder it made goes too");
+}
+
+/// Every call to a workspace waits for its recovery: it reads no orphan that can't match, and
+/// it leaves the put-backs for the next open while git works, instead of waiting for it.
+#[tokio::test(start_paused = true)] // spec: CORE-038, ARCH-083
+async fn recovery_reads_no_orphan_in_vain_and_never_waits_for_git() {
+    let reads = Arc::new(Reads::default());
+    let ws = workspace_with("quick", |_| reads.clone());
+    let read_under = |dir: &str| {
+        let dir = at(&ws.root, dir);
+        let read = reads.read.lock().unwrap();
+        read.iter().filter(|p| p.starts_with(&dir)).count()
+    };
+    // Every recorded file is in its place, so no orphan can match.
+    write_file(&at(&ws.root, &format!("{STRAY}/large.bin")), b"left");
+    ws.store.recover().await.unwrap();
+    assert_eq!(read_under(STRAY), 0, "read in vain");
+
+    move_dir(&ws.root, RUN, MOVED);
+    let lock = at(&ws.root, ".git/index.lock");
+    write_file(&lock, b"");
+    let before = files_of(&ws.root);
+    let start = tokio::time::Instant::now();
+    let report = ws.store.recover().await.unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "it waited for git"
+    );
+    assert!(report.put_back.is_empty(), "{report:?}");
+    assert_eq!(files_of(&ws.root), before);
+
+    std::fs::remove_file(&lock).unwrap();
+    let report = ws.store.recover().await.unwrap();
+    assert_eq!(report.put_back.len(), 1, "the next open: {report:?}");
 }
 
 /// A partial match stays listed and nothing moves: a changed byte, an extra file, or a place
@@ -760,6 +956,29 @@ fn the_trash_undo_restores_nothing_when_one_place_is_taken() {
         !at(&ws, STRAY).exists(),
         "the free one stays in the trash too"
     );
+
+    // Nor when one's folder is reached through a link now.
+    let candidates = at(&ws, &format!("{ASSET}/candidates"));
+    let outside = env.root().join("outside");
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test moves a folder as a person would"
+    )]
+    std::fs::rename(&candidates, &outside).unwrap();
+    std::fs::remove_dir_all(outside.join("r_stray_two")).unwrap();
+    lil_platform::fs::create_junction(&candidates, &outside).unwrap();
+    let before = files_of(&outside);
+    let refused = pipe.tool(
+        "diagnostics.undo",
+        json!({"fix_run": run["id"]}),
+        Some("k-u2"),
+    );
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("nothing was restored") && message.contains("link or junction"),
+        "{refused}"
+    );
+    assert_eq!(files_of(&outside), before);
 }
 
 /// A staging leftover no live handle holds goes to the trash and comes back to exactly its old
@@ -1180,10 +1399,15 @@ fn exited_pid() -> (u32, std::process::Child) {
 
 /// An in-process core on `env` that trusts the test app.
 fn core(env: &TestEnv) -> lil_core::CoreThread {
+    core_with(env, &Arc::new(SeqIds::new()))
+}
+
+/// [`core`], taking its ids from `ids`: a second core on `env` makes none again.
+fn core_with(env: &TestEnv, ids: &Arc<SeqIds>) -> lil_core::CoreThread {
     let base = CoreConfig::for_env(env.env.clone()).expect("core config");
     start_in_thread(CoreConfig {
         clock: FakeClock::new(),
-        ids: Arc::new(SeqIds::new()),
+        ids: ids.clone(),
         test_parent_pid: None,
         failpoints: FailPoints::none(),
         trusted: TrustedDirs {
