@@ -743,6 +743,94 @@ fn set_default_closes_the_old_workspace() {
     states.close();
 }
 
+/// Two switches at once are told in the order `suite.toml` took them, and the second's workspace
+/// ends open and the default. The first is held as its registration is written; the second goes
+/// back to the old default, which it would still read as the default, and say nothing, if it
+/// didn't wait for the first. A create that makes its workspace the default waits the same way.
+#[test] // spec: ARCH-032, ARCH-090
+fn switches_at_once_are_told_in_order_and_the_last_one_stays_open() {
+    let env = TestEnv::new();
+    let (a, b) = (env.make_workspace("a"), env.make_workspace("b"));
+    env.register_workspace(&a, true);
+    env.register_workspace(&b, false);
+    let fp = FailPoints::none();
+    let core = core_with(&env, Arc::new(SystemProbe), fp.clone());
+    // The hub's own write of a workspace's id into `suite.toml` comes with its open: done first.
+    session(&env, &a).tool_ok("test.echo", json!({"text": "x"}), None);
+    let hub = core.core().hub().clone();
+    let mut watcher = none(&env);
+    let sub = watcher.call("lil/subscribe", json!({"topics": ["workspace"]}));
+    assert_eq!(sub["result"]["status"], "ok", "{sub}");
+    let mut told = || {
+        let event = watcher.next_event(DEADLINE).expect("a workspace event");
+        assert_eq!(event["data"]["kind"], "default_changed", "{event}");
+        event["data"]["path"].as_str().unwrap().to_string()
+    };
+    let shown = |ws: &Path| canonical(ws).display().to_string();
+    let new = env.root().join("new");
+
+    for (first, first_args) in [
+        ("workspace.set_default", json!({"path": arg(&b)})),
+        (
+            "workspace.create",
+            json!({"path": arg(&new), "default": true}),
+        ),
+    ] {
+        // Only the first write of `suite.toml` from here is held.
+        let (held, go) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        {
+            let (held, go) = (held.clone(), go.clone());
+            fp.on(
+                "store.suite_toml",
+                Box::new(move || {
+                    if held.fetch_add(1, Ordering::SeqCst) == 0 {
+                        tokio::task::block_in_place(|| {
+                            let until = Instant::now() + DEADLINE;
+                            while go.load(Ordering::SeqCst) == 0 && Instant::now() < until {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                        });
+                    }
+                    Ok(())
+                }),
+            );
+        }
+        let mut one = none(&env);
+        send_call(&mut one, 1, first, first_args, &key());
+        let until = Instant::now() + DEADLINE;
+        while held.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < until, "{first}: its registration starts");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut two = none(&env);
+        send_call(
+            &mut two,
+            2,
+            "workspace.set_default",
+            json!({"path": arg(&a)}),
+            &key(),
+        );
+        // Time for the second to get as far as it can.
+        std::thread::sleep(Duration::from_millis(500));
+        go.store(1, Ordering::SeqCst);
+        for (pipe, id) in [(&mut one, 1), (&mut two, 2)] {
+            let answer = response_for(pipe, id);
+            assert_eq!(answer["status"], "ok", "{first}: {answer}");
+        }
+        let target = if first == "workspace.create" {
+            &new
+        } else {
+            &b
+        };
+        assert_eq!([told(), told()], [shown(target), shown(&a)], "{first}");
+        assert_eq!(registration(&env, &a), (true, true), "{first}");
+        assert_eq!(hub.default_id(), Some(env.workspace_id(&a)), "{first}");
+        session(&env, &a).tool_ok("test.echo", json!({"text": "x"}), None);
+        let open: Vec<String> = hub.opened().iter().map(|o| o.ws.id.clone()).collect();
+        assert_eq!(open, [env.workspace_id(&a)], "{first}: only the default");
+    }
+}
+
 /// The old default is let go of too when its folder can't be found any more, so that it counts as
 /// no default: its `core.lock` is free after the switch.
 #[test] // spec: ARCH-028, ARCH-090

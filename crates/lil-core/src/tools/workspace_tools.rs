@@ -482,6 +482,12 @@ struct Tools {
     probe: Arc<dyn Probe>,
     /// Added to every `git` `workspace.create` runs (`CoreConfig.git_env`).
     git_env: Arc<Vec<(OsString, OsString)>>,
+    /// One change of the default at a time: held from the read of the old default until its
+    /// change is told and the other workspaces are let go of ([`default_switched`]), so two
+    /// switches at once tell theirs in the order `suite.toml` took them, and neither closes what
+    /// the other just made the default. Nothing under it takes it again, and a close under it
+    /// waits for no call, so only another switch waits for it.
+    switching: tokio::sync::Mutex<()>,
 }
 
 const CREATE_DESCRIPTION: &str = "Create a LILITH workspace in a folder, or register a \
@@ -508,6 +514,7 @@ pub fn register_workspace_tools(
         env,
         probe,
         git_env,
+        switching: tokio::sync::Mutex::new(()),
     });
     let t = tools.clone();
     reg.register(typed_tool(
@@ -1219,7 +1226,7 @@ async fn write_layout(
 /// After `suite.toml` named `new` the default: `{kind: "default_changed"}` on the `workspace`
 /// topic, and every other open workspace is let go of (it closes once no call holds it): the core
 /// serves only the default, and an old one whose folder is gone is no `old` here. Nothing when the
-/// default didn't change.
+/// default didn't change. The caller holds [`Tools::switching`].
 async fn default_switched(
     t: &Tools,
     ctx: &CallCtx,
@@ -1391,12 +1398,14 @@ async fn create(
         match write_layout(t, &ws, &name, trace_id, Writer::of(&ctx.session.caller)).await {
             Ok(layout_warnings) => warnings.extend(layout_warnings),
             Err(e) => {
+                let _switching = t.switching.lock().await;
                 close_unless_default(t, &ws).await;
                 return Err(e);
             }
         }
     }
     // 5.
+    let switching = t.switching.lock().await;
     t.hub.refresh_default();
     let old = t.hub.default_ref();
     let make_default = args.default.unwrap_or(old.is_none());
@@ -1416,6 +1425,7 @@ async fn create(
     } else {
         t.hub.close(&ws.id).await;
     }
+    drop(switching);
     let path = ws.path.display().to_string();
     let summary = if created {
         format!("workspace created at {path}")
@@ -1463,6 +1473,7 @@ async fn set_default(
     let (ws, copied) = adopt(t, ws, trace_id).await?;
     warnings.extend(copied);
     warnings.extend(fill_restored(t, &ws, true, trace_id).await?);
+    let switching = t.switching.lock().await;
     t.hub.refresh_default();
     let old = t.hub.default_ref();
     let registered = register_workspace_moving(&t.env, &ws.path, true, t.hub.failpoints())
@@ -1471,6 +1482,7 @@ async fn set_default(
     moved(t, &ws, registered.moved_from.as_deref()).await;
     t.hub.refresh_default();
     default_switched(t, ctx, old.as_ref(), &ws).await;
+    drop(switching);
     let path = ws.path.display().to_string();
     tracing::info!(workspace = %path, "workspace.set_default");
     let summary = format!("default workspace: {path}");
