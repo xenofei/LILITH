@@ -224,8 +224,10 @@ Rectangle {
         CoreCall.call(core, "diagnostics.bundle_destination", args, {
             owner: root,
             ok: r => {
-                if (asked === root._asked)
-                    root.synced = !!(r.structured && r.structured.synced)
+                if (asked !== root._asked)
+                    return
+                const synced = r.structured ? r.structured.synced : null
+                root.synced = typeof synced === "boolean" ? synced : "unknown"
             },
             error: e => {
                 if (asked !== root._asked)

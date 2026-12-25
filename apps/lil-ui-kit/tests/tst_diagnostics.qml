@@ -1096,7 +1096,8 @@ TestCase {
         const handOn = "leaves this PC only when you hand it on"
         for (const [folder, reply, line] of [["private", ok({synced: false}), ""],
                                              ["synced", ok({synced: true}), "syncedLine"],
-                                             ["unknown", unread, "syncUnknownLine"]]) {
+                                             ["unread", unread, "syncUnknownLine"],
+                                             ["unjudged", ok({synced: null}), "syncUnknownLine"]]) {
             answered = {}
             const core = makeCore()
             const panel = makePanel(core)
@@ -1114,7 +1115,7 @@ TestCase {
             const said = panel.banner.text
             compare(said.indexOf(handOn) >= 0, folder === "private", folder + ": " + said)
             compare(said.indexOf("may copy it off this PC") >= 0, folder === "synced", folder + ": " + said)
-            compare(said.indexOf("couldn't tell whether another program syncs") >= 0, folder === "unknown", folder + ": " + said)
+            compare(said.indexOf("couldn't tell whether another program syncs") >= 0, line === "syncUnknownLine", folder + ": " + said)
         }
     }
 
