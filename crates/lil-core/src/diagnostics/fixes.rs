@@ -97,7 +97,7 @@ use super::detectors::git_lock::{Look, look, no_process_list};
 use super::detectors::{GitRunning, WorkspaceGit};
 use super::findings::finding_key;
 use super::place::Component;
-use super::store::{FixRunRow, Row, ms};
+use super::store::{FixRunRow, Row, ms, undone_put_backs};
 use super::{CheckState, DIAGNOSTICS_TOPIC, Diagnostics, Finding, Place, Refused, lock};
 use crate::confirm::{ConfState, Confirm, ConfirmRequest};
 use crate::session::Session;
@@ -1075,9 +1075,18 @@ impl Drop for InFlight<'_> {
 }
 
 impl FixBook {
-    /// The runs of the findings of `keys` go: the store pruned them.
+    /// The runs of the findings of `keys` go, but those the store keeps
+    /// ([`undone_put_backs`]): the store pruned them.
     pub(super) fn forget(&self, keys: &[String]) {
-        lock(&self.runs).list.retain(|r| !keys.contains(&r.key));
+        let list = &mut lock(&self.runs).list;
+        for key in keys {
+            let runs = list.iter().filter(|r| r.key == *key);
+            let kept = undone_put_backs(runs.map(|r| {
+                let undone = r.run.result == FixResult::Undone;
+                (r.run.id.as_str(), undone, r.run.undo.clone())
+            }));
+            list.retain(|r| r.key != *key || kept.contains(&r.run.id));
+        }
     }
 
     /// Marks `key` in flight; `None` when it is already.
