@@ -344,10 +344,30 @@ function findingBundleLine(title) {
 const findingBundleDescription = "Makes a diagnostics bundle of this finding and the logs of its time, "
     + "and shows it before anything is saved."
 
-// The lines the save step shows (PDF-R18, QA-121). None of them says the bundle holds no names:
-// the removal is best effort.
-const checkPreviewLine = "Look through the preview before you share the bundle: LILITH removes the names "
-    + "and paths it can recognise, and it can miss some."
+// What a look through the bundle is for, by its `form`. None says it holds no names: the removal is
+// best effort, and the full form keeps them.
+function _checkFor(form) {
+    return form === "full" ? "the full form keeps every name and what each job was given."
+                           : "LILITH removes the names and paths it can recognise, and it can miss some."
+}
+
+// The lines the save step shows (PDF-R18, QA-121).
+function checkPreviewLine(form) {
+    return "Look through the preview before you share the bundle: " + _checkFor(form)
+}
 const publicIssueLine = "A bundle attached to a public issue can be downloaded by anyone."
 const syncedLine = "This folder is synced to the cloud by another program, so the bundle may be copied "
     + "off this PC as soon as it is saved."
+const syncUnknownLine = "LILITH couldn't tell whether another program syncs this folder to the cloud. If one does, "
+    + "the bundle may be copied off this PC as soon as it is saved."
+
+// What is true of a bundle once it is saved, the preview gone: where it can go from its folder
+// (`synced`: true, false, or "unknown" when the core couldn't tell), then what to look for.
+function savedLine(synced, form) {
+    const where = synced === true
+        ? "LILITH sends it nowhere, but the program that syncs that folder may copy it off this PC."
+        : synced === false
+        ? "Nothing is sent anywhere: it leaves this PC only when you hand it on."
+        : "LILITH sends it nowhere, but it couldn't tell whether another program syncs that folder."
+    return where + " Look through the bundle before you share it: " + _checkFor(form)
+}

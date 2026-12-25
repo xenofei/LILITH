@@ -864,7 +864,7 @@ TestCase {
         verify(panel.banner.text.indexOf(to) >= 0, panel.banner.text)
         verify(panel.banner.text.indexOf("12,345") >= 0, panel.banner.text)
         verify(panel.banner.text.indexOf("leaves this PC only when you hand it on") >= 0, panel.banner.text)
-        verify(panel.banner.text.indexOf(Words.checkPreviewLine) >= 0, panel.banner.text)
+        verify(panel.banner.text.indexOf("Look through the bundle before you share it") >= 0, "the preview is gone: " + panel.banner.text)
         verify(panel.exportButton.enabled)
         verify(panel.explorerButton.visible)
         panel.explorerButton.click()
@@ -906,9 +906,9 @@ TestCase {
         tryVerify(() => visibleLine(preview.warnings, "syncedLine") === null, 5000)
     }
 
-    // QA-121: every save of the shareable form shows the public-issue line; the full form, made
-    // as a preview of its own, shows its warning instead, and the old preview is removed.
-    function test_public_issue_warning_on_shareable_save() { // spec: QA-121, PDF-R18
+    // QA-121: every save shows the public-issue line; the full form, made as a preview of its own,
+    // shows its own warning too, and the old preview is removed.
+    function test_public_issue_warning_on_every_save() { // spec: QA-121, PDF-R18
         const core = makeCore()
         const panel = makePanel(core)
         load(core)
@@ -932,8 +932,9 @@ TestCase {
             compare(answer(core, isTool("diagnostics.bundle_discard"), ok({})).args, {preview: "bp_0123456789abcdef"})
             answer(core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
             tryVerify(() => visibleLine(preview.warnings, "fullWarningLine") !== null, 5000)
-            verify(visibleLine(preview.warnings, "publicIssueLine") === null, "the full form isn't for a public issue")
+            verify(visibleLine(preview.warnings, "publicIssueLine") !== null, "the full form too")
             verify(shows(preview, warning))
+            verify(!shows(preview, "LILITH removes the names"), "the full form keeps them: " + texts(preview).join(" | "))
             verify(!shows(preview, "exactly as it will be saved"), "the lines shown are the shareable form's")
             verify(preview.fullForm.checked)
             preview.confirmSaveButton.click()
@@ -1086,6 +1087,171 @@ TestCase {
         verify(preview.banner.text.indexOf("A file is already there.") >= 0, preview.banner.text)
         verify(preview.visible, "the preview stays")
         compare(callsOf(core, "diagnostics.bundle_discard"), [], "and isn't removed")
+    }
+
+    // What the save step and the line after a save say of the folder is true of it: synced, not
+    // synced, or one the core couldn't judge.
+    function test_what_a_save_says_fits_the_folder() { // spec: QA-121, ARCH-122, PDF-R18
+        const unread = failed({code: "store.io", message: "The folder can't be read."})
+        const handOn = "leaves this PC only when you hand it on"
+        for (const [folder, reply, line] of [["private", ok({synced: false}), ""],
+                                             ["synced", ok({synced: true}), "syncedLine"],
+                                             ["unknown", unread, "syncUnknownLine"]]) {
+            answered = {}
+            const core = makeCore()
+            const panel = makePanel(core)
+            load(core)
+            const dir = TestFiles.newDir("bundle-folder-" + folder)
+            const preview = previewed(core, panel, previewOf(dir))
+            preview.saveButton.click()
+            answer(core, isTool("diagnostics.bundle_destination"), reply)
+            tryVerify(() => preview.confirmSaveButton.enabled, 5000, folder + ": it can be saved")
+            for (const name of ["syncedLine", "syncUnknownLine"])
+                compare(visibleLine(preview.warnings, name) !== null, name === line, folder + ": " + name)
+            preview.confirmSaveButton.click()
+            answer(core, isTool("diagnostics.bundle_save"), ok({path: dir + "/b.zip", bytes: 1, files: [], redactions: 0}))
+            tryVerify(() => panel.banner.visible, 5000)
+            const said = panel.banner.text
+            compare(said.indexOf(handOn) >= 0, folder === "private", folder + ": " + said)
+            compare(said.indexOf("may copy it off this PC") >= 0, folder === "synced", folder + ": " + said)
+            compare(said.indexOf("couldn't tell whether another program syncs") >= 0, folder === "unknown", folder + ": " + said)
+        }
+    }
+
+    // Two folders picked one after the other: the first one's late answer says nothing of the
+    // second.
+    function test_a_late_folder_answer_is_for_its_own_folder() { // spec: QA-121, PDF-R18
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const dir = TestFiles.newDir("bundle-two-folders")
+        const preview = previewed(core, panel, previewOf(dir))
+        preview.saveButton.click()
+        answer(core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
+        const pick = to => {
+            preview.destination = to
+            preview.askDestination()
+            return nextCall(core, c => c.name === "diagnostics.bundle_destination" && c.args.to === to)
+        }
+        const first = pick(dir + "/a.zip")
+        const second = pick(dir + "/OneDrive/b.zip")
+        answered[second.id] = true
+        core.respond(second.id, ok({synced: true}))
+        tryVerify(() => visibleLine(preview.warnings, "syncedLine") !== null, 5000)
+        answered[first.id] = true
+        core.respond(first.id, ok({synced: false}))
+        verify(visibleLine(preview.warnings, "syncedLine") !== null, "the second folder is synced")
+    }
+
+    // While the preview is open nothing of the panel under it takes a click, the wheel or the
+    // keyboard, nor is there for a screen reader: over the files, and in the save step, which is
+    // mostly empty. The figures are where you left them once it closes.
+    function test_nothing_behind_the_preview_is_reached() { // spec: QA-121, APP-156
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        loadDiagnostics(core, Shapes.quietFindings())
+        tryVerify(() => panel.findingsList.repeater.count === 5, 5000)
+        const win = panel.Window.window
+        win.requestActivate()
+        tryVerify(() => win.active, 5000)
+        verify(waitForPolish(win), "laid out")
+        panel.scroller.contentY = 40
+        const row = findingRows(panel)[4].button
+        const at = row.mapToItem(panel, row.width / 2, row.height / 2)
+        const preview = previewed(core, panel, previewOf(TestFiles.newDir("bundle-over")))
+        const check = step => {
+            mouseClick(panel, at.x, at.y)
+            mouseWheel(panel, at.x, at.y, 0, -240)
+            compare(panel.selectedFinding, "", step + ": no click reaches a row under it")
+            compare(panel.scroller.contentY, 40, step + ": nor the wheel")
+            for (let i = 0; i < 20; ++i) {
+                keyClick(Qt.Key_Tab)
+                verify(holds(preview, win.activeFocusItem), step + ", Tab " + i + ": " + win.activeFocusItem)
+                verify(win.activeFocusItem.visible, step + ", Tab " + i + ": it shows")
+            }
+            compare(walk.interactiveCount(panel), walk.interactiveCount(preview), step + ": only the preview is there")
+        }
+        check("the files")
+        preview.saveButton.click()
+        answer(core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
+        tryVerify(() => preview.confirmSaveButton.enabled, 5000)
+        const save = preview.confirmSaveButton
+        verify(save.mapToItem(panel, 0, save.height).y < at.y, "the row is under the step's empty part")
+        check("the save step")
+        preview.backButton.click()
+        preview.discardButton.click()
+        tryVerify(() => !preview.visible, 5000)
+        compare(panel.scroller.contentY, 40, "where it was scrolled to")
+        mouseClick(panel, at.x, at.y)
+        verify(panel.selectedFinding !== "", "the row takes the click again")
+    }
+
+    // The keyboard stays on something that shows as the save step opens and closes, as the form
+    // changes, and as a control goes with its own press.
+    function test_the_save_step_keeps_the_keyboard_on_what_shows() { // spec: QA-121, APP-156
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const win = panel.Window.window
+        win.requestActivate()
+        tryVerify(() => win.active, 5000)
+        const dir = TestFiles.newDir("bundle-keyboard")
+        const preview = previewed(core, panel, previewOf(dir))
+        const press = button => {
+            button.forceActiveFocus(Qt.TabFocusReason)
+            tryVerify(() => button.activeFocus, 2000, button.text + " has the focus")
+            keyClick(Qt.Key_Space)
+        }
+        const has = (item, why) => tryVerify(() => item.activeFocus && item.visible, 2000, why + ": " + win.activeFocusItem)
+        press(preview.saveButton)
+        has(preview.fullForm, "the save step's first control")
+        answer(core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
+        press(preview.backButton)
+        has(preview.saveButton, "back on Save…")
+
+        press(preview.saveButton)
+        answer(core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
+        press(preview.fullForm)
+        answer(core, isTool("diagnostics.bundle"), ok(previewOf(dir, {preview: "bp_fedcba9876543210", form: "full"})))
+        answer(core, isTool("diagnostics.bundle_discard"), ok({}))
+        answer(core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
+        has(preview.fullForm, "the form's box, once the other form is there")
+
+        preview.destination = dir + "/a.zip"
+        press(preview.folderButton)
+        has(preview.chooseButton, "\"Use the diagnostics folder\" is gone")
+        press(preview.backButton)
+
+        // The lines found go while the keyboard is on them.
+        preview.search("sample title")
+        tryVerify(() => preview.hitList.count === 1, 5000)
+        preview.hitList.forceActiveFocus(Qt.TabFocusReason)
+        preview.search("nowhere in it")
+        tryVerify(() => !preview.searching, 5000)
+        has(preview.searchField, "no line found")
+    }
+
+    // A hit in the file already open says nothing of where the next file opens.
+    function test_a_hit_leaves_the_next_file_at_its_top() { // spec: QA-121
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const made = previewOf(TestFiles.newDir("bundle-hit"))
+        const rows = n => Array.from({length: 400}, (_, i) => i === n ? "a needle" : "row " + i).join("\n") + "\n"
+        verify(TestFiles.write(made.dir + "/health.json", rows(300)))
+        verify(TestFiles.write(made.dir + "/logs/lil-core.2027-01-15.log", rows(-1)))
+        for (const f of made.files)
+            f.marks = []
+        const preview = previewed(core, panel, made)
+        tryVerify(() => preview.lineView.count >= 400, 5000)
+        preview.search("needle")
+        tryVerify(() => preview.hits.length === 1, 5000)
+        preview.showHit(preview.hits[0])
+        verify(preview.lineView.contentY > 0, "at the hit")
+        preview.fileList.currentIndex = 2
+        tryVerify(() => !preview.reading && preview.lineView.count >= 400, 5000)
+        compare(preview.lineView.contentY, preview.lineView.originY, "the next file from its top")
     }
 
     function test_a_file_explorer_cant_show_is_said() { // spec: ARCH-121
@@ -1275,6 +1441,100 @@ TestCase {
         verify(!card.slowLine.visible)
         answer(core, isTool("diagnostics.thumbs"), ok({bytes: 0, entries: 0, cap_bytes: 4096 * 1048576}))
         tryVerify(() => shows(card, "Size: 0 B in 0 thumbnails"), 5000, texts(card).join(" | "))
+    }
+
+    // PDF-R22, PDF-R23: a bundle being made is a long call. After the slow-call wait the panel says
+    // so; "Stop waiting" gives its button and the keyboard back, and the preview that comes after
+    // all is removed, not opened.
+    function test_a_slow_bundle_can_be_let_go_of() { // spec: APP-034, QA-121
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const win = panel.Window.window
+        win.requestActivate()
+        tryVerify(() => win.active, 5000)
+        panel.slowWaitMs = 300
+        panel.exportButton.click()
+        verify(!panel.exportSlowLine.visible, "no line before the slow-call wait")
+        const late = nextCall(core, isTool("diagnostics.bundle"))
+        tryVerify(() => panel.exportSlowLine.visible, 5000)
+        compare(panel.exportSlowLine.button.text, "Stop waiting")
+        panel.exportSlowLine.button.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        verify(!panel.exportSlowLine.visible && panel.exportButton.enabled, "the button is back")
+        tryVerify(() => panel.exportButton.activeFocus, 2000, "with the keyboard: " + win.activeFocusItem)
+        const dir = TestFiles.newDir("bundle-late")
+        answered[late.id] = true
+        core.respond(late.id, ok(previewOf(dir)))
+        compare(answer(core, isTool("diagnostics.bundle_discard"), ok({})).args, {preview: "bp_0123456789abcdef"})
+        verify(!panel.bundlePreview.opened, "nobody waits for it")
+        verify(panel.exportButton.activeFocus)
+
+        // The next one opens as ever.
+        previewed(core, panel, previewOf(dir))
+        verify(!panel.exportSlowLine.visible)
+        panel.bundlePreview.discardButton.click()
+        answer(core, isTool("diagnostics.bundle_discard"), ok({}))
+    }
+
+    // The same in the save step: "Stop waiting" keeps the form there is; a save's line only hides,
+    // since the zip may still be written, and how it ends is said.
+    function test_a_slow_form_and_a_slow_save_say_so() { // spec: APP-034, QA-121
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const win = panel.Window.window
+        win.requestActivate()
+        tryVerify(() => win.active, 5000)
+        panel.slowWaitMs = 300
+        const dir = TestFiles.newDir("bundle-slow-save")
+        const preview = previewed(core, panel, previewOf(dir))
+        const line = preview.slowLine
+        preview.saveButton.click()
+        answer(core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
+        preview.fullForm.click()
+        const other = nextCall(core, isTool("diagnostics.bundle"))
+        tryVerify(() => line.visible, 5000)
+        compare(line.button.text, "Stop waiting")
+        line.button.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        verify(!line.visible && !preview.busy && !preview.fullForm.checked, "the form there is")
+        tryVerify(() => preview.fullForm.activeFocus, 2000, "the keyboard: " + win.activeFocusItem)
+        answered[other.id] = true
+        core.respond(other.id, ok(previewOf(dir, {preview: "bp_fedcba9876543210", form: "full"})))
+        compare(answer(core, isTool("diagnostics.bundle_discard"), ok({})).args, {preview: "bp_fedcba9876543210"})
+        compare(preview.form, "shareable")
+
+        preview.confirmSaveButton.click()
+        const save = nextCall(core, isTool("diagnostics.bundle_save"))
+        tryVerify(() => line.visible, 5000)
+        compare(line.button.text, "Hide")
+        line.button.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        verify(!line.visible && preview.busy, "it still waits")
+        answered[save.id] = true
+        core.respond(save.id, failed({code: "store.io", message: "The diagnostics bundle could not be written"}))
+        tryVerify(() => preview.banner.visible, 5000)
+        tryVerify(() => preview.confirmSaveButton.activeFocus, 2000, "the keyboard: " + win.activeFocusItem)
+        preview.backButton.click()
+        preview.discardButton.click()
+        answer(core, isTool("diagnostics.bundle_discard"), ok({}))
+    }
+
+    // "Stop waiting" goes with its press: the keyboard goes to Clear, which is back.
+    function test_stop_waiting_gives_the_keyboard_to_clear() { // spec: APP-038, APP-156
+        const core = makeCore()
+        const panel = makePanel(core)
+        const card = panel.thumbCache
+        card.slowWaitMs = 100
+        answer(core, isTool("diagnostics.thumbs"), ok({bytes: 1, entries: 1, cap_bytes: 4096 * 1048576}))
+        panel.Window.window.requestActivate()
+        tryVerify(() => panel.Window.window.active, 5000)
+        card.clearButton.click()
+        tryVerify(() => card.slowLine.visible, 5000)
+        card.slowLine.button.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        tryVerify(() => card.clearButton.activeFocus, 2000, "Clear has it: " + panel.Window.window.activeFocusItem)
     }
 
     function test_no_configured_comfyui_means_no_report_read() { // spec: CORE-164
