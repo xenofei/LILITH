@@ -156,6 +156,11 @@ pub mod kind {
     pub const FILE: &str = "file";
     pub const INBOX_FILE: &str = "inbox_file";
     pub const FINDING: &str = "finding";
+    /// The shareable bundle's numbered names of yours, taken by their keys: `project <n>`,
+    /// `asset <n>` and `collection <n>`.
+    pub const PROJECT: &str = "project";
+    pub const ASSET: &str = "asset";
+    pub const COLLECTION: &str = "collection";
 }
 
 /// One replacement of the marked pass (module docs): its [`kind`], and where what stands in

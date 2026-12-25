@@ -110,12 +110,10 @@ fn not_needed(why: &str) -> ErrorBody {
 fn unknown(project: &str, asset_id: &str) -> ErrorBody {
     ErrorBody::new(
         &ASSET_UNKNOWN,
-        format!(
-            "There is no asset `{asset_id}` in the project `{project}`; assets.query lists the \
-             assets there are."
-        ),
+        "There is no such asset in this project; assets.query lists the assets there are.",
         "",
     )
+    .about(serde_json::json!({ "project": project, "asset_id": asset_id }))
 }
 
 fn store_error(e: &StoreError) -> ErrorBody {
@@ -604,10 +602,10 @@ pub async fn accept_move(
         return Err(not_needed(&format!(
             "Old refs to this asset's old place already lead to another asset (its creation \
              UUID differs), so this folder can't take them over by a move. If this folder is the \
-             asset that name had, rename this folder back to the old place's name ({}); \
+             asset that name had, rename this folder back to the old place's name; \
              asset.make_independent doesn't apply, as it isn't a copy.\nthe old place: {}/{}\n\
              where its refs lead: {}/{}",
-            from.1, from.0, from.1, end.0, end.1
+            from.0, from.1, end.0, end.1
         )));
     }
     drop(resolver);

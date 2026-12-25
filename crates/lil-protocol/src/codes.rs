@@ -32,6 +32,16 @@ impl ErrorBody {
             retry: spec.retry,
         }
     }
+
+    /// This error with `data`. A project's, asset's, collection's or file's name goes here,
+    /// under `project`, `asset_id`, `collection` or `file`, never into the message: the message
+    /// is kept in Diagnostics and goes into its shareable bundle, and an app shows the name from
+    /// here (Appendix M "Bundles and the redaction preview").
+    #[must_use]
+    pub fn about(mut self, data: serde_json::Value) -> ErrorBody {
+        self.data = Some(data);
+        self
+    }
 }
 
 const fn spec(
@@ -320,7 +330,7 @@ pub const REF_REDIRECT_BROKEN: CodeSpec = spec(
 pub const COLLECTION_UNKNOWN: CodeSpec =
     spec("collection.unknown", C::UserFixable, R::AfterResolve, false);
 /// A collection name already used, compared case-insensitively (CORE-155). Message: "A saved
-/// search or collection is already called <name>."
+/// search or collection has this name already.", `data: {name, collection}`
 pub const COLLECTION_NAME_TAKEN: CodeSpec = spec(
     "collection.name_taken",
     C::DataConflict,

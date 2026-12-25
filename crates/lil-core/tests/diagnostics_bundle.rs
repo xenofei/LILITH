@@ -14,7 +14,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -1071,6 +1071,9 @@ fn marks_land_on_replacements(preview: &lil_core::diagnostics::Preview) {
                 "inbox_file" => Some("inbox file "),
                 "file" => Some("file "),
                 "finding" => Some("finding "),
+                "project" => Some("project "),
+                "asset" => Some("asset "),
+                "collection" => Some("collection "),
                 _ => None,
             };
             match label {
@@ -3172,6 +3175,160 @@ async fn a_full_run_leaks_no_profile_path_or_project_title() {
         let at = found_in(&texts, needle);
         assert!(at.is_empty(), "{needle:?} is in {at:#?}");
     }
+}
+
+/// QA-084, QA-121 over real tool calls: a project's slug and title, an asset's id, a
+/// collection's name and a run's file name, given to the tools as you give them and refused,
+/// logged and reported by them, are nowhere in the shareable bundle. Each stands as one label
+/// wherever its field is, marked in the preview as its own kind. On this PC they stay: the
+/// refusals and the finding name what they are about in their data, two broken projects tell
+/// apart in it, and the full bundle holds every name.
+#[test] // spec: QA-084, QA-113, QA-121
+fn names_given_to_the_tools_are_numbered_in_the_shareable_bundle() {
+    const SLUG: &str = "sample-slug";
+    const OTHER: &str = "second-slug";
+    const ASSET: &str = "sample_asset";
+    const COLLECTION: &str = "Sample Collection";
+    let env = TestEnv::new();
+    let ws = env.make_workspace("names");
+    env.register_workspace(&ws, true);
+    let _core = CoreFixture::start(&env);
+    let mut pipe = RawPipe::connect(&env);
+    let hello = pipe.hello(json!({ "workspace": env.workspace_id(&ws) }));
+    assert_eq!(hello["result"]["status"], "ok", "hello: {hello}");
+    let refused = |pipe: &mut RawPipe, tool: &str, args: Value, key: &str| {
+        let out = pipe.tool(tool, args, Some(key));
+        assert!(out["error"].is_object(), "{tool}: {out}");
+        out["error"].clone()
+    };
+
+    // Each made, then refused by its name.
+    for (slug, name) in [(SLUG, PROJECT_TITLE), (OTHER, "Second Title")] {
+        let args = json!({"project": slug, "name": name});
+        pipe.tool_ok(
+            "project.create",
+            args.clone(),
+            Some(&format!("make-{slug}")),
+        );
+        let e = refused(&mut pipe, "project.create", args, &format!("again-{slug}"));
+        assert_eq!(e["data"]["project"], slug, "{e}");
+    }
+    let source = env.root().join("in").join("sample-take.png");
+    write_file(&source, b"not a real picture");
+    pipe.tool_ok(
+        "asset.import",
+        json!({"project": SLUG, "asset_id": ASSET, "type": "image", "mode": "copy",
+               "files": [source.display().to_string()]}),
+        Some("import"),
+    );
+    let of_asset = json!({"project": SLUG, "asset_id": ASSET, "version": "9.9.9"});
+    let e = refused(&mut pipe, "asset.get_version", of_asset, "version");
+    assert_eq!(e["data"]["asset_id"], ASSET, "{e}");
+    let gone = json!({"project": SLUG, "asset_id": "sample_other"});
+    refused(&mut pipe, "asset.get", gone, "gone");
+    let list = json!({"name": COLLECTION, "refs": [format!("{SLUG}/{ASSET}")]});
+    pipe.tool_ok("collection.save", list.clone(), Some("save"));
+    let e = refused(&mut pipe, "collection.save", list, "again");
+    assert_eq!(e["data"]["collection"], COLLECTION, "{e}");
+
+    // Two projects whose settings files don't parse, each met by a call.
+    for slug in [SLUG, OTHER] {
+        let yaml = ws.join("projects").join(slug).join("project.yaml");
+        std::fs::write(yaml, "a: [").unwrap();
+        pipe.tool("project.status", json!({"project": slug}), None);
+        // Repeats within 100 ms are one occurrence row (Appendix M "Values").
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let id = finding_id(
+        codes::STORE_FILE_UNUSABLE.code,
+        &Place::new(Component::File, "project.yaml"),
+    );
+    let detail = pipe.tool_ok("diagnostics.finding", json!({"id": id}), None);
+    let named: BTreeSet<&str> = detail["occurrences"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["data"]["project"].as_str())
+        .collect();
+    assert_eq!(named, BTreeSet::from([SLUG, OTHER]), "{detail}");
+
+    // Any text of the bundle's parts: what the person gave, and its log's field for it.
+    let names = [
+        SLUG,
+        OTHER,
+        ASSET,
+        "sample_other",
+        COLLECTION,
+        PROJECT_TITLE,
+        "Second Title",
+        "sample-take",
+    ];
+    let preview = pipe.tool_ok(
+        "diagnostics.bundle",
+        json!({"finding": id, "preview": true, "form": "full"}),
+        Some("preview"),
+    );
+    let mut save = |form: &str| -> Vec<(String, String)> {
+        let args = json!({"preview": preview["preview"], "form": form});
+        let saved = pipe.tool_ok("diagnostics.bundle_save", args, Some(form));
+        entries(&path_of(&saved))
+    };
+    let shareable = save("shareable");
+    for name in names {
+        let at = found_in(&shareable, name);
+        assert!(
+            at.is_empty(),
+            "{name:?} is in {at:#?} of the shareable bundle"
+        );
+    }
+    let full = save("full");
+    for name in [SLUG, OTHER, "project.yaml"] {
+        assert!(
+            !found_in(&full, name).is_empty(),
+            "the full bundle holds {name}"
+        );
+    }
+
+    // One label per project, the same in the finding and the log.
+    let texts: BTreeMap<String, String> = shareable.into_iter().collect();
+    let finding: Value = serde_json::from_str(&texts["finding.json"]).unwrap();
+    let labels: BTreeSet<&str> = finding["occurrences"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["data"]["project"].as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        BTreeSet::from(["project 1", "project 2"]),
+        "{finding}"
+    );
+    assert_eq!(
+        finding["finding"]["place"], "file:project.yaml",
+        "{finding}"
+    );
+    let first = finding["occurrences"][0]["data"]["project"].clone();
+    let log = texts
+        .iter()
+        .find(|(name, _)| name.starts_with("logs/lil-core."))
+        .map(|(_, text)| text)
+        .expect("the core's log");
+    let logged = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|line| line["fields"]["project"].is_string() && line["fields"]["why"].is_string())
+        .expect("the log's line of the first broken file");
+    assert_eq!(logged["fields"]["project"], first, "{logged}");
+    let kinds = |file: &str| {
+        let files = preview["files"].as_array().unwrap();
+        let file = files.iter().find(|f| f["name"] == file).unwrap();
+        file["redactions"].clone()
+    };
+    assert!(
+        kinds("finding.json")["project"].as_u64() >= Some(2),
+        "{}",
+        kinds("finding.json")
+    );
 }
 
 /// ARCH-121: a folder is hidden in both its names, the long one and the 8.3 short one,

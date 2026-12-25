@@ -284,17 +284,13 @@ fn trashed(entry_id: &str) -> ErrorBody {
 
 /// `asset.unknown` for a name that has no folder, no redirect and no trash entry.
 fn unknown(name: &Name) -> ErrorBody {
-    let mut e = ErrorBody::new(
+    ErrorBody::new(
         &ASSET_UNKNOWN,
-        format!(
-            "There is no asset `{}` in the project `{}`, no redirect from it and nothing of it \
-             in the trash; assets.query lists the assets there are.",
-            name.1, name.0
-        ),
+        "There is no such asset in this project, no redirect from it and nothing of it in the \
+         trash; assets.query lists the assets there are.",
         "",
-    );
-    e.data = Some(json!({ "project": name.0, "asset_id": name.1 }));
-    e
+    )
+    .about(json!({ "project": name.0, "asset_id": name.1 }))
 }
 
 /// The error of a redirects file that can't be read: `manifest.needs_repair` naming it.

@@ -118,7 +118,7 @@ use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::task::AbortHandle;
 
 use crate::answering::{Answering, By, Change, Limits, Unanswered, is_long};
-use crate::requests::client_error;
+use crate::requests::{client_error, named};
 use crate::retry::{CONFIRMATIONS, PendingCall, PendingStep};
 use crate::throttle::Coalescer;
 use crate::topics::Topics;
@@ -1565,7 +1565,7 @@ async fn app_call(
         },
         Ok(Outcome::Error { error }) => Delivery::Failed {
             id,
-            json: to_json(&error),
+            json: to_json(&named(error)),
         },
         Ok(Outcome::PendingConfirmation(p)) => Delivery::Pending {
             id,
@@ -1705,7 +1705,7 @@ fn finished(
         },
         Ok(Outcome::Error { error }) => Delivery::Failed {
             id,
-            json: to_json(&error),
+            json: to_json(&named(error)),
         },
         Ok(Outcome::PendingConfirmation(p)) => Delivery::Pending {
             id,

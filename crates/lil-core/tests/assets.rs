@@ -2242,9 +2242,9 @@ async fn asset_get_has_uses_status_log_and_trust() {
             {"ref": "proj:harbor/env_harbor_wall@1.0.0", "role": "reference", "resolved": null,
              "error": {
                  "code": "asset.unknown",
-                 "message": "There is no asset `env_harbor_wall` in the project `harbor`, no \
-                             redirect from it and nothing of it in the trash; assets.query \
-                             lists the assets there are.",
+                 "message": "There is no such asset in this project, no redirect from it and \
+                             nothing of it in the trash; assets.query lists the assets there \
+                             are.",
                  "data": {"project": "harbor", "asset_id": "env_harbor_wall"},
              }},
             {"ref": "prop_signal_lamp@1.0.0", "role": "style", "resolved": {

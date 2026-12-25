@@ -88,7 +88,7 @@ use crate::graph::is_stale;
 use crate::graph::redirects::{
     MAX_HOPS, Name, REDIRECTS_YAML, Walk, newest_by_from, parse_redirects, walk as walk_redirects,
 };
-use crate::store::{ChangeKind, StoreEvent, WsPath, lfs_pointer_oid, path_key};
+use crate::store::{ChangeKind, StoreEvent, WsPath, lfs_pointer_oid, path_data, path_key};
 
 /// A cold rebuild clears the index and trusts manifest hashes; a warm reconcile compares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -429,7 +429,7 @@ fn walk_dir(
                     &codes::STORE_FILE_UNUSABLE,
                     Op::of("index.list_folder"),
                     &format!("The index can't list a folder, so its files are left out of search and lists ({e}): {rel}"),
-                    json!({"path": rel}),
+                    path_data(&rel),
                 );
                 continue;
             }
@@ -528,7 +528,7 @@ fn walk(
                             &codes::STORE_FILE_UNUSABLE,
                             Op::of("index.look_at"),
                             &format!("The index can't look at a file or folder, so it is left out of search and lists ({e}): {path}"),
-                            json!({"path": path.as_str()}),
+                            path_data(path.as_str()),
                         );
                     }
                 }
@@ -723,7 +723,7 @@ impl Judge {
                         "The index can't look at a file, so it is left out of search and lists ({e}): {}",
                         w.rel
                     ),
-                    json!({"path": w.rel.as_str()}),
+                    path_data(w.rel.as_str()),
                 );
                 return Outcome::Skip;
             }
@@ -813,7 +813,7 @@ impl Judge {
                         "The index can't read a file, so it is left out of search and lists ({e}): {}",
                         w.rel
                     ),
-                    json!({"path": w.rel.as_str()}),
+                    path_data(w.rel.as_str()),
                 );
                 Outcome::Skip
             }

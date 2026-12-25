@@ -242,7 +242,7 @@ async fn create(ctx: &CallCtx, args: CreateArgs) -> Result<(CreateResult, String
     if name.is_empty() || name.chars().any(char::is_control) {
         return Err(invalid(
             ctx,
-            format!("a project name is one non-empty line, not {:?}", args.name),
+            "a project name is one non-empty line".to_string(),
         ));
     }
     let kind = args.kind.as_deref().unwrap_or("custom");
@@ -258,7 +258,7 @@ async fn create(ctx: &CallCtx, args: CreateArgs) -> Result<(CreateResult, String
     let exists = || {
         let mut e = ErrorBody::new(
             &PROJECT_EXISTS,
-            format!("There is a project `{slug}` already; pick another slug."),
+            "There is a project with this slug already; pick another.",
             ctx.trace_id.clone(),
         );
         e.data = Some(json!({ "project": slug }));

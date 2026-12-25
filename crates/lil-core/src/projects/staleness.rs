@@ -50,11 +50,12 @@ fn index_error(e: &IndexError) -> StoreError {
     }
 }
 
-/// A redirects file that can't be read or parsed, needed for `needed` (`"an input of
-/// <asset>: <ref>"`), as a store error: one that doesn't parse is `yaml.unsupported_edit` (as
-/// a `project.yaml` that doesn't parse is for `project.set_status`), any other failure
-/// `store.io`. The message says what needed it on a line of its own, then why, and names the
-/// file once; a ref and the file each end their line (the store cuts both like a path).
+/// A redirects file that can't be read or parsed, needed for `needed` (`"an input: <ref> of
+/// <asset>"`, so that the cut of the ref takes the asset's name too), as a store error: one
+/// that doesn't parse is `yaml.unsupported_edit` (as a `project.yaml` that doesn't parse is for
+/// `project.set_status`), any other failure `store.io`. The message says what needed it on a
+/// line of its own, then why, and names the file once; a ref and the file each end their line
+/// (the store cuts both like a path).
 pub(crate) fn redirects_error(e: &lil_protocol::ErrorBody, needed: &str) -> StoreError {
     if e.code == lil_protocol::codes::MANIFEST_NEEDS_REPAIR.code {
         StoreError::YamlUnsupported(format!(
@@ -209,7 +210,7 @@ async fn stale_input(
         let Some((named, version)) = target_of(project, &link) else {
             continue;
         };
-        let needed = format!("an input of {asset}: {}", input.r#ref);
+        let needed = format!("an input: {} of {asset}", input.r#ref);
         let Some(target) = resolved(resolver, &named, &needed).await? else {
             continue;
         };

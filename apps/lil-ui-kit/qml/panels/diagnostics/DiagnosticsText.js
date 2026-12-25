@@ -14,6 +14,23 @@ function shown(core, text, maxChars) {
     return core.shownText(String(text), maxChars || 200)
 }
 
+// What an occurrence is about, by its `data`: "Project sketchbook", "Asset sketchbook/crane"; ""
+// when it names neither. The core never writes these names into its message.
+function aboutText(core, data) {
+    const name = key => data && typeof data[key] === "string" ? data[key] : ""
+    const project = name("project")
+    const asset = name("asset_id") || name("asset")
+    if (asset !== "")
+        return "Asset " + shown(core, project !== "" ? project + "/" + asset : asset)
+    return project !== "" ? "Project " + shown(core, project) : ""
+}
+
+// Which projects and assets a finding is about, when its occurrences name more than one; else "".
+function aboutLine(core, occurrences) {
+    const names = new Set((occurrences || []).map(o => aboutText(core, o.data)).filter(t => t !== ""))
+    return names.size > 1 ? "It happened in more than one place: " + Array.from(names).sort().join(", ") : ""
+}
+
 // An RFC 3339 time in this PC's time; a time that doesn't read is shown as it came.
 function when(core, iso) {
     const date = new Date(iso)
@@ -305,7 +322,10 @@ const removedKinds = {
     model: ["model file name", "model file names"],
     file: ["file name", "file names"],
     inbox_file: ["Inbox file name", "Inbox file names"],
-    finding: ["finding ID", "finding IDs"]
+    finding: ["finding ID", "finding IDs"],
+    project: ["project name", "project names"],
+    asset: ["asset name", "asset names"],
+    collection: ["collection name", "collection names"]
 }
 
 // `counts` ({kind: n}, as the core counts a file's or the bundle's) in words, most first:

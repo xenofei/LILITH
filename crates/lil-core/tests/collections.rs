@@ -500,7 +500,7 @@ async fn names_are_unique_case_insensitively() {
     ] {
         let e = fx.err("collection.save", args.clone()).await;
         assert_eq!(e.code, "collection.name_taken", "{args}: {e:?}");
-        assert!(e.message.contains("is already called"), "{e:?}");
+        assert!(e.message.contains("has this name already"), "{e:?}");
     }
     let renamed = fx.save(json!({"id": cranes, "name": "CRANES"})).await;
     assert_eq!(renamed["name"], "CRANES", "{renamed}");
@@ -1681,7 +1681,7 @@ async fn a_name_taken_meanwhile_is_still_a_restore_conflict() {
     let before = fx.file().unwrap();
     let e = fx.err("trash.restore", json!({"entry_id": first})).await;
     assert_eq!(e.code, "trash.restore_conflict", "{e:?}");
-    assert!(e.message.contains("already called"), "{e:?}");
+    assert!(e.message.contains("has this name already"), "{e:?}");
     assert_eq!(fx.file().unwrap(), before, "nothing changed");
     assert_eq!(
         trash_ids(&fx).await,

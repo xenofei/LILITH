@@ -468,7 +468,7 @@ todo = "Wait; the suite tries again later. If it keeps happening, save a shareab
 ["store.file_unusable"]
 happened = "A file the suite reads on its own is missing, can't be read, doesn't parse or doesn't match its record, so it was passed over."
 matters = "What that file says is left out until it is mended, for example a trash entry that isn't listed or a setting that isn't applied."
-todo = "Open the file the message names and correct it, or remove it if it isn't needed."
+todo = "Open the file this finding names, in the project or asset its occurrences name if they name one, and correct it, or remove it if it isn't needed."
 
 ["store.seal_failed"]
 happened = "A file put back from the trash into a sealed version folder couldn't be made read-only again, or doesn't match the hash its manifest records."

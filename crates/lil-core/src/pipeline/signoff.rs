@@ -321,27 +321,27 @@ fn named_file<'r>(run: &'r CandidateRun, name: &str) -> Result<&'r CandidateFile
                 &PARAMS_INVALID,
                 format!(
                     "Only files at the top of the run folder can be signed off, and this file of \
-                     the run `{}` is not one: `{name}`",
+                     the run `{}` is not one.",
                     run.run_id
                 ),
-            ))
+            )
+            .about(json!({ "file": name })))
         }
         [one] => Ok(one),
         [] => Err(fail(
             &ASSET_UNKNOWN,
-            format!(
-                "The run `{}` has no file of this name: `{name}`",
-                run.run_id
-            ),
-        )),
+            format!("The run `{}` has no file of this name.", run.run_id),
+        )
+        .about(json!({ "file": name }))),
         _ => Err(fail(
             &PARAMS_INVALID,
             format!(
                 "This name matches more than one file of the run `{}`; name the file's path in \
-                 the run folder instead: `{name}`",
+                 the run folder instead.",
                 run.run_id
             ),
-        )),
+        )
+        .about(json!({ "file": name }))),
     }
 }
 
@@ -436,11 +436,9 @@ pub fn plan_signoff_with(
     let Some(run) = view.candidate_runs.iter().find(|r| same(&r.run_id, run_id)) else {
         return Err(fail(
             &ASSET_UNKNOWN,
-            format!(
-                "The asset `{}` has no candidate run `{run_id}`; asset.get lists its runs.",
-                view.asset_id
-            ),
-        ));
+            format!("The asset has no candidate run `{run_id}`; asset.get lists its runs."),
+        )
+        .about(json!({ "asset_id": view.asset_id })));
     };
     let run_id = run.run_id.clone();
     let open = run.is_open();
@@ -495,11 +493,11 @@ pub fn plan_signoff_with(
         {
             return Err(fail(
                 &PARAMS_INVALID,
-                format!(
-                    "`{name}` is what the automatic sign-off chose already: an override signs \
-                     off another take of its run."
-                ),
-            ));
+                "This file is what the automatic sign-off chose already: an override signs off \
+                 another take of its run."
+                    .to_string(),
+            )
+            .about(json!({ "file": name })));
         }
         if !chosen.iter().any(|(n, _)| same(n, bare_name(&record.path))) {
             chosen.push((bare_name(&record.path), record));
@@ -532,12 +530,12 @@ pub fn plan_signoff_with(
         return Err(fail(
             &VERSION_EXISTS,
             format!(
-                "The run `{run_id}` would be signed off as {version}, which is not above `{}`'s \
-                 approved version {approved}: a sign-off seals only a version above it. To bring \
-                 an older version back, restore it with asset.restore_version.",
-                view.asset_id
+                "The run `{run_id}` would be signed off as {version}, which is not above the \
+                 asset's approved version {approved}: a sign-off seals only a version above it. \
+                 To bring an older version back, restore it with asset.restore_version."
             ),
-        ));
+        )
+        .about(json!({ "asset_id": view.asset_id })));
     }
     let taken = view.approved_version == Some(version)
         || view
@@ -547,11 +545,9 @@ pub fn plan_signoff_with(
     if taken {
         return Err(fail(
             &VERSION_EXISTS,
-            format!(
-                "Version {version} of `{}` is signed off already; confirm another bump.",
-                view.asset_id
-            ),
-        ));
+            format!("Version {version} of the asset is signed off already; confirm another bump."),
+        )
+        .about(json!({ "asset_id": view.asset_id })));
     }
     // Ruling Q23: an open run on an approved asset is new work, so it can be signed off; the
     // status log gets one entry for the sign-off (ruling PF-5).
@@ -594,9 +590,10 @@ pub fn plan_signoff_with(
     };
     for (name, record) in &chosen {
         let Some(sha256) = &record.sha256 else {
-            return Err(needs_repair(format!(
-                "A run file has no recorded sha256: `{name}`"
-            )));
+            return Err(
+                needs_repair("A run file has no recorded sha256.".to_string())
+                    .about(json!({ "file": name })),
+            );
         };
         hashes.insert(
             format!("v{version}/{name}"),
@@ -1425,16 +1422,17 @@ mod tests {
         );
         let redirects = crate::projects::staleness::redirects_error(
             &unreadable,
-            "an input of sample_name: proj:sample/kite@1.0.0",
+            "an input: proj:sample/kite@1.0.0 of sample_name",
         );
         // Each sample, and for each of its lines whether the line names a path or ref (which
         // the cut must find, last, after ": ") or holds none (a why on a line of its own, which
         // the cut must leave whole).
         let one = &[true][..];
         let texts: [(String, &[bool]); 10] = [
-            (plan("sub/Sample Name.png"), one),
-            (plan("other/Sample Name.png"), one),
-            (take, one),
+            // A run file's name is in the error's data alone.
+            (plan("sub/Sample Name.png"), &[false]),
+            (plan("other/Sample Name.png"), &[false]),
+            (take, &[false]),
             (crate::projects::unknown_project("sample").message, one),
             (fs, one),
             (no_version, one),

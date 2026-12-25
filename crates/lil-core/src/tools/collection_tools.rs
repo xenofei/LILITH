@@ -348,12 +348,13 @@ async fn get(ctx: &CallCtx, args: GetArgs) -> Result<(GetResult, String), ErrorB
 /// `refs` checked as `<project>/<asset_id>` names, each once, in order.
 fn checked_refs(what: &str, refs: &[String]) -> Result<Vec<String>, ErrorBody> {
     let mut out: Vec<String> = Vec::with_capacity(refs.len());
-    for r in refs {
+    for (i, r) in refs.iter().enumerate() {
         if parse_name(r).is_none() {
             return Err(invalid(format!(
-                "{what} holds a name that is not a project and asset id, lowercase as on \
-                 disk: {r:?}"
-            )));
+                "name {} of {what} is not a project and asset id, lowercase as on disk",
+                i + 1
+            ))
+            .about(json!({ "name": r })));
         }
         if !out.contains(r) {
             out.push(r.clone());
@@ -451,10 +452,10 @@ fn apply(id: &str, plan: &Plan, current: Option<&Collection>) -> Result<Collecti
     }
     if !plan.add.is_empty() || !plan.remove.is_empty() {
         let Body::Refs(refs) = &mut c.body else {
-            return Err(invalid(format!(
-                "{} is a saved search: add and remove change a collection's refs",
-                c.name
-            )));
+            return Err(invalid(
+                "This is a saved search: add and remove change a collection's refs".to_string(),
+            )
+            .about(json!({ "collection": c.name })));
         };
         for r in &plan.add {
             if !refs.contains(r) {
@@ -586,10 +587,10 @@ pub async fn collection_filter(
             .map(|q| CollectionFilter::Rule(Box::new(q)))
             .map_err(|why| {
                 invalid(format!(
-                    "The saved search {} has a rule assets.query doesn't take ({why}). The \
-                     collections file: {COLLECTIONS_YAML}",
-                    c.name
+                    "The saved search has a rule assets.query doesn't take ({why}). The \
+                     collections file: {COLLECTIONS_YAML}"
                 ))
+                .about(json!({ "collection": c.name }))
             }),
         Body::Refs(refs) => {
             let resolver = Resolver::load(&open.index, &open.store).await?;
