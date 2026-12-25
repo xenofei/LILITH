@@ -502,7 +502,19 @@ fn doctor_list_names_every_check() {
         })
         .chain(["git_floor", "torch_build"].map(|id| format!("{id} check.{id} start")))
         .collect();
-    assert_eq!(lines, want, "{out:?}");
+    let first_three = |line: &&str| {
+        let words: Vec<&str> = line.split(' ').collect();
+        assert_eq!(words.len(), 5, "{line}");
+        words[..3].join(" ")
+    };
+    assert_eq!(lines.iter().map(first_three).collect::<Vec<_>>(), want);
+    // Then each check's severity and what fixes it.
+    for line in [
+        "lfs.baseline check.lfs.baseline start problem lfs_baseline,run_check_again",
+        "legacy.sealed_refs check.legacy.sealed_refs idle info run_check_again",
+    ] {
+        assert!(lines.contains(&line), "{line}: {lines:#?}");
+    }
 }
 
 #[test] // spec: QA-108

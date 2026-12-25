@@ -151,8 +151,9 @@ pub enum UserCommand {
     /// repair what is safe to repair. Anything persistent beyond that is done only after you
     /// type y.
     Doctor {
-        /// List the diagnostics checks instead, one line each: its id, its error code and when
-        /// it runs by itself (start, idle or doctor_only).
+        /// List the diagnostics checks instead, one line each: its id, its error code, when it
+        /// runs by itself (start, idle or doctor_only), its severity (problem or info) and its
+        /// fixes.
         #[arg(long, conflicts_with = "check")]
         list: bool,
         /// Run only the diagnostics check <ID> and print its result. It changes nothing.

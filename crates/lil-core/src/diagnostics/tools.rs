@@ -138,7 +138,8 @@ const DISMISS_DESCRIPTION: &str = "Dismisses a finding. If it happens again it c
     refused.";
 
 const CHECKS_DESCRIPTION: &str = "Lists the diagnostics checks of the suite's setup: each \
-    with its id, its error code (check.<id>), when it runs by itself (start: at app start and \
+    with its id, its error code (check.<id>), its severity (problem: its finding needs you; \
+    info: it doesn't), the ids of the fixes its finding offers, when it runs by itself (start: at app start and \
     when the PC is idle; idle: when idle; doctor_only: only when asked), whether it needs a \
     running engine, how often it runs by itself at most (interval_s), and its last run (RFC 3339 \
     UTC) and that run's state (ok, fixed, problem, info or skipped) when it has run. A check \
