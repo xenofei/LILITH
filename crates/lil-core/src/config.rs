@@ -286,6 +286,10 @@ pub struct CoreConfig {
     /// (exit 4).
     #[doc(hidden)]
     pub parent_watch_fault: Option<ParentWatchFault>,
+    /// In-process tests only (`None` from [`CoreConfig::for_env`]): the finding ids this build's
+    /// commits claim, instead of the build's own (`diagnostics::fixes::build_claims`).
+    #[doc(hidden)]
+    pub fix_claims: Option<Vec<(String, i64, u32)>>,
     /// The crate's own unit tests only (compiled out of every build): a request with this
     /// method panics in the router, to test how the transport survives a panicking handler.
     #[cfg(test)]
@@ -356,6 +360,7 @@ impl CoreConfig {
             git_env: Vec::new(),
             pipe_instance_fault: None,
             parent_watch_fault: None,
+            fix_claims: None,
             #[cfg(test)]
             panic_on_method: None,
         })

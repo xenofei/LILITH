@@ -1791,6 +1791,13 @@ impl Diagnostics {
         })
     }
 
+    /// This core's build holds the fixes `claims` names (as [`build_claims`]): a good run counts
+    /// toward a build's claim only then. The server says so before it installs the reporting
+    /// route, so the passes made while the core starts count too.
+    pub fn holds_fixes(&self, claims: &[(String, i64, u32)]) {
+        self.change(|f, _, _| f.fixed_here = claims.iter().map(|(id, ..)| id.clone()).collect());
+    }
+
     /// The claims of build `build` (Appendix M "Claims from commits"): `claims` gives finding
     /// ids with their newest commit's time (Unix ms) and their number of fix commits in this
     /// build; each open, unclaimed finding they name is claimed by the build unless one of its
@@ -1803,10 +1810,8 @@ impl Diagnostics {
             .iter()
             .map(|(id, commit_ms, _)| (id.clone(), *commit_ms))
             .collect();
-        let candidates = self.change(|f, _, _| {
-            f.fixed_here = times.iter().map(|(id, _)| id.clone()).collect();
-            f.claimable(&times)
-        });
+        self.holds_fixes(claims);
+        let candidates = self.change(|f, _, _| f.claimable(&times));
         if candidates.is_empty() {
             return Vec::new();
         }

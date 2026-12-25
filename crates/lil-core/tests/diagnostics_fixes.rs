@@ -25,7 +25,7 @@ use lil_core::diagnostics::store::ms;
 use lil_core::diagnostics::{
     Check, CheckSources, CheckState, Component, CoreRestart, DIAGNOSTICS_TOPIC, DetectorSources,
     Diagnostics, DiagnosticsSources, Finding, FixAnswer, FixResult, FixWork, Fixes, GOOD_RUNS,
-    NotBuilt, Place, Ran, Refused, STORE_FILE, State, Store, fixes_at,
+    NotBuilt, Place, Ran, Refused, STORE_FILE, State, Store, finding_id, fixes_at,
 };
 use lil_core::events::{CORE_PROCESS, EventBus, Op, Reporter, panics};
 use lil_core::index::{Index, Scope};
@@ -35,6 +35,7 @@ use lil_core::state::{StateDb, StateRegistry, StateScope};
 use lil_core::store::{FailPoints, GitGate};
 use lil_core::telemetry::PowerSettings;
 use lil_core::transport::ConnObserver as _;
+use lil_core::{CoreConfig, start_in_thread};
 use lil_platform::desktop_fake::FakeDesktop;
 use lil_platform::fs::SystemProbe;
 use lil_platform::{Clock, IdSource};
@@ -1194,6 +1195,69 @@ fn a_core_faults_good_runs_count_on_any_subject() {
     let finding = d.finding(&id).unwrap().finding;
     assert_eq!(finding.state, State::VerifiedFixed);
     assert_eq!(finding.claim.unwrap()["failed_ran"], true);
+}
+
+/// An operation that runs only while the core starts is a good run for a build's claim too, made
+/// before the reporting route is there (`telemetry.open_db`) or after it
+/// (`server.load_confirmations`), but only in a core whose build holds the fix.
+#[test] // spec: QA-106, QA-114
+fn a_start_only_operations_good_runs_count_for_a_builds_claim() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let start = |claims: &[(String, i64, u32)]| {
+        drop(start_in_thread(CoreConfig {
+            clock: clock.clone(),
+            test_parent_pid: None,
+            git_env: env.git_env(),
+            fix_claims: Some(claims.to_vec()),
+            ..CoreConfig::for_env(env.env.clone()).unwrap()
+        }));
+    };
+    // `telemetry.db` is there from now on, so each later start opens it.
+    start(&[]);
+    let met = [
+        (
+            &codes::STORE_FILE_UNUSABLE,
+            Component::File,
+            "telemetry.db",
+            Op::of("telemetry.open_db"),
+        ),
+        (
+            &codes::CORE_UPKEEP_FAILED,
+            Component::Process,
+            CORE_PROCESS,
+            Op::of("server.load_confirmations"),
+        ),
+    ];
+    let fixes = met.map(|(code, component, subject, _)| {
+        let id = finding_id(code.code, &Place::new(component, subject));
+        (id, ms(clock.utc_now()) + 60_000, 1)
+    });
+    {
+        let (d, bus) = diagnostics(&env, &clock);
+        bus.set_reporter(&(d.clone() as Arc<dyn Reporter>));
+        for (code, component, subject, op) in met {
+            let sink = bus.diagnostics_sink().at(component, subject);
+            sink.report(code, op, "a fault", Value::Null);
+        }
+        clock.advance(Duration::from_secs(120));
+        assert_eq!(d.claim_from_build(&fixes, "0.2.0+fix").len(), 2);
+        d.store().flush();
+    }
+    let states = || {
+        let (d, _bus) = diagnostics(&env, &clock);
+        fixes
+            .each_ref()
+            .map(|(id, ..)| d.finding(id).unwrap().finding.state)
+    };
+    for _ in 0..GOOD_RUNS {
+        start(&[]);
+    }
+    assert_eq!(states(), [State::Verifying; 2], "builds without the fix");
+    for _ in 0..GOOD_RUNS {
+        start(&fixes);
+    }
+    assert_eq!(states(), [State::VerifiedFixed; 2]);
 }
 
 /// Two apps share the QML files of the kit, so a warning's place is one finding: a session counts
