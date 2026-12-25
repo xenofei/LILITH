@@ -720,16 +720,22 @@ fn traced(ctx: &CallCtx, mut e: ErrorBody) -> ErrorBody {
     e
 }
 
+/// An error's `data` that names the asset ([`ErrorBody::about`]).
+fn named(project: &str, asset_id: &str) -> Value {
+    json!({ "project": project, "asset_id": asset_id })
+}
+
+const NOT_A_SLUG: &str = "That is not a project slug";
+const NOT_AN_ASSET_ID: &str = "That is not an asset id: a lowercase letter, then lowercase \
+                               letters, digits and '_', at most 63 characters";
+
 pub(crate) fn unknown_asset(ctx: &CallCtx, a: &Asset) -> ErrorBody {
     ErrorBody::new(
         &ASSET_UNKNOWN,
-        format!(
-            "There is no asset `{}` in the project `{}`; assets.query lists the assets there \
-             are.",
-            a.asset_id, a.project
-        ),
+        "There is no such asset in this project; assets.query lists the assets there are.",
         ctx.trace_id.clone(),
     )
+    .about(named(&a.project, &a.asset_id))
 }
 
 /// The call's asset: names checked, the project must exist, and no folder on the way to the
@@ -737,16 +743,10 @@ pub(crate) fn unknown_asset(ctx: &CallCtx, a: &Asset) -> ErrorBody {
 /// `params.invalid` unless `project` is a project slug and `asset_id` an asset id.
 pub(crate) fn validate_ids(ctx: &CallCtx, project: &str, asset_id: &str) -> Result<(), ErrorBody> {
     if !is_slug(project) {
-        return Err(invalid(ctx, format!("{project:?} is not a project slug")));
+        return Err(invalid(ctx, NOT_A_SLUG.to_string()).about(json!({ "project": project })));
     }
     if !is_asset_id(asset_id) {
-        return Err(invalid(
-            ctx,
-            format!(
-                "{asset_id:?} is not an asset id: a lowercase letter, then lowercase letters, \
-                 digits and '_', at most 63 characters"
-            ),
-        ));
+        return Err(invalid(ctx, NOT_AN_ASSET_ID.to_string()).about(named(project, asset_id)));
     }
     Ok(())
 }
@@ -1561,8 +1561,9 @@ async fn collect(
     if view.external.is_empty() {
         return Err(invalid(
             ctx,
-            format!("`{}` has no link-external files to collect", a.asset_id),
-        ));
+            "This asset has no link-external files to collect".to_string(),
+        )
+        .about(named(&a.project, &a.asset_id)));
     }
     let paths: Vec<String> = view.external.iter().map(|e| e.path.clone()).collect();
     let files = sources(ctx, services, &a, &paths)?;
@@ -1631,13 +1632,11 @@ async fn collect(
 fn link_external_refusal(ctx: &CallCtx, a: &Asset) -> ErrorBody {
     let mut e = ErrorBody::new(
         &ASSET_LINK_EXTERNAL,
-        format!(
-            "`{}` links files outside the workspace; collect them into the workspace before \
-             signing it off.",
-            a.asset_id
-        ),
+        "This asset links files outside the workspace; collect them into the workspace before \
+         signing it off.",
         ctx.trace_id.clone(),
-    );
+    )
+    .about(named(&a.project, &a.asset_id));
     e.fix = Some(Fix {
         ui_action: UiAction {
             id: "asset.collect".to_string(),
@@ -1816,12 +1815,13 @@ async fn refuse_unrecorded_seal(
         format!(
             "The run `{}` can't be signed off as {version}: a sign-off that was never recorded \
              sealed its files into a version's folder, so they are no longer in the run folder. \
-             That folder is no version of `{}`; to bring an older version back, restore it with \
+             That folder is no version of the asset; to bring an older version back, restore it with \
              asset.restore_version. The folder: `{}/`",
-            run.run_id, a.asset_id, sealed.dir
+            run.run_id, sealed.dir
         ),
         ctx.trace_id.clone(),
-    ))
+    )
+    .about(named(&a.project, &a.asset_id)))
 }
 
 /// `asset.signoff` from the version lock on (module docs), `guard` holding it: the Record
@@ -1913,10 +1913,11 @@ async fn signoff_locked(
                 ctx,
                 format!(
                     "Only files at the top of the run folder can be signed off, and this file of \
-                     the run `{}` is not one: `{name}`",
+                     the run `{}` is not one.",
                     run.run_id
                 ),
-            ));
+            )
+            .about(json!({ "file": name })));
         };
         let Some(hex) = file.sha256.clone() else {
             continue;
@@ -2450,12 +2451,10 @@ async fn restore_asset(
     let Some(old) = versions.iter().find(|v| v.version == from && !v.unrecorded) else {
         return Err(ErrorBody::new(
             &ASSET_UNKNOWN,
-            format!(
-                "`{}` has no version {from}; asset.get lists its versions.",
-                a.asset_id
-            ),
+            format!("The asset has no version {from}; asset.get lists its versions."),
             ctx.trace_id.clone(),
-        ));
+        )
+        .about(named(&a.project, &a.asset_id)));
     };
     // The old sign-off, from the version's snapshot: none for a legacy version, and one that
     // doesn't parse is `manifest.needs_repair`.
@@ -2518,12 +2517,12 @@ async fn restore_asset(
         return Err(ErrorBody::new(
             &VERSION_EXISTS,
             format!(
-                "Version {version} of `{}` has a folder already; confirm another bump. The \
-                 folder: `v{version}/`",
-                a.asset_id
+                "Version {version} of the asset has a folder already; confirm another bump. \
+                 The folder: `v{version}/`"
             ),
             ctx.trace_id.clone(),
-        ));
+        )
+        .about(named(&a.project, &a.asset_id)));
     }
     let run_id = store
         .next_run_id(&a.dir, Some(&m), now)
@@ -2886,11 +2885,12 @@ pub(crate) fn resolve_take(
                 (None, _) => Err(ErrorBody::new(
                     &ASSET_UNKNOWN,
                     format!(
-                        "The run `{}` has no file of this name in a take: `{file}`",
+                        "The run `{}` has no file of this name in a take.",
                         run.run_id
                     ),
                     "",
-                )),
+                )
+                .about(json!({ "file": file }))),
                 (Some(n), None) => takes
                     .into_iter()
                     .find(|t| t.n == n)
@@ -2989,11 +2989,12 @@ fn apply_mark(m: &mut Manifest, req: &MarkRequest) -> Result<Applied, ErrorBody>
                 return Err(ErrorBody::new(
                     &ASSET_UNKNOWN,
                     format!(
-                        "The asset `{}` has no candidate run `{}`; asset.get lists its runs.",
-                        view.asset_id, addr.run_id
+                        "The asset has no candidate run `{}`; asset.get lists its runs.",
+                        addr.run_id
                     ),
                     "",
-                ));
+                )
+                .about(json!({ "asset_id": view.asset_id })));
             };
             if !run.is_open() {
                 return Err(ErrorBody::new(
@@ -3389,7 +3390,7 @@ struct TrashResult {
 /// The project and asset id an `asset.trash` call names: `project`, else the call's project
 /// (as the confirmation's touch fills `{project}`), both checked as names.
 fn trash_names(args: &Value, call_project: Option<&str>) -> Result<(String, String), ErrorBody> {
-    let invalid = |why: String| ErrorBody::new(&PARAMS_INVALID, why, "");
+    let invalid = |why: &str| ErrorBody::new(&PARAMS_INVALID, why, "");
     let project = args
         .get("project")
         .and_then(Value::as_str)
@@ -3402,10 +3403,10 @@ fn trash_names(args: &Value, call_project: Option<&str>) -> Result<(String, Stri
         .unwrap_or_default()
         .to_string();
     if !is_slug(&project) {
-        return Err(invalid(format!("{project:?} is not a project slug")));
+        return Err(invalid(NOT_A_SLUG).about(json!({ "project": project })));
     }
     if !is_asset_id(&asset_id) {
-        return Err(invalid(format!("{asset_id:?} is not an asset id")));
+        return Err(invalid(NOT_AN_ASSET_ID).about(named(&project, &asset_id)));
     }
     Ok((project, asset_id))
 }
@@ -3423,7 +3424,7 @@ async fn live_folder(open: &OpenWorkspace, project: &str, asset_id: &str) -> Res
     let mut e = ErrorBody::new(
         &ASSET_UNKNOWN,
         format!(
-            "There is no asset folder `{asset_id}` in the project `{project}`; the name only \
+            "There is no such asset folder in this project; the name only \
              redirects to another asset. asset.trash moves an asset's own folder and never \
              follows a redirect; name that asset to trash it. The asset it redirects to: {}/{}",
             resolution.project, resolution.asset_id
@@ -3736,12 +3737,12 @@ async fn app_manifest_path(
     asset_id: &str,
     trace_id: &str,
 ) -> Result<WsPath, ErrorBody> {
-    let invalid = |why: String| ErrorBody::new(&PARAMS_INVALID, why, trace_id);
+    let invalid = |why: &str| ErrorBody::new(&PARAMS_INVALID, why, trace_id);
     if !is_slug(project) {
-        return Err(invalid(format!("{project:?} is not a project slug")));
+        return Err(invalid(NOT_A_SLUG).about(json!({ "project": project })));
     }
     if !is_asset_id(asset_id) {
-        return Err(invalid(format!("{asset_id:?} is not an asset id")));
+        return Err(invalid(NOT_AN_ASSET_ID).about(named(project, asset_id)));
     }
     let error = |e: StoreError| e.to_error(trace_id);
     if read_project(&open.store, project).await.map_err(error)? == ProjectFile::Missing {

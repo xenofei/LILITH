@@ -496,7 +496,7 @@ impl Store {
                 Seen::Missing | Seen::Folder if is_chosen => {
                     return Err(StoreError::Io {
                         path: rel.as_str().to_string(),
-                        why: format!("run {} has no file {name} to sign off", req.run_id),
+                        why: format!("run {} has no such file to sign off", req.run_id),
                     });
                 }
                 Seen::Missing | Seen::Folder => {

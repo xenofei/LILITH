@@ -17,6 +17,9 @@
 //! bodies carry `data: {sent, reason}` (`not_connected`, `closed`, `workspace_changed`), which the
 //! panels' words choose by, never by the message.
 //!
+//! The core never writes the name of a project, an asset, a collection or a file into an error's
+//! message (`ErrorBody::about`): [`named`] puts it before the message, from the error's data.
+//!
 //! [`ShownWorkspace`] is the workspace each `Core.call` and `Core.appCall` is bound to.
 //!
 //! Qt-free: the bridge's `Core` owns one, on the GUI thread.
@@ -129,6 +132,27 @@ impl ShownWorkspace {
     }
 }
 
+/// The core's `error` as the panels show it: its message after the name its data holds, such as
+/// "Asset sketchbook/crane: There is no such asset …", unless the message says it already.
+pub fn named(mut error: ErrorBody) -> ErrorBody {
+    let name = |key: &str| {
+        let name = error.data.as_ref()?.get(key)?.as_str()?;
+        (!name.is_empty() && !error.message.contains(name)).then(|| name.to_string())
+    };
+    let what = match (name("project"), name("asset_id")) {
+        (Some(project), Some(asset)) => format!("Asset {project}/{asset}"),
+        (None, Some(asset)) => format!("Asset {asset}"),
+        (Some(project), None) => format!("Project {project}"),
+        (None, None) => match (name("collection"), name("file")) {
+            (Some(collection), _) => format!("\u{201c}{collection}\u{201d}"),
+            (None, Some(file)) => file,
+            (None, None) => return error,
+        },
+    };
+    error.message = format!("{what}: {}", error.message);
+    error
+}
+
 /// The error result for a call the core couldn't take or finish (module docs). `trace_id` is
 /// the call's.
 pub fn client_error(e: &ClientError, trace_id: &str) -> ErrorBody {
@@ -189,6 +213,34 @@ mod tests {
         assert!(r.cancel(&id).is_none(), "cancelled already");
         // Its outcome, arriving late, is dropped.
         assert!(r.finish(&id).is_none());
+    }
+
+    /// The core keeps names out of its messages (QA-084), so the panels' words name what the
+    /// call was about from the error's data, once, whatever else the data holds.
+    #[test] // spec: APP-028, QA-084
+    fn an_error_is_shown_with_the_name_its_data_holds() {
+        let shown = |message: &str, data| {
+            named(ErrorBody::new(&CORE_UNREACHABLE, message, "tr_1").about(data)).message
+        };
+        let both = json!({"project": "sketchbook", "asset_id": "crane"});
+        assert_eq!(
+            shown("No such asset.", both.clone()),
+            "Asset sketchbook/crane: No such asset."
+        );
+        assert_eq!(
+            shown("Not collected: sketchbook/crane", both),
+            "Not collected: sketchbook/crane",
+            "said already"
+        );
+        assert_eq!(
+            shown("Taken.", json!({"project": "harbor"})),
+            "Project harbor: Taken."
+        );
+        assert_eq!(
+            shown("Taken.", json!({"collection": "Mood", "id": "x"})),
+            "\u{201c}Mood\u{201d}: Taken."
+        );
+        assert_eq!(shown("Busy.", json!({"project": 7, "why": "x"})), "Busy.");
     }
 
     #[test] // spec: APP-028

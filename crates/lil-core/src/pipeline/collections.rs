@@ -223,10 +223,12 @@ fn parse_entry(entry: &Value) -> Result<Collection, String> {
         (Some(Value::Object(rule)), None) => Body::Rule(rule.clone()),
         (None, Some(Value::Array(refs))) => Body::Refs(
             refs.iter()
-                .map(|r| match r.as_str() {
+                .enumerate()
+                .map(|(i, r)| match r.as_str() {
                     Some(s) if parse_name(s).is_some() => Ok(s.to_string()),
                     _ => Err(format!(
-                        "`refs` holds a name that is not a project and asset id: {r}"
+                        "name {} of `refs` is not a project and asset id",
+                        i + 1
                     )),
                 })
                 .collect::<Result<_, _>>()?,
@@ -300,26 +302,22 @@ pub async fn find(store: &Store, id: &str) -> Result<Collection, ErrorBody> {
 
 /// `collection.unknown` for `id`.
 pub fn unknown(id: &str) -> ErrorBody {
-    let mut e = ErrorBody::new(
+    ErrorBody::new(
         &COLLECTION_UNKNOWN,
-        format!(
-            "There is no saved search or collection with the id {id}; collections.list lists them."
-        ),
+        "There is no saved search or collection with this id; collections.list lists them.",
         "",
-    );
-    e.data = Some(serde_json::json!({ "id": id }));
-    e
+    )
+    .about(serde_json::json!({ "id": id }))
 }
 
 /// `collection.name_taken` for `name`.
 fn name_taken(name: &str) -> ErrorBody {
-    let mut e = ErrorBody::new(
+    ErrorBody::new(
         &COLLECTION_NAME_TAKEN,
-        format!("A saved search or collection is already called {name}."),
+        "A saved search or collection has this name already.",
         "",
-    );
-    e.data = Some(serde_json::json!({ "name": name }));
-    e
+    )
+    .about(serde_json::json!({ "name": name, "collection": name }))
 }
 
 fn invalid(why: String) -> ErrorBody {
@@ -890,9 +888,10 @@ fn name_in_use(file: &[Collection], back: &Collection) -> Option<ErrorBody> {
     Some(restore_conflict(
         &back.id,
         format!(
-            "A saved search or collection is already called {}, so {} wasn't restored; \
-             rename that one first (collection.save {{id: {}, name}}), then restore again.",
-            c.name, back.name, c.id
+            "Another saved search or collection has this name already, so this one wasn't \
+             restored; rename that one first (collection.save {{id: {}, name}}), then restore \
+             again.",
+            c.id
         ),
     ))
 }

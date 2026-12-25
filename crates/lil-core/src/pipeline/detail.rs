@@ -287,12 +287,10 @@ pub(crate) async fn not_indexed(
         Some(e) if e.code == ASSET_TRASHED.code || e.code == REF_REDIRECT_BROKEN.code => e,
         _ => ErrorBody::new(
             &ASSET_UNKNOWN,
-            format!(
-                "There is no asset `{asset_id}` in the project `{project}`; assets.query lists \
-                 the assets there are."
-            ),
+            "There is no such asset in this project; assets.query lists the assets there are.",
             "",
-        ),
+        )
+        .about(serde_json::json!({ "project": project, "asset_id": asset_id })),
     }
 }
 

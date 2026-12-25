@@ -2389,6 +2389,30 @@ TestCase {
                   texts(panel.findingDetail).join(" | "))
     }
 
+    // Two projects' files of one name are one finding: its page says which project each time was,
+    // from the occurrence's data, and names them all together, also those too old to be listed.
+    function test_a_findings_page_names_the_projects_it_happened_in() { // spec: QA-113
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const f = Shapes.finding({code: "store.file_unusable", place: "file:project.yaml", state: "ongoing", occurrences: 7})
+        loadDiagnostics(core, [f])
+        tryVerify(() => panel.findingsList.repeater.count === 1, 5000)
+        panel.findingsList.selected(f.id)
+        const at = (n, data) => ({finding: f.id, at: "2026-12-20T10:0" + n + ":00.000Z", seq: n, repeats: 1,
+                                  message: "It doesn't parse.", data: data})
+        const occurrences = [at(1, {project: "harbor", path: "<path>"})]
+        for (let n = 2; n < 8; ++n)
+            occurrences.push(at(n, {project: "sketchbook", asset_id: "crane"}))
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(f, [], {occurrences: occurrences})))
+        const detail = panel.findingDetail
+        tryVerify(() => shows(detail, "It happened in more than one place: Asset sketchbook/crane, Project harbor"), 5000,
+                  texts(detail).join(" | "))
+        verify(shows(detail, ": Asset sketchbook/crane: It doesn't parse."), texts(detail).join(" | "))
+        compare(Words.aboutText(core, {job_id: "j_1", project: 7}), "")
+        compare(Words.aboutLine(core, occurrences.slice(1)), "", "one asset is on each line already")
+    }
+
     function test_a_fix_button_runs_the_cores_fix_and_offers_undo() { // spec: QA-114, QA-111
         const core = makeCore()
         const panel = makePanel(core)

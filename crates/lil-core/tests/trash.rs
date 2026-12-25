@@ -3463,7 +3463,9 @@ async fn a_version_read_of_a_trashed_asset_answers_asset_trashed() {
         .err("asset.get_version", version_args("chr_never_named"))
         .await;
     assert_eq!(never.code, "asset.unknown", "{never:?}");
-    assert_eq!(never.data, None, "{never:?}");
+    // The name is in the data alone, with nothing of the trash.
+    let named = json!({"project": "sketchbook", "asset_id": "chr_never_named"});
+    assert_eq!(never.data, Some(named), "{never:?}");
     fx.shutdown().await;
 }
 

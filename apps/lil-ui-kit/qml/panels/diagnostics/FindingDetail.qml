@@ -564,13 +564,19 @@ LCard {
             text: "Newest occurrences"
             font.bold: true
         }
+        LineText {
+            objectName: "occurrencePlaces"
+            visible: text !== ""
+            text: Words.aboutLine(root.core, root.answer ? root.answer.occurrences : [])
+        }
         Repeater {
             model: root.newestOccurrences
             delegate: LineText {
                 required property var modelData
+                readonly property string about: Words.aboutText(root.core, modelData.data)
                 objectName: "occurrence"
                 tone: "muted"
-                text: Words.when(root.core, modelData.at) + ": " + Words.shown(root.core, modelData.message, 600)
+                text: Words.when(root.core, modelData.at) + ": " + (about !== "" ? about + ": " : "") + Words.shown(root.core, modelData.message, 600)
                       + (modelData.repeats > 1 ? " (" + Words.grouped(modelData.repeats) + " times)" : "")
             }
         }

@@ -70,12 +70,11 @@ fn project_file(slug: &str, name: &str) -> Result<WsPath, ErrorBody> {
     let invalid = || {
         ErrorBody::new(
             &PARAMS_INVALID,
-            format!(
-                "{slug:?} is not a project slug: lowercase letters, digits and '-', starting \
-                 with a letter or digit, at most 63 characters"
-            ),
+            "That is not a project slug: lowercase letters, digits and '-', starting with a \
+             letter or digit, at most 63 characters",
             "",
         )
+        .about(serde_json::json!({ "project": slug }))
     };
     if !is_slug(slug) {
         return Err(invalid());
@@ -88,8 +87,8 @@ pub fn unknown_project(slug: &str) -> ErrorBody {
     let mut error = ErrorBody::new(
         &PROJECT_UNKNOWN,
         format!(
-            "There is no project `{slug}` in this workspace; project.create makes one. Its \
-             project file isn't there: projects/{slug}/project.yaml"
+            "There is no such project in this workspace; project.create makes one. Its project \
+             file isn't there: projects/{slug}/project.yaml"
         ),
         "",
     );

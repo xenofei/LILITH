@@ -373,6 +373,25 @@ pub(crate) fn lock_entry_path(entry: &str) -> String {
         .join("/")
 }
 
+/// A report's `data` about the file or folder `rel` of a workspace: its `path`, which the
+/// diagnostics store keeps no part of, and the `project` and `asset_id` it is in, which say
+/// which of several files of one name it is.
+pub fn path_data(rel: &str) -> serde_json::Value {
+    let mut data = serde_json::json!({ "path": rel });
+    let mut parts = rel.split('/');
+    if let (Some("projects"), Some(project)) = (parts.next(), parts.next())
+        && lil_schema::is_slug(project)
+    {
+        data["project"] = project.into();
+        if let (Some("assets"), Some(asset)) = (parts.next(), parts.next())
+            && lil_schema::is_asset_id(asset)
+        {
+            data["asset_id"] = asset.into();
+        }
+    }
+    data
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

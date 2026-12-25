@@ -47,7 +47,9 @@
 //! and `finding.json` ([`number_nodes`]), its version and commit kept, and a
 //! model file not from a hub, a file or QML place's name that isn't the suite's own and the id
 //! of a finding at such a place are swapped for their labels wherever their exact text stands,
-//! with a backstop that numbers the model names the bundle doesn't know ([`Numbering`]); the
+//! with a backstop that numbers the model names the bundle doesn't know ([`Numbering`]), and
+//! each project's, asset's and collection's name becomes `project <n>`, `asset <n>` or
+//! `collection <n>` by the key it stands under ([`NameFields`]); the
 //! full form keeps them all. Removing
 //! names is best effort: LILITH removes the names and paths it can
 //! recognise; a name in free text that is no place's and no model file's can slip through, and
@@ -176,6 +178,7 @@ pub const SUITE_FILE_NAMES: &[&str] = &[
     // A workspace's (`lil_platform::names`).
     "lilith.yaml",
     "worldwright.yaml",
+    "project.yaml",
     "state.json",
     // The resource kinds (`crate::resources::RESOURCE_KINDS`), each a file place of its own.
     "swatch",
@@ -976,7 +979,7 @@ impl Marked {
 }
 
 /// The kinds a preview counts, in a fixed order: [`Sentinels`] writes each as a character.
-const KINDS: [&str; 17] = [
+const KINDS: [&str; 20] = [
     kind::NAME,
     kind::PROFILE,
     kind::SID,
@@ -994,6 +997,9 @@ const KINDS: [&str; 17] = [
     kind::FILE,
     kind::INBOX_FILE,
     kind::FINDING,
+    kind::PROJECT,
+    kind::ASSET,
+    kind::COLLECTION,
 ];
 
 /// Private-use characters the bundle's entries don't hold, which mark a replacement made in an
@@ -1159,6 +1165,7 @@ fn gather(diagnostics: &Diagnostics, parts: Parts) -> std::io::Result<Gathered> 
     let (hub, mut seen) = registry_models(env);
     seen.extend(parts.models.iter().cloned());
     numbering.number_models(&mut shared, &hub, &seen, sentinels);
+    let mut names = NameFields::default();
     let none = HashSet::new();
     let mut entries: Vec<Entry> = Vec::new();
     for ((name, value, full_only), (_, shared, _)) in parts.entries.into_iter().zip(shared) {
@@ -1178,6 +1185,7 @@ fn gather(diagnostics: &Diagnostics, parts: Parts) -> std::io::Result<Gathered> 
         }
         let full = rendered(name, value, &redactor, Some(&numbering.places), sentinels)?;
         let shareable = rendered(name, shared, &redactor, Some(&numbering.places), sentinels)?;
+        let shareable = names.entry(&shareable.text, shareable.marks);
         let (text, marks) = numbering.marked(&shareable.text, shareable.marks);
         push_forms(&mut entries, name, Marked { text, marks }, full);
         if name == "manifest.json"
@@ -1266,7 +1274,8 @@ fn gather(diagnostics: &Diagnostics, parts: Parts) -> std::io::Result<Gathered> 
             let date = log_name(&file).map_or("unknown", |(_, date)| date);
             format!("logs/redacted-{renamed}.{date}.log")
         };
-        let (shared, marks) = numbering.marked(&full.text, full.marks.clone());
+        let shared = names.lines(&full.text, full.marks.clone());
+        let (shared, marks) = numbering.marked(&shared.text, shared.marks);
         push_forms(
             &mut entries,
             &name,
@@ -1664,6 +1673,111 @@ fn number_nodes(entries: &mut [(&'static str, Value, bool)], sentinels: Sentinel
             });
         }
     }
+}
+
+/// The names of your projects, assets and collections in the shareable form, numbered where
+/// the suite writes one as a field: the value of a JSON key [`NameFields::kind_of`] lists, in
+/// an entry (a finding's data) or in a log's JSON line. A name gets its number at first sight,
+/// from 1 for each kind, and has that label everywhere in the bundle. The suite never writes
+/// such a name into a sentence of its own (`ErrorBody::about`), so no text is searched for it.
+#[derive(Debug, Default)]
+struct NameFields {
+    /// Each name seen, with its kind, lower-cased, and its number.
+    numbers: HashMap<(&'static str, String), usize>,
+}
+
+impl NameFields {
+    /// The kind of the name under `key`, and what of the value stands before the name.
+    fn kind_of(key: &str) -> Option<(&'static str, &'static str)> {
+        match key {
+            "project" => Some((kind::PROJECT, "")),
+            "asset" | "asset_id" => Some((kind::ASSET, "")),
+            "collection" => Some((kind::COLLECTION, "")),
+            // An event's topic: `project:<slug>` is the one that holds a name with no path.
+            "topic" => Some((kind::PROJECT, "project:")),
+            _ => None,
+        }
+    }
+
+    /// The JSON `text`, its replacements `marks`, with its names numbered and marked.
+    fn entry(&mut self, text: &str, marks: Vec<Removed>) -> Marked {
+        self.numbered(std::iter::once(text), marks)
+    }
+
+    /// [`NameFields::entry`] of a log's text, each line on its own.
+    fn lines(&mut self, text: &str, marks: Vec<Removed>) -> Marked {
+        self.numbered(text.split_inclusive('\n'), marks)
+    }
+
+    fn numbered<'a>(
+        &mut self,
+        parts: impl Iterator<Item = &'a str>,
+        mut marks: Vec<Removed>,
+    ) -> Marked {
+        let mut out = String::new();
+        let mut swaps = Swaps::default();
+        let mut at = 0;
+        for part in parts {
+            // Where the value of a key of the list starts, with its kind and prefix.
+            let mut value: Option<(usize, &'static str, &'static str)> = None;
+            let (mut from, mut copied) = (0, 0);
+            while let Some(open) = part[from..].find('"').map(|i| from + i) {
+                let Some(end) = string_end(part, open) else {
+                    break;
+                };
+                let token = &part[open + 1..end - 1];
+                let after = part[end..].trim_start();
+                from = end;
+                if let Some(rest) = after.strip_prefix(':') {
+                    let starts = part.len() - rest.trim_start().len();
+                    value = Self::kind_of(token).map(|(kind, prefix)| (starts, kind, prefix));
+                    continue;
+                }
+                let Some((_, kind, prefix)) = value.take().filter(|(starts, ..)| *starts == open)
+                else {
+                    continue;
+                };
+                let Some(name) = token.strip_prefix(prefix) else {
+                    continue;
+                };
+                // Nothing to number: no name, or one a rule or the path rule took whole.
+                if name.is_empty() || (name.starts_with('<') && name.ends_with('>')) {
+                    continue;
+                }
+                let known = (kind, name.to_lowercase());
+                let n = if let Some(n) = self.numbers.get(&known) {
+                    *n
+                } else {
+                    let n = 1 + self.numbers.keys().filter(|(k, _)| *k == kind).count();
+                    self.numbers.insert(known, n);
+                    n
+                };
+                let start = open + 1 + prefix.len();
+                out.push_str(&part[copied..start]);
+                let label = format!("{kind} {n}");
+                swaps.push(at + start, at + end - 1, &out, &label);
+                out.push_str(&label);
+                copied = end - 1;
+            }
+            out.push_str(&part[copied..]);
+            at += part.len();
+        }
+        move_marks(&mut marks, &swaps.edits);
+        marks.append(&mut swaps.removed);
+        marks.sort_by_key(|m| (m.start, m.len));
+        Marked { text: out, marks }
+    }
+}
+
+/// The end of the JSON string that opens at byte `open` of `text`, after its closing quote (the
+/// next `"` no `\` escapes).
+fn string_end(text: &str, open: usize) -> Option<usize> {
+    let mut escaped = false;
+    text[open + 1..].char_indices().find_map(|(i, c)| {
+        let end = c == '"' && !escaped;
+        escaped = c == '\\' && !escaped;
+        end.then_some(open + 1 + i + 1)
+    })
 }
 
 /// The dotted path of a node's field in "what changed" (`comfyui.nodes.<name>`), before its
@@ -2250,7 +2364,8 @@ impl Swaps {
 }
 
 /// The kind of a numbered name by its label ([`Numbering`]): `custom node <n>`,
-/// `model <n>[.ext]`, `inbox file <n>[.ext]`, `file <n>[.ext]` or `finding <n>`.
+/// `model <n>[.ext]`, `inbox file <n>[.ext]`, `file <n>[.ext]` or `finding <n>`; or by a name
+/// field's ([`NameFields`]).
 fn label_kind(label: &str) -> &'static str {
     [
         ("custom node ", kind::CUSTOM_NODE),
@@ -2258,6 +2373,9 @@ fn label_kind(label: &str) -> &'static str {
         ("inbox file ", kind::INBOX_FILE),
         ("file ", kind::FILE),
         ("finding ", kind::FINDING),
+        ("project ", kind::PROJECT),
+        ("asset ", kind::ASSET),
+        ("collection ", kind::COLLECTION),
     ]
     .into_iter()
     .find_map(|(prefix, kind)| label.starts_with(prefix).then_some(kind))
@@ -3201,16 +3319,48 @@ mod tests {
         assert_eq!(kept_extension(".png"), "");
     }
 
-    /// The suite's own file names a file place can hold are on the one list.
+    /// The suite's own file names a file place can hold are on the one list: the named ones, a
+    /// project's settings file, and each name the core's sources give a file place as it stands.
     #[test] // spec: QA-084
     fn the_suites_own_file_names_are_listed() {
         let named = [
             lil_platform::names::WORKSPACE_FILE,
             lil_platform::names::LEGACY_WORKSPACE_FILE,
             super::super::STORE_FILE,
+            "project.yaml",
         ];
         for name in named.iter().chain(crate::resources::RESOURCE_KINDS) {
             assert!(SUITE_FILE_NAMES.contains(name), "{name}");
         }
+        let mut found = 0;
+        let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let code = text.split("mod tests {").next().unwrap_or_default();
+                for start in [".file(", "PlaceComponent::File,"] {
+                    for rest in code.split(start).skip(1) {
+                        let Some(rest) = rest.trim_start().strip_prefix('"') else {
+                            continue;
+                        };
+                        let name = rest.split('"').next().unwrap_or_default();
+                        let place = Place::new(Component::File, name).to_string();
+                        let name = place.trim_start_matches("file:");
+                        assert!(
+                            SUITE_FILE_NAMES.contains(&name),
+                            "{name} in {}",
+                            path.display()
+                        );
+                        found += 1;
+                    }
+                }
+            }
+        }
+        assert!(found >= 10, "only {found} names were found in the sources");
     }
 }

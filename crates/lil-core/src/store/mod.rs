@@ -49,7 +49,7 @@ pub use order::asset_manifests;
 pub use order::{CommitOp, CommitReport, ManifestEdit, OutputMove, TextEdit};
 pub use paths::{
     DOCTOR_EXEMPT_PATH, Writer, WsPath, from_file, instruction_component, instruction_ok,
-    is_instruction_name, name_key, names_instruction, path_key, writable,
+    is_instruction_name, name_key, names_instruction, path_data, path_key, writable,
 };
 pub use personal::{Personal, list_files};
 pub use put_back::{Moved, PutBack};

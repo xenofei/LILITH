@@ -39,7 +39,7 @@ use crate::session::Session;
 use crate::settings::cascade;
 pub use crate::settings::{SettingSource, Settings};
 use crate::state::{StateDb, StateError};
-use crate::store::{Store, WsPath};
+use crate::store::{Store, WsPath, path_data};
 use crate::workspace::OpenWorkspace;
 
 /// How an external service bills a call (CORE-069, Appendix F `billing_basis`).
@@ -592,7 +592,7 @@ async fn read_text(store: &Store, rel: &str) -> Option<String> {
                 &codes::STORE_FILE_UNUSABLE,
                 Op::of(READ_SETTINGS_FILE),
                 &format!("A settings file can't be read, so its settings are ignored: {e}"),
-                json!({"path": rel.as_str()}),
+                path_data(rel.as_str()),
             );
             None
         }
@@ -624,7 +624,7 @@ fn not_utf8_ignored(store: &Store, rel: &WsPath, bytes: Vec<u8>) -> Option<Strin
                 &codes::STORE_FILE_UNUSABLE,
                 Op::of(READ_SETTINGS_FILE),
                 "A settings file isn't UTF-8 text, so its settings are ignored.",
-                json!({"path": rel.as_str()}),
+                path_data(rel.as_str()),
             );
             None
         }
@@ -726,7 +726,7 @@ async fn file_layers(
                     &format!(
                         "A project's project.yaml doesn't parse, so its settings are ignored: {why}"
                     ),
-                    json!({"path": path}),
+                    path_data(&path),
                 );
             })
             .ok()
@@ -768,6 +768,8 @@ impl SettingsStage for CascadeSettings {
                     .map_or_else(PlacedSink::default, |open| open.store.diagnostics().clone());
                 let label = w.pointer.split([' ', ':']).next().unwrap_or_default();
                 let file = layer_file(label);
+                let mut data = path_data(&file);
+                data["at"] = w.pointer.clone().into();
                 let diagnostics = diagnostics.file(&file);
                 diagnostics.report(
                     &codes::STORE_FILE_UNUSABLE,
@@ -776,7 +778,7 @@ impl SettingsStage for CascadeSettings {
                         "A setting in a settings file is ignored ({}): {}",
                         w.message, w.pointer
                     ),
-                    json!({"at": w.pointer}),
+                    data,
                 );
                 warned.insert(file);
             }
