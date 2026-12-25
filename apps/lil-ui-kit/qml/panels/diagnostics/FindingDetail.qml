@@ -22,7 +22,9 @@
 // the keyboard focus goes (Dismiss once it is dismissed, Undo, "Stop waiting"), the page's heading
 // takes the focus.
 // Messages and values come from outside: shown as untrusted text. No code, raw place or other id
-// is shown.
+// is shown, but for the operation of a core's fault that has no words, in small print.
+// While its fix is being checked, a line says what the good runs so far prove (Words.claimText). A
+// finding nothing can test (Words.onlyDismissed) says so, and has no "Mark as fixed".
 pragma ComponentBehavior: Bound
 import QtQuick
 import Lilith.Core
@@ -437,6 +439,23 @@ LCard {
                                  + Words.stateText(root.core, root.finding) + " · "
                                  + Words.timesText(root.core, root.finding) : ""
         }
+        LineText {
+            objectName: "operationLine"
+            visible: text !== ""
+            tone: "muted"
+            font.pixelSize: Theme.fontSize - 1
+            text: root.finding ? Words.operationLine(root.core, root.finding.place) : ""
+        }
+        LineText {
+            objectName: "claimLine"
+            visible: text !== ""
+            text: Words.claimText(root.finding)
+        }
+        LineText {
+            objectName: "onlyDismissedLine"
+            visible: root.findingOpen && Words.onlyDismissed(root.finding)
+            text: Words.onlyDismissedText(root.finding)
+        }
 
         PageSection {
             id: pageSection
@@ -527,8 +546,10 @@ LCard {
                 delegate: LButton {
                     required property var modelData
                     objectName: modelData.name
-                    // Marking it fixed again while its fix is being checked claims nothing new.
-                    visible: modelData.name !== "markFixed" || (!!root.finding && root.finding.state !== "verifying")
+                    // Marking it fixed again while its fix is being checked claims nothing new, and
+                    // of a finding nothing can test it would never be checked.
+                    visible: modelData.name !== "markFixed" || (!!root.finding && root.finding.state !== "verifying"
+                                                                && !Words.onlyDismissed(root.finding))
                     text: modelData.text
                     requiresCore: true
                     enabled: !root.running

@@ -62,7 +62,8 @@ function fixJob(error) {
 }
 
 // --- Findings (QA-111, QA-113, QA-116) -----------------------------------------------------------
-// The words the quiet panel shows of a finding: never a code, a raw place or an id. A code's words
+// The words the quiet panel shows of a finding: never a code, a raw place or an id, but for the
+// operation of a core's fault that has no words here (operationLine). A code's words
 // are its explanation page's, which the app reads from the pages the suite ships
 // (`core.explanationPage`); none are copied here.
 
@@ -113,9 +114,48 @@ function sentence(text) {
     return t.charAt(0).toUpperCase() + t.slice(1)
 }
 
+// What the core was doing when it met a fault in its own code, by the operation its place names,
+// and, where a good run can be of something else than what failed, what that is.
+const operations = {
+    "confirm.notify_reachable": {doing: "while checking whether a notification can reach you"},
+    "desktop.read_state": {doing: "while reading the desktop's state"},
+    "index.actor": {doing: "while using the index"},
+    "notify.post_toast": {doing: "while showing a notification"},
+    "notify.remove_toast": {doing: "while removing a notification"},
+    "pick_log.cleanup": {doing: "while cleaning up the pick log"},
+    "server.close_state": {doing: "while closing its databases"},
+    "server.shutdown": {doing: "while shutting down"},
+    "state.actor": {doing: "while using its database", on: "database"},
+    "telemetry.energy": {doing: "while reading a job's energy"},
+    "telemetry.sample": {doing: "while reading the hardware's figures"},
+    "thumbs.render": {doing: "while drawing a preview", on: "file"},
+    "thumbs.work": {doing: "while preparing a preview", on: "file"},
+    "tools.record_stage": {doing: "while recording a tool's result", on: "tool"},
+    "workspace.close": {doing: "while closing a workspace", on: "workspace"}
+}
+
+// The operation a core's fault names in its place (`process:lil-core:<operation>`,
+// `workspace:<id>:<operation>`), or "".
+function operationOf(place) {
+    const parts = String(place || "").split(":")
+    return parts[0] === "process" || parts[0] === "workspace" ? parts.slice(2).join(":") : ""
+}
+
+// The small print that tells two faults of the core apart when the operation has no words above.
+function operationLine(core, place) {
+    const operation = operationOf(place)
+    return operation === "" || operations[operation] ? "" : "Operation: " + shown(core, operation, 80)
+}
+
 // Where a finding is, in plain words (Appendix M "Places"). `names` holds each workspace's name by
 // its id (`workspaces.list`): a workspace is named by it, so two read apart.
 function placeText(core, place, names) {
+    const known = operations[operationOf(place)]
+    return ownerText(core, place, names) + (known ? ", " + known.doing : "")
+}
+
+// What a place belongs to, without a core's operation.
+function ownerText(core, place, names) {
     const text = String(place || "")
     const at = text.indexOf(":")
     const component = at < 0 ? "" : text.slice(0, at)
@@ -157,7 +197,7 @@ function stateText(core, finding) {
     case "ongoing": return "Ongoing"
     case "came_back": return "Came back"
     case "snoozed": return finding.snoozed_until ? "Snoozed until " + when(core, finding.snoozed_until) : "Snoozed"
-    case "verifying": return "Fix claimed, being checked"
+    case "verifying": return onlyDismissed(finding) ? "Marked as fixed" : "Fix claimed, being checked"
     case "verified_fixed": return "Fixed"
     case "dismissed": return "Dismissed"
     default: return notKnown
@@ -171,9 +211,43 @@ function timesText(core, finding) {
     return times + ", last " + when(core, finding.last_at)
 }
 
+// The good runs that make a claimed finding fixed (the core's GOOD_RUNS).
+const goodRuns = 5
+
+// Whether nothing LILITH can run tests this finding: a Qt warning that names no file, so no
+// session is known to have run what gave it, and it closes only when you dismiss it.
+function onlyDismissed(finding) {
+    return !!finding && finding.code === "ui.qt_warning" && String(finding.place).startsWith("qt:")
+}
+// Its page's line, which also says it when the finding was marked as fixed all the same.
+function onlyDismissedText(finding) {
+    return finding && finding.state === "verifying"
+         ? "It was marked as fixed, but Qt's warning names no file, so LILITH can't test that: it stays here until you dismiss it."
+         : "Qt's warning names no file, so LILITH can't test whether it is fixed. It stays here until you dismiss it."
+}
+
+// What the good runs since a finding's claim say, or "": for a finding whose good runs are your
+// sessions of an app, how many of them and when the next one counts; for a core's fault, whose good
+// runs are its operation's on anything, whether what failed was among them.
+function claimText(finding) {
+    const claim = finding ? finding.claim : null
+    if (!claim || onlyDismissed(finding))
+        return ""
+    const n = Number(claim.good_runs) || 0
+    if (["ui.frozen", "ui.qt_warning", "core.not_answering"].indexOf(finding.code) >= 0)
+        return finding.state !== "verifying" ? ""
+             : n + " of " + goodRuns + " good sessions. A session counts the next time you open LILITH."
+    if (finding.code !== "core.bug" || n === 0 || ["verifying", "verified_fixed"].indexOf(finding.state) < 0)
+        return ""
+    const on = (operations[operationOf(finding.place)] || {}).on
+    return "It worked " + (n === 1 ? "once" : grouped(n) + " times") + " since"
+        + (claim.failed_ran ? "." : ", but not yet with " + (on ? "the " + on + " that failed." : "what failed."))
+}
+
 // A finding's row read out: its title, where, its state, how often and whether it needs you.
 function findingName(core, f, names) {
-    const parts = [findingTitle(core, f.code), "at " + placeText(core, f.place, names), stateText(core, f), timesText(core, f)]
+    const parts = [findingTitle(core, f.code), "at " + placeText(core, f.place, names), operationLine(core, f.place),
+                   stateText(core, f), timesText(core, f)].filter(p => p !== "")
     if (f.needs_you)
         parts.push("needs you")
     return parts.join(", ")

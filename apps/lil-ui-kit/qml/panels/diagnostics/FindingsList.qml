@@ -6,7 +6,7 @@
 // Each row says where, its state, how often and when, in words. A row is a tab stop: Enter,
 // Return, Space or a click opens it (`selected`). Until the list's first answer a line says it
 // isn't there yet; `gone` says the finding opened last is no longer kept. No code, raw place or id
-// is shown.
+// is shown, but for the operation of a core's fault that has no words, in small print.
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Templates as T
@@ -206,6 +206,17 @@ LCard {
                             wrapMode: Text.Wrap
                             color: row.needsYou ? Theme.warning : Theme.text
                             font.pixelSize: Theme.fontSize
+                            font.family: Theme.fontFamily
+                        }
+                        Text {
+                            objectName: "operationLine"
+                            width: parent.width
+                            visible: text !== ""
+                            text: Words.operationLine(root.core, row.finding.place)
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            color: Theme.textMuted
+                            font.pixelSize: Theme.fontSize - 1
                             font.family: Theme.fontFamily
                         }
                         Text {

@@ -2449,13 +2449,83 @@ TestCase {
             verifyPlainWords([LilShim.accessibleOf(row.button).name], ["store.orphan", "confirm.denied", "check.workspace.orphans"])
     }
 
-    // A fault of the core's own code names its operation in its place; in words it is left out.
-    function test_an_operations_place_reads_as_its_owner() { // spec: QA-113
+    // Faults of different operations of the core's own code read apart: by what the core was doing
+    // where that has words, else by the operation's id in small print; a reader hears both.
+    function test_two_core_faults_read_apart() { // spec: QA-113
         const core = makeCore()
-        const names = {"0123456789abcdef": "Sample"}
-        compare(Words.placeText(core, "process:lil-core:confirm.notify_reachable", names), "the core")
-        compare(Words.placeText(core, "workspace:0123456789abcdef:index.actor", names),
-                Words.placeText(core, "workspace:0123456789abcdef", names))
+        const panel = makePanel(core)
+        load(core)
+        const places = ["process:lil-core:server.shutdown", "process:lil-core:tools.dispatch",
+                        "process:lil-core:transport.connection", "workspace:0123456789abcdef:index.actor"]
+        const findings = places.map((p, i) => Shapes.finding({id: "F-0a1b2" + i, code: "core.bug", place: p, needs_you: true}))
+        loadDiagnostics(core, findings)
+        tryVerify(() => panel.findingsList.repeater.count === 4, 5000)
+        const rows = findingRows(panel)
+        verify(shows(rows[0], "The core, while shutting down") || shows(rows[0], "the core, while shutting down"),
+               texts(rows[0]).join(" | "))
+        verify(!find(rows[0], i => i.objectName === "operationLine").visible)
+        const small = find(rows[1], i => i.objectName === "operationLine")
+        compare(small.text, "Operation: tools.dispatch")
+        verify(small.visible && small.font.pixelSize < Theme.fontSize)
+        verify(shows(rows[3], "while using the index"), texts(rows[3]).join(" | "))
+        const said = rows.map(r => LilShim.accessibleOf(r.button).name)
+        compare(new Set(said).size, 4, said.join(" | "))
+        verify(said[1].indexOf("Operation: tools.dispatch") > 0, said[1])
+        // The page tells them apart as the list does.
+        panel.findingsList.selected(findings[1].id)
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(findings[1], [])))
+        tryVerify(() => shows(panel.findingDetail, "Operation: tools.dispatch"), 5000, texts(panel.findingDetail).join(" | "))
+    }
+
+    // What a finding's page says of its claim and of what can test it: `over` its fields, `line` the
+    // claim's, `marks` whether "Mark as fixed" is offered.
+    function test_a_page_says_what_its_good_runs_prove_data() { // spec: QA-114
+        const verifying = (code, place, claim) => ({code: code, place: place, state: "verifying",
+                                                    claim: Object.assign({by: "you", at: "2026-12-20T10:00:00.000Z"}, claim)})
+        const render = "process:lil-core:thumbs.render"
+        const next = " good sessions. A session counts the next time you open LILITH."
+        return [
+            {tag: "other files only", over: Object.assign(verifying("core.bug", render, {good_runs: 5}), {state: "verified_fixed"}),
+             line: "It worked 5 times since, but not yet with the file that failed.", marks: false},
+            {tag: "the file too", over: verifying("core.bug", render, {good_runs: 1, failed_ran: true}),
+             line: "It worked once since.", marks: false},
+            {tag: "no run yet", over: verifying("core.bug", render, {}), line: "", marks: false},
+            {tag: "frozen", over: verifying("ui.frozen", "process:lil-image", {}), line: "0 of 5" + next, marks: false},
+            {tag: "warning", over: verifying("ui.qt_warning", "qml:apps/lil-ui-kit/qml/Main.qml:3 (qml)", {good_runs: 4}),
+             line: "4 of 5" + next, marks: false},
+            {tag: "silent core", over: verifying("core.not_answering", "process:lil-image", {good_runs: 1}),
+             line: "1 of 5" + next, marks: false},
+            {tag: "other runs", over: verifying("store.file_unusable", "file:suite.toml", {good_runs: 3}), line: "", marks: false},
+            {tag: "not claimed", over: {code: "ui.qt_warning", place: "qml:apps/lil-ui-kit/qml/Main.qml:3 (qml)", state: "new"},
+             line: "", marks: true},
+            {tag: "no file", over: {code: "ui.qt_warning", place: "qt:lil.shim", state: "new"}, line: "", untestable: true, marks: false},
+            // Claimed by a commit or an agent: nothing on its page or its row says it is checked.
+            {tag: "no file, claimed", over: verifying("ui.qt_warning", "qt:lil.shim", {}), line: "", untestable: true, marks: false}
+        ]
+    }
+
+    function test_a_page_says_what_its_good_runs_prove(row) { // spec: QA-114, QA-118
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const f = Shapes.finding(row.over)
+        loadDiagnostics(core, [f])
+        panel.findingsList.selected(f.id)
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(f, [])))
+        const detail = panel.findingDetail
+        tryVerify(() => detail.finding !== null, 5000)
+        const line = find(detail, i => i.objectName === "claimLine" && i.visible)
+        compare(line ? line.text : "", row.line)
+        const untested = find(detail, i => i.objectName === "onlyDismissedLine" && i.visible)
+        compare(untested !== null, row.untestable === true)
+        const checked = Words.stateText(core, Shapes.finding({state: "verifying"}))
+        compare(shows(detail, checked), f.state === "verifying" && !row.untestable, texts(detail).join(" | "))
+        compare(shows(panel.findingsList, checked), f.state === "verifying" && !row.untestable)
+        if (untested && f.claim)
+            verify(untested.text.startsWith("It was marked as fixed, but"), untested.text)
+        const open = f.state !== "verified_fixed"
+        compare(find(detail, i => i.objectName === "markFixed").visible, row.marks)
+        compare(find(detail, i => i.objectName === "dismiss").visible, open)
     }
 
     // The workspace's orphans standing alone (no orphan finding above them): the same short title
