@@ -798,6 +798,9 @@ async fn start_serving_unboxed(
         diagnostics_store,
     );
     diagnostics.run_opened(CORE_START, &core_run);
+    // Before the route, which hands over the passes of the start so far.
+    let claims = cfg.fix_claims.clone().unwrap_or_else(build_claims);
+    diagnostics.holds_fixes(&claims);
     // The reporting route (QA-106): from here every module's report reaches Diagnostics, and
     // the ones made so far are handed over.
     events.set_reporter(&(diagnostics.clone() as Arc<dyn Reporter>));
@@ -1018,7 +1021,7 @@ async fn start_serving_unboxed(
     // It reads the store (the records the occurrences happened under).
     let claiming = diagnostics.clone();
     let _ = tokio::task::spawn_blocking(move || {
-        claiming.claim_from_build(&build_claims(), lil_protocol::BUILD_ID)
+        claiming.claim_from_build(&claims, lil_protocol::BUILD_ID)
     })
     .await;
     // The orphans (CORE-038, PDF-R19): `orphan.put_back` and `orphan.trash` run as fix runs, and
