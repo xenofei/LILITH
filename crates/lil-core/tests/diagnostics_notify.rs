@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use lil_core::desktop::{DesktopSettingsStore, DesktopWatch, UiApps};
 use lil_core::diagnostics::notify::{
-    CAME_BACK_TITLE, NEW_TITLE, RATE_CAP, SUMMARY_TAG, summary_title,
+    CAME_BACK_TITLE, NEW_TITLE, RATE_CAP, RemoveToast, SUMMARY_TAG, summary_title,
 };
 use lil_core::diagnostics::{
     Component, Diagnostics, DiagnosticsSources, DiagnosticsToast, Place, PostToast, STORE_FILE,
@@ -72,7 +72,7 @@ fn recording(d: &Arc<Diagnostics>) -> mpsc::UnboundedReceiver<DiagnosticsToast> 
         let _ = tx.send(toast);
         Box::pin(async { true })
     });
-    d.set_toasts(post);
+    d.set_toasts(post, Arc::new(|_| Box::pin(async {})));
     rx
 }
 
@@ -691,7 +691,16 @@ async fn new_desk(suite_toml: Option<&str>) -> Desk {
             outcome == NotifyOutcome::Posted
         })
     });
-    d.set_toasts(post);
+    let weak = Arc::downgrade(&notifier);
+    let remove: RemoveToast = Arc::new(move |tag: String| {
+        let weak = weak.clone();
+        Box::pin(async move {
+            if let Some(notifier) = weak.upgrade() {
+                notifier.diagnostics_ended(&tag).await;
+            }
+        })
+    });
+    d.set_toasts(post, remove);
     Desk {
         d,
         clock,
@@ -723,6 +732,52 @@ impl Desk {
             .map(|r| (r.tag, r.silent))
             .collect()
     }
+}
+
+/// QA-115: a finding's toast leaves the notification centre when its finding closes, dismissed
+/// or verified fixed, and stays while it is open; "<n> things need you" goes once nothing does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-115, APP-146
+async fn a_toast_goes_when_its_finding_closes() {
+    let mut desk = new_desk(None).await;
+    let shown = |desk: &Desk| {
+        let mut shown: Vec<String> = Vec::new();
+        for r in desk.fake.records() {
+            shown.retain(|tag| *tag != r.tag);
+            if r.op == ToastOp::Post {
+                shown.push(r.tag);
+            }
+        }
+        shown
+    };
+    let (first, _) = desk.notify(WS).await;
+    // Two held back by the cap, then one notification for both.
+    let checks = ["git_floor", "store"].map(|c| Place::new(Component::Check, c));
+    for place in &checks {
+        report(&desk.d, &codes::CHECK_GIT_FLOOR, place);
+    }
+    let full = Place::new(Component::Process, "fence");
+    report(&desk.d, &codes::DISK_FILLING, &full);
+    let full = next(&mut desk.outcomes).await.0;
+    desk.clock.advance(RATE_CAP);
+    assert_eq!(next(&mut desk.outcomes).await.0, SUMMARY_TAG);
+    assert_eq!(shown(&desk), [first.as_str(), full.as_str(), SUMMARY_TAG]);
+
+    desk.d.seen(std::slice::from_ref(&first)).unwrap();
+    desk.d.dismiss(&full).unwrap();
+    let until = |desk: &Desk, left: &[&str]| {
+        let end = Instant::now() + DEADLINE;
+        while shown(desk) != left {
+            assert!(Instant::now() < end, "{:?}, not {left:?}", shown(desk));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    until(&desk, &[&first, SUMMARY_TAG]);
+    for place in &checks {
+        let id = id_of(&desk.d, &codes::CHECK_GIT_FLOOR, place);
+        desk.d.dismiss(&id).unwrap();
+    }
+    desk.d.dismiss(&first).unwrap();
+    until(&desk, &[]);
 }
 
 /// APP-020: a finding's toast launches the link that opens that finding, and "<n> things need

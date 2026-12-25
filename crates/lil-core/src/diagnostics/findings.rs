@@ -276,7 +276,8 @@ pub(crate) struct Effects {
     pub rows: Vec<Row>,
     pub events: Vec<Value>,
     /// The store keys of the findings whose code needs you that became `new` or `came_back`,
-    /// in order: each may notify (Diagnostics' notifications).
+    /// in order: each may notify (Diagnostics' notifications); and of those that closed: its
+    /// notification goes.
     pub toasts: Vec<String>,
     /// The codes whose findings a finding that closed caused: each of their open findings may
     /// notify now ([`Findings::release`]).
@@ -489,6 +490,9 @@ impl Entry {
         self.toasted = false;
         self.may_notify(fx);
         if was.is_open() && !state.is_open() {
+            if self.needs_you() {
+                fx.toasts.push(self.key.clone());
+            }
             fx.released
                 .extend(codes_meta::meta(&self.code).map_or(&[][..], |m| m.causes));
         }
@@ -1211,6 +1215,12 @@ impl Findings {
         }
         let imminent = codes_meta::meta(&entry.code).is_some_and(|m| m.imminent_loss);
         Some((self.link(entry.view()), imminent))
+    }
+
+    /// The id of the finding of store key `key` when it is closed: its notification goes.
+    pub fn closed(&self, key: &str) -> Option<String> {
+        let entry = self.by_key.get(key)?;
+        (!entry.state.is_open()).then(|| entry.id.clone())
     }
 
     /// The notification of the finding of store key `key` for its current change is settled:
