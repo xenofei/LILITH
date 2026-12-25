@@ -54,7 +54,7 @@
 //!   clock's monotonic time:
 //!   first the rows of `occurrences`, `errors`, `events` and `runs` older than [`KEEP_FOR`],
 //!   and the environment records stored that long ago that no occurrence or run names any more,
-//!   and each closed finding, with its keys and fix runs, once its close and its last occurrence
+//!   and each closed finding, with its keys and fix runs (but [`undone_put_backs`]), once its close and its last occurrence
 //!   are both that old and none of its occurrences is left (the same problem met again is a new
 //!   finding; [`Store::take_forgotten`] tells Diagnostics);
 //!   then the oldest of `occurrences`, `errors` and `events` until the file's pages are under
@@ -93,6 +93,7 @@
 //!
 //! Every other module reports through `Diagnostics`; none names the store.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -105,7 +106,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 
 use super::bundle::INCIDENT_MARGIN;
 use crate::events::EventSink;
-use crate::store::fsops;
+use crate::store::{PutBack, fsops, path_key};
 
 /// The store's file name in the local folder.
 pub const STORE_FILE: &str = "diagnostics.db";
@@ -2110,7 +2111,17 @@ fn prune_old(
         .collect::<rusqlite::Result<_>>()?;
     for key in &gone {
         conn.execute("DELETE FROM finding_keys WHERE finding = ?1", [key])?;
-        conn.execute("DELETE FROM fix_runs WHERE finding = ?1", [key])?;
+        let runs = conn
+            .prepare("SELECT id, result, undo FROM fix_runs WHERE finding = ?1 ORDER BY at, id")?
+            .query_map([key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<(String, String, Option<String>)>>>()?;
+        let kept = undone_put_backs(runs.iter().map(|(id, result, undo)| {
+            let undo = undo.as_deref().and_then(|u| serde_json::from_str(u).ok());
+            (id.as_str(), result == "undone", undo)
+        }));
+        for (id, ..) in runs.iter().filter(|(id, ..)| !kept.contains(id)) {
+            conn.execute("DELETE FROM fix_runs WHERE id = ?1", [id])?;
+        }
         deleted += conn.execute("DELETE FROM findings WHERE key = ?1", [key])?;
     }
     shared
@@ -2138,6 +2149,45 @@ fn prune_old(
         [old],
     )?;
     Ok(deleted)
+}
+
+/// The fix runs that outlive their closed finding. Recovery puts no orphan back whose last
+/// put-back you undid (Appendix M "Orphans"), and only the fix runs say so. Of one finding's
+/// `runs`, oldest first, each its id, whether it was undone and what its undo records: the
+/// undone ones that are the last put-back of an orphan (the same path and files), and the last
+/// put-back of every other orphan those name.
+pub(super) fn undone_put_backs<'a>(
+    runs: impl Iterator<Item = (&'a str, bool, Option<serde_json::Value>)>,
+) -> HashSet<String> {
+    let mut last = HashMap::new();
+    let mut undone = Vec::new();
+    for (id, was_undone, undo) in runs {
+        let list = undo.and_then(|mut u| u.get_mut("put_back").map(serde_json::Value::take));
+        let list: Vec<PutBack> = list
+            .and_then(|l| serde_json::from_value(l).ok())
+            .unwrap_or_default();
+        let orphans: Vec<_> = list
+            .into_iter()
+            .map(|p| {
+                let mut files: Vec<_> = (p.moved.into_iter())
+                    .map(|m| (path_key(&m.from), m.sha256))
+                    .collect();
+                files.sort();
+                (path_key(&p.orphan), files)
+            })
+            .collect();
+        for orphan in &orphans {
+            last.insert(orphan.clone(), id);
+        }
+        if was_undone {
+            undone.push((id, orphans));
+        }
+    }
+    undone
+        .iter()
+        .filter(|(id, orphans)| orphans.iter().any(|o| last[o] == *id))
+        .flat_map(|(_, orphans)| orphans.iter().map(|o| last[o].to_string()))
+        .collect()
 }
 
 /// The bytes of the pinned occurrences ([`OCCURRENCE_BYTES`]).

@@ -1298,6 +1298,84 @@ fn a_closed_finding_ages_out_with_its_keys_and_fix_runs() {
     assert!(again.fix_runs.is_empty(), "{again:?}");
 }
 
+/// Recovery doesn't make a put-back again that you undid, and learns it from the fix run: that
+/// run outlives its closed finding, and with it the run that says a later put-back of one of its
+/// orphans stands. Every other run goes with the finding. The same problem met again is a new
+/// finding that lists them.
+#[test] // spec: CORE-038, QA-105
+fn an_undone_put_back_outlives_its_closed_finding() {
+    let env = TestEnv::new();
+    let path = store_path(&env);
+    let clock = FakeClock::new();
+    let code = &lil_protocol::codes::STORE_ORPHAN;
+    let place = Place::new(Component::Workspace, "0123456789abcdef");
+    let id = lil_core::diagnostics::finding_id(code.code, &place);
+    let start = ms(clock.utc_now());
+    // Fix run `n` put back `orphans`, each with one file of the hash given.
+    let run = |n: i64, fix: &str, result: &str, orphans: &[(&str, &str)]| {
+        let put_back: Vec<Value> = orphans
+            .iter()
+            .map(|(orphan, sha256)| {
+                json!({"orphan": orphan, "asset": "projects/p/assets/a", "run": "r",
+                       "moved": [{"from": orphan, "to": "projects/p/assets/a/f", "sha256": sha256}]})
+            })
+            .collect();
+        Row::FixRun(FixRunRow {
+            id: format!("fr_{n}"),
+            finding: lil_core::diagnostics::finding_key(code.code, &place),
+            fix: fix.into(),
+            at_ms: start + n,
+            result: result.into(),
+            undo: Some(json!({"workspace": "0123456789abcdef", "put_back": put_back}).to_string()),
+        })
+    };
+    {
+        let d = diagnostics(&env, &clock);
+        d.report(code, place.clone(), "an orphan", Value::Null);
+        let put_back = "orphan_put_back";
+        d.store().write(vec![
+            // Undone, then put back again: nothing of it matters.
+            run(1, put_back, "undone", &[("staging/w.png", "aa")]),
+            run(2, put_back, "done", &[("staging/W.png", "aa")]),
+            // Undone, and only another content of that path was put back since.
+            run(3, put_back, "undone", &[("staging/x.png", "aa")]),
+            run(4, put_back, "done", &[("staging/x.png", "bb")]),
+            // Two undone at once, one of them put back again since.
+            run(5, put_back, "undone", &[("y.png", "aa"), ("z.png", "aa")]),
+            run(6, put_back, "done", &[("z.png", "aa")]),
+        ]);
+        d.dismiss(&id).unwrap();
+        d.store().close();
+    }
+    let d = diagnostics(&env, &clock);
+    let days = |n: u64| Duration::from_secs(n * 24 * 3600);
+    clock.advance(days(90));
+    d.record_error("store.io", None, "a sign of life", ms(clock.utc_now()));
+    d.store().flush();
+    clock.advance(days(2));
+    d.store().flush();
+
+    assert!(d.finding(&id).is_none());
+    assert!(d.findings(None, None).findings.is_empty());
+    let kept = |path: &Path| {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mut stmt = conn.prepare("SELECT id FROM fix_runs ORDER BY at").unwrap();
+        let ids = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        ids.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    };
+    assert_eq!(kept(&path), ["fr_3", "fr_5", "fr_6"]);
+
+    let listed = |d: &Diagnostics| -> Vec<String> {
+        let detail = d.finding(&id).expect("the finding met again");
+        assert_eq!(detail.finding.state, State::New);
+        detail.fix_runs.into_iter().map(|r| r.id).collect()
+    };
+    d.report(code, place.clone(), "an orphan again", Value::Null);
+    assert_eq!(listed(&d), ["fr_3", "fr_5", "fr_6"]);
+    d.store().close();
+    assert_eq!(listed(&diagnostics(&env, &clock)), ["fr_3", "fr_5", "fr_6"]);
+}
+
 /// A finding that last happened long ago stays in the list for as long as its evidence stays
 /// after it is fixed.
 #[test] // spec: QA-105, QA-114
