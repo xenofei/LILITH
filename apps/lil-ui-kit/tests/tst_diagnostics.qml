@@ -1880,6 +1880,7 @@ TestCase {
         tryVerify(() => shows(panel.status, line), 5000, texts(panel.status).join(" | "))
         verify(!shows(panel.status, "later version of LILITH"), "plan 4a's placeholder is gone")
         compare(backupLine(panel).tone, "warning")
+        compare(texts(panel).filter(t => t === line).length, 1, "once in the whole panel")
         const open = button(panel.status, "Open Backups")
         verify(open, "the status line's button")
         open.click()
@@ -2078,6 +2079,10 @@ TestCase {
             verify(shows(panel.status, line), line + ": " + texts(panel.status).join(" | "))
         const rows = find(panel.status, i => i.objectName === "integrityFindings")
         compare(rows.count, 4)
+        compare(texts(panel).filter(t => t === "Integrity: 104 mismatches found").length, 1, "once in the whole panel")
+        // No row can be put away: only the pass takes a mismatch off the list.
+        for (const label of ["Mark as fixed", "Dismiss", "Snooze"])
+            verify(!button(rows.itemAt(2), label), label)
         button(rows.itemAt(1), "Restore from backup").click()
         compare(shell.opened, [{id: "backups", method: "showRestore", arg: {kind: "file", path: lamp + "notes.txt"}, focus: true}])
         button(rows.itemAt(3), "Restore from backup").click()
