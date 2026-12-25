@@ -35,7 +35,9 @@
 //!   though its name line is unchanged; a blank line, a comment or an attribute alone changes
 //!   no test, so an added `#[ignore]` never counts. A `.rs` file's lines are judged in its
 //!   text, so a block comment's inner lines are comment: an added line at the head, a removed
-//!   line in its old blob; a file with no text at the head contributes no test;
+//!   line in its old blob; a file with no text at the head contributes no test. A `.qml` or
+//!   `.js` file's added lines are judged in its text too (its comments are Rust's), and in a
+//!   `.py` file a line that starts with `#` is a comment;
 //! - at least one line `Detector: <id>` or `No-detector: <reason>`; each detector id is one of
 //!   [`DETECTORS`], and each reason is non-empty.
 //!
@@ -474,11 +476,18 @@ pub fn is_code_line(text: &str) -> bool {
     code_lines(text).first().copied().unwrap_or(false)
 }
 
+/// Whether the lines of the file `path` are judged in its text ([`code_lines`]): Rust, and QML
+/// and JavaScript, whose comments are Rust's.
+fn judged_in_text(path: &str) -> bool {
+    [".rs", ".qml", ".js"].iter().any(|e| path.ends_with(e))
+}
+
 /// Whether `name` (its last `::` segment) appears on an added test line of `files` that holds
 /// code, or an added or removed line of a `.rs` file that holds code falls inside a test
 /// function of that name at the head ([`test_spans`]). A `.rs` file's lines are judged in its
-/// text ([`code_lines`]): an added line in the head's, a removed line in its old blob's; other
-/// lines, or a file with no text there, line by line ([`is_code_line`]). `text_of` gives a git
+/// text ([`code_lines`]): an added line in the head's, a removed line in its old blob's, and so
+/// are a `.qml` or `.js` file's added lines ([`judged_in_text`]); other lines, or a file with no
+/// text there, line by line ([`is_code_line`]; in a `.py` file, not a `#` line). `text_of` gives a git
 /// object's text (`<head>:<path>` or a blob id), `None` when git has no such object.
 pub fn names_a_changed_test(
     name: &str,
@@ -496,14 +505,17 @@ pub fn names_a_changed_test(
             .unwrap_or_else(|| is_code_line(text))
     };
     for f in files {
-        let rust = f.path.ends_with(".rs");
-        let head_text = if rust {
+        let python = f.path.ends_with(".py");
+        let head_text = if judged_in_text(&f.path) {
             text_of(&format!("{head}:{}", f.path))?
         } else {
             None
         };
         let head_code = head_text.as_deref().map(code_lines).unwrap_or_default();
-        let added_code = |n: usize, text: &str| judged(&head_code, n, text);
+        let added_code = |n: usize, text: &str| {
+            judged(&head_code, n, text) && !(python && text.trim_start().starts_with('#'))
+        };
+        let head_text = head_text.filter(|_| f.path.ends_with(".rs"));
         let hits: Vec<usize> = f
             .lines
             .iter()
@@ -703,8 +715,8 @@ pub fn check(repo: &Path, base: &str, head: &str) -> Result<Vec<Failure>> {
     let base = resolve(repo, base)?;
     let head = resolve(repo, head)?;
     let commits = commits(repo, &base, &head)?;
-    // The diff, and the texts of each `.rs` file it changes (at the head, and its old blob when
-    // lines were removed), read once.
+    // The diff, and the texts of each file it changes that is judged in its text (at the head,
+    // and its old blob when lines were removed), read once.
     let mut read: Option<(Vec<AddedFile>, Texts)> = None;
     judge(&commits, &mut |name| {
         if read.is_none() {
@@ -726,7 +738,7 @@ pub fn check(repo: &Path, base: &str, head: &str) -> Result<Vec<Failure>> {
             )?;
             let files = added_lines(&String::from_utf8_lossy(&out));
             let mut objects = Vec::new();
-            for f in files.iter().filter(|f| f.path.ends_with(".rs")) {
+            for f in files.iter().filter(|f| judged_in_text(&f.path)) {
                 objects.push(format!("{head}:{}", f.path));
                 if let Some(blob) = f.old_blob.as_ref().filter(|_| !f.removed.is_empty()) {
                     objects.push(blob.clone());
@@ -1668,6 +1680,41 @@ fn after() {}
                 false, false, false, false, false, true, false, false, false, true
             ]
         );
+    }
+
+    /// A comment that names a test is no test in a Python, QML or JavaScript file either; the
+    /// test itself, beside a comment, is one.
+    #[test] // spec: QA-122
+    fn a_comment_in_a_python_or_qml_test_file_is_no_test() {
+        for (path, comment, test) in [
+            (
+                "tools/test_pack.py",
+                "import pack\n    # test_stall is still to be written\n",
+                "import pack\n# The stall.\ndef test_stall():\n    pack.run()\n",
+            ),
+            (
+                "qml/tst_a.qml",
+                "TestCase {\n    /*\n    test_stall is still to be written\n    */\n}\n",
+                "TestCase {\n    /* The stall. */\n    function test_stall() { run() }\n}\n",
+            ),
+            (
+                "tests/a.js",
+                "/*\n test_stall is still to be written\n*/\nrun()\n",
+                "// The stall.\nfunction test_stall() { run() }\n",
+            ),
+        ] {
+            let r = Repo::new();
+            r.write("tests/stall.rs", SUITE);
+            let base = r.commit("Add the tests");
+            r.write(path, comment);
+            let fix = "Fix the stall\n\nRegression-test: test_stall\nNo-detector: x";
+            let head = r.commit(fix);
+            let found = check(&r.dir, &base, &head).unwrap();
+            assert_eq!(found.len(), 1, "{path}: {found:?}");
+            r.write(path, test);
+            let head = r.commit("Write the test");
+            assert_eq!(check(&r.dir, &base, &head).unwrap(), vec![], "{path}");
+        }
     }
 
     /// A range that deletes a `.rs` file, and renames another, beside a valid fix still passes.
