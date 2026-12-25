@@ -1096,6 +1096,45 @@ fn doctor_reports_plain_binaries_with_the_migrate_command_and_runs_nothing() {
     assert!(!ws.join(".git").join("lfs").exists());
 }
 
+/// What clears a finding from the person's list, or marks it as seen, is recorded as theirs, so
+/// neither an agent nor a `--non-interactive` run can do it.
+#[test] // spec: QA-113, QA-114
+fn an_agent_cannot_clear_a_finding() {
+    let env = TestEnv::new();
+    let ws = env.copy_fixture_workspace("agent");
+    env.register_workspace(&ws, true);
+    let _core = core(&env);
+    let mut pipe = session(&env, &ws);
+    let ran = pipe.tool_ok(
+        "diagnostics.check_run",
+        json!({"id": "gitignore.entries"}),
+        Some(&key()),
+    );
+    let id = &ran["finding"]["id"];
+    let agent = session_as(&env, &ws, "mcp");
+    let mut script = RawPipe::connect(&env);
+    let hello = script.hello(json!({
+        "workspace": env.workspace_id(&ws), "caller_kind": "cli", "non_interactive": true,
+    }));
+    assert_eq!(hello["result"]["status"], "ok", "{hello}");
+    for mut caller in [agent, script] {
+        for (tool, args) in [
+            ("diagnostics.mark_fixed", json!({"id": id})),
+            ("diagnostics.dismiss", json!({"id": id})),
+            (
+                "diagnostics.snooze",
+                json!({"id": id, "until": "2999-01-01T00:00:00Z"}),
+            ),
+            ("diagnostics.seen", json!({"ids": [id]})),
+        ] {
+            let refused = caller.tool(tool, args, Some(&key()));
+            assert_eq!(refused["error"]["code"], "caller.not_allowed", "{refused}");
+            let detail = caller.tool_ok("diagnostics.finding", json!({"id": id}), None);
+            assert_eq!(detail["finding"]["state"], "new", "{tool}: {detail}");
+        }
+    }
+}
+
 #[test] // spec: ARCH-086 (P4b-R31)
 fn doctor_writes_the_block_and_the_hook_only_after_yes() {
     let env = TestEnv::new();

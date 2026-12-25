@@ -489,6 +489,30 @@ async fn a_fix_that_deletes_asks_first() {
     assert_eq!(alone.code, "confirm.unavailable", "{alone:?}");
 }
 
+/// QA-112: an approval that comes when the problem is over runs nothing, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-112
+async fn an_approval_that_runs_nothing_says_so() {
+    let fx = fixture(true);
+    let id = fx.open(&codes::STORE_ORPHAN, &orphan_place());
+    let asked = fx.asked(&app(), &id, "orphan_trash").await;
+    fx.d.dismiss(&id).expect("dismissed while it waits");
+    fx.answer(&asked, Answer::Approve).await;
+    wait_for("the answer to the approval", || {
+        fx.events("fix_ran").len() == 1
+    })
+    .await;
+    let ran = fx.events("fix_ran").remove(0);
+    assert_eq!(
+        (&ran["finding"], &ran["fix"], &ran["result"]),
+        (&json!(id), &json!("orphan_trash"), &json!("failed")),
+        "{ran}"
+    );
+    let why = ran["error"]["message"].as_str().expect("why");
+    assert!(why.contains("the problem was over"), "{ran}");
+    assert_eq!(fx.did.trashed.load(Ordering::SeqCst), 0, "nothing ran");
+    assert_eq!(fx.detail(&id).0.state, State::Dismissed);
+}
+
 /// QA-112, QA-111: a fix you approved that then fails has no call to fail, so its `fix_ran`
 /// says why (`error`, `diagnostics.fix_failed`), for the panel to show with its page.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-112, QA-111
