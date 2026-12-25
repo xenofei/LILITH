@@ -116,7 +116,9 @@ use super::stages::{
     Approval, ConfirmDecision, ConfirmInput, IdemRef, PipelineHooks, ReplayDecision, ReserveInput,
     ReserveOutcome, SettingsInput, SettleInput,
 };
-use crate::events::{CORE_PROCESS, EventBus, Op, span as event_span};
+use crate::events::{
+    CORE_PROCESS, DiagnosticsSink, EventBus, Op, span as event_span, spawn_watched,
+};
 use crate::jobs::{JobId, JobSummary, Jobs, RetryPlan, SubmittedSlot};
 use crate::lifecycle::{CallGuard, FollowUp, Lifecycle};
 use crate::pipeline::RecordSlot;
@@ -894,6 +896,7 @@ impl Inner {
         // tool's work ([`CallHold`]).
         let unsettled = Unsettled {
             hold: hold.clone(),
+            sink: self.events.diagnostics_sink(),
             fp: self.hub.failpoints().clone(),
             row: db
                 .clone()
@@ -1807,6 +1810,8 @@ struct Unsettled {
     hold: CallHold,
     fp: Arc<crate::store::failpoints::FailPoints>,
     row: Option<(DbHandle, String, String)>,
+    /// Hears of a fault in the release's own task.
+    sink: DiagnosticsSink,
 }
 
 impl Unsettled {
@@ -1837,30 +1842,45 @@ impl Drop for Unsettled {
         let held = self.hold.take_any();
         let (fp, hold) = (self.fp.clone(), self.hold.clone());
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                // A test may hold the release here, the row still stored: it waits while the
-                // fail point errs, a minute at most.
-                let point = "tools.before_unsettled_release";
-                let released = tokio::time::timeout(std::time::Duration::from_secs(60), async {
-                    while fp.hit(point).is_err() {
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            spawn_watched(
+                &rt,
+                self.sink.clone(),
+                "tools.release_unsettled",
+                async move {
+                    // A test may hold the release here, the row still stored: it waits while the
+                    // fail point errs, a minute at most.
+                    let point = "tools.before_unsettled_release";
+                    let released =
+                        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                            while fp.hit(point).is_err() {
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            }
+                        })
+                        .await;
+                    if released.is_err() {
+                        fp.hold_ran_out(point);
                     }
-                })
-                .await;
-                if released.is_err() {
-                    fp.hold_ran_out(point);
-                }
-                // The error's kind only: its text may name a path or be SQLite's own.
-                let forgot = match fp.hit("tools.row_release") {
-                    Ok(()) => db.get().idem_forget(&scope, &key).await.map_err(|e| e.kind()),
-                    Err(_) => Err("io"),
-                };
-                if let Err(kind) = forgot {
-                    tracing::warn!(scope, key, kind, "the idempotency row of an unsettled call couldn't be released; its tool is told through what it held, to keep the key refused");
-                    hold.keep_row();
-                }
-                drop(held);
-            });
+                    // The error's kind only: its text may name a path or be SQLite's own.
+                    let forgot = match fp.hit("tools.row_release") {
+                        Ok(()) => db
+                            .get()
+                            .idem_forget(&scope, &key)
+                            .await
+                            .map_err(|e| e.kind()),
+                        Err(_) => Err("io"),
+                    };
+                    if let Err(kind) = forgot {
+                        tracing::warn!(
+                            scope,
+                            key,
+                            kind,
+                            "the idempotency row of an unsettled call couldn't be released; its tool is told through what it held, to keep the key refused"
+                        );
+                        hold.keep_row();
+                    }
+                    drop(held);
+                },
+            );
         }
     }
 }
