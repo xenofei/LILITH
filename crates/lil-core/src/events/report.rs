@@ -26,8 +26,9 @@
 //!   carries none.
 //! - **Before the route** (early start, a test without a core): a report is logged as a
 //!   warning, never lost silently, and the first [`HELD_REPORTS`] are held and handed to
-//!   Diagnostics when the route is installed, in the order they were made and with no span
-//!   (the span they were made in has ended), so a problem met while the core starts is a
+//!   Diagnostics when the route is installed, in the order they were made and with no
+//!   tracing span (the one they were made in has ended; their events carry the event span the
+//!   route is installed in, the core start's), so a problem met while the core starts is a
 //!   finding too. A report after Diagnostics has gone (the core stopping) is logged only.
 //! - **A loop that fails on every pass** (a 1 s tick) reports only its first failure after a
 //!   success, through a [`FailureLatch`], so a lasting fault is one occurrence, not one a
@@ -439,7 +440,8 @@ impl DiagnosticsSink {
     }
 
     /// Installs `reporter` as the route, once: a later call changes nothing. The reports held
-    /// so far are handed to it in order, with no span, outside the lock; a report made while
+    /// so far are handed to it in order, with no tracing span and in the caller's event span (the
+    /// core start's), outside the lock; a report made while
     /// they are handed over is held behind them, and the route is marked installed only once
     /// none is left, so no report overtakes an older one.
     fn install(&self, reporter: &Arc<dyn Reporter>) {
