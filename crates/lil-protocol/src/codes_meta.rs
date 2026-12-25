@@ -307,11 +307,11 @@ pub const META: &[(&CodeSpec, CodeMeta)] = &[
     ),
     (
         &c::CHECK_LFS_BASELINE,
-        NEEDS_YOU.with_fixes(&[FixId::LfsBaseline]),
+        NEEDS_YOU.with_fixes(&[FixId::LfsBaseline, FixId::RunCheckAgain]),
     ),
     (
         &c::CHECK_GIT_PRE_COMMIT,
-        NEEDS_YOU.with_fixes(&[FixId::PreCommit]),
+        NEEDS_YOU.with_fixes(&[FixId::PreCommit, FixId::RunCheckAgain]),
     ),
     (
         &c::CHECK_GIT_PLAIN_BINARIES,
@@ -343,11 +343,11 @@ pub const META: &[(&CodeSpec, CodeMeta)] = &[
     ),
     (
         &c::CHECK_LEGACY_NAMES,
-        NEEDS_YOU.with_fixes(&[FixId::LegacyNames]),
+        NEEDS_YOU.with_fixes(&[FixId::LegacyNames, FixId::RunCheckAgain]),
     ),
     (
         &c::CHECK_LEGACY_UNREADABLE,
-        NEEDS_YOU.with_fixes(&[FixId::RunCheckAgain]),
+        QUIET.with_fixes(&[FixId::RunCheckAgain]),
     ),
     (
         &c::CHECK_LEGACY_STRAY_FILE,

@@ -40,7 +40,7 @@ pub use desktop_tools::register_desktop_tools;
 pub use dispatcher::{Dispatcher, ErrorSink, Redispatch};
 pub use doctor_tools::{
     DoctorArgs, DoctorCheck, DoctorChecks, DoctorOffer, DoctorResults, DoctorResultsSlot,
-    claude_rules_will, offers_allowed, register_doctor_tools,
+    SharedReads, claude_rules_will, offers_allowed, register_doctor_tools,
 };
 pub use job_tools::{JOB_RETRY, register_job_tools};
 pub use note_tools::register_note_tools;

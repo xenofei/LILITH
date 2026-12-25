@@ -1553,6 +1553,11 @@ fn an_interrupted_legacy_rename_is_finished_by_the_next_offer() {
         .unwrap()
         .replace("\"ww://", "\"lil://");
     write_file(&era.manifest, manifest.as_bytes());
+    // An asset whose manifest nobody can check is named whatever is found and renamed.
+    let broken = era
+        .ws
+        .join("projects\\kites\\assets\\torn\\torn.manifest.json");
+    write_file(&broken, b"{ not json");
     env.register_workspace(&era.ws, true);
     let _core = core(&env);
 
@@ -1566,16 +1571,19 @@ fn an_interrupted_legacy_rename_is_finished_by_the_next_offer() {
     assert_eq!(state, "problem", "{out}");
     assert!(detail.contains("worldwright.yaml"), "{detail}");
     assert!(
-        !detail.contains("state.json") && !detail.contains("manifest"),
+        !detail.contains("state.json") && !detail.contains("kite_red"),
         "{detail}"
     );
+    assert!(detail.contains("torn/torn.manifest.json"), "{detail}");
 
     let out = s.tool_ok(
         "workspace.doctor",
         json!({"fix": false, "offers": ["legacy_names"]}),
         Some(&key()),
     );
-    assert_eq!(doctor_check(&out, "legacy.names").0, "fixed", "{out}");
+    let (state, detail) = doctor_check(&out, "legacy.names");
+    assert_eq!(state, "fixed", "{out}");
+    assert!(detail.contains("torn/torn.manifest.json"), "{detail}");
     assert!(era.ws.join(WORKSPACE_FILE).is_file() && !era.file.exists());
     assert_eq!(read_bytes(&era.manifest), manifest.as_bytes());
 }
@@ -1679,7 +1687,7 @@ fn a_cloud_only_manifest_is_skipped_and_the_rest_is_renamed() {
     );
     assert_eq!(doctor_check(&out, "legacy.names").0, "fixed", "{out}");
     let (state, detail) = doctor_check(&out, "legacy.unreadable");
-    assert_eq!(state, "skipped", "{out}");
+    assert_eq!(state, "info", "{out}");
     assert!(detail.contains("kite_cloud.manifest.json"), "{detail}");
     assert!(detail.contains("make them available offline"), "{detail}");
     assert_eq!(read_bytes(&cloud), cloud_text.as_bytes(), "never edited");
@@ -1687,6 +1695,12 @@ fn a_cloud_only_manifest_is_skipped_and_the_rest_is_renamed() {
     assert!(era.ws.join(".lilith").join("state.json").is_file());
     let manifest = String::from_utf8(read_bytes(&era.manifest)).unwrap();
     assert!(manifest.contains("\"ref\": \"lil://"), "{manifest}");
+
+    // Every other name is new now, but the old one may still be in the one nobody could read.
+    let out = s.tool_ok("workspace.doctor", json!({"fix": false}), Some(&key()));
+    let (state, detail) = doctor_check(&out, "legacy.names");
+    assert_eq!(state, "skipped", "{out}");
+    assert!(detail.contains("1 manifest"), "{detail}");
 }
 
 /// Arms `store.replace` to fail while `armed` holds and `when()` is true; the hook runs before
