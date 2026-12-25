@@ -26,8 +26,8 @@
 //!   too. `took_ms` is the span's time at that look, so at most one tick past the budget. An
 //!   end looks once more, so a span that overran and ended between two ticks still reports
 //!   (once). A span that ends within its budget publishes nothing. The time is the bus
-//!   clock's monotonic time, less the time this PC slept. While no budgeted span is open the watchdog sleeps until one
-//!   opens.
+//!   clock's monotonic time, less the time this PC slept. While no budgeted span is open the
+//!   watchdog sleeps until one opens.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};

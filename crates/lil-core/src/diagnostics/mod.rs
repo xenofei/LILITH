@@ -953,10 +953,11 @@ pub(crate) fn paths_cut(text: &str) -> String {
 /// project's path, the one list of them: a file or folder the core names by its path (`path`,
 /// `file`, `files`, `folder`, `folders`; a workspace path names a project), the two ends of a
 /// move (`from`, `to`: a moved asset's event), the orphans a `store.orphan` lists
-/// (`orphans`) and what a panic said (`panic`). The core reads none of them back from the store. The store cuts the paths in each string under one of them,
-/// at any depth (Appendix M "App reports"). Every other value is kept as redacted: the core
-/// reads some back (a heartbeat's id, an operation key, a lock file a fix acts on), and a place
-/// (a `place` key) is kept whole, so a file's place keeps its exact file name.
+/// (`orphans`) and what a panic said (`panic`). The core reads none of them back from the store.
+/// The store cuts the paths in each string under one of them, at any depth (Appendix M "App
+/// reports"). Every other value is kept as redacted: the core reads some back (a heartbeat's id, an
+/// operation key, a lock file a fix acts on), and a place (a `place` key) is kept whole, so a
+/// file's place keeps its exact file name.
 pub(crate) const PATH_KEYS: &[&str] = &[
     "file", "files", "folder", "folders", "from", "orphans", "panic", "path", "to",
 ];
