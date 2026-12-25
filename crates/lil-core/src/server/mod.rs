@@ -662,6 +662,8 @@ async fn start_serving_unboxed(
 ) -> Result<RunningCore, CoreExit> {
     // The core start's run (QA-110), keyed by its span.
     let core_run = crate::events::span::current().map_or_else(String::new, |s| s.id().to_string());
+    // Every start makes the suite `state.db` before the diagnostics store.
+    let used_before = used_before(&cfg.env);
     let state = match open_suite_state(&cfg.env, on_fatal, events.diagnostics_sink()) {
         Ok(state) => Arc::new(state),
         Err(exit) => {
@@ -672,7 +674,12 @@ async fn start_serving_unboxed(
     let test_gates = Arc::new(TestGates::new());
     // The diagnostics store (QA-105), opened with the bus so the event log keeps every event
     // this core publishes but APP-134's leave-outs (QA-106; the store's sink leaves them out).
-    let diagnostics_store = Store::open(&cfg.env.local_dir().join(STORE_FILE), cfg.clock.clone());
+    let diagnostics_store = Store::open_after(
+        &cfg.env.local_dir().join(STORE_FILE),
+        cfg.clock.clone(),
+        used_before,
+    );
+    let undone_known_since = diagnostics_store.replaced_at();
     // Every event is kept redacted, its paths cut, from the first (Appendix M "App reports").
     diagnostics_store.set_event_scrub(crate::diagnostics::event_scrub(cfg.env.clone()));
     events.set_sink(diagnostics_store.event_sink());
@@ -1035,7 +1042,8 @@ async fn start_serving_unboxed(
     }));
     let weak = Arc::downgrade(&diagnostics);
     hub.set_undone_put_backs_hook(Arc::new(move |ws| {
-        weak.upgrade().and_then(|d| d.undone_put_backs(&ws.id))
+        let undone = weak.upgrade().and_then(|d| d.undone_put_backs(&ws.id));
+        (undone, undone_known_since)
     }));
     // `asset.trash`'s in-use check (P4b-R32), right after the jobs exist: until now its slot was
     // empty, and an empty slot refuses (fail closed).
@@ -1955,6 +1963,21 @@ async fn start_telemetry(cfg: &CoreConfig, events: &Arc<EventBus>) -> Arc<Teleme
     .expect("starting the telemetry does not panic")
 }
 
+/// Whether the suite ran on this PC before this start: its `state.db` is there, or `suite.toml`,
+/// which is in another folder, holds the id a core records for each workspace it opens. What
+/// can't be told counts as used, so no earlier record is taken for one that never was.
+fn used_before(env: &Env) -> bool {
+    if env.suite_state_db().try_exists().unwrap_or(true) {
+        return true;
+    }
+    match env.read_suite_toml() {
+        Ok(text) => lil_schema::SuiteToml::parse(&text).map_or(true, |suite| {
+            suite.workspaces.iter().any(|w| w.id().is_some())
+        }),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Opens the suite `state.db` and maps its failures to the core's exit codes (5, 6, 7 or 2),
 /// logging each with the path. Its databases report on `diagnostics`.
 fn open_suite_state(
@@ -2230,6 +2253,29 @@ mod tests {
     use super::*;
     use std::io;
     use std::path::{Path, PathBuf};
+
+    /// Earlier use shows in the local folder or in `suite.toml`, which is in another one; a
+    /// `suite.toml` that can't be read counts as a sign of it.
+    #[test] // spec: QA-105
+    fn earlier_use_shows_in_either_folder() {
+        let entry = "[[workspaces]]\npath = 'C:\\Users\\Fake\\ws'\n";
+        let opened = format!("{entry}id = '0123456789abcdef'\n");
+        for (text, used) in [
+            (None, false),
+            (Some(entry), false),
+            (Some(opened.as_str()), true),
+            (Some("default_workspace = ["), true),
+        ] {
+            let env = lil_testkit::TestEnv::new();
+            if let Some(text) = text {
+                lil_testkit::files::write_file(&env.env.suite_toml(), text.as_bytes());
+            }
+            assert_eq!(used_before(&env.env), used, "{text:?}");
+        }
+        let env = lil_testkit::TestEnv::new();
+        lil_testkit::files::write_file(&env.env.suite_state_db(), b"");
+        assert!(used_before(&env.env));
+    }
 
     const ROOT: &str = r"C:\ws";
     const FOLDER: &str = "projects/sketchbook/assets/chr_paper_crane";

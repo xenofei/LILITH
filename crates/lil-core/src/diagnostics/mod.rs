@@ -369,7 +369,7 @@ impl Diagnostics {
         let heartbeats = store.heartbeats();
         let detectors = detectors::DetectorBook::new(heartbeats.clone());
         let checks = checks::CheckBook::new(heartbeats);
-        let fixes = fixes::FixBook::new(store.fix_runs());
+        let fixes = fixes::FixBook::new(store.take_fix_runs());
         let watch = health::Watch::new(&*clock);
         let diagnostics = Arc::new(Diagnostics {
             env,

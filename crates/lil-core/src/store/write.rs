@@ -1164,6 +1164,8 @@ pub struct Store {
     /// The put-backs recovery doesn't make again; `None`: it makes none
     /// ([`Store::with_undone_put_backs`]).
     undone_put_backs: Option<Vec<super::PutBack>>,
+    /// Since when those are known, ms since the Unix epoch ([`Store::with_undone_known_since`]).
+    pub(super) undone_known_since: Option<i64>,
 }
 
 impl std::fmt::Debug for Store {
@@ -1202,6 +1204,7 @@ impl Store {
             git_gate: Arc::new(GitGate::new(&root)),
             diagnostics: PlacedSink::default(),
             undone_put_backs: Some(Vec::new()),
+            undone_known_since: None,
             root,
         }
     }
@@ -1248,6 +1251,14 @@ impl Store {
     #[must_use]
     pub fn with_undone_put_backs(mut self, undone: Option<Vec<super::PutBack>>) -> Store {
         self.undone_put_backs = undone;
+        self
+    }
+
+    /// This store when the put-backs undone before `since` (ms since the Unix epoch) aren't known,
+    /// their record lost: recovery puts back only an orphan made after it.
+    #[must_use]
+    pub fn with_undone_known_since(mut self, since: Option<i64>) -> Store {
+        self.undone_known_since = since;
         self
     }
 
