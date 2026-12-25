@@ -3456,6 +3456,62 @@ TestCase {
         answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(f, [Shapes.fixOffer("orphan_put_back", "Put the orphan back", false, "undoable")])))
         tryCompare(panel.findingDetail.fixRepeater, "count", 1, 5000)
         for (const t of ownTexts(panel))
+    // Twenty findings, more than the view holds.
+    function manyFindings() {
+        return Array.from({length: 20}, (_, i) => Shapes.finding({id: "F-0b00" + (10 + i)}))
+    }
+
+    // A page scrolled out of the view, under it or over it, isn't shown: a finding that comes back
+    // meanwhile is marked once its page is scrolled to.
+    function test_a_finding_scrolled_out_of_view_isnt_seen() { // spec: QA-113
+        const core = makeCore()
+        const panel = makePanel(core)
+        const host = panel.Window.window
+        host.height = 400
+        load(core)
+        const all = manyFindings()
+        const f = all[0]
+        loadDiagnostics(core, all)
+        tryVerify(() => panel.findingsList.repeater.count === 20, 5000)
+        host.requestActivate()
+        tryVerify(() => host.active, 5000)
+        const scroller = panel.scroller
+        const seen = () => callsOf(core, "diagnostics.seen").length
+        panel.showFinding(f.id)
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(f, [])))
+        tryVerify(() => seen() === 1, 5000, "its page is in view")
+        for (const [where, y, at] of [["over the view", () => scroller.contentHeight - scroller.height, "2026-12-20T12:00:00.000Z"],
+                                      ["under the view", () => 0, "2026-12-20T12:10:00.000Z"]]) {
+            const before = seen()
+            scroller.contentY = y()
+            verify(!inView(panel, panel.findingDetail), where)
+            wait(1100)
+            core.emit("diagnostics", "event", {kind: "finding_changed", finding: f.id, state: "came_back", was: "dismissed"})
+            answer(core, isTool("diagnostics.finding"),
+                   ok(Shapes.findingDetail(Object.assign({}, f, {state: "came_back", last_at: at}), [])))
+            tryVerify(() => panel.findingDetail.finding.last_at === at, 5000)
+            wait(50)
+            compare(seen(), before, where)
+            scroller.contentY = panel.findingDetail.y - 100
+            tryVerify(() => seen() === before + 1, 5000, where + ", then scrolled to")
+        }
+    }
+
+    // A long list: the page of the row pressed comes into view, as a link's does.
+    function test_a_rows_page_comes_into_view() { // spec: QA-113
+        const core = makeCore()
+        const panel = makePanel(core)
+        panel.Window.window.height = 400
+        load(core)
+        const all = manyFindings()
+        loadDiagnostics(core, all)
+        tryVerify(() => panel.findingsList.repeater.count === 20, 5000)
+        findingRows(panel)[0].button.click()
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(all[0], [])))
+        tryVerify(() => panel.findingDetail.y > panel.scroller.height, 5000, "laid out under the list")
+        tryVerify(() => inView(panel, panel.findingDetail), 5000)
+    }
+
             verify(!/score|rating|health of \d|\d+ ?%|\d+ ?\/ ?(10|100)\b/i.test(t), "no score: " + t)
     }
 
