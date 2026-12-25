@@ -1281,8 +1281,9 @@ impl Confirm {
     /// Learns the pending confirmations of `db` (the suite database, or an open workspace's),
     /// as a core does at start: an agent's survive a restart (the agent retries with its
     /// token); an app's made in an earlier core run are cancelled ([`Confirm::made_in_an_earlier_run`]);
-    /// a `core/drain` of an earlier run is ended as expired (approving it would drain nothing:
-    /// its waiter ended with that run; ARCH-023). Returns how many stay pending.
+    /// a `core/drain` or `diagnostics.fix` of an earlier run is ended as expired (approving it
+    /// would do nothing: its waiter ended with that run; ARCH-023, QA-112).
+    /// Returns how many stay pending.
     ///
     /// # Errors
     /// The database failed.
@@ -1294,7 +1295,7 @@ impl Confirm {
                 self.cancel_earlier_run(db, row).await?;
                 continue;
             }
-            if row.tool == lil_protocol::method::DRAIN
+            if [lil_protocol::method::DRAIN, "diagnostics.fix"].contains(&row.tool.as_str())
                 && row.created_utc < self.started_utc
                 && !self.tracked().contains_key(&row.id)
             {

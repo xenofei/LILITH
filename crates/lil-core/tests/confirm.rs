@@ -1945,11 +1945,12 @@ fn turning_the_category_off_makes_calls_unavailable_without_an_app() {
     }
 }
 
-/// A `core/drain` confirmation an earlier core run left pending is ended as expired when the
-/// core starts: approving it could drain nothing (its waiter died with that run), so it never
-/// keeps the new core up (ARCH-023, plan 4c follow-up). An agent's pending call survives.
-#[tokio::test] // spec: ARCH-023
-async fn an_earlier_runs_drain_confirmation_expires_at_start() {
+/// A `core/drain` or `diagnostics.fix` confirmation an earlier core run left pending is ended as
+/// expired when the core starts: approving it could do nothing (its waiter died with that run),
+/// so it never keeps the new core up (ARCH-023, plan 4c follow-up) and never reads as an approved
+/// fix that didn't run. An agent's pending call survives.
+#[tokio::test] // spec: ARCH-023, QA-112
+async fn an_earlier_runs_drain_and_fix_confirmations_expire_at_start() {
     let env = TestEnv::new();
     let states = Arc::new(
         StateRegistry::open(&env.env, Arc::new(|what: &str| panic!("fatal: {what}"))).unwrap(),
@@ -1990,6 +1991,10 @@ async fn an_earlier_runs_drain_confirmation_expires_at_start() {
         .request(request("core:drain", "core/drain"))
         .await
         .unwrap();
+    let fix = earlier
+        .request(request("diagnostics.fix|k|orphan_trash", "diagnostics.fix"))
+        .await
+        .unwrap();
     let agent = earlier
         .request(request("k-agent", "test.destructive"))
         .await
@@ -2004,16 +2009,19 @@ async fn an_earlier_runs_drain_confirmation_expires_at_start() {
         "only the agent's stays"
     );
     let tracked = next.tracked_ids();
-    assert!(!tracked.contains(&drain.confirmation_id), "{tracked:?}");
     assert!(tracked.contains(&agent.confirmation_id), "{tracked:?}");
     let history = next.list(ListState::History, 50).await.unwrap();
-    assert_eq!(
-        history
-            .iter()
-            .find(|r| r.id == drain.confirmation_id)
-            .map(|r| r.state.wire()),
-        Some("expired")
-    );
+    for ended in [&drain, &fix] {
+        assert!(!tracked.contains(&ended.confirmation_id), "{tracked:?}");
+        let row = history.iter().find(|r| r.id == ended.confirmation_id);
+        assert_eq!(row.map(|r| r.state.wire()), Some("expired"));
+    }
+    // Asked again, the fix gets a question of its own, about what is there now.
+    let again = next
+        .request(request("diagnostics.fix|k|orphan_trash", "diagnostics.fix"))
+        .await
+        .unwrap();
+    assert_ne!(again.confirmation_id, fix.confirmation_id);
 }
 
 /// I2: a reconcile posts a toast for each pending confirmation that has none, and removes a

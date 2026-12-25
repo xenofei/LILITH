@@ -51,7 +51,9 @@
 //!   ([`offers_allowed`]).
 //! - **A fix run** ([`FixRun`]) `{id, finding, fix, at, result, undo?}` is kept in the store's
 //!   `fix_runs` and published once as `fix_ran` (a failed one's with `error` {code, message},
-//!   why: a fix you approved has no call to fail), and again when undone. A fix that changed
+//!   why: a fix you approved has no call to fail), and again when undone. One you approved that
+//!   couldn't run any more (its finding closed meanwhile, or the same fix was running) is a
+//!   failed run too, which says so. A fix that changed
 //!   something and is `done` claims its finding by the button (`{by: "button", fix, fix_run,
 //!   at}`),
 //!   which makes it `verifying` ([`super::findings`]); one that changes nothing
@@ -1321,6 +1323,7 @@ impl Diagnostics {
                     return;
                 }
                 let Some(_running) = d.fixes.begin(format!("suggested:{check}")) else {
+                    // The run under way answers for both: it sets the suggestion's `failed`.
                     tracing::info!(confirmation = %id, "an approved suggestion is already running");
                     return;
                 };
@@ -1535,26 +1538,24 @@ impl Diagnostics {
                     return;
                 }
                 let fix = d.fixes.set.get().and_then(|f| f.get(fix_id.id())).cloned();
-                let finding = d.change(|f, _, _| f.by_key(&key));
-                match (fix, finding) {
-                    (Some(fix), Some(finding)) if finding.state.is_open() => {
-                        match d.fixes.begin(running(&key, &fix)) {
-                            Some(_running) => {
-                                let _ = d
-                                    .run_fix(&fix, &key, &finding, &caller, scope.as_deref(), None)
-                                    .await;
-                            }
-                            None => tracing::info!(
-                                confirmation = %id,
-                                "an approved fix is already running; it didn't run twice"
-                            ),
-                        }
+                let (Some(fix), Some(finding)) = (fix, d.change(|f, _, _| f.by_key(&key))) else {
+                    tracing::info!(confirmation = %id, "an approved fix's finding is gone");
+                    return;
+                };
+                // An approval that runs nothing says so, as a run that failed.
+                let why = if finding.state.is_open() {
+                    if let Some(_running) = d.fixes.begin(running(&key, &fix)) {
+                        let _ = d
+                            .run_fix(&fix, &key, &finding, &caller, scope.as_deref(), None)
+                            .await;
+                        return;
                     }
-                    _ => tracing::info!(
-                        confirmation = %id,
-                        "an approved fix's finding is closed or gone; the fix didn't run"
-                    ),
-                }
+                    "it was already running when you approved it, so it didn't run twice"
+                } else {
+                    "the problem was over when you approved it, so nothing was changed"
+                };
+                tracing::info!(confirmation = %id, why, "an approved fix didn't run");
+                let _ = d.record_ran(&fix, &key, &finding, Err(why.to_string()));
             });
         }
         Ok(pending)

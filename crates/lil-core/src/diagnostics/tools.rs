@@ -18,7 +18,8 @@ use super::{
 };
 use crate::jobs::JobId;
 use crate::telemetry::{format_ts, parse_ts};
-use crate::tools::{Registry, typed_tool};
+use crate::tools::registry::CallCtx;
+use crate::tools::{Registry, offers_allowed, typed_tool};
 
 const RECENT_DESCRIPTION: &str = "Returns the core's recent errors grouped by code, the code \
     whose last error is newest first: for each, the code, how many of the core's last 1,000 \
@@ -114,10 +115,12 @@ const FINDING_DESCRIPTION: &str = "Returns one finding by its id (F- and 6 hex d
 
 const SEEN_DESCRIPTION: &str = "Marks findings as seen: each of `ids` that is new or came \
     back becomes ongoing (a finding that came back still says what it came back after). \
-    Returns those findings.";
+    Returns those findings. Only the person's, from the app or lil in a terminal: an agent is \
+    refused.";
 
 const SNOOZE_DESCRIPTION: &str = "Snoozes an open finding until `until` (RFC 3339 UTC, in the \
-    future): it is snoozed until then, then ongoing (verifying if a fix was claimed). Returns it.";
+    future): it is snoozed until then, then ongoing (verifying if a fix was claimed). Returns \
+    it. Only the person's, from the app or lil in a terminal: an agent is refused.";
 
 const EVENTS_DESCRIPTION: &str = "Returns the event log's history from the diagnostics store: \
     the newest `limit` (1-1,000) of the events the core published, oldest first; of `topics` \
@@ -131,7 +134,8 @@ const EVENTS_DESCRIPTION: &str = "Returns the event log's history from the diagn
     with `before`. `data_left_out`: the bytes of an event too large for a line, its data null.";
 
 const DISMISS_DESCRIPTION: &str = "Dismisses a finding. If it happens again it comes back \
-    (came_back). Returns it.";
+    (came_back). Returns it. Only the person's, from the app or lil in a terminal: an agent is \
+    refused.";
 
 const CHECKS_DESCRIPTION: &str = "Lists the diagnostics checks of the suite's setup: each \
     with its id, its error code (check.<id>), when it runs by itself (start: at app start and \
@@ -171,7 +175,8 @@ const UNDO_DESCRIPTION: &str = "Undoes a fix run (fr_ and 16 hex digits) that is
 const MARK_FIXED_DESCRIPTION: &str = "Marks a finding as fixed (Mark as fixed): its fix is \
     claimed by you and it is verifying until its check passes again or, for a problem no check \
     can test, what failed runs 5 times without it. It is never verified by time alone; if it \
-    happens again it comes back. Returns it. A closed finding is params.invalid.";
+    happens again it comes back. Returns it. A closed finding is params.invalid. Only \
+    the person's, from the app or lil in a terminal: an agent is refused.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -748,6 +753,7 @@ fn register_fix_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
         move |ctx, args: IdArgs| {
             let d = d.clone();
             Box::pin(async move {
+                yours(ctx, "marks a finding as fixed")?;
                 let findings = d
                     .mark_fixed(&args.id)
                     .map_err(|r| refused(&r, &ctx.trace_id))?;
@@ -756,6 +762,22 @@ fn register_fix_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
             })
         },
     ));
+}
+
+/// Refuses a session that isn't the person's, as `workspace.doctor`'s offers do
+/// ([`offers_allowed`]): what these tools record is "by you".
+fn yours(ctx: &CallCtx, what: &str) -> Result<(), ErrorBody> {
+    if offers_allowed(&ctx.session) {
+        return Ok(());
+    }
+    Err(ErrorBody::new(
+        &codes::CALLER_NOT_ALLOWED,
+        format!(
+            "Only the person {what}, from the app or lil in a terminal; this session can't. \
+             Nothing was changed."
+        ),
+        ctx.trace_id.clone(),
+    ))
 }
 
 /// `diagnostics.findings`, `.finding`, `.seen`, `.snooze` and `.dismiss`.
@@ -817,6 +839,7 @@ fn register_findings_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
         move |ctx, args: SeenArgs| {
             let d = d.clone();
             Box::pin(async move {
+                yours(ctx, "marks a finding as seen")?;
                 let findings = d.seen(&args.ids).map_err(|r| refused(&r, &ctx.trace_id))?;
                 let summary = changed_summary("seen", &findings);
                 Ok((Changed { findings }, summary))
@@ -832,6 +855,7 @@ fn register_findings_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
         move |ctx, args: SnoozeArgs| {
             let d = d.clone();
             Box::pin(async move {
+                yours(ctx, "snoozes a finding")?;
                 let until_ms = parse_ts(&args.until).ok_or_else(|| {
                     ErrorBody::new(
                         &codes::PARAMS_INVALID,
@@ -856,6 +880,7 @@ fn register_findings_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
         move |ctx, args: IdArgs| {
             let d = d.clone();
             Box::pin(async move {
+                yours(ctx, "dismisses a finding")?;
                 let findings = d
                     .dismiss(&args.id)
                     .map_err(|r| refused(&r, &ctx.trace_id))?;
