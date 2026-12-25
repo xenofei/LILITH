@@ -438,6 +438,33 @@ TestCase {
         verify(panel.cardRepeater.itemAt(0).removeButton.enabled)
     }
 
+    // A remove can wait for the core's work on another drive: 15 s after its confirmation was
+    // answered, not before, it says so with "Hide"; hidden, it stays so and its answer is taken.
+    function test_a_slow_remove_says_so_and_can_be_hidden() { // spec: OPS-084, APP-034
+        const core = makeCore()
+        const panel = loaded(core, [backedUp(blue, "Blue drive")]).panel
+        tryCompare(panel.cardRepeater, "count", 1)
+        panel.slowAfter = 1
+        panel.cardRepeater.itemAt(0).removeButton.click()
+        const call = nextCall(core, isTool("backup.destination_remove"))
+        answered[call.id] = true
+        verify(core.respond(call.id, Shapes.pendingConfirmation("cf_00000000000000d2", "rt_d2")))
+        verify(!panel.removeWait.waiting, "the owner's answer is awaited, not the core")
+        panel.slowAfter = 60000
+        core.emit("confirmations", "event", Shapes.confirmationEvent("answered",
+            Shapes.confirmation("cf_00000000000000d2", "backup.destination_remove", "2026-12-07T00:00:00Z", {state: "approved"})))
+        tryVerify(() => panel.removeWait.waiting, 5000, "now the core is awaited")
+        becomesSlow(panel, panel.removeWait, "Hide")
+        panel.removeWait.button.click()
+        verify(!panel.removeWait.visible)
+        wait(100)
+        verify(!panel.removeWait.visible, "it stays hidden")
+        compare(core.cancelled.indexOf(call.id), -1, "the remove goes on")
+        verify(core.respond(call.id, Shapes.refusal("backup.busy", "A backup is already running. Wait for it to finish.")))
+        tryVerify(() => panel.banner.visible, 2000, "its answer is taken")
+        verify(panel.cardRepeater.itemAt(0).removeButton.enabled)
+    }
+
     function test_a_drive_being_checked_shows_one_line_and_remove() { // spec: OPS-050, OPS-084
         const core = makeCore()
         const checked = Shapes.backupDestination(blue, "Blue drive", {checking: true, seen: false})

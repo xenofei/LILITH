@@ -14,11 +14,8 @@
 //
 // While the add is out a line says so: "Waiting for your answer in Confirmations." while its
 // confirmation is pending (from the call's `pending` until the `confirmations` topic says that
-// confirmation was answered, expired or cancelled), else "Adding <name>…" (the name typed, else
-// the drive's volume label, else "Unnamed drive"). A `snapshot` or `resync_required` on that topic
-// (events may have been missed) reads the confirmation again (`app/confirmation.get`): the wait
-// ends only when it answers a state other than `pending`; any error, `confirm.unknown` included,
-// keeps it (as the app's Core keeps waiting on an unknown one), and the call settling ends it.
+// confirmation was answered, expired or cancelled: ConfirmationWait), else "Adding <name>…" (the
+// name typed, else the drive's volume label, else "Unnamed drive").
 //
 // An add that takes 15 s past its confirmation says so (SlowWait), with no button of its own:
 // "Back", there all along, goes back to the panel. The add is never stopped (its answer carries
@@ -39,7 +36,7 @@ Column {
     signal back()
 
     // How long the add is waited on before it is said to be slow (SlowWait).
-    property int slowAfter: 15000
+    property int slowAfter: CoreCall.SLOW_WAIT_MS
 
     // `backup.destinations`' answer, null until it is read.
     property var answer: null
@@ -53,8 +50,10 @@ Column {
     // The name the add that is out shows, as shown text.
     property string addingName: ""
     // The confirmation the add that is out waits for, "" for none (or once it was answered).
-    property string awaitedConfirmation: ""
-    property var _confirmations: null
+    readonly property string awaitedConfirmation: confirmation.awaited
+    readonly property ConfirmationWait confirmation: ConfirmationWait {
+        core: root.core
+    }
     readonly property string addingText: !adding ? ""
                                          : awaitedConfirmation !== "" ? "Waiting for your answer in Confirmations."
                                          : "Adding " + addingName + "\u2026"
@@ -117,7 +116,7 @@ Column {
             owner: root,
             pending: p => {
                 if (p && typeof p.confirmation_id === "string") {
-                    root.awaitConfirmation(p.confirmation_id)
+                    root.confirmation.start(p.confirmation_id)
                     root.confirmationAsked(p.confirmation_id)
                 }
             },
@@ -134,46 +133,8 @@ Column {
         })
     }
 
-    // Follows the `confirmations` topic until confirmation `id` is answered, expires or is cancelled.
-    function awaitConfirmation(id) {
-        awaitedConfirmation = id
-        if (!_confirmations)
-            _confirmations = CoreCall.subscribe(core, "confirmations", root, (kind, seq, data) => {
-                if (kind === "snapshot" || kind === "resync_required") {
-                    root.readWait()
-                    return
-                }
-                const c = kind === "event" && data ? data.confirmation : null
-                if (c && c.id === root.awaitedConfirmation && data.kind !== "pending")
-                    root.endWait()
-            })
-    }
-
-    // Whether the confirmation waited for is still pending, read again.
-    function readWait() {
-        const id = awaitedConfirmation
-        if (id === "")
-            return
-        CoreCall.appCall(core, "app/confirmation.get", {confirmation_id: id}, {
-            owner: root,
-            ok: r => {
-                const state = r && r.confirmation ? r.confirmation.state : undefined
-                if (id === root.awaitedConfirmation && typeof state === "string" && state !== "pending")
-                    root.endWait()
-            }
-        })
-    }
-
-    function endWait() {
-        awaitedConfirmation = ""
-        if (_confirmations) {
-            _confirmations.unsubscribe()
-            _confirmations = null
-        }
-    }
-
     function addEnded() {
-        endWait()
+        confirmation.end()
         _call = null
         addingName = ""
     }

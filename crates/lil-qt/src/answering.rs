@@ -54,8 +54,11 @@ pub const WATCH_GAP: Duration = Duration::from_secs(1);
 /// `diagnostics.clear_thumbs` removes every file of a cache of up to 4 GiB, after any trim that
 /// runs; `inbox.keep` hashes and copies a file in; `asset.restore_version` copies a version's
 /// files and seals them; `trash.restore` moves an asset back and hashes its sealed files;
-/// `diagnostics.check_run` runs a diagnostics check (git reads now, backup checks later);
+/// `diagnostics.check_run` runs a diagnostics check (git reads, or a backup check, which opens the drive);
 /// `diagnostics.bundle` redacts up to 32 MiB of logs, and `diagnostics.bundle_save` writes them.
+/// `backup.list` and `backup.restore` read the drive's backups, and `backup.destination_add` makes
+/// them, as fast as the drive goes; `backup.destination_remove` waits for such work on another
+/// drive to end. The other backup and integrity tools answer at once: their work is a job's.
 /// While only these wait, the probe tells (module docs, PDF-R22).
 pub const LONG_CALLS: &[&str] = &[
     "diagnostics.clear_thumbs",
@@ -65,6 +68,10 @@ pub const LONG_CALLS: &[&str] = &[
     "diagnostics.check_run",
     "diagnostics.bundle",
     "diagnostics.bundle_save",
+    "backup.list",
+    "backup.restore",
+    "backup.destination_add",
+    "backup.destination_remove",
 ];
 
 /// The `diagnostics.fix` fixes that are long calls too: `run_check_again` runs the finding's
@@ -657,6 +664,24 @@ mod tests {
             a.tick(at(t0, 15_000)),
             Some(Change::Stopped(By::OldestCall))
         );
+    }
+
+    /// PDF-R22: of the backup and integrity tools the apps call, those that wait for a drive in
+    /// the call are long; those that start a job or read what is stored keep the age.
+    #[test] // spec: APP-034, PDF-R22, OPS-084
+    fn the_backup_calls_that_wait_for_a_drive_are_long() {
+        for tool in ["list", "restore", "destination_add", "destination_remove"] {
+            assert!(is_long(&format!("backup.{tool}"), None), "{tool}");
+        }
+        for tool in [
+            "backup.run",
+            "backup.status",
+            "backup.destinations",
+            "integrity.run",
+            "integrity.status",
+        ] {
+            assert!(!is_long(tool, None), "{tool}");
+        }
     }
 
     /// PDF-R22: a probe that the core doesn't answer is a call like any other: 15 s on, the

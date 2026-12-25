@@ -37,7 +37,7 @@ Column {
     signal back()
 
     // How long a call is waited on before it is said to be slow (SlowWait).
-    property int slowAfter: 15000
+    property int slowAfter: CoreCall.SLOW_WAIT_MS
     // The words once the restore's call is no longer waited on.
     readonly property string stoppedWords: "LILITH stopped waiting. If the restore starts after all, it shows in Jobs like any other restore."
 
