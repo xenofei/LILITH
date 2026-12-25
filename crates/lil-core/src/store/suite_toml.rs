@@ -262,6 +262,16 @@ pub async fn set_workspace_file_id(
     only_if_absent: bool,
     fp: &FailPoints,
 ) -> Result<bool, StoreError> {
+    crate::write_gate::writing(set_workspace_file_id_held(ws, id, only_if_absent, fp)).await
+}
+
+/// [`set_workspace_file_id`], under the write gate's permit (ARCH-084).
+async fn set_workspace_file_id_held(
+    ws: &Path,
+    id: &str,
+    only_if_absent: bool,
+    fp: &FailPoints,
+) -> Result<bool, StoreError> {
     use lil_platform::names::WORKSPACE_FILE;
     use lil_schema::workspace_yaml::{WorkspaceIdKey, workspace_id_key};
     use lil_schema::yaml_edit::{self, YamlEdit};
@@ -381,6 +391,56 @@ pub async fn set_desktop(
     Ok(written)
 }
 
+/// Sets each of `fields` (a key and its string value) in the destination table
+/// `[backup.destinations.<id>]` (Appendix L "Destination record";
+/// `lil_schema::suite_edit::set_backup_destination`), adding the table when it isn't there and
+/// keeping comments and every other key. Returns whether the file was written.
+///
+/// # Errors
+/// As [`register_workspace`], `store.path_invalid` aside.
+pub async fn set_backup_destination(
+    env: &Env,
+    id: &str,
+    fields: &[(&str, &str)],
+    fp: &FailPoints,
+) -> Result<bool, StoreError> {
+    let written = edit(env, fp, &|text| {
+        suite_edit::set_backup_destination(text, id, fields)
+    })
+    .await?;
+    if written {
+        tracing::info!(destination = id, "suite.toml: a backup destination written");
+    }
+    Ok(written)
+}
+
+/// Removes the destination table `[backup.destinations.<id>]` (Appendix L
+/// `backup.destination_remove`), keeping everything else. An id that isn't there, or no
+/// `suite.toml`, writes nothing. Returns whether the file was written.
+///
+/// # Errors
+/// As [`register_workspace`], `store.path_invalid` aside.
+pub async fn remove_backup_destination(
+    env: &Env,
+    id: &str,
+    fp: &FailPoints,
+) -> Result<bool, StoreError> {
+    // Only a change is written: no file is no destination to remove, and none is made.
+    match env.read_suite_toml() {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(error(&env.suite_toml_to_read(), &e)),
+    }
+    let written = edit(env, fp, &|text| {
+        suite_edit::remove_backup_destination(text, id)
+    })
+    .await?;
+    if written {
+        tracing::info!(destination = id, "suite.toml: a backup destination removed");
+    }
+    Ok(written)
+}
+
 /// One `suite.toml` edit at a time in this process: every open records its workspace id, and
 /// two opens at once would otherwise each see the other's write as an outside change. Another
 /// process's write is met by the hash check (module docs, step 4).
@@ -389,6 +449,15 @@ static EDITS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// The targeted edit `change` of `suite.toml` (module docs, steps 1–6). Returns whether the
 /// file was written.
 async fn edit(
+    env: &Env,
+    fp: &FailPoints,
+    change: &(dyn Fn(&str) -> Result<String, String> + Sync),
+) -> Result<bool, StoreError> {
+    crate::write_gate::writing(edit_held(env, fp, change)).await
+}
+
+/// [`edit`], under the write gate's permit (ARCH-084).
+async fn edit_held(
     env: &Env,
     fp: &FailPoints,
     change: &(dyn Fn(&str) -> Result<String, String> + Sync),

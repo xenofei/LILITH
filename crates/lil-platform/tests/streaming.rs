@@ -10,7 +10,9 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use lil_platform::process::run_hidden_streaming;
+use lil_platform::process::{
+    ProcessInspector, SystemInspector, run_hidden_streaming, run_hidden_streaming_observed,
+};
 
 /// Chooses what `streaming_child` does: `lines`, `tree` or `sleep`.
 const CHILD_VAR: &str = "LIL_STREAMING_CHILD";
@@ -178,6 +180,48 @@ fn a_line_past_the_cap_is_cut() {
     );
     assert!(lines.iter().all(|&n| n <= LINE_CAP || n == usize::MAX));
     assert!(lines.contains(&usize::MAX));
+}
+
+/// `run_hidden_streaming_observed` names the child before it runs: its process id and the
+/// creation time the inspector reads for that id while it runs (the backup module's record of
+/// each restic it starts, Appendix L).
+#[test] // spec: OPS-050
+fn the_observed_run_names_the_child_and_its_creation_time() {
+    let exe = std::env::current_exe().unwrap();
+    let args: Vec<&OsStr> = ["streaming_child", "--exact", "--nocapture"]
+        .iter()
+        .map(OsStr::new)
+        .collect();
+    let env = vec![(CHILD_VAR.into(), "tree".into())];
+    let named = std::cell::RefCell::new(Vec::new());
+    let mut seen = None;
+    let out = run_hidden_streaming_observed(
+        &exe,
+        &args,
+        exe.parent().unwrap(),
+        &env,
+        &[],
+        b"",
+        Duration::from_secs(60),
+        &mut |pid, created| named.borrow_mut().push((pid, created)),
+        &mut |line| {
+            if line.contains("@@grandchild:") {
+                // The child runs now: read its facts as the core's guard would.
+                let (pid, _) = named.borrow()[0];
+                let info = SystemInspector.inspect(pid).unwrap();
+                seen = Some((pid, SystemInspector.started(pid).unwrap(), info.parent_pid));
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .unwrap();
+    assert!(out.stopped, "{out:?}");
+    let named = named.into_inner();
+    assert_eq!(named.len(), 1, "{named:?}");
+    let (pid, created, parent) = seen.expect("the child ran");
+    assert_eq!((pid, created), named[0]);
+    assert_eq!(parent, Some(std::process::id()));
 }
 
 /// Waits up to 2 s for process `pid` to be gone.

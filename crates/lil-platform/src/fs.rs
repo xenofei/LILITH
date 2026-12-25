@@ -25,7 +25,8 @@ use windows::Win32::Foundation::{
     ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT, ERROR_INVALID_FUNCTION, ERROR_LOCK_VIOLATION, HANDLE,
 };
 use windows::Win32::Storage::CloudFilters::{
-    CF_SYNC_ROOT_BASIC_INFO, CF_SYNC_ROOT_INFO_BASIC, CfGetSyncRootInfoByPath,
+    CF_SYNC_ROOT_BASIC_INFO, CF_SYNC_ROOT_INFO_BASIC, CF_SYNC_ROOT_INFO_PROVIDER,
+    CF_SYNC_ROOT_PROVIDER_INFO, CfGetSyncRootInfoByPath,
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, COPY_FILE_FAIL_IF_EXISTS, COPYFILE2_EXTENDED_PARAMETERS, CopyFile2,
@@ -884,6 +885,265 @@ pub fn sync_root_from(cf: Result<(), i32>, fs_name: &str, remote: bool) -> io::R
             windows::core::HRESULT(hr),
         ))),
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Synced folders (OPS-061 to OPS-063).
+// ---------------------------------------------------------------------------------------------
+
+/// The program that syncs a folder (OPS-062; Appendix L "Drives that could be a destination").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncProvider {
+    /// A OneDrive account folder.
+    OneDrive,
+    /// A Dropbox folder (its `info.json`).
+    Dropbox,
+    /// Google Drive's drive or one of its folders (best effort).
+    GoogleDrive,
+    /// A Cloud Files sync root, with the name its provider registered.
+    CloudFiles(String),
+    /// Online-only attributes with no program named, or a sync root whose facts can't be read.
+    Other,
+}
+
+impl SyncProvider {
+    /// The name the Backups panel shows: `OneDrive`, `Dropbox`, `Google Drive`, the sync root's
+    /// provider name, else `another program`.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::OneDrive => "OneDrive",
+            Self::Dropbox => "Dropbox",
+            Self::GoogleDrive => "Google Drive",
+            Self::CloudFiles(name) if !name.trim().is_empty() => name,
+            Self::CloudFiles(_) | Self::Other => "another program",
+        }
+    }
+}
+
+/// The folders the sync programs' own settings name (OPS-062), read by [`SyncSources::read`];
+/// tests build them from fixture folders.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncSources {
+    /// `HKCU\Software\Microsoft\OneDrive\Accounts\*\UserFolder`.
+    pub onedrive: Vec<PathBuf>,
+    /// The folders of Dropbox's `info.json` ([`dropbox_folders`]).
+    pub dropbox: Vec<PathBuf>,
+    /// Google Drive's drive and mount folders ([`google_drive_folders`]).
+    pub google_drive: Vec<PathBuf>,
+}
+
+/// OneDrive's accounts, under `HKEY_CURRENT_USER`.
+const ONEDRIVE_ACCOUNTS: &str = r"Software\Microsoft\OneDrive\Accounts";
+/// Google Drive for desktop's per-user settings, under `HKEY_CURRENT_USER`.
+const GOOGLE_DRIVE_SETTINGS: &str = r"Software\Google\DriveFS";
+/// The volume label Google Drive gives its drive.
+const GOOGLE_DRIVE_LABEL: &str = "Google Drive";
+
+impl SyncSources {
+    /// This user's sync programs' settings, read-only: OneDrive's account folders in the
+    /// registry, Dropbox's `info.json` in `%LOCALAPPDATA%\Dropbox` and `%APPDATA%\Dropbox`, and
+    /// Google Drive's `DefaultMountPoint` and `PerAccountPreferences`. What is missing or
+    /// unreadable names no folder.
+    pub fn read() -> Self {
+        let onedrive = crate::classes::subkey_names(ONEDRIVE_ACCOUNTS)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|account| {
+                crate::classes::get_string(
+                    &format!(r"{ONEDRIVE_ACCOUNTS}\{account}"),
+                    Some("UserFolder"),
+                )
+            })
+            .filter(|folder| !folder.trim().is_empty())
+            .map(PathBuf::from)
+            .collect();
+        let dropbox = [
+            crate::known_folders::local_app_data(),
+            crate::known_folders::roaming_app_data(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|base| std::fs::read_to_string(base.join("Dropbox").join("info.json")).ok())
+        .flat_map(|text| dropbox_folders(&text))
+        .collect();
+        let google_drive = google_drive_folders(
+            crate::classes::get_string(GOOGLE_DRIVE_SETTINGS, Some("DefaultMountPoint")).as_deref(),
+            crate::classes::get_string(GOOGLE_DRIVE_SETTINGS, Some("PerAccountPreferences"))
+                .as_deref(),
+        );
+        Self {
+            onedrive,
+            dropbox,
+            google_drive,
+        }
+    }
+}
+
+/// The folders Dropbox's `info.json` names: the `path` of each account kind (`personal`,
+/// `business`). Text that isn't such a file names none.
+pub fn dropbox_folders(info_json: &str) -> Vec<PathBuf> {
+    let Ok(serde_json::Value::Object(kinds)) = serde_json::from_str(info_json) else {
+        return Vec::new();
+    };
+    kinds
+        .values()
+        .filter_map(|kind| kind.get("path")?.as_str())
+        .filter(|p| !p.trim().is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// The folders Google Drive for desktop's settings name (best effort, OPS-062): its
+/// `DefaultMountPoint` and each account's `mount_point_path` in `PerAccountPreferences`
+/// (`{"per_account_preferences": [{"value": {"mount_point_path": …}}]}`). A bare letter is that
+/// drive's root.
+pub fn google_drive_folders(
+    default_mount: Option<&str>,
+    per_account: Option<&str>,
+) -> Vec<PathBuf> {
+    let as_folder = |text: &str| -> Option<PathBuf> {
+        let text = text.trim();
+        let letter = text.trim_end_matches([':', '\\']);
+        if letter.len() == 1 && letter.chars().all(|c| c.is_ascii_alphabetic()) {
+            Some(PathBuf::from(format!("{}:\\", letter.to_ascii_uppercase())))
+        } else {
+            (!text.is_empty()).then(|| PathBuf::from(text))
+        }
+    };
+    let mut out: Vec<PathBuf> = default_mount.and_then(as_folder).into_iter().collect();
+    if let Some(Ok(prefs)) = per_account.map(serde_json::from_str::<serde_json::Value>)
+        && let Some(accounts) = prefs
+            .get("per_account_preferences")
+            .and_then(|a| a.as_array())
+    {
+        out.extend(
+            accounts
+                .iter()
+                .filter_map(|a| a.get("value")?.get("mount_point_path")?.as_str())
+                .filter_map(as_folder),
+        );
+    }
+    out
+}
+
+/// `FILE_ATTRIBUTE_PINNED` and `FILE_ATTRIBUTE_UNPINNED` (winnt.h): the states a cloud-files
+/// provider sets on what it syncs.
+const PIN_ATTRIBUTES: u32 = 0x0008_0000 | 0x0010_0000;
+
+/// [`synced_by_in`] with this user's sync programs' settings ([`SyncSources::read`]), read
+/// again on every call: to check several paths, read them once and call [`synced_by_in`].
+pub fn synced_by(path: &Path) -> Option<SyncProvider> {
+    synced_by_in(path, &SyncSources::read())
+}
+
+/// The program that syncs `path` (OPS-062), or `None` when nothing does. `path` may not exist
+/// yet: its nearest existing folder is checked, with links, short names and `subst` drives
+/// resolved to the real path. In this order:
+/// - a Cloud Files sync root covers it (`CfGetSyncRootInfoByPath`, through [`volume_info`]): the
+///   provider's name; a sync root whose facts can't be read is [`SyncProvider::Other`], since a
+///   repository never goes where that can't be ruled out (OPS-061);
+/// - it is inside a folder of `sources` (OneDrive, then Dropbox, then Google Drive), at any
+///   depth;
+/// - it is on a volume labelled as Google Drive's drive (best effort; known limit: a drive the
+///   owner happens to label "Google Drive" is refused too);
+/// - the folder or one above it carries an online-only or pin attribute
+///   (`RECALL_ON_DATA_ACCESS`, `RECALL_ON_OPEN`, `OFFLINE`, `PINNED`, `UNPINNED`):
+///   [`SyncProvider::Other`].
+pub fn synced_by_in(path: &Path, sources: &SyncSources) -> Option<SyncProvider> {
+    let existing = path
+        .ancestors()
+        .find(|p| !p.as_os_str().is_empty() && attributes(p).is_ok())?;
+    let real = std::fs::canonicalize(existing)
+        .map_or_else(|_| existing.to_path_buf(), |c| strip_verbatim(&c));
+
+    match volume_info(&real) {
+        Ok(info) if info.cloud_sync_root => {
+            return Some(SyncProvider::CloudFiles(sync_root_provider(&real)));
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "the sync root facts can't be read; the folder counts as synced");
+            return Some(SyncProvider::Other);
+        }
+    }
+
+    let key = crate::paths::folder_key(&real);
+    for (folders, provider) in [
+        (&sources.onedrive, SyncProvider::OneDrive),
+        (&sources.dropbox, SyncProvider::Dropbox),
+        (&sources.google_drive, SyncProvider::GoogleDrive),
+    ] {
+        if folders
+            .iter()
+            .any(|f| key_within(&key, &crate::paths::folder_key(f)))
+        {
+            return Some(provider);
+        }
+    }
+
+    if volume_root(&real)
+        .is_ok_and(|root| volume_label(&root).as_deref() == Some(GOOGLE_DRIVE_LABEL))
+    {
+        return Some(SyncProvider::GoogleDrive);
+    }
+
+    let online_only = PLACEHOLDER_ATTRIBUTES | PIN_ATTRIBUTES;
+    real.ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .any(|p| attributes(p).is_ok_and(|a| a & online_only != 0))
+        .then_some(SyncProvider::Other)
+}
+
+/// Whether the folder key `key` is `root`'s or below it ([`crate::paths::folder_key`] spellings).
+fn key_within(key: &str, root: &str) -> bool {
+    if root.ends_with('\\') {
+        key.starts_with(root)
+    } else {
+        key == root
+            || key
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('\\'))
+    }
+}
+
+/// The provider name of the Cloud Files sync root over `path` (`CF_SYNC_ROOT_INFO_PROVIDER`);
+/// `""` when it can't be read.
+fn sync_root_provider(path: &Path) -> String {
+    let Ok(target) = wide(path) else {
+        return String::new();
+    };
+    let mut info = CF_SYNC_ROOT_PROVIDER_INFO::default();
+    // SAFETY: `target` is NUL-terminated; `info` is a writable buffer of the size passed for
+    // the PROVIDER class; the returned length is not requested.
+    let got = unsafe {
+        CfGetSyncRootInfoByPath(
+            PCWSTR(target.as_ptr()),
+            CF_SYNC_ROOT_INFO_PROVIDER,
+            (&raw mut info).cast(),
+            size_of::<CF_SYNC_ROOT_PROVIDER_INFO>() as u32,
+            None,
+        )
+    };
+    if got.is_err() {
+        return String::new();
+    }
+    let name = &info.ProviderName;
+    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    String::from_utf16_lossy(&name[..len])
+}
+
+/// The volume label of the volume root `root`, `None` when it can't be read.
+fn volume_label(root: &Path) -> Option<String> {
+    let file = open_attributes(root).ok()?;
+    let mut label = vec![0u16; 261];
+    // SAFETY: the root handle is open; `label` is a writable slice of the length passed; the
+    // other outputs are not requested.
+    unsafe {
+        GetVolumeInformationByHandleW(handle(&file), Some(&mut label), None, None, None, None)
+    }
+    .ok()?;
+    let len = label.iter().position(|&c| c == 0).unwrap_or(label.len());
+    Some(String::from_utf16_lossy(&label[..len]))
 }
 
 // ---------------------------------------------------------------------------------------------

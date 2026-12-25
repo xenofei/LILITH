@@ -33,6 +33,8 @@ toml.workspace = true
 # The diagnostics bundle's redacted `suite.toml`, comments kept (ARCH-121).
 toml_edit.workspace = true
 tracing.workspace = true
+# The backup password and keys are zeroed when dropped (OPS-050).
+zeroize.workspace = true
 # The diagnostics bundle (P4a-R19).
 zip.workspace = true
 # The model-header readers of the inventory's families (CORE-164).

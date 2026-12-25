@@ -39,6 +39,16 @@ impl IdSource for RandomIds {
     }
 }
 
+/// Fills `buf` from the operating system's random number generator: secrets other crates make
+/// (the backup password, Appendix L) take their bytes from here, since only `lil-platform`
+/// depends on `getrandom` (ARCH-111).
+///
+/// # Errors
+/// When the generator fails; nothing should then be made from `buf`.
+pub fn random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
+    getrandom::fill(buf).map_err(|e| std::io::Error::other(e.to_string()))
+}
+
 /// Sets the version (4) and variant (`10xx`) bits of `bytes` and formats them as
 /// `8-4-4-4-12` lowercase hex.
 fn format_uuid_v4(mut bytes: [u8; 16]) -> String {

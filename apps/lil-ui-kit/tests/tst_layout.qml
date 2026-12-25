@@ -11,6 +11,7 @@ import QtTest
 import Lilith.Shim
 import Lilith.UiKit
 import "../qml/shell/Panels.js" as Panels
+import "CoreShapes.js" as Shapes
 
 TestCase {
     id: tc
@@ -403,6 +404,541 @@ TestCase {
         tryVerify(() => panel.Window.window === shell, 5000, "Settings docks back")
         verify(dock.content === panel, "still the same panel item")
         compare(panel.objectName, "kept")
+    }
+
+    // --- The recovery sheet holds the close ------------------------------------------------------
+
+    // A recovery sheet open in the shell's Backups panel, printed and saved by a fake: no test
+    // prints.
+    function openSheet(shell) {
+        const panel = shell.docks.backups.content
+        panel.sheetOut = {print: (text, window) => true, writeTo: (url, text) => true}
+        panel.added({id: "dst_0000000a", label: "Blue drive"}, "LILITH backup recovery sheet\nPassword: TEST TEST TEST")
+        tryVerify(() => shell.docks.backups.isOpen && panel.view === "sheet" && panel.sheetLoader.item, 5000,
+                  "the sheet is open")
+        tryVerify(() => panel.shown, 5000, shell.docks.backups.onScreenTerms())
+        return panel
+    }
+
+    // The main window's close asked for as its title bar's button does: the window is active (the
+    // floating window the sheet is in had the keys).
+    function askedToClose(shell) {
+        shell.requestActivate()
+        tryVerify(() => shell.activeFocusItem !== null, 2000, "the main window has the keys")
+        shell.close()
+        verify(shell.visible, "the close is held")
+        tryVerify(() => shell.quitAsk.opened, 2000, "the ask shows")
+        tryVerify(() => shell.quitAsk.backButton.activeFocus, 2000, "Back has the keyboard")
+    }
+
+    function sheetInFront(shell, panel) {
+        verify(shell.visible, "the window stays open")
+        verify(!shell.quitAsk.visible, "the ask is gone")
+        verify(shell.docks.backups.isOpen)
+        compare(panel.view, "sheet")
+        tryVerify(() => panel.sheetLoader.item && panel.sheetLoader.item.printButton.activeFocus, 2000,
+                  "the sheet has the keyboard")
+        verify(panel.sheetPending, "still unstored")
+    }
+
+    function test_an_unstored_recovery_sheet_holds_the_close() { // spec: OPS-050, APP-156
+        const shell = makeShell()
+        showShell(shell)
+        const panel = openSheet(shell)
+        verify(panel.sheetPending)
+        askedToClose(shell)
+        const ask = shell.quitAsk
+        verify(shell.docks.backups.isOpen && shell.docks.home.isOpen, "the docks stay as they are")
+        compare(ask.title, "Your recovery sheet isn't stored yet.")
+        compare(ask.message, "LILITH shows the backup password only once. If you quit now, you can't see it again, "
+                             + "and these backups can't be restored on another PC.")
+        compare(ask.backButton.text, "Back to the recovery sheet")
+        compare(ask.quitButton.text, "Quit anyway")
+        compare(walk.report(ask.contentItem), [], "the ask passes the walk")
+        compare([ask.backButton.Accessible.name, ask.quitButton.Accessible.name],
+                ["Back to the recovery sheet", "Quit anyway"])
+        keyClick(Qt.Key_Tab)
+        verify(ask.quitButton.activeFocus, "Tab reaches Quit anyway")
+        keyClick(Qt.Key_Tab, Qt.ShiftModifier)
+        verify(ask.backButton.activeFocus, "and back")
+        // Escape is Back.
+        keyClick(Qt.Key_Escape)
+        sheetInFront(shell, panel)
+        // So is the button, with the panel closed meanwhile.
+        shell.docks.backups.close()
+        tryVerify(() => !shell.docks.backups.isOpen, 2000)
+        askedToClose(shell)
+        ask.backButton.click()
+        tryVerify(() => shell.docks.backups.isOpen, 2000, "Back opens the panel again")
+        sheetInFront(shell, panel)
+        // Quit anyway closes.
+        askedToClose(shell)
+        ask.quitButton.click()
+        tryVerify(() => !shell.visible, 2000, "Quit anyway lets the close through")
+        verify(!ask.visible)
+        dropShell(shell)
+    }
+
+    // The end of the session (a logoff or a shutdown) as the commitDataRequest handler runs it, with
+    // the session manager's answer given (DockLayout.sessionEnding): no real end is faked.
+    function test_an_unstored_recovery_sheet_holds_the_end_of_the_session() { // spec: OPS-050, APP-002
+        const dir = TestFiles.newDir("session-end")
+        const shell = makeShell(dir)
+        showShell(shell)
+        const file = dir + "/layout.json"
+        shell.docks.diagnostics.setAsCurrentTab()
+        tryVerify(() => shown(shell, "diagnostics"), 5000, "Diagnostics is the tab in front")
+        // No sheet: saved, not held.
+        verify(!DockLayout.sessionEnding(true), "nothing holds it")
+        verify(TestFiles.read(file), "the layout is saved")
+        verify(!shell.quitAsk.visible)
+        const panel = openSheet(shell)   // the layout changes: Backups opens
+        // The session manager won't let the app ask: saved, not held.
+        verify(TestFiles.write(file, ""))
+        verify(!DockLayout.sessionEnding(false), "no interaction, no hold")
+        verify(TestFiles.read(file), "saved again")
+        wait(50)
+        verify(!shell.quitAsk.visible, "no ask")
+        // It may ask: saved, then held, and the same ask shows. (A save writes only a changed layout.)
+        shell.docks.usage.setAsCurrentTab()
+        tryVerify(() => shown(shell, "usage"), 5000, "Usage is the tab in front")
+        verify(TestFiles.write(file, ""))
+        shell.requestActivate()
+        verify(DockLayout.sessionEnding(true), "held")
+        verify(TestFiles.read(file), "saved once more, the hold notwithstanding")
+        tryVerify(() => shell.quitAsk.opened, 2000, "the ask shows")
+        tryVerify(() => shell.quitAsk.backButton.activeFocus, 2000, "Back has the keyboard")
+        verify(shell.visible && shell.docks.backups.isOpen, "nothing closed")
+        shell.quitAsk.backButton.click()
+        sheetInFront(shell, panel)
+        // Stored, it isn't held.
+        panel.sheetLoader.item.storedBox.click()
+        verify(!DockLayout.sessionEnding(true), "a stored sheet doesn't hold it")
+        wait(50)
+        verify(!shell.quitAsk.visible)
+        dropShell(shell)
+    }
+
+    function test_a_minimized_window_is_shown_again_for_the_ask() { // spec: OPS-050
+        const shell = makeShell()
+        showShell(shell)
+        const panel = openSheet(shell)
+        shell.showMinimized()
+        tryVerify(() => shell.visibility === Window.Minimized, 2000, "minimized")
+        shell.close()
+        tryVerify(() => shell.quitAsk.opened, 2000, "the ask shows")
+        tryVerify(() => shell.visibility !== Window.Minimized && shell.visibility !== Window.Hidden, 2000,
+                  "the window is shown again: " + shell.visibility)
+        compare(shell.visibility, Window.Windowed, "as it was")
+        verify(shell.visible)
+        shell.quitAsk.backButton.click()
+        tryVerify(() => !shell.quitAsk.visible, 2000)
+        panel.sheetLoader.item.storedBox.click()
+        dropShell(shell)
+    }
+
+    // The newest call `name` the shared fake has had.
+    function lastCall(name) {
+        let call = null
+        tryVerify(() => {
+            const all = fake.calls.filter(c => c.name === name)
+            call = all.length > 0 ? all[all.length - 1] : null
+            return call !== null
+        }, 5000, name + " is called")
+        return call
+    }
+
+    function test_an_add_still_out_holds_the_close() { // spec: OPS-050, OPS-051
+        const shell = makeShell()
+        showShell(shell)
+        shell.openPanelOn("backups", "", "", true)
+        const panel = shell.docks.backups.content
+        tryVerify(() => panel.shown, 5000, shell.docks.backups.onScreenTerms())
+        panel.sheetOut = {print: (text, window) => true, writeTo: (url, text) => true}
+        const before = fake.calls.length
+        panel.addButton.click()
+        compare(panel.view, "add")
+        const read = lastCall("backup.destinations")
+        verify(fake.calls.indexOf(read) >= before)
+        const guid = "{aaaaaaaa-0000-0000-0000-000000000001}"
+        verify(fake.respond(read.id, Shapes.backupDestinations([], [Shapes.backupCandidate(guid, "X:\\", "Spare",
+                                                                                          1073741824, null)])))
+        tryCompare(panel.addDrive.candidateRepeater, "count", 1)
+        panel.addDrive.candidateRepeater.itemAt(0).pickButton.click()
+        panel.addDrive.addButton.click()
+        const add = lastCall("backup.destination_add")
+        verify(fake.calls.indexOf(add) >= before)
+        // Out, with no sheet yet: the close is held all the same, and the ask says why.
+        verify(panel.sheetAwaited && panel.sheetPending)
+        verify(!panel.sheetLoader.item, "no sheet yet")
+        panel.showView("main")   // gone elsewhere in the panel meanwhile
+        askedToClose(shell)
+        const ask = shell.quitAsk
+        verify(ask.awaitedText.visible)
+        compare(ask.awaitedText.text, "A backup drive is still being added. If that makes the backup password, the "
+                                      + "recovery sheet shows when it's done.")
+        compare(walk.report(ask.contentItem), [])
+        ask.backButton.click()
+        tryVerify(() => !ask.visible, 2000)
+        verify(shell.visible, "the window stays open")
+        tryVerify(() => shell.docks.backups.isOpen && panel.view === "add", 2000, "the add's view is in front")
+        compare(panel.addDrive.candidateRepeater.count, 1, "as it stood, not read again")
+        // The add answers with the sheet: it shows, and still holds the close.
+        verify(fake.respond(add.id, Shapes.backupAdded(Shapes.backupRecord("dst_0000000000000001", "Spare", "5f1e", guid),
+                                                       {password: "unused here", text: "LILITH backup recovery sheet"})))
+        tryVerify(() => panel.view === "sheet" && panel.sheetLoader.item, 2000, "the sheet follows")
+        verify(!panel.sheetAwaited && panel.sheetPending)
+        verify(!ask.awaitedText.visible)
+        panel.sheetLoader.item.storedBox.click()
+        verify(!panel.sheetPending)
+        dropShell(shell)
+    }
+
+    // The newest call `name` made since the fake had `since` calls.
+    function newCall(name, since) {
+        let call = null
+        tryVerify(() => {
+            const all = fake.calls.slice(since).filter(c => c.name === name)
+            call = all.length > 0 ? all[all.length - 1] : null
+            return call !== null
+        }, 5000, name + " is called")
+        return call
+    }
+
+    // The shell's Backups panel in front, its status answered with `destinations`, the add view's
+    // `backup.destinations` with `records` (none by default), and the drive "Spare" picked: the add
+    // not sent yet.
+    function backupsReady(shell, destinations, since, records) {
+        shell.openPanelOn("backups", "", "", true)
+        const panel = shell.docks.backups.content
+        tryVerify(() => panel.shown, 5000, shell.docks.backups.onScreenTerms())
+        panel.sheetOut = {print: (text, window) => true, writeTo: (url, text) => true}
+        const status = newCall("backup.status", since)
+        verify(fake.respond(status.id, Shapes.backupStatus(destinations.length > 0 ? "ok" : "none", "Backups",
+                                                           destinations)))
+        tryVerify(() => panel.destinations.length === destinations.length, 2000, "the status is read")
+        panel.addButton.click()
+        const read = newCall("backup.destinations", since)
+        verify(fake.respond(read.id, Shapes.backupDestinations(records || [], [Shapes.backupCandidate(spareGuid, "X:\\",
+                                                                                   "Spare", 1073741824, null)])))
+        tryCompare(panel.addDrive.candidateRepeater, "count", 1)
+        panel.addDrive.candidateRepeater.itemAt(0).pickButton.click()
+        return panel
+    }
+
+    readonly property string spareGuid: "{aaaaaaaa-0000-0000-0000-000000000001}"
+    readonly property var blueRecord: Shapes.backupRecord("dst_0000000000000001", "Blue drive", "5f1d",
+                                                          "{aaaaaaaa-0000-0000-0000-000000000009}")
+
+    // Sends the add: its call, unanswered.
+    function sendAdd(panel, since) {
+        verify(panel.addDrive.addButton.enabled)
+        const before = fake.calls.length
+        panel.addDrive.addButton.click()
+        const add = newCall("backup.destination_add", Math.max(since, before))
+        verify(panel.sheetPending, "an add out holds")
+        return add
+    }
+
+    function test_the_ask_says_what_an_add_out_means() { // spec: OPS-050, OPS-051
+        // A destination listed, the add running: it goes on whatever happens to the app.
+        let since = fake.calls.length
+        let shell = makeShell()
+        showShell(shell)
+        let panel = backupsReady(shell, [Shapes.backupDestination("dst_0000000000000001", "Blue drive")], since,
+                                 [blueRecord])
+        let add = sendAdd(panel, since)
+        compare(panel.addDrive.addingLine.text, "Adding Spare\u2026")
+        verify(panel.addDrive.addingLine.visible)
+        compare(panel.addDrive.addingLine.textFormat, Text.PlainText)
+        askedToClose(shell)
+        let ask = shell.quitAsk
+        compare(ask.form, "adding")
+        compare(ask.title, "A backup drive is still being added.")
+        compare(ask.message, "If you quit now, LILITH still finishes adding it, and Backups shows it next time.")
+        compare(ask.backButton.text, "Back to Backups")
+        verify(!ask.awaitedText.visible)
+        compare(walk.report(ask.contentItem), [])
+        compare(ask.backButton.Accessible.name, "Back to Backups")
+        ask.backButton.click()
+        tryVerify(() => !ask.visible, 2000)
+        tryVerify(() => shell.docks.backups.isOpen && panel.view === "add", 2000, "the add's view")
+        verify(fake.respond(add.id, Shapes.backupAdded(Shapes.backupRecord("dst_0000000000000002", "Spare", "5f1e",
+                                                                           spareGuid), null)))
+        tryVerify(() => !panel.sheetPending, 2000, "an add with no sheet releases it")
+        dropShell(shell)
+
+        // No destination listed, the add waiting for its confirmation: quitting means it isn't added.
+        since = fake.calls.length
+        shell = makeShell()
+        showShell(shell)
+        panel = backupsReady(shell, [], since)
+        panel.addDrive.nameField.text = "Green <b>drive</b>"
+        add = sendAdd(panel, since)
+        compare(panel.addDrive.addingLine.text, "Adding Green <b>drive</b>\u2026", "the name typed, as plain text")
+        verify(fake.respond(add.id, Shapes.pendingConfirmation("cf_00000000000000d1", "rt_d1")))
+        tryCompare(panel, "awaitedConfirmation", "cf_00000000000000d1")
+        compare(panel.addDrive.addingLine.text, "Waiting for your answer in Confirmations.")
+        askedToClose(shell)
+        ask = shell.quitAsk
+        compare(ask.form, "confirmation")
+        compare(ask.title, "A backup drive is still being added.")
+        compare(ask.message, "It's waiting for your answer in Confirmations. If you quit now, it isn't added: add it "
+                             + "again later.")
+        compare(ask.backButton.text, "Back to Confirmations")
+        verify(!ask.awaitedText.visible)
+        compare(walk.report(ask.contentItem), [])
+        // Back goes to Confirmations.
+        shell.showPanel("home")
+        tryVerify(() => shown(shell, "home"), 5000)
+        ask.backButton.click()
+        tryVerify(() => !ask.visible, 2000)
+        tryVerify(() => shell.docks.confirmations.isOpen && shown(shell, "confirmations"), 5000,
+                  "Confirmations comes forward")
+        verify(shell.visible)
+        // Approved: it runs, and with no destination listed the ask has the sheet's words.
+        fake.emit("confirmations", "event", Shapes.confirmationEvent("answered",
+            Shapes.confirmation("cf_00000000000000d1", "backup.destination_add", "2026-12-20T00:00:00Z",
+                                {state: "approved"})))
+        tryCompare(panel, "awaitedConfirmation", "")
+        compare(panel.addDrive.addingLine.text, "Adding Green <b>drive</b>\u2026")
+        askedToClose(shell)
+        compare(ask.form, "first")
+        compare(ask.title, "Your recovery sheet isn't stored yet.")
+        compare(ask.backButton.text, "Back to the recovery sheet")
+        verify(ask.awaitedText.visible)
+        // The add answers with no sheet: the hold ends, and the ask closes by itself.
+        verify(fake.respond(add.id, Shapes.backupAdded(Shapes.backupRecord("dst_0000000000000003", "Green", "5f1f",
+                                                                           spareGuid), null)))
+        tryVerify(() => !panel.sheetPending, 2000)
+        tryVerify(() => !ask.visible, 2000, "the ask closes")
+        verify(shell.visible, "and nothing quits")
+        dropShell(shell)
+    }
+
+    // The status lists a destination but the add view's own list has none (the status is stale):
+    // the sheet's words, since this add may make the password.
+    function test_a_destination_listed_only_by_the_status_keeps_the_sheet_words() { // spec: OPS-050
+        const since = fake.calls.length
+        const shell = makeShell()
+        showShell(shell)
+        const panel = backupsReady(shell, [Shapes.backupDestination("dst_0000000000000001", "Blue drive")], since, [])
+        verify(panel.destinations.length === 1 && !panel.hasDestination)
+        const add = sendAdd(panel, since)
+        askedToClose(shell)
+        compare(shell.quitAsk.form, "first")
+        compare(shell.quitAsk.title, "Your recovery sheet isn't stored yet.")
+        verify(shell.quitAsk.awaitedText.visible)
+        verify(fake.respond(add.id, Shapes.refusal("backup.same_disk", "A backup can't live on the disk it protects")))
+        tryVerify(() => !shell.quitAsk.visible, 2000)
+        dropShell(shell)
+    }
+
+    // A logoff or shutdown (DockLayout.sessionEnding, the session-end handler's step) ends the core
+    // too: the add's words say it stops; a plain close keeps the close's words.
+    function test_a_session_end_says_the_add_stops() { // spec: OPS-050, APP-002
+        const since = fake.calls.length
+        const shell = makeShell()
+        showShell(shell)
+        const panel = backupsReady(shell, [Shapes.backupDestination("dst_0000000000000001", "Blue drive")], since,
+                                   [blueRecord])
+        verify(panel.hasDestination)
+        const add = sendAdd(panel, since)
+        const ask = shell.quitAsk
+        // Running, at a session end.
+        shell.requestActivate()
+        verify(DockLayout.sessionEnding(true), "held")
+        tryVerify(() => ask.opened, 2000)
+        verify(ask.sessionEnd)
+        compare(ask.form, "adding")
+        compare(ask.title, "A backup drive is still being added.")
+        compare(ask.message, "Signing out or shutting down now stops it before it's done: add the drive again later.")
+        compare(walk.report(ask.contentItem), [])
+        ask.backButton.click()
+        tryVerify(() => !ask.visible, 2000)
+        // The same at a plain close.
+        askedToClose(shell)
+        verify(!ask.sessionEnd)
+        compare(ask.message, "If you quit now, LILITH still finishes adding it, and Backups shows it next time.")
+        ask.backButton.click()
+        tryVerify(() => !ask.visible, 2000)
+        // Waiting for its confirmation, at a session end, then at a close.
+        verify(fake.respond(add.id, Shapes.pendingConfirmation("cf_00000000000000f1", "rt_f1")))
+        tryCompare(panel, "awaitedConfirmation", "cf_00000000000000f1")
+        shell.requestActivate()
+        verify(DockLayout.sessionEnding(true))
+        tryVerify(() => ask.opened, 2000)
+        compare(ask.form, "confirmation")
+        compare(ask.message, "It's waiting for your answer in Confirmations. If Windows signs out or shuts down now, "
+                             + "it isn't added: add it again later.")
+        ask.backButton.click()
+        tryVerify(() => !ask.visible, 2000)
+        askedToClose(shell)
+        compare(ask.message, "It's waiting for your answer in Confirmations. If you quit now, it isn't added: add it "
+                             + "again later.")
+        ask.backButton.click()
+        tryVerify(() => !ask.visible, 2000)
+        // The add ends; a sheet at a session end keeps the sheet's words.
+        fake.emit("confirmations", "event", Shapes.confirmationEvent("answered",
+            Shapes.confirmation("cf_00000000000000f1", "backup.destination_add", "2026-12-20T00:00:00Z",
+                                {state: "approved"})))
+        verify(fake.respond(add.id, Shapes.backupAdded(Shapes.backupRecord("dst_0000000000000002", "Spare", "5f1e",
+                                                                           spareGuid),
+                                                       {password: "unused here", text: "LILITH backup recovery sheet"})))
+        tryVerify(() => panel.view === "sheet" && panel.sheetLoader.item, 2000)
+        shell.requestActivate()
+        verify(DockLayout.sessionEnding(true))
+        tryVerify(() => ask.opened, 2000)
+        compare(ask.form, "sheet")
+        compare(ask.title, "Your recovery sheet isn't stored yet.")
+        compare(ask.message, "LILITH shows the backup password only once. If you quit now, you can't see it again, "
+                             + "and these backups can't be restored on another PC.")
+        panel.sheetLoader.item.storedBox.click()
+        tryVerify(() => !ask.visible, 2000, "stored: the ask closes by itself")
+        dropShell(shell)
+    }
+
+    // A newer hold while the ask is open gives it its words: a close then a session end, and a
+    // session end then a close.
+    function test_an_open_ask_takes_the_newest_holds_words() { // spec: OPS-050, APP-002
+        const since = fake.calls.length
+        const shell = makeShell()
+        showShell(shell)
+        const panel = backupsReady(shell, [Shapes.backupDestination("dst_0000000000000001", "Blue drive")], since,
+                                   [blueRecord])
+        const add = sendAdd(panel, since)
+        const ask = shell.quitAsk
+        const closing = "If you quit now, LILITH still finishes adding it, and Backups shows it next time."
+        const ending = "Signing out or shutting down now stops it before it's done: add the drive again later."
+        // A close, then a session end.
+        askedToClose(shell)
+        compare(ask.form, "adding")
+        compare(ask.message, closing)
+        verify(DockLayout.sessionEnding(true))
+        tryVerify(() => ask.sessionEnd, 2000, "the session end's words")
+        verify(ask.opened, "the same ask, still open")
+        compare(ask.message, ending)
+        // Then a close again: back to the close's words.
+        shell.close()
+        verify(shell.visible)
+        tryVerify(() => !ask.sessionEnd, 2000, "the close's words")
+        compare(ask.message, closing)
+        compare(ask.form, "adding", "the destinations checked again")
+        ask.backButton.click()
+        tryVerify(() => !ask.visible, 2000)
+        // A session end, then a close.
+        shell.requestActivate()
+        verify(DockLayout.sessionEnding(true))
+        tryVerify(() => ask.opened && ask.sessionEnd, 2000)
+        compare(ask.message, ending)
+        shell.close()
+        tryVerify(() => !ask.sessionEnd, 2000)
+        compare(ask.message, closing)
+        verify(fake.respond(add.id, Shapes.refusal("backup.same_disk", "A backup can't live on the disk it protects")))
+        tryVerify(() => !ask.visible, 2000)
+        dropShell(shell)
+    }
+
+    // Events may have been missed (a snapshot, or resync_required): the add reads its confirmation
+    // again, and waits only while it is still pending.
+    function test_a_confirmations_resync_reads_the_wait_again() { // spec: OPS-051, APP-033
+        const since = fake.calls.length
+        const shell = makeShell()
+        showShell(shell)
+        const panel = backupsReady(shell, [], since)
+        const add = sendAdd(panel, since)
+        const id = "cf_00000000000000f2"
+        verify(fake.respond(add.id, Shapes.pendingConfirmation(id, "rt_f2")))
+        tryCompare(panel, "awaitedConfirmation", id)
+        const row = state => Shapes.confirmation(id, "backup.destination_add", "2026-12-20T00:00:00Z", {state: state})
+        // Still pending: the wait goes on.
+        let before = fake.calls.length
+        fake.emit("confirmations", "snapshot", {})
+        let read = newCall("app/confirmation.get", before)
+        compare(read.args, {confirmation_id: id})
+        verify(fake.respond(read.id, Shapes.app({confirmation: row("pending")})))
+        wait(50)
+        compare(panel.awaitedConfirmation, id, "still pending: still waiting")
+        compare(panel.addDrive.addingLine.text, "Waiting for your answer in Confirmations.")
+        // Unknown to the core: still waiting (as the app's Core keeps waiting on one).
+        before = fake.calls.length
+        fake.emit("confirmations", "snapshot", {})
+        read = newCall("app/confirmation.get", before)
+        verify(fake.respond(read.id, Shapes.refusal("confirm.unknown", "No such confirmation.")))
+        wait(50)
+        compare(panel.awaitedConfirmation, id, "unknown: still waiting")
+        compare(panel.addDrive.addingLine.text, "Waiting for your answer in Confirmations.")
+        // No longer pending: the wait ends, and the line moves on.
+        before = fake.calls.length
+        fake.emit("confirmations", "resync_required", null)
+        read = newCall("app/confirmation.get", before)
+        verify(fake.respond(read.id, Shapes.app({confirmation: row("approved")})))
+        tryCompare(panel, "awaitedConfirmation", "")
+        compare(panel.addDrive.addingLine.text, "Adding Spare\u2026")
+        verify(panel.sheetPending, "the add itself is still out")
+        verify(fake.respond(add.id, Shapes.refusal("backup.same_disk", "A backup can't live on the disk it protects")))
+        tryVerify(() => !panel.sheetPending, 2000)
+        dropShell(shell)
+    }
+
+    function test_an_add_that_ends_releases_the_hold() { // spec: OPS-050, OPS-051
+        const since = fake.calls.length
+        const shell = makeShell()
+        showShell(shell)
+        const panel = backupsReady(shell, [], since)
+        const ask = shell.quitAsk
+        const endings = [
+            {what: "refused", end: add => verify(fake.respond(add.id, Shapes.refusal("backup.same_disk",
+                                                       "A backup can't live on the disk it protects")))},
+            {what: "denied", end: add => {
+                verify(fake.respond(add.id, Shapes.pendingConfirmation("cf_00000000000000e1", "rt_e1")))
+                tryCompare(panel, "awaitedConfirmation", "cf_00000000000000e1")
+                fake.emit("confirmations", "event", Shapes.confirmationEvent("answered",
+                    Shapes.confirmation("cf_00000000000000e1", "backup.destination_add", "2026-12-20T00:00:00Z",
+                                        {state: "denied"})))
+            }},
+            {what: "failed", end: add => {
+                verify(fake.respond(add.id, Shapes.pendingConfirmation("cf_00000000000000e2", "rt_e2")))
+                fake.emit("confirmations", "event", Shapes.confirmationEvent("answered",
+                    Shapes.confirmation("cf_00000000000000e2", "backup.destination_add", "2026-12-20T00:00:00Z",
+                                        {state: "approved"})))
+                tryCompare(panel, "awaitedConfirmation", "")
+                verify(panel.sheetPending, "approved, it runs")
+                verify(fake.respond(add.id, Shapes.refusal("backup.tool", "The backup tool failed.")))
+            }},
+        ]
+        for (const e of endings) {
+            const add = sendAdd(panel, since)
+            askedToClose(shell)
+            e.end(add)
+            tryVerify(() => !panel.sheetPending, 2000, e.what + ": the hold ends")
+            tryVerify(() => !ask.visible, 2000, e.what + ": the ask closes by itself")
+            verify(shell.visible, e.what + ": nothing quits")
+            verify(panel.addDrive.problemText.visible, e.what + ": the add says why")
+            compare(panel.addDrive.awaitedConfirmation, "")
+        }
+        shell.close()
+        verify(!shell.visible, "with nothing out, it closes")
+        dropShell(shell)
+    }
+
+    function test_a_stored_sheet_or_none_closes_without_asking() { // spec: OPS-050
+        let shell = makeShell()
+        showShell(shell)
+        const panel = openSheet(shell)
+        panel.sheetLoader.item.storedBox.click()
+        verify(!panel.sheetPending, "stored")
+        shell.close()
+        verify(!shell.visible, "it closes")
+        verify(!shell.quitAsk.visible, "with no ask")
+        dropShell(shell)
+        shell = makeShell()
+        showShell(shell)
+        verify(!shell.docks.backups.content.sheetPending)
+        shell.close()
+        verify(!shell.visible, "no sheet: it closes")
+        verify(!shell.quitAsk.visible)
+        dropShell(shell)
     }
 
     function test_window_title_names_the_project() { // spec: APP-164

@@ -137,8 +137,13 @@ fn doctor_fixes_git_config_and_gitignore_then_changes_nothing() {
     assert_eq!(second.code, 0, "{second:?}");
     let lines = printed(&second);
     assert!(!lines.is_empty(), "{second:?}");
-    // Every line is `ok:` but one: `git.plain_binaries` reports the fixture's PNGs, which
-    // `git_init` committed in plain git (ARCH-086).
+    // Every line is `ok:` but one, and the backup warnings of a PC with no backup drive yet:
+    // `git.plain_binaries` reports the fixture's PNGs, which `git_init` committed in plain
+    // git (ARCH-086).
+    let no_backups = [
+        "warning: backups: no backup drive yet; add one in the Backups panel",
+        "warning: last backup: none yet",
+    ];
     let plain_binaries = |l: &str| {
         l.strip_prefix("info: ")
             .and_then(|rest| rest.split_once(' '))
@@ -153,11 +158,12 @@ fn doctor_fixes_git_config_and_gitignore_then_changes_nothing() {
     let others: Vec<&str> = lines
         .iter()
         .copied()
-        .filter(|l| !l.starts_with("ok:"))
+        .filter(|l| !l.starts_with("ok:") && !no_backups.contains(l))
         .collect();
     assert!(
         others.len() == 1 && plain_binaries(others[0]),
-        "a second run prints only `ok:` lines and the plain-binaries `info:` line: {second:?}"
+        "a second run prints only `ok:` lines, the no-backup-drive warnings and the \
+         plain-binaries `info:` line: {second:?}"
     );
     for (path, before) in watched.iter().zip(&hashes) {
         assert_eq!(

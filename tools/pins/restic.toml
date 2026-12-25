@@ -1,0 +1,15 @@
+# The pinned backup tool (OPS-049, spec Appendix L). `lil dev fetch-tools` downloads `asset` from
+# https://github.com/restic/restic/releases/download/v<version>/<asset>, refuses it unless its
+# SHA-256 is `sha256`, extracts `restic_<version>_windows_amd64.exe` from it and refuses that
+# unless its SHA-256 is `exe_sha256`. restic is BSD-2-Clause.
+#
+# Read from the v0.20.0 release on 2026-12-19: the asset is 13944434 bytes, and `sha256` matches
+# both the release's SHA256SUMS file and GitHub's digest of the asset. `signing_key` is the
+# issuer fingerprint in the release's SHA256SUMS.asc, restic's release signing key. The
+# signature itself was not verified when this pin was made (the public key wasn't available);
+# the hashes were cross-checked against SHA256SUMS and GitHub's asset digest instead.
+version = "0.20.0"
+asset = "restic_0.20.0_windows_amd64.zip"
+sha256 = "bba9061c3dce081701ab353ec8cb73a78be73b71a538aad560f2d1067602b7fe"
+exe_sha256 = "2683eb2b061f11568b9132ac0242f183ba4b3a0ed7630f1186a57e889c82a0e2"
+signing_key = "CF8F18F2844575973F79D4E191A6868BD3F7A907"

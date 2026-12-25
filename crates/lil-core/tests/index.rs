@@ -459,6 +459,7 @@ fn ctx(open: &Arc<OpenWorkspace>, hub: &Arc<WorkspaceHub>) -> CallCtx {
         arguments: serde_json::Value::Null,
         retry_of: None,
         redispatch: None,
+        hold: Default::default(),
     }
 }
 

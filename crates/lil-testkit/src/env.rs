@@ -62,6 +62,18 @@ pub const PASSING_GIT_VERSIONS: &str = "2.47.1.windows.1|3.8.0";
 use crate::core::DrainCounts;
 use crate::gitops::LEAKY_GIT_VARS;
 
+/// A core's restic on a test channel (`lil_core::config::ENV_TEST_RESTIC_EXE`).
+const ENV_TEST_RESTIC_EXE: &str = "LIL_TEST_RESTIC_EXE";
+/// The SHA-256 a test core checks its restic against (`lil_core::config::ENV_TEST_RESTIC_PIN`).
+const ENV_TEST_RESTIC_PIN: &str = "LIL_TEST_RESTIC_PIN";
+
+/// The stand-in restic's SHA-256, lowercase hex, read once.
+fn stand_in_restic_sha256() -> String {
+    static SHA: OnceLock<String> = OnceLock::new();
+    SHA.get_or_init(|| crate::files::sha256_file(&ensure_built().test_restic))
+        .clone()
+}
+
 /// An isolated `Env`: channel `Test(<8 lowercase hex>)`, roots under a fresh temporary
 /// directory that is deleted on drop.
 pub struct TestEnv {
@@ -163,8 +175,11 @@ impl TestEnv {
     /// `LIL_TEST_ROOT=<root>` and `LIL_TEST_PARENT_PID=<this process>`, the test answers of
     /// `lil doctor` and the Git versions of `git_floor` ([`PASSING_GIT_VERSIONS`]), then
     /// [`TestEnv::git_env`], so every `lil` and core a test starts, and every `git` they run,
-    /// is isolated from the system and user git config (QA-038). The same type as
-    /// `SpawnRequest::extra_env`.
+    /// is isolated from the system and user git config (QA-038). Before the git isolation, a
+    /// core's restic is the stand-in (`LIL_TEST_RESTIC_EXE`), pinned to its own SHA-256
+    /// (`LIL_TEST_RESTIC_PIN`), so no test core runs a real restic (OPS-090) and `lil doctor`'s
+    /// tool check passes where no restic was fetched; a test that wants otherwise sets them
+    /// again after these. The same type as `SpawnRequest::extra_env`.
     pub fn child_env(&self) -> Vec<(OsString, OsString)> {
         let mut vars = vec![
             (
@@ -186,6 +201,14 @@ impl TestEnv {
             (
                 OsString::from(ENV_TEST_GIT_VERSIONS),
                 OsString::from(PASSING_GIT_VERSIONS),
+            ),
+            (
+                OsString::from(ENV_TEST_RESTIC_EXE),
+                ensure_built().test_restic.as_os_str().to_owned(),
+            ),
+            (
+                OsString::from(ENV_TEST_RESTIC_PIN),
+                OsString::from(stand_in_restic_sha256()),
             ),
         ];
         vars.extend(self.git_env());
@@ -238,9 +261,24 @@ impl TestEnv {
     /// # Panics
     /// If `lil` cannot be started.
     pub fn lil_spawn(&self, args: &[&str]) -> LilChild {
+        self.lil_spawn_with(args, &[])
+    }
+
+    /// [`TestEnv::lil_spawn`] with the variables in `extra` added after
+    /// [`TestEnv::child_env`] (each replaces one of the same name).
+    pub fn lil_spawn_with(&self, args: &[&str], extra: &[(&str, OsString)]) -> LilChild {
         self.launched.store(true, Ordering::Relaxed);
         let mut cmd = self.lil_command(self.root(), args);
-        LilChild::spawn(&mut cmd, format!("lil {}", args.join(" ")))
+        cmd.envs(extra.iter().map(|(k, v)| (*k, v)));
+        LilChild::spawn(&mut cmd, format!("lil {}", args.join(" ")), false)
+    }
+
+    /// [`TestEnv::lil_spawn`] with stdin open, for answers a test types while `lil` runs
+    /// ([`LilChild::answer`]).
+    pub fn lil_spawn_answering(&self, args: &[&str]) -> LilChild {
+        self.launched.store(true, Ordering::Relaxed);
+        let mut cmd = self.lil_command(self.root(), args);
+        LilChild::spawn(&mut cmd, format!("lil {}", args.join(" ")), true)
     }
 
     fn lil_command(&self, dir: &Path, args: &[&str]) -> Command {
@@ -488,6 +526,20 @@ impl TestEnv {
             .unwrap_or_else(|e| panic!("cannot set user_version of {}: {e}", path.display()));
         db.close()
             .unwrap_or_else(|(_, e)| panic!("cannot close {}: {e}", path.display()));
+    }
+
+    /// Takes SQLite's exclusive lock on the database `path` (made if missing) and holds it until
+    /// the returned value drops, as a writer mid-transaction does: another connection's read
+    /// then fails with "database is locked".
+    ///
+    /// # Panics
+    /// If the database can't be opened or locked.
+    pub fn lock_db(&self, path: &Path) -> DbLock {
+        let conn = rusqlite::Connection::open(path)
+            .unwrap_or_else(|e| panic!("cannot open {}: {e}", path.display()));
+        conn.execute_batch("BEGIN EXCLUSIVE")
+            .unwrap_or_else(|e| panic!("cannot lock {}: {e}", path.display()));
+        DbLock { _conn: conn }
     }
 
     /// Lays out the SQLite database `path` as a crash mid-write leaves it: `path` with a hot
@@ -1188,6 +1240,11 @@ fn text_of(bytes: &Mutex<Vec<u8>>) -> String {
     String::from_utf8_lossy(&bytes.lock().unwrap_or_else(PoisonError::into_inner)).into_owned()
 }
 
+/// A database lock held until dropped ([`TestEnv::lock_db`]).
+pub struct DbLock {
+    _conn: rusqlite::Connection,
+}
+
 /// A `lil` (or other child) started by [`TestEnv::lil_spawn`]. Its stdout arrives line by line
 /// through [`LilChild::stdout_lines`]; its stderr is drained on a thread, so the child never
 /// blocks on a full pipe, and every panic here carries what it printed there. Dropping it kills
@@ -1197,6 +1254,8 @@ pub struct LilChild {
     what: String,
     lines: StdoutLines,
     stderr: Captured,
+    /// Open only for [`TestEnv::lil_spawn_answering`].
+    stdin: Option<std::process::ChildStdin>,
 }
 
 /// [`LilChild`]'s stdout lines: `None` once stdout has closed.
@@ -1228,15 +1287,20 @@ impl Iterator for StdoutLines {
 }
 
 impl LilChild {
-    /// Starts `cmd` with stdin empty and stdout and stderr piped.
-    pub(crate) fn spawn(cmd: &mut Command, what: String) -> LilChild {
+    /// Starts `cmd` with stdin empty (or, `answering`, piped) and stdout and stderr piped.
+    pub(crate) fn spawn(cmd: &mut Command, what: String, answering: bool) -> LilChild {
         let mut child = cmd
-            .stdin(Stdio::null())
+            .stdin(if answering {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap_or_else(|e| panic!("cannot start `{what}`: {e}"));
         let stderr = Captured::read(child.stderr.take());
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -1258,7 +1322,23 @@ impl LilChild {
             what,
             lines,
             stderr,
+            stdin,
         }
+    }
+
+    /// Types `line` and a line end on the child's stdin.
+    ///
+    /// # Panics
+    /// If stdin isn't open ([`TestEnv::lil_spawn_answering`]) or can't be written.
+    pub fn answer(&mut self, line: &str) {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .expect("stdin is open: lil_spawn_answering");
+        stdin
+            .write_all(format!("{line}\n").as_bytes())
+            .and_then(|()| stdin.flush())
+            .unwrap_or_else(|e| panic!("cannot answer `{}`: {e}", self.what));
     }
 
     /// The child's stdout, line by line; it ends when stdout closes. Each `next` panics if no
@@ -1432,10 +1512,18 @@ mod tests {
             get("LIL_TEST_GIT_VERSIONS"),
             OsString::from(PASSING_GIT_VERSIONS)
         );
-        // The three channel variables and the two test overrides come first; the git isolation
-        // follows them.
-        assert_eq!(vars.len(), 5 + t.git_env().len(), "{vars:?}");
-        assert_eq!(&vars[5..], t.git_env().as_slice(), "{vars:?}");
+        assert_eq!(
+            get("LIL_TEST_RESTIC_EXE"),
+            ensure_built().test_restic.as_os_str()
+        );
+        assert_eq!(
+            get("LIL_TEST_RESTIC_PIN"),
+            OsString::from(crate::files::sha256_file(&ensure_built().test_restic))
+        );
+        // The three channel variables, the two test overrides and the stand-in restic come
+        // first; the git isolation follows them.
+        assert_eq!(vars.len(), 7 + t.git_env().len(), "{vars:?}");
+        assert_eq!(&vars[7..], t.git_env().as_slice(), "{vars:?}");
 
         // A child given these variables resolves the same isolated folders.
         let child = Env::from_vars("dev", &|name| {
@@ -1725,7 +1813,7 @@ mod tests {
             .env("GIT_CONFIG_PARAMETERS", "'core.autocrlf'='true'");
         t.apply_child_env(&mut cmd);
         cmd.env(PRINT_ENV_ENV, "1");
-        let mut child = LilChild::spawn(&mut cmd, "helper".to_string());
+        let mut child = LilChild::spawn(&mut cmd, "helper".to_string(), false);
         let lines: Vec<String> = child.stdout_lines().collect();
         assert_eq!(child.wait(Duration::from_secs(30)), Some(0));
         for want in [
@@ -1751,7 +1839,7 @@ mod tests {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args([crate::core::HELPER_SLEEP_TEST, "--exact", "--nocapture"])
             .env(crate::core::HELPER_SLEEP_ENV, "1");
-        let mut child = LilChild::spawn(&mut cmd, "helper".to_string());
+        let mut child = LilChild::spawn(&mut cmd, "helper".to_string(), false);
         let probe = lil_platform::process::open(child.pid()).expect("open the helper");
         assert_eq!(
             probe.exit_code().unwrap(),
@@ -1792,7 +1880,7 @@ mod tests {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args(["env::tests::helper_print_lines", "--exact", "--nocapture"])
             .env(PRINT_ENV, "1");
-        let mut child = LilChild::spawn(&mut cmd, "helper".to_string());
+        let mut child = LilChild::spawn(&mut cmd, "helper".to_string(), false);
         let lines: Vec<String> = child.stdout_lines().collect();
         assert!(
             lines.iter().any(|l| l == "out-line Ünïcödé space"),

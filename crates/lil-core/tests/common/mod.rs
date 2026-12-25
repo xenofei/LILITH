@@ -73,6 +73,7 @@ pub fn ctx(env: &TestEnv, caller: CallerKind, events: &Arc<EventBus>) -> CallCtx
         arguments: Value::Null,
         retry_of: None,
         redispatch: None,
+        hold: Default::default(),
     }
 }
 

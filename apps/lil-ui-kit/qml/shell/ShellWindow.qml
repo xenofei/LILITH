@@ -513,6 +513,47 @@ Window {
         notes: root.notes
     }
 
+    // The main window's close, held while the Backups panel's recovery sheet is open and "I have
+    // stored this" isn't checked, or while an add that may make one is out (the panel's
+    // sheetPending; OPS-050; Appendix L "The recovery sheet"): DockLayout asks
+    // holdsClose() before anything closes a dock or saves, and on closeHeld the ask below shows.
+    // "Back to the recovery sheet" (and Escape) brings the sheet to the front; "Quit anyway" closes
+    // the window for real. A logoff or a shutdown is held the same way when the session manager lets
+    // the app ask (DockLayout cancels the end of the session, then closeHeld); a crash, or an end
+    // the session manager doesn't let the app answer, isn't held.
+    property bool _quitAnyway: false
+    readonly property alias quitAsk: quitAsk
+    // How the window was last shown when not minimized: a held close restores it so.
+    property int _shownVisibility: Window.Windowed
+    onVisibilityChanged: {
+        if (visibility === Window.Windowed || visibility === Window.Maximized || visibility === Window.FullScreen)
+            _shownVisibility = visibility
+    }
+
+    function holdsClose() {
+        if (_quitAnyway)
+            return false
+        const dock = docks.backups
+        return !!dock && !!dock.content && dock.content.sheetPending === true
+    }
+
+    QuitAsk {
+        id: quitAsk
+        // Back to what holds the quit: the add's confirmation while it waits, else the panel.
+        onBack: {
+            if (quitAsk.form === "confirmation")
+                root.openPanelOn("confirmations", "showConfirmation", quitAsk.panel.awaitedConfirmation, true)
+            else
+                root.openPanelOn("backups", "showSheet", "", true)
+        }
+        onQuit: {
+            root._quitAnyway = true
+            root.close()
+            // Closed for real, or kept by something else: either way the next close asks again.
+            Qt.callLater(() => root._quitAnyway = false)
+        }
+    }
+
     Component {
         id: dockComponent
         DockedPanel {}
@@ -563,6 +604,23 @@ Window {
         }
         function onSaveRequested() {
             root.saveLayout()
+        }
+        function onCloseHeld(name, sessionEnd) {
+            // After the close event's delivery. The main window takes the keys for the ask (the
+            // sheet may be in a floating window, which had them).
+            // A minimized window is shown again first, as it was, or the ask would open unseen.
+            if (name === dockingArea.uniqueName)
+                Qt.callLater(() => {
+                    if (root.visibility === Window.Minimized)
+                        root.visibility = root._shownVisibility
+                    root.requestActivate()
+                    quitAsk.panel = root.docks.backups ? root.docks.backups.content : null
+                    // A newer hold while the ask is open gives it its words.
+                    if (quitAsk.opened)
+                        quitAsk.hold(sessionEnd)
+                    else
+                        quitAsk.ask(sessionEnd)
+                })
         }
     }
 

@@ -470,6 +470,14 @@ fn state_unavailable(e: &StateError, trace_id: &str) -> ErrorBody {
     )
 }
 
+/// Whether `caller` sees a job result's paths: `ui:*` and `cli` (Appendix L "Paths").
+fn is_owner(caller: &lil_protocol::CallerKind) -> bool {
+    matches!(
+        caller,
+        lil_protocol::CallerKind::Ui(_) | lil_protocol::CallerKind::Cli
+    )
+}
+
 fn job_unknown(id: &str, trace_id: &str) -> ErrorBody {
     ErrorBody::new(
         &codes::JOB_UNKNOWN,
@@ -721,11 +729,11 @@ impl Shared {
     /// [`LIST_PAGE_BYTES`] (always at least one when there is one): ARCH-025's line cap. Each is
     /// [`JobSummary::listed`], its unbounded fields cut, and is measured as `jobs.list` shows it
     /// (a stub of [`JOB_LISTED_IDS`] past `ROW_LISTED_BYTES`), so no one row passes the budget.
-    fn page(&self, rows: &[JobRow], limit: usize) -> Vec<JobSummary> {
+    fn page(&self, rows: &[JobRow], limit: usize, owner: bool) -> Vec<JobSummary> {
         let mut page = Vec::new();
         let mut bytes = 0;
         for row in rows.iter().take(limit) {
-            let summary = self.summary(row).listed();
+            let summary = self.summary_as(row, owner).listed();
             let size = serde_json::to_string(&lil_protocol::listed_row(&summary, JOB_LISTED_IDS))
                 .expect("a job summary serialises")
                 .len()
@@ -741,6 +749,12 @@ impl Shared {
 
     fn summary(&self, row: &JobRow) -> JobSummary {
         row.summary(self.live_of(&row.job_id).as_ref())
+    }
+
+    /// [`Shared::summary`] as `caller` reads it: with the result's paths for a `ui:*` or `cli`
+    /// caller only (Appendix L "Paths", [`record::OWNER_ONLY`]).
+    fn summary_as(&self, row: &JobRow, owner: bool) -> JobSummary {
+        row.summary_as(self.live_of(&row.job_id).as_ref(), owner)
     }
 
     /// A job's summary as its submission returns it: one a lane's reason holds already shows
@@ -2698,12 +2712,17 @@ impl Shared {
     /// `JobCtx::set_phase` (Appendix G "Phase"): a new phase is added to the job's subtasks;
     /// the one before it keeps only its name.
     pub(crate) fn set_phase(self: &Arc<Self>, id: &JobId, phase: &str) {
+        self.set_phase_where(id, phase, |_| true);
+    }
+
+    /// [`Shared::set_phase`] while `when` holds for the job, judged under the queue's lock.
+    fn set_phase_where(self: &Arc<Self>, id: &JobId, phase: &str, when: impl Fn(&Active) -> bool) {
         let scope = {
             let mut q = self.queue();
             let Some(a) = q.jobs.get_mut(id.as_str()) else {
                 return;
             };
-            if a.report.phase.as_deref() == Some(phase) {
+            if !when(a) || a.report.phase.as_deref() == Some(phase) {
                 return;
             }
             if let Some(before) = a.report.subtasks.last_mut() {
@@ -3153,10 +3172,15 @@ fn never_ran(substatus: Option<Substatus>) -> bool {
 /// The kind of a director task (CORE-118): never held by a restart (ARCH-022 until the
 /// director plan).
 const DIRECTOR_TASK_KIND: &str = "assistant_task";
+/// `backup.restore`'s job: what it restores lives in the core's memory only (no path is in its
+/// row, Appendix L "Paths"), so a restart never holds it: it is interrupted with
+/// `core.draining`, and `job.retry` says to start it again.
+const RESTORE_KIND: &str = "backup.restore";
 
 /// Whether a restart holds `row` (P4a-R41; Appendix G "Restart hold"): a queued job that never
 /// reached an engine (`waiting`, `waiting_for_vram` or `queue_paused`, and no engine id),
-/// other than a director task and a job the core submitted itself (Checkpoint A M2). A retry
+/// other than a director task, a restore ([`RESTORE_KIND`], Appendix L) and a job the core
+/// submitted itself (Checkpoint A M2). A retry
 /// still waiting for the prompt of the job it re-runs (`submitting` with `retry_of` and
 /// `withdrawn_id`, [`JobRow::waits_for_earlier_prompt`]) and no engine id of its own is one
 /// too (audit L2): its prompt id is persisted before it is posted (CORE-120), so it posted
@@ -3169,6 +3193,7 @@ fn holdable(row: &JobRow) -> bool {
             || (row.waits_for_earlier_prompt() && !row.external_side_effects))
         && row.external_id.is_none()
         && row.kind != DIRECTOR_TASK_KIND
+        && row.kind != RESTORE_KIND
         && !cores_own(row)
 }
 
@@ -3466,7 +3491,7 @@ impl Jobs {
     pub async fn get(&self, caller: &JobCaller, id: &JobId) -> Result<JobSummary, ErrorBody> {
         let s = &self.shared;
         let row = self.row_of(caller, id).await?;
-        Ok(s.summary(&row))
+        Ok(s.summary_as(&row, is_owner(&caller.caller)))
     }
 
     /// Job `id`'s row in `caller`'s scope, after its recovery.
@@ -3498,6 +3523,10 @@ impl Jobs {
         // one summary that does (review fix M-9; `get` serves the shown one).
         let mut summary = s.summary(&row);
         summary.result.clone_from(&row.result);
+        // Never a path, though (Appendix L "Paths").
+        if let Some(result) = summary.result.as_mut() {
+            record::without_owner_keys(&row.kind, &mut result.structured);
+        }
         Ok((summary, row.origin))
     }
 
@@ -3589,7 +3618,7 @@ impl Jobs {
                     break;
                 }
             }
-            let page = s.page(&rows, limit as usize);
+            let page = s.page(&rows, limit as usize, is_owner(&caller.caller));
             let next = (page.len() < rows.len()).then(|| places[page.len() - 1].cursor());
             return Ok((page, next));
         }
@@ -3597,7 +3626,7 @@ impl Jobs {
         let rows = record::list_brief(scope.db(), &f, since, limit + 1, before)
             .await
             .map_err(|e| state_unavailable(&e, trace_id))?;
-        let page = s.page(&rows, limit as usize);
+        let page = s.page(&rows, limit as usize, is_owner(&caller.caller));
         let next = (page.len() < rows.len()).then(|| rows[page.len() - 1].seq.to_string());
         Ok((page, next))
     }
@@ -3631,6 +3660,7 @@ impl Jobs {
             .await
             .map_err(|e| state_unavailable(&e, trace_id))?;
         let deadline = tokio::time::Instant::now() + timeout;
+        let owner = is_owner(&caller.caller);
         loop {
             // Subscribed before the read, so a change in between wakes the wait.
             let mut changed = s.changed.subscribe();
@@ -3641,11 +3671,11 @@ impl Jobs {
             if row.status.is_final() || row.substatus == Some(Substatus::InterruptedUnknown) {
                 // Its jobs log line is written once `job.wait` says it is done.
                 s.announced(id.as_str()).await;
-                return Ok((s.summary(&row), true));
+                return Ok((s.summary_as(&row, owner), true));
             }
             tokio::select! {
                 _ = changed.changed() => {}
-                () = tokio::time::sleep_until(deadline) => return Ok((s.summary(&row), false)),
+                () = tokio::time::sleep_until(deadline) => return Ok((s.summary_as(&row, owner), false)),
             }
         }
     }
@@ -3841,9 +3871,15 @@ impl Jobs {
             }
         }
         let origin = row.origin.ok_or_else(|| {
-            not_retryable(format!(
-                "Job {id} was not started by a tool call, so there is nothing to run again."
-            ))
+            not_retryable(if row.kind == RESTORE_KIND {
+                "That job is a restore, and LILITH keeps no copy of what it restores or where; \
+                 start the restore again."
+                    .to_string()
+            } else {
+                format!(
+                    "Job {id} was not started by a tool call, so there is nothing to run again."
+                )
+            })
         })?;
         Ok(RetryPlan {
             origin,
@@ -4240,6 +4276,14 @@ impl Jobs {
     /// what it needs then (keep-awake reads [`Jobs::any_running`]).
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.shared.changed.subscribe()
+    }
+
+    /// Sets the phase of job `id` as [`super::JobCtx::set_phase`] does, only while it is still
+    /// queued (not yet dispatched), so it can't overwrite the phase its run sets: a handler's
+    /// note on a job that hasn't started (the integrity pass's waiting run).
+    pub(crate) fn set_phase_if_queued(&self, id: &JobId, phase: &str) {
+        self.shared
+            .set_phase_where(id, phase, |a| !a.running && !a.completing);
     }
 
     /// Whether a job of `lane` is `running` now (ARCH-127): an attempt of it is under way and

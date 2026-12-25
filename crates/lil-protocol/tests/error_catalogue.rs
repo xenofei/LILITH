@@ -552,11 +552,11 @@ mod wording {
     /// Rule 3: the verbs a `todo` may start with, compared with its first word. A page that
     /// starts with another verb adds it here.
     pub const TODO_VERBS: &[&str] = &[
-        "Add", "Answer", "Change", "Choose", "Close", "Compare", "Copy", "Correct", "Do", "Enter",
-        "Follow", "Free", "Install", "Keep", "Leave", "Look", "Make", "Move", "Name", "Open",
-        "Point", "Put", "Raise", "Read", "Register", "Remove", "Reopen", "Repair", "Restart",
-        "Restore", "Retry", "Save", "Say", "Send", "Set", "Show", "Sign", "Start", "Take", "Try",
-        "Update", "Use", "Wait",
+        "Add", "Answer", "Change", "Choose", "Close", "Compare", "Connect", "Copy", "Correct",
+        "Do", "Enter", "Follow", "Free", "Install", "Keep", "Leave", "Look", "Make", "Move",
+        "Name", "Open", "Point", "Put", "Raise", "Read", "Register", "Remove", "Reopen", "Repair",
+        "Restart", "Restore", "Retry", "Save", "Say", "Send", "Set", "Show", "Sign", "Start",
+        "Take", "Try", "Update", "Use", "Wait",
     ];
     /// Rule 4: the glossary's Avoid list names what new text must not call a term, so an Avoid
     /// word in its own ordinary sense is fine. These are the ones the pages use that way: (word or
@@ -627,6 +627,11 @@ mod wording {
             "GPU work paused by you or by the fullscreen auto-pause (Pause GPU work)",
         ),
         ("ran", "Job, Candidate run", "the verb, in \"ran out of\""),
+        (
+            "restore",
+            "Restore (from a backup)",
+            "the trash's own Restore, or a restore from a backup, which the page then says in full",
+        ),
         (
             "run the check again",
             "Job, Diagnostics check",

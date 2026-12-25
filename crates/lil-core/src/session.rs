@@ -26,6 +26,11 @@ impl Session {
     pub fn workspace_id(&self) -> &str {
         self.workspace.as_ref().map_or(NO_WORKSPACE, |w| &w.id)
     }
+
+    /// The scope of the session's idempotency keys: `<caller>|<workspace id>`.
+    pub fn idem_scope(&self) -> String {
+        format!("{}|{}", self.caller, self.workspace_id())
+    }
 }
 
 #[cfg(test)]

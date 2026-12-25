@@ -2,6 +2,7 @@
 
 pub mod agent_access;
 pub mod desktop_tests;
+pub mod fetch_tools;
 pub mod fix_check;
 pub mod github;
 #[cfg(test)]
@@ -65,6 +66,19 @@ pub enum DevCommand {
         #[arg(long)]
         keep_open: bool,
     },
+
+    /// Put the pinned restic in the developer cache (OPS-049).
+    ///
+    /// Reads tools\pins\restic.toml in the checkout this lil was built from, downloads the
+    /// release asset it names from restic's official GitHub releases to a temporary name, and
+    /// refuses it unless its SHA-256 is the pinned one. It then extracts restic.exe to a
+    /// temporary name, refuses it unless its SHA-256 is the pinned exe's, and only then renames
+    /// it to build\tools\restic\restic.exe, where the dev and test channels run it. A file
+    /// that doesn't match is deleted, never run. A cached copy that already matches is kept.
+    /// Exits 0 when the cache holds the pinned restic, 1 when a download didn't match its pin,
+    /// and 2 when it couldn't run.
+    #[command(verbatim_doc_comment)]
+    FetchTools,
 
     /// Report which spec rules the tests cite (QA-028).
     ///
@@ -420,6 +434,7 @@ pub fn run(cmd: DevCommand) -> i32 {
     match cmd {
         DevCommand::SpecTests => spec_tests::run(),
         DevCommand::SpecReport => spec_report::run(),
+        DevCommand::FetchTools => fetch_tools::run(),
         DevCommand::DesktopTests {
             suite,
             host,

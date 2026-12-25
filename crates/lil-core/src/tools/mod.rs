@@ -5,10 +5,12 @@
 
 pub mod asset_read_tools;
 pub mod asset_tools;
+pub mod backup_tools;
 pub mod collection_tools;
 pub mod desktop_tools;
 pub mod dispatcher;
 pub mod doctor_tools;
+pub mod integrity_tools;
 pub mod job_tools;
 pub mod note_tools;
 pub mod orphan_tools;
@@ -37,7 +39,7 @@ pub use asset_read_tools::register_asset_read_tools;
 pub use asset_tools::register_asset_tools;
 pub use collection_tools::register_collection_tools;
 pub use desktop_tools::register_desktop_tools;
-pub use dispatcher::{Dispatcher, ErrorSink, Redispatch};
+pub use dispatcher::{CallObserver, Dispatcher, ErrorSink, KeyRelease, Redispatch};
 pub use doctor_tools::{
     DoctorArgs, DoctorCheck, DoctorChecks, DoctorOffer, DoctorResults, DoctorResultsSlot,
     SharedReads, claude_rules_will, offers_allowed, register_doctor_tools,
@@ -53,8 +55,9 @@ pub use project_tools::{DIAGNOSTICS_MODULE, register_project_tools};
 pub use record_stage::WorkspaceRecord;
 pub use ref_tools::register_ref_tools;
 pub use registry::{
-    CallCtx, ConfirmPolicy, FactsFn, FactsFuture, Registry, Tool, ToolFuture, ToolMeta, TouchDecl,
-    facts_fn, fill_touches, typed_tool, with_estimate_key,
+    CallCtx, CallEnd, CallHold, ConfirmPolicy, Delivery, FactsFn, FactsFuture, FinishedCall,
+    FinishedFn, Registry, ReplayFn, StoredFn, Tool, ToolFuture, ToolMeta, TouchDecl, facts_fn,
+    fill_touches, typed_tool, with_estimate_key,
 };
 pub use services::{
     AssetServices, AssetUse, InUse, OutputFolder, ResourceIds, THUMB_LARGE_PX, THUMB_MAX_ITEMS,
@@ -73,7 +76,9 @@ pub use test_tools::{
     TEST_JOB_KIND, TEST_MODULE, TestGates, TestJobHandler, register_hw_tick, register_test_desktop,
     register_test_tools,
 };
-pub use topics::{AssetSnapshots, ProjectSnapshots, register_snapshots};
+pub use topics::{
+    AssetSnapshots, BackupSnapshots, ProjectSnapshots, register_backup_snapshot, register_snapshots,
+};
 pub use trash_tools::register_trash_tools;
 pub use watch_tools::register_watch_tools;
 pub use workspace_tools::{WORKSPACE_MODULE, register_workspace_tools};

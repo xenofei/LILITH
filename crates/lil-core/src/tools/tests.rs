@@ -237,6 +237,19 @@ fn fixture_logged(log: &Log, extra: &[Arc<dyn Tool>]) -> Fixture {
 
 /// [`fixture`] with `hooks`.
 fn fixture_with(hooks: PipelineHooks, log: &Log, extra: &[Arc<dyn Tool>]) -> Fixture {
+    let extra = extra
+        .iter()
+        .map(|t| (t.clone(), ToolMeta::default()))
+        .collect();
+    fixture_with_metas(hooks, log, extra)
+}
+
+/// [`fixture_with`], each extra tool registered with its meta.
+fn fixture_with_metas(
+    hooks: PipelineHooks,
+    log: &Log,
+    extra: Vec<(Arc<dyn Tool>, ToolMeta)>,
+) -> Fixture {
     let env = TestEnv::with_label("Ünïcödé space");
     let log = log.clone();
     let states = Arc::new(StateRegistry::open(&env.env, no_fatal()).expect("the suite state.db"));
@@ -247,8 +260,8 @@ fn fixture_with(hooks: PipelineHooks, log: &Log, extra: &[Arc<dyn Tool>]) -> Fix
     let lifecycle = Lifecycle::new(clock.clone(), IDLE_EXIT_AFTER);
     let hub = hub_for(&env, &states, &events, &clock, &ids);
     let mut reg = registry_with(&env, true, &gates, &states, &hub);
-    for tool in extra {
-        reg.register(tool.clone());
+    for (tool, meta) in extra {
+        reg.register_with(tool, meta);
     }
     let dispatcher = Dispatcher::new(
         reg,
@@ -2082,4 +2095,43 @@ async fn a_retry_estimates_and_reserves_again() {
         assert_eq!(log[at + 1], format!("hand_over {rv} {call} {job}"));
     }
     assert_ne!(log[1], log[4], "a call id of its own");
+}
+
+/// A job made by a tool whose `finished` hook settles each of its calls isn't run again by
+/// `job.retry`: the retry is no call of the tool's own, so whatever the tool held for its hook
+/// would be undone. The retry is refused, and no job is made.
+#[tokio::test] // spec: CORE-146
+async fn a_job_of_a_tool_with_a_finished_hook_is_not_retried() {
+    let meta = ToolMeta {
+        finished: Some(Arc::new(|_call| Box::pin(async { None }))),
+        ..ToolMeta::default()
+    };
+    let fx = fixture_with_metas(
+        PipelineHooks::plan2(),
+        &Log::default(),
+        vec![(job_tool("x.settled_job", EffectClass::Write), meta)],
+    )
+    .with_job_handler();
+    let ui = session(CallerKind::Ui("image".into()), false);
+    let made = fx
+        .call(
+            &ui,
+            "x.settled_job",
+            json!({"lane": "cpu", "fail": "final"}),
+            Some("make"),
+        )
+        .await;
+    let id = ok(&made).structured["job"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fx.job_done(&id).await;
+    let jobs = fx.job_count().await;
+    let out = fx
+        .call(&ui, "job.retry", json!({"job_id": id}), Some("again"))
+        .await;
+    let refused = error(&out);
+    assert_eq!(refused.code, "job.not_retryable", "{refused:?}");
+    assert!(refused.message.contains("x.settled_job"), "{refused:?}");
+    assert_eq!(fx.job_count().await, jobs, "no job was made");
 }

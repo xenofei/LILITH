@@ -24,7 +24,9 @@ use lil_core::tools::{
 };
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
 use lil_platform::{Clock, IdSource};
-use lil_protocol::app::{Answer, ConfirmFacts, ConfirmationAnswerParams, Touch, TouchAccess};
+use lil_protocol::app::{
+    Answer, ConfirmFacts, ConfirmationAnswerParams, Touch, TouchAccess, TrashFacts,
+};
 use lil_protocol::{CallerKind, Cover, EffectClass, Outcome, ToolCallParams, ToolOutput};
 use lil_testkit::{FakeClock, RawPipe, SeqIds, TestApp, TestEnv, ensure_built};
 use serde_json::{Value, json};
@@ -306,12 +308,20 @@ fn ask_args() -> Value {
 }
 
 /// Facts with `n` dependents `sketchbook/dep_00`… (sorted as given) and two versions.
-fn facts_with(n: usize) -> ConfirmFacts {
-    ConfirmFacts {
+fn facts_with(n: usize) -> TrashFacts {
+    TrashFacts {
         dependents: (0..n).map(|i| format!("sketchbook/dep_{i:02}")).collect(),
         dependents_total: 0,
         versions: vec!["1.0.0".into(), "1.1.0".into()],
-        ..ConfirmFacts::default()
+        ..TrashFacts::default()
+    }
+}
+
+/// `asset.trash`'s shape of `facts` (the test tool's facts are that shape).
+fn trash(facts: ConfirmFacts) -> TrashFacts {
+    match facts {
+        ConfirmFacts::Trash(facts) => facts,
+        other => panic!("not trash facts: {other:?}"),
     }
 }
 
@@ -375,10 +385,14 @@ async fn a_retry_with_the_same_facts_runs_once() {
     let mut facts = facts_with(60);
     facts.dependents.reverse();
     facts.dependents_total = 7;
-    fx.gates.set_facts(Ok(Some(facts)));
+    fx.gates.set_facts(Ok(Some(facts.into())));
     let k = next_key();
     let p = pending(&fx.call(&app(), "test.ask_everyone", ask_args(), &k).await);
-    let shown = pending_view(&fx, &p.confirmation_id).await.facts.unwrap();
+    let shown = pending_view(&fx, &p.confirmation_id)
+        .await
+        .facts
+        .map(trash)
+        .unwrap();
     assert_eq!(shown.dependents.len(), 50);
     assert_eq!(shown.dependents, facts_with(50).dependents);
     assert_eq!(
@@ -393,7 +407,7 @@ async fn a_retry_with_the_same_facts_runs_once() {
     assert_eq!(ok(&replay)["count"], 1, "it runs once");
     let history = fx.history().await;
     assert_eq!(history.len(), 1, "no second confirmation");
-    assert_eq!(history[0].facts.as_ref(), Some(&shown));
+    assert_eq!(history[0].facts.clone().map(trash).as_ref(), Some(&shown));
     assert_eq!(history[0].facts_sha256.as_ref().map(String::len), Some(64));
 }
 
@@ -405,32 +419,34 @@ async fn a_retry_with_changed_facts_asks_again() {
     let fx = fixture(McpConfirmation::Core);
     fx.confirm.presence().opened();
     let mut facts = facts_with(60);
-    fx.gates.set_facts(Ok(Some(facts.clone())));
+    fx.gates.set_facts(Ok(Some(facts.clone().into())));
     let k = next_key();
     let first = pending(&fx.call(&app(), "test.ask_everyone", ask_args(), &k).await);
     fx.answer(&first.confirmation_id, Answer::Approve).await;
 
     // A shown dependent changed.
     facts.dependents[3] = "sketchbook/dep_03x".into();
-    fx.gates.set_facts(Ok(Some(facts.clone())));
+    fx.gates.set_facts(Ok(Some(facts.clone().into())));
     let second = pending(&fx.call(&app(), "test.ask_everyone", ask_args(), &k).await);
     assert_ne!(second.confirmation_id, first.confirmation_id);
     assert_eq!(second.retry_token, k);
     let shown = pending_view(&fx, &second.confirmation_id)
         .await
         .facts
+        .map(trash)
         .unwrap();
     assert_eq!(shown.dependents[3], "sketchbook/dep_03x");
     fx.answer(&second.confirmation_id, Answer::Approve).await;
 
     // Only the 55th changed: the 50 shown are the same, the hash is not.
     facts.dependents[54] = "sketchbook/dep_54x".into();
-    fx.gates.set_facts(Ok(Some(facts.clone())));
+    fx.gates.set_facts(Ok(Some(facts.clone().into())));
     let third = pending(&fx.call(&app(), "test.ask_everyone", ask_args(), &k).await);
     assert_ne!(third.confirmation_id, second.confirmation_id);
     let shown_now = pending_view(&fx, &third.confirmation_id)
         .await
         .facts
+        .map(trash)
         .unwrap();
     assert_eq!(shown_now, shown, "what the card shows didn't change");
     let rows = fx.history().await;
@@ -472,12 +488,13 @@ async fn a_retry_whose_facts_appear_asks_again() {
     let first = pending(&fx.call(&app(), "test.ask_everyone", ask_args(), &k).await);
     assert_eq!(pending_view(&fx, &first.confirmation_id).await.facts, None);
     fx.answer(&first.confirmation_id, Answer::Approve).await;
-    fx.gates.set_facts(Ok(Some(facts_with(3))));
+    fx.gates.set_facts(Ok(Some(facts_with(3).into())));
     let second = pending(&fx.call(&app(), "test.ask_everyone", ask_args(), &k).await);
     assert_ne!(second.confirmation_id, first.confirmation_id);
     let shown = pending_view(&fx, &second.confirmation_id)
         .await
         .facts
+        .map(trash)
         .unwrap();
     assert_eq!(shown.dependents_total, 3);
     fx.answer(&second.confirmation_id, Answer::Approve).await;
@@ -490,7 +507,7 @@ async fn a_retry_whose_facts_appear_asks_again() {
 async fn a_retry_whose_facts_vanish_asks_again() {
     let fx = fixture(McpConfirmation::Core);
     fx.confirm.presence().opened();
-    fx.gates.set_facts(Ok(Some(facts_with(3))));
+    fx.gates.set_facts(Ok(Some(facts_with(3).into())));
     let k = next_key();
     let first = pending(&fx.call(&app(), "test.ask_everyone", ask_args(), &k).await);
     fx.answer(&first.confirmation_id, Answer::Approve).await;
@@ -512,10 +529,14 @@ async fn a_retry_with_reordered_versions_runs_once() {
     fx.confirm.presence().opened();
     let mut facts = facts_with(2);
     facts.versions = vec!["1.1.0".into(), "1.0.0".into(), "2.0.0".into()];
-    fx.gates.set_facts(Ok(Some(facts.clone())));
+    fx.gates.set_facts(Ok(Some(facts.clone().into())));
     let k = next_key();
     let p = pending(&fx.call(&app(), "test.ask_everyone", ask_args(), &k).await);
-    let shown = pending_view(&fx, &p.confirmation_id).await.facts.unwrap();
+    let shown = pending_view(&fx, &p.confirmation_id)
+        .await
+        .facts
+        .map(trash)
+        .unwrap();
     assert_eq!(
         shown.versions,
         ["1.1.0", "1.0.0", "2.0.0"],
@@ -523,7 +544,7 @@ async fn a_retry_with_reordered_versions_runs_once() {
     );
     fx.answer(&p.confirmation_id, Answer::Approve).await;
     facts.versions.reverse();
-    fx.gates.set_facts(Ok(Some(facts)));
+    fx.gates.set_facts(Ok(Some(facts.into())));
     let ran = fx.call(&app(), "test.ask_everyone", ask_args(), &k).await;
     assert_eq!(ok(&ran)["count"], 1, "{ran:?}");
 }
@@ -554,7 +575,7 @@ async fn a_cap_prompt_after_changed_facts_covers_confirm_too() {
         rate: None,
         set_again: false,
     }];
-    let seen = seal_facts(Some(facts_with(2))).sha256;
+    let seen = seal_facts(Some(facts_with(2).into())).sha256;
     let input = |key: &'static str| ConfirmInput {
         session: &s,
         descriptor: &d,
@@ -577,11 +598,11 @@ async fn a_cap_prompt_after_changed_facts_covers_confirm_too() {
         other => panic!("expected pending, got {other:?}"),
     };
     // The facts are the approved ones: the cap only.
-    fx.gates.set_facts(Ok(Some(facts_with(2))));
+    fx.gates.set_facts(Ok(Some(facts_with(2).into())));
     let same = stage.cap_needed(input("k-same"), hits.clone()).await;
     assert_eq!(covers(same), [Cover::Cap]);
     // They changed after the approved retry compared them: the safety confirmation too.
-    fx.gates.set_facts(Ok(Some(facts_with(3))));
+    fx.gates.set_facts(Ok(Some(facts_with(3).into())));
     let changed = stage.cap_needed(input("k-changed"), hits.clone()).await;
     assert_eq!(covers(changed), [Cover::Confirm, Cover::Cap]);
     let row = fx
@@ -590,7 +611,7 @@ async fn a_cap_prompt_after_changed_facts_covers_confirm_too() {
         .into_iter()
         .find(|r| r.idem_key == "k-changed")
         .unwrap();
-    assert_eq!(row.facts.unwrap().dependents_total, 3);
+    assert_eq!(row.facts.map(trash).unwrap().dependents_total, 3);
     // Facts that vanished count as changed as well.
     fx.gates.set_facts(Ok(None));
     let vanished = stage.cap_needed(input("k-vanished"), hits).await;
@@ -610,7 +631,7 @@ async fn a_facts_error_refuses_before_asking() {
     assert_eq!(code(&out), "state.unavailable", "{out:?}");
     assert!(fx.pending().await.is_empty() && fx.history().await.is_empty());
 
-    fx.gates.set_facts(Ok(Some(facts_with(2))));
+    fx.gates.set_facts(Ok(Some(facts_with(2).into())));
     let k = next_key();
     let p = pending(&fx.call(&app(), "test.ask_everyone", ask_args(), &k).await);
     fx.answer(&p.confirmation_id, Answer::Approve).await;
@@ -618,7 +639,7 @@ async fn a_facts_error_refuses_before_asking() {
     let out = fx.call(&app(), "test.ask_everyone", ask_args(), &k).await;
     assert_eq!(code(&out), "state.unavailable", "{out:?}");
     // The key was released: a call with it now is a new call, which asks again.
-    fx.gates.set_facts(Ok(Some(facts_with(2))));
+    fx.gates.set_facts(Ok(Some(facts_with(2).into())));
     let again = pending(&fx.call(&app(), "test.ask_everyone", ask_args(), &k).await);
     assert_ne!(again.confirmation_id, p.confirmation_id);
 }

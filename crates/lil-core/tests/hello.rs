@@ -73,7 +73,7 @@ fn hello_returns_session_and_shared_capabilities() {
     assert_ne!(second["result"]["session_id"], session, "{second}");
     // The session runs at the lower minor, 1.5, and shares the core's list: protocol 1.1's
     // five capabilities, then `queue.v1`, `desktop.v1` and `context.v1`, `proof.v1`,
-    // `assets.v1` and 1.5's `diagnostics.v1`.
+    // `assets.v1`, and 1.5's `backups.v1` and `diagnostics.v1`.
     assert_eq!(second["result"]["protocol"], "1.5", "{second}");
     let shared = second["result"]["capabilities"].as_array().unwrap();
     assert_eq!(
@@ -89,6 +89,7 @@ fn hello_returns_session_and_shared_capabilities() {
             "context.v1",
             "proof.v1",
             "assets.v1",
+            "backups.v1",
             "diagnostics.v1"
         ],
         "{second}"

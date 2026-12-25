@@ -1,6 +1,6 @@
 //! The real `lil`, `lil-core` and `lil-mcp` binaries and the test kit's own (`lil-test-app`,
-//! `lil-fake-comfyui`, `lil-fake-comfy-cli`, `lil-fake-image` and the fake `claude`) for E2E
-//! tests (QA-056, QA-066).
+//! `lil-fake-comfyui`, `lil-fake-comfy-cli`, `lil-fake-image`, the fake `claude` and the
+//! stand-in `restic`) for E2E tests (QA-056, QA-066, OPS-090).
 //!
 //! They are built into their own target directory, `<workspace>\target\testbins`, so a test
 //! core that is still running never locks a binary the main build wants to relink, and the
@@ -44,6 +44,8 @@ pub struct Bins {
     /// `<dir>\claude.exe`: the fake Claude Code. Never on the real `PATH`; tests put the
     /// folder on a child's `PATH` with [`crate::TestEnv::path_with_testbins`].
     pub claude: PathBuf,
+    /// `<dir>\lil-test-restic.exe`: the stand-in for `restic.exe` (OPS-090).
+    pub test_restic: PathBuf,
 }
 
 impl Bins {
@@ -58,11 +60,12 @@ impl Bins {
             fake_comfy_cli: dir.join("lil-fake-comfy-cli.exe"),
             fake_image: dir.join("lil-fake-image.exe"),
             claude: dir.join("claude.exe"),
+            test_restic: dir.join("lil-test-restic.exe"),
             dir: dir.to_path_buf(),
         }
     }
 
-    fn all(&self) -> [&PathBuf; 8] {
+    fn all(&self) -> [&PathBuf; 9] {
         [
             &self.lil,
             &self.lil_core,
@@ -72,6 +75,7 @@ impl Bins {
             &self.fake_comfy_cli,
             &self.fake_image,
             &self.claude,
+            &self.test_restic,
         ]
     }
 }

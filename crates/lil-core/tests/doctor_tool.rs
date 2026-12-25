@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use lil_core::backup::pin::Pin;
 use lil_core::diagnostics::State;
 use lil_core::identity::{MCP_EXE, TrustedDirs};
 use lil_core::store::FailPoints;
@@ -23,8 +24,9 @@ use lil_testkit::{RawPipe, TestEnv};
 use serde_json::{Value, json};
 
 /// The checks, in the order the tool reports them (`legacy.sealed_refs` follows
-/// `legacy.names` only when a sealed snapshot holds a legacy ref).
-const CHECK_IDS: [&str; 17] = [
+/// `legacy.names` only when a sealed snapshot holds a legacy ref), the backup checks last: with
+/// no backup drive, one `backup.destinations` line and no `backup.drive.*` line.
+const CHECK_IDS: [&str; 20] = [
     "git.repository",
     "git.core_longpaths",
     "git.lfs_setlockablereadonly",
@@ -42,6 +44,9 @@ const CHECK_IDS: [&str; 17] = [
     "workspace.missing",
     "legacy.names",
     "claude.rules",
+    "backup.restic",
+    "backup.destinations",
+    "backup.age",
 ];
 
 /// The five `.gitignore` entries (Global Constraints, CORE-040).
@@ -132,6 +137,27 @@ fn core_with_probe(env: &TestEnv, fp: FailPoints, probe: Arc<dyn Probe>) -> Core
             mcp_dirs: vec![mcp_dir],
             test_app: base.trusted.test_app,
         },
+        // The stand-in restic, pinned to itself: no test reaches a real restic (OPS-090).
+        backup_setup: lil_core::backup::run::Setup {
+            restic_exe: lil_testkit::ensure_built().test_restic.clone(),
+            restic_pin: Pin::for_tests_of_file(&lil_testkit::ensure_built().test_restic),
+            ..base.backup_setup.clone()
+        },
+        ..base
+    })
+}
+
+/// A core whose restic is `exe`, checked against `pin`.
+fn core_with_restic(env: &TestEnv, exe: PathBuf, pin: Pin) -> CoreThread {
+    let base = CoreConfig::for_env(env.env.clone()).expect("core config");
+    start_in_thread(CoreConfig {
+        test_parent_pid: None,
+        git_env: env.git_env(),
+        backup_setup: lil_core::backup::run::Setup {
+            restic_exe: exe,
+            restic_pin: pin,
+            ..base.backup_setup.clone()
+        },
         ..base
     })
 }
@@ -183,11 +209,15 @@ fn doctor(pipe: &mut RawPipe, fix: bool) -> Vec<(String, String, String)> {
 }
 
 /// The `(state, detail)` of check `id`.
+/// One check's `(state, detail)`; a backup check's detail names nothing internal (OPS-103).
 fn check<'a>(checks: &'a [(String, String, String)], id: &str) -> (&'a str, &'a str) {
     let c = checks
         .iter()
         .find(|c| c.0 == id)
         .unwrap_or_else(|| panic!("no {id} in {checks:?}"));
+    if id.starts_with("backup.") {
+        lil_testkit::owner_words::assert_owner_words(id, &c.2);
+    }
     (c.1.as_str(), c.2.as_str())
 }
 
@@ -277,6 +307,8 @@ fn doctor_sets_git_config_and_gitignore_then_changes_nothing() {
         let want = match id.as_str() {
             "claude.rules" | "git.plain_binaries" => "info",
             "lfs.baseline" | "git.pre_commit" => "problem",
+            // No backup drive, so no backup yet.
+            "backup.destinations" | "backup.age" => "warning",
             _ => "ok",
         };
         assert_eq!(state, want, "{id}: {detail}");
@@ -325,6 +357,96 @@ fn doctor_reports_a_missing_lilith_gitignore_line() {
     );
     assert!(ws.join(LEGACY_WORKSPACE_FILE).is_file());
     assert!(!ws.join(WORKSPACE_FILE).exists());
+}
+
+/// The backup tool's line: restic matching its pin, missing, and not matching it (never run);
+/// with no backup drive, the one `backup.destinations` warning.
+#[test] // spec: OPS-103, OPS-049
+fn doctor_checks_restic_against_its_pin() {
+    let env = TestEnv::new();
+    let ws = git_fixture(&env, "doctor");
+    let stand_in = lil_testkit::ensure_built().test_restic.clone();
+    for (exe, pin, state, detail) in [
+        (
+            stand_in.clone(),
+            Pin::for_tests_of_file(&stand_in),
+            "ok",
+            "backup tool: restic 0.20.0, matching its pin",
+        ),
+        (
+            env.root().join("no tools").join("restic.exe"),
+            Pin::compiled(),
+            "problem",
+            "backup tool: restic.exe is missing; reinstall LILITH, or run lil dev fetch-tools in \
+             a development checkout",
+        ),
+        (
+            stand_in.clone(),
+            Pin::expecting(&"0".repeat(64)),
+            "problem",
+            "backup tool: restic.exe doesn't match its pin, so it won't be run; reinstall LILITH",
+        ),
+    ] {
+        let core = core_with_restic(&env, exe, pin);
+        let mut pipe = session(&env, &ws);
+        let checks = doctor(&mut pipe, false);
+        assert_eq!(check(&checks, "backup.restic"), (state, detail));
+        assert_eq!(
+            check(&checks, "backup.destinations"),
+            (
+                "warning",
+                "backups: no backup drive yet; add one in the Backups panel"
+            )
+        );
+        assert_eq!(
+            check(&checks, "backup.age"),
+            ("warning", "last backup: none yet")
+        );
+        drop(pipe);
+        drop(core);
+    }
+    // A restic.exe another program holds with no sharing can't be read: its own line, not a
+    // mismatch.
+    let held = env.root().join("held tools").join("restic.exe");
+    lil_testkit::files::write_file(&held, b"a held restic");
+    let pin = Pin::for_tests_of_file(&held);
+    let holder = lil_testkit::handles::HandleHolder::hold(&held, lil_platform::fs::Share::None);
+    let core = core_with_restic(&env, held.clone(), pin);
+    let mut pipe = session(&env, &ws);
+    let checks = doctor(&mut pipe, false);
+    assert_eq!(
+        check(&checks, "backup.restic"),
+        (
+            "problem",
+            "backup tool: restic.exe can't be read, so it isn't run; another program may be \
+             holding it, so try again later"
+        )
+    );
+    drop(pipe);
+    drop(core);
+    holder.release();
+
+    // A restic.exe reached through a junctioned tools folder is never run: its own line.
+    let tools = env.root().join("linked").join("tools");
+    lil_core::store::fsops::ensure_dir(tools.parent().unwrap()).unwrap();
+    junction(&tools, held.parent().unwrap());
+    let core = core_with_restic(
+        &env,
+        tools.join("restic.exe"),
+        Pin::for_tests_of_file(&held),
+    );
+    let mut pipe = session(&env, &ws);
+    let checks = doctor(&mut pipe, false);
+    assert_eq!(
+        check(&checks, "backup.restic"),
+        (
+            "problem",
+            "backup tool: restic.exe is reached through a link, so it isn't run; reinstall \
+             LILITH, or run lil dev fetch-tools in a development checkout"
+        )
+    );
+    drop(pipe);
+    drop(core);
 }
 
 #[test] // spec: CORE-040
@@ -1002,7 +1124,12 @@ fn doctor_lists_them_except_its_own_root_files() {
     let mut pipe = session(&env, &ws);
     for fix in [false, true] {
         let checks = all_checks(&mut pipe, fix);
-        let ids: Vec<&str> = checks.iter().map(|c| c.0.as_str()).collect();
+        // The last check before the backup checks.
+        let ids: Vec<&str> = checks
+            .iter()
+            .map(|c| c.0.as_str())
+            .filter(|id| !id.starts_with("backup."))
+            .collect();
         assert_eq!(ids.last(), Some(&"instruction.files"), "{ids:?}");
         let (state, detail) = check(&checks, "instruction.files");
         assert_eq!(state, "info", "{detail}");

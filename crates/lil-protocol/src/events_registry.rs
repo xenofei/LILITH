@@ -24,7 +24,8 @@
 use crate::events::SpanKind;
 
 /// The registry's version: raised by each change to [`EVENTS`]. 2 added `slow_operation`, `failure`,
-/// `finding_changed`, `check_ran`, `fix_ran`, `clock_jump` and `health`; 3 added `restore_failed`.
+/// `finding_changed`, `check_ran`, `fix_ran`, `clock_jump` and `health`; 3 added `restore_failed`,
+/// `backup_changed` and `integrity_mismatch`.
 pub const REGISTRY_VERSION: u32 = 3;
 
 /// The kind of a topic whose events carry no `kind` (module docs).
@@ -285,6 +286,25 @@ pub const EVENTS: &[EventKind] = &[
     kind("inbox", "new", &["import_id"], "CORE-179"),
     kind("inbox", "kept", &["import_id"], "CORE-179"),
     kind("inbox", "dismissed", &["import_id"], "CORE-179"),
+    // Backups and the integrity pass (Appendix L "The `backups` topic").
+    since(
+        3,
+        kind(
+            "backups",
+            "backup_changed",
+            &["state", "line", "destination", "phase", "job"],
+            "OPS-084",
+        ),
+    ),
+    since(
+        3,
+        kind(
+            "backups",
+            "integrity_mismatch",
+            &["code", "message", "mismatch", "at"],
+            "OPS-109",
+        ),
+    ),
     // The desktop and diagnostics.
     kind("desktop", "fullscreen", &["on"], "CORE-160"),
     kind("desktop", "resumed", &["slept_from", "at"], "ARCH-127"),

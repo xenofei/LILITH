@@ -86,6 +86,9 @@ features = [
     # Also GetCommandLineW: the raw command line (APP-020, P4a-R3).
     "Win32_System_Environment",
     "Win32_System_IO",
+    # VOLUME_DISK_EXTENTS: the physical disks of a volume, so a backup drive on the disk it
+    # protects is refused (volume::volumes, OPS-051, plan 6c).
+    "Win32_System_Ioctl",
     # Kill-on-close engine Job Objects (ARCH-064).
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",

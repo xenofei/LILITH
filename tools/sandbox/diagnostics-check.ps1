@@ -1163,8 +1163,9 @@ try {
         } catch { Rethrow-Stretch $_; Fail "(c) that Explorer window didn't close: close it by hand ($_)" }
     }
 
-    # (d) Open Backups: the status line's words, and the panel's own beside them.
-    $line = 'No backups yet: backups arrive in a later version of LILITH'
+    # (d) Open Backups: the status line's words (the core's `backup.status` line: no destination in
+    # this test root), and the panel's own beside them.
+    $line = 'No backups yet: your work exists only on this disk'
     # Not one look: the Explorer window has just closed, and the tree can be moving.
     [void](Wait-For { if ((Count-Named $line) -ge 1) { $true } } 15 'the backup status line')
     Check ((Count-Named $line) -eq 1) '(d) the backup status line is in the UIA tree once: the closed panel''s isn''t'

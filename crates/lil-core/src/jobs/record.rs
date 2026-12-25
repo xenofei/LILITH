@@ -56,11 +56,38 @@ pub struct LiveView {
 /// `comfy.prompt` ran, kept in the row and a diagnostics bundle's `job.json`).
 pub const SUMMARY_LEAVES_OUT: &str = "executed_graph";
 
-/// `result` as a summary shows it: without [`SUMMARY_LEAVES_OUT`].
-fn shown_result(result: &JobResult) -> JobResult {
+/// The keys of a job's result `structured` that hold paths, by the job's kind: given only to
+/// `ui:*` and `cli` callers (Appendix L "Paths"). Every other summary leaves them out: the
+/// events on `jobs` and `job:<id>`, another caller's `job.wait` and `jobs.list`, and the
+/// diagnostics bundle.
+pub const OWNER_ONLY: &[(&str, &[&str])] = &[("backup.restore", &["folder", "mismatched"])];
+
+/// [`OWNER_ONLY`]'s keys of a job of `kind`.
+pub fn owner_only_keys(kind: &str) -> &'static [&'static str] {
+    OWNER_ONLY
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map_or(&[], |(_, keys)| keys)
+}
+
+/// `structured` without [`OWNER_ONLY`]'s keys of a job of `kind`.
+pub fn without_owner_keys(kind: &str, structured: &mut Value) {
+    if let Some(map) = structured.as_object_mut() {
+        for key in owner_only_keys(kind) {
+            lil_schema::remove_key(map, key);
+        }
+    }
+}
+
+/// `result` of a job of `kind` as a summary shows it: without [`SUMMARY_LEAVES_OUT`], and
+/// without [`OWNER_ONLY`]'s keys unless `owner`.
+fn shown_result(kind: &str, result: &JobResult, owner: bool) -> JobResult {
     let mut shown = result.clone();
     if let Some(structured) = shown.structured.as_object_mut() {
         lil_schema::remove_key(structured, SUMMARY_LEAVES_OUT);
+    }
+    if !owner {
+        without_owner_keys(kind, &mut shown.structured);
     }
     shown
 }
@@ -150,8 +177,15 @@ impl JobRow {
         Some(crate::telemetry::parse_ts(&step.at).map_or(self.updated_utc, |ms| ms / 1000))
     }
 
-    /// The row's summary, with what a job this core runs shows on top of it.
+    /// The row's summary, with what a job this core runs shows on top of it, as any caller
+    /// gets it: without [`OWNER_ONLY`]'s keys.
     pub fn summary(&self, live: Option<&LiveView>) -> JobSummary {
+        self.summary_as(live, false)
+    }
+
+    /// [`JobRow::summary`], with [`OWNER_ONLY`]'s keys when `owner` (a `ui:*` or `cli`
+    /// caller).
+    pub fn summary_as(&self, live: Option<&LiveView>, owner: bool) -> JobSummary {
         let report = live.and_then(|l| l.report.as_ref()).unwrap_or(&self.report);
         let subtasks = report.subtasks.clone();
         JobSummary {
@@ -173,7 +207,10 @@ impl JobRow {
             watchdog: self.watchdog.clone(),
             vram_unchecked: self.vram_unchecked,
             error: self.error.clone(),
-            result: self.result.as_ref().map(shown_result),
+            result: self
+                .result
+                .as_ref()
+                .map(|r| shown_result(&self.kind, r, owner)),
             retry_of: self.retry_of.clone(),
             trace_id: self.trace_id.clone(),
             batch_id: self.batch_id.clone(),
@@ -1111,6 +1148,30 @@ pub(crate) mod tests {
             estimate: None,
             estimate_key: None,
         }
+    }
+
+    /// A restore's folder and mismatched files reach its owner's summary only; any other
+    /// summary (an agent's, an event's) keeps the rest of the result. Another kind's keys of
+    /// those names stay.
+    #[test] // spec: OPS-075
+    fn a_restores_paths_reach_its_owner_only() {
+        let mut r = row("j_1");
+        r.kind = "backup.restore".into();
+        let result = json!({"folder": "F", "outcome": "partial", "mismatched": ["a"], "files": 1});
+        r.result = Some(JobResult {
+            structured: result.clone(),
+            artifacts: Vec::new(),
+            structured_truncated: false,
+            artifacts_truncated: false,
+        });
+        let structured = |s: JobSummary| s.result.unwrap().structured;
+        assert_eq!(structured(r.summary_as(None, true)), result);
+        assert_eq!(
+            structured(r.summary(None)),
+            json!({"outcome": "partial", "files": 1})
+        );
+        r.kind = "k".into();
+        assert_eq!(structured(r.summary(None)), result);
     }
 
     /// A retry waiting on the prompt it inherited says so in its summary, and only then

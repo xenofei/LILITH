@@ -230,6 +230,16 @@ pub fn inspect_suite_toml(env: &Env) -> SuiteTomlState {
     }
 }
 
+/// Whether the channel's `suite.toml` lists a backup drive (`backup.destinations`), read without
+/// touching any drive: `lil doctor` then says, before its checks, how long the drives' may take.
+/// A missing, unreadable or damaged file lists none (the core's check says why).
+pub fn lists_backup_drives(env: &Env) -> bool {
+    env.read_suite_toml()
+        .ok()
+        .and_then(|text| lil_schema::suite_edit::backup_destinations(&text).ok())
+        .is_some_and(|tables| !tables.is_empty())
+}
+
 /// The `[engines.comfyui] pass_env` entries this channel's `suite.toml` lists that the engine
 /// scrub refuses even though they are listed, or that can never name a variable (ruling P3-R31):
 /// `(entry, why)`. Empty when the file is missing, unreadable, has no such table, or every entry

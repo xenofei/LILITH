@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use lil_testkit::bins::{Located, locate, locate_from};
 
 /// The file names every test binary folder holds.
-const NAMES: [&str; 8] = [
+const NAMES: [&str; 9] = [
     "lil.exe",
     "lil-core.exe",
     "lil-mcp.exe",
@@ -16,6 +16,7 @@ const NAMES: [&str; 8] = [
     "lil-fake-comfy-cli.exe",
     "lil-fake-image.exe",
     "claude.exe",
+    "lil-test-restic.exe",
 ];
 
 fn fill(dir: &Path, names: &[&str]) {
@@ -37,6 +38,7 @@ fn testbins_dir_override_is_used_before_the_compile_time_path() {
         assert_eq!(bins.lil, dir.path().join("lil.exe"));
         assert_eq!(bins.lil_core, dir.path().join("lil-core.exe"));
         assert_eq!(bins.claude, dir.path().join("claude.exe"));
+        assert_eq!(bins.test_restic, dir.path().join("lil-test-restic.exe"));
     }
     // Without the override, outside the Sandbox: the compile-time folder, built when needed.
     let Located::BuildIfNeeded(bins) = locate(None, false, &compiled).unwrap() else {

@@ -422,6 +422,52 @@ TestCase {
         compare(walk.report(panel), [])
     }
 
+    // A backup drive's add and remove say what they do, from their facts, the label and the root
+    // set apart as plain text; where the recovery sheet goes follows `sheet_to`.
+    function test_backup_drive_facts_in_words() { // spec: OPS-050, OPS-084, CORE-109, P4a-R8; Appendix L
+        const before = TestFiles.networkRequests()
+        const markup = '<b>x</b><img src="http://127.0.0.1:9/f.png">'
+        const add = (id, newPassword, sheetTo, label) => Shapes.view({id: id, tool: "backup.destination_add", facts: {
+            volume_guid: "{aaaaaaaa-0000-0000-0000-000000000001}", root: "X:\\", volume_label: "Blue drive",
+            label: label || "Blue drive", free_bytes: 536870912000, new_password: newPassword, sheet_to: sheetTo}})
+        const panel = makePanel([add("cf_00000000000000e1", true, "panel"),
+                                 add("cf_00000000000000e2", true, "terminal"),
+                                 add("cf_00000000000000e3", false, "panel", markup + "\u202Eb"),
+                                 Shapes.view({id: "cf_00000000000000e4", tool: "backup.destination_remove",
+                                              facts: {id: "dst_0000000a", label: "Blue drive"}})])
+        compare(panel.cardRepeater.count, 4)
+        const lines = i => panel.cardRepeater.itemAt(i).backupLines.map(plain)
+        const made = "LILITH will make the folder LILITH-Backups on \u2068X:\\\u2069 and keep encrypted backups of this "
+                     + "workspace, your settings and your local data there."
+        compare(lines(0), ["Add \u2068Blue drive\u2069 as a backup drive?", made,
+                           "It will also make the backup password and show it once, as a recovery sheet to print or "
+                           + "save, in the Backups panel."])
+        compare(lines(1), ["Add \u2068Blue drive\u2069 as a backup drive?", made,
+                           "It will also make the backup password and show it once, as a recovery sheet, in the "
+                           + "terminal that asked: copy it and keep it safe."])
+        compare(lines(2).length, 2, "the password exists: no sheet")
+        compare(lines(2)[0], "Add \u2068" + markup + "\u27E8U+202E\u27E9b\u2069 as a backup drive?")
+        compare(lines(3), ["Stop backing up to \u2068Blue drive\u2069?",
+                           "LILITH forgets this drive. The backups already on it stay there and are not deleted. To "
+                           + "use them again, reconnect the drive with your recovery sheet: lil backup reconnect."])
+        for (let i = 0; i < 4; ++i) {
+            const items = panel.cardRepeater.itemAt(i).backupItems
+            compare(items.count, i === 2 ? 2 : i === 3 ? 2 : 3)
+            for (let n = 0; n < items.count; ++n) {
+                compare(items.itemAt(n).textFormat, Text.PlainText)
+                verify(items.itemAt(n).text.indexOf("\u202E") < 0, "no raw override")
+            }
+            compare(panel.cardRepeater.itemAt(i).factRows, [], "no list rows for these facts")
+        }
+        compare(walk.report(panel), [])
+        // In the dialog too: the same component.
+        openDialog(panel, "cf_00000000000000e1")
+        compare(panel.dialog.card.backupItems.count, 3)
+        verify(panel.dialog.card.backupItems.itemAt(0).visible, "shown in the dialog")
+        wait(200)
+        compare(TestFiles.networkRequests(), before, "markup loads nothing")
+    }
+
     function test_the_queue_has_a_limit() { // spec: P4a-R10
         const panel = makePanel([crane])
         openDialog(panel, crane.id)

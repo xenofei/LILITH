@@ -41,6 +41,14 @@ pub fn write_file(path: &Path, bytes: &[u8]) {
     std::fs::write(path, bytes).unwrap_or_else(|e| panic!("cannot write {}: {e}", path.display()));
 }
 
+/// Removes the file at `path`.
+///
+/// # Panics
+/// If it cannot be removed.
+pub fn remove_file(path: &Path) {
+    std::fs::remove_file(path).unwrap_or_else(|e| panic!("cannot remove {}: {e}", path.display()));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
