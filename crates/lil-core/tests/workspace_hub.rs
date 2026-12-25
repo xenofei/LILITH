@@ -307,6 +307,30 @@ fn read_only_open_without_a_state_db_uses_memory_and_creates_nothing() {
     );
 }
 
+/// Of two switches at the same time, the one that ends last lets go of the others, but not of the
+/// workspace the other switch made the default.
+#[test] // spec: ARCH-028, ARCH-090
+fn close_others_keeps_the_present_default() {
+    let env = TestEnv::new();
+    let [a, b, c] = ["a", "b", "c"].map(|n| workspace_ref(&env.make_workspace(n)));
+    let states = registry(&env.env);
+    let (hub, _) = hub(&env.env, &states);
+    let rt = runtime();
+    for ws in [&a, &b, &c] {
+        drop(rt.block_on(hub.open(ws)).expect("the open"));
+    }
+    env.register_workspace(&c.path, true);
+    hub.refresh_default();
+    rt.block_on(hub.close_others(&b.id));
+    let mut open: Vec<String> = hub.opened().iter().map(|o| o.ws.id.clone()).collect();
+    open.sort();
+    let mut kept = [b.id, c.id];
+    kept.sort();
+    assert_eq!(open, kept);
+    rt.block_on(hub.close_all());
+    states.close();
+}
+
 #[test] // spec: CORE-005, QA-012
 fn concurrent_first_opens_share_one_open_workspace() {
     let env = TestEnv::new();

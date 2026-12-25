@@ -1272,6 +1272,17 @@ impl WorkspaceHub {
         self.close_ended(id, ended);
     }
 
+    /// [`WorkspaceHub::close`] for every open workspace but `id` and the default, read at each
+    /// close: another switch meanwhile may have made it one of them.
+    pub async fn close_others(&self, id: &str) {
+        let open: Vec<String> = lock(&self.opens).cells.keys().cloned().collect();
+        for other in open.iter().filter(|o| *o != id) {
+            if self.default_id().as_ref() != Some(other) {
+                self.close(other).await;
+            }
+        }
+    }
+
     /// The close of the workspace `id` ended: a fault is a `core.bug`, else a good run of it.
     fn close_ended(&self, id: &str, ended: Result<(), tokio::task::JoinError>) {
         let sink = self.events.diagnostics_sink();
