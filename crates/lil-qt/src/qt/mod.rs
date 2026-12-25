@@ -7,10 +7,10 @@
 //! reports unsent at close (`save_unsent_reports`).
 
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Instant;
+use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 
 use lil_client::ClientConfig;
+use lil_platform::SystemClock;
 use lil_protocol::CallerKind;
 use lil_protocol::codes::{APP_STATE_UNUSABLE, APP_WORKER_FAILED};
 use serde_json::json;
@@ -102,7 +102,8 @@ pub mod ffi {
         /// The app took its first key press or click (`lilshim::watchFirstInput`).
         fn note_first_input();
 
-        /// The QML engine loads the file at `url` (`lilshim::watchQmlFiles`); from any thread.
+        /// The QML engine loads the file at `url`, QML or JavaScript (`lilshim::watchQmlFiles`);
+        /// from any thread.
         fn note_qml_file(url: &str);
     }
 }
@@ -180,8 +181,11 @@ fn names_a_default_workspace(env: &lil_platform::Env) -> bool {
         .is_some_and(|default| !default.is_empty())
 }
 
+/// The clock of how long the window was shown ([`session_run`]).
+static CLOCK: LazyLock<SystemClock> = LazyLock::new(SystemClock::new);
+
 fn note_window_shown() {
-    session_run::run().window_shown(Instant::now());
+    session_run::run().window_shown(&*CLOCK);
 }
 
 fn note_first_input() {
@@ -197,7 +201,7 @@ fn save_unsent_reports(clean: bool) {
         return;
     };
     let session = clean
-        .then(|| session_run::run().finished(Instant::now()))
+        .then(|| session_run::run().finished(&*CLOCK))
         .flatten();
     match diagnostics::save_unsent(path, session) {
         Ok(0) => {}
