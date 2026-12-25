@@ -88,7 +88,8 @@ const FINDINGS_DESCRIPTION: &str = "Lists Diagnostics' findings, one per problem
     and last occurrence (RFC 3339 UTC) and how many times it happened. Every open finding is \
     listed, and a closed one until 90 days after it last happened; `state` and `needs_you` \
     narrow the list. An open one with `not_checked` true is at a drive or a workspace LILITH \
-    doesn't look at any more: it is listed last, needs nothing of you now, offers no fix and \
+    doesn't look at any more, or about a backup drive that was removed: it is listed last, needs \
+    nothing of you now, offers no fix and \
     stays until it is dismissed or LILITH looks there again. At most 1,000 are listed (those that \
     need you, then the open, then the newest); `left_out` says how many more there were.";
 
@@ -144,7 +145,7 @@ const CHECKS_DESCRIPTION: &str = "Lists the diagnostics checks of the suite's se
     info: it doesn't), the ids of the fixes its finding offers, when it runs by itself (start: at app start and \
     when the PC is idle; idle: when idle; doctor_only: only when asked), whether it needs a \
     running engine, how often it runs by itself at most (interval_s), and its last run (RFC 3339 \
-    UTC) and that run's state (ok, fixed, problem, info or skipped) when it has run. A check \
+    UTC) and that run's state (ok, fixed, problem, warning, info or skipped) when it has run. A check \
     whose last run is info and that an offer completes has a `suggestion` {text, fix: {id, \
     label, asks, undo}, failed?}: what is missing in plain words and the offer that adds it, run \
     with diagnostics.fix {check, fix}; it opens no finding. `failed` {code, message} says why \
@@ -152,7 +153,8 @@ const CHECKS_DESCRIPTION: &str = "Lists the diagnostics checks of the suite's se
 
 const CHECK_RUN_DESCRIPTION: &str = "Runs one diagnostics check by its id now and returns its \
     result {id, state, detail}. It changes nothing: the workspace checks run in the default \
-    workspace as workspace.doctor with fix false does. A problem opens the check's finding at \
+    workspace as workspace.doctor with fix false does, and a backup drive's check opens that \
+    drive's backups, which can take minutes. A problem opens the check's finding at \
     check:<id>, as does an info of a check whose code doesn't need you; a pass verifies the \
     check's open finding. The finding it opened or verified is returned with it.";
 

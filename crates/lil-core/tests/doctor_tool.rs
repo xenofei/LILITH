@@ -402,6 +402,18 @@ fn doctor_checks_restic_against_its_pin() {
             check(&checks, "backup.age"),
             ("warning", "last backup: none yet")
         );
+        // Run alone, as Diagnostics does by itself: a problem opens its finding.
+        let ran = pipe.tool_ok(
+            "diagnostics.check_run",
+            json!({"id": "backup.restic"}),
+            Some(&key()),
+        );
+        assert_eq!(ran["check"]["state"], state, "{ran}");
+        let code = match state {
+            "problem" => json!("check.backup.restic"),
+            _ => serde_json::Value::Null,
+        };
+        assert_eq!(ran["finding"]["code"], code, "{ran}");
         drop(pipe);
         drop(core);
     }

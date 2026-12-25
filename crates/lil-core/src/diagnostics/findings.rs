@@ -71,7 +71,8 @@
 //! - **Not checked any more** (QA-113, QA-116): an open finding at a place the suite doesn't look
 //!   at now (`not_checked`): `disk.filling` at a volume that holds none of the folders
 //!   `disk_filling` reads ([`Findings::volumes`]), or one of [`AT_A_WORKSPACE`] at a workspace that
-//!   is neither open nor the default ([`Findings::workspaces`]). It is worked out at each read,
+//!   is neither open nor the default ([`Findings::workspaces`]), or `check.backup.drive` of a
+//!   backup drive that isn't listed ([`Findings::backup_drives`]). It is worked out at each read,
 //!   never stored, and only from what is known: a place that can't be told is looked at. It keeps
 //!   its state, but causes nothing, doesn't count among those that need you and doesn't notify,
 //!   until the suite looks there again.
@@ -204,8 +205,8 @@ pub struct Finding {
     pub state: State,
     /// Its code's `needs_you`.
     pub needs_you: bool,
-    /// Open, at a drive or a workspace LILITH doesn't look at any more (module docs); left out
-    /// when false.
+    /// Open, at a drive or a workspace LILITH doesn't look at any more, or about a backup drive
+    /// that was removed (module docs); left out when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_checked: bool,
     pub first_at: String,
@@ -696,6 +697,9 @@ pub(crate) struct Findings {
     /// The ids of the workspaces the core looks at ([`Findings::workspaces`]); `None` while they
     /// can't be told.
     workspaces: Option<BTreeSet<String>>,
+    /// The ids of the listed backup drives' checks ([`Findings::backup_drives`]); `None` while they
+    /// can't be told.
+    drives: Option<BTreeSet<String>>,
     /// An open finding became not checked any more, or is checked again, since this was last
     /// taken ([`Findings::take_moved`]).
     moved: bool,
@@ -720,6 +724,7 @@ impl Findings {
             written: None,
             volumes: None,
             workspaces: None,
+            drives: None,
             moved: false,
         }
     }
@@ -1369,6 +1374,25 @@ impl Findings {
         }
     }
 
+    /// The checks of the backup drives listed now are `ids` (`backup.drive.<destination id>`;
+    /// `None`: it can't be told): what the check of another found is not checked any more (module
+    /// docs).
+    pub fn backup_drives(&mut self, ids: Option<BTreeSet<String>>, fx: &mut Effects) {
+        if self.drives != ids {
+            let before = self.away();
+            self.drives = ids;
+            self.moved |= self.away() != before;
+            looks_changed(&codes::CHECK_BACKUP_DRIVE, fx);
+        }
+    }
+
+    /// Whether a finding of a backup drive's check is open, so that [`Findings::backup_drives`]
+    /// matters.
+    pub fn at_a_backup_drive(&self) -> bool {
+        let mut open = self.by_key.values().filter(|e| e.state.is_open());
+        open.any(|e| e.code == codes::CHECK_BACKUP_DRIVE.code)
+    }
+
     /// The keys of the findings not checked any more.
     fn away(&self) -> BTreeSet<String> {
         let away = self.by_key.values().filter(|e| self.not_checked(e));
@@ -1396,6 +1420,9 @@ impl Findings {
             }
             Some(("workspace", id)) if AT_A_WORKSPACE.iter().any(|c| c.code == e.code) => {
                 away(&self.workspaces, id)
+            }
+            Some(("check", id)) if e.code == codes::CHECK_BACKUP_DRIVE.code => {
+                away(&self.drives, id)
             }
             _ => false,
         }
@@ -1698,7 +1725,8 @@ mod tests {
     /// its buttons come back (`notCheckedTodo` in DiagnosticsText.js).
     #[test] // spec: QA-111, QA-113
     fn a_page_quotes_a_button_when_its_code_has_a_fix() {
-        for code in AT_A_WORKSPACE.iter().chain([&&codes::DISK_FILLING]) {
+        let others = [&&codes::DISK_FILLING, &&codes::CHECK_BACKUP_DRIVE];
+        for code in AT_A_WORKSPACE.iter().chain(others) {
             let page = lil_protocol::explanations::page(code.code).expect("its page");
             let fixes = codes_meta::meta(code.code).expect("its row").fixes;
             assert_eq!(

@@ -500,6 +500,11 @@ fn doctor_list_names_every_check() {
             };
             format!("{id} check.{id} {runs}")
         })
+        .chain(
+            // No drive's, as there is none.
+            ["backup.restic", "backup.destinations", "backup.age"]
+                .map(|id| format!("{id} check.{id} start")),
+        )
         .chain(["git_floor", "torch_build"].map(|id| format!("{id} check.{id} start")))
         .collect();
     let first_three = |line: &&str| {
@@ -546,6 +551,28 @@ fn doctor_check_runs_one() {
     let unknown = env.lil(&["doctor", "--check", "no.such"]);
     assert_eq!(unknown.code, 2, "{unknown:?}");
     assert!(unknown.stderr.contains("no check no.such"), "{unknown:?}");
+}
+
+/// A backup check alone: with no default workspace too, and only a problem exits 1.
+#[test] // spec: QA-108, OPS-103
+fn doctor_check_runs_a_backup_check() {
+    let env = TestEnv::new();
+    let run = |id: &str| {
+        let out = env.lil(&["doctor", "--check", id]);
+        assert_eq!(out.code, 0, "{out:?}");
+        printed(&out).join("\n")
+    };
+    assert_eq!(run("backup.age"), "skipped: no default workspace; skipped");
+    assert_eq!(
+        run("backup.destinations"),
+        "warning: backups: no backup drive yet; add one in the Backups panel"
+    );
+    // The next core has a default workspace.
+    let stop = env.lil(&["core", "stop"]);
+    assert_eq!(stop.code, 0, "{stop:?}");
+    let ws = env.make_workspace("backed up");
+    env.register_workspace(&ws, true);
+    assert_eq!(run("backup.age"), "warning: last backup: none yet");
 }
 
 #[test] // spec: OPS-006, QA-108

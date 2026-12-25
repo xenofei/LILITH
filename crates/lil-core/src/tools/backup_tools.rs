@@ -847,6 +847,21 @@ fn doctor_words(message: &str) -> String {
     run::plain(message).trim_end_matches('.').to_string()
 }
 
+/// One backup check's result: its id, its state (`workspace.doctor`'s) and its detail.
+pub(crate) type DoctorLine = (String, &'static str, String);
+
+/// The ids of the drives' checks: this, then the destination's id.
+pub(crate) const DRIVE_CHECK: &str = "backup.drive.";
+
+/// `backup.destinations` with no destination.
+const NO_DRIVE_YET: &str = "backups: no backup drive yet; add one in the Backups panel";
+
+/// `backup.destinations` when the list of them can't be read.
+fn destinations_unread(why: &records::Unreadable) -> DoctorLine {
+    let detail = format!("backups: {}", why.words());
+    ("backup.destinations".to_string(), "problem", detail)
+}
+
 /// `lil doctor`'s line for a drive whose password here doesn't open its backups.
 const DOCTOR_WRONG_PASSWORD: &str =
     "the password on this PC doesn't open its backups; run lil backup reconnect";
@@ -4269,55 +4284,26 @@ impl Backups {
     // workspace.doctor's backup checks
     // -----------------------------------------------------------------------------------------
 
+    /// The backup drives the checks look at, by destination id (`backup.drive.<id>`), or `None`
+    /// when the list of them can't be read.
+    pub(crate) fn doctor_drives(&self) -> Option<Vec<String>> {
+        let records = records::read(&self.env).ok()?;
+        let shown = self.visible(records);
+        Some(shown.into_iter().map(|(r, _)| r.id).collect())
+    }
+
     /// `lil doctor`'s backup checks (Appendix L "`lil doctor`'s backup checks"), as
     /// `(id, state, detail)`: `backup.restic`, then `backup.destinations` when there is no
     /// destination, one `backup.drive.<destination id>` per destination, and `backup.age`, the
     /// newest backup of `workspace` (the doctor's) on any of them. A drive's repository is
     /// opened with `snapshots` (its operation open, a stale lock unlocked once), except while a
     /// run or restore is out. No path is in any detail.
-    pub(crate) async fn doctor_checks(
-        &self,
-        workspace: &str,
-    ) -> Vec<(String, &'static str, String)> {
-        let mut checks = Vec::new();
-        let (exe, pin) = (self.setup.restic_exe.clone(), self.setup.restic_pin.clone());
-        let version = pin.version.clone();
-        let state = blocking(move || pin::check(&exe, &pin)).await;
-        checks.push(match state {
-            pin::ExeState::Matches => (
-                "backup.restic".to_string(),
-                "ok",
-                format!("backup tool: restic {version}, matching its pin"),
-            ),
-            pin::ExeState::Missing => (
-                "backup.restic".to_string(),
-                "problem",
-                format!("backup tool: {}", pin::MISSING),
-            ),
-            pin::ExeState::Mismatch => (
-                "backup.restic".to_string(),
-                "problem",
-                format!("backup tool: {}", pin::MISMATCH),
-            ),
-            pin::ExeState::Unreadable => (
-                "backup.restic".to_string(),
-                "problem",
-                format!("backup tool: {}", pin::UNREADABLE),
-            ),
-            pin::ExeState::Linked => (
-                "backup.restic".to_string(),
-                "problem",
-                format!("backup tool: {}", pin::LINKED),
-            ),
-        });
+    pub(crate) async fn doctor_checks(&self, workspace: &str) -> Vec<DoctorLine> {
+        let mut checks = vec![self.restic_check().await];
         let shown = match records::read(&self.env) {
             Ok(records) => self.visible(records),
             Err(why) => {
-                checks.push((
-                    "backup.destinations".to_string(),
-                    "problem",
-                    format!("backups: {}", why.words()),
-                ));
+                checks.push(destinations_unread(&why));
                 return checks;
             }
         };
@@ -4325,76 +4311,145 @@ impl Backups {
             checks.push((
                 "backup.destinations".to_string(),
                 "warning",
-                "backups: no backup drive yet; add one in the Backups panel".to_string(),
+                NO_DRIVE_YET.to_string(),
             ));
         }
         let volumes = self.volumes().await;
-        let db = self.states.suite();
+        let mut history = Vec::new();
+        for (record, checking) in shown {
+            let learned = self.learned_of(&record).await;
+            history.push((record.id.clone(), learned.is_some()));
+            checks.push(
+                self.drive_line(&record, checking, learned.as_ref(), &volumes)
+                    .await,
+            );
+        }
+        checks.push(self.age_check(workspace, history).await);
+        checks
+    }
+
+    /// The backup check `id` alone (`diagnostics.check_run`, or by itself), which opens no other
+    /// drive; `age_of` is the workspace whose newest backup `backup.age` is about, and `None` for
+    /// every other check. `backup.destinations`, which `workspace.doctor` leaves out while there is
+    /// a drive, is `ok` then, saying so; the check of a drive that isn't listed looks at nothing,
+    /// so it is `skipped`.
+    pub(crate) async fn doctor_check(&self, id: &str, age_of: Option<&str>) -> DoctorLine {
+        if id == "backup.restic" {
+            return self.restic_check().await;
+        }
+        let line = |state, detail: &str| (id.to_string(), state, detail.to_string());
+        let shown = match records::read(&self.env) {
+            Ok(records) => self.visible(records),
+            Err(why) if id == "backup.destinations" => return destinations_unread(&why),
+            Err(why) => {
+                let why = why.words();
+                return line("skipped", &format!("this wasn't checked: {why}; skipped"));
+            }
+        };
+        if id == "backup.destinations" {
+            return match shown.is_empty() {
+                true => line("warning", NO_DRIVE_YET),
+                false => line("ok", "backups: the list of backup drives can be read"),
+            };
+        }
+        if let Some(workspace) = age_of {
+            let mut history = Vec::new();
+            for (record, _) in shown {
+                let read = self.learned_of(&record).await.is_some();
+                history.push((record.id, read));
+            }
+            return self.age_check(workspace, history).await;
+        }
+        let drive = id.strip_prefix(DRIVE_CHECK);
+        let Some((record, checking)) = shown.into_iter().find(|(r, _)| drive == Some(&r.id)) else {
+            return line("skipped", "this backup drive was removed; skipped");
+        };
+        let learned = self.learned_of(&record).await;
+        let volumes = self.volumes().await;
+        self.drive_line(&record, checking, learned.as_ref(), &volumes)
+            .await
+    }
+
+    /// `backup.restic`: the tool against its pin.
+    async fn restic_check(&self) -> DoctorLine {
+        let (exe, pin) = (self.setup.restic_exe.clone(), self.setup.restic_pin.clone());
+        let version = pin.version.clone();
+        let (state, found) = match blocking(move || pin::check(&exe, &pin)).await {
+            pin::ExeState::Matches => ("ok", format!("restic {version}, matching its pin")),
+            pin::ExeState::Missing => ("problem", pin::MISSING.to_string()),
+            pin::ExeState::Mismatch => ("problem", pin::MISMATCH.to_string()),
+            pin::ExeState::Unreadable => ("problem", pin::UNREADABLE.to_string()),
+            pin::ExeState::Linked => ("problem", pin::LINKED.to_string()),
+        };
+        let detail = format!("backup tool: {found}");
+        ("backup.restic".to_string(), state, detail)
+    }
+
+    /// What `record`'s runs learned; `None`, logged, when it can't be read.
+    async fn learned_of(&self, record: &Record) -> Option<records::Learned> {
+        let read = match self.fp.hit("backup.learned_read") {
+            Ok(()) => records::learned(self.states.suite(), &record.id).await,
+            Err(e) => Err(StateError::Io(e.to_string())),
+        };
+        read.map_err(|e| {
+            tracing::warn!(destination = %record.id, kind = e.kind(), "what this backup drive's runs learned can't be read");
+        })
+        .ok()
+    }
+
+    /// `backup.drive.<destination id>`, with what its runs `learned` (`None`: it can't be read).
+    async fn drive_line(
+        &self,
+        record: &Record,
+        checking: bool,
+        learned: Option<&records::Learned>,
+        volumes: &[Volume],
+    ) -> DoctorLine {
+        let (state, detail) = match learned {
+            None => ("problem", DOCTOR_HISTORY_UNREAD.to_string()),
+            Some(_) if checking => (
+                "warning",
+                "LILITH is checking this drive's backups".to_string(),
+            ),
+            Some(learned) => self.drive_check(record, learned, volumes).await,
+        };
+        (
+            format!("{DRIVE_CHECK}{}", record.id),
+            state,
+            format!("backup drive {}: {detail}", record.label),
+        )
+    }
+
+    /// `backup.age`: the newest backup of `workspace` on any of the drives of `history`, each
+    /// with whether what its runs learned could be read.
+    async fn age_check(&self, workspace: &str, history: Vec<(String, bool)>) -> DoctorLine {
         let mut newest_ok = None;
         let mut unread = false;
-        for (record, checking) in shown {
-            let read = match self.fp.hit("backup.learned_read") {
-                Ok(()) => records::learned(db, &record.id).await,
-                Err(e) => Err(StateError::Io(e.to_string())),
-            };
-            let learned = match read {
-                Ok(learned) => learned,
-                Err(e) => {
-                    tracing::warn!(destination = %record.id, kind = e.kind(), "what this backup drive's runs learned can't be read");
-                    unread = true;
-                    checks.push((
-                        format!("backup.drive.{}", record.id),
-                        "problem",
-                        format!("backup drive {}: {DOCTOR_HISTORY_UNREAD}", record.label),
-                    ));
-                    continue;
-                }
-            };
-            match records::workspace_ok(db, &record.id, workspace).await {
+        for (id, read) in history {
+            if !read {
+                unread = true;
+                continue;
+            }
+            match records::workspace_ok(self.states.suite(), &id, workspace).await {
                 Ok(at) => newest_ok = newest_ok.max(at),
                 Err(e) => {
-                    tracing::warn!(destination = %record.id, kind = e.kind(), "this workspace's backups to the drive can't be read");
+                    tracing::warn!(destination = %id, kind = e.kind(), "this workspace's backups to the drive can't be read");
                     unread = true;
                 }
             }
-            let (state, detail) = if checking {
-                (
-                    "warning",
-                    "LILITH is checking this drive's backups".to_string(),
-                )
-            } else {
-                self.drive_check(&record, &learned, &volumes).await
-            };
-            checks.push((
-                format!("backup.drive.{}", record.id),
-                state,
-                format!("backup drive {}: {detail}", record.label),
-            ));
         }
         let now = self.now();
-        checks.push(match newest_ok {
-            _ if unread => (
-                "backup.age".to_string(),
-                "problem",
-                format!("last backup: {DOCTOR_HISTORY_UNREAD}"),
-            ),
-            None => (
-                "backup.age".to_string(),
-                "warning",
-                "last backup: none yet".to_string(),
-            ),
+        let (state, found) = match newest_ok {
+            _ if unread => ("problem", DOCTOR_HISTORY_UNREAD.to_string()),
+            None => ("warning", "none yet".to_string()),
             Some(at) if now - at >= status::WARN_AFTER_SECS => (
-                "backup.age".to_string(),
                 "warning",
-                format!("last backup: {} days ago; back up now", (now - at) / 86_400),
+                format!("{} days ago; back up now", (now - at) / 86_400),
             ),
-            Some(at) => (
-                "backup.age".to_string(),
-                "ok",
-                format!("last backup: {}", status::when(now - at)),
-            ),
-        });
-        checks
+            Some(at) => ("ok", status::when(now - at)),
+        };
+        let detail = format!("last backup: {found}");
+        ("backup.age".to_string(), state, detail)
     }
 
     /// One destination's doctor line, its state and the words after its label.
@@ -4434,12 +4489,13 @@ impl Backups {
             return ("problem", DOCTOR_WRONG_PASSWORD.to_string());
         }
         if self.busy_now() {
+            // Not looked at, so neither a problem nor a pass.
             let detail = if self.shared.lock.reconnecting() {
                 "connected; its backups aren't opened while LILITH reconnects a backup drive"
             } else {
                 "connected; its backups aren't opened while a backup or a restore runs"
             };
-            return ("ok", detail.to_string());
+            return ("skipped", detail.to_string());
         }
         let operation = self.shared.operations.open(&record.id, None);
         let restic = self.probe(RepoAddr::Folder(repo), &record.id, &operation);

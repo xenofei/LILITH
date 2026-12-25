@@ -1092,11 +1092,13 @@ function quietWorkspaces() {
 }
 
 // Findings at places the core doesn't look at any more (findings.rs, "Not checked any more"): a
-// workspace that is neither open nor the default, and a drive that holds none of the folders.
+// workspace that is neither open nor the default, a drive that holds none of the folders, and a
+// backup drive that was removed.
 function notCheckedFindings() {
     return [
         finding({id: "F-0a1b40", place: "workspace:fedcba9876543210", state: "ongoing", not_checked: true}),
-        finding({id: "F-0a1b41", code: "disk.filling", place: "volume:0a1b2c3d-0000-4000-8000-00000000000a", not_checked: true})
+        finding({id: "F-0a1b41", code: "disk.filling", place: "volume:0a1b2c3d-0000-4000-8000-00000000000a", not_checked: true}),
+        finding({id: "F-0a1b42", code: "check.backup.drive", place: "check:backup.drive.dst_0a1b2c3d", not_checked: true})
     ]
 }
 
