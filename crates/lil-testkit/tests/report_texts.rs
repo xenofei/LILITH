@@ -90,7 +90,8 @@ const LOGGED: &[&str] = &[
 
 /// The debug forms (`?value`) log lines write, by file: each a number, a time or a word of a
 /// fixed set, an id, a name ComfyUI gave a file, or workspace paths, which the path rule cuts.
-/// None has a field for the name of a project, an asset or a collection.
+/// None has a field for the name of a project, an asset or a collection. An error's kind
+/// (`e.kind()`) and a time that passed (`start.elapsed()`) need no entry.
 const DEBUGGED: &[(&str, &[&str])] = &[
     ("crates/lil-core/src/docs/holds.rs", &["e"]),
     (
@@ -135,16 +136,10 @@ const DEBUGGED: &[(&str, &[&str])] = &[
         "crates/lil-core/src/workspace.rs",
         &["recovered", "put_back", "warnings", "access"],
     ),
-    ("crates/lil-qt/src/exports.rs", &["e.kind()"]),
     (
         "crates/lil-qt/src/qt/confirm_input.rs",
         &["kind", "msg.origin", "msg.device"],
     ),
-    ("crates/lil-qt/src/qt/csv_export.rs", &["e.kind()"]),
-    ("crates/lil-qt/src/qt/exports_bridge.rs", &["e.kind()"]),
-    ("crates/lil-qt/src/qt/layout.rs", &["e.kind()"]),
-    ("crates/lil-qt/src/qt/setup_bridge.rs", &["e.kind()"]),
-    ("crates/lil-qt/src/setup.rs", &["e.kind()"]),
 ];
 
 /// What a whole value is called where a log line writes it, but for the end `_json`: any of
@@ -284,7 +279,7 @@ fn the_whole_values_are_told_from_their_parts() {
         let (_, args) = log_lines(source).remove(0);
         written(&args)
             .iter()
-            .any(|v| holds_whole(v, true, &["e.kind()"]))
+            .any(|v| holds_whole(v, true, &["step.phase()"]))
     };
     for bad in [
         r#"tracing::warn!(error = %error_json, "failed");"#,
@@ -296,6 +291,14 @@ fn the_whole_values_are_told_from_their_parts() {
         r#"tracing::warn!("failed: {error:?}");"#,
         r#"tracing::warn!("failed: {}", args.result);"#,
         r#"tracing::warn!("failed: {data}");"#,
+        r#"tracing::warn!("failed: {:?}", outcome);"#,
+        r#"tracing::warn!("{} failed: {:#?}", tool, outcome);"#,
+        r#"tracing::warn!("failed: {0:?}", outcome);"#,
+        r#"tracing::warn!(said = %format!("{outcome:?}"), "failed");"#,
+        r#"tracing::warn!(said = format!("{:?}", result), "failed");"#,
+        r#"tracing::warn!(error = %serde_json::to_string(&e).unwrap(), "failed");"#,
+        r#"tracing::warn!(answer = tracing::field::debug(&outcome), "failed");"#,
+        r#"tracing::warn!(error = %e.data.clone().unwrap_or_default(), "failed");"#,
     ] {
         assert!(whole(bad), "{bad}");
     }
@@ -303,6 +306,9 @@ fn the_whole_values_are_told_from_their_parts() {
         r#"tracing::warn!(code = %error.code, trace_id, "failed");"#,
         r#"tracing::warn!(warnings = recorded.warnings.len(), "recorded");"#,
         r#"tracing::warn!(kind = ?e.kind(), error = %e, "failed");"#,
+        r#"tracing::warn!(took = ?start.elapsed(), phase = ?step.phase(), "failed");"#,
+        r#"tracing::warn!("{} failed after {:?}: {}", tool, start.elapsed(), e);"#,
+        r#"tracing::warn!(folder = %format!("{rel}/x"), "failed");"#,
         r#"tracing::warn!(project = data["project"].as_str(), "{message}: {}", e.message);"#,
     ] {
         assert!(!whole(good), "{good}");
@@ -326,18 +332,30 @@ fn log_lines(code: &str) -> Vec<(usize, Vec<String>)> {
 }
 
 /// The values a log line writes, each with its sigil: a field's (`name = %value`, `?value`), a
-/// placeholder's in its message, and one its message is given.
+/// placeholder's in its message, and one its message is given (`{:?}` or `{0:?}` a `?`).
 fn written(args: &[String]) -> Vec<String> {
     let mut out = Vec::new();
+    // Which of the values after the message, by their order, a placeholder writes with `?`.
+    let mut debugs: Option<Vec<usize>> = None;
+    let mut given = 0..;
     for arg in args.iter().map(|a| a.trim()) {
         if arg.starts_with('"') {
             let (text, _) = literal(arg);
+            let mut next = 0..;
+            let debugs = debugs.insert(Vec::new());
             for part in text.replace("{{", "").split('{').skip(1) {
                 let inside = part.split('}').next().unwrap_or(part);
                 let (name, format) = inside.split_once(':').unwrap_or((inside, ""));
-                let sigil = if format.contains('?') { '?' } else { '%' };
-                if !name.is_empty() {
-                    out.push(format!("{sigil}{name}"));
+                let debug = format.contains('?');
+                let place = if name.is_empty() {
+                    next.next()
+                } else {
+                    name.parse().ok()
+                };
+                match place {
+                    Some(place) if debug => debugs.push(place),
+                    Some(_) => {}
+                    None => out.push(format!("{}{name}", if debug { '?' } else { '%' })),
                 }
             }
             continue;
@@ -346,19 +364,36 @@ fn written(args: &[String]) -> Vec<String> {
             name.chars()
                 .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
         });
-        out.push(field.map_or(arg, |(_, value)| value.trim()).to_string());
+        let value = field.map_or(arg, |(_, value)| value.trim());
+        let place = debugs
+            .as_ref()
+            .and_then(|d| given.next().map(|g| d.contains(&g)));
+        let sigil = if place == Some(true) { "?" } else { "" };
+        out.push(format!("{sigil}{value}"));
     }
     out
 }
 
-/// Whether `value` writes a whole value: a debug form `debugged` doesn't list, or one of
-/// [`WHOLE`]. In the app (`app`) an `error` is the core's JSON too.
+/// Whether `value` writes a whole value: a debug form `debugged` doesn't list (an error's kind
+/// and a time that passed need no entry), a debug form or JSON made in the line itself, or one
+/// of [`WHOLE`]. In the app (`app`) an `error` is the core's JSON too.
 fn holds_whole(value: &str, app: bool, debugged: &[&str]) -> bool {
     if let Some(expr) = value.strip_prefix('?') {
-        return !debugged.contains(&expr);
+        let plain = expr.ends_with(".kind()") || expr.ends_with(".elapsed()");
+        return !plain && !debugged.contains(&expr);
     }
-    let expr = value.trim_start_matches(['%', '&']);
-    let expr = expr.strip_suffix(".to_string()").unwrap_or(expr);
+    let made = value.contains("format!(") && (value.contains(":?}") || value.contains(":#?}"));
+    if made || value.contains("serde_json::to_string") || value.contains("field::debug") {
+        return true;
+    }
+    let mut expr = value.trim_start_matches(['%', '&']);
+    // What only turns the same value into text or a copy.
+    while let Some(of) = [".to_string()", ".clone()", ".unwrap_or_default()"]
+        .iter()
+        .find_map(|end| expr.strip_suffix(end))
+    {
+        expr = of;
+    }
     let last = expr.rsplit('.').next().unwrap_or(expr);
     last.ends_with("_json") || WHOLE.contains(&last) || (app && last == "error")
 }
