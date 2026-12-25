@@ -405,8 +405,8 @@ fn a_forgotten_job_topic_in_the_page_has_its_seq() {
     assert_eq!(page.seqs.unwrap()["job:j_1"], 1);
 }
 
-/// Row ids are never given twice: when a prune at start empties the table (every row past 90
-/// days), this run's events still come above every earlier run's id, so the first page cuts
+/// Row ids are never given twice: when a prune has emptied the table (every row past 90
+/// days), the next run's events still come above every earlier run's id, so the first page cuts
 /// them by their seqs and doesn't take them for an earlier run's.
 #[test] // spec: APP-134, QA-105, QA-106
 fn a_run_after_a_prune_that_emptied_the_log_still_cuts_its_own_events() {
@@ -435,6 +435,10 @@ fn a_run_after_a_prune_that_emptied_the_log_still_cuts_its_own_events() {
         d.store().close();
     }
     clock.advance(lil_core::diagnostics::store::KEEP_FOR + std::time::Duration::from_secs(60));
+    // Asked for: by itself, the store waits a day after so long a silence (a clock may be wrong).
+    let store = Store::open(&store_path(&env), clock.clone());
+    store.prune(clock.utc_now());
+    store.close();
     let (bus, d) = open();
     let cut = bus.seqs();
     bus.publish("telemetry", alert("d"));
