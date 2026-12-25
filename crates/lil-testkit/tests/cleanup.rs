@@ -9,15 +9,20 @@
 //! `cargo nextest run -p lil-testkit --run-ignored only -E 'test(leave_no_test_root)'`.
 //!
 //! It also checks the test registry roots: a `TestEnv` names its owner in its root and its drop
-//! removes it, and the sweep of the roots killed tests leave behind
-//! ([`lil_testkit::env::sweep_test_registry_roots`]) follows its rule, checked over a fake
-//! registry ([`lil_testkit::env::sweep_with`]) so no other run's key can be hit.
+//! removes it, and the sweep of what killed tests leave ([`lil_testkit::env::sweep`]) follows its
+//! rule, checked over a fake registry so no other run's key can be hit. How often it runs
+//! ([`lil_testkit::env::sweep_when_due`]) is checked with a mutex and a stamp folder of the test's
+//! own.
 
-use std::path::Path;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
-use lil_platform::desktop::{TestRegistryRoot, test_registry_roots};
+use lil_platform::desktop::{TestRegistryRoot, test_registry_root};
+use lil_testkit::env::{Leftovers, SweepEntry, sweep};
 
 /// The five tests, as `(test binary, test name)`.
 const TESTS: [(&str, &str); 5] = [
@@ -101,6 +106,9 @@ fn reg(args: &[&str]) -> bool {
         .success()
 }
 
+const HOUR: Duration = Duration::from_secs(60 * 60);
+const MINUTE: Duration = Duration::from_secs(60);
+
 /// A root as the sweep sees it, last written `age` before `now`.
 fn root(id: &str, owner: Option<&str>, now: SystemTime, age: Duration) -> TestRegistryRoot {
     TestRegistryRoot {
@@ -110,68 +118,237 @@ fn root(id: &str, owner: Option<&str>, now: SystemTime, age: Duration) -> TestRe
     }
 }
 
-/// A killed test leaves its `HKCU\Software\LILITH-test-<id>` key (Task 3's review M9). The
-/// sweep's rule, over a fake registry so no real key of another worktree can be hit: a key is
-/// removed only when at least an hour old, and either its owner is dead (its folder may be
-/// left: a killed test leaves both) or, naming no owner, no `lil-testenv-*<id>-*` folder is
-/// left; a failed removal doesn't stop the rest.
-#[test] // spec: QA-038
-fn leftover_test_registry_keys_are_swept() {
-    let now = SystemTime::now();
-    let hours = Duration::from_secs(2 * 60 * 60);
-    let roots = [
-        root("0000000a", None, now, hours), // an old orphan of an old test kit
-        root("0000000b", Some("dead"), now, hours), // an old orphan whose owner ended
-        root("0000000c", None, now, Duration::from_secs(5 * 60)), // fresh: a test still running
-        root("0000000d", Some("live"), now, hours), // its owner still runs
-        root("0000000e", None, now, hours), // its folder is there
-        root("0000000f", None, now, hours), // its labelled folder is there
-        root("00000010", None, now, hours), // can't be removed
-        root("00000011", None, now, hours), // removed after the failure
-        root("00000013", Some("dead"), now, hours), // a killed test: dead owner, folder left
-        root("00000014", Some("live"), now, hours), // a live owner with its folder: kept
-        TestRegistryRoot {
-            // Written after `now` (a clock change): kept.
-            last_written: now + hours,
-            ..root("00000012", None, now, hours)
-        },
-    ];
-    let folders = [
-        "lil-testenv-0000000e-x1y2z3".to_string(),
-        "lil-testenv-Ünïcödé space-0000000f-a1b2c3".to_string(),
-        // Not a TestEnv folder, and the id doesn't end a segment: neither counts.
-        "lil-other-0000000a-a1b2c3".to_string(),
-        "lil-testenv-0000000b0-a1b2c3".to_string(),
-        "lil-testenv-00000013-k1l2m3".to_string(),
-        "lil-testenv-00000014-n1o2p3".to_string(),
-    ];
-    let alive = |owner: &str| owner == "live";
-    let mut asked = Vec::new();
-    let mut remove = |id: &str| {
-        asked.push(id.to_string());
-        if id == "00000010" {
-            Err(std::io::Error::other("access denied"))
-        } else {
-            Ok(())
-        }
-    };
-    let sweep = lil_testkit::env::sweep_with(&roots, &folders, now, &alive, &mut remove);
+/// A folder entry as the sweep sees it, last written `age` before `now`.
+fn entry(name: &str, is_dir: bool, now: SystemTime, age: Duration) -> SweepEntry {
+    SweepEntry {
+        path: PathBuf::from(r"C:\scratch").join(name),
+        is_dir,
+        modified: now - age,
+    }
+}
 
+/// A registry of the test's own; the owner "live" runs. It notes what it is asked, in order.
+#[derive(Default)]
+struct Fake {
+    roots: BTreeMap<String, TestRegistryRoot>,
+    unreadable: Vec<&'static str>,
+    stuck: Vec<&'static str>,
+    asked: RefCell<Vec<String>>,
+}
+
+impl Fake {
+    fn with(roots: impl IntoIterator<Item = TestRegistryRoot>) -> Fake {
+        Fake {
+            roots: roots.into_iter().map(|r| (r.id.clone(), r)).collect(),
+            ..Fake::default()
+        }
+    }
+
+    fn note(&self, what: &str, name: &str) {
+        self.asked.borrow_mut().push(format!("{what} {name}"));
+    }
+
+    /// What it was asked since the last call, but the lines that start with `without`.
+    fn take(&self, without: &str) -> Vec<String> {
+        let mut asked = self.asked.take();
+        asked.retain(|line| without.is_empty() || !line.starts_with(without));
+        asked
+    }
+}
+
+impl Leftovers for Fake {
+    fn root(&self, id: &str) -> io::Result<Option<TestRegistryRoot>> {
+        self.note("look up", id);
+        if self.unreadable.contains(&id) {
+            return Err(io::Error::other("access denied"));
+        }
+        Ok(self.roots.get(id).cloned())
+    }
+
+    fn alive(&self, owner: &str) -> bool {
+        owner == "live"
+    }
+
+    fn remove_root(&self, id: &str) -> io::Result<()> {
+        self.note("key", id);
+        if self.stuck.contains(&id) {
+            return Err(io::Error::other("access denied"));
+        }
+        Ok(())
+    }
+
+    fn remove_folder(&self, path: &Path) {
+        self.note("folder", &path.file_name().unwrap().to_string_lossy());
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+/// The sweep asks for the registry roots of the ids that old folders name, and for no other: a
+/// listing of `HKCU\Software` holds up every process start. A root goes before its folders, and
+/// one that can't be read, or removed, keeps them, since nothing else leads to it.
+#[test] // spec: QA-038
+fn the_sweep_looks_up_only_the_ids_folders_name() {
+    let now = SystemTime::now();
+    let old = 2 * HOUR;
+    let mut fake = Fake::with([
+        root("0000000a", Some("dead"), now, old),
+        root("0000000b", Some("dead"), now, old),
+        root("0000000c", Some("dead"), now, old),
+        root("0000000d", Some("dead"), now, old), // no folder names it: it stays
+        root("0000000e", Some("dead"), now, old), // only a new folder does
+    ]);
+    fake.unreadable = vec!["0000000b"];
+    fake.stuck = vec!["0000000c"];
+    let entries = vec![
+        entry("LILITH-test-0000000a", true, now, old),
+        entry("lil-testenv-0000000a-x1y2z3", true, now, old),
+        entry("lil-testenv-0000000b-x1y2z3", true, now, old),
+        entry("lil-testenv-0000000c-x1y2z3", true, now, old),
+        entry("LILITH-test-0000000c", true, now, old),
+        entry("lil-testenv-0000000e-x1y2z3", true, now, MINUTE),
+        entry("LILITH-test-0000000f", true, now, old), // its root is gone
+    ];
+    let swept = sweep(entries, "", now, 40, &fake);
     assert_eq!(
-        asked,
-        ["0000000a", "0000000b", "00000010", "00000011", "00000013"]
-    );
-    assert_eq!(
-        sweep.removed,
+        fake.take(""),
         [
-            r"HKCU\Software\LILITH-test-0000000a",
-            r"HKCU\Software\LILITH-test-0000000b",
-            r"HKCU\Software\LILITH-test-00000011",
-            r"HKCU\Software\LILITH-test-00000013",
+            "look up 0000000a",
+            "key 0000000a",
+            "folder LILITH-test-0000000a",
+            "folder lil-testenv-0000000a-x1y2z3",
+            "look up 0000000b",
+            "look up 0000000c",
+            "key 0000000c",
+            "look up 0000000f",
+            "folder LILITH-test-0000000f",
         ]
     );
-    assert_eq!(sweep.failed.len(), 1, "{sweep:?}");
-    assert_eq!(sweep.failed[0].0, r"HKCU\Software\LILITH-test-00000010");
+    let failed: Vec<&str> = swept.failed.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(
+        failed,
+        [
+            r"HKCU\Software\LILITH-test-0000000b",
+            r"HKCU\Software\LILITH-test-0000000c",
+        ]
+    );
+}
+
+/// The rule: a root goes only when at least an hour old and its owner, if it names one, is dead;
+/// a folder goes only when it is a directory of a `TestEnv`'s name, that old, and has no root.
+#[test] // spec: QA-038
+fn only_old_leftovers_without_a_live_owner_are_swept() {
+    let now = SystemTime::now();
+    let old = 2 * HOUR;
+    let fake = Fake::with([
+        root("0000000b", Some("live"), now, old),
+        root("0000000c", Some("dead"), now, 5 * MINUTE), // too new, so its folder waits
+        root("0000000d", None, now, old),                // an older test kit's
+        root("0000000e", None, now, old),                // the same, with a new folder
+        root("0000000f", Some("dead"), now, old),        // a new folder beside the old one
+        TestRegistryRoot {
+            // Written after `now` (a clock change): kept.
+            last_written: now + old,
+            ..root("00000010", Some("dead"), now, old)
+        },
+    ]);
+    let entries = vec![
+        entry("lil-testenv-Ünïcödé space-0000000a-a1b2c3", true, now, old),
+        entry("lil-testenv-0000000b-x1y2z3", true, now, old),
+        entry("lil-testenv-0000000c-x1y2z3", true, now, old),
+        entry("lil-testenv-0000000d-x1y2z3", true, now, old),
+        entry("lil-testenv-0000000e-x1y2z3", true, now, old),
+        entry("LILITH-test-0000000e", true, now, MINUTE),
+        entry("lil-testenv-0000000f-x1y2z3", true, now, old),
+        entry("LILITH-test-0000000f", true, now, MINUTE),
+        entry("lil-testenv-00000010-x1y2z3", true, now, old),
+        entry("lil-testenv-00000011-x1y2z3", true, now + old, old - MINUTE), // from the future
+        entry("lil-testenv-00000012-x1y2z3", false, now, old),               // a file
+        entry("lil-testenv-leftovers.log", false, now, old),
+        entry("lil-testenv-a1b2c3", true, now, old), // the old form, without an id
+        entry("lil-testenv-0000001A-x1y2z3", true, now, old), // not lowercase hex
+        entry("LILITH-test-topbarcheck", true, now, old), // a script's
+        entry("LILITH-test-00000013-extra", true, now, old),
+        entry("LILITH", true, now, old),
+        entry("other-0000000a-x1y2z3", true, now, old),
+    ];
+    let swept = sweep(entries, "", now, 40, &fake);
+    assert_eq!(
+        fake.take("look up"),
+        [
+            "folder lil-testenv-Ünïcödé space-0000000a-a1b2c3",
+            "key 0000000d",
+            "folder lil-testenv-0000000d-x1y2z3",
+            "key 0000000f",
+            "folder lil-testenv-0000000f-x1y2z3",
+        ]
+    );
+    assert!(swept.failed.is_empty(), "{swept:?}");
+}
+
+/// A sweep looks up at most its limit of ids and removes at most as many folders, and the next
+/// one goes on where it ended: leftovers that have to stay never take the others' turn.
+#[test] // spec: QA-038
+fn a_sweep_goes_on_where_the_last_one_ended() {
+    let now = SystemTime::now();
+    let old = 2 * HOUR;
+    let kept = (0..5).map(|i| root(&format!("0000000{i}"), Some("live"), now, old));
+    let fake = Fake::with(kept);
+    let mut entries: Vec<_> = (0..6)
+        .map(|i| entry(&format!("lil-testenv-0000000{i}-x1y2z3"), true, now, old))
+        .collect();
+    let mut last = String::new();
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        last = sweep(entries.clone(), &last, now, 2, &fake).last;
+        seen.push(fake.take(""));
+    }
+    let look_up = |a: u32, b: u32| vec![format!("look up {a:08x}"), format!("look up {b:08x}")];
+    let mut third = look_up(4, 5);
+    third.push("folder lil-testenv-00000005-x1y2z3".to_string());
+    assert_eq!(seen, [look_up(0, 1), look_up(2, 3), third, look_up(0, 1)]);
+
+    // Three folders of one id: two now, and the third when its turn comes again.
+    entries.truncate(1);
+    entries.extend(["a", "b", "c"].map(|tail| {
+        let name = format!("lil-testenv-00000009-{tail}");
+        entry(&name, true, now, old)
+    }));
+    let swept = sweep(entries, "00000005", now, 2, &fake);
+    assert_eq!(swept.last, "00000009");
+    assert_eq!(fake.take("look up").len(), 2);
+}
+
+/// The sweep over real folders (scratch ones, so no other run's folder can be hit), which it
+/// finds itself. Time is read as two hours on, so the fresh folders are old.
+#[test] // spec: QA-038
+fn the_sweep_finds_and_removes_real_folders() {
+    let temp = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let make = |dir: &Path, name: &str| {
+        let dir = dir.join(name);
+        std::fs::create_dir_all(dir.join("local")).unwrap();
+        std::fs::write(dir.join("local").join("f.txt"), name).unwrap();
+        dir
+    };
+    let doomed = [
+        make(temp.path(), "lil-testenv-00000010-x1y2z3"),
+        make(local.path(), "LILITH-test-00000010"),
+        make(local.path(), "LILITH-test-00000011"),
+    ];
+    let kept = [
+        make(temp.path(), "lil-testenv-0000001a-x1y2z3"),
+        make(local.path(), "LILITH-test-topbarcheck"),
+    ];
+    let file = temp.path().join("lil-testenv-0000001b-x1y2z3");
+    std::fs::write(&file, "a file").unwrap();
+
+    let now = SystemTime::now() + 2 * HOUR;
+    let fake = Fake::with([root("0000001a", Some("live"), now, MINUTE)]);
+    let dirs = [temp.path().to_path_buf(), local.path().to_path_buf()];
+    let entries = lil_testkit::env::folders_with_ids(&dirs).unwrap();
+    sweep(entries, "", now, 40, &fake);
+    assert!(doomed.iter().all(|d| !d.exists()), "{:?}", fake.take(""));
+    assert!(kept.iter().all(|d| d.exists()) && file.exists());
 }
 
 /// The owner test: this process is alive; the same pid with another start time, or a value that
@@ -188,174 +365,108 @@ fn a_root_owner_is_alive_only_as_this_very_process() {
     }
 }
 
-/// The keys `HKCU\Software\<name>` this test made, removed by exact name when it ends.
-struct Made<'a>(&'a [String]);
-
-impl Drop for Made<'_> {
-    fn drop(&mut self) {
-        for name in self.0 {
-            let _ = reg(&["delete", &format!(r"HKCU\Software\{name}"), "/f"]);
-        }
-    }
-}
-
-/// A `TestEnv`'s registry root names its owner from the start and is listed with it (read-only:
-/// nothing but this test's own keys is written or removed); keys of another shape are never
-/// listed; and the drop removes the root with everything a doctor `y` would write below it.
+/// A `TestEnv`'s registry root names its owner from the start and is found by its id (nothing but
+/// this test's own key is written or removed); one that is there but can't be read is an error,
+/// never absent; and the drop removes the root with everything a doctor `y` would write below it.
 #[test] // spec: QA-038
 fn a_test_env_owns_its_registry_root_and_its_drop_removes_it() {
     let env = lil_testkit::TestEnv::new();
     let id = env.env.channel().to_string();
     let id = id.strip_prefix("test-").unwrap().to_string();
-    // The listing enumerates by index, so a key another test process deletes meanwhile can make
-    // it skip one: it is read again, at most 5 times in all, 50 ms apart, until ours is listed.
-    let mut listed = test_registry_roots().unwrap();
-    for _ in 1..5 {
-        if listed.iter().any(|r| r.id == id) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-        listed = test_registry_roots().unwrap();
-    }
-    let ours = listed
-        .iter()
-        .find(|r| r.id == id)
-        .unwrap_or_else(|| panic!("{id} not in {listed:?}"));
+    let ours = test_registry_root(&id).unwrap().expect("our root");
+    assert_eq!(ours.id, id);
     assert_eq!(ours.owner, lil_testkit::env::process_owner());
     let age = SystemTime::now()
         .duration_since(ours.last_written)
         .unwrap_or_default();
     assert!(age < Duration::from_secs(600), "{ours:?}");
 
-    // Other shapes, made from this test's own id so no other run's key is involved.
-    let other_shapes = [
-        format!("LILITH-test-{id}0"),
-        format!("LILITH-test-{}", &id[..7]),
-        format!("LILITH-testx-{id}"),
-    ];
-    // No sweep ever removes these shapes, so they go by exact name even if the test panics.
-    let _made = Made(&other_shapes);
-    for name in &other_shapes {
-        assert!(reg(&[
-            "add",
-            &format!(r"HKCU\Software\{name}"),
-            "/v",
-            "x",
-            "/d",
-            "x",
-            "/f"
-        ]));
-    }
-    let listed = test_registry_roots().unwrap();
-    for name in &other_shapes {
-        let tail = name.split_once("-test-").map_or("", |(_, t)| t);
-        assert!(!listed.iter().any(|r| r.id == tail), "{name} listed");
-    }
-
     let key = env.env.registry_root();
     lil_platform::desktop::register_handlers(&env.env, &env.root().join("lil-image.exe")).unwrap();
     assert!(reg(&["query", &format!(r"{key}\Classes")]));
+
+    let owner = lil_platform::desktop::TEST_OWNER;
+    assert!(reg(&["delete", &key, "/v", owner, "/f"]));
+    assert_eq!(test_registry_root(&id).unwrap().unwrap().owner, None);
+    assert!(reg(&[
+        "add",
+        &key,
+        "/v",
+        owner,
+        "/t",
+        "REG_DWORD",
+        "/d",
+        "1",
+        "/f"
+    ]));
+    assert!(test_registry_root(&id).is_err(), "not a readable owner");
+
     drop(env);
-    assert!(!reg(&["query", &key]), "{key} was left after the drop");
-}
-
-/// A folder entry as the sweep sees it, last written `age` before `now`.
-fn entry(name: &str, is_dir: bool, now: SystemTime, age: Duration) -> lil_testkit::env::SweepEntry {
-    lil_testkit::env::SweepEntry {
-        path: std::path::PathBuf::from(r"C:\scratch").join(name),
-        is_dir,
-        modified: now - age,
-    }
-}
-
-/// SC-06, SC-05: the age-gated sweep of leftover test folders chooses a `lil-testenv-<id>-*`
-/// folder in `%TEMP%` or a `LILITH-test-<8 hex>` folder in the real local folder only when it is
-/// a directory, at least an hour old, and no registry root with its id has a live owner.
-#[test] // spec: QA-038
-fn old_test_folders_without_a_live_owner_are_chosen() {
-    let now = SystemTime::now();
-    let old = Duration::from_secs(2 * 60 * 60);
-    let new = Duration::from_secs(10 * 60);
-    let entries = [
-        entry("lil-testenv-0000000a-x1y2z3", true, now, old), // chosen: no root
-        entry("lil-testenv-0000000b-x1y2z3", true, now, new), // too new
-        entry("lil-testenv-0000000c-x1y2z3", true, now, old), // its root's owner is alive
-        entry("lil-testenv-0000000d-x1y2z3", true, now, old), // its root's owner is dead: chosen
-        entry("lil-testenv-Ünïcödé space-0000000e-a1b2c3", true, now, old), // labelled: chosen
-        entry("lil-testenv-0000000f-x1y2z3", false, now, old), // a file
-        entry("lil-testenv-leftovers.log", false, now, old),
-        entry("lil-testenv-a1b2c3", true, now, old), // the old no-id form
-        entry("lil-testenv-0000000A-x1y2z3", true, now, old), // not lowercase hex
-        entry("lil-testenv-00000010-x1y2z3", true, now + old, old), // modified after now
-        entry("LILITH-test-00000011", true, now, old), // a Qt cache folder: chosen
-        entry("LILITH-test-00000012", true, now, new),
-        entry("LILITH-test-topbarcheck", true, now, old), // a hand-made folder
-        entry("LILITH-test-t18uia", true, now, old),
-        entry("LILITH-test-00000013-extra", true, now, old),
-        entry("LILITH", true, now, old),
-        entry("other-0000000a-x1y2z3", true, now, old),
-    ];
-    let roots = [
-        root("0000000c", Some("live"), now, old),
-        root("0000000d", Some("dead"), now, old),
-    ];
-    let alive = |owner: &str| owner == "live";
-    let chosen: Vec<String> = lil_testkit::env::folders_to_sweep(&entries, &roots, now, &alive)
-        .iter()
-        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-        .collect();
     assert_eq!(
-        chosen,
-        [
-            "lil-testenv-0000000a-x1y2z3",
-            "lil-testenv-0000000d-x1y2z3",
-            "lil-testenv-Ünïcödé space-0000000e-a1b2c3",
-            "LILITH-test-00000011",
-        ]
+        test_registry_root(&id).unwrap(),
+        None,
+        "left after the drop"
     );
 }
 
-/// The sweep over real folders (a scratch one, so no other run's folder can be hit): what the
-/// rule chooses goes, at most `cap` per pass, and nothing else is touched. Time is read as two
-/// hours on, so the fresh folders are old.
-#[test] // spec: QA-038
-fn the_sweep_removes_what_the_rule_chooses_up_to_its_cap() {
-    let scratch = tempfile::Builder::new()
-        .prefix("lil-testkit-sweep-")
-        .tempdir()
-        .unwrap();
-    let make = |name: &str| {
-        let dir = scratch.path().join(name);
-        std::fs::create_dir_all(dir.join("local")).unwrap();
-        std::fs::write(dir.join("local").join("f.txt"), name).unwrap();
-        dir
-    };
-    let doomed: Vec<_> = (0..3)
-        .map(|i| make(&format!("lil-testenv-0000001{i}-x1y2z3")))
-        .collect();
-    let alive_dir = make("lil-testenv-0000001a-x1y2z3");
-    let by_hand = make("LILITH-test-topbarcheck");
-    let file = scratch.path().join("lil-testenv-0000001b-x1y2z3");
-    std::fs::write(&file, "a file").unwrap();
-    let log = scratch.path().join("lil-testenv-leftovers.log");
-    std::fs::write(&log, "a log").unwrap();
-
-    let now = SystemTime::now() + Duration::from_secs(2 * 60 * 60);
-    let roots = [root("0000001a", Some("live"), now, Duration::from_secs(60))];
-    let alive = |owner: &str| owner == "live";
-    let sweep =
-        |cap| lil_testkit::env::sweep_folders_in(&[scratch.path()], &roots, now, &alive, cap);
-    assert_eq!(sweep(2), 2, "the cap holds");
-    assert_eq!(doomed.iter().filter(|d| d.exists()).count(), 1);
-    assert_eq!(sweep(2), 1);
-    assert!(doomed.iter().all(|d| !d.exists()));
-    assert_eq!(sweep(2), 0);
-    assert!(alive_dir.exists() && by_hand.exists() && file.exists() && log.exists());
+/// A process's first `TestEnv` at `now`, over a mutex and a stamp folder of the test's own: the
+/// id its sweep begins after, or `None` when it doesn't sweep. The sweep ends at `ends_at`.
+fn first_test_env(lock: &str, stamp_dir: &Path, now: SystemTime, ends_at: &str) -> Option<String> {
+    let after = RefCell::new(None);
+    lil_testkit::env::sweep_when_due(lock, stamp_dir, || now, &|last| {
+        assert_eq!(after.replace(Some(last.to_string())), None, "swept twice");
+        Ok(ends_at.to_string())
+    });
+    after.into_inner()
 }
 
-/// The leftovers log is renamed aside once it is over its limit, so a report appended meanwhile
-/// starts a fresh log and is never lost; the renamed copy (`.old`) is cut to its tail, from a
-/// line start. At or below the limit it is left alone.
+/// Of the processes that start within 10 minutes only one sweeps. Later, or with a stamp from the
+/// future (a clock set back), the next one does, from where the last one ended.
+#[test] // spec: QA-038
+fn test_processes_within_the_interval_sweep_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = format!(r"Local\lil-testkit-interval-{}", std::process::id());
+    let start = SystemTime::now();
+    let at = |now, ends_at| first_test_env(&lock, dir.path(), now, ends_at);
+    assert_eq!(at(start, "a").as_deref(), Some(""), "nothing swept yet");
+    assert_eq!(at(start + 9 * MINUTE, "x"), None, "within the interval");
+    assert_eq!(at(start + 10 * MINUTE, "b").as_deref(), Some("a"), "over");
+    assert_eq!(at(start + 19 * MINUTE, "x"), None, "from the last sweep");
+    assert_eq!(at(start, "c").as_deref(), Some("b"), "a stamp to come");
+    assert_eq!(at(start + MINUTE, "x"), None, "and is right again");
+}
+
+/// A sweep that didn't end leaves no stamp, so the next process makes up for it; a stamp that
+/// can't be read or written fails nothing: each process sweeps; and a process that finds
+/// another one sweeping skips it at once.
+#[test] // spec: QA-038
+fn a_sweep_without_a_stamp_is_made_up_for_and_a_busy_one_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = format!(r"Local\lil-testkit-made-up-{}", std::process::id());
+    let now = SystemTime::now();
+    lil_testkit::env::sweep_when_due(&lock, dir.path(), || now, &|_| {
+        Err(io::Error::other("no listing"))
+    });
+    let killed = std::panic::catch_unwind(|| {
+        lil_testkit::env::sweep_when_due(&lock, dir.path(), || now, &|_| panic!("killed part-way"));
+    });
+    assert!(killed.is_err());
+    let swept = |dir: &Path| first_test_env(&lock, dir, now, "a").is_some();
+    assert!(swept(dir.path()), "made up for");
+
+    let missing = dir.path().join("missing");
+    assert!(swept(&missing));
+    assert!(swept(&missing));
+
+    let held = lil_platform::named_mutex::try_lock(&lock).unwrap();
+    let skipped = std::thread::scope(|s| s.spawn(|| !swept(&missing)).join().unwrap());
+    assert!(skipped, "another process sweeps");
+    drop(held);
+}
+
+/// The leftovers log is renamed aside once it is over its limit, so a report that opens it later
+/// starts a fresh log; the renamed copy (`.old`) is cut to its tail, from a line start. At or
+/// below the limit it is left alone.
 #[test] // spec: QA-038
 fn the_leftovers_log_is_trimmed_to_its_tail_over_the_limit() {
     let dir = tempfile::Builder::new()
