@@ -40,6 +40,8 @@ LCard {
     // rows again.
     property string _focusedId
     property bool _remaking: false
+    // The focus is on its way back to the row that had it (refocus), not moved by you.
+    property bool givingBack: false
 
     onRowsChanged: {
         _remaking = true
@@ -74,7 +76,9 @@ LCard {
         for (let i = 0; i < rowsRepeater.count; ++i) {
             const row = rowsRepeater.itemAt(i)
             if (row && row.findingId === _focusedId) {
+                givingBack = true
                 row.button.forceActiveFocus(Qt.TabFocusReason)
+                givingBack = false
                 return
             }
         }

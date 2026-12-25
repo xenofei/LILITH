@@ -3497,8 +3497,15 @@ TestCase {
         }
     }
 
-    // Space on `row`, which gets the keyboard focus first.
-    function pressRow(row) {
+    // Space on row `n`, which gets the keyboard focus first, once the list is laid out: nobody can
+    // press a row that isn't drawn yet, and a press goes by where the page is.
+    function pressRow(panel, n) {
+        const rows = findingRows(panel)
+        const row = rows[n]
+        tryVerify(() => rows.every((r, i) => r.height > 0 && r.height >= r.button.height
+                                             && (i === 0 || r.y >= rows[i - 1].y + rows[i - 1].height))
+                        && panel.findingsList.height > rows[rows.length - 1].y + rows[rows.length - 1].height,
+                  5000, "the list is laid out")
         row.button.forceActiveFocus(Qt.TabFocusReason)
         tryVerify(() => row.button.activeFocus, 2000)
         keyClick(Qt.Key_Space)
@@ -3518,7 +3525,7 @@ TestCase {
         tryVerify(() => host.active, 5000)
         const detail = panel.findingDetail
         const row = findingRows(panel)[0]
-        pressRow(row)
+        pressRow(panel, 0)
         answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(row.finding, [])))
         tryVerify(() => detail.y > panel.scroller.height, 5000, "laid out under the list")
         tryVerify(() => inView(panel, detail), 5000)
@@ -3544,7 +3551,7 @@ TestCase {
         tryVerify(() => host.active, 5000)
         for (const n of [0, 1, 2]) {
             const row = findingRows(panel)[n]
-            pressRow(row)
+            pressRow(panel, n)
             answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(row.finding, [])))
             tryVerify(() => panel.findingDetail.finding && panel.findingDetail.finding.id === row.findingId, 5000)
             wait(50)
@@ -3552,6 +3559,97 @@ TestCase {
             verify(inView(panel, panel.findingDetail))
             verify(row.button.activeFocus, "row " + n + ", the keyboard: " + host.activeFocusItem)
         }
+    }
+
+    // The panel in the window in front with `count` findings, the first one's row pressed.
+    function pressedFirstRow(count) {
+        const core = makeCore()
+        const panel = makePanel(core)
+        const host = panel.Window.window
+        host.height = 400
+        load(core)
+        const all = manyFindings().slice(0, count)
+        loadDiagnostics(core, all)
+        tryVerify(() => panel.findingsList.repeater.count === count, 5000)
+        host.requestActivate()
+        tryVerify(() => host.active, 5000)
+        const finding = findingRows(panel)[0].finding
+        pressRow(panel, 0)
+        return {core: core, panel: panel, host: host, all: all, finding: finding}
+    }
+
+    // The list read again: its rows are made anew, and the one that had the keyboard gets it back.
+    function rereadList(s) {
+        const old = findingRows(s.panel)[0].button
+        verify(old.activeFocus, "the keyboard is on the row: " + s.host.activeFocusItem)
+        const other = s.all.find(f => f.id !== s.finding.id)
+        s.core.emit("diagnostics", "event", {kind: "finding_changed", finding: other.id, state: "ongoing", was: "new"})
+        answer(s.core, isTool("diagnostics.findings"),
+               ok({findings: s.all.map(f => f === other ? Object.assign({}, f, {state: "ongoing"}) : f)}))
+        tryVerify(() => {
+            const row = findingRows(s.panel).find(r => r && r.findingId === s.finding.id)
+            return row && row.button !== old && row.button.activeFocus
+        }, 5000, "the new row has the keyboard: " + s.host.activeFocusItem)
+    }
+
+    // You read down a page while the list is read again, as it is once the finding is marked seen:
+    // the view stays. Tab then moves the focus, and the view with it.
+    function test_a_list_read_again_leaves_the_view() { // spec: QA-113, APP-156
+        const s = pressedFirstRow(3)
+        answer(s.core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(s.finding, [])))
+        answer(s.core, isTool("diagnostics.seen"), ok({}))
+        s.panel.scroller.contentY = 260
+        rereadList(s)
+        compare(s.panel.scroller.contentY, 260)
+        verify(!inView(s.panel, s.host.activeFocusItem))
+        keyClick(Qt.Key_Tab)
+        verify(holds(s.panel.findingsList, s.host.activeFocusItem), "the next row: " + s.host.activeFocusItem)
+        verify(inView(s.panel, s.host.activeFocusItem), "a move of the focus scrolls to it")
+    }
+
+    // The list read again before the pressed row's finding is there: its page stays in view, and
+    // gets the keyboard as ever.
+    function test_a_list_read_again_leaves_the_page_waited_for() { // spec: QA-113, APP-156
+        const s = pressedFirstRow(20)
+        const detail = s.panel.findingDetail
+        tryVerify(() => detail.y > s.panel.scroller.height && inView(s.panel, detail), 5000)
+        rereadList(s)
+        verify(inView(s.panel, detail))
+        answer(s.core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(s.finding, [])))
+        const header = find(detail, i => i.objectName === "findingPage").header
+        tryVerify(() => header.activeFocus, 5000, "the keyboard: " + s.host.activeFocusItem)
+    }
+
+    // Another window in front and back again, before the pressed row's finding is there.
+    function test_a_window_brought_back_leaves_the_view() { // spec: QA-113, APP-156
+        const s = pressedFirstRow(20)
+        const detail = s.panel.findingDetail
+        tryVerify(() => detail.y > s.panel.scroller.height && inView(s.panel, detail), 5000)
+        const other = createTemporaryObject(otherWindowComponent, tc)
+        other.requestActivate()
+        tryVerify(() => s.host.activeFocusItem === null, 5000)
+        s.host.requestActivate()
+        tryVerify(() => findingRows(s.panel)[0].button.activeFocus, 5000)
+        verify(inView(s.panel, detail))
+    }
+
+    // A row pressed with the page's heading in view, whose finding is no longer kept: the line that
+    // says so is at the top of the list, and comes into view.
+    function test_a_row_no_longer_kept_says_so_in_view() { // spec: QA-113
+        const s = pressedFirstRow(20)
+        s.host.height = 700
+        answer(s.core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(s.finding, [])))
+        const detail = s.panel.findingDetail
+        tryVerify(() => detail.finding !== null && detail.y > s.panel.scroller.height, 5000)
+        s.panel.scroller.contentY = detail.y - 300
+        const y = s.panel.scroller.contentY
+        pressRow(s.panel, 19)
+        compare(s.panel.scroller.contentY, y, "the page is in view")
+        answer(s.core, isTool("diagnostics.finding"),
+               failed({code: "diagnostics.finding_unknown", message: "Diagnostics holds no finding with that id"}))
+        const line = find(s.panel.findingsList, i => i.objectName === "goneLine")
+        tryVerify(() => line.visible, 5000)
+        tryVerify(() => inView(s.panel, line), 5000)
     }
 
     // The link's finding comes into view as the panel fills, until you scroll: then it stays
