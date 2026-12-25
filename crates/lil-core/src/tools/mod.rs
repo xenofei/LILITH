@@ -45,8 +45,8 @@ pub use doctor_tools::{
 pub use job_tools::{JOB_RETRY, register_job_tools};
 pub use note_tools::register_note_tools;
 pub use orphan_tools::{
-    ORPHAN_TRASH_REASON, OrphanFix, OrphanFixRuns, OrphanRun, OrphanWork, recovery_undo,
-    register_orphan_tools,
+    ORPHAN_TRASH_REASON, OrphanFix, OrphanFixRuns, OrphanRun, OrphanWork, recovery_put_backs,
+    recovery_undo, register_orphan_tools,
 };
 pub use paging::{offset_of, offset_page};
 pub use project_tools::{DIAGNOSTICS_MODULE, register_project_tools};

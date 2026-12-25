@@ -106,7 +106,7 @@ use crate::store::{GitGate, PutBack};
 use crate::telemetry::{format_ts, parse_ts};
 use crate::tools::{
     DoctorOffer, OrphanFix, OrphanFixRuns, OrphanRun, OrphanWork, claude_rules_will,
-    offers_allowed, recovery_undo,
+    offers_allowed, recovery_put_backs, recovery_undo,
 };
 use lil_protocol::words::{counted, elapsed_text, is_are};
 
@@ -1912,6 +1912,22 @@ impl Diagnostics {
             verified: false,
         };
         let _ = self.record_ran(&fix, &key, &finding, Ok(ran));
+    }
+
+    /// The put-backs recovery made in workspace `ws_id` whose last run you undid: recovery
+    /// doesn't make them again (Appendix M "Orphans").
+    pub fn undone_at_recovery(&self, ws_id: &str) -> Vec<PutBack> {
+        let mut undone: Vec<PutBack> = Vec::new();
+        for recorded in &lock(&self.fixes.runs).list {
+            let undo = recorded.run.undo.as_ref().unwrap_or(&Value::Null);
+            for put_back in recovery_put_backs(ws_id, undo) {
+                undone.retain(|u| !u.same_orphan(&put_back));
+                if recorded.run.result == FixResult::Undone {
+                    undone.push(put_back);
+                }
+            }
+        }
+        undone
     }
 
     /// The `store.orphan` finding of workspace `ws_id` and its store key, reported with

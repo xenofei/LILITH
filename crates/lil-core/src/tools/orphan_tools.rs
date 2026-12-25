@@ -287,9 +287,21 @@ impl OrphanWork {
 }
 
 /// The undo record of the put-backs recovery made in workspace `ws_id` (PDF-R19), for the fix
-/// run the server records with it.
+/// run the server records with it; `at_recovery` marks it as recovery's
+/// ([`recovery_put_backs`]).
 pub fn recovery_undo(ws_id: &str, put_back: &[PutBack]) -> Value {
-    undo_record(ws_id, "put_back", json!(put_back), &[])
+    let mut record = undo_record(ws_id, "put_back", json!(put_back), &[]);
+    record["at_recovery"] = json!(true);
+    record
+}
+
+/// The put-backs of the undo record `undo`, when recovery made them in workspace `ws_id`
+/// ([`recovery_undo`]).
+pub fn recovery_put_backs(ws_id: &str, undo: &Value) -> Vec<PutBack> {
+    if undo["at_recovery"] != true || undo["workspace"] != ws_id {
+        return Vec::new();
+    }
+    serde_json::from_value(undo["put_back"].clone()).unwrap_or_default()
 }
 
 fn undo_record(ws_id: &str, key: &str, done: Value, left: &[Left]) -> Value {
@@ -362,9 +374,12 @@ async fn trash_one(store: &Store, orphan: &str, listed: &[WsPath]) -> Result<Tra
 /// and what is at its path is what was trashed, by its recorded hash). It only reads.
 ///
 /// # Errors
-/// Why it can't be restored now: its place is taken, or the entry is gone.
+/// Why it can't be restored now: its place is taken or reached through a link, or the entry is
+/// gone.
 async fn check_restore(store: &Store, entry: &TrashRecord) -> Result<bool, String> {
     let rel = WsPath::parse(&entry.original_path).map_err(|e| e.to_string())?;
+    // As the restore does, but before the first one of the undo moves.
+    store.refuse_links(&rel).await.map_err(|e| e.to_string())?;
     let taken = lil_platform::fs::attributes(&rel.abs(store.root())).is_ok();
     match store.trash_entry(&entry.entry_id).await {
         Ok(_) if taken => Err(format!(

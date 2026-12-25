@@ -16,7 +16,10 @@
 //!   and nothing moves, so a partial match stays listed;
 //! - under the asset's version lock and after the git gate, each file moves with `move_new`
 //!   (never over a file), the folders it needs are made, and the orphan's folders it leaves
-//!   empty are removed. A move that fails takes the earlier ones back.
+//!   empty are removed. A move that fails, or a file that can't be read or changed once moved,
+//!   takes every move back;
+//! - nothing moves through a link: every path of the moves is checked with
+//!   [`Store::refuse_links`] before the first one, and again before a rollback or an undo.
 //!
 //! [`PutBack`] records every move, so [`Store::undo_put_backs`] restores the exact earlier
 //! state, all or nothing: every file of every put-back is checked first ([`Store::check_undo`]:
@@ -26,9 +29,13 @@
 //! deleted: only empty folders are removed. An undo that stopped part-way (a file call that
 //! failed) can run again: a file already back is skipped.
 //!
-//! Recovery ([`Store::recover`]) puts back every listed orphan that matches so, reading the
-//! open runs once (and hashing nothing when none recorded a hash), and returns what it did in
-//! [`RecoveryReport::put_back`](super::RecoveryReport::put_back).
+//! Recovery ([`Store::recover`]) puts back every listed orphan that matches so, and returns what
+//! it did in [`RecoveryReport::put_back`](super::RecoveryReport::put_back). Every call to the
+//! workspace waits for it, so it reads the open runs once, hashes only an orphan that could
+//! match (a run still misses as many files as it holds, and the file read last is one of them),
+//! and never waits for git: while git works, the put-backs are left for the next open. An orphan
+//! whose last put-back at recovery you undid isn't put back again
+//! ([`Store::with_undone_put_backs`]); it stays listed.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -71,6 +78,29 @@ pub struct PutBack {
     pub emptied: Vec<String>,
 }
 
+impl PutBack {
+    /// Whether `other` put back the same orphan: the same path, holding the same files.
+    pub fn same_orphan(&self, other: &PutBack) -> bool {
+        self.of(
+            &other.orphan,
+            other.moved.iter().map(|m| (&*m.from, &*m.sha256)),
+        )
+    }
+
+    /// Whether it put back the orphan `orphan` holding exactly `files`, each a workspace path
+    /// and its hash.
+    fn of<'a>(&self, orphan: &str, files: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+        let of = |(from, sha256): (&str, &str)| (path_key(from), sha256.to_string());
+        path_key(&self.orphan) == path_key(orphan)
+            && self
+                .moved
+                .iter()
+                .map(|m| of((&m.from, &m.sha256)))
+                .collect::<HashSet<_>>()
+                == files.map(of).collect()
+    }
+}
+
 /// A file of the orphan: its path below the orphan (its name for a one-file orphan), its
 /// workspace path and its hash.
 struct Found {
@@ -81,6 +111,27 @@ struct Found {
 
 /// An open run, with its asset folder.
 type OpenRun = (String, lil_schema::CandidateRun);
+
+/// What recovery compares every orphan with, read once.
+struct AtRecovery {
+    /// The open runs that still miss a recorded file.
+    runs: Vec<OpenRun>,
+    /// Of each of `runs`, the recorded hashes of the files that aren't in their place.
+    missing: Vec<Vec<String>>,
+}
+
+impl AtRecovery {
+    /// The missing files' hashes of each run `orphan` may belong to (module docs).
+    fn wanted(&self, orphan: &WsPath) -> Vec<&[String]> {
+        let own = asset_of(orphan.as_str()).map(|(asset, ..)| path_key(&asset));
+        self.runs
+            .iter()
+            .zip(&self.missing)
+            .filter(|((asset, _), _)| own.as_ref().is_none_or(|own| *own == path_key(asset)))
+            .map(|(_, missing)| missing.as_slice())
+            .collect()
+    }
+}
 
 /// The moves of one matching run.
 struct Matched {
@@ -132,13 +183,13 @@ impl Store {
         self.put_back_among(orphan, listed, None).await
     }
 
-    /// [`Store::put_back_orphan`], matched against `runs` (every open run, read once) when
-    /// given, else against the open runs it reads.
+    /// [`Store::put_back_orphan`]; with `recovery`, matched against the runs it holds, and as
+    /// the module docs say of recovery.
     async fn put_back_among(
         &self,
         orphan: &WsPath,
         listed: &[WsPath],
-        runs: Option<&[OpenRun]>,
+        recovery: Option<&AtRecovery>,
     ) -> Result<PutBack, String> {
         self.writable_store()
             .map_err(|_| "the workspace is open read-only; nothing was moved".to_string())?;
@@ -156,11 +207,26 @@ impl Store {
                  so it stays listed: {orphan}"
             ));
         }
-        let files = self.orphan_files(orphan).await?;
+        self.refuse_links(orphan).await.map_err(|e| e.to_string())?;
+        let files = self
+            .orphan_files(orphan, recovery.map(|r| r.wanted(orphan)))
+            .await?;
         if files.is_empty() {
             return Err(format!("nothing in it to put back: {orphan}"));
         }
-        let matched = self.match_run(orphan, &files, runs).await?;
+        if recovery.is_some()
+            && self.undone_put_backs().iter().any(|undone| {
+                let files = files.iter().map(|f| (f.rel.as_str(), &*f.sha256));
+                undone.of(orphan.as_str(), files)
+            })
+        {
+            return Err(format!(
+                "you undid its last put-back at an open, so it stays listed: {orphan}"
+            ));
+        }
+        let matched = self
+            .match_run(orphan, &files, recovery.map(|r| &*r.runs))
+            .await?;
         for (_, to, _) in &matched.moves {
             writable(to, Writer::Other).map_err(|e| e.to_string())?;
             self.check_locks(to).await.map_err(|e| e.to_string())?;
@@ -168,15 +234,35 @@ impl Store {
         let (_, project, asset_id) =
             asset_of(&matched.asset).ok_or_else(|| format!("not an asset: {}", matched.asset))?;
         let _sealing = self.version_lock(&project, &asset_id).lock_owned().await;
-        self.git_gate()
-            .wait_clear(GIT_WAIT)
-            .await
-            .map_err(|e| e.to_string())?;
+        if recovery.is_none() {
+            self.git_gate()
+                .wait_clear(GIT_WAIT)
+                .await
+                .map_err(|e| e.to_string())?;
+        } else if self.git_gate().is_busy() {
+            return Err(format!(
+                "git is working on the workspace, so it is left for the next open: {orphan}"
+            ));
+        }
         self.move_back(orphan, matched).await
     }
 
-    /// Every file of `orphan` with its hash (module docs).
-    async fn orphan_files(&self, orphan: &WsPath) -> Result<Vec<Found>, String> {
+    /// Every file of `orphan` with its hash (module docs). With `wanted`, the hashes each run it
+    /// may belong to still misses, it stops as soon as no run can match.
+    async fn orphan_files(
+        &self,
+        orphan: &WsPath,
+        wanted: Option<Vec<&[String]>>,
+    ) -> Result<Vec<Found>, String> {
+        let no_match = || format!("no open run misses these files, so it stays listed: {orphan}");
+        let could_hold = |files: usize| {
+            wanted
+                .as_ref()
+                .is_none_or(|w| w.iter().any(|missing| missing.len() >= files))
+        };
+        if !could_hold(1) {
+            return Err(no_match());
+        }
         let abs = orphan.abs(self.root());
         let seen = self
             .see_hash(&abs)
@@ -196,7 +282,7 @@ impl Store {
                     .await
                     .map_err(|e| format!("can't be listed ({e}): {orphan}"))?
             }
-            Seen::Missing => return Err(format!("there is nothing at {orphan}")),
+            Seen::Missing => return Err(format!("there is nothing there: {orphan}")),
             Seen::Link => return Err(format!("a link, which is never followed: {orphan}")),
             Seen::Placeholder => {
                 return Err(format!(
@@ -204,15 +290,26 @@ impl Store {
                 ));
             }
         };
+        if !could_hold(listed.len()) {
+            return Err(no_match());
+        }
         let mut found = Vec::new();
         for (name, path) in listed {
             let rel = WsPath::from_disk(format!("{}/{name}", orphan.as_str()));
             match self.see_hash(&path).await {
-                Ok(Seen::Found(h)) => found.push(Found {
-                    name,
-                    rel,
-                    sha256: h.sha256,
-                }),
+                Ok(Seen::Found(h)) => {
+                    if wanted
+                        .as_ref()
+                        .is_some_and(|w| !w.iter().any(|missing| missing.contains(&h.sha256)))
+                    {
+                        return Err(no_match());
+                    }
+                    found.push(Found {
+                        name,
+                        rel,
+                        sha256: h.sha256,
+                    });
+                }
                 Ok(Seen::Placeholder) => {
                     return Err(format!(
                         "a cloud-only file, which is never downloaded to be checked, so nothing \
@@ -384,6 +481,9 @@ impl Store {
 
     /// The moves of `matched`, the folders made and emptied (module docs).
     async fn move_back(&self, orphan: &WsPath, matched: Matched) -> Result<PutBack, String> {
+        for (from, to, _) in &matched.moves {
+            self.refuse_linked_move(from, to).await?;
+        }
         let mut done = PutBack {
             orphan: orphan.as_str().to_string(),
             asset: matched.asset.clone(),
@@ -394,8 +494,7 @@ impl Store {
         };
         let mut events = Vec::new();
         for (from, to, sha256) in &matched.moves {
-            let moved = self.move_one(from, to, sha256, &mut done.made).await;
-            if let Err(e) = moved {
+            if let Err(e) = self.move_one(from, to, sha256, &mut done).await {
                 // The words first, each reason on its own line with its paths last (Appendix
                 // M "App reports").
                 let back = self.undo_moves(&done).await;
@@ -410,11 +509,6 @@ impl Store {
                     ),
                 });
             }
-            done.moved.push(Moved {
-                from: from.as_str().to_string(),
-                to: to.as_str().to_string(),
-                sha256: sha256.clone(),
-            });
             events.push(StoreEvent {
                 identity: self.identity(to).await.ok(),
                 path: to.clone(),
@@ -428,14 +522,24 @@ impl Store {
         Ok(done)
     }
 
-    /// Moves `from` to the free place `to` (making its folders, recorded in `made`), then
-    /// checks it still holds `sha256`; one that doesn't goes back.
+    /// Refuses the move of `from` to `to` when either goes through a link: the move would reach
+    /// outside the workspace ([`Store::refuse_links`]).
+    async fn refuse_linked_move(&self, from: &WsPath, to: &WsPath) -> Result<(), String> {
+        for rel in [from, to] {
+            self.refuse_links(rel).await.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Moves `from` to the free place `to` (making its folders), recording both in `done` as
+    /// they are made, then checks it still holds `sha256`. On an error the caller takes back
+    /// what `done` records, this file too when it had moved.
     async fn move_one(
         &self,
         from: &WsPath,
         to: &WsPath,
         sha256: &str,
-        made: &mut Vec<String>,
+        done: &mut PutBack,
     ) -> std::io::Result<()> {
         let (from_abs, to_abs) = (from.abs(self.root()), to.abs(self.root()));
         // The folders that aren't there yet, the outermost first.
@@ -453,21 +557,19 @@ impl Store {
         for dir in missing {
             let abs = WsPath::from_disk(dir.clone()).abs(self.root());
             blocking(move || fsops::create_dir_new(&abs)).await?;
-            made.push(dir);
+            done.made.push(dir);
         }
         let (a, b) = (from_abs.clone(), to_abs.clone());
         self.fs_retry_move(None, &from_abs, move || fsops::move_new(&a, &b))
             .await?;
+        done.moved.push(Moved {
+            from: from.as_str().to_string(),
+            to: to.as_str().to_string(),
+            sha256: sha256.to_string(),
+        });
         match self.see_hash(&to_abs).await? {
             Seen::Found(h) if h.sha256 == sha256 => Ok(()),
-            _ => {
-                let (a, b) = (to_abs.clone(), from_abs.clone());
-                self.fs_retry_move(None, &to_abs, move || fsops::move_new(&a, &b))
-                    .await?;
-                Err(std::io::Error::other(
-                    "it changed while it was moved, so it went back",
-                ))
-            }
+            _ => Err(std::io::Error::other("it changed while it was moved")),
         }
     }
 
@@ -504,7 +606,8 @@ impl Store {
     }
 
     /// Whether `put_back` can be undone now (module docs): every file it moved is still at its
-    /// place with its hash and its old place is free, or it is back already. It only reads.
+    /// place with its hash and its old place is free, or it is back already, and no path of the
+    /// moves goes through a link. It only reads.
     ///
     /// # Errors
     /// Why it can't be undone, naming the file.
@@ -514,6 +617,7 @@ impl Store {
         }
         for m in &put_back.moved {
             let (to, from) = (self.rel(&m.to)?, self.rel(&m.from)?);
+            self.refuse_linked_move(&to, &from).await?;
             let now = self.sha256_at(&to).await?;
             let before = self.sha256_at(&from).await?;
             if now.is_none() && before.as_deref() == Some(m.sha256.as_str()) {
@@ -586,10 +690,14 @@ impl Store {
         Ok(())
     }
 
-    /// The moves of `put_back` taken back, after their checks: the emptied folders made again,
-    /// each file moved back (one already back skipped), then the folders it made removed once
-    /// empty.
+    /// The moves of `put_back` taken back, after their checks (that of links is made again, as
+    /// a rollback has no other): the emptied folders made again, each file moved back (one
+    /// already back skipped, without reading it), then the folders it made removed once empty.
     async fn undo_moves(&self, put_back: &PutBack) -> Result<(), String> {
+        for m in &put_back.moved {
+            self.refuse_linked_move(&self.rel(&m.to)?, &self.rel(&m.from)?)
+                .await?;
+        }
         for dir in put_back.emptied.iter().rev() {
             let abs = self.rel(dir)?.abs(self.root());
             blocking(move || fsops::ensure_dir(&abs))
@@ -599,10 +707,13 @@ impl Store {
         let mut events = Vec::new();
         for m in put_back.moved.iter().rev() {
             let (to, from) = (self.rel(&m.to)?, self.rel(&m.from)?);
-            if self.sha256_at(&to).await?.is_none() {
-                continue;
-            }
             let (to_abs, from_abs) = (to.abs(self.root()), from.abs(self.root()));
+            let (probe, at) = (self.probe().clone(), to_abs.clone());
+            match blocking(move || probe.identity(&at)).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("can't be read ({e}): {to}")),
+            }
             if let Some(dir) = from_abs.parent().map(Path::to_path_buf) {
                 blocking(move || fsops::ensure_dir(&dir))
                     .await
@@ -647,29 +758,68 @@ impl Store {
     }
 
     /// Recovery's put-backs (module docs): every orphan of `listed` that matches one open run.
-    /// One that doesn't stays listed. The open runs are read once; with no recorded hash in any
-    /// of them, nothing is hashed.
+    /// One that doesn't stays listed.
     ///
     /// # Errors
     /// The asset folders can't be listed: nothing was moved.
     pub(super) async fn put_back_listed(&self, listed: &[WsPath]) -> Result<Vec<PutBack>, String> {
-        if listed.is_empty() {
-            return Ok(Vec::new());
-        }
-        let runs = self.open_runs(self.every_asset().await?).await;
-        let hashed = runs
-            .iter()
-            .any(|(_, run)| run.files.iter().any(|f| f.sha256.is_some()));
         let mut done = Vec::new();
-        if !hashed {
+        if listed.is_empty() {
+            return Ok(done);
+        }
+        let mut recovery = AtRecovery {
+            runs: Vec::new(),
+            missing: Vec::new(),
+        };
+        for (asset, run) in self.open_runs(self.every_asset().await?).await {
+            let missing = self.missing_files(&asset, &run).await;
+            if !missing.is_empty() {
+                recovery.runs.push((asset, run));
+                recovery.missing.push(missing);
+            }
+        }
+        if recovery.runs.is_empty() {
+            return Ok(done);
+        }
+        if self.git_gate().is_busy() {
+            tracing::info!(
+                "git is working on the workspace; its orphans are put back at a later open"
+            );
             return Ok(done);
         }
         for orphan in listed {
-            match self.put_back_among(orphan, listed, Some(&runs)).await {
+            match self.put_back_among(orphan, listed, Some(&recovery)).await {
                 Ok(p) => done.push(p),
                 Err(why) => tracing::info!(orphan = %orphan, %why, "an orphan stays listed"),
             }
         }
         Ok(done)
+    }
+
+    /// The hashes of the files `run` of the asset folder `asset` recorded that aren't in their
+    /// place. Nothing is read.
+    async fn missing_files(&self, asset: &str, run: &lil_schema::CandidateRun) -> Vec<String> {
+        let files: Vec<(PathBuf, String)> = run
+            .files
+            .iter()
+            .filter_map(|f| {
+                let to = WsPath::parse(&format!("{asset}/{}", f.path)).ok()?;
+                Some((to.abs(self.root()), f.sha256.clone()?))
+            })
+            .collect();
+        let probe = self.probe().clone();
+        blocking(move || {
+            Ok(files
+                .into_iter()
+                .filter(|(at, _)| {
+                    probe
+                        .identity(at)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                })
+                .map(|(_, sha256)| sha256)
+                .collect())
+        })
+        .await
+        .unwrap_or_default()
     }
 }

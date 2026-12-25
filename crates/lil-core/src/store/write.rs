@@ -1161,6 +1161,8 @@ pub struct Store {
     /// Where the store reports a background failure: the core's reporting route, at the
     /// workspace's place ([`Store::with_diagnostics`]); unrouted until then.
     diagnostics: PlacedSink,
+    /// The put-backs recovery doesn't make again ([`Store::with_undone_put_backs`]).
+    undone_put_backs: Vec<super::PutBack>,
 }
 
 impl std::fmt::Debug for Store {
@@ -1198,6 +1200,7 @@ impl Store {
             version_locks: Mutex::new(HashMap::new()),
             git_gate: Arc::new(GitGate::new(&root)),
             diagnostics: PlacedSink::default(),
+            undone_put_backs: Vec::new(),
             root,
         }
     }
@@ -1236,6 +1239,18 @@ impl Store {
     pub fn with_access(mut self, access: Access) -> Store {
         self.access = access;
         self
+    }
+
+    /// This store with the put-backs an earlier open's recovery made and you undid: recovery
+    /// doesn't put the same orphan, holding the same files, back again.
+    #[must_use]
+    pub fn with_undone_put_backs(mut self, undone: Vec<super::PutBack>) -> Store {
+        self.undone_put_backs = undone;
+        self
+    }
+
+    pub(super) fn undone_put_backs(&self) -> &[super::PutBack] {
+        &self.undone_put_backs
     }
 
     /// This store with `machine` as the `<machine>` of its append logs (`Env::machine_id`).
