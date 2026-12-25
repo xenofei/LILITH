@@ -1469,6 +1469,7 @@ TestCase {
         compare(card.slowLine.button.text, "Stop waiting")
         verify(shows(card, "This is taking longer than usual."), texts(card).join(" | "))
 
+        verify(waitForPolish(card.Window.window), "laid out")
         mouseClick(card.slowLine.button)
         verify(core.cancelled.indexOf(clear.id) >= 0, "the clear is dropped here")
         verify(!card.clearing && card.clearButton.enabled, "Clear is back")

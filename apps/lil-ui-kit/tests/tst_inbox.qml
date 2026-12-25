@@ -1557,6 +1557,8 @@ TestCase {
         compare(d.slowLine.button.text, "Hide")
         verify(d.busy && !d.keepButton.enabled)
 
+        // The line shows before the dialog is laid out again: a click sent before that misses.
+        verify(waitForPolish(d.contentItem.Window.window), "laid out")
         mouseClick(d.slowLine.button)
         tryVerify(() => !d.visible, 2000, "Hide closes the dialog")
         compare(core.cancelled.indexOf(k.id), -1, "the keep goes on")
