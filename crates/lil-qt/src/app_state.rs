@@ -221,6 +221,11 @@ pub(crate) fn utc_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use crate::layout_file::{AFTER_SLEEP, SHARE_WAIT};
     use lil_platform::{Channel, Roots};
 
     fn env(root: &Path) -> Env {
@@ -344,8 +349,34 @@ mod tests {
         );
     }
 
-    /// A hold that lasts isn't waited out: the read and the write each give up within about 100 ms,
-    /// since they run on the GUI thread, and Home's next mark tries again.
+    /// Runs `op` while another handle holds `path`, sharing what `share` says, and lets go of it once
+    /// the retries have slept for 2 s in all. Returns what `op` did, whether the file was still held
+    /// when it returned, and how long the retries slept.
+    fn while_held<T>(path: &Path, share: u32, op: impl FnOnce() -> T) -> (T, bool, Duration) {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(share)
+            .open(path)
+            .unwrap();
+        let holder = Rc::new(RefCell::new((Some(file), Duration::ZERO)));
+        let told = holder.clone();
+        AFTER_SLEEP.set(Box::new(move |pause| {
+            let (file, slept) = &mut *told.borrow_mut();
+            *slept += pause;
+            if *slept >= Duration::from_secs(2) {
+                *file = None;
+            }
+        }));
+        let done = op();
+        AFTER_SLEEP.set(Box::new(|_| ()));
+        let (file, slept) = &*holder.borrow();
+        (done, file.is_some(), *slept)
+    }
+
+    /// A hold that lasts isn't waited out: the read and the write each give up while the other
+    /// program still holds the file, having slept for `SHARE_WAIT` at most, since they run on the GUI
+    /// thread, and Home's next mark tries again.
     #[test] // spec: P4a-R16
     fn a_lasting_hold_fails_without_holding_the_window() {
         let dir = tempfile::tempdir().unwrap();
@@ -353,26 +384,23 @@ mod tests {
         let mut state = AppState::load(&env, "image");
         state.set_last_seen("ws_a", "2026-10-27T10:00:00Z").unwrap();
         let path = env.app_state_dir("image").join("state.json");
-        let holder = hold(&path, 0x1 | 0x2, 2000);
         let mut again = AppState::load(&env, "image");
-        let started = std::time::Instant::now();
-        assert!(again.set_last_seen("ws_a", "2026-10-28T10:00:00Z").is_err());
-        let write = started.elapsed();
-        holder.join().unwrap();
-        let holder = hold(&path, 0, 2000);
-        let started = std::time::Instant::now();
-        let mut unread = AppState::load(&env, "image");
-        let read = started.elapsed();
+        // FILE_SHARE_READ | FILE_SHARE_WRITE, no FILE_SHARE_DELETE.
+        let (write, held, slept) = while_held(&path, 0x1 | 0x2, || {
+            again.set_last_seen("ws_a", "2026-10-28T10:00:00Z")
+        });
+        assert!(held, "the write waited the hold out: {write:?}");
+        assert!(write.is_err());
+        assert!(slept <= SHARE_WAIT, "the write slept {slept:?}");
+        let (mut unread, held, slept) = while_held(&path, 0, || AppState::load(&env, "image"));
+        assert!(held, "the read waited the hold out");
+        assert!(slept <= SHARE_WAIT, "the read slept {slept:?}");
         assert!(
             unread
                 .set_last_seen("ws_a", "2026-10-28T10:00:00Z")
                 .is_err(),
             "unread"
         );
-        holder.join().unwrap();
-        let bound = std::time::Duration::from_millis(150);
-        assert!(write < bound, "the write held the thread {write:?}");
-        assert!(read < bound, "the read held the thread {read:?}");
     }
 
     /// A state.json that isn't UTF-8 is set aside like one that doesn't parse, so Home's writes go on.
