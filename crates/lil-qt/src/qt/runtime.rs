@@ -2096,8 +2096,8 @@ mod tests {
             };
             StateView::of(&SessionState::Ready(Box::new(hello))).takes_all_topics
         };
-        assert!(!ready("1.4"));
-        assert!(ready("1.5"));
+        assert!(!ready("1.5"));
+        assert!(ready("1.6"));
         assert!(ready("2.0"));
         assert!(!StateView::of(&SessionState::Connecting).takes_all_topics);
         assert!(!StateView::of(&SessionState::Reconnecting { attempt: 1 }).takes_all_topics);

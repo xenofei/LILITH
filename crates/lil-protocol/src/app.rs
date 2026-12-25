@@ -7,7 +7,7 @@
 //! (Appendix G "Session and listing tools"), which needs `context.v1` and sets the session's
 //! project; and of protocol 1.4 (Appendix H), `app/thumbs.request`, `app/asset.trust` and
 //! `app/asset.ai_edit`, which need `assets.v1`, and a confirmation's `files` and `facts`; and
-//! of protocol 1.5 (Appendix M "App reports"), `app/diagnostics.report`, which needs
+//! of protocol 1.6 (Appendix M "App reports"), `app/diagnostics.report`, which needs
 //! `diagnostics.v1`.
 //!
 //! The confirmation list is bounded in bytes (Appendix D "Framing", "bounded in bytes"): a
@@ -109,7 +109,7 @@ pub const ASSET_AI_EDIT: &str = "app/asset.ai_edit";
 /// The capability the three `app/*` methods of protocol 1.4 need.
 pub const ASSETS_CAPABILITY: &str = "assets.v1";
 
-/// `app/diagnostics.report` (protocol 1.5; Appendix M "App reports"): an app's report of a
+/// `app/diagnostics.report` (protocol 1.6; Appendix M "App reports"): an app's report of a
 /// problem in itself, which the core turns into an occurrence of a finding.
 pub const DIAGNOSTICS_REPORT: &str = "app/diagnostics.report";
 /// The capability `app/diagnostics.report` needs.
@@ -821,8 +821,8 @@ pub struct AppSession {
 /// A session in which you used the app and that ended cleanly, sent at the next start: a good
 /// run of what it ran and didn't meet. `build` is the app's build id and `began_ms` when the
 /// session began (Unix ms); `core_answered` says one core, of the same build, served it and
-/// answered; `files` are the QML files it loaded, as a `qml:` place names them; `met` the places
-/// where it met a code that has no pass.
+/// answered; `files` are the `.qml` and `.js` files it loaded, as a `qml:` place names them;
+/// `met` the places where it met a code that has no pass.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AppSessionRun {
