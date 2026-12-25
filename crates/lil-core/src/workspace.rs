@@ -708,15 +708,16 @@ impl WorkspaceHub {
             }
             (opens.cells.entry(ws.id.clone()).or_default().clone(), wait)
         };
-        cell.get_or_try_init(|| async move {
+        let opened = cell.get_or_try_init(|| async move {
             if let Some(mut gone) = wait {
                 // Ends (with an error) once the last holder's drop has closed everything.
                 let _ = gone.changed().await;
             }
             self.open_now(ws).await
-        })
-        .await
-        .cloned()
+        });
+        lil_platform::timing::waited("workspace open", opened)
+            .await
+            .cloned()
     }
 
     /// The core's reporting route at `workspace:<ws's id>`.

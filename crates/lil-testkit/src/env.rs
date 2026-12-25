@@ -557,6 +557,28 @@ impl TestEnv {
         self.clean_up()
     }
 
+    /// The timing lines ([`lil_platform::timing`]) a failed test prints: what an in-process core
+    /// kept, and those in the logs of the channel's processes.
+    fn timing_lines(&self) -> String {
+        let mut lines = lil_platform::timing::take_kept();
+        for file in std::fs::read_dir(self.env.logs_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let log = std::fs::read(file.path()).unwrap_or_default();
+            let log = String::from_utf8_lossy(&log);
+            let timed = log
+                .lines()
+                .filter(|l| l.contains(lil_platform::timing::TARGET));
+            timed.for_each(|line| {
+                lines.push_str(line);
+                lines.push('\n');
+            });
+        }
+        lines
+    }
+
     /// The drop's work; `Err` lists what was left (already reported).
     fn clean_up(&self) -> Result<(), Vec<String>> {
         crate::core::drain_channel(
@@ -564,6 +586,12 @@ impl TestEnv {
             self.launched.load(Ordering::Relaxed),
             Arc::clone(&self.drain_counts),
         );
+        if std::thread::panicking() {
+            let lines = self.timing_lines();
+            if !lines.is_empty() {
+                eprintln!("lil-testkit: how long the core's steps took:\n{lines}");
+            }
+        }
         // `HKCU\Software\LILITH-test-<id>`, by its exact name (test channels only).
         if let Err(e) = lil_platform::desktop::remove_test_registry(&self.env) {
             eprintln!("{} could not be removed: {e}", self.env.registry_root());
@@ -1411,6 +1439,21 @@ mod tests {
             is_read_only(&kept),
             "the read-only flag was cleared through the junction"
         );
+    }
+
+    /// A step that never ends is what the timing lines are for: a failed test prints that it
+    /// began, and no end.
+    #[test] // spec: QA-031
+    fn a_stuck_step_is_printed_as_started() {
+        let t = TestEnv::new();
+        lil_platform::timing::keep_on_this_thread();
+        let step = std::future::pending::<()>();
+        let mut stuck = std::pin::pin!(lil_platform::timing::timed("git", "ls-files", step));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(stuck.as_mut().poll(&mut cx).is_pending());
+        let lines = t.timing_lines();
+        assert_eq!(lines.lines().count(), 1, "{lines}");
+        assert!(lines.contains("ls-files") && lines.contains("\"started\":true"));
     }
 
     #[test] // spec: QA-040

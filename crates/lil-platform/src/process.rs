@@ -42,6 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
 use windows::core::{PCWSTR, PWSTR};
 
 use crate::sid;
+use crate::timing;
 
 /// A Windows error as an `io::Error` whose `raw_os_error()` is the Win32 code (e.g. 5 for
 /// access denied), not the HRESULT the `windows` crate carries.
@@ -914,6 +915,48 @@ pub(crate) fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
     SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// When a hidden run waited for [`SPAWN_LOCK`], got it and had its child started.
+struct SpawnTimes {
+    asked: std::time::Instant,
+    locked: std::time::Instant,
+    started: std::time::Instant,
+}
+
+/// Starts `command` under [`SPAWN_LOCK`].
+fn spawn_timed(
+    command: &mut std::process::Command,
+) -> io::Result<(std::process::Child, SpawnTimes)> {
+    let asked = std::time::Instant::now();
+    let _spawning = spawn_lock();
+    let locked = std::time::Instant::now();
+    let child = command.spawn()?;
+    let started = std::time::Instant::now();
+    Ok((
+        child,
+        SpawnTimes {
+            asked,
+            locked,
+            started,
+        },
+    ))
+}
+
+impl SpawnTimes {
+    /// The run's [`timing`] line, once its output is read: the wait for the lock, the start, the
+    /// run until `ended`, and the reading since.
+    fn log(&self, ended: std::time::Instant, code: Option<i32>) {
+        tracing::debug!(
+            target: timing::TARGET,
+            lock_ms = timing::ms(self.locked - self.asked),
+            start_ms = timing::ms(self.started - self.locked),
+            run_ms = timing::ms(ended - self.started),
+            read_ms = timing::ms(ended.elapsed()),
+            code,
+            "hidden run"
+        );
+    }
+}
+
 /// Runs `exe` with `args` in `cwd`, with `env` added to the current environment, without a
 /// console window (`CREATE_NO_WINDOW`) and with stdin empty and stdout and stderr captured.
 /// A child still running after `within` is killed, and its `code` is `None`.
@@ -1011,10 +1054,7 @@ fn run_raw(
     for (name, value) in env {
         command.env(name, value);
     }
-    let mut child = {
-        let _spawning = spawn_lock();
-        command.spawn()?
-    };
+    let (mut child, times) = spawn_timed(&mut command)?;
     if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
         // A child that stops reading early only ends the write; the pipe closes on drop.
         std::thread::spawn(move || {
@@ -1036,12 +1076,15 @@ fn run_raw(
         None
     };
     // One deadline for both pipes, so a grandchild holding both never doubles the wait.
-    let deadline = std::time::Instant::now() + READER_GRACE;
-    Ok(CapturedBytes {
+    let ended = std::time::Instant::now();
+    let deadline = ended + READER_GRACE;
+    let out = CapturedBytes {
         code,
         stdout: collect(&stdout, deadline),
         stderr: collect(&stderr, deadline),
-    })
+    };
+    times.log(ended, code);
+    Ok(out)
 }
 
 type Output = std::sync::mpsc::Receiver<Vec<u8>>;
@@ -1139,10 +1182,7 @@ pub fn run_hidden_streaming(
         command.env(name, value);
     }
     let job = crate::job_object::KillOnCloseJob::new()?;
-    let mut child = {
-        let _spawning = spawn_lock();
-        command.spawn()?
-    };
+    let (mut child, times) = spawn_timed(&mut command)?;
     let started = (|| {
         // SAFETY: the child's process handle is open for as long as `child` lives; the copy is
         // owned by the `ProcessHandle`, which closes it.
@@ -1214,7 +1254,8 @@ pub fn run_hidden_streaming(
     };
     // Whatever the child started and left running holds the pipes open: it goes too.
     let _ = job.terminate();
-    let grace = std::time::Instant::now() + READER_GRACE;
+    let ended = std::time::Instant::now();
+    let grace = ended + READER_GRACE;
     while !stopped {
         let left = grace.saturating_duration_since(std::time::Instant::now());
         match lines.recv_timeout(left) {
@@ -1222,10 +1263,12 @@ pub fn run_hidden_streaming(
             Err(_) => break,
         }
     }
+    let stderr = String::from_utf8_lossy(&collect(&stderr, grace)).into_owned();
+    times.log(ended, code);
     Ok(Streamed {
         code,
         stopped,
-        stderr: String::from_utf8_lossy(&collect(&stderr, grace)).into_owned(),
+        stderr,
     })
 }
 

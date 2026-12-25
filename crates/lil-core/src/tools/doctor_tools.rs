@@ -93,6 +93,7 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -100,6 +101,7 @@ use lil_platform::fs::Probe;
 use lil_platform::names::{
     LEGACY_WORKSPACE_DIR, LEGACY_WORKSPACE_FILE, WORKSPACE_DIR, WORKSPACE_FILE,
 };
+use lil_platform::timing;
 use lil_protocol::lowering::mcp_name;
 use lil_protocol::words::{counted, is_are};
 use lil_protocol::{CallerKind, EffectClass, ErrorBody, ToolDescriptor, codes};
@@ -117,6 +119,7 @@ use crate::events::{Op, PlacedSink};
 use crate::index::FileState;
 use crate::projects::active::STATE_JSON;
 use crate::session::Session;
+use crate::store::git_config::timed_pass;
 use crate::store::versions::SNAPSHOT;
 use crate::store::write::Expect;
 use crate::store::{
@@ -353,7 +356,7 @@ impl DoctorChecks {
             Ok(open) => open,
             Err(skipped) => return skipped,
         };
-        named_check(&self.doctor, &open, id)
+        timed_pass(id, Box::pin(named_check(&self.doctor, &open, id)))
             .await
             .unwrap_or_else(|| DoctorCheck::new(id, SKIPPED, "no such doctor check; skipped"))
     }
@@ -597,7 +600,7 @@ async fn run(
     if !args.offers.is_empty() {
         refuse_offers(ctx)?;
     }
-    let checks = every_check(d, &open, &pass).await;
+    let checks = timed_pass("workspace.doctor", Box::pin(every_check(d, &open, &pass))).await;
     if let Some(results) = d.results.get() {
         results.reported(&checks);
     }
@@ -615,21 +618,28 @@ async fn run(
 async fn every_check(d: &Doctor, open: &OpenWorkspace, pass: &Pass) -> Vec<DoctorCheck> {
     let store = &open.store;
     let mut checks = git_checks(d, store, pass.fix).await;
-    checks.push(file_entries(store, "gitignore.entries", pass).await);
-    checks.push(file_entries(store, "gitattributes.entries", pass).await);
-    checks.push(lfs_check(store, pass.lfs).await);
-    checks.push(pre_commit_check(d, store, pass.hook).await);
-    checks.push(plain_binaries_check(d, store).await);
-    checks.push(sealed_check(d, open, pass.fix).await);
-    checks.push(volume_check(d, &open.ws.path));
+    for id in ["gitignore.entries", "gitattributes.entries"] {
+        checks.push(step(id, file_entries(store, id, pass)).await);
+    }
+    checks.push(step("lfs.baseline", lfs_check(store, pass.lfs)).await);
+    checks.push(step("git.pre_commit", pre_commit_check(d, store, pass.hook)).await);
+    checks.push(step("git.plain_binaries", plain_binaries_check(d, store)).await);
+    checks.push(step("sealed.readonly", sealed_check(d, open, pass.fix)).await);
+    checks.push(step("workspace.volume", async { volume_check(d, &open.ws.path) }).await);
     checks.push(watcher_check(open));
-    checks.extend(listed_checks(open).await);
-    checks.extend(legacy_checks(open, pass.rename, pass.who).await);
+    // The three listed ones, computed together, and the legacy ones.
+    checks.extend(step("workspace.orphans", listed_checks(open)).await);
+    checks.extend(step("legacy.names", legacy_checks(open, pass.rename, pass.who)).await);
     let tools = d.tools.get().map_or(&[][..], Vec::as_slice);
-    checks.push(claude_rules_check(store, tools, pass.rules).await);
+    checks.push(step("claude.rules", claude_rules_check(store, tools, pass.rules)).await);
     checks.extend(instruction_folder_check(open));
-    checks.extend(instruction_check(open).await);
+    checks.extend(step("instruction.files", instruction_check(open)).await);
     checks
+}
+
+/// Runs the pass's check `id` and logs how long it took ([`timing`]).
+async fn step<T>(id: &str, check: impl Future<Output = T>) -> T {
+    timing::timed("check", id, check).await
 }
 
 /// `gitignore.entries` or `gitattributes.entries` ([`lines_check`]).
@@ -690,25 +700,31 @@ async fn git_checks(d: &Doctor, store: &Store, fix: bool) -> Vec<DoctorCheck> {
     }
     vec![
         DoctorCheck::new("git.repository", OK, "the workspace is a git repository"),
-        git_setting(
-            d,
-            store,
+        step(
             "git.core_longpaths",
-            "core.longpaths",
-            "true",
-            fix,
+            git_setting(
+                d,
+                store,
+                "git.core_longpaths",
+                "core.longpaths",
+                "true",
+                fix,
+            ),
         )
         .await,
-        git_setting(
-            d,
-            store,
+        step(
             "git.lfs_setlockablereadonly",
-            "lfs.setlockablereadonly",
-            "false",
-            fix,
+            git_setting(
+                d,
+                store,
+                "git.lfs_setlockablereadonly",
+                "lfs.setlockablereadonly",
+                "false",
+                fix,
+            ),
         )
         .await,
-        autocrlf_check(d, store).await,
+        step("git.core_autocrlf", autocrlf_check(d, store)).await,
     ]
 }
 

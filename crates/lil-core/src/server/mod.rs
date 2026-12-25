@@ -2203,13 +2203,15 @@ fn check_bus(counts: Option<(Dropped, u64)>, expected: &BTreeSet<String>) {
 /// How long dropping a [`CoreThread`] waits for its core to stop: past `FATAL_BUDGET`.
 const STOP_WAIT: Duration = Duration::from_secs(10);
 
-/// Starts a core on a new multi-thread runtime owned by the returned [`CoreThread`].
+/// Starts a core on a new multi-thread runtime owned by the returned [`CoreThread`]. Its
+/// threads keep their timing lines, which the test kit's `TestEnv` prints when the test fails.
 ///
 /// # Panics
 /// If the runtime cannot be built or the core cannot start; call it outside any runtime.
 pub fn start_in_thread(cfg: CoreConfig) -> CoreThread {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        .on_thread_start(lil_platform::timing::keep_on_this_thread)
         .enable_all()
         .build()
         .expect("cannot build the core's runtime");

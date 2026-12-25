@@ -25,6 +25,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
+use lil_platform::timing;
+
 use super::fsops;
 use super::write::StoreError;
 
@@ -218,16 +220,19 @@ impl GitGate {
         }
         let deadline = tokio::time::Instant::now() + budget;
         tracing::info!("git is working on the workspace; the write waits");
-        loop {
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return Err(StoreError::GitBusy);
+        let clear = async {
+            loop {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err(StoreError::GitBusy);
+                }
+                tokio::time::sleep(GIT_POLL.min(deadline - now)).await;
+                if !self.is_busy() {
+                    return Ok(());
+                }
             }
-            tokio::time::sleep(GIT_POLL.min(deadline - now)).await;
-            if !self.is_busy() {
-                return Ok(());
-            }
-        }
+        };
+        timing::waited("git gate", clear).await
     }
 }
 

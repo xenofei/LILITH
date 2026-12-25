@@ -9,23 +9,69 @@
 //! caller's git environment added (`CoreConfig.git_env`: empty in production, the test profile
 //! in in-process tests, QA-038) and the variables that would point `git` at another repository
 //! removed (`GIT_REPO_VARS`), for at most 30 s. A timeout kills `git` itself, not processes it
-//! started ([`run_git_whole`]: them too), and is logged.
+//! started ([`run_git_whole`]: them too), and is logged. Each run logs its [`timing`] lines.
 
+use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
+use std::future::Future;
 use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lil_platform::process::{
     Captured, CapturedBytes, GIT_REPO_VARS, find_on_path, run_hidden_streaming,
     run_hidden_with_input, run_hidden_without,
 };
+use lil_platform::timing;
 
 use super::write::{Store, StoreError, blocking};
 
 /// How long one `git` run may take before it is killed.
 pub const GIT_RUN_LIMIT: Duration = Duration::from_secs(30);
+
+tokio::task_local! {
+    /// How many `git` runs the pass of this task has made ([`timed_pass`]).
+    static RUNS: Cell<u32>;
+}
+
+/// Runs `pass` (a doctor pass, or the named check `id` alone) and logs its [`timing`] lines: how
+/// many `git` runs it made, and how long it took.
+pub(crate) async fn timed_pass<F: Future>(id: &str, pass: F) -> F::Output {
+    let counted = RUNS.scope(Cell::new(0), async {
+        let done = pass.await;
+        let git_runs = RUNS.with(Cell::get);
+        tracing::debug!(target: timing::TARGET, id, git_runs, "pass");
+        done
+    });
+    timing::timed("pass", id, counted).await
+}
+
+/// The subcommands and config keys a [`timing`] line names; any other word is `other`.
+const TIMED_COMMANDS: &[&str] = &["cat-file", "config", "lfs", "ls-files", "version"];
+const TIMED_KEYS: &[&str] = &[
+    "core.autocrlf",
+    "core.hooksPath",
+    "core.ignorecase",
+    "core.longpaths",
+    "lfs.setlockablereadonly",
+];
+
+/// `git <args>` as a [`timing`] line names it: the subcommand and, of `config`, the key, each
+/// only as one of the fixed words above. So no argument, whatever a caller passes, gets into a
+/// line.
+fn timing_name(args: &[&str]) -> String {
+    let mut words = args.iter().filter(|a| !a.starts_with('-'));
+    let mut next = |listed: &[&'static str]| {
+        let word = words.next();
+        let known = listed.iter().find(|l| Some(*l) == word);
+        known.copied().unwrap_or("other")
+    };
+    match next(TIMED_COMMANDS) {
+        "config" => format!("config {}", next(TIMED_KEYS)),
+        command => command.to_string(),
+    }
+}
 
 /// Why a `git` run gave no exit code.
 #[derive(Debug)]
@@ -152,14 +198,21 @@ where
     let cwd: PathBuf = cwd.to_path_buf();
     let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
     let env = git_env.to_vec();
-    let ran = blocking(move || {
+    let _ = RUNS.try_with(|n| n.set(n.get() + 1));
+    let name = timing_name(args);
+    let command = name.clone();
+    let asked = Instant::now();
+    let run = blocking(move || {
+        let worker_ms = timing::ms(asked.elapsed());
+        let _run =
+            tracing::debug_span!(target: timing::TARGET, "git", command, worker_ms).entered();
         let Some(git) = find_on_path("git") else {
             return Ok(Err(GitRunError::Missing));
         };
         let args: Vec<&OsStr> = owned.iter().map(OsString::as_os_str).collect();
         Ok(run(&git, &args, &cwd, &env).map_err(GitRunError::Start))
-    })
-    .await;
+    });
+    let ran = timing::timed("git", &name, run).await;
     let captured = ran.map_err(GitRunError::Start)??;
     if code(&captured).is_none() {
         let shown = shown(args);
@@ -213,5 +266,46 @@ impl Store {
         run_git_with_input(self.root(), args, input, git_env)
             .await
             .map_err(|e| store_error(args, &e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::timing_name;
+
+    /// Only the listed words get into a timing line, wherever a caller puts a path or a value.
+    #[test] // spec: QA-031
+    fn a_timing_name_never_holds_an_argument() {
+        let path = r"C:\Users\Fake\Sample Name";
+        for (args, name) in [
+            (
+                &["--no-optional-locks", "ls-files", "-z", "--", path][..],
+                "ls-files",
+            ),
+            (
+                &["config", "--local", "core.longpaths", "true"],
+                "config core.longpaths",
+            ),
+            (&["config", "--get", "user.name"], "config other"),
+            (&["config", "-f", path, "core.longpaths"], "config other"),
+            (&["-C", path, "ls-files"], "other"),
+            (&["-c", "user.name=Sample Name", "ls-files"], "other"),
+            (
+                &[
+                    "-c",
+                    "k=v",
+                    "-C",
+                    path,
+                    "config",
+                    "user.name",
+                    "Sample Name",
+                ],
+                "other",
+            ),
+            (&[path], "other"),
+            (&[], "other"),
+        ] {
+            assert_eq!(timing_name(args), name, "{args:?}");
+        }
     }
 }
