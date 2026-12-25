@@ -123,6 +123,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use lil_platform::{Clock, Env};
+use lil_protocol::app::AppSessionRun;
 use lil_protocol::{CallerKind, CodeSpec, ErrorBody, EventParams, Outcome, ToolOutput, codes};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -160,7 +161,7 @@ pub use tools::register_diagnostics_tools;
 use crate::engines::comfyui::INVENTORY_KIND;
 use crate::engines::tools::EnginesSlot;
 use crate::events::EventBus;
-use crate::events::{Op, PlaceComponent, Reporter};
+use crate::events::{Op, PlaceComponent, Reporter, app_op, app_op_subject};
 use crate::jobs::{
     COMPLETION_GRACE, JobCompletion, JobCtx, JobDone, JobFuture, is_cancelled, never_started,
     resolved_unknown,
@@ -857,8 +858,8 @@ impl Reporter for Diagnostics {
     /// - any other code is a module's own operation that failed, a background failure's or not
     ///   (`core.bug`, `manifest.needs_repair`), so its pass is a good run of that operation
     ///   ([`Findings::good_run`]): it counts only for a claimed finding whose claim holds
-    ///   `op`'s key, verified once each key its claim holds has [`GOOD_RUNS`]; an unclaimed one
-    ///   is left as it is.
+    ///   `op`'s key, or whatever the subject for a `core.bug`, verified once each key its claim
+    ///   holds has [`GOOD_RUNS`]; an unclaimed one is left as it is.
     ///
     /// Every site that reports a code passes it with the same operation each time
     /// that operation succeeds (Appendix M), so the pass is cheap when its operation's key isn't
@@ -907,7 +908,8 @@ impl Diagnostics {
                     return;
                 };
                 let key = op.key(subject);
-                if !keys.contains(&key) {
+                // A `core.bug`'s good run counts on any subject ([`Findings::good_run`]).
+                if code.code != codes::CORE_BUG.code && !keys.contains(&key) {
                     return;
                 }
                 key
@@ -924,6 +926,37 @@ impl ConnObserver for Diagnostics {
             self.app_connected(conn_id, session.caller.to_string());
             self.app_started();
         }
+    }
+
+    /// A finished session of an app of this build is a good run of what it ran and didn't meet
+    /// (Appendix M "App sessions", QA-114). Another build's app may not hold the fix.
+    fn app_session(&self, app: &CallerKind, run: &AppSessionRun) {
+        if run.build != lil_protocol::BUILD_ID || lock(&self.claimed).is_empty() {
+            return;
+        }
+        let ran = |code: &str, place: &str| -> Option<String> {
+            let (_, subject) = place.split_once(':')?;
+            let ran = if code == codes::UI_FROZEN.code {
+                true
+            } else if code == codes::CORE_NOT_ANSWERING.code {
+                run.core_answered
+            } else if code == codes::UI_QT_WARNING.code {
+                let file = place.strip_prefix("qml:")?;
+                let file = match file.rsplit_once(':') {
+                    Some((file, line)) if line.parse::<u32>().is_ok() => file,
+                    _ => file,
+                };
+                run.files.iter().any(|f| f == file)
+            } else {
+                false
+            };
+            let met = run.met.iter().any(|m| m.code == code && m.place == place);
+            let subject = app_op_subject(app, None, subject);
+            (ran && !met).then(|| app_op(&subject).key(""))
+        };
+        self.change(|f, now_ms, fx| {
+            f.app_session(&app.to_string(), run.began_ms, ran, now_ms, fx);
+        });
     }
 
     /// An app's connection ends: its heartbeats are no longer watched ([`health`]).

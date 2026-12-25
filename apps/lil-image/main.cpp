@@ -66,6 +66,7 @@
 #include "lilshim/LogBridge.h"
 #include "lilshim/PreviewProvider.h"
 #include "lilshim/QmlTimerWatch.h"
+#include "lilshim/SessionWatch.h"
 #include "lilshim/StallWatchdog.h"
 
 #include "lil_qt/src/qt/boot.cxxqt.h"
@@ -165,6 +166,13 @@ void toFrozenReport(qint64 stalledMs)
 void toFrozenHeartbeat()
 {
     lil_qt::report_frozen_heartbeat();
+}
+
+// The QML files the engine loads, for this session's good runs (lil_qt::note_qml_file).
+void toQmlFile(const QString &url)
+{
+    const QByteArray utf8 = url.toUtf8();
+    lil_qt::note_qml_file(rust::Str(utf8.constData(), size_t(utf8.size())));
 }
 
 QString graphicsApiName(QQuickWindow *window)
@@ -272,6 +280,10 @@ int main(int, char **)
     // and line, as outputWarningsToStandardError (on by default) has it, so each is reported once
     // there (QA-118) and nothing else listens for them.
     QQmlApplicationEngine engine;
+    // What this session runs, for the good runs of the app's own findings (Appendix M "App
+    // sessions"): the files it loads and, below, that its shell was shown and took input.
+    lilshim::watchQmlFiles(&engine, &toQmlFile);
+    lilshim::watchFirstInput(&lil_qt::note_first_input);
     engine.addImageProvider(QStringLiteral("lilpreview"), new lilshim::PreviewProvider);
     lilshim::logEvent(QStringLiteral("qml_import_paths"),
                       {{"paths", QJsonArray::fromStringList(engine.importPathList())}});
@@ -323,13 +335,16 @@ int main(int, char **)
 
     // first_frame: the window's first frameSwapped (render thread).
     auto *frameOnce = new QMetaObject::Connection;
-    *frameOnce = QObject::connect(window, &QQuickWindow::frameSwapped, window, [frameOnce, reached, window] {
+    const bool shell = !plan.confirm_mode;
+    *frameOnce = QObject::connect(window, &QQuickWindow::frameSwapped, window, [frameOnce, reached, window, shell] {
         QObject::disconnect(*frameOnce);
         delete frameOnce;
         const double ms = lilshim::msSinceProcessStart();
         lilshim::logEvent(QStringLiteral("first_frame"),
                           {{"ms", ms}, {"graphics_api", graphicsApiName(window)}});
         lil_qt::note_start_time("first_frame", ms);
+        if (shell)
+            lil_qt::note_window_shown();
         reached();
     }, Qt::DirectConnection);
 
@@ -369,8 +384,8 @@ int main(int, char **)
     // An export under way finishes, or at the limit stops and cleans up, before the process ends.
     lil_qt::wait_for_exports();
     // What the app couldn't report before its session ended (the exports' own reports among it)
-    // waits in its local data for the next start.
-    lil_qt::save_unsent_reports();
+    // waits in its local data for the next start, this session behind it.
+    lil_qt::save_unsent_reports(rc == 0);
     lilshim::logEvent(QStringLiteral("exit"), {{"code", rc}});
     return rc;
 }

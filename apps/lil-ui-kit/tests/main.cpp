@@ -5,6 +5,7 @@
 #include "lilshim/ExportSink.h"
 #include "lilshim/Fonts.h"
 #include "lilshim/PreviewProvider.h"
+#include "lilshim/SessionWatch.h"
 #include "lilshim/StallWatchdog.h"
 
 #include "lil_qt/src/qt/boot.cxxqt.h"
@@ -730,6 +731,35 @@ private:
     bool m_period = false;
 };
 
+// SessionProbe (a context property): what the shim's session watch told (Appendix M "App sessions"),
+// for tst_app_session.
+class SessionProbe : public QObject
+{
+    Q_OBJECT
+
+public:
+    static void input() { ++s_inputs; }
+    static void qmlFile(const QString &url)
+    {
+        QMutexLocker lock(&s_mutex);
+        s_files.append(url);
+    }
+    Q_INVOKABLE void watchInput() const { lilshim::watchFirstInput(&SessionProbe::input); }
+    Q_INVOKABLE int inputs() const { return s_inputs.load(); }
+    // How many times a file of this name was told.
+    Q_INVOKABLE int loaded(const QString &name) const
+    {
+        QMutexLocker lock(&s_mutex);
+        return int(std::count_if(s_files.cbegin(), s_files.cend(),
+                                 [&](const QString &url) { return url.endsWith(QLatin1Char('/') + name); }));
+    }
+
+private:
+    static inline std::atomic<int> s_inputs{0};
+    static inline QMutex s_mutex;
+    static inline QStringList s_files;
+};
+
 // StallReports (a context property): the stall watchdog's frozen-interface reports and heartbeats,
 // made as lil-image makes them (lilshim::setStallReporter to lil_qt::report_ui_frozen and
 // lilshim::setStallHeartbeat to lil_qt::report_frozen_heartbeat, which here, with no core
@@ -1063,6 +1093,7 @@ public slots:
 
     void qmlEngineAvailable(QQmlEngine *engine)
     {
+        lilshim::watchQmlFiles(engine, &SessionProbe::qmlFile);
         KDDockWidgets::QtQuick::Platform::instance()->setQmlEngine(engine);
         engine->setNetworkAccessManagerFactory(&m_nam);
         if (s_untrusted)
@@ -1077,6 +1108,7 @@ public slots:
         engine->rootContext()->setContextProperty(QStringLiteral("BenchProbe"), &m_probe);
         engine->rootContext()->setContextProperty(QStringLiteral("BenchPump"), &m_pump);
         engine->rootContext()->setContextProperty(QStringLiteral("StallReports"), &m_stallReports);
+        engine->rootContext()->setContextProperty(QStringLiteral("SessionProbe"), &m_sessionProbe);
         // The theme's bundled face as the application font, as lil-image sets it.
         if (QObject *theme = engine->singletonInstance<QObject *>("Lilith.UiKit", "Theme"))
             lilshim::applyThemeFont(theme->property("fontFamily").toString());
@@ -1089,6 +1121,7 @@ private:
     BenchProbe m_probe;
     BenchPump m_pump;
     StallReports m_stallReports;
+    SessionProbe m_sessionProbe;
     CountingNamFactory m_nam;
     InertUrlHandler m_inert;
 };

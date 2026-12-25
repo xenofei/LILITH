@@ -50,7 +50,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use lil_protocol::CodeSpec;
+use lil_protocol::{CallerKind, CodeSpec};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -180,6 +180,22 @@ impl<'a> Op<'a> {
         let digest = hasher.finalize();
         let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
         format!("{}:{hex}", self.id)
+    }
+}
+
+/// The operation of an app's report or pass (Appendix M "App reports"): `app.report`, keyed by
+/// `key` ([`app_op_subject`]).
+pub(crate) fn app_op(key: &str) -> Op<'_> {
+    Op::new("app.report", key)
+}
+
+/// The subject the app `caller`'s operation `op` (none for a code that isn't a background
+/// failure) at the place's `subject` is keyed by: all three, so a pass of one operation, or a pass
+/// or a session of another app, never counts toward another's failure at the same place.
+pub(crate) fn app_op_subject(caller: &CallerKind, op: Option<&str>, subject: &str) -> String {
+    match op {
+        Some(op) => format!("{caller}\n{op}\n{subject}"),
+        None => format!("{caller}\n{subject}"),
     }
 }
 

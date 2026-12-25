@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Instant;
 
 use lil_client::ClientConfig;
 use lil_protocol::CallerKind;
@@ -15,6 +16,7 @@ use lil_protocol::codes::{APP_STATE_UNUSABLE, APP_WORKER_FAILED};
 use serde_json::json;
 
 use crate::diagnostics::{self, At};
+use crate::session_run;
 
 pub mod asset_detail;
 pub mod asset_list_model;
@@ -89,8 +91,19 @@ pub mod ffi {
         /// reports still unsent go to the app's local data (`diagnostics::save_unsent`), which
         /// the next start sends first and then removes. The session ends before the exports
         /// are waited for, so an agent's `open_in` never goes to a window that's gone; it is
-        /// given a short flush of the reports first (`runtime::CLOSE_FLUSH`).
-        fn save_unsent_reports();
+        /// given a short flush of the reports first (`runtime::CLOSE_FLUSH`). With `clean`, the
+        /// event loop ended as it should: this session goes too, when you used it
+        /// (`session_run`; Appendix M "App sessions").
+        fn save_unsent_reports(clean: bool);
+
+        /// The shell's window showed its first frame (`session_run`).
+        fn note_window_shown();
+
+        /// The app took its first key press or click (`lilshim::watchFirstInput`).
+        fn note_first_input();
+
+        /// The QML engine loads the file at `url` (`lilshim::watchQmlFiles`); from any thread.
+        fn note_qml_file(url: &str);
     }
 }
 
@@ -124,6 +137,7 @@ fn serve_core() -> String {
     let unsent =
         UNSENT.get_or_init(|| env.app_state_dir(crate::APP).join(diagnostics::UNSENT_FILE));
     diagnostics::load_unsent(unsent);
+    session_run::run().began();
     let mut cfg = match ClientConfig::for_env(env, caller) {
         Ok(cfg) => cfg,
         Err(e) => return format!("Can't find this program's folder: {e}"),
@@ -166,11 +180,26 @@ fn names_a_default_workspace(env: &lil_platform::Env) -> bool {
         .is_some_and(|default| !default.is_empty())
 }
 
-fn save_unsent_reports() {
+fn note_window_shown() {
+    session_run::run().window_shown(Instant::now());
+}
+
+fn note_first_input() {
+    session_run::run().input();
+}
+
+fn note_qml_file(url: &str) {
+    session_run::run().qml_file(url);
+}
+
+fn save_unsent_reports(clean: bool) {
     let Some(path) = UNSENT.get() else {
         return;
     };
-    match diagnostics::save_unsent(path) {
+    let session = clean
+        .then(|| session_run::run().finished(Instant::now()))
+        .flatten();
+    match diagnostics::save_unsent(path, session) {
         Ok(0) => {}
         Ok(n) => tracing::info!(
             reports = n,

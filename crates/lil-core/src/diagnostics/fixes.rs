@@ -1803,7 +1803,10 @@ impl Diagnostics {
             .iter()
             .map(|(id, commit_ms, _)| (id.clone(), *commit_ms))
             .collect();
-        let candidates = self.change(|f, _, _| f.claimable(&times));
+        let candidates = self.change(|f, _, _| {
+            f.fixed_here = times.iter().map(|(id, _)| id.clone()).collect();
+            f.claimable(&times)
+        });
         if candidates.is_empty() {
             return Vec::new();
         }

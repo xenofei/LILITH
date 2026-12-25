@@ -120,6 +120,7 @@ use tokio::task::AbortHandle;
 use crate::answering::{Answering, By, Change, Limits, Unanswered, is_long};
 use crate::requests::{client_error, named};
 use crate::retry::{CONFIRMATIONS, PendingCall, PendingStep};
+use crate::session_run;
 use crate::throttle::Coalescer;
 use crate::topics::Topics;
 
@@ -1231,6 +1232,9 @@ async fn watch_state(shared: Arc<Shared>, mut state: tokio::sync::watch::Receive
         }
         last_session = session;
         let ready = last_session.is_some();
+        if let SessionState::Ready(hello) = &st {
+            session_run::run().core_ready(&hello.instance_id, &hello.build_id);
+        }
         push_state(&shared, &st);
         if ready {
             // A new connection: the reports that waited for one go (module docs, "App reports").
@@ -1325,6 +1329,7 @@ impl<'a> Waiting<'a> {
         let change = {
             let (mut answers, now) = answers_now(self.shared);
             if answered {
+                session_run::run().core_answered();
                 answers.call_answered(id, now)
             } else {
                 answers.call_dropped(id);
@@ -1456,6 +1461,7 @@ fn answers_changed(shared: &Shared, change: Option<Change>) {
     match change {
         Change::Stopped(by) => {
             tracing::info!(by = by.as_str(), "the core is connected but doesn't answer");
+            session_run::run().core_silent();
         }
         Change::Answered { silent, by } => {
             tracing::info!(
@@ -3199,7 +3205,7 @@ mod tests {
         unlink_reports(&shared);
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(crate::diagnostics::UNSENT_FILE);
-        assert_eq!(crate::diagnostics::save_unsent(&file).unwrap(), 1);
+        assert_eq!(crate::diagnostics::save_unsent(&file, None).unwrap(), 1);
         let kept: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(kept["reports"][0]["op"], "test.unanswered", "{kept}");
         held.abort();

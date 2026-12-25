@@ -52,6 +52,9 @@ find_package(Qt6 REQUIRED COMPONENTS QuickPrivate)
 target_sources(lil-qt-shim PRIVATE include/lilshim/QmlTimerWatch.h src/QmlTimerWatch.cpp)
 target_link_libraries(lil-qt-shim PRIVATE Qt6::QuickPrivate)
 target_sources(lil-qt-shim-qml PRIVATE src/QmlTimerWatchBridge.h src/QmlTimerWatchBridge.cpp)
+# Plan DF: a session's first input and the QML files it loaded, for the good runs of an app's own
+# findings (in the DLL).
+target_sources(lil-qt-shim PRIVATE include/lilshim/SessionWatch.h src/SessionWatch.cpp)
 # Task 25: KDDockWidgets' version for LilShim.componentVersions (it has no version constant of its
 # own to include); apps/lil-web gives the WebEngine version beside it.
 file(STRINGS ${kddockwidgets_SOURCE_DIR}/version.txt LIL_KDDW_VERSION LIMIT_COUNT 1)

@@ -696,14 +696,15 @@ pub struct AiEditResult {
 }
 
 /// `app/diagnostics.report` params (Appendix D, Appendix M "App reports"): a report
-/// `{code, place, op?, message, data}`, a detector's heartbeat `{heartbeat}`, or a pass
-/// `{pass, place, op}`.
+/// `{code, place, op?, message, data}`, a detector's heartbeat `{heartbeat}`, a pass
+/// `{pass, place, op}`, or a finished session `{session}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum DiagnosticsReportParams {
     Report(AppReport),
     Heartbeat(AppHeartbeat),
     Pass(AppPass),
+    Session(AppSession),
 }
 
 /// A report: `code` a code an app may report (`codes_meta`'s `app`), `place`
@@ -733,6 +734,37 @@ pub struct AppPass {
     pub op: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settled: bool,
+}
+
+/// A finished session of the app (Appendix M "App sessions", QA-114).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppSession {
+    pub session: AppSessionRun,
+}
+
+/// A session in which you used the app and that ended cleanly, sent at the next start: a good
+/// run of what it ran and didn't meet. `build` is the app's build id and `began_ms` when the
+/// session began (Unix ms); `core_answered` says one core, of the same build, served it and
+/// answered; `files` are the QML files it loaded, as a `qml:` place names them; `met` the places
+/// where it met a code that has no pass.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppSessionRun {
+    pub build: String,
+    pub began_ms: i64,
+    pub core_answered: bool,
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub met: Vec<AppMet>,
+}
+
+/// A problem an app's session met: `code` at `place`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppMet {
+    pub code: String,
+    pub place: String,
 }
 
 /// A heartbeat: `heartbeat` one of [`APP_HEARTBEATS`]' names, with no code.
