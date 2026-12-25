@@ -895,18 +895,29 @@ async fn start_serving_unboxed(
     // rules; those queued since Diagnostics started go first.
     {
         let notifier = Arc::downgrade(&notifier);
-        diagnostics.set_toasts(Arc::new(move |toast: DiagnosticsToast| {
-            let notifier = notifier.clone();
-            Box::pin(async move {
-                let Some(notifier) = notifier.upgrade() else {
-                    return false;
-                };
-                let outcome = notifier
-                    .diagnostics(&toast.finding, &toast.title, &toast.body)
-                    .await;
-                outcome == NotifyOutcome::Posted
-            })
-        }));
+        let ended = notifier.clone();
+        diagnostics.set_toasts(
+            Arc::new(move |toast: DiagnosticsToast| {
+                let notifier = notifier.clone();
+                Box::pin(async move {
+                    let Some(notifier) = notifier.upgrade() else {
+                        return false;
+                    };
+                    let outcome = notifier
+                        .diagnostics(&toast.finding, &toast.title, &toast.body)
+                        .await;
+                    outcome == NotifyOutcome::Posted
+                })
+            }),
+            Arc::new(move |tag: String| {
+                let notifier = ended.clone();
+                Box::pin(async move {
+                    if let Some(notifier) = notifier.upgrade() {
+                        notifier.diagnostics_ended(&tag).await;
+                    }
+                })
+            }),
+        );
     }
     // The confirmations (ARCH-052–055): stage 5's confirm half, answered by the apps, or
     // waiting for you through the notifier's toasts.

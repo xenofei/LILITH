@@ -42,6 +42,8 @@
 //!   without a toast from this run gets one, with a fresh token (the same Tag replaces an
 //!   earlier run's toast and its dead Deny), and a confirmation toast in the notification
 //!   centre whose confirmation isn't pending is removed.
+//! - **A finding's toast goes when its finding closes** ([`Notifier::diagnostics_ended`]), as
+//!   Diagnostics asks.
 //! - **Tags.** A confirmation's toast is tagged with its id, so it is never replaced by
 //!   another's; a batch from a panel with its batch id; any other batch's with `o_<16 hex>` of
 //!   its origin, so a newer one from the same origin replaces the older one (a new post, never
@@ -599,6 +601,12 @@ impl Notifier {
         outcome
     }
 
+    /// The finding `finding` closed, or nothing needs you any more (its tag then stands for
+    /// several): the toast [`Notifier::diagnostics`] posted for it goes, whichever run did.
+    pub async fn diagnostics_ended(&self, finding: &str) {
+        self.remove_toast(finding, DIAGNOSTICS).await;
+    }
+
     /// The restart hold (P4a-R41): one `job_failed` toast for a recovery that held `held` (in
     /// queue order), launching the first. Once per held batch (owner decision 2026-10-26): when
     /// every one of them was counted in a restart-hold toast already, of this run or an earlier
@@ -785,7 +793,7 @@ impl Notifier {
                 .iter()
                 .any(|(tag, group)| *tag == view.id && group == CONFIRMATION_WAITING)
             {
-                self.remove_toast(&view.id).await;
+                self.remove_toast(&view.id, CONFIRMATION_WAITING).await;
             }
         }
     }
@@ -797,26 +805,25 @@ impl Notifier {
             memory.confirmations.remove(id);
             memory.bare.remove(id);
         }
-        self.remove_toast(id).await;
+        self.remove_toast(id, CONFIRMATION_WAITING).await;
     }
 
-    async fn remove_toast(&self, id: &str) {
+    /// Takes the toast tagged `id` of the category `group` out of the notification centre.
+    async fn remove_toast(&self, id: &str, group: &'static str) {
         let (desktop, tag) = (self.desktop.clone(), id.to_string());
         let removed = tokio::task::spawn_blocking(move || {
-            desktop.remove(&tag, CONFIRMATION_WAITING);
+            desktop.remove(&tag, group);
         })
         .await;
         if let Err(e) = removed {
-            tracing::warn!(confirmation = %id, error = %e, "a confirmation toast could not be removed");
+            tracing::warn!(tag = %id, group, error = %e, "a toast could not be removed");
             let sink = self.events.diagnostics_sink();
             sink.report(
                 &codes::CORE_BUG,
                 PlaceComponent::Process,
                 CORE_PROCESS,
                 Op::of("notify.remove_toast"),
-                &format!(
-                    "Removing a confirmation's toast stopped on a fault, so the toast may stay: {e}"
-                ),
+                &format!("Removing a notification stopped on a fault, so it may stay: {e}"),
                 json!({"thread": "toast"}),
             );
         }
@@ -876,7 +883,7 @@ impl Notifier {
         for (tag, group) in shown {
             if group == CONFIRMATION_WAITING && !pending.contains(&tag) {
                 tracing::info!(confirmation = %tag, "a stale confirmation toast is removed");
-                self.remove_toast(&tag).await;
+                self.remove_toast(&tag, CONFIRMATION_WAITING).await;
             }
         }
         tracing::info!(

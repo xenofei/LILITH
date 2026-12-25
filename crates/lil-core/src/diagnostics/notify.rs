@@ -25,6 +25,10 @@
 //! - **Claimed at once.** What recovery puts back at a workspace's open opens (or brings back)
 //!   the workspace's `store.orphan` finding and claims it at once: that change never needed you,
 //!   and notifies nothing.
+//! - **It goes with its finding.** A finding that closes (verified fixed or dismissed) is queued
+//!   as its other changes are, and its toast is taken out of the notification centre
+//!   ([`RemoveToast`]), whichever run of the core posted it; the toast for several goes once
+//!   nothing needs you any more.
 //! - **The rest is the notifier's.** The server hands over [`PostToast`], which posts in the
 //!   category `diagnostics` under the rules of every toast (APP-146): nothing while the category
 //!   is off or a suite window is in front, quiet while fullscreen. Qt and QML warnings never
@@ -79,7 +83,18 @@ pub fn summary_title(n: usize) -> String {
 /// the toast was posted.
 pub type PostToast = Arc<dyn Fn(DiagnosticsToast) -> BoxFuture<'static, bool> + Send + Sync>;
 
-/// The queue of findings that may notify (module docs): the store key of each, in order, and
+/// Takes the Diagnostics toast with this tag out of the notification centre, if it is there.
+pub type RemoveToast = Arc<dyn Fn(String) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// What a queued finding is when its turn comes.
+enum Turn {
+    /// Due a notification now, or once the rate cap ends.
+    Due { finding: Finding, held_back: bool },
+    /// Closed, with its id; whether nothing needs you any more.
+    Closed { id: String, last: bool },
+}
+
+/// The queue of findings that may notify, or whose notification goes (module docs): the store key of each, in order, and
 /// once until it is taken.
 pub(crate) struct Toasts {
     tx: mpsc::UnboundedSender<String>,
@@ -156,10 +171,10 @@ fn capped(last: Option<Duration>, now: Duration, imminent: bool) -> bool {
 }
 
 impl Diagnostics {
-    /// Starts the notifications (module docs) on the current runtime, posting through `post`:
-    /// the changes queued since Diagnostics started first. Only the first call counts. The task
-    /// ends with Diagnostics.
-    pub fn set_toasts(self: &Arc<Self>, post: PostToast) {
+    /// Starts the notifications (module docs) on the current runtime, posting through `post`
+    /// and taking one away through `remove`: the changes queued since Diagnostics started
+    /// first. Only the first call counts. The task ends with Diagnostics.
+    pub fn set_toasts(self: &Arc<Self>, post: PostToast, remove: RemoveToast) {
         let Some(mut rx) = lock(&self.toasts.rx).take() else {
             return;
         };
@@ -215,18 +230,30 @@ impl Diagnostics {
                 };
                 let now = d.clock.monotonic();
                 // Settled under the findings' lock with the look at it, unless the cap holds it.
-                let due = d.change(|f, _, _| {
+                let turn = d.change(|f, _, _| {
                     d.toasts.taken(&key);
-                    let (finding, imminent) = f.toast_due(&key)?;
+                    let Some((finding, imminent)) = f.toast_due(&key) else {
+                        let id = f.closed(&key)?;
+                        let last = f.needs_you() == 0;
+                        return Some(Turn::Closed { id, last });
+                    };
                     let held_back = capped(last, now, imminent);
                     if !held_back {
                         f.settle(&key);
                     }
-                    Some((finding, held_back))
+                    Some(Turn::Due { finding, held_back })
                 });
                 drop(d);
-                let Some((finding, held_back)) = due else {
-                    continue;
+                let (finding, held_back) = match turn {
+                    None => continue,
+                    Some(Turn::Closed { id, last }) => {
+                        remove(id).await;
+                        if last {
+                            remove(SUMMARY_TAG.to_string()).await;
+                        }
+                        continue;
+                    }
+                    Some(Turn::Due { finding, held_back }) => (finding, held_back),
                 };
                 if held_back {
                     tracing::info!(finding = %finding.id, "a diagnostics notification is held back until the rate cap ends");
