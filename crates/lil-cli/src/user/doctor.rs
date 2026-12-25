@@ -62,8 +62,8 @@
 //!    line; and the `models.report` counts as `info:`.
 //!
 //! The diagnostics checks (QA-108; Appendix M "Diagnostics checks"): `lil doctor --list` prints
-//! each check's id, code and when it runs by itself (`diagnostics.checks`), and `lil doctor
-//! --check <id>` runs that one alone (`diagnostics.check_run`), which changes nothing, printing
+//! each check's id, code, when it runs by itself, severity and fixes (`diagnostics.checks`), and
+//! `lil doctor --check <id>` runs that one alone (`diagnostics.check_run`), which changes nothing, printing
 //! `<state>: <detail>`; an unknown id can't run (exit 2).
 
 use std::ffi::OsStr;
@@ -1714,18 +1714,30 @@ fn checks_call(
     }
 }
 
-/// `lil doctor --list` (QA-108): every diagnostics check, one line each: its id, its code and
-/// when it runs by itself.
+/// `lil doctor --list` (QA-108): every diagnostics check, one line each: its id, its code, when
+/// it runs by itself, its severity and its fixes' ids, comma-separated (`-` for none).
 pub(super) fn list(global: &GlobalArgs) -> Result<i32, Exit> {
     let client = checks_client(global)?;
     let listed = checks_call(&client, "diagnostics.checks", Map::new())?;
     for check in listed["checks"].as_array().into_iter().flatten() {
         let field = |name: &str| check[name].as_str().unwrap_or_default().to_string();
+        let fixes: Vec<&str> = check["fixes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
         let _ = print_line(&format!(
-            "{} {} {}",
+            "{} {} {} {} {}",
             field("id"),
             field("code"),
-            field("runs")
+            field("runs"),
+            field("severity"),
+            if fixes.is_empty() {
+                "-".to_string()
+            } else {
+                fixes.join(",")
+            }
         ));
     }
     Ok(EXIT_OK)

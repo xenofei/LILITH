@@ -317,6 +317,9 @@ pub(super) struct LastRun {
 pub struct CheckInfo {
     pub id: String,
     pub code: String,
+    pub severity: Severity,
+    /// The ids of the fixes its finding offers, in order; the first is the default button.
+    pub fixes: Vec<&'static str>,
     pub runs: Runs,
     pub needs_engine: bool,
     pub interval_s: u64,
@@ -456,6 +459,12 @@ impl Diagnostics {
                 CheckInfo {
                     id: c.id.to_string(),
                     code: c.code.code.to_string(),
+                    severity: c.severity,
+                    fixes: codes_meta::meta(c.code.code)
+                        .map_or(&[][..], |m| m.fixes)
+                        .iter()
+                        .map(|f| f.id())
+                        .collect(),
                     runs: c.runs,
                     needs_engine: c.needs_engine,
                     interval_s: c.interval.as_secs(),
