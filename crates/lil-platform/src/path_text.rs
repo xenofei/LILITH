@@ -1127,27 +1127,29 @@ fn reach_back(s: &str, floor: usize, word: usize) -> usize {
 /// ([`without_paths`] step 4).
 fn path_end(s: &str, start: usize) -> usize {
     // The line's end or a tab, or past a Windows-shaped path's root a character its names
-    // can't hold.
+    // can't hold. After a `"`, the next `"` too, which nothing past it comes before: a line of
+    // quoted paths is then read once, not once for each path.
+    let quoted = s[..start].ends_with('"');
     let mut end = s[start..]
-        .find(['\n', '\r', '\t'])
+        .find(|c| {
+            #[cfg(test)]
+            tests::looked_at();
+            matches!(c, '\n' | '\r' | '\t') || (quoted && c == '"')
+        })
         .map_or(s.len(), |n| start + n);
     if let Some(root) = windows_root(s, start) {
         let b = s.as_bytes();
-        if let Some(n) = s[root..end].char_indices().find_map(|(k, c)| {
-            let at = root + k;
-            let colon = c == ':'
-                && b.get(at + 1)
-                    .is_none_or(|n| n.is_ascii_digit() || n.is_ascii_whitespace());
-            (matches!(c, '<' | '>' | '|' | '?' | '*' | '"') || colon).then_some(at)
+        if let Some(n) = s.get(root..end).and_then(|names| {
+            names.char_indices().find_map(|(k, c)| {
+                let at = root + k;
+                let colon = c == ':'
+                    && b.get(at + 1)
+                        .is_none_or(|n| n.is_ascii_digit() || n.is_ascii_whitespace());
+                (matches!(c, '<' | '>' | '|' | '?' | '*' | '"') || colon).then_some(at)
+            })
         }) {
             end = n;
         }
-    }
-    // After a `"`, the next `"`.
-    if s[..start].ends_with('"')
-        && let Some(n) = s[start..end].find('"')
-    {
-        end = start + n;
     }
     start + trimmed_len(&s[start..end])
 }
@@ -1186,6 +1188,40 @@ mod tests {
 
     fn profile() -> Profile {
         Profile::with_forms(Some(LONG), |_| None, |_| Some(SHORT.to_string()))
+    }
+
+    thread_local! {
+        static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Counts a character [`path_end`] looks at for a path's end.
+    pub(super) fn looked_at() {
+        LOOKED_AT.set(LOOKED_AT.get() + 1);
+    }
+
+    /// A line of quoted paths takes work that grows with its length, not with its square: each
+    /// path's end is looked for up to its closing quote, never to the line's end.
+    #[test] // spec: ARCH-121
+    fn a_long_line_of_quoted_paths_is_read_once() {
+        let n = 2000;
+        for path in [
+            r"C:\Models\Sample Name.png",
+            "/srv/models/sample",
+            r"img\sample 1.png",
+        ] {
+            let line = vec![format!("\"{path}\""); n].join(", ");
+            LOOKED_AT.set(0);
+            assert_eq!(
+                without_paths(&line, &profile()),
+                vec!["\"<path>\""; n].join(", ")
+            );
+            assert!(
+                LOOKED_AT.get() <= 2 * line.len(),
+                "{path}: {} characters looked at in a line of {}",
+                LOOKED_AT.get(),
+                line.len()
+            );
+        }
     }
 
     #[test] // spec: ARCH-121
