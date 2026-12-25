@@ -21,19 +21,26 @@ use lil_core::diagnostics::checks::{
     code_of, fixed_git_floor, git_floor_of, registry, run_by_themselves, torch_build_of,
 };
 use lil_core::diagnostics::{
-    Check, CheckRun, CheckSources, CheckState, DIAGNOSTICS_TOPIC, Diagnostics, DiagnosticsSources,
-    Runs, STORE_FILE, Store,
+    Check, CheckRun, CheckSources, CheckState, Component, DIAGNOSTICS_TOPIC, Diagnostics,
+    DiagnosticsSources, Place, Runs, STORE_FILE, State, Store, finding_id,
 };
 use lil_core::engines::comfyui::client::{ComfyClient, TorchBuild};
 use lil_core::events::EventBus;
 use lil_core::identity::TrustedDirs;
 use lil_core::lifecycle::{DrainReason, IDLE_EXIT_AFTER, Lifecycle};
+use lil_core::state::StateRegistry;
+use lil_core::store::FailPoints;
+use lil_core::tools::DoctorChecks;
+use lil_core::watch::WatchConfig;
+use lil_core::workspace::WorkspaceHub;
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
 use lil_platform::Clock;
+use lil_platform::fs::SystemProbe;
 use lil_protocol::codes_meta::{self, FixId};
 use lil_testkit::files::write_file;
-use lil_testkit::{FakeClock, FakeComfy, RawPipe, TestApp, TestEnv, ensure_built};
+use lil_testkit::{FakeClock, FakeComfy, RawPipe, SeqIds, TestApp, TestEnv, ensure_built};
 use serde_json::{Value, json};
+use tokio::net::windows::named_pipe::ServerOptions;
 use tokio_util::sync::CancellationToken;
 
 const DEADLINE: Duration = Duration::from_secs(60);
@@ -704,6 +711,118 @@ fn check_git_commands_take_no_optional_locks() {
     }
 }
 
+/// Each start of git costs, more so where something looks at every program that starts, so a
+/// report-only pass keeps to four: the config, the tracked files, their sizes and the small ones.
+#[test] // spec: QA-108
+#[allow(clippy::disallowed_methods)] // the test makes git's trace folder
+fn a_report_only_doctor_pass_makes_at_most_four_git_runs() {
+    let env = TestEnv::new();
+    let ws = git_fixture(&env);
+    let trace = env.root().join("git trace");
+    std::fs::create_dir_all(&trace).unwrap();
+    let _core = core_on(
+        &env,
+        FakeClock::new(),
+        None,
+        &[("GIT_TRACE2_EVENT", &trace)],
+    );
+    let mut pipe = session(&env, Some(&ws));
+    pipe.tool_ok("workspace.doctor", json!({"fix": false}), Some("report"));
+    // The finding it opens makes an environment record, which reads git's versions beside it.
+    let runs: Vec<String> = git_runs(&trace)
+        .into_iter()
+        .map(|(argv, _)| argv[2..].join(" "))
+        .filter(|run| !run.ends_with("version"))
+        .collect();
+    assert!(
+        runs.iter().any(|r| r.starts_with("cat-file --batch")),
+        "nothing to size: {runs:#?}"
+    );
+    assert!(runs.len() <= 4, "{} runs: {runs:#?}", runs.len());
+}
+
+/// Git run through a trace pipe that nobody reads never gets past its first line: a git that
+/// doesn't answer, without any wait but the limit given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-108, QA-114
+async fn a_git_that_does_not_answer_in_time_skips_its_checks_and_opens_nothing() {
+    let env = TestEnv::new();
+    let _ws = git_fixture(&env);
+    let clock = FakeClock::new();
+    let (d, _events) = diagnostics(&env, &clock).await;
+    let pipe = format!(r"\\.\pipe\lil-silent-git-{}", std::process::id());
+    let unread: Vec<_> = (0..64)
+        .map(|_| {
+            ServerOptions::new()
+                .in_buffer_size(0)
+                .create(&pipe)
+                .expect("a pipe")
+        })
+        .collect();
+    let mut git_env = env.git_env();
+    git_env.push(("GIT_TRACE2_EVENT".into(), pipe.replace('\\', "/").into()));
+    let fatal = Arc::new(|what: &str| panic!("unexpected fatal report: {what}"));
+    let states = Arc::new(StateRegistry::open(&env.env, fatal).expect("the suite state.db"));
+    let hub = WorkspaceHub::new(
+        env.env.clone(),
+        states,
+        Arc::new(EventBus::new(clock.clone())),
+        clock.clone(),
+        Arc::new(SeqIds::new()),
+        FailPoints::none(),
+        Arc::new(SystemProbe),
+        WatchConfig::default(),
+    );
+    let limit = Duration::from_millis(300);
+    let doctor = DoctorChecks::new(hub, Arc::new(SystemProbe), &git_env, Arc::default())
+        .with_git_limit(limit);
+    d.set_checks(
+        registry(),
+        CheckSources {
+            doctor: Some(doctor),
+            git_env,
+            git_limit: limit,
+            ..CheckSources::default()
+        },
+    );
+    // A real problem found before stays open: nobody looked again.
+    let found = ["git.repository", "git.core_longpaths"].map(|id| {
+        let (code, place) = (
+            code_of(id).expect("its code"),
+            Place::new(Component::Check, id),
+        );
+        d.report(code, place.clone(), "it is wrong", Value::Null);
+        finding_id(code.code, &place)
+    });
+
+    for id in [
+        "git.repository",
+        "git.core_longpaths",
+        "git.lfs_setlockablereadonly",
+        "git.core_autocrlf",
+        "git.pre_commit",
+        "git.plain_binaries",
+        "git_floor",
+    ] {
+        let ran = d.run_check(id).await.expect("a check");
+        assert_eq!(ran.check.state, CheckState::Skipped, "{:?}", ran.check);
+        let detail = &ran.check.detail;
+        assert!(detail.contains("didn't answer in time"), "{id}: {detail}");
+        assert!(
+            detail.contains("nothing is known to be wrong"),
+            "{id}: {detail}"
+        );
+        assert!(!detail.contains("PATH"), "{id}: {detail}");
+        assert_eq!(ran.finding, None, "{id}");
+    }
+    for id in found {
+        assert_eq!(
+            d.finding(&id).expect("it is there").finding.state,
+            State::New
+        );
+    }
+    drop(unread);
+}
+
 /// What Git for Windows and git-lfs print, at or above the floor.
 const GIT_PRINTS: &str = "git version 2.47.1.windows.1\n";
 const LFS_PRINTS: &str = "git-lfs/3.8.0 (GitHub; windows amd64; go 1.24.4)\n";
@@ -775,6 +894,9 @@ fn git_lfs_below_3_8_fails_the_floor() {
             "git-lfs/3.7.1 (GitHub; windows amd64; go 1.24.4; git 1234abcd)\n",
         )),
     );
+    assert_eq!(state, CheckState::Problem, "{detail}");
+    // A version that can't be read doesn't hide the other's.
+    let (state, detail) = git_floor_of(Ok("git version 2.37.0.windows.1\n"), Some(Ok("?\n")));
     assert_eq!(state, CheckState::Problem, "{detail}");
     // Both below: both named.
     let (state, detail) = git_floor_of(

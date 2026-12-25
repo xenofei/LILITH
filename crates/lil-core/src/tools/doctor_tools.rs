@@ -8,7 +8,11 @@
 //!
 //! The checks, in this order:
 //! - `git.repository`: whether the workspace root holds `.git`. Without it the three git checks
-//!   below are `ok`, "not a git repository; skipped".
+//!   below are `ok`, "not a git repository; skipped". A `problem` when git answers that it can't
+//!   read the repository's config: then no git command works in it, and the other git checks are
+//!   `skipped`. They are `skipped` too, each saying which it was, when git isn't on `PATH`,
+//!   can't be started, or doesn't answer within [`GIT_RUN_LIMIT`]: the repository isn't at fault,
+//!   and the diagnostics check `git_floor` alone reports the first two.
 //! - `git.core_longpaths` and `git.lfs_setlockablereadonly` (CORE-040, ARCH-085): `ok` when the
 //!   repository's own config (`git config --local`) already says `true` and `false`; otherwise
 //!   `fix` sets them there (`fixed`), and without `fix` they are a `problem`.
@@ -82,7 +86,9 @@
 //!
 //! Git runs go through [`Store::git`](crate::store::Store::git) with the core's git
 //! environment, `GIT_OPTIONAL_LOCKS=0` and `--no-optional-locks`, so a check never takes a git
-//! lock (QA-108). A second run changes nothing (QA-060).
+//! lock (QA-108). Every config value a pass looks at comes from one run at its start
+//! ([`Store::repo_config`](crate::store::Store::repo_config)), so a pass that only reports makes
+//! at most four. A second run changes nothing (QA-060).
 //!
 //! **Named checks** (QA-108; Appendix M "Diagnostics checks"): each id above is a check of its
 //! own ([`CHECK_IDS`]). [`DoctorChecks::run`] runs one in the default workspace as
@@ -96,6 +102,7 @@ use std::ffi::OsString;
 use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use lil_platform::fs::Probe;
 use lil_platform::names::{
@@ -119,7 +126,9 @@ use crate::events::{Op, PlacedSink};
 use crate::index::FileState;
 use crate::projects::active::STATE_JSON;
 use crate::session::Session;
-use crate::store::git_config::timed_pass;
+use crate::store::git_config::{
+    GIT_FLOOR, GIT_RUN_LIMIT, GitFailure, GitRunError, RepoConfig, timed_pass,
+};
 use crate::store::versions::SNAPSHOT;
 use crate::store::write::Expect;
 use crate::store::{
@@ -264,12 +273,13 @@ pub trait DoctorResults: Send + Sync {
 /// The late-bound [`DoctorResults`] slot.
 pub type DoctorResultsSlot = Arc<OnceLock<Arc<dyn DoctorResults>>>;
 
-/// What the tool keeps: the core's probe and git environment (with `GIT_OPTIONAL_LOCKS=0`),
-/// every registered tool's descriptor (set once every tool is registered), and where its
-/// results go.
+/// What the tool keeps: the core's probe and git environment (with `GIT_OPTIONAL_LOCKS=0`), how
+/// long one git run may take, every registered tool's descriptor (set once every tool is
+/// registered), and where its results go.
 struct Doctor {
     probe: Arc<dyn Probe>,
     git_env: Arc<Vec<(OsString, OsString)>>,
+    git_limit: Duration,
     tools: Arc<OnceLock<Vec<ToolDescriptor>>>,
     results: DoctorResultsSlot,
 }
@@ -286,6 +296,7 @@ impl Doctor {
         Doctor {
             probe,
             git_env: Arc::new(env),
+            git_limit: GIT_RUN_LIMIT,
             tools,
             results,
         }
@@ -346,6 +357,19 @@ impl DoctorChecks {
             )),
             hub,
         }
+    }
+
+    /// These checks with `limit` for each git run, in place of [`GIT_RUN_LIMIT`].
+    #[must_use]
+    pub fn with_git_limit(mut self, limit: Duration) -> DoctorChecks {
+        self.doctor = Arc::new(Doctor {
+            probe: self.doctor.probe.clone(),
+            git_env: self.doctor.git_env.clone(),
+            git_limit: limit,
+            tools: self.doctor.tools.clone(),
+            results: self.doctor.results.clone(),
+        });
+        self
     }
 
     /// Runs check `id` ([`CHECK_IDS`]) in the default workspace as `workspace.doctor {fix:
@@ -429,7 +453,9 @@ impl DoctorChecks {
         let (d, store) = (&self.doctor, &open.store);
         match offer {
             DoctorOffer::LfsBaseline => lfs_check(store, true).await,
-            DoctorOffer::PreCommit => pre_commit_check(d, store, true).await,
+            DoctorOffer::PreCommit => {
+                pre_commit_check(store, &read_config(d, store).await, true).await
+            }
             DoctorOffer::ClaudeRules => {
                 let tools = d.tools.get().map_or(&[][..], Vec::as_slice);
                 claude_rules_check(store, tools, true).await
@@ -511,11 +537,13 @@ async fn named_check(d: &Doctor, open: &OpenWorkspace, id: &str) -> Option<Docto
         "git.repository"
         | "git.core_longpaths"
         | "git.lfs_setlockablereadonly"
-        | "git.core_autocrlf" => one(git_checks(d, store, false).await)?,
+        | "git.core_autocrlf" => {
+            one(git_checks(d, store, &read_config(d, store).await, false).await)?
+        }
         "gitignore.entries" | "gitattributes.entries" => file_entries(store, id, pass).await,
         "lfs.baseline" => lfs_check(store, false).await,
-        "git.pre_commit" => pre_commit_check(d, store, false).await,
-        "git.plain_binaries" => plain_binaries_check(d, store).await,
+        "git.pre_commit" => pre_commit_check(store, &read_config(d, store).await, false).await,
+        "git.plain_binaries" => plain_binaries_check(d, store, &read_config(d, store).await).await,
         "sealed.readonly" => sealed_check(d, open, false).await,
         "workspace.volume" => volume_check(d, &open.ws.path),
         "workspace.watcher" => watcher_check(open),
@@ -617,13 +645,26 @@ async fn run(
 /// Every check of one `workspace.doctor` pass, in order (module docs).
 async fn every_check(d: &Doctor, open: &OpenWorkspace, pass: &Pass) -> Vec<DoctorCheck> {
     let store = &open.store;
-    let mut checks = git_checks(d, store, pass.fix).await;
+    let config = step("git.repository", read_config(d, store)).await;
+    let mut checks = git_checks(d, store, &config, pass.fix).await;
     for id in ["gitignore.entries", "gitattributes.entries"] {
         checks.push(step(id, file_entries(store, id, pass)).await);
     }
     checks.push(step("lfs.baseline", lfs_check(store, pass.lfs)).await);
-    checks.push(step("git.pre_commit", pre_commit_check(d, store, pass.hook)).await);
-    checks.push(step("git.plain_binaries", plain_binaries_check(d, store)).await);
+    checks.push(
+        step(
+            "git.pre_commit",
+            pre_commit_check(store, &config, pass.hook),
+        )
+        .await,
+    );
+    checks.push(
+        step(
+            "git.plain_binaries",
+            plain_binaries_check(d, store, &config),
+        )
+        .await,
+    );
     checks.push(step("sealed.readonly", sealed_check(d, open, pass.fix)).await);
     checks.push(step("workspace.volume", async { volume_check(d, &open.ws.path) }).await);
     checks.push(watcher_check(open));
@@ -678,14 +719,55 @@ fn refuse_offers(ctx: &CallCtx) -> Result<(), ErrorBody> {
 // Git.
 // ---------------------------------------------------------------------------------------------
 
+/// What a pass's one read of the repository's config gave ([`Store::repo_config`]); `None`
+/// when the workspace isn't a git repository.
+type ConfigRead = Option<Result<RepoConfig, GitFailure>>;
+
+async fn read_config(d: &Doctor, store: &Store) -> ConfigRead {
+    // One that can't be looked at is git's to judge.
+    if matches!(store.root().join(".git").try_exists(), Ok(false)) {
+        return None;
+    }
+    Some(store.repo_config(&d.git_env, d.git_limit).await)
+}
+
+/// Check `id` when git gave no answer: it wasn't looked at, so it is `skipped` (module docs).
+fn git_silent(id: &str, e: &GitRunError) -> DoctorCheck {
+    let detail = match e {
+        GitRunError::Missing => "this wasn't checked: git isn't on PATH — install Git for \
+             Windows, then run lil doctor again; skipped"
+            .to_string(),
+        GitRunError::Start(e) => format!(
+            "this wasn't checked: git couldn't be started — repair or reinstall Git for \
+             Windows, then run lil doctor again; skipped: {e}"
+        ),
+        GitRunError::TimedOut => "this wasn't checked: git didn't answer in time, which happens \
+             on a busy PC, and nothing is known to be wrong; skipped"
+            .to_string(),
+    };
+    DoctorCheck::new(id, SKIPPED, detail)
+}
+
+/// Check `id` when the config couldn't be read: `git.repository` says what git said.
+fn config_unread(id: &str, e: &GitFailure) -> DoctorCheck {
+    match e {
+        GitFailure::Run(e) => git_silent(id, e),
+        GitFailure::Said(_) => DoctorCheck::new(
+            id,
+            SKIPPED,
+            "this wasn't checked: git can't read this repository, as the check git.repository \
+             says; skipped",
+        ),
+    }
+}
+
 /// `git.repository`, `git.core_longpaths`, `git.lfs_setlockablereadonly`, `git.core_autocrlf`.
-async fn git_checks(d: &Doctor, store: &Store, fix: bool) -> Vec<DoctorCheck> {
-    const GIT_IDS: [&str; 3] = [
-        "git.core_longpaths",
-        "git.lfs_setlockablereadonly",
-        "git.core_autocrlf",
-    ];
-    if !store.root().join(".git").exists() {
+async fn git_checks(d: &Doctor, store: &Store, config: &ConfigRead, fix: bool) -> Vec<DoctorCheck> {
+    const LONG_PATHS: &str = "git.core_longpaths";
+    const LOCKABLE: &str = "git.lfs_setlockablereadonly";
+    const AUTOCRLF: &str = "git.core_autocrlf";
+    const GIT_IDS: [&str; 3] = [LONG_PATHS, LOCKABLE, AUTOCRLF];
+    let Some(config) = config else {
         let mut checks = vec![DoctorCheck::new(
             "git.repository",
             OK,
@@ -697,66 +779,64 @@ async fn git_checks(d: &Doctor, store: &Store, fix: bool) -> Vec<DoctorCheck> {
                 .map(|id| DoctorCheck::new(id, OK, "not a git repository; skipped")),
         );
         return checks;
-    }
+    };
+    let repository = match config {
+        Err(GitFailure::Run(e)) => git_silent("git.repository", e),
+        Err(GitFailure::Said(said)) => DoctorCheck::new(
+            "git.repository",
+            PROBLEM,
+            format!(
+                "git can't read this repository, so nothing of it was checked — repair what git \
+                 names, then run lil doctor again (Git {}.{} or later is needed): {said}",
+                GIT_FLOOR.0, GIT_FLOOR.1
+            ),
+        ),
+        Ok(_) => DoctorCheck::new("git.repository", OK, "the workspace is a git repository"),
+    };
+    let config = match config {
+        Ok(config) => config,
+        Err(e) => {
+            let unread = GIT_IDS.iter().map(|id| config_unread(id, e));
+            return std::iter::once(repository).chain(unread).collect();
+        }
+    };
+    let (long, lockable) = (config.own_longpaths, config.own_lockable);
     vec![
-        DoctorCheck::new("git.repository", OK, "the workspace is a git repository"),
+        repository,
         step(
-            "git.core_longpaths",
-            git_setting(
-                d,
-                store,
-                "git.core_longpaths",
-                "core.longpaths",
-                "true",
-                fix,
-            ),
+            LONG_PATHS,
+            git_setting(d, store, LONG_PATHS, "core.longpaths", long, true, fix),
         )
         .await,
         step(
-            "git.lfs_setlockablereadonly",
+            LOCKABLE,
             git_setting(
                 d,
                 store,
-                "git.lfs_setlockablereadonly",
+                LOCKABLE,
                 "lfs.setlockablereadonly",
-                "false",
+                lockable,
+                false,
                 fix,
             ),
         )
         .await,
-        step("git.core_autocrlf", autocrlf_check(d, store)).await,
+        autocrlf_check(AUTOCRLF, config.autocrlf.as_deref()),
     ]
 }
 
-/// One boolean of the repository's own config (`git config --local`): `ok` when it already
-/// says `want`, else set with `fix` (`fixed`) or a `problem`.
+/// One boolean of the repository's own config (`git config --local`), `current` now: `ok` when
+/// it already says `want`, else set with `fix` (`fixed`) or a `problem`.
 async fn git_setting(
     d: &Doctor,
     store: &Store,
     id: &str,
     key: &str,
-    want: &str,
+    current: Option<bool>,
+    want: bool,
     fix: bool,
 ) -> DoctorCheck {
-    let env = d.git_env.as_slice();
-    let current = match store
-        .git(
-            &[
-                NO_OPTIONAL_LOCKS,
-                "config",
-                "--local",
-                "--type=bool",
-                "--get",
-                key,
-            ],
-            env,
-        )
-        .await
-    {
-        Ok(out) => out,
-        Err(e) => return git_problem(id, key, &e),
-    };
-    if current.code == Some(0) && current.stdout.trim() == want {
+    if current == Some(want) {
         return DoctorCheck::new(
             id,
             OK,
@@ -770,10 +850,9 @@ async fn git_setting(
             format!("{key} isn't {want} in this repository's config — run lil doctor to set it"),
         );
     }
-    match store
-        .git(&[NO_OPTIONAL_LOCKS, "config", "--local", key, want], env)
-        .await
-    {
+    let value = want.to_string();
+    let args = [NO_OPTIONAL_LOCKS, "config", "--local", key, &value];
+    match store.git(&args, &d.git_env, d.git_limit).await {
         Ok(out) if out.code == Some(0) => DoctorCheck::new(
             id,
             FIXED,
@@ -788,42 +867,30 @@ async fn git_setting(
                 out.stderr.trim()
             ),
         ),
-        Err(e) => git_problem(id, key, &e),
+        // The setting was read, and is wrong.
+        Err(_) => DoctorCheck::new(
+            id,
+            PROBLEM,
+            format!(
+                "{key} isn't {want} in this repository's config, and git didn't answer when it \
+                 was set — run lil doctor again"
+            ),
+        ),
     }
 }
 
-fn git_problem(id: &str, key: &str, e: &StoreError) -> DoctorCheck {
-    DoctorCheck::new(
-        id,
-        PROBLEM,
-        format!("{key} can't be read — make sure git is installed and on PATH: {e}"),
-    )
-}
-
-/// `git.core_autocrlf`: the effective value (every config the core's git reads), report only.
-async fn autocrlf_check(d: &Doctor, store: &Store) -> DoctorCheck {
-    const ID: &str = "git.core_autocrlf";
-    let out = match store
-        .git(
-            &[NO_OPTIONAL_LOCKS, "config", "--get", "core.autocrlf"],
-            d.git_env.as_slice(),
-        )
-        .await
-    {
-        Ok(out) => out,
-        Err(e) => return git_problem(ID, "core.autocrlf", &e),
+/// `git.core_autocrlf`: the effective `value` (every config the core's git reads), report only.
+fn autocrlf_check(id: &str, value: Option<&str>) -> DoctorCheck {
+    let Some(value) = value.map(str::to_ascii_lowercase) else {
+        return DoctorCheck::new(id, OK, "core.autocrlf is not set");
     };
-    if out.code != Some(0) {
-        return DoctorCheck::new(ID, OK, "core.autocrlf is not set");
-    }
-    let value = out.stdout.trim().to_ascii_lowercase();
     let effect = match value.as_str() {
         "true" => "git gives text files outside projects/ CRLF line endings on checkout",
         "input" => "git turns CRLF into LF in text files outside projects/ when they are committed",
-        _ => return DoctorCheck::new(ID, OK, format!("core.autocrlf is {value}")),
+        _ => return DoctorCheck::new(id, OK, format!("core.autocrlf is {value}")),
     };
     DoctorCheck::new(
-        ID,
+        id,
         PROBLEM,
         format!(
             "core.autocrlf is {value}, so {effect} (projects/ itself is kept as is by \
@@ -980,24 +1047,20 @@ async fn lfs_check(store: &Store, offered: bool) -> DoctorCheck {
 
 /// `git.pre_commit`: `ok` with the suite's hook, `info` with another hook, a set
 /// `core.hooksPath` or a linked worktree (no offer), a `problem` offering [`HOOK_OFFER`] with
-/// none of these (installed, create-new, only when `offered`), `skipped` without a repository.
-async fn pre_commit_check(d: &Doctor, store: &Store, offered: bool) -> DoctorCheck {
+/// none of these (installed, create-new, only when `offered`), `skipped` without a repository
+/// or when the config or the hook can't be read.
+async fn pre_commit_check(store: &Store, config: &ConfigRead, offered: bool) -> DoctorCheck {
     const ID: &str = "git.pre_commit";
-    let state = match hook_state(store, d.git_env.as_slice()).await {
+    let config = match config {
+        None => return DoctorCheck::new(ID, SKIPPED, "not a git repository; skipped"),
+        Some(Err(e)) => return config_unread(ID, e),
+        Some(Ok(config)) => config,
+    };
+    let state = match hook_state(store, config.hooks_path.as_deref()).await {
         Ok(state) => state,
-        Err(why) => {
-            return DoctorCheck::new(
-                ID,
-                PROBLEM,
-                format!(
-                    "the pre-commit hook can't be checked — make sure git is installed and on \
-                     PATH: {why}"
-                ),
-            );
-        }
+        Err(why) => return DoctorCheck::new(ID, SKIPPED, format!("{why}; skipped")),
     };
     match state {
-        HookState::NoRepository => DoctorCheck::new(ID, SKIPPED, "not a git repository; skipped"),
         HookState::Ours => DoctorCheck::new(
             ID,
             OK,
@@ -1102,18 +1165,20 @@ fn lfs_class(path: &str, icase: bool) -> Option<usize> {
 
 /// `git.plain_binaries` (`info`; ARCH-086): the tracked files of the baseline's classes whose
 /// blob isn't a git-lfs pointer, with the command that migrates them, which it never runs.
-/// `skipped` without a repository or `git` on `PATH`.
-async fn plain_binaries_check(d: &Doctor, store: &Store) -> DoctorCheck {
+/// `skipped` without a repository or an answering git.
+async fn plain_binaries_check(d: &Doctor, store: &Store, config: &ConfigRead) -> DoctorCheck {
     const ID: &str = "git.plain_binaries";
-    if !store.root().join(".git").exists() {
-        return DoctorCheck::new(ID, SKIPPED, "not a git repository; skipped");
-    }
-    if lil_platform::process::find_on_path("git").is_none() {
-        return DoctorCheck::new(ID, SKIPPED, "git isn't on PATH; skipped");
-    }
-    let (plain, unchecked) = match plain_binaries(d, store).await {
+    let config = match config {
+        None => return DoctorCheck::new(ID, SKIPPED, "not a git repository; skipped"),
+        Some(Err(e)) => return config_unread(ID, e),
+        Some(Ok(config)) => config,
+    };
+    let (plain, unchecked) = match plain_binaries(d, store, config.ignorecase).await {
         Ok(found) => found,
-        Err(why) => return DoctorCheck::new(ID, SKIPPED, format!("{why}; skipped")),
+        Err(GitFailure::Run(e)) => return git_silent(ID, &e),
+        Err(GitFailure::Said(why)) => {
+            return DoctorCheck::new(ID, SKIPPED, format!("{why}; skipped"));
+        }
     };
     let unchecked = if unchecked > 0 {
         format!(
@@ -1177,7 +1242,7 @@ async fn plain_binaries_check(d: &Doctor, store: &Store) -> DoctorCheck {
 }
 
 /// The tracked files of the baseline's classes (`git ls-files -z -s` with the classes' rows as
-/// `:(glob)` pathspecs, `:(glob,icase)` when the repository's `core.ignorecase` is true, since
+/// `:(glob)` pathspecs, `:(glob,icase)` with `icase`, the repository's `core.ignorecase`, since
 /// git then matches `.gitattributes` without letter case) whose blob isn't a git-lfs pointer,
 /// by path, with their class, and how many such files couldn't be checked. The sizes come from
 /// one `git cat-file --batch-check`; only the blobs under 1 KiB are read (`git cat-file
@@ -1188,27 +1253,14 @@ async fn plain_binaries_check(d: &Doctor, store: &Store) -> DoctorCheck {
 async fn plain_binaries(
     d: &Doctor,
     store: &Store,
-) -> Result<(Vec<(String, usize)>, usize), String> {
+    icase: bool,
+) -> Result<(Vec<(String, usize)>, usize), GitFailure> {
     let mut env = d.git_env.as_ref().clone();
     env.extend(
         [("GIT_NO_LAZY_FETCH", "1"), ("GIT_NO_REPLACE_OBJECTS", "1")]
             .map(|(k, v)| (OsString::from(k), OsString::from(v))),
     );
     let env = env.as_slice();
-    let ignorecase = store
-        .git(
-            &[
-                NO_OPTIONAL_LOCKS,
-                "config",
-                "--bool",
-                "--get",
-                "core.ignorecase",
-            ],
-            env,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let icase = ignorecase.code == Some(0) && ignorecase.stdout.trim() == "true";
     let magic = if icase { ":(glob,icase)" } else { ":(glob)" };
     let specs: Vec<String> = (0..LFS_CLASSES.len())
         .flat_map(class_patterns)
@@ -1216,9 +1268,10 @@ async fn plain_binaries(
         .collect();
     let mut args = vec![NO_OPTIONAL_LOCKS, "ls-files", "-z", "-s", "--"];
     args.extend(specs.iter().map(String::as_str));
-    let listed = store.git(&args, env).await.map_err(|e| e.to_string())?;
+    let listed = store.git(&args, env, d.git_limit).await?;
     if listed.code != Some(0) {
-        return Err(format!("`git ls-files` failed: {}", listed.stderr.trim()));
+        let why = format!("`git ls-files` failed: {}", listed.stderr.trim());
+        return Err(GitFailure::Said(why));
     }
     // `<mode> <oid> <stage>\t<path>`; regular files only (no links, no submodules), each path
     // once (a conflicted path has an entry per stage).
@@ -1258,14 +1311,14 @@ async fn plain_binaries(
             ],
             input,
             env,
+            d.git_limit,
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
     if checked.code != Some(0) {
-        return Err(format!(
+        return Err(GitFailure::Said(format!(
             "`git cat-file --batch-check` failed: {}",
             String::from_utf8_lossy(&checked.stderr).trim()
-        ));
+        )));
     }
     let sizes: std::collections::HashMap<String, u64> = String::from_utf8_lossy(&checked.stdout)
         .lines()
@@ -1279,7 +1332,7 @@ async fn plain_binaries(
         .copied()
         .filter(|o| sizes.get(*o).is_some_and(|s| *s < POINTER_MAX))
         .collect();
-    let pointers = pointer_oids(store, &small, env).await?;
+    let pointers = pointer_oids(store, &small, env, d.git_limit).await?;
     // `<oid> missing` (no size): the clone doesn't have it.
     let unchecked = tracked
         .iter()
@@ -1299,7 +1352,8 @@ async fn pointer_oids(
     store: &Store,
     oids: &[&str],
     env: &[(OsString, OsString)],
-) -> Result<HashSet<String>, String> {
+    limit: Duration,
+) -> Result<HashSet<String>, GitFailure> {
     let mut pointers = HashSet::new();
     if oids.is_empty() {
         return Ok(pointers);
@@ -1309,14 +1363,18 @@ async fn pointer_oids(
         .flat_map(|o| format!("{o}\n").into_bytes())
         .collect();
     let read = store
-        .git_with_input(&[NO_OPTIONAL_LOCKS, "cat-file", "--batch"], input, env)
-        .await
-        .map_err(|e| e.to_string())?;
+        .git_with_input(
+            &[NO_OPTIONAL_LOCKS, "cat-file", "--batch"],
+            input,
+            env,
+            limit,
+        )
+        .await?;
     if read.code != Some(0) {
-        return Err(format!(
+        return Err(GitFailure::Said(format!(
             "`git cat-file --batch` failed: {}",
             String::from_utf8_lossy(&read.stderr).trim()
-        ));
+        )));
     }
     let mut rest = read.stdout.as_slice();
     while let Some(nl) = rest.iter().position(|b| *b == b'\n') {
@@ -2525,6 +2583,36 @@ fn instruction_detail(paths: &[String]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::tools::workspace_tools::LFS_BASELINE_V1;
+
+    /// A setting that was read and is wrong stays a problem when git doesn't answer the run that
+    /// sets it.
+    #[tokio::test] // spec: QA-108, CORE-040
+    async fn a_wrong_setting_git_does_not_set_in_time_is_a_problem() {
+        let env = lil_testkit::TestEnv::new();
+        let ws = env.make_workspace("slow git");
+        env.git_init(&ws);
+        let fatal = Arc::new(|what: &str| panic!("unexpected fatal report: {what}"));
+        let state = crate::state::StateDb::open(
+            &env.root().join("local").join("state.db"),
+            crate::state::StateScope::Workspace,
+            fatal,
+        )
+        .unwrap();
+        let probe: Arc<dyn Probe> = Arc::new(lil_platform::fs::SystemProbe);
+        let store = Store::new(
+            ws,
+            Arc::new(state),
+            crate::store::FailPoints::none(),
+            lil_testkit::FakeClock::new(),
+            Arc::new(lil_testkit::SeqIds::new()),
+            probe.clone(),
+        );
+        let mut d = Doctor::new(probe, &env.git_env(), Arc::default(), Arc::default());
+        d.git_limit = Duration::ZERO;
+        let key = "core.longpaths";
+        let set = git_setting(&d, &store, "git.core_longpaths", key, None, true, true).await;
+        assert_eq!(set.state, PROBLEM, "{}", set.detail);
+    }
 
     /// The block's text is its classes' rows, in order, between its marker lines; each row's
     /// class is found again from a path it matches.

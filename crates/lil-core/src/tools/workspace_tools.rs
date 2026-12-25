@@ -106,6 +106,7 @@ use serde_json::json;
 
 use super::paging::{offset_of, offset_page};
 use super::registry::{CallCtx, Registry, typed_tool};
+use crate::store::git_config::{GIT_RUN_LIMIT, GitFailure};
 use crate::store::{
     Store, StoreError, Writer, WsPath, fsops, instruction_component, register_workspace_moving,
     registered_id, set_workspace_file_id,
@@ -949,8 +950,6 @@ pub(crate) fn with_lfs_block(text: &str) -> String {
 /// Where the workspace repository's pre-commit hook stands ([`hook_state`]; P4b-R31).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HookState {
-    /// The workspace root holds no `.git`.
-    NoRepository,
     /// `core.hooksPath` is set (to this value): git runs the hooks there, never
     /// `.git\hooks`, so the suite's hook isn't installed.
     HooksPath(String),
@@ -965,37 +964,18 @@ pub(crate) enum HookState {
     Missing,
 }
 
-/// The pre-commit hook's state. `core.hooksPath` is read through the store's git runner in the
-/// workspace repository, with git's normal scopes (the ones git itself honours), taking no
-/// optional lock (`--no-optional-locks`; the doctor's check, QA-108).
+/// The pre-commit hook's state in the workspace repository, whose effective `core.hooksPath` is
+/// `hooks_path` ([`Store::repo_config`]).
 ///
 /// # Errors
-/// Why `core.hooksPath` can't be read (no `git` on `PATH`, a failing `git config`).
+/// Why the hook can't be read.
 pub(crate) async fn hook_state(
     store: &Store,
-    git_env: &[(OsString, OsString)],
+    hooks_path: Option<&str>,
 ) -> Result<HookState, String> {
     let git_dir = store.root().join(".git");
-    if !git_dir.exists() {
-        return Ok(HookState::NoRepository);
-    }
-    let out = store
-        .git(
-            &["--no-optional-locks", "config", "--get", "core.hooksPath"],
-            git_env,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    match out.code {
-        Some(0) => return Ok(HookState::HooksPath(out.stdout.trim().to_string())),
-        // `git config --get` exits 1 for an unset key.
-        Some(1) => {}
-        _ => {
-            return Err(format!(
-                "`git config --get core.hooksPath` failed: {}",
-                out.stderr.trim()
-            ));
-        }
+    if let Some(path) = hooks_path {
+        return Ok(HookState::HooksPath(path.to_string()));
     }
     if std::fs::symlink_metadata(&git_dir).is_ok_and(|m| m.is_file()) {
         return Ok(HookState::LinkedWorktree);
@@ -1004,12 +984,15 @@ pub(crate) async fn hook_state(
     let found = tokio::task::spawn_blocking(move || {
         let long = lil_platform::fs::long_path(&hook);
         match std::fs::symlink_metadata(&long) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            // A folder, a link or a file that can't be read is another hook all the same.
-            _ => Some(std::fs::read(&long).unwrap_or_default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            // A folder or a link that can't be read is another hook all the same.
+            Ok(m) if !m.is_file() => Ok(Some(std::fs::read(&long).unwrap_or_default())),
+            Ok(_) => std::fs::read(&long).map(Some),
+            Err(e) => Err(e),
         }
     })
     .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e)))
     .map_err(|e| format!("the hook can't be read: {e}"))?;
     Ok(match found {
         None => HookState::Missing,
@@ -1035,7 +1018,15 @@ pub(crate) async fn write_hook(root: PathBuf) -> std::io::Result<()> {
 /// `workspace.create`'s hook step (module docs): the hook is written only when it is
 /// [`HookState::Missing`]; a warning when its state can't be read or the write fails.
 async fn install_hook(store: &Store, git_env: &[(OsString, OsString)]) -> Option<String> {
-    let why = match hook_state(store, git_env).await {
+    if !store.root().join(".git").exists() {
+        return None;
+    }
+    let state = match store.repo_config(git_env, GIT_RUN_LIMIT).await {
+        Ok(config) => hook_state(store, config.hooks_path.as_deref()).await,
+        Err(GitFailure::Run(e)) => Err(e.why("git config")),
+        Err(GitFailure::Said(said)) => Err(format!("`git config` failed: {said}")),
+    };
+    let why = match state {
         Ok(HookState::Missing) => match write_hook(store.root().to_path_buf()).await {
             Ok(()) => return None,
             Err(e) => e.to_string(),

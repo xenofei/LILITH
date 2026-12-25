@@ -14,6 +14,7 @@
 use std::path::{Path, PathBuf};
 
 use lil_platform::ENV_TEST_GIT_VERSIONS;
+use lil_testkit::files::write_file;
 use lil_testkit::{LilOutput, TestEnv, sha256_file};
 
 /// `y` to every question: the one a test is about, the LFS baseline block's and the
@@ -598,4 +599,51 @@ fn doctor_shows_git_lfs_below_the_floor_as_a_problem() {
         ],
         "{out:?}"
     );
+}
+
+/// Git that isn't there, or that Windows can't start, is one problem: `git_floor`'s, which
+/// alone makes `lil doctor` exit 1. Every check that needed git says so itself, and is skipped.
+#[test] // spec: OPS-006, QA-108
+fn doctor_shows_a_git_that_does_not_run_as_one_problem() {
+    let env = TestEnv::new();
+    let ws = env.make_workspace("no git");
+    env.register_workspace(&ws, true);
+    env.git_init(&ws);
+    let fixed = env.lil_with_stdin(&["doctor"], YES);
+    assert_eq!(fixed.code, 0, "{fixed:?}");
+
+    let broken = env.root().join("broken git");
+    write_file(&broken.join("git.exe"), b"no program");
+    for (path, problem, says) in [
+        (
+            env.root().join("no programs"),
+            "Git isn't installed (no git on PATH)",
+            "git isn't on PATH",
+        ),
+        (broken, "Git couldn't be started", "git couldn't be started"),
+    ] {
+        assert_eq!(env.lil(&["core", "stop"]).code, 0);
+        let out = env.lil_in_with(
+            env.root(),
+            &["doctor"],
+            &[
+                // Git itself is asked, not the test env's versions.
+                (ENV_TEST_GIT_VERSIONS, "".into()),
+                ("PATH", path.into_os_string()),
+            ],
+            Some(YES),
+        );
+        assert_eq!(out.code, 1, "{out:?}");
+        let lines = printed(&out);
+        let problems: Vec<&&str> = lines.iter().filter(|l| l.starts_with("problem:")).collect();
+        assert_eq!(problems.len(), 1, "{out:?}");
+        assert!(problems[0].contains(problem), "{out:?}");
+        // The repository, core.longpaths, lfs.setlockablereadonly, core.autocrlf, the hook and
+        // the binaries.
+        let skipped = lines
+            .iter()
+            .filter(|l| l.starts_with("skipped:") && l.contains(says) && l.contains(" — "))
+            .count();
+        assert_eq!(skipped, 6, "{out:?}");
+    }
 }
