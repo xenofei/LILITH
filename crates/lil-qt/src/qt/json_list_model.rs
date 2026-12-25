@@ -72,7 +72,8 @@
 //!   start again, and its first events are no repeats.
 //! - **Bounds.** It holds the newest [`EVENT_LOG_ROWS`] (a live row past them pushes the oldest
 //!   out); `fetchOlder()` (the view at its top) reads the [`EVENT_LOG_PAGE`] before the oldest held
-//!   while `hasOlder`, and those raise the bound, up to [`EVENT_LOG_MAX_ROWS`]. While that page
+//!   while `hasOlder` (the page before was full, or says `more`: large events end a page
+//!   early), and those raise the bound, up to [`EVENT_LOG_MAX_ROWS`]. While that page
 //!   is on its way nothing is pushed out, as it ends right before the oldest row held.
 //! - **Rows.** Roles `topic`, `kind`, `seq`, `text` (the event's data as JSON, cut to
 //!   [`EVENT_LOG_TEXT_CHARS`] characters, with no image bytes: a preview shows its format and
@@ -822,6 +823,10 @@ impl Entry {
         let topic = event.get("topic")?.as_str()?.to_string();
         let kind = event.get("kind")?.as_str()?.to_string();
         let data = event.get("data").unwrap_or(&Value::Null).to_string();
+        let text = match event.get("data_left_out").and_then(Value::as_f64) {
+            Some(bytes) => format!("Too large to show here: {:.1} MiB", bytes / 1_048_576.0),
+            None => log_text(&data),
+        };
         Some(Entry {
             id: event.get("id").and_then(Value::as_i64),
             received_ms: event
@@ -829,7 +834,7 @@ impl Entry {
                 .and_then(Value::as_str)
                 .and_then(crate::format::parse_utc_ms)
                 .map_or(0.0, |ms| ms as f64),
-            text: log_text(&data),
+            text,
             seq: event.get("seq")?.as_f64()?,
             topic,
             kind,
@@ -1176,6 +1181,7 @@ impl qobject::EventLogModel {
             .as_array()
             .map_or(&[][..], Vec::as_slice);
         let rows: Vec<Entry> = events.iter().filter_map(Entry::from_history).collect();
+        let cut = structured["more"] == true;
         match older {
             None => {
                 let seqs: HashMap<String, f64> = structured["seqs"]
@@ -1200,7 +1206,7 @@ impl qobject::EventLogModel {
                         e.kind != "event" || seqs.get(&e.topic).is_none_or(|s| e.seq > *s)
                     }));
                     rust.seqs = seqs;
-                    rust.more = events.len() >= EVENT_LOG_ROWS;
+                    rust.more = cut || events.len() >= EVENT_LOG_ROWS;
                     rust.floor = None;
                     rust.bound = EVENT_LOG_ROWS;
                     while rust.entries.len() > rust.bound {
@@ -1217,7 +1223,7 @@ impl qobject::EventLogModel {
             Some(asked) => {
                 {
                     let mut rust = self.as_mut().rust_mut();
-                    rust.more = events.len() >= asked;
+                    rust.more = cut || events.len() >= asked;
                     rust.floor = None;
                 }
                 if !rows.is_empty() {

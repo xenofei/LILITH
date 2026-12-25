@@ -214,8 +214,15 @@ Rectangle {
                     root.exportSlow = true
             },
             ok: r => {
+                const made = Words.isPreview(r.structured)
                 if (asked !== root._exportAsked) {
-                    bundlePreview.discardQuietly(String(r.structured.preview))
+                    if (made)
+                        bundlePreview.discardQuietly(String(r.structured.preview))
+                    return
+                }
+                if (!made) {
+                    root._exportEnded()
+                    root.showProblem("The diagnostics bundle wasn't made: " + Words.cutPreviewLine)
                     return
                 }
                 root.exporting = false

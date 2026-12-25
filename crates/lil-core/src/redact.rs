@@ -161,6 +161,8 @@ pub mod kind {
     pub const PROJECT: &str = "project";
     pub const ASSET: &str = "asset";
     pub const COLLECTION: &str = "collection";
+    /// What a crash said, which the shareable bundle leaves out.
+    pub const CRASH_MESSAGE: &str = "crash_message";
 }
 
 /// One replacement of the marked pass (module docs): its [`kind`], and where what stands in

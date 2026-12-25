@@ -76,12 +76,73 @@ fn source(file: &str) -> String {
     if !file.starts_with('/') && !file.contains(':') {
         return file;
     }
+    library_source(&file).unwrap_or_else(|| file.rsplit('/').next().unwrap_or_default().to_string())
+}
+
+/// What of a library's source file `file` (absolute, with `/`) names no folder of this PC: a
+/// registry package's path from its folder on, or the standard library's from `library/` on.
+fn library_source(file: &str) -> Option<String> {
     let after = |mark: &str| file.split_once(mark).map(|(_, rest)| rest);
-    let kept = after("/registry/src/")
+    let package = after("/registry/src/")
         .and_then(|rest| rest.split_once('/'))
-        .map(|(_, package)| package.to_string())
-        .or_else(|| after("/library/").map(|rest| format!("library/{rest}")));
-    kept.unwrap_or_else(|| file.rsplit('/').next().unwrap_or_default().to_string())
+        .map(|(_, package)| package)
+        .filter(|package| is_package(package));
+    let std = || {
+        after("/rustc/")
+            .and_then(|rest| rest.split_once('/'))
+            .map(|(_, path)| path)
+            .or_else(|| after("/rustlib/src/rust/"))
+            .filter(|path| path.starts_with("library/"))
+    };
+    package.or_else(std).map(str::to_string)
+}
+
+/// Whether `path` starts with a registry package's folder, `<name>-<version>`.
+fn is_package(path: &str) -> bool {
+    path.split_once('/').is_some_and(|(folder, _)| {
+        folder.match_indices('-').any(|(i, _)| {
+            let version = folder[i + 1..].split('.').collect::<Vec<_>>();
+            version.len() >= 3
+                && version[..2]
+                    .iter()
+                    .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                && version[2].starts_with(|c: char| c.is_ascii_digit())
+        })
+    })
+}
+
+/// The panic location `location` (`<source file>:<line>`, a log's with `:<column>` too) as a
+/// diagnostics bundle keeps it: the suite's own source by its path in the repository, a
+/// library's by its name and the path inside it. `None` for any other: it may name a folder
+/// of the person's.
+pub(crate) fn shared_location(location: &str) -> Option<String> {
+    let mut file = location;
+    for _ in 0..2 {
+        match file.rsplit_once(':') {
+            Some((rest, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+                file = rest;
+            }
+            _ => break,
+        }
+    }
+    let at = &location[file.len()..];
+    let path = file.replace('\\', "/");
+    let plain = |path: &String| {
+        path.ends_with(".rs")
+            && path.split('/').all(|part| {
+                !part.trim_matches('.').is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
+            })
+    };
+    library_source(&path)
+        .or_else(|| {
+            (path.starts_with("crates/") || path.starts_with("library/") || is_package(&path))
+                .then_some(path)
+        })
+        .filter(plain)
+        .map(|path| format!("{path}{at}"))
 }
 
 /// Runs `f`, and gives the panic that ended it: `Err(None)` when the hook isn't installed.
@@ -119,7 +180,7 @@ pub fn with(panic: Option<Panic>, data: Value) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::source;
+    use super::{shared_location, source};
 
     #[test]
     fn a_location_names_no_folder_of_this_pc() {
@@ -139,6 +200,29 @@ mod tests {
             (r"D:\Clients\Sample\src\main.rs", "main.rs"),
         ] {
             assert_eq!(source(file), kept);
+        }
+    }
+
+    /// QA-121: a bundle keeps only a location in the suite's source or a library's; anything
+    /// that only looks like one is not kept, as it may name a folder of the person's.
+    #[test] // spec: QA-121
+    fn a_shared_location_is_the_suites_or_a_librarys() {
+        for (location, kept) in [
+            (
+                r"crates\lil-core\src\index\mod.rs:457:9",
+                Some("crates/lil-core/src/index/mod.rs:457:9"),
+            ),
+            (
+                r"C:\Users\Fake\.cargo\registry\src\index-01\cxx-qt-0.7.2\src\lib.rs:3",
+                Some("cxx-qt-0.7.2/src/lib.rs:3"),
+            ),
+            (r"C:\Users\Fake\registry\src\Clients\Sample\main.rs:3", None),
+            (r"C:\Users\Fake\library\Clients\main.rs:3", None),
+            ("crates/Sample Name/src/lib.rs:3", None),
+            ("crates/../../Clients/lib.rs:3", None),
+            ("main.rs:3", None),
+        ] {
+            assert_eq!(shared_location(location).as_deref(), kept, "{location}");
         }
     }
 }

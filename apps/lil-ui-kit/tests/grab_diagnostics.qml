@@ -280,15 +280,19 @@ TestCase {
         verify(TestFiles.write(files + "/logs/lil-core.2027-01-15.log", log))
         verify(TestFiles.write(dir + "/bp_0123456789abcdef/full/logs/lil-core.2027-01-15.log", full))
         const at = s => log.indexOf(s)
+        verify(TestFiles.write(dir + "/bp_0123456789abcdef/index.json", JSON.stringify({created: 1, files: [
+            {name: "health.json", redactions: 0},
+            {name: "logs/lil-core.2027-01-15.log", redactions: 3,
+             marks: [{kind: "path", start: at("<path>"), len: 6}, {kind: "user", start: at("<user>"), len: 6},
+                     {kind: "model", start: at("model 1.safetensors"), len: 19}]}
+        ]})))
         host.panel.exportButton.click()
         answer(core, isTool("diagnostics.bundle"), {
             preview: "bp_0123456789abcdef", dir: files, form: "shareable",
             files: [
-                {name: "health.json", bytes: 20, redactions: {}, marks: []},
+                {name: "health.json", bytes: 20, redactions: {}},
                 {name: "logs/lil-core.2027-01-15.log", bytes: log.length,
-                 redactions: {path: 1, user: 1, model: 1},
-                 marks: [{kind: "path", start: at("<path>"), len: 6}, {kind: "user", start: at("<user>"), len: 6},
-                         {kind: "model", start: at("model 1.safetensors"), len: 19}]}
+                 redactions: {path: 1, user: 1, model: 1}}
             ]})
         const preview = host.panel.bundlePreview
         tryVerify(() => preview.visible && preview.lineView.count > 0, 5000)

@@ -37,7 +37,7 @@ const BUNDLE_DESCRIPTION: &str = "Makes a diagnostics bundle. Without preview, i
     job_id, it adds the job's kind, status, error code and times, never its arguments or \
     prompts. With preview true, it writes nothing outside the diagnostics folder: it builds the \
     bundle into a preview folder there and returns {preview, dir, form, warning?, files: \
-    [{name, bytes, redactions, marks, full_only?}]}, the shareable files; \
+    [{name, bytes, redactions, full_only?}]}, the shareable files; \
     diagnostics.bundle_save writes either form's zip. form is shareable (the default) or full, \
     which adds job_full.json (the job's summary and tool arguments, untrusted) and is made only \
     from a preview, whose warning the save step shows. \
@@ -127,7 +127,8 @@ const EVENTS_DESCRIPTION: &str = "Returns the event log's history from the diagn
     one), when it was published (`at`, RFC 3339 UTC), and its topic, seq, kind, data, `v` and \
     `span` as it was published. Without `before`, `seqs` gives each topic's seq when the \
     history was read: a live event of that topic at or below it is already in the history (or \
-    left out), and a later one isn't.";
+    left out), and a later one isn't. `more`: the page ended early to fit one line; read on \
+    with `before`. `data_left_out`: the bytes of an event too large for a line, its data null.";
 
 const DISMISS_DESCRIPTION: &str = "Dismisses a finding. If it happens again it comes back \
     (came_back). Returns it.";

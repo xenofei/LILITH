@@ -1175,12 +1175,13 @@ async fn both_forms(
     (shareable, full)
 }
 
-/// PDF-R17: each mark of each file of `preview` spans what stands in for a replaced value in
-/// the file as shown (a numbered name its label, a path `<path>`, anything else a
-/// placeholder), and `index.json` counts each file's kinds as the answer does, adding up to its
+/// PDF-R17: each mark `index.json` holds of each file of `preview` spans what stands in for a
+/// replaced value in the file as shown (a numbered name its label, a path `<path>`, anything
+/// else a placeholder), and it counts each file's kinds as the answer does, adding up to its
 /// redactions.
 fn marks_land_on_replacements(preview: &lil_core::diagnostics::Preview) {
-    const PLACEHOLDERS: [&str; 7] = [
+    const PLACEHOLDERS: [&str; 8] = [
+        "<crash message left out>",
         "<redacted>",
         "%USERPROFILE%",
         "<user>",
@@ -1200,12 +1201,19 @@ fn marks_land_on_replacements(preview: &lil_core::diagnostics::Preview) {
                 .fold(PathBuf::from(&preview.dir), |p, part| p.join(part)),
         )
         .unwrap();
-        for m in &file.marks {
-            let (start, len) = (m.start as usize, m.len as usize);
+        let indexed = index["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == file.name.as_str())
+            .unwrap();
+        for m in indexed["marks"].as_array().into_iter().flatten() {
+            let at = |key: &str| usize::try_from(m[key].as_u64().unwrap()).unwrap();
+            let (start, len) = (at("start"), at("len"));
             let span = text
                 .get(start..start + len)
                 .unwrap_or_else(|| panic!("{}: {m:?} is outside its text", file.name));
-            let label = match m.kind.as_str() {
+            let label = match m["kind"].as_str().unwrap() {
                 "custom_node" => Some("custom node "),
                 "model" => Some("model "),
                 "inbox_file" => Some("inbox file "),
@@ -1225,12 +1233,6 @@ fn marks_land_on_replacements(preview: &lil_core::diagnostics::Preview) {
                 ),
             }
         }
-        let indexed = index["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["name"] == file.name.as_str())
-            .unwrap();
         let kinds: BTreeMap<String, u32> =
             serde_json::from_value(indexed.get("kinds").cloned().unwrap_or(json!({}))).unwrap();
         assert_eq!(kinds, file.redactions, "{}", file.name);
@@ -1240,13 +1242,168 @@ fn marks_land_on_replacements(preview: &lil_core::diagnostics::Preview) {
             "{}: {indexed}",
             file.name
         );
-        assert_eq!(
-            indexed.get("marks").cloned().unwrap_or(json!([])),
-            serde_json::to_value(&file.marks).unwrap(),
-            "{}",
-            file.name
-        );
     }
+}
+
+/// QA-084, QA-120: where a crash happened stays in both forms, in the finding and in the panic
+/// hook's log line, when it is in the suite's own source or a library's, and names no folder of
+/// the PC; any other place is cut as a path is. What the crash said is free text: the shareable
+/// form leaves it out, counted and marked, in the finding's data and in every log line that
+/// holds it; the full form keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-084, QA-120, QA-121
+async fn a_crash_keeps_its_place_and_only_the_full_form_what_it_said() {
+    const SAID: &str = "no \"end\" to the prompt Sample Secret";
+    let t = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics_on(&t.env, &clock);
+    let ctx = common::ctx(&t, CallerKind::Cli, &bus);
+    clock.advance(Duration::from_secs(
+        (MIDNIGHT_SECS + 3600 - START_SECS) as u64,
+    ));
+    let place = Place::new(Component::Process, "lil-core:index.actor");
+    // Each location as the compiler names the file and the hook logs it, as the finding holds
+    // it, and what both forms keep of it.
+    let cases = [
+        (
+            r"crates\lil-core\src\index\mod.rs:457:9",
+            "crates/lil-core/src/index/mod.rs:457",
+            Some("crates/lil-core/src/index/mod.rs:457"),
+        ),
+        (
+            r"C:\Users\Fake\.cargo\registry\src\index.crates.io-0123\tokio-1.0.0\src\lib.rs:12:5",
+            "tokio-1.0.0/src/lib.rs:12",
+            Some("tokio-1.0.0/src/lib.rs:12"),
+        ),
+        (
+            "/rustc/0123abcd/library/core/src/option.rs:5:1",
+            "library/core/src/option.rs:5",
+            Some("library/core/src/option.rs:5"),
+        ),
+        (
+            r"C:\Users\Fake\library\Clients\main.rs:3:1",
+            r"C:\Users\Fake\library\Clients\main.rs:3",
+            None,
+        ),
+        (
+            r"Clients\Sample\main.rs:4:1",
+            "Clients/Sample/main.rs:4",
+            None,
+        ),
+    ];
+    let mut lines = String::new();
+    for (i, (logged, held, _)) in cases.iter().enumerate() {
+        d.report(
+            &codes::CORE_BUG,
+            place.clone(),
+            "The index stopped",
+            json!({"thread": "index", "panic": SAID, "location": held}),
+        );
+        for fields in [
+            json!({"message": "panic", "location": logged, "panic": SAID}),
+            json!({"message": "it ended", "error": format!("task 7 panicked with message {SAID:?}")}),
+        ] {
+            let line = json!({"timestamp": format!("2027-01-16T01:00:0{i}.000000Z"),
+                              "level": "ERROR", "fields": fields});
+            lines.push_str(&format!("{line}\n"));
+        }
+        clock.advance(Duration::from_secs(1));
+    }
+    let log = "lil-core.2027-01-16.log";
+    write_file(&t.env.logs_dir().join(log), lines.as_bytes());
+    let id = d.findings(None, None).findings[0].id.clone();
+    let (shareable, full) = both_forms(&d, &ctx, &id).await;
+
+    let locations = |found: &BTreeMap<String, String>| -> Vec<String> {
+        let finding: Value = serde_json::from_str(&found["finding.json"]).unwrap();
+        let held = finding["occurrences"].as_array().unwrap().iter();
+        let held = held.map(|o| o["data"]["location"].as_str().unwrap().to_string());
+        let logged = found[&format!("logs/{log}")].lines().filter_map(|l| {
+            let line: Value = serde_json::from_str(l).unwrap();
+            line["fields"]["location"].as_str().map(str::to_string)
+        });
+        held.chain(logged).collect()
+    };
+    let kept = locations(&shareable);
+    assert_eq!(kept, locations(&full));
+    for (i, (logged, _, want)) in cases.iter().enumerate() {
+        let column = logged.rsplit_once(':').unwrap().1;
+        for (got, end) in [
+            (&kept[i], String::new()),
+            (&kept[5 + i], format!(":{column}")),
+        ] {
+            match want {
+                Some(want) => assert_eq!(*got, format!("{want}{end}"), "{logged}"),
+                None => assert!(got.starts_with("<path>"), "{logged}: {got}"),
+            }
+        }
+    }
+    for (form, text) in [("shareable", joined(&shareable)), ("full", joined(&full))] {
+        for word in ["Fake", "Clients", "index.crates.io"] {
+            assert!(!text.contains(word), "{form}: {word} in {text}");
+        }
+    }
+    let (shared, whole) = (joined(&shareable), joined(&full));
+    assert!(!shared.contains("Secret"), "{shared}");
+    assert!(!shared.contains("prompt"), "{shared}");
+    assert_eq!(
+        shared.matches("<crash message left out>").count(),
+        15,
+        "{shared}"
+    );
+    assert_eq!(whole.matches("Sample Secret").count(), 15, "{whole}");
+}
+
+/// QA-121: a log line cut in mid-string (a write a power loss cut) has no closing quote: what a
+/// crash said goes to the line's end, counted and marked, and the lines after it stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-120, QA-121
+async fn a_log_line_cut_inside_a_crash_message_loses_it_too() {
+    let t = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, bus) = diagnostics_on(&t.env, &clock);
+    let ctx = common::ctx(&t, CallerKind::Cli, &bus);
+    clock.advance(Duration::from_secs(
+        (MIDNIGHT_SECS + 3600 - START_SECS) as u64,
+    ));
+    d.report(
+        &codes::CORE_BUG,
+        Place::new(Component::Process, "lil-core:index.actor"),
+        "The index stopped",
+        json!({}),
+    );
+    let head = r#"{"timestamp":"2027-01-16T01:00:00.000000Z","level":"ERROR","fields":{"#;
+    let at = r#""location":"C:\\Users\\Fake\\Clients\\main.rs:3:1","message":"panic","panic":""#;
+    let task = r#""error":"task 7 panicked with message \"#;
+    // Cut inside the message (one after an escape), and right after its start.
+    let cut = [
+        format!(r#"{head}{at}no \"end\" to the Sample Secr"#),
+        format!(r#"{head}{at}Sample Secret\"#),
+        format!("{head}{at}"),
+        format!("{head}{at}S"),
+        format!(r#"{head}{task}"Sample Secr"#),
+        format!(r#"{head}{task}""#),
+    ];
+    let whole = r#"{"timestamp":"2027-01-16T01:00:01.000000Z","fields":{"message":"it went on"}}"#;
+    let log = "lil-core.2027-01-16.log";
+    let lines: String = cut.iter().map(|l| format!("{l}\n{whole}\n")).collect();
+    // The last line has no line end either.
+    let lines = format!("{lines}{}", cut[0]);
+    write_file(&t.env.logs_dir().join(log), lines.as_bytes());
+    let id = d.findings(None, None).findings[0].id.clone();
+    let (shareable, full) = both_forms(&d, &ctx, &id).await;
+    let name = format!("logs/{log}");
+    let shared: Vec<&str> = shareable[&name].lines().collect();
+    assert_eq!(shared.len(), 13, "{shared:#?}");
+    for (i, line) in shared.iter().enumerate() {
+        if i % 2 == 0 {
+            assert!(line.ends_with("<crash message left out>"), "{line}");
+            assert!(!line.contains("Sample") && !line.contains("Fake"), "{line}");
+        } else {
+            assert_eq!(*line, whole);
+        }
+    }
+    // The full form holds it as the path rule leaves a line that isn't JSON.
+    let whole: Vec<&str> = full[&name].lines().collect();
+    assert!(whole[6].ends_with(r#""panic":"S"#), "{}", whole[6]);
 }
 
 /// The entries of `found` as one text.
@@ -2166,10 +2323,7 @@ fn nothing_written_outside_the_local_folder_before_save() {
             file["bytes"].as_u64(),
             "{name}: {file}"
         );
-        assert!(
-            file["marks"].is_array() && file["redactions"].is_object(),
-            "{file}"
-        );
+        assert!(file["redactions"].is_object(), "{file}");
     }
 
     // The save writes the zip where you pick, and never replaces a file.
@@ -2196,6 +2350,41 @@ fn nothing_written_outside_the_local_folder_before_save() {
         Some("s-3"),
     );
     assert_eq!(nowhere["error"]["code"], "params.invalid", "{nowhere}");
+}
+
+/// QA-121: a preview whose marks alone would pass one line's limit still answers every file with
+/// its size and its counts by kind; the marks themselves are in the preview's folder.
+#[test] // spec: QA-121, ARCH-025, PDF-R17
+fn a_preview_with_more_marks_than_a_line_holds_answers_every_file() {
+    const PATHS: usize = 120_000;
+    let env = TestEnv::new();
+    let line = format!("{}\n", [r#""D:\a\b""#; 10].join(" "));
+    let log = "logs/lil-image.2027-01-15.log";
+    write_file(
+        &env.env.logs_dir().join("lil-image.2027-01-15.log"),
+        line.repeat(PATHS / 10).as_bytes(),
+    );
+    let _core = CoreFixture::start(&env);
+    let mut pipe = session(&env);
+    let preview = pipe.tool_ok("diagnostics.bundle", json!({"preview": true}), Some("p-1"));
+    let dir = PathBuf::from(preview["dir"].as_str().unwrap_or_else(|| {
+        panic!("the answer holds no preview: {preview}");
+    }));
+    let index: Value =
+        serde_json::from_slice(&std::fs::read(dir.parent().unwrap().join("index.json")).unwrap())
+            .unwrap();
+    let (files, indexed) = (
+        preview["files"].as_array().unwrap(),
+        index["files"].as_array().unwrap(),
+    );
+    assert_eq!(files.len(), indexed.len());
+    for (file, indexed) in files.iter().zip(indexed) {
+        assert_eq!(file["name"], indexed["name"]);
+        assert!(file["bytes"].as_u64().unwrap() > 0, "{file}");
+    }
+    let at = files.iter().position(|f| f["name"] == log).unwrap();
+    assert_eq!(files[at]["redactions"], json!({"path": PATHS}));
+    assert_eq!(indexed[at]["marks"].as_array().unwrap().len(), PATHS);
 }
 
 /// PDF-R17: `diagnostics.bundle_discard` removes the preview's folder; the preview is then one
