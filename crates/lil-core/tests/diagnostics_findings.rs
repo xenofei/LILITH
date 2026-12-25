@@ -559,6 +559,49 @@ fn ten_thousand_reports_in_a_second_are_one_finding() {
     assert_eq!(events(&d, &path, "failure").len(), stored.len());
 }
 
+/// Repeats that name another project or asset aren't folded into a row that names the first:
+/// each named one has its row, even when they alternate, and a storm of them still makes one
+/// row for each in 100 ms.
+#[test] // spec: QA-113, QA-105
+fn repeats_about_another_project_have_a_row_of_their_own() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let d = diagnostics(&env, &clock);
+    let at = Place::new(Component::File, "project.yaml");
+    let about = [
+        json!({"project": "first"}),
+        json!({"project": "second"}),
+        json!({"project": "second", "asset_id": "kite"}),
+    ];
+    let report = |data: &Value| {
+        d.report(
+            &codes::STORE_FILE_UNUSABLE,
+            at.clone(),
+            "It can't be read.",
+            data.clone(),
+        );
+        clock.advance(Duration::from_micros(100));
+    };
+    // 99.9 ms of them, in turn; one that names nothing counts in a row that is open.
+    for data in about.iter().cycle().take(998) {
+        report(data);
+    }
+    report(&Value::Null);
+
+    let detail = d.finding(&d.findings(None, None).findings[0].id).unwrap();
+    let mut rows: Vec<(Value, u64)> = detail
+        .occurrences
+        .iter()
+        .map(|o| (o.data.clone().unwrap_or_default(), o.repeats))
+        .collect();
+    rows.sort_by_key(|(data, _)| data.to_string());
+    assert_eq!(rows.iter().map(|(_, n)| n).sum::<u64>(), 999, "{rows:?}");
+    let named: Vec<Value> = rows.into_iter().map(|(data, _)| data).collect();
+    let mut wanted = about.to_vec();
+    wanted.sort_by_key(Value::to_string);
+    assert_eq!(named, wanted);
+}
+
 /// Appendix M "An occurrence", "App reports": a repeat's `data.limited` (an app report's
 /// held-back count) adds to its row's, a missing one counting 0, so a count that falls in a
 /// row as a repeat isn't lost; the row's other data stays its first report's.
