@@ -502,8 +502,7 @@ TestCase {
         return [
             {tag: "asset.unknown", outcome: Shapes.assetUnknownName("sketchbook", "chr_paper_crane")},
             {tag: "ref.invalid", outcome: Shapes.refInvalid(sealed, "This ref is of another workspace (" + wsId + "); this "
-                                                          + "session's workspace is fedcba9876543210. The ref: `" + sealed
-                                                          + "`")},
+                                                          + "session's workspace is fedcba9876543210.")},
             {tag: "ref.redirect_broken", outcome: Shapes.redirectBroken("sketchbook/old_crane", "sketchbook/chr_paper_crane")},
             {tag: "manifest.needs_repair", outcome: Shapes.redirectsNeedRepair("line 3 isn't a mapping")},
             {tag: "params.invalid", outcome: Shapes.refusal("params.invalid", "give exactly one of ref and path")},
@@ -747,7 +746,7 @@ TestCase {
             verify(clean(line), line)
         const other = "lil://fedcba9876543210/sketchbook/chr_paper_crane@1.0.0#sha256=" + token + token
         openWith(shell, "ref", other, Shapes.refInvalid(other, "This ref is of another workspace (fedcba9876543210); this "
-                                                        + "session's workspace is " + wsId + ". The ref: `" + other + "`"))
+                                                        + "session's workspace is " + wsId + "."))
         for (const line of lines())
             verify(clean(line), line)
         openWith(shell, "ref", sealed, Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0",

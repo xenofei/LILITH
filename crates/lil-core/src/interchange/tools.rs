@@ -183,6 +183,7 @@ pub fn register_interchange_tools(reg: &mut Registry, interchange: &Arc<Intercha
             Box::pin(async move {
                 let parsed: AssetRef = args.r#ref.parse().map_err(|why: String| {
                     ErrorBody::new(&codes::REF_INVALID, why, ctx.trace_id.clone())
+                        .about(serde_json::json!({ "ref": args.r#ref }))
                 })?;
                 let env = ix.env().clone();
                 let title = args.title.clone();

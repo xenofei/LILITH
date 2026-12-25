@@ -1403,7 +1403,7 @@ mod tests {
                     .unwrap_or_else(|| panic!("{what} {rest}: not refused"));
                 assert_no_token(&rest, &message);
             };
-            // Its ref, its version and a field of its own: parse_lilref repeats each.
+            // Its ref, its version and a field of its own: parse_lilref repeats the last two.
             refused(json!({"lilref": 1, "ref": rest}), "ref");
             refused(json!({"lilref": rest, "ref": sealed()}), "version");
             refused(

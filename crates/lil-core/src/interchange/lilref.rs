@@ -43,13 +43,11 @@ pub fn write_lilref(env: &Env, r: &AssetRef, title: Option<&str>) -> Result<Path
     ) {
         return Err(ErrorBody::new(
             &codes::REF_INVALID,
-            format!(
-                "A .lilref names a sealed version, and this is not a sealed ref with its \
-                 content hash (#sha256=…); asset.get gives the ref of an approved version. The ref: \
-                 {text}"
-            ),
+            "A .lilref names a sealed version, and this is not a sealed ref with its content hash \
+             (#sha256=…); asset.get gives the ref of an approved version.",
             "",
-        ));
+        )
+        .about(serde_json::json!({ "ref": text })));
     }
     // `parse_lilref` checks the ref and the title as a reader will; `write_lilref` then can't
     // panic.

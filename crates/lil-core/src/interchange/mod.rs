@@ -364,8 +364,15 @@ impl ConnObserver for Interchange {
 /// redirects file that can't be read) has no type, as a ref of a workspace that isn't open
 /// has none. The target's text stays as given.
 pub(crate) async fn resolve(ctx: &CallCtx, text: &str) -> Result<Target, ErrorBody> {
-    let mut target = Target::parse(text)
-        .map_err(|why| ErrorBody::new(&codes::PARAMS_INVALID, why, ctx.trace_id.clone()))?;
+    let mut target = Target::parse(text).map_err(|why| {
+        let e = ErrorBody::new(&codes::PARAMS_INVALID, why, ctx.trace_id.clone());
+        // Why a ref isn't valid doesn't say which it is.
+        if text.starts_with(lil_schema::SCHEME) || text.starts_with(lil_schema::LEGACY_SCHEME) {
+            e.about(json!({ "ref": text }))
+        } else {
+            e
+        }
+    })?;
     if target.kind.is_none()
         && let Ok(
             AssetRef::Sealed {
