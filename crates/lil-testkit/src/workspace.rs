@@ -81,13 +81,14 @@ impl TestEnv {
     }
 
     /// What this channel's `suite.toml` registers: `default_workspace`, and every
-    /// `[[workspaces]]` `path` in file order. A missing file registers nothing.
+    /// `[[workspaces]]` `path` in file order. A missing file registers nothing; one that a core
+    /// is replacing at that moment (at a workspace's open, among others) is waited for.
     ///
     /// # Panics
     /// If the file exists but cannot be read or is not TOML.
     pub fn registered(&self) -> (Option<PathBuf>, Vec<PathBuf>) {
         let file = self.env.suite_toml();
-        let text = match std::fs::read_to_string(&file) {
+        let text = match self.env.read_suite_toml() {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, Vec::new()),
             Err(e) => panic!("cannot read {}: {e}", file.display()),
