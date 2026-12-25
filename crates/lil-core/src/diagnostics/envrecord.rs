@@ -46,7 +46,9 @@
 //!   joins it. "Ended without that finding" so covers a core start's whole session. The
 //!   occurrence row keeps the run's row id ([`super::store::OccurrenceRow::run`]).
 //! - **A part that doesn't answer** is null: the engine's part, Git's versions and telemetry's
-//!   first sample (the driver) each get [`PART_LIMIT`].
+//!   first sample (the driver) are waited for together, at most [`PART_LIMIT`]. Git's versions
+//!   are read once per core run, in a task of their own that no record's limit ends: those that
+//!   come late are in the next record.
 //! - **The newest record** is the last one taken, without the model files of the job it was
 //!   taken for ([`Diagnostics::run_recorded`]): a core start, a job's run, or the end of an
 //!   inventory, which read ComfyUI's version and nodes again.
@@ -65,7 +67,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
+use tokio::sync::watch;
 
+use super::checks::GitVersions;
 use super::store::{EnvFillRow, EnvRecordRow, Row, RunRow, ms};
 use super::{Diagnostics, lock};
 use crate::engines::comfyui::client::TorchBuild;
@@ -444,9 +448,9 @@ impl EnvRecord {
     }
 }
 
-/// What `part` gives, or `None` when it takes longer than [`PART_LIMIT`].
-async fn within<T>(part: impl Future<Output = T>) -> Option<T> {
-    tokio::time::timeout(PART_LIMIT, part).await.ok()
+/// What `part` gives, or `None` when it takes longer than `limit`.
+async fn within<T>(limit: Duration, part: impl Future<Output = T>) -> Option<T> {
+    tokio::time::timeout(limit, part).await.ok()
 }
 
 /// How a field differs ([`FieldChange`]).
@@ -629,7 +633,7 @@ pub(super) struct EnvBook {
     session: Mutex<Option<OpenRun>>,
     /// Git's and Git LFS's versions, read once per core run (the `git_floor` check reads its
     /// own each time it runs).
-    git: tokio::sync::OnceCell<(Option<String>, Option<String>)>,
+    git: OnceLock<watch::Receiver<Option<GitVersions>>>,
     /// This Windows' build, read once per core run.
     windows_build: OnceLock<Option<String>>,
 }
@@ -640,6 +644,27 @@ impl Diagnostics {
     /// without one) with the inventory's hashes, Git (as the checks read it; none before the
     /// checks are set) and `suite.toml`.
     pub async fn environment(&self, graph: Option<&Value>) -> EnvRecord {
+        self.environment_within(PART_LIMIT, graph).await
+    }
+
+    /// Git's and Git LFS's versions, `None` until they are read: a task reads them once per core
+    /// run, from the first call on, whoever waits for them.
+    fn read_git_once(&self) -> watch::Receiver<Option<GitVersions>> {
+        let read = || {
+            let (tx, rx) = watch::channel(None);
+            let versions = self.git_versions();
+            tokio::spawn(async move { tx.send(Some(versions.await)) });
+            rx
+        };
+        self.envs.git.get_or_init(read).clone()
+    }
+
+    /// [`Diagnostics::environment`], its parts waited for at most `limit`.
+    pub(super) async fn environment_within(
+        &self,
+        limit: Duration,
+        graph: Option<&Value>,
+    ) -> EnvRecord {
         let mut inputs = EnvInputs::this_build();
         // The key may wait for the store's writer the first time.
         let store = self.store.clone();
@@ -652,34 +677,27 @@ impl Diagnostics {
             .windows_build
             .get_or_init(lil_platform::desktop::windows_build)
             .clone();
-        if let Some(telemetry) = &self.sources.telemetry {
+        let driver = async {
+            let telemetry = self.sources.telemetry.as_ref()?;
             // Early in a core start no sample is in yet.
-            let _ = within(telemetry.first_sample()).await;
-            inputs.driver = telemetry.snapshot().gpu.map(|g| g.driver);
-        }
-        let engines = self
-            .sources
-            .engines
-            .as_ref()
-            .and_then(|slot| slot.get().cloned());
-        if let Some(engines) = engines {
-            let part = match within(environment::record_part(&engines, graph)).await {
-                Some(part) => part,
-                // Its graph's models took too long: ComfyUI's own part, without them.
-                None => within(environment::record_part(&engines, None))
-                    .await
-                    .unwrap_or_default(),
-            };
-            inputs.capture = part.capture;
-            inputs.models = part.models;
-        }
-        // Past the limit they are read again for the next record.
-        if let Some((git, git_lfs)) =
-            within(self.envs.git.get_or_init(|| self.git_versions())).await
-        {
-            inputs.git.clone_from(git);
-            inputs.git_lfs.clone_from(git_lfs);
-        }
+            let _ = within(limit, telemetry.first_sample()).await;
+            telemetry.snapshot().gpu.map(|g| g.driver)
+        };
+        let engine = async {
+            let engines = self.sources.engines.as_ref()?.get().cloned()?;
+            let part = |graph| within(limit, environment::record_part(&engines, graph));
+            // When its graph's models take too long: ComfyUI's own part, without them.
+            let (whole, bare) = tokio::join!(part(graph), part(None));
+            whole.or(bare)
+        };
+        let mut git = self.read_git_once();
+        let git = async { git.wait_for(Option::is_some).await.ok()?.clone() };
+        let (driver, engine, git) = tokio::join!(driver, engine, within(limit, git));
+        inputs.driver = driver;
+        let engine = engine.unwrap_or_default();
+        inputs.capture = engine.capture;
+        inputs.models = engine.models;
+        (inputs.git, inputs.git_lfs) = git.flatten().unwrap_or_default();
         // Read last: an app that starts the core says hello while the rest is read.
         inputs.apps = self.apps();
         inputs.suite_toml = self.env.read_suite_toml().ok();
@@ -689,6 +707,13 @@ impl Diagnostics {
     /// Keeps `record` (module docs): written once per hash, and the newest record from now on;
     /// its hash.
     pub fn keep_record(&self, record: &EnvRecord) -> String {
+        let hash = self.store_record(record);
+        *lock(&self.envs.current) = Some(hash.clone());
+        hash
+    }
+
+    /// Writes `record` once per hash; its hash.
+    fn store_record(&self, record: &EnvRecord) -> String {
         let hash = record.hash();
         if lock(&self.envs.stored).insert(hash.clone()) {
             self.store.write(vec![Row::EnvRecord(EnvRecordRow {
@@ -697,7 +722,6 @@ impl Diagnostics {
                 record: record.to_json(),
             })]);
         }
-        *lock(&self.envs.current) = Some(hash.clone());
         hash
     }
 
@@ -751,11 +775,9 @@ impl Diagnostics {
     pub async fn run_recorded(&self, kind: &str, key: &str, graph: Option<&Value>) -> String {
         self.run_recording(kind, key);
         let mut record = self.environment(graph).await;
-        let hash = self.keep_record(&record);
-        if !record.models.is_empty() {
-            record.models.clear();
-            self.keep_record(&record);
-        }
+        let hash = self.store_record(&record);
+        record.models.clear();
+        self.keep_record(&record);
         let mut rows = Vec::new();
         {
             let mut open = lock(&self.envs.open);
@@ -996,15 +1018,6 @@ mod tests {
             hmac(b"Jefe", b"what do ya want for nothing?"),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
-    }
-
-    /// A part that never answers is given up after its limit, and read again for the next record.
-    #[tokio::test(start_paused = true)] // spec: QA-110
-    async fn a_part_that_does_not_answer_is_unknown() {
-        let git = tokio::sync::OnceCell::new();
-        let hung = within(git.get_or_init(std::future::pending::<u8>)).await;
-        assert_eq!(hung, None);
-        assert_eq!(within(git.get_or_init(async || 7)).await, Some(&7));
     }
 
     #[test] // spec: QA-110

@@ -59,7 +59,7 @@ use super::{Component, DIAGNOSTICS_TOPIC, Diagnostics, Finding, Place, lock};
 use crate::engines::comfyui::client::TorchBuild;
 use crate::events::EventBus;
 use crate::events::span::Span;
-use crate::store::git_config::{GitRunError, run_git};
+use crate::store::git_config::{GitRunError, run_git_whole};
 use crate::telemetry::format_ts;
 pub use crate::tools::doctor_tools::CHECK_IDS;
 use crate::tools::{DoctorCheck, DoctorChecks, DoctorResults};
@@ -401,12 +401,14 @@ impl Diagnostics {
 
     /// Git's and Git LFS's versions as the checks read them ([`git_versions`]); none before the
     /// checks are set (the environment record, QA-110).
-    pub(super) async fn git_versions(&self) -> (Option<String>, Option<String>) {
-        match self.checks.set.get() {
-            Some(set) => {
-                git_versions(set.sources.git_versions.as_deref(), &set.sources.git_env).await
+    pub(super) fn git_versions(&self) -> impl Future<Output = GitVersions> + Send + 'static {
+        let sources = self.checks.set.get().map(|set| &set.sources);
+        let given = sources.map(|s| (s.git_versions.clone(), s.git_env.clone()));
+        async move {
+            match given {
+                Some((fixed, env)) => git_versions(fixed.as_deref(), &env).await,
+                None => (None, None),
             }
-            None => (None, None),
         }
     }
 
@@ -679,11 +681,11 @@ pub fn fixed_git_floor(versions: &str) -> (CheckState, String) {
     git_floor_of(git, git.is_ok().then_some(lfs))
 }
 
-/// Runs `git <args>` through the store's runner ([`run_git`]) in the temporary folder: no
-/// workspace is needed to read a version.
+/// Runs `git <args>` through the store's runner ([`run_git_whole`]: a `git-lfs` that hangs ends
+/// with it) in the temporary folder: no workspace is needed to read a version.
 async fn git_says(args: &[&str], env: &[(OsString, OsString)]) -> GitSaid {
     let shown = format!("git {}", args.join(" "));
-    let out = match run_git(&std::env::temp_dir(), args, env).await {
+    let out = match run_git_whole(&std::env::temp_dir(), args, env).await {
         Ok(out) => out,
         Err(GitRunError::Missing) => return Ok(Err(GIT_MISSING.to_string())),
         Err(e) => return Err(e.why(&shown)),
@@ -722,14 +724,14 @@ fn major_minor(version: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+/// Git's and Git LFS's versions, each `None` when it isn't known.
+pub(super) type GitVersions = (Option<String>, Option<String>);
+
 /// Git's and Git LFS's versions for the environment record (QA-110): as `git_floor` reads them
 /// (`fixed`, a test channel's `<git>|<lfs>`, else `git version` and `git lfs version` run now,
 /// without optional locks), each as printed (`2.47.1.windows.1`, `3.6.1`); `None` for one
 /// that is missing or can't be read. Nothing is installed or changed.
-async fn git_versions(
-    fixed: Option<&str>,
-    git_env: &[(OsString, OsString)],
-) -> (Option<String>, Option<String>) {
+async fn git_versions(fixed: Option<&str>, git_env: &[(OsString, OsString)]) -> GitVersions {
     if let Some(fixed) = fixed {
         let (git, lfs) = fixed.split_once('|').unwrap_or((fixed, "missing"));
         let given = |v: &str| {

@@ -9,15 +9,17 @@
 //! caller's git environment added (`CoreConfig.git_env`: empty in production, the test profile
 //! in in-process tests, QA-038) and the variables that would point `git` at another repository
 //! removed (`GIT_REPO_VARS`), for at most 30 s. A timeout kills `git` itself, not processes it
-//! started, and is logged.
+//! started ([`run_git_whole`]: them too), and is logged.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use lil_platform::process::{
-    Captured, CapturedBytes, GIT_REPO_VARS, find_on_path, run_hidden_with_input, run_hidden_without,
+    Captured, CapturedBytes, GIT_REPO_VARS, find_on_path, run_hidden_streaming,
+    run_hidden_with_input, run_hidden_without,
 };
 
 use super::write::{Store, StoreError, blocking};
@@ -65,6 +67,48 @@ pub(crate) async fn run_git(
         args,
         git_env,
         |git, args, cwd, env| run_hidden_without(git, args, cwd, env, GIT_REPO_VARS, GIT_RUN_LIMIT),
+        |c: &Captured| c.code,
+    )
+    .await
+}
+
+/// [`run_git`] in a kill-on-close job object: what `git` starts (`git-lfs`) ends with it, at its
+/// limit, and with the core at the latest.
+///
+/// # Errors
+/// As [`run_git`].
+pub(crate) async fn run_git_whole(
+    cwd: &Path,
+    args: &[&str],
+    git_env: &[(OsString, OsString)],
+) -> Result<Captured, GitRunError> {
+    run_with(
+        cwd,
+        args,
+        git_env,
+        |git, args, cwd, env| {
+            let mut stdout = String::new();
+            let mut line = |line: &str| {
+                stdout.push_str(line);
+                stdout.push('\n');
+                ControlFlow::Continue(())
+            };
+            let ended = run_hidden_streaming(
+                git,
+                args,
+                cwd,
+                env,
+                GIT_REPO_VARS,
+                b"",
+                GIT_RUN_LIMIT,
+                &mut line,
+            )?;
+            Ok(Captured {
+                code: ended.code,
+                stdout,
+                stderr: ended.stderr,
+            })
+        },
         |c: &Captured| c.code,
     )
     .await
