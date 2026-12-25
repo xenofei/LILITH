@@ -11,12 +11,20 @@
 //   is never logged, stored or sent.
 // - The save step: the form (the full form is previewed again, with its warning), where the zip
 //   goes (the diagnostics folder, or a file you pick), and before anything is written the
-//   warnings: a folder another program syncs to the cloud (`diagnostics.bundle_destination`), and
-//   on every save of the shareable form that a bundle attached to a public issue can be
-//   downloaded by anyone. It asks you to check the preview, and never says the bundle holds no
-//   names. "Back" returns to the preview; "Save" writes the zip (`diagnostics.bundle_save`).
+//   warnings: a folder another program syncs to the cloud, or one the core couldn't judge
+//   (`diagnostics.bundle_destination`), and on every save, of either form, that a bundle attached
+//   to a public issue can be downloaded by anyone. It asks you to check the preview, and never says
+//   the bundle holds no names. "Back" returns to the preview; "Save" writes the zip (`diagnostics.bundle_save`).
+// - Making the other form and saving are long calls (PDF-R22): after `slowWaitMs` with no answer the
+//   save step says so (SlowWaitLine, PDF-R23). "Stop waiting" keeps the form there is, and removes
+//   the other when it comes; a save can only be hidden, as the zip may still be written.
 // - "Discard" removes the preview (`diagnostics.bundle_discard`); a save removes it too, once the
 //   zip is written.
+//
+// The panel shows nothing of its own under it (DiagnosticsPanel): what the preview leaves empty
+// takes no click for something else. The keyboard focus stays on something that shows as its parts
+// come and go: the save step's first control, "Save…" on the way back, the search box once no
+// line is found.
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Dialogs
@@ -47,11 +55,14 @@ Rectangle {
     property string searchedFor
     property bool searching: false
     // The save step: shown, where the zip goes ("" for the diagnostics folder), and whether that
-    // folder is synced (null until asked).
+    // folder is synced (null until answered, "unknown" when the core couldn't tell).
     property bool saveStep: false
     property string destination
     property var synced: null
     property bool busy: false
+    // What has waited `slowWaitMs` (CoreCall.SLOW_WAIT_MS; a test sets less): "form", "save" or "".
+    property string slowFor
+    property int slowWaitMs: CoreCall.SLOW_WAIT_MS
 
     readonly property bool opened: preview !== null
     readonly property var files: preview ? preview.files || [] : []
@@ -80,11 +91,13 @@ Rectangle {
     readonly property alias chooseButton: chooseButton
     readonly property alias folderButton: folderButton
     readonly property alias warnings: warnings
+    readonly property alias slowLine: slowLine
     readonly property alias banner: previewBanner
     readonly property alias saveDialog: dialogLoader
 
-    // The zip was written: the core's answer ({path, bytes, files, redactions}).
-    signal saved(var result)
+    // The zip was written: the core's answer ({path, bytes, files, redactions}), in `form`, to a
+    // folder that is `synced` (true, false or "unknown").
+    signal saved(var result, var synced, string form)
     // The preview is gone (discarded, or saved and removed).
     signal closed()
 
@@ -109,6 +122,7 @@ Rectangle {
             destination = ""
         saveStep = false
         synced = null
+        ++_asked
         fullForm.checked = Qt.binding(() => root.form === "full")
         previewBanner.close()
         fileList.currentIndex = 0
@@ -158,7 +172,16 @@ Rectangle {
         if (index >= 0 && index !== selected)
             fileList.currentIndex = index
         else if (index >= 0)
-            lineView.positionViewAtIndex(root._goToLine, ListView.Center)
+            goToLine()
+    }
+
+    // Shows the line a hit named, once: the next file opens at its top.
+    function goToLine() {
+        if (_goToLine < 0)
+            return
+        lineView.currentIndex = _goToLine
+        lineView.positionViewAtIndex(_goToLine, ListView.Center)
+        _goToLine = -1
     }
 
     function problem(text) {
@@ -166,20 +189,48 @@ Rectangle {
         previewBanner.show(text)
     }
 
+    // Whether the keyboard focus is in the preview: only then does a part that goes hand it on,
+    // so focus in another panel stays there.
+    function holdsFocus() {
+        for (let i = Window.activeFocusItem; i; i = i.parent) {
+            if (i === root)
+                return true
+        }
+        return false
+    }
+
     // The save step, asking at once where the zip would go.
     function startSave() {
+        const held = holdsFocus()
         saveStep = true
+        if (held)
+            (fullForm.enabled ? fullForm : chooseButton).forceActiveFocus(Qt.TabFocusReason)
         askDestination()
     }
 
+    // Back to the files.
+    function leaveSave() {
+        const held = holdsFocus()
+        saveStep = false
+        if (held)
+            saveButton.forceActiveFocus(Qt.TabFocusReason)
+    }
+
+    // Asks whether the folder picked is synced; only the last one asked is answered for.
     function askDestination() {
         synced = null
+        const asked = ++_asked
         const args = destination !== "" ? {to: destination} : {}
         CoreCall.call(core, "diagnostics.bundle_destination", args, {
             owner: root,
-            ok: r => root.synced = !!(r.structured && r.structured.synced),
+            ok: r => {
+                if (asked === root._asked)
+                    root.synced = !!(r.structured && r.structured.synced)
+            },
             error: e => {
-                root.synced = false
+                if (asked !== root._asked)
+                    return
+                root.synced = "unknown"
                 root.problem("Whether that folder is synced can't be told: " + Words.errorText(root.core, e, false))
             }
         })
@@ -191,14 +242,24 @@ Rectangle {
         if (!preview || wanted === form || busy)
             return
         busy = true
+        const asked = ++_formAsked
         const old = String(preview.preview)
         const args = {preview: true, form: wanted}
         if (finding !== "")
             args.finding = finding
         CoreCall.call(core, "diagnostics.bundle", args, {
             owner: root,
+            slowAfterMs: root.slowWaitMs,
+            slow: () => {
+                if (asked === root._formAsked)
+                    root.slowFor = "form"
+            },
             ok: r => {
-                root.busy = false
+                if (asked !== root._formAsked) {
+                    root.discardQuietly(String(r.structured.preview))
+                    return
+                }
+                root._ended(fullForm)
                 root.discardQuietly(old)
                 const step = root.saveStep
                 root.open(r.structured, true)
@@ -206,12 +267,41 @@ Rectangle {
                     root.startSave()
             },
             error: e => {
-                root.busy = false
-                // The box shows the form there still is.
-                fullForm.checked = Qt.binding(() => root.form === "full")
+                if (asked !== root._formAsked)
+                    return
+                root.stopForm()
                 root.problem("The " + wanted + " bundle wasn't made: " + Words.errorText(root.core, e, false))
             }
         })
+    }
+
+    // The other form isn't waited for: the box shows the form there still is.
+    function stopForm() {
+        ++_formAsked
+        _ended(fullForm)
+        fullForm.checked = Qt.binding(() => root.form === "full")
+    }
+
+    // The call is over, or no longer waited for: the keyboard, if it was on the slow line's button
+    // (or on the preview itself, once that was hidden), goes to `next`.
+    function _ended(next) {
+        const held = slowLine.button.activeFocus || root.activeFocus
+        busy = false
+        slowFor = ""
+        if (held)
+            next.forceActiveFocus(Qt.TabFocusReason)
+    }
+
+    // The slow line's button: a save's line only hides, with every control off until it answers.
+    function slowChosen() {
+        if (slowFor === "form") {
+            stopForm()
+            return
+        }
+        const held = slowLine.button.activeFocus
+        slowFor = ""
+        if (held)
+            root.forceActiveFocus(Qt.OtherFocusReason)
     }
 
     function save() {
@@ -219,20 +309,24 @@ Rectangle {
             return
         busy = true
         const args = {preview: String(preview.preview), form: form}
+        const where = synced
         if (destination !== "")
             args.to = destination
         CoreCall.call(core, "diagnostics.bundle_save", args, {
             owner: root,
+            slowAfterMs: root.slowWaitMs,
+            slow: () => root.slowFor = "save",
             ok: r => {
                 root.busy = false
+                root.slowFor = ""
                 const id = String(root.preview.preview)
-                root.saved(r.structured)
+                root.saved(r.structured, where, root.form)
                 root.discardQuietly(id)
                 root.preview = null
                 root.closed()
             },
             error: e => {
-                root.busy = false
+                root._ended(confirmSaveButton)
                 root.problem("The diagnostics bundle wasn't saved: " + Words.errorText(root.core, e, false))
             }
         })
@@ -280,6 +374,10 @@ Rectangle {
     property int _readRequest: -1
     property int _searchRequest: -1
     property int _goToLine: -1
+    // The last `diagnostics.bundle_destination` asked.
+    property int _asked: 0
+    // The last other form asked for: one no longer waited for is removed when it comes.
+    property int _formAsked: 0
 
     BundleReader {
         id: reader
@@ -289,10 +387,7 @@ Rectangle {
             root.reading = false
             root.readFailed = failed
             root.lines = JSON.parse(linesJson || "[]")
-            if (root._goToLine >= 0) {
-                lineView.positionViewAtIndex(root._goToLine, ListView.Center)
-                root._goToLine = -1
-            }
+            root.goToLine()
         }
         onFound: (request, hitsJson, more) => {
             if (request !== root._searchRequest)
@@ -413,6 +508,7 @@ Rectangle {
             id: fullForm
             text: "Full form: keeps every name and what each job was given"
             checked: root.form === "full"
+            requiresCore: true
             enabled: !root.busy
             onToggled: root.chooseForm(checked)
         }
@@ -442,6 +538,9 @@ Rectangle {
                 text: "Use the diagnostics folder"
                 enabled: !root.busy
                 onClicked: {
+                    // It goes with its press.
+                    if (activeFocus)
+                        chooseButton.forceActiveFocus(Qt.TabFocusReason)
                     root.destination = ""
                     root.askDestination()
                 }
@@ -460,8 +559,13 @@ Rectangle {
                 text: Words.syncedLine
             }
             LineText {
+                objectName: "syncUnknownLine"
+                visible: root.synced === "unknown"
+                tone: "warning"
+                text: Words.syncUnknownLine
+            }
+            LineText {
                 objectName: "publicIssueLine"
-                visible: root.form === "shareable"
                 tone: "warning"
                 text: Words.publicIssueLine
             }
@@ -473,7 +577,7 @@ Rectangle {
             }
             LineText {
                 objectName: "checkPreviewLine"
-                text: Words.checkPreviewLine
+                text: Words.checkPreviewLine(root.form)
             }
         }
 
@@ -484,6 +588,7 @@ Rectangle {
                 id: confirmSaveButton
                 text: root.busy ? "Saving…" : "Save"
                 primary: true
+                requiresCore: true
                 enabled: !root.busy && root.synced !== null
                 onClicked: root.save()
             }
@@ -491,8 +596,19 @@ Rectangle {
                 id: backButton
                 text: "Back"
                 enabled: !root.busy
-                onClicked: root.saveStep = false
+                onClicked: root.leaveSave()
             }
+        }
+
+        SlowWaitLine {
+            id: slowLine
+            objectName: "bundleSlowLine"
+            shown: root.slowFor !== ""
+            kind: root.slowFor === "save" ? "hide" : "stop"
+            buttonDescription: root.slowFor === "save"
+                               ? "Hides this line. The save goes on, and how it ends is still shown."
+                               : "Stops waiting for the other form. The core carries on with it; this one stays."
+            onChosen: root.slowChosen()
         }
     }
 
@@ -579,6 +695,11 @@ Rectangle {
             clip: true
             model: root.hits
             activeFocusOnTab: true
+            // No line found any more: the search box has the keyboard, not a list that is gone.
+            onVisibleChanged: {
+                if (!visible && activeFocus && root.hits.length === 0)
+                    searchField.forceActiveFocus(Qt.TabFocusReason)
+            }
             // Enter opens the hit, as a click does.
             Keys.onReturnPressed: openCurrent()
             Keys.onEnterPressed: openCurrent()
@@ -594,9 +715,11 @@ Rectangle {
             delegate: Rectangle {
                 id: hitRow
                 required property var modelData
+                required property int index
                 width: ListView.view.width
                 height: hitText.height + Theme.spacing
-                color: "transparent"
+                // The one Enter opens.
+                color: ListView.isCurrentItem && ListView.view.activeFocus ? Theme.surfaceRaised : "transparent"
 
                 Accessible.role: Accessible.ListItem
                 Accessible.name: hitText.text
@@ -613,7 +736,10 @@ Rectangle {
                 }
                 MouseArea {
                     anchors.fill: parent
-                    onClicked: root.showHit(hitRow.modelData)
+                    onClicked: {
+                        hitList.currentIndex = hitRow.index
+                        root.showHit(hitRow.modelData)
+                    }
                 }
             }
         }
@@ -684,6 +810,11 @@ Rectangle {
                                  + ": " + modelData.text
 
                 Rectangle {
+                    anchors.fill: parent
+                    visible: line.ListView.isCurrentItem && lineView.activeFocus
+                    color: Theme.surfaceRaised
+                }
+                Rectangle {
                     objectName: "differsMark"
                     visible: line.modelData.differs
                     width: 3
@@ -745,6 +876,20 @@ Rectangle {
                     }
                 }
             }
+        }
+
+        // The same ring round the file's lines.
+        Rectangle {
+            objectName: "lineViewFocus"
+            x: lineView.x
+            y: lineView.y
+            width: lineView.width
+            height: lineView.height
+            visible: lineView.activeFocus
+            color: "transparent"
+            radius: Theme.radius
+            border.color: Theme.focus
+            border.width: Theme.focusWidth
         }
     }
 }

@@ -22,7 +22,9 @@
 // `preview: true`, nothing written outside the diagnostics folder) and opens it over the panel
 // (BundlePreview), where you look through each file, search it, and save it where you pick or
 // discard it. The finding opened offers the same for a bundle made from it (QA-120: with its
-// `finding`), which a switch to the full form keeps, and the preview says so. While the panel is
+// `finding`), which a switch to the full form keeps, and the preview says so. While the preview is
+// open the panel under it is hidden, so nothing there is clicked, scrolled, tabbed to or read out;
+// the figures stay where they were scrolled to. While the panel is
 // on screen and the keyboard focus is in it (or nowhere), the preview takes the focus as it opens
 // and gives it back as it closes (mayMoveFocus, bundleClosed); focus in another panel stays there.
 // Nothing is sent anywhere (ARCH-122). "Show in Explorer" shows the zip saved. Paths can name
@@ -57,6 +59,12 @@ Rectangle {
     property var bannerError: null
     property bool exporting: false
     // The button that asked for the preview open now, which gets the focus back as it closes.
+    // The bundle being made has waited `slowWaitMs` (CoreCall.SLOW_WAIT_MS; a test sets less): a
+    // long call (PDF-R22), so the panel says so, and "Stop waiting" lets go of it (PDF-R23).
+    property bool exportSlow: false
+    property int slowWaitMs: CoreCall.SLOW_WAIT_MS
+    // The last bundle asked for: one no longer waited for is removed when it comes.
+    property int _exportAsked: 0
     property Item _bundleOpener: null
     // The window's last focus item, which it gives the keyboard back to once it is active again
     // (mayMoveFocus); null once that item is destroyed. The panel keeps its own: the shell's
@@ -84,6 +92,7 @@ Rectangle {
     readonly property alias bannerErrorPage: bannerErrorPage
     readonly property alias exportButton: exportButton
     readonly property alias explorerButton: explorerButton
+    readonly property alias exportSlowLine: exportSlowLine
     readonly property alias fixButton: fixButton
     readonly property alias bundlePreview: bundlePreview
     readonly property alias scroller: scroller
@@ -161,7 +170,9 @@ Rectangle {
     // that finding (QA-120).
     function exportBundle(findingId) {
         const finding = findingId || ""
+        const asked = ++_exportAsked
         exporting = true
+        exportSlow = false
         fixJobId = ""
         panelBanner.close()
         const args = {preview: true}
@@ -171,21 +182,50 @@ Rectangle {
         _bundleOpener = finding !== "" ? findingDetail.bundleButton : exportButton
         CoreCall.call(core, "diagnostics.bundle", args, {
             owner: root,
+            slowAfterMs: root.slowWaitMs,
+            slow: () => {
+                if (asked === root._exportAsked)
+                    root.exportSlow = true
+            },
             ok: r => {
+                if (asked !== root._exportAsked) {
+                    bundlePreview.discardQuietly(String(r.structured.preview))
+                    return
+                }
                 root.exporting = false
+                root.exportSlow = false
                 bundlePreview.finding = finding
                 bundlePreview.findingTitle = title
+                // The banner's words are of before; the panel shows nothing under the preview.
+                panelBanner.close()
                 bundlePreview.open(r.structured)
                 if (root.mayMoveFocus())
                     bundlePreview.takeFocus()
             },
             error: e => {
-                root.exporting = false
+                if (asked !== root._exportAsked)
+                    return
+                root._exportEnded()
                 root.fixJobId = Words.fixJob(e)
                 root.showProblem("The diagnostics bundle wasn't made: "
                                  + Words.errorText(root.core, e, root.fixJobId !== ""), e)
             }
         })
+    }
+
+    // "Stop waiting": the buttons come back; the core still makes the preview, removed when it comes.
+    function stopExport() {
+        ++_exportAsked
+        _exportEnded()
+    }
+
+    // No preview opens: the keyboard, if it was on "Stop waiting", goes where a closed one sends it.
+    function _exportEnded() {
+        const held = exportSlowLine.button.activeFocus
+        exporting = false
+        exportSlow = false
+        if (held)
+            bundleClosed()
     }
 
     // Whether opening or closing the preview may move the keyboard focus: only while the panel is
@@ -238,15 +278,16 @@ Rectangle {
             root.forceActiveFocus(Qt.OtherFocusReason)
     }
 
-    // The preview saved `b` ({path, bytes, files, redactions}).
-    function bundleSaved(b) {
+    // The preview saved `b` ({path, bytes, files, redactions}), in `form`, to a folder that is
+    // `synced` (true, false or "unknown").
+    function bundleSaved(b, synced, form) {
         exportedPath = String(b.path || "")
         bannerError = null
         panelBanner.kind = "ok"
         panelBanner.show("Saved the diagnostics bundle as " + Words.shown(core, b.path, 260) + ": "
                          + MoneyText.count(String((b.files || []).length)) + " files, "
-                         + MoneyText.count(String(b.redactions || 0)) + " values removed. Nothing is sent "
-                         + "anywhere: it leaves this PC only when you hand it on. " + Words.checkPreviewLine)
+                         + MoneyText.count(String(b.redactions || 0)) + " values removed. "
+                         + Words.savedLine(synced, form))
     }
 
     // `error`: the ErrorBody the text says, whose page goes under the banner.
@@ -275,6 +316,8 @@ Rectangle {
         tool: "diagnostics.findings"
         topic: "diagnostics"
         active: root.shown
+        // The status line stands on it: a read that failed is made again by itself.
+        retryWhenWindowEnds: true
         onTopicEvent: data => {
             if (data && (data.kind === "finding_changed" || data.kind === "failure" || data.kind === "fix_ran"))
                 root.findingsRead.request()
@@ -316,8 +359,6 @@ Rectangle {
             if (w && w.id && w.name)
                 names[w.id] = w.name
         }
-        // The status line stands on it: a read that failed is made again by itself.
-        retryWhenWindowEnds: true
         return names
     }
 
@@ -370,6 +411,10 @@ Rectangle {
 
     DiagnosticsStatus {
         id: statusLine
+        // Hidden under the preview, and off, so that the keyboard focus leaves it too; so are the
+        // buttons and the figures below.
+        visible: !bundlePreview.opened
+        enabled: visible
         anchors.top: bannerErrorPage.visible ? bannerErrorPage.bottom : panelBanner.visible ? panelBanner.bottom : parent.top
         anchors.left: parent.left
         anchors.right: parent.right
@@ -381,6 +426,8 @@ Rectangle {
 
     Flow {
         id: header
+        visible: !bundlePreview.opened
+        enabled: visible
         anchors.top: statusLine.bottom
         anchors.left: parent.left
         anchors.right: parent.right
@@ -409,10 +456,21 @@ Rectangle {
         }
     }
 
+        SlowWaitLine {
+            id: exportSlowLine
+            objectName: "exportSlowLine"
+            shown: root.exportSlow
+            buttonDescription: "Stops waiting for the bundle. The core carries on with it, and nothing is saved."
+            onChosen: root.stopExport()
+        }
+
     Flickable {
         id: scroller
 
         readonly property bool wide: width >= 900
+        visible: !bundlePreview.opened
+        enabled: visible
+
 
         anchors.top: header.bottom
         anchors.left: parent.left
@@ -696,7 +754,8 @@ Rectangle {
         anchors.fill: parent
         z: 10
         core: root.core
-        onSaved: result => root.bundleSaved(result)
+        onSaved: (result, synced, form) => root.bundleSaved(result, synced, form)
         onClosed: root.bundleClosed()
     }
 }
+        slowWaitMs: root.slowWaitMs

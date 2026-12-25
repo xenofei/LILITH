@@ -82,9 +82,13 @@ LCard {
     }
 
     function _ended() {
+        // "Stop waiting" goes: the keyboard, if it is there, goes to Clear.
+        const held = slowLine.button.activeFocus
         _clearCall = null
         clearing = false
         slow = false
+        if (held)
+            clearButton.forceActiveFocus(Qt.TabFocusReason)
     }
 
     readonly property ToolRead read: ToolRead {

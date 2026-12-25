@@ -58,14 +58,17 @@ pub const WATCH_GAP: Duration = Duration::from_secs(1);
 /// `diagnostics.clear_thumbs` removes every file of a cache of up to 4 GiB, after any trim that
 /// runs; `inbox.keep` hashes and copies a file in; `asset.restore_version` copies a version's
 /// files and seals them; `trash.restore` moves an asset back and hashes its sealed files;
-/// `diagnostics.check_run` runs a diagnostics check (git reads now, backup checks later). While
-/// only these wait, the probe tells (module docs, PDF-R22).
+/// `diagnostics.check_run` runs a diagnostics check (git reads now, backup checks later);
+/// `diagnostics.bundle` redacts up to 32 MiB of logs, and `diagnostics.bundle_save` writes them.
+/// While only these wait, the probe tells (module docs, PDF-R22).
 pub const LONG_CALLS: &[&str] = &[
     "diagnostics.clear_thumbs",
     "inbox.keep",
     "asset.restore_version",
     "trash.restore",
     "diagnostics.check_run",
+    "diagnostics.bundle",
+    "diagnostics.bundle_save",
 ];
 
 /// The `diagnostics.fix` fixes that are long calls too: `run_check_again` runs the finding's
@@ -163,11 +166,11 @@ pub struct Answering {
     silence: Option<Silence>,
     /// When the last probe was sent, while only long calls wait (module docs).
     last_probe: Option<Instant>,
+    /// When the app last ran ([`Answering::ran`]).
+    ran_at: Option<Instant>,
 }
 
 impl Answering {
-    /// When the app last ran ([`Answering::ran`]).
-    ran_at: Option<Instant>,
     pub fn new(limits: Limits) -> Answering {
         Answering {
             limits,
@@ -180,10 +183,10 @@ impl Answering {
             last_answer: None,
             silence: None,
             last_probe: None,
+            ran_at: None,
         }
     }
 
-            ran_at: None,
     pub fn limits(&self) -> Limits {
         self.limits
     }
@@ -193,9 +196,6 @@ impl Answering {
         self.silence.is_some()
     }
 
-    /// A call was sent at `now`, a long one ([`LONG_CALLS`]) or not: its id, for
-    /// [`Answering::call_answered`] or [`Answering::call_dropped`].
-    pub fn call_started(&mut self, now: Instant, long: bool) -> u64 {
     /// The app runs at `now`; the runtime says so before each thing it tells of, and every
     /// [`WATCH_EVERY`] while it watches. After a gap of over [`WATCH_GAP`] every age starts again
     /// at `now` (module docs).
@@ -222,6 +222,9 @@ impl Answering {
         self.missed = 0;
     }
 
+    /// A call was sent at `now`, a long one ([`LONG_CALLS`]) or not: its id, for
+    /// [`Answering::call_answered`] or [`Answering::call_dropped`].
+    pub fn call_started(&mut self, now: Instant, long: bool) -> u64 {
         self.next_call += 1;
         if self.calls.is_empty() && self.ping_from.is_none() {
             self.ping_from = Some(now);
@@ -354,9 +357,6 @@ impl Answering {
         [oldest, ping, self.probe_at()].into_iter().flatten().min()
     }
 
-    /// The connection ended at `now` (lost, left or replaced): everything starts again, and a
-    /// silence the core never answered is returned for the app's log.
-    pub fn lost(&mut self, now: Instant) -> Option<Unanswered> {
     /// When to look again: at [`Answering::next_wake`], and every [`WATCH_EVERY`] at the latest
     /// while a call waits or the core isn't answering, a ping on its way among them, so that only
     /// a gap of the app's own shows as one ([`Answering::ran`]). `None` when nothing is watched.
@@ -366,6 +366,9 @@ impl Answering {
             .then(|| self.next_wake().map_or(latest, |at| at.min(latest)))
     }
 
+    /// The connection ended at `now` (lost, left or replaced): everything starts again, and a
+    /// silence the core never answered is returned for the app's log.
+    pub fn lost(&mut self, now: Instant) -> Option<Unanswered> {
         let silence = self.silence.take();
         self.calls.clear();
         self.last_probe = None;
@@ -728,9 +731,6 @@ mod tests {
         );
     }
 
-    /// A core that isn't pinged (no `diagnostics.v1`): its oldest call's age alone tells; once
-    /// that call is cancelled nothing could end the silence, so it ends at the next ping it
-    /// skips, for the app's log, never a report.
     /// Runs `a` from `from` to `to`, `t0` being 0, as the runtime does while it watches.
     fn run(a: &mut Answering, t0: Instant, from: u64, to: u64) {
         for ms in (from..=to).step_by(500) {
@@ -802,6 +802,9 @@ mod tests {
         assert!(a.probe_due(at(t1, 15_000)));
     }
 
+    /// A core that isn't pinged (no `diagnostics.v1`): its oldest call's age alone tells; once
+    /// that call is cancelled nothing could end the silence, so it ends at the next ping it
+    /// skips, for the app's log, never a report.
     #[test] // spec: APP-034
     fn a_silence_no_ping_can_end_is_for_the_log() {
         let t0 = Instant::now();
