@@ -54,6 +54,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use super::envrecord::NOT_INSTALLED;
 use super::store::{HeartbeatRow, Row, ms};
 use super::{Component, DIAGNOSTICS_TOPIC, Diagnostics, Finding, Place, lock};
 use crate::engines::comfyui::client::TorchBuild;
@@ -724,19 +725,20 @@ fn major_minor(version: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-/// Git's and Git LFS's versions, each `None` when it isn't known.
+/// Git's and Git LFS's versions, each `None` when it isn't known, or [`NOT_INSTALLED`].
 pub(super) type GitVersions = (Option<String>, Option<String>);
 
 /// Git's and Git LFS's versions for the environment record (QA-110): as `git_floor` reads them
 /// (`fixed`, a test channel's `<git>|<lfs>`, else `git version` and `git lfs version` run now,
-/// without optional locks), each as printed (`2.47.1.windows.1`, `3.6.1`); `None` for one
-/// that is missing or can't be read. Nothing is installed or changed.
+/// without optional locks), each as printed (`2.47.1.windows.1`, `3.6.1`); [`NOT_INSTALLED`]
+/// for one that is missing, `None` for one that can't be read. Nothing is installed or changed.
 async fn git_versions(fixed: Option<&str>, git_env: &[(OsString, OsString)]) -> GitVersions {
     if let Some(fixed) = fixed {
         let (git, lfs) = fixed.split_once('|').unwrap_or((fixed, "missing"));
-        let given = |v: &str| {
-            let v = v.trim();
-            (!v.is_empty() && v != "missing").then(|| v.to_string())
+        let given = |v: &str| match v.trim() {
+            "" => None,
+            "missing" => Some(NOT_INSTALLED.to_string()),
+            v => Some(v.to_string()),
         };
         return (given(git), given(lfs));
     }
@@ -747,16 +749,16 @@ async fn git_versions(fixed: Option<&str>, git_env: &[(OsString, OsString)]) -> 
             .ok()
             .and_then(|printed| version_after(&printed, prefix).map(str::to_string))
     };
-    let git = read(
-        git_says(&["--no-optional-locks", "version"], &env).await,
-        "git version ",
-    );
-    let lfs = match git {
-        Some(_) => read(
-            git_says(&["--no-optional-locks", "lfs", "version"], &env).await,
-            "git-lfs/",
-        ),
-        None => None,
+    let git = match git_says(&["--no-optional-locks", "version"], &env).await {
+        Ok(Err(why)) if why == GIT_MISSING => return (Some(NOT_INSTALLED.to_string()), None),
+        said => read(said, "git version "),
+    };
+    if git.is_none() {
+        return (None, None);
+    }
+    let lfs = match git_says(&["--no-optional-locks", "lfs", "version"], &env).await {
+        Ok(Err(why)) if why.contains("is not a git command") => Some(NOT_INSTALLED.to_string()),
+        said => read(said, "git-lfs/"),
     };
     (git, lfs)
 }
