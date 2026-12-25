@@ -86,6 +86,7 @@
 //!   answers again it reads `ready`, and `core.not_answering` is queued on the reporting path
 //!   ([`not_answering_report`]), so it goes to the core that answered. A connection that ends
 //!   first (lost, left, or another core's) ends the silence: the app's log has it, no report.
+//!   Time in which the app itself didn't run (the PC slept) counts for nothing ([`answers_now`]).
 //! - **Shutdown.** Dropping the runtime (`Core.endSession`) first gives the reports queued, when
 //!   it is their link and its connection takes them, at most [`CLOSE_FLUSH`] to go
 //!   ([`flush_before_end`]); then its tasks get 100 ms to end, and the session is dropped with
@@ -1302,7 +1303,10 @@ struct Waiting<'a> {
 impl<'a> Waiting<'a> {
     /// `long`: a call of one of [`LONG_CALLS`](crate::answering::LONG_CALLS).
     fn start(shared: &'a Shared, long: bool) -> Waiting<'a> {
-        let id = lock(&shared.answers.state).call_started(Instant::now(), long);
+        let id = {
+            let (mut answers, now) = answers_now(shared);
+            answers.call_started(now, long)
+        };
         shared.answers.wake.notify_one();
         Waiting {
             shared,
@@ -1319,9 +1323,9 @@ impl<'a> Waiting<'a> {
             Ok(_) | Err(ClientError::Refused(_) | ClientError::Protocol(_))
         );
         let change = {
-            let mut answers = lock(&self.shared.answers.state);
+            let (mut answers, now) = answers_now(self.shared);
             if answered {
-                answers.call_answered(id, Instant::now())
+                answers.call_answered(id, now)
             } else {
                 answers.call_dropped(id);
                 None
@@ -1339,11 +1343,20 @@ impl Drop for Waiting<'_> {
     }
 }
 
+/// What the app knows of the core's answers, and the time now: a gap in which the app itself
+/// didn't run is found first ([`Answering::ran`]).
+fn answers_now(shared: &Shared) -> (MutexGuard<'_, Answering>, Instant) {
+    let mut answers = lock(&shared.answers.state);
+    let now = Instant::now();
+    answers.ran(now);
+    (answers, now)
+}
+
 /// Watches the calls in flight and pings the core while one waits (module docs, "Not
-/// answering"). Ends with the runtime.
+/// answering"), as often as [`Answering::next_look`] says. Ends with the runtime.
 async fn watch_answers(shared: Arc<Shared>) {
     loop {
-        let next = lock(&shared.answers.state).next_wake();
+        let next = lock(&shared.answers.state).next_look(Instant::now());
         let woken = shared.answers.wake.notified();
         match next {
             Some(at) => {
@@ -1354,11 +1367,10 @@ async fn watch_answers(shared: Arc<Shared>) {
             }
             None => woken.await,
         }
-        let now = Instant::now();
         let pings = reporting_session(&shared).is_some();
         let mut unanswered = None;
         let (change, ping, probe) = {
-            let mut answers = lock(&shared.answers.state);
+            let (mut answers, now) = answers_now(&shared);
             let change = answers.tick(now);
             let ping = if !answers.ping_due(now) {
                 None
@@ -1420,9 +1432,8 @@ async fn ping_once(shared: Arc<Shared>, epoch: u64) {
         Ok(session) => tokio::time::timeout(within, session.ping()).await,
         Err(e) => Ok(Err(e)),
     };
-    let now = Instant::now();
     let change = {
-        let mut answers = lock(&shared.answers.state);
+        let (mut answers, now) = answers_now(&shared);
         match got {
             Err(_) => answers.ping_missed(epoch, now),
             Ok(Ok(()) | Err(ClientError::Refused(_) | ClientError::Protocol(_))) => {
