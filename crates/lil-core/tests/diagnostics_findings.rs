@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use lil_core::diagnostics::store::{FindingRow, Row, ms};
 use lil_core::diagnostics::{
-    Component, DIAGNOSTICS_TOPIC, Diagnostics, DiagnosticsSources, OCCURRENCE_WINDOW, Place,
-    Refused, STORE_FILE, State, Store, finding_key,
+    Component, DIAGNOSTICS_TOPIC, Diagnostics, DiagnosticsSources, MAX_OPEN_ROWS,
+    OCCURRENCE_WINDOW, Place, Refused, STORE_FILE, State, Store, finding_key,
 };
 use lil_core::events::{
     CORE_PROCESS, EventBus, EventSink, FailureLatch, Op, PlaceComponent, Reporter,
@@ -600,6 +600,28 @@ fn repeats_about_another_project_have_a_row_of_their_own() {
     let mut wanted = about.to_vec();
     wanted.sort_by_key(Value::to_string);
     assert_eq!(named, wanted);
+}
+
+/// A fault at one place that names 1,000 assets at once opens 16 rows, and none of its reports
+/// is lost from the finding's count or from the rows'.
+#[test] // spec: QA-113, QA-105
+fn a_storm_of_many_names_opens_a_bounded_number_of_rows() {
+    let env = TestEnv::new();
+    let d = diagnostics(&env, &FakeClock::new());
+    for i in 0..1_000 {
+        d.report(
+            &codes::CORE_UPKEEP_FAILED,
+            Place::new(Component::File, "candidates"),
+            "It can't be listed.",
+            json!({"project": "sample", "asset_id": format!("asset_{i}")}),
+        );
+    }
+    let listed = d.findings(None, None).findings;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].occurrences, 1_000);
+    let rows = d.finding(&listed[0].id).unwrap().occurrences;
+    assert_eq!(rows.len(), MAX_OPEN_ROWS);
+    assert_eq!(rows.iter().map(|o| o.repeats).sum::<u64>(), 1_000);
 }
 
 /// Appendix M "An occurrence", "App reports": a repeat's `data.limited` (an app report's

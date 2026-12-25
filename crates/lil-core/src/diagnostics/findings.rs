@@ -9,7 +9,8 @@
 //!   `occurrences`. The repeats within [`OCCURRENCE_WINDOW`] of the row they fall in (by the
 //!   clock's monotonic time) are that one occurrence row, which counts them (`repeats`), so a
 //!   fault that repeats a thousand times a second fills neither the store nor the panel; one
-//!   whose data names another project or asset has a row of its own, so each is named. Each
+//!   whose data names another project or asset has a row of its own, so each is named, up to
+//!   [`MAX_OPEN_ROWS`] at once (a further name counts in the latest row). Each
 //!   occurrence row publishes one `failure` event; a repeat publishes none. The message and data
 //!   of a row are those of its first report, redacted as a bundle's entries are and their
 //!   paths cut, but for
@@ -80,6 +81,10 @@ use crate::telemetry::format_ts;
 
 /// The repeats of one finding within this time are one occurrence row (Appendix M "Values").
 pub const OCCURRENCE_WINDOW: Duration = Duration::from_millis(100);
+
+/// The most occurrence rows of one finding open at once, one for each project or asset named
+/// (Appendix M "Values"): a fault that names thousands of assets doesn't fill the store.
+pub const MAX_OPEN_ROWS: usize = 16;
 /// The most findings `diagnostics.findings` lists (module docs).
 pub const MAX_LISTED: usize = 1000;
 /// The most occurrence rows `diagnostics.finding` shows: the newest.
@@ -542,10 +547,18 @@ impl Entry {
     }
 
     /// The row open at `now` a repeat that named `named` counts in: that of the same project
-    /// and asset, or the latest when it named none.
+    /// and asset, or the latest when it named none or [`MAX_OPEN_ROWS`] are open.
     fn open_row(&self, now: Duration, named: &Named) -> Option<usize> {
-        self.windows.iter().rposition(|w| {
-            w.open_at(now) && (w.named == *named || named.iter().all(Option::is_none))
+        let open = |w: &Window| w.open_at(now);
+        let same = self
+            .windows
+            .iter()
+            .rposition(|w| open(w) && w.named == *named);
+        same.or_else(|| {
+            let full = self.windows.iter().filter(|w| open(w)).count() >= MAX_OPEN_ROWS;
+            (full || named.iter().all(Option::is_none))
+                .then(|| self.windows.iter().rposition(open))
+                .flatten()
         })
     }
 

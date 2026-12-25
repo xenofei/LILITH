@@ -2411,6 +2411,9 @@ TestCase {
         verify(shows(detail, ": Asset sketchbook/crane: It doesn't parse."), texts(detail).join(" | "))
         compare(Words.aboutText(core, {job_id: "j_1", project: 7}), "")
         compare(Words.aboutLine(core, occurrences.slice(1)), "", "one asset is on each line already")
+        const many = ["a", "b", "c", "d", "e", "f", "g"].map(p => at(1, {project: p}))
+        compare(Words.aboutLine(core, many), "It happened in more than one place: Project a, Project b, Project c, "
+                + "Project d, Project e and 2 more")
     }
 
     function test_a_fix_button_runs_the_cores_fix_and_offers_undo() { // spec: QA-114, QA-111
