@@ -266,6 +266,10 @@ function Get-Listing([string]$dir) {
     if (-not (Test-Path -LiteralPath $dir)) { return @() }
     @(Get-ChildItem -LiteralPath $dir -Force -File | Sort-Object Name | ForEach-Object { $_.Name })
 }
+# The lines of the app's log that name these panels with an error word: a QML error from one of them.
+function Get-PanelErrors([string[]]$lines) {
+    @($lines | Where-Object { $_ -match 'panels/(diagnostics|backups)' -and $_ -match 'TypeError|ReferenceError|Cannot |is not|Binding loop|Unable to' })
+}
 # Failures of a diagnostics bundle at `file`: a ZIP that opens, with the entries every bundle has
 # and a manifest of a bundle.
 function Test-Bundle([string]$file) {
@@ -322,6 +326,11 @@ function Self-Test {
         Check (Test-SameFolder $folderUrl $d) 'self-test: a window on the folder is told by its URL'
         Check (-not (Test-SameFolder $folderUrl (Join-Path $d 'src'))) 'self-test: a window on another folder is not'
         Check (-not (Test-SameFolder '' $d)) 'self-test: a window with no location is not'
+        $qml = 'qrc:/qt/qml/Lilith/UiKit/qml/panels'
+        $bad = @(Get-PanelErrors @("$qml/diagnostics/FindingDetail.qml:40:5: TypeError: Cannot read property 'width' of null",
+            "$qml/backups/BackupsPanel.qml:7:3: QML Text: Binding loop detected for property `"width`"",
+            "$qml/hardware/HardwarePanel.qml:7: TypeError: x", 'opened panels/diagnostics'))
+        Check ($bad.Count -eq 2) "self-test: the log check finds a QML error of each of these panels, and no other line ($($bad.Count))"
         # The reader, on controls of this process that are never shown.
         Add-Type -AssemblyName System.Windows.Forms
         $box = [System.Windows.Forms.TextBox]::new()
@@ -613,7 +622,7 @@ if ($DryRun) {
         Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
         Pass 'dry run: UI Automation loads'
         $count = (New-Object -ComObject Shell.Application).Windows().Count
-        Check ($count -ge 0) 'dry run: the shell window list can be read'
+        Check ($count -is [int]) 'dry run: the shell window list can be read'
     } catch { Fail "dry run: $_" } finally {
         try { Exit-TestChannel } catch { Fail "cleanup: $_" }
     }
@@ -1103,6 +1112,9 @@ try {
         [void](Wait-For $closed 10 'the dialog to close')
     }
     Start-Sleep -Seconds 2
+    # Without it, "no file" could be the read of a folder the core doesn't use.
+    $previews = @(Get-ChildItem -LiteralPath (Join-Path $coreBundles 'previews') -Directory -ErrorAction SilentlyContinue)
+    Check ($previews.Count -ge 1) "(a) the open preview is in the folder watched for the core's bundles"
     Check ((Get-Listing $coreBundles).Count -eq 0) "(a) cancelled: no file in the core's bundle folder 2 s later (the preview is a folder)"
     Check ((Get-Listing $outDir).Count -eq 0) '(a) cancelled: no file in the folder the file would go to 2 s later'
 
@@ -1118,7 +1130,8 @@ try {
     Pass '(b) a banner starting "Saved the diagnostics bundle as" shows'
     $r = @(Test-Bundle $file)
     Check ($r.Count -eq 0) "(b) the file is a valid ZIP with the bundle's entries ($($r -join '; '))"
-    $left = @(Get-Listing $outDir | Where-Object { $_ -ne 'bundle.zip' })
+    # Folders too: the core could leave one it worked in.
+    $left = @(Get-ChildItem -LiteralPath $outDir -Force | ForEach-Object { $_.Name } | Where-Object { $_ -ne 'bundle.zip' })
     Check ($left.Count -eq 0) "(b) nothing left beside it ($($left -join ', '))"
     Check ((Get-Listing $coreBundles).Count -eq 0) "(b) no bundle in the core's own folder: the core wrote it where you picked"
 
@@ -1163,8 +1176,12 @@ try {
 
     # (e) A link to a finding that isn't kept, with another panel in front: what a notification's click
     # starts. The second process sends no input: the app itself asks Windows for the front.
+    # Counted while Diagnostics is in front: a hidden panel's items aren't in the UIA tree.
+    $shown = [bool](Find-Panel 'Diagnostics')
+    $gone = Count-Named $goneLine
+    Check ($shown -and $gone -eq 0) "(e) before the link: Diagnostics is in front ($shown), and no line in it says a finding is gone ($gone)"
     $how = Open-Panel 'Hardware' '^4' 'Ctrl+4' { if ((Find-Panel 'Hardware') -and -not (Find-Panel 'Diagnostics')) { $true } } 'Hardware in front of Diagnostics'
-    Check ((Count-Named $goneLine) -eq 0) "(e) before the link: $how put Hardware in front of Diagnostics, and no line says a finding is gone"
+    Pass "(e) before the link: $how put Hardware in front of Diagnostics"
     $script:main = Find-Main
     $mainWindow = [System.IntPtr]$script:main.Current.NativeWindowHandle
     $hadFront = [LilDiagCheck.Win]::GetForegroundWindow() -eq $mainWindow
@@ -1190,7 +1207,9 @@ try {
     }
 
     # (f) A frozen interface. Nothing asks the window anything until the thread is released.
-    if (Find-NameStarting $frozenTitle) {
+    if (-not (Find-Panel 'Diagnostics')) {
+        Fail "(f) Diagnostics isn't in front before the freeze, so what it lists can't be read and the freeze would prove nothing"
+    } elseif (Find-NameStarting $frozenTitle) {
         Fail '(f) Diagnostics lists a frozen interface before the freeze: the app froze by itself, so the freeze would prove nothing'
     } else {
         $owner = [uint32]0
@@ -1233,8 +1252,9 @@ try {
     try {
         $log = Get-ChildItem -LiteralPath (Join-Path $root "local\LILITH-$channel\logs") -Filter 'lil-image.*.log' -ErrorAction SilentlyContinue
         if ($log) {
-            $bad = @($log | Get-Content | Where-Object { $_ -match 'panels/(diagnostics|backups)' -and $_ -match 'TypeError|ReferenceError|Cannot |is not|Binding loop|Unable to' })
-            Check ($bad.Count -eq 0) "no line of the app's log names these panels with an error word ($($bad.Count))"
+            $lines = @($log | Get-Content)
+            $bad = @(Get-PanelErrors $lines)
+            Check ($lines.Count -gt 0 -and $bad.Count -eq 0) "no line of the app's log names these panels with an error word ($($bad.Count) of $($lines.Count) lines)"
             $bad | Select-Object -First 3 | ForEach-Object { Write-Host ((Hide-Paths $_) -replace '^(.{300}).*$', '$1…') }
         } else { Fail "the app's log wasn't found" }
     } catch { Fail "the app's log couldn't be read: $_" }
