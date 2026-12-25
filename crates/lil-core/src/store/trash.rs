@@ -1858,7 +1858,7 @@ impl Store {
                             &codes::CORE_UPKEEP_FAILED,
                             Op::of("trash.check_rejected_runs"),
                             &format!("An asset's rejected candidate runs weren't checked for the trash; the next upkeep tries again: {e}"),
-                            json!({"project": project.name, "asset": asset.name}),
+                            json!({"project": project.name, "asset_id": asset.name}),
                         );
                     }
                 }

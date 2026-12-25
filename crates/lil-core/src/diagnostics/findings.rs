@@ -8,7 +8,8 @@
 //! - **A repeat is an occurrence, never a finding.** Every report of a finding counts in its
 //!   `occurrences`. The repeats within [`OCCURRENCE_WINDOW`] of the row they fall in (by the
 //!   clock's monotonic time) are that one occurrence row, which counts them (`repeats`), so a
-//!   fault that repeats a thousand times a second fills neither the store nor the panel. Each
+//!   fault that repeats a thousand times a second fills neither the store nor the panel; one
+//!   whose data names another project or asset has a row of its own, so each is named. Each
 //!   occurrence row publishes one `failure` event; a repeat publishes none. The message and data
 //!   of a row are those of its first report, redacted as a bundle's entries are and their
 //!   paths cut, but for
@@ -303,9 +304,19 @@ pub enum Refused {
     NotFuture(i64),
 }
 
-/// The occurrence row a finding's repeats fall in.
+/// The project and the asset a report's data names.
+type Named = [Option<String>; 2];
+
+/// What the report's `data` names ([`Named`]).
+pub(super) fn named(data: &Value) -> Named {
+    ["project", "asset_id"].map(|key| data[key].as_str().map(str::to_string))
+}
+
+/// An occurrence row a finding's repeats fall in.
 #[derive(Debug, Clone)]
 struct Window {
+    /// What its first report named: a repeat that names another project or asset is no repeat.
+    named: Named,
     /// When it opened, by the clock's monotonic time.
     opened: Duration,
     at_ms: i64,
@@ -313,6 +324,12 @@ struct Window {
     repeats: u64,
     /// The row's data as stored.
     data: Option<String>,
+}
+
+impl Window {
+    fn open_at(&self, now: Duration) -> bool {
+        now.saturating_sub(self.opened) < OCCURRENCE_WINDOW
+    }
 }
 
 /// One finding in memory.
@@ -330,7 +347,8 @@ struct Entry {
     snoozed_until_ms: Option<i64>,
     claim: Option<Value>,
     came_back_after: Option<Value>,
-    window: Option<Window>,
+    /// The rows still open, the oldest first: one for each project or asset named.
+    windows: Vec<Window>,
     /// The operation keys that met it in its current episode, at most [`MAX_KEYS`] (module
     /// docs).
     keys: BTreeSet<String>,
@@ -383,7 +401,7 @@ impl Entry {
             snoozed_until_ms: row.snoozed_until_ms,
             claim,
             came_back_after: json(row.came_back_after),
-            window: None,
+            windows: Vec::new(),
             ops: row
                 .ops
                 .and_then(|s| serde_json::from_str::<BTreeSet<String>>(&s).ok())
@@ -517,14 +535,18 @@ impl Entry {
             )
     }
 
-    /// Whether an occurrence at `now` (monotonic) opens an occurrence row, rather than
-    /// counting in the open one, whatever operation met it.
-    fn opens_row(&self, now: Duration) -> bool {
-        self.comes_back()
-            || self
-                .window
-                .as_ref()
-                .is_none_or(|w| now.saturating_sub(w.opened) >= OCCURRENCE_WINDOW)
+    /// Whether an occurrence at `now` (monotonic) that named `named` opens an occurrence row,
+    /// rather than counting in an open one ([`Entry::open_row`]), whatever operation met it.
+    fn opens_row(&self, now: Duration, named: &Named) -> bool {
+        self.comes_back() || self.open_row(now, named).is_none()
+    }
+
+    /// The row open at `now` a repeat that named `named` counts in: that of the same project
+    /// and asset, or the latest when it named none.
+    fn open_row(&self, now: Duration, named: &Named) -> Option<usize> {
+        self.windows.iter().rposition(|w| {
+            w.open_at(now) && (w.named == *named || named.iter().all(Option::is_none))
+        })
     }
 
     /// A snooze whose time has come ends: it is `ongoing`, or `verifying` when it carries a
@@ -565,7 +587,7 @@ impl Entry {
     fn verified(&mut self, now_ms: i64, fx: &mut Effects) {
         self.set(State::VerifiedFixed, fx);
         self.verified_fixed_at_ms = Some(now_ms);
-        self.window = None;
+        self.windows.clear();
         self.clear_keys(fx);
     }
 }
@@ -633,9 +655,9 @@ impl Findings {
     /// One occurrence of `code` at `place`, met by the operation of key `op_key` (none for a
     /// report made without one), at `now_ms` (Unix ms) and `now` (the clock's monotonic
     /// time). `keep` gives the message and data, and is called only when the occurrence opens
-    /// a row; `limited` is its `data.limited` (0 for none), which a repeat adds to its row's
-    /// (module docs). A repeat counts in its row whatever its key; the key joins the
-    /// finding's.
+    /// a row; `named` is what its data names ([`named`]) and `limited` its `data.limited` (0
+    /// for none), which a repeat adds to its row's (module docs). A repeat
+    /// counts in its row whatever its key; the key joins the finding's.
     #[expect(clippy::too_many_arguments, reason = "one occurrence's parts")]
     pub fn occur(
         &mut self,
@@ -645,6 +667,7 @@ impl Findings {
         now_ms: i64,
         now: Duration,
         keep: impl FnOnce() -> Kept,
+        named: &Named,
         limited: u64,
         fx: &mut Effects,
     ) {
@@ -666,7 +689,7 @@ impl Findings {
                 snoozed_until_ms: None,
                 claim: None,
                 came_back_after: None,
-                window: None,
+                windows: Vec::new(),
                 keys: BTreeSet::new(),
                 ops: BTreeSet::new(),
                 runs: BTreeMap::new(),
@@ -686,7 +709,7 @@ impl Findings {
                 Value::Object(after)
             });
             entry.verified_fixed_at_ms = None;
-            entry.window = None;
+            entry.windows.clear();
             entry.set(State::CameBack, fx);
         }
         entry.occurrences += 1;
@@ -694,9 +717,9 @@ impl Findings {
         if let Some(key) = op_key {
             entry.met_by(key, now_ms, fx);
         }
-        let opens = entry.opens_row(now);
-        match &mut entry.window {
-            Some(w) if !opens => {
+        match entry.open_row(now, named) {
+            Some(i) => {
+                let w = &mut entry.windows[i];
                 w.repeats += 1;
                 let data = add_limited(&mut w.data, limited)
                     .then(|| w.data.clone())
@@ -709,7 +732,7 @@ impl Findings {
                     data,
                 }));
             }
-            _ => {
+            None => {
                 let kept = keep();
                 let seq = entry.occurrences;
                 fx.events.push(json!({
@@ -730,7 +753,9 @@ impl Findings {
                     repeats: 1,
                     run: kept.run,
                 }));
-                entry.window = Some(Window {
+                entry.windows.retain(|w| w.open_at(now));
+                entry.windows.push(Window {
+                    named: named.clone(),
                     opened: now,
                     at_ms: now_ms,
                     seq,
@@ -742,12 +767,12 @@ impl Findings {
         entry.write(fx);
     }
 
-    /// Whether an occurrence of `code` at `place` at `now` (monotonic) would open an
-    /// occurrence row, so its message and data are to be kept (module docs).
-    pub fn opens_row(&self, code: &str, place: &Place, now: Duration) -> bool {
+    /// Whether an occurrence of `code` at `place` at `now` (monotonic) that named `named` would
+    /// open an occurrence row, so its message and data are to be kept (module docs).
+    pub fn opens_row(&self, code: &str, place: &Place, now: Duration, named: &Named) -> bool {
         self.by_key
             .get(&finding_key(code, place))
-            .is_none_or(|e| e.opens_row(now))
+            .is_none_or(|e| e.opens_row(now, named))
     }
 
     /// The detector or check of `code` at `place` passed at `now_ms` (Unix ms): its open
@@ -1305,6 +1330,7 @@ mod tests {
             1_000,
             Duration::ZERO,
             keep,
+            &Named::default(),
             0,
             &mut fx,
         );
@@ -1341,7 +1367,17 @@ mod tests {
             env_record: None,
             run: None,
         };
-        findings.occur(code, &place, None, 1_000, Duration::ZERO, keep, 0, &mut fx);
+        findings.occur(
+            code,
+            &place,
+            None,
+            1_000,
+            Duration::ZERO,
+            keep,
+            &Named::default(),
+            0,
+            &mut fx,
+        );
 
         let mut fx = Effects::default();
         let passed = findings.pass(code, &place, 2_000, &mut fx).unwrap();
@@ -1370,6 +1406,7 @@ mod tests {
             4_000,
             Duration::from_secs(4),
             keep,
+            &Named::default(),
             0,
             &mut fx,
         );

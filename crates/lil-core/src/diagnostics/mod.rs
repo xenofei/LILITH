@@ -585,7 +585,8 @@ impl Diagnostics {
         // before the findings' lock is taken, and only when this report opens a row. Should another
         // report change the finding in between so that this one opens a row after all, it is
         // done under the lock instead.
-        let opens = lock(&self.findings).opens_row(code.code, place, now);
+        let named = findings::named(data);
+        let opens = lock(&self.findings).opens_row(code.code, place, now, &named);
         let kept = opens.then(|| self.kept(message, data, span.clone(), env_record.clone(), run));
         let limited = data.get("limited").and_then(Value::as_u64).unwrap_or(0);
         let unrecorded = env_record.is_none();
@@ -598,6 +599,7 @@ impl Diagnostics {
             now_ms,
             now,
             || kept.unwrap_or_else(|| self.kept(message, data, span, env_record, run)),
+            &named,
             limited,
             &mut fx,
         );
