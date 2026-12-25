@@ -2726,6 +2726,66 @@ impl lil_platform::fs::Probe for SyncRootProbe {
     }
 }
 
+/// A probe that can't read any volume's facts, as when Windows doesn't say whether a folder is
+/// under a sync root, and says that a folder under `cloud` carries a cloud file's attributes.
+#[derive(Debug)]
+struct NoVolumeFacts {
+    cloud: PathBuf,
+}
+
+impl lil_platform::fs::Probe for NoVolumeFacts {
+    fn identity(&self, path: &Path) -> std::io::Result<lil_platform::fs::FileIdentity> {
+        let mut identity = lil_platform::fs::Probe::identity(&SystemProbe, path)?;
+        if is_under(&path.join("x"), &self.cloud) {
+            // FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.
+            identity.attributes |= 0x0040_0000;
+        }
+        Ok(identity)
+    }
+
+    fn volume_info(&self, _path: &Path) -> std::io::Result<lil_platform::fs::VolumeInfo> {
+        Err(std::io::Error::other("no volume facts"))
+    }
+
+    fn open_read(&self, path: &Path) -> std::io::Result<std::fs::File> {
+        lil_platform::fs::Probe::open_read(&SystemProbe, path)
+    }
+}
+
+/// PDF-R18: a folder whose volume facts can't be read is answered as not known (`null`), never as
+/// not synced, unless its own attributes say that it is.
+#[tokio::test] // spec: QA-121, PDF-R18
+async fn a_destination_that_cant_be_judged_isnt_called_local() {
+    let t = TestEnv::new();
+    let clock = FakeClock::new();
+    let dyn_clock: Arc<dyn Clock> = clock.clone();
+    let bus = Arc::new(EventBus::new(dyn_clock));
+    let (cloud, plain) = (t.root().join("Cloud"), t.root().join("Plain"));
+    write_file(&cloud.join("marker"), b"");
+    write_file(&plain.join("marker"), b"");
+    let d = diagnostics_with(
+        &t.env,
+        &clock,
+        &bus,
+        DiagnosticsSources {
+            probe: Some(Arc::new(NoVolumeFacts {
+                cloud: cloud.clone(),
+            })),
+            ..DiagnosticsSources::default()
+        },
+    );
+    for (folder, synced) in [(&plain, json!(null)), (&cloud, json!(true))] {
+        let to = folder.join("bundle.zip");
+        let answer = d.bundle_destination("t_dest", to.to_str()).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&answer).unwrap(),
+            json!({"synced": synced}),
+            "{}",
+            to.display()
+        );
+    }
+}
+
 /// PDF-R18: before the zip is written, the save step asks whether its folder is synced, by
 /// OPS-061's test (the volume's sync root, the folder's cloud attributes): a file in a fixture
 /// sync root's folder, or in a folder under it not made yet, is synced; one in a local folder,
@@ -2762,10 +2822,16 @@ async fn synced_destination_warns() {
                 .synced
         }
     };
-    assert!(asked(Some(sync_root.join("bundle.zip"))).await);
-    assert!(asked(Some(sync_root.join("not yet").join("bundle.zip"))).await);
-    assert!(!asked(Some(local.join("bundle.zip"))).await);
-    assert!(!asked(None).await, "the diagnostics folder is local here");
+    let (synced, not) = (Some(true), Some(false));
+    assert_eq!(asked(Some(sync_root.join("bundle.zip"))).await, synced);
+    let not_yet = sync_root.join("not yet").join("bundle.zip");
+    assert_eq!(asked(Some(not_yet)).await, synced);
+    assert_eq!(asked(Some(local.join("bundle.zip"))).await, not);
+    assert_eq!(
+        asked(None).await,
+        not,
+        "the diagnostics folder is local here"
+    );
     let refused = d
         .bundle_destination("t_dest", Some("bundle.zip"))
         .await

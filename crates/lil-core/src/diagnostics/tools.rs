@@ -61,8 +61,8 @@ const BUNDLE_SAVE_DESCRIPTION: &str = "Writes the zip of a bundle preview (bp_ a
 const BUNDLE_DESTINATION_DESCRIPTION: &str = "Says whether a diagnostics bundle saved to `to` \
     (an absolute file path), or into the suite's diagnostics folder without it, would go into a \
     folder on a network or cloud-synced volume, where a sync client may copy it elsewhere: \
-    {synced}. The save step asks it before it writes. It reads nothing else and writes \
-    nothing.";
+    {synced}, null when that can't be told. The save step asks it before it writes. It reads \
+    nothing else and writes nothing.";
 
 const BUNDLE_DISCARD_DESCRIPTION: &str = "Removes a bundle preview (bp_ and 16 hex digits) and \
     its files from the diagnostics folder.";
@@ -586,7 +586,11 @@ fn register_bundle_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
                     .await?;
                 let summary = format!(
                     "diagnostics bundle destination: {}",
-                    if answer.synced { "synced" } else { "local" }
+                    match answer.synced {
+                        Some(true) => "synced",
+                        Some(false) => "local",
+                        None => "not known",
+                    }
                 );
                 Ok((answer, summary))
             })

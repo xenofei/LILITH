@@ -76,26 +76,35 @@ pub const NO_FILE_IDS_WARNING: &str = "This volume can't track files by ID, so c
     found by size and time, and a file changed in the last 2 seconds is hashed again.";
 
 /// Whether the folder `path` is on a network or cloud-synced volume (OPS-061): the volume is
-/// remote or a cloud sync root, or the folder carries the cloud-files attributes. The
-/// workspace check ([`volume_warnings`]) and the diagnostics bundle's save step
-/// (`diagnostics.bundle_destination`) both ask it.
-pub(crate) fn synced(probe: &dyn Probe, path: &Path) -> bool {
-    synced_on(probe, path, probe.volume_info(path).ok().as_ref())
+/// remote or a cloud sync root, or the folder carries the cloud-files attributes. `None` when the
+/// volume's facts or the folder's attributes can't be read and the other doesn't say that it is.
+/// The diagnostics bundle's save step (`diagnostics.bundle_destination`) asks it; the workspace
+/// check ([`volume_warnings`]) makes the same test, and takes what it can't read as not synced.
+pub(crate) fn synced(probe: &dyn Probe, path: &Path) -> Option<bool> {
+    let volume = probe.volume_info(path).map(|i| volume_synced(&i));
+    let folder = cloud_attributes(probe, path);
+    if matches!(volume, Ok(true)) || matches!(folder, Ok(true)) {
+        return Some(true);
+    }
+    (volume.is_ok() && folder.is_ok()).then_some(false)
 }
 
-/// [`synced`] with the volume's facts `info` (`None`: they can't be read).
-fn synced_on(probe: &dyn Probe, path: &Path, info: Option<&lil_platform::fs::VolumeInfo>) -> bool {
-    let cloud_attributes = probe
-        .identity(path)
-        .is_ok_and(|i| i.attributes & (PLACEHOLDER_ATTRIBUTES | CLOUD_PIN_ATTRIBUTES) != 0);
-    info.is_some_and(|info| info.remote || info.cloud_sync_root) || cloud_attributes
+fn volume_synced(info: &lil_platform::fs::VolumeInfo) -> bool {
+    info.remote || info.cloud_sync_root
+}
+
+/// Whether the folder `path` carries the cloud-files attributes.
+fn cloud_attributes(probe: &dyn Probe, path: &Path) -> std::io::Result<bool> {
+    let attributes = probe.identity(path)?.attributes;
+    Ok(attributes & (PLACEHOLDER_ATTRIBUTES | CLOUD_PIN_ATTRIBUTES) != 0)
 }
 
 /// The volume check's warnings for the workspace folder `path` (Review Focus 4), which
 /// `workspace.create`, `workspace.set_default` and every open run.
 pub(crate) fn volume_warnings(probe: &dyn Probe, path: &Path) -> Vec<String> {
     let info = probe.volume_info(path);
-    let synced = synced_on(probe, path, info.as_ref().ok());
+    let synced =
+        info.as_ref().is_ok_and(volume_synced) || cloud_attributes(probe, path).unwrap_or(false);
     let no_ids = match &info {
         Ok(info) => {
             !(info.fs_name.eq_ignore_ascii_case("NTFS")

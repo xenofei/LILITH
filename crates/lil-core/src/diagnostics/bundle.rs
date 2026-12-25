@@ -241,8 +241,8 @@ pub struct Preview {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Destination {
     /// The folder is on a network or cloud-synced volume: a sync client may copy the bundle
-    /// elsewhere.
-    pub synced: bool,
+    /// elsewhere. `null` when that can't be told.
+    pub synced: Option<bool>,
 }
 
 /// One file of a [`Preview`].
@@ -562,7 +562,7 @@ impl Diagnostics {
     /// Whether a bundle saved to `to` (an absolute file path), or into the diagnostics folder
     /// without it, goes into a folder on a network or cloud-synced volume (PDF-R18: OPS-061's
     /// test, [`crate::workspace::synced`]), asked of that folder, or of the nearest folder above
-    /// it that exists. It reads nothing else and writes nothing.
+    /// it that exists; `None` when that can't be told. It reads nothing else and writes nothing.
     ///
     /// # Errors
     /// `params.invalid` for a `to` that isn't an absolute file path.
