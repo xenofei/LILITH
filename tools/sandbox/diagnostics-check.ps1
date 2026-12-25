@@ -81,7 +81,7 @@
 
   -DryRun does the disk checks' self-test, the freeze's on a hidden cmd.exe of its own (a normal release,
   one when this script fails meanwhile, one when the helper is ended, one when this script is killed), the
-  texts and the time (e) and (f) rely on against the source, and a bundle from the test core through
+  texts and the time (d), (e) and (f) rely on against the source, and a bundle from the test core through
   `lil call`, with the same cleanup: no pop-up, no lil-image, no window.
 #>
 param(
@@ -467,10 +467,12 @@ function Self-TestFreeze {
     }
 }
 
-# --- What (e) and (f) rely on ----------------------------------------------------------------------
+# --- What (d), (e) and (f) rely on ------------------------------------------------------------------
 # The test channel's activation scheme (Env::activation_scheme) and a finding's id that no finding has.
 $channel = 'test-diagcheck'
 $link = "lil-${channel}:diagnostics/F-000000"
+# The core's status line with no backup drive (backup/status.rs), which (d) counts.
+$noBackupsLine = 'No backups yet: your work exists only on this disk'
 # DiagnosticsText.js's findingGoneLine.
 $goneLine = 'The finding you opened is no longer kept.'
 # The title of ui.frozen: the first sentence of its explanation page.
@@ -482,6 +484,7 @@ function Self-TestSource {
     $m = [regex]::Match((& $read 'crates/lil-platform/src/env.rs'), 'fn scheme_to_parse[\s\S]*?Channel::Test\(id\)[\s\S]*?format!\("([a-z-]+)\{id\}"\)')
     $scheme = $m.Groups[1].Value + ($channel -replace '^test-', '')
     Check ($m.Success -and $link.StartsWith("${scheme}:", [StringComparison]::Ordinal)) "self-test: (e)'s link has the test channel's scheme in the source ($scheme)"
+    Check ((& $read 'crates/lil-core/src/backup/status.rs').Contains("`"$noBackupsLine`".to_string()")) 'self-test: (d)''s line is the core''s in the source'
     Check ((& $read 'apps/lil-ui-kit/qml/panels/diagnostics/DiagnosticsText.js').Contains("const findingGoneLine = `"$goneLine`"")) 'self-test: (e)''s line is findingGoneLine in the source'
     $m = [regex]::Match((& $read 'crates/lil-protocol/src/explanations.toml'), '\["ui\.frozen"\]\s*happened = "([^"]*?[.!?])(\s|")')
     Check ($m.Success -and $m.Groups[1].Value -ceq $frozenTitle) 'self-test: (f)''s title is ui.frozen''s in the source'
@@ -1165,14 +1168,13 @@ try {
 
     # (d) Open Backups: the status line's words (the core's `backup.status` line: no destination in
     # this test root), and the panel's own beside them.
-    $line = 'No backups yet: your work exists only on this disk'
     # Not one look: the Explorer window has just closed, and the tree can be moving.
-    [void](Wait-For { if ((Count-Named $line) -ge 1) { $true } } 15 'the backup status line')
-    Check ((Count-Named $line) -eq 1) '(d) the backup status line is in the UIA tree once: the closed panel''s isn''t'
+    [void](Wait-For { if ((Count-Named $noBackupsLine) -ge 1) { $true } } 15 'the backup status line')
+    Check ((Count-Named $noBackupsLine) -eq 1) '(d) the backup status line is in the UIA tree once: the closed panel''s isn''t'
     $windowsBefore = (App-Windows).Count
     $open = Wait-For { Find-Named $script:main 'Open Backups' } 10 'Open Backups'
     Invoke-Element $open 'Open Backups'
-    [void](Wait-For { if ((Count-Named $line) -ge 2) { $true } } 15 'the Backups panel''s empty state')
+    [void](Wait-For { if ((Count-Named $noBackupsLine) -ge 2) { $true } } 15 'the Backups panel''s empty state')
     Pass "(d) after Open Backups the empty-state sentence shows a second time (the app's windows: $windowsBefore, then $((App-Windows).Count))"
 
     # (e) A link to a finding that isn't kept, with another panel in front: what a notification's click
