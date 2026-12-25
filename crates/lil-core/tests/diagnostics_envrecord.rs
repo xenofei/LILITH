@@ -13,7 +13,8 @@ use lil_core::diagnostics::envrecord::{CORE_START, EnvInputs, EnvRecord, changed
 use lil_core::diagnostics::known::for_finding;
 use lil_core::diagnostics::store::ms;
 use lil_core::diagnostics::{
-    Component, Diagnostics, DiagnosticsSources, Place, STORE_FILE, State, Store, finding_id,
+    CheckSources, Component, Diagnostics, DiagnosticsSources, Place, STORE_FILE, State, Store,
+    finding_id,
 };
 use lil_core::engines::comfyui::inventory::{ModelFile, models_used};
 use lil_core::engines::comfyui::{ModelRef, PROMPT_KIND};
@@ -24,6 +25,7 @@ use lil_core::telemetry::{HwSources, PowerSettings, Telemetry, TickMode};
 use lil_platform::Clock;
 use lil_platform::hw::{GpuFeatures, GpuSample, GpuSource, ThrottleReasons};
 use lil_protocol::{SpanKind, codes};
+use lil_testkit::files::write_file;
 use lil_testkit::{FakeClock, SeqIds, TestEnv};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -1208,4 +1210,56 @@ async fn pruning_keeps_the_run_an_open_findings_diff_needs() {
         json!([{"field": "settings.caps.monthly", "change": "changed"}]),
         "{shown}"
     );
+}
+
+/// Git's versions are read once per core run, however many records wait for them in vain: a
+/// `git lfs version` that hangs isn't started again, and what it says in the end is in the next
+/// record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-110
+async fn a_git_that_hangs_is_started_once() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let d = diagnostics(&env, &clock);
+    // git's own programs folder holds one `git-lfs`, which waits for `go` (at most a minute).
+    let dir = env.root().join("git-programs");
+    let (starts, go) = (dir.join("starts"), dir.join("go"));
+    let shown = |p: &PathBuf| p.to_string_lossy().replace('\\', "/");
+    write_file(
+        &dir.join("git-lfs"),
+        format!(
+            "#!/bin/sh\necho started >> '{}'\nn=0\n\
+             while [ ! -e '{}' ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done\n\
+             echo 'git-lfs/9.8.7 (GitHub; windows amd64; go 1.24.4)'\n",
+            shown(&starts),
+            shown(&go)
+        )
+        .as_bytes(),
+    );
+    let mut git_env = env.git_env();
+    git_env.push(("GIT_EXEC_PATH".into(), dir.clone().into()));
+    d.set_checks(
+        Vec::new(),
+        CheckSources {
+            git_env,
+            ..CheckSources::default()
+        },
+    );
+    let started = || std::fs::read_to_string(&starts).map_or(0, |s| s.lines().count());
+
+    let record = d.environment(None).await;
+    assert_eq!((record.git, record.git_lfs), (None, None), "not in time");
+    assert_eq!(started(), 1);
+    let _ = d.environment(None).await;
+    assert_eq!(started(), 1, "it is still the first one's");
+
+    write_file(&go, b"");
+    let until = Instant::now() + DEADLINE;
+    let lfs = loop {
+        if let Some(lfs) = d.environment(None).await.git_lfs {
+            break lfs;
+        }
+        assert!(Instant::now() < until, "no version came");
+    };
+    assert_eq!(lfs, "9.8.7");
+    assert_eq!(started(), 1);
 }

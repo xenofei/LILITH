@@ -162,7 +162,8 @@ use crate::engines::tools::EnginesSlot;
 use crate::events::EventBus;
 use crate::events::{Op, PlaceComponent, Reporter};
 use crate::jobs::{
-    JobCompletion, JobCtx, JobDone, JobFuture, is_cancelled, never_started, resolved_unknown,
+    COMPLETION_GRACE, JobCompletion, JobCtx, JobDone, JobFuture, is_cancelled, never_started,
+    resolved_unknown,
 };
 use crate::session::Session;
 use crate::telemetry::{Telemetry, format_ts};
@@ -794,9 +795,9 @@ impl JobCompletion for Diagnostics {
                 matches!(outcome, Outcome::Ok(_)),
             );
             // An inventory read ComfyUI's version and nodes again: from now on they are the
-            // environment ([`envrecord`]).
+            // environment ([`envrecord`]), without waiting past what a shutdown gives a completion.
             if job.spec.kind == INVENTORY_KIND && matches!(outcome, Outcome::Ok(_)) {
-                let record = self.environment(None).await;
+                let record = self.environment_within(COMPLETION_GRACE / 2, None).await;
                 self.keep_record(&record);
             }
         })
