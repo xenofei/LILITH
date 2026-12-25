@@ -16,8 +16,9 @@
 // A `diagnostics/` link (APP-020: a notification's click, or any program's) opens a finding or the
 // list (showFinding), scrolled into view until you scroll. It runs, answers and closes nothing; a
 // finding Diagnostics doesn't hold leaves the list with a line that says so, until the panel is
-// no longer shown. However a finding was opened, it is seen once its page shows in the window in
-// front (FindingDetail's `inFront`): opening the panel or its list marks nothing.
+// no longer shown. A row pressed brings its page into view the same way. However a finding was
+// opened, it is seen once its page shows in the window in front, its heading in the scrolled view
+// (FindingDetail's `inFront`): opening the panel or its list marks nothing.
 //
 // The export (QA-121): "Export diagnostics bundle" makes a preview (`diagnostics.bundle` with
 // `preview: true`, nothing written outside the diagnostics folder) and opens it over the panel
@@ -489,8 +490,8 @@ Rectangle {
         Accessible.role: Accessible.Pane
         Accessible.name: root.title + " figures"
 
-        // The section a link opened, kept at the top of the view as the sections over it fill,
-        // until the view is scrolled any other way.
+        // The section a link or a row opened, kept at the top of the view as the sections over it
+        // fill, until the view is scrolled any other way.
         property Item _followed: null
         property bool _following: false
         readonly property real _followedY: _followed ? Math.max(0, Math.min(_followed.y, contentHeight - height)) : -1
@@ -587,7 +588,10 @@ Rectangle {
                 readFailed: !!root.findingsRead.error
                 selectedId: root.selectedFinding
                 workspaceNames: root.workspaceNames
-                onSelected: findingId => root.selectedFinding = findingId
+                onSelected: findingId => {
+                    root.selectedFinding = findingId
+                    scroller.follow(findingDetail)
+                }
             }
 
             FindingDetail {
@@ -595,19 +599,22 @@ Rectangle {
                 width: parent.width
                 core: root.core
                 active: root.shown
+                readonly property real headingTop: y + heading.y
                 // By the window's focus item, which only the window with the keyboard has:
                 // `Window.active` also holds while a window over it (a floating panel) is the
                 // active one.
                 inFront: root.isOnScreen && root.Window.activeFocusItem !== null
                          && root.Window.window.visibility !== Window.Minimized
                          && OpenPrompts.count === 0 && !bundlePreview.opened
+                         && headingTop >= scroller.contentY
+                         && headingTop + heading.height <= scroller.contentY + scroller.height
                 findingId: root.selectedFinding
                 workspaceNames: root.workspaceNames
                 onShowJob: jobId => root.showJob(jobId)
                 bundleEnabled: !root.exporting && !bundlePreview.opened
                 onBundleAsked: findingId => root.exportBundle(findingId)
                 onUnknown: {
-                    // Opened by a link, and not scrolled away from since.
+                    // Opened by a link or its row, and not scrolled away from since.
                     const led = scroller.follows(findingDetail)
                     root.selectedFinding = ""
                     findingsList.gone = true

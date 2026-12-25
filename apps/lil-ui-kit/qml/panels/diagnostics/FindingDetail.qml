@@ -2,8 +2,8 @@
 // known issue, what changed since the last run that worked, its fixes, the fixes run for it with
 // Undo, Snooze, Dismiss and Mark as fixed, and its newest occurrences. A new or returned finding is
 // marked seen, each time it comes back, once its page shows in the window in front (`inFront`),
-// however it was opened: its row, a notification's click or any other link (QA-113). That marks it
-// and no more: it stays open and listed.
+// its heading at least, however it was opened: its row, a notification's click or any other link
+// (QA-113). That marks it and no more: it stays open and listed.
 //
 // The fix buttons are the core's: `fixes` in the answer, `fixes_at` for its code and place with the
 // running core's labels. Each calls `diagnostics.fix {finding, fix}`; a fix that asks first answers
@@ -40,7 +40,8 @@ LCard {
     // Each workspace's name by its id, for the place.
     property var workspaceNames: ({})
 
-    // Whether the page shows in the window in front, with nothing over it: the panel's (QA-113).
+    // Whether the page's heading shows in the window in front, scrolled into view and with nothing
+    // over it: the panel's (QA-113).
     property bool inFront: true
 
     signal showJob(string jobId)
@@ -124,8 +125,17 @@ LCard {
     }
     onFindingChanged: markSeen()
     // At the turn's end: a link brings the panel in front before it opens its finding, and the one
-    // open until then wasn't shown.
-    onInFrontChanged: Qt.callLater(markSeen)
+    // open until then wasn't shown. A new layout moves the page and the view one after the other, so
+    // off and on again within a turn is no change.
+    property bool _wasInFront: false
+    onInFrontChanged: Qt.callLater(_frontSettled)
+
+    function _frontSettled() {
+        if (inFront === _wasInFront)
+            return
+        _wasInFront = inFront
+        markSeen()
+    }
 
     // A mark that couldn't be sent, the core being away, goes once it is back.
     Connections {
