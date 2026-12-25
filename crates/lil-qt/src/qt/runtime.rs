@@ -68,9 +68,10 @@
 //!   itself ([`queue_report`]), and one queued before the connection is ready is sent once it
 //!   is (one at most waits); with no runtime it is dropped and counted.
 //! - **Not answering** (APP-034; Appendix M "Values", "App reports"; [`crate::answering`]). Each
-//!   QML call (`Core.call`, its resend, `Core.appCall`), and the confirmation read a call waiting
-//!   for its confirmation makes, counts from when it is sent until the core answers it
-//!   ([`Waiting`]); a long call ([`crate::answering::LONG_CALLS`]) doesn't count for the age.
+//!   QML call (`Core.call`, its resend, `Core.appCall`, `Core.sheetShown`, `Core.addState`), and
+//!   the confirmation read a call waiting for its confirmation makes, counts from when it is sent
+//!   until the core answers it ([`Waiting`]); a long call ([`crate::answering::LONG_CALLS`])
+//!   doesn't count for the age.
 //!   While only long calls wait past [`crate::answering::OLDEST_CALL`], a probe goes every
 //!   [`crate::answering::OLDEST_CALL`] ([`probe_once`], PDF-R22), counted as a call: `caps.get`
 //!   ([`PROBE_TOOL`], lil-protocol's, which the core knows too) through the core's dispatcher,
@@ -1638,9 +1639,12 @@ async fn sheet_shown(
     let trace = lil_client::mint_id("t");
     let outcome = match shared.session() {
         Ok(session) => {
-            session
+            let waiting = Waiting::start(&shared, false);
+            let outcome = session
                 .backup_sheet_shown_in(expected.as_deref(), &destination)
-                .await
+                .await;
+            waiting.ended(&outcome);
+            outcome
         }
         Err(e) => Err(e),
     };
@@ -1652,9 +1656,12 @@ async fn add_state(shared: Arc<Shared>, id: String, destination: String, expecte
     let trace = lil_client::mint_id("t");
     let outcome = match shared.session() {
         Ok(session) => {
-            session
+            let waiting = Waiting::start(&shared, false);
+            let outcome = session
                 .backup_add_state_in(expected.as_deref(), &destination)
-                .await
+                .await;
+            waiting.ended(&outcome);
+            outcome
         }
         Err(e) => Err(e),
     };
@@ -2862,6 +2869,53 @@ mod tests {
                 "{got:?}"
             );
             assert_eq!(connections(&got), ["ready"], "{got:?}");
+        });
+    }
+
+    /// The new backup drive's two requests count as any other call does: while nothing else
+    /// waits, one the core doesn't answer is "Not answering".
+    #[test] // spec: APP-034, OPS-084
+    fn an_unanswered_recovery_sheet_request_is_not_answering() {
+        let env = lil_testkit::TestEnv::new();
+        current_thread().block_on(async {
+            let (shared, mut fake, posted) =
+                on_fake_core_with(&env, WS_NEW, quick(300, 2_000)).await;
+            tokio::spawn(watch_answers(shared.clone()));
+            for (method, result) in [
+                ("backup/sheet_shown", json!({})),
+                ("backup/add_state", json!({"state": "stood"})),
+            ] {
+                let (shared_, dst, ws) = (shared.clone(), "dst_1".into(), Some(WS_NEW.into()));
+                let id = method.to_string();
+                let call = if method == "backup/sheet_shown" {
+                    tokio::spawn(sheet_shown(shared_, id, dst, ws))
+                } else {
+                    tokio::spawn(add_state(shared_, id, dst, ws))
+                };
+                let deadline = Instant::now() + PROMPT;
+                let (mut request, mut seen) = (Value::Null, Vec::new());
+                while !seen.contains(&NOT_ANSWERING) {
+                    assert!(Instant::now() < deadline, "{method}: still answering");
+                    // The pings are answered, the request isn't.
+                    match fake.next_within(Duration::from_millis(20)).await {
+                        Some(next) if next["method"] == "core/ping" => {
+                            fake.reply(&next, &Outcome::Ok(json!({}))).await;
+                        }
+                        Some(next) => request = next,
+                        None => {}
+                    }
+                    seen.extend(connections(&delivered(&shared, &posted)));
+                }
+                assert_eq!(request["method"], method, "{request}");
+                fake.reply(&request, &Outcome::Ok(result)).await;
+                tokio::time::timeout(PROMPT, call).await.unwrap().unwrap();
+                let got = delivered(&shared, &posted);
+                assert!(
+                    got.iter().any(|d| matches!(d, Delivery::Finished { .. })),
+                    "{method}: {got:?}"
+                );
+                assert_eq!(connections(&got), ["ready"], "{method}: {got:?}");
+            }
         });
     }
 
