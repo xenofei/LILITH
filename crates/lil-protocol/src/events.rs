@@ -49,8 +49,8 @@ pub struct UnsubscribeResult {
     pub topics: Vec<String>,
 }
 
-/// `lil/event` notification params (core → client). From protocol 1.5 an event may carry `v`
-/// and `span` (QA-107; Appendix M "Protocol 1.5"); an older client ignores them.
+/// `lil/event` notification params (core → client). From protocol 1.6 an event may carry `v`
+/// and `span` (QA-107; Appendix M "Protocol 1.6"); an older client ignores them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EventParams {
     pub topic: String,
@@ -205,8 +205,8 @@ mod tests {
         );
     }
 
-    /// A 1.5 event parsed by a 1.4 client: protocol 1.4's `EventParams`, which had no `v` and
-    /// no `span`, reads the new line and ignores both (QA-107; Appendix M "Protocol 1.5").
+    /// A 1.6 event parsed by a 1.4 client: protocol 1.4's `EventParams`, which had no `v` and
+    /// no `span`, reads the new line and ignores both (QA-107; Appendix M "Protocol 1.6").
     #[test] // spec: QA-107
     fn a_1_4_client_ignores_the_new_fields() {
         /// `lil/event` params as protocol 1.4 had them.

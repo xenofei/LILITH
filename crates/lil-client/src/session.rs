@@ -2236,7 +2236,7 @@ mod tests {
     /// A core older than `ALL_TOPICS_SINCE` would refuse a whole subscribe naming `*`: the session
     /// keeps `*` but never sends it there.
     #[test] // spec: APP-134, ARCH-032, ARCH-029
-    fn every_topic_never_reaches_a_core_older_than_1_5() {
+    fn every_topic_never_reaches_a_core_older_than_1_6() {
         let env = lil_testkit::TestEnv::new();
         let cfg = fake_config(&env);
         let pipe = env.env.pipe_name();
@@ -2246,7 +2246,7 @@ mod tests {
             let session = Session::start(cfg, topics);
             let mut state = session.state();
             let mut hello = hello_result("c_0000000000000001");
-            hello.protocol = "1.4".into();
+            hello.protocol = "1.5".into();
             let mut fake = FakeCore::accept_with(server, hello).await;
             assert_eq!(
                 fake.subscribed("test:r", 0).await,

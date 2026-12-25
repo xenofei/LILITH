@@ -27,7 +27,7 @@ TestCase {
         FakeCore {
             project: "sketchbook"
             // The core's protocol now (PROTOCOL in lil-protocol's session.rs).
-            coreProtocol: "1.5"
+            coreProtocol: "1.6"
             startTimes: ({firstFrameMs: 377.4, interactiveMs: 414.2})
         }
     }

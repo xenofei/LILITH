@@ -71,7 +71,7 @@
 //!   answer it only for the session that got the add's answer. `backup/add_state` goes to them
 //!   the same way, for any `ui:*` or `cli` session that shares `backups.v1`, and changes
 //!   nothing.
-//!   Protocol 1.5's `core/ping` answers `{"status":"ok"}` for every caller kind (Appendix M
+//!   Protocol 1.6's `core/ping` answers `{"status":"ok"}` for every caller kind (Appendix M
 //!   "`core/ping`", PDF-R16): the app's cheap read of "Not answering" (APP-034).
 //!   `core/drain`, `core/ping` and `lil/*` run on the connection's reader
 //!   ([`Router::runs_inline`]): they are cheap and take no in-flight permit, so they are not
