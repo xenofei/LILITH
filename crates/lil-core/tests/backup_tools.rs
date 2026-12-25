@@ -7069,6 +7069,7 @@ fn six_c_sources() -> Vec<String> {
         "crates/lil-core/src/tools/integrity_tools.rs".to_string(),
     ];
     files.extend(rust_files("crates/lil-core/src/backup"));
+    files.extend(rust_files("crates/lil-core/src/tools/backup_tools"));
     files
 }
 

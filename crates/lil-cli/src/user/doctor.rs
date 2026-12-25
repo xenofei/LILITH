@@ -1035,7 +1035,8 @@ fn comfy_pass_env(env: &Env, report: &mut Report) {
     }
     for (entry, why) in comfy_pass_env_warnings(env) {
         report.warning(&format!(
-            "[engines.comfyui] pass_env entry {entry:?} is let through, but {why} — keep it only              if a node needs it"
+            "[engines.comfyui] pass_env entry {entry:?} is let through, but {why} — keep it only \
+             if a node needs it"
         ));
     }
 }
