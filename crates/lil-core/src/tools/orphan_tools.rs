@@ -287,18 +287,14 @@ impl OrphanWork {
 }
 
 /// The undo record of the put-backs recovery made in workspace `ws_id` (PDF-R19), for the fix
-/// run the server records with it; `at_recovery` marks it as recovery's
-/// ([`recovery_put_backs`]).
+/// run the server records with it.
 pub fn recovery_undo(ws_id: &str, put_back: &[PutBack]) -> Value {
-    let mut record = undo_record(ws_id, "put_back", json!(put_back), &[]);
-    record["at_recovery"] = json!(true);
-    record
+    undo_record(ws_id, "put_back", json!(put_back), &[])
 }
 
-/// The put-backs of the undo record `undo`, when recovery made them in workspace `ws_id`
-/// ([`recovery_undo`]).
-pub fn recovery_put_backs(ws_id: &str, undo: &Value) -> Vec<PutBack> {
-    if undo["at_recovery"] != true || undo["workspace"] != ws_id {
+/// The put-backs the undo record `undo` holds, when they were made in workspace `ws_id`.
+pub fn put_backs_of(ws_id: &str, undo: &Value) -> Vec<PutBack> {
+    if undo["workspace"] != ws_id {
         return Vec::new();
     }
     serde_json::from_value(undo["put_back"].clone()).unwrap_or_default()

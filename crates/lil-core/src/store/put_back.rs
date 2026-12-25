@@ -34,8 +34,9 @@
 //! workspace waits for it, so it reads the open runs once, hashes only an orphan that could
 //! match (a run still misses as many files as it holds, and the file read last is one of them),
 //! and never waits for git: while git works, the put-backs are left for the next open. An orphan
-//! whose last put-back at recovery you undid isn't put back again
-//! ([`Store::with_undone_put_backs`]); it stays listed.
+//! whose last put-back you undid, whoever made it, isn't put back again
+//! ([`Store::with_undone_put_backs`]); it stays listed. Nor is any orphan when a put-back can't
+//! be recorded as a fix run you can undo.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -215,13 +216,17 @@ impl Store {
             return Err(format!("nothing in it to put back: {orphan}"));
         }
         if recovery.is_some()
-            && self.undone_put_backs().iter().any(|undone| {
-                let files = files.iter().map(|f| (f.rel.as_str(), &*f.sha256));
-                undone.of(orphan.as_str(), files)
-            })
+            && self
+                .undone_put_backs()
+                .unwrap_or_default()
+                .iter()
+                .any(|undone| {
+                    let files = files.iter().map(|f| (f.rel.as_str(), &*f.sha256));
+                    undone.of(orphan.as_str(), files)
+                })
         {
             return Err(format!(
-                "you undid its last put-back at an open, so it stays listed: {orphan}"
+                "you undid its last put-back, so it stays listed: {orphan}"
             ));
         }
         let matched = self
@@ -765,6 +770,12 @@ impl Store {
     pub(super) async fn put_back_listed(&self, listed: &[WsPath]) -> Result<Vec<PutBack>, String> {
         let mut done = Vec::new();
         if listed.is_empty() {
+            return Ok(done);
+        }
+        if self.undone_put_backs().is_none() {
+            tracing::info!(
+                "what recovery puts back can't be recorded in this run; the orphans stay listed"
+            );
             return Ok(done);
         }
         let mut recovery = AtRecovery {

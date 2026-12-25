@@ -185,8 +185,8 @@ struct Ws {
 
 impl Ws {
     /// A store over the same workspace, as its next open makes it, with the put-backs `undone`
-    /// since.
-    fn reopened(&self, undone: Vec<PutBack>) -> Store {
+    /// since (`None`: Diagnostics can't record one).
+    fn reopened(&self, undone: Option<Vec<PutBack>>) -> Store {
         Store::new(
             self.root.clone(),
             self.state.clone(),
@@ -350,11 +350,70 @@ fn recovery_puts_back_when_every_hash_matches_and_records_an_undo() {
     // The next core leaves it where you put it, listed, and the button still puts it back.
     drop(pipe);
     drop(core);
-    let _core = core_with(&env, &ids);
+    let core = core_with(&env, &ids);
     let mut pipe = cli_pipe(&env, &ws);
     assert_eq!(files_of(&ws), before, "recovery doesn't repeat it");
     let finding = orphan_finding(&mut pipe).expect("still listed");
     assert_ne!(finding["state"], "verifying", "{finding}");
+    let run = pipe.tool_ok("orphan.put_back", json!({"orphan": MOVED}), Some("k-pb"));
+    assert_eq!(run["result"], "done", "{run}");
+    assert!(!at(&ws, MOVED).exists());
+    drop(pipe);
+    drop(core);
+}
+
+/// A put-back you made with the button and undid isn't made again by the next open either.
+#[test] // spec: CORE-038
+fn recovery_leaves_an_orphan_whose_put_back_by_the_button_you_undid() {
+    let env = TestEnv::new();
+    let ids = Arc::new(SeqIds::new());
+    let ws = served_workspace(&env, "button-undone");
+    let core = core_with(&env, &ids);
+    let mut pipe = cli_pipe(&env, &ws);
+    move_dir(&ws, RUN, MOVED);
+    let before = files_of(&ws);
+    let run = pipe.tool_ok("orphan.put_back", json!({"orphan": MOVED}), Some("k-pb"));
+    assert_eq!(run["result"], "done", "{run}");
+    let undone = pipe.tool_ok(
+        "diagnostics.undo",
+        json!({"fix_run": run["id"]}),
+        Some("k-u"),
+    );
+    assert_eq!(undone["result"], "undone", "{undone}");
+    assert_eq!(files_of(&ws), before);
+
+    drop(pipe);
+    drop(core);
+    let _core = core_with(&env, &ids);
+    let mut pipe = cli_pipe(&env, &ws);
+    assert_eq!(files_of(&ws), before, "recovery doesn't make it again");
+    orphan_finding(&mut pipe).expect("still listed");
+}
+
+/// With the diagnostics store in memory only, a put-back's record would be lost with the core,
+/// and its undo with it: recovery puts nothing back. The orphan stays listed, and the button
+/// puts it back.
+#[test] // spec: CORE-038, QA-105
+fn recovery_puts_nothing_back_when_its_record_would_be_lost() {
+    let env = TestEnv::new();
+    let ws = served_workspace(&env, "memory-only");
+    move_dir(&ws, RUN, MOVED);
+    let before = files_of(&ws);
+    // A diagnostics store of a newer version: it is left alone, and this run's is in memory.
+    let store = env
+        .env
+        .local_dir()
+        .join(lil_core::diagnostics::store::STORE_FILE);
+    write_file(&store, b"");
+    rusqlite::Connection::open(&store)
+        .unwrap()
+        .execute_batch("CREATE TABLE later (x TEXT); PRAGMA user_version = 99;")
+        .unwrap();
+
+    let _core = core(&env);
+    let mut pipe = cli_pipe(&env, &ws);
+    assert_eq!(files_of(&ws), before, "recovery moved nothing");
+    orphan_finding(&mut pipe).expect("listed");
     let run = pipe.tool_ok("orphan.put_back", json!({"orphan": MOVED}), Some("k-pb"));
     assert_eq!(run["result"], "done", "{run}");
     assert!(!at(&ws, MOVED).exists());
@@ -372,7 +431,7 @@ async fn recovery_repeats_an_undone_put_back_only_for_other_files() {
     ws.store.undo_put_back(&done[0]).await.unwrap();
     let before = files_of(&ws.root);
 
-    let next = ws.reopened(done.clone());
+    let next = ws.reopened(Some(done.clone()));
     let report = next.recover().await.unwrap();
     assert!(report.put_back.is_empty(), "{report:?}");
     assert_eq!(files_of(&ws.root), before);
@@ -380,7 +439,7 @@ async fn recovery_repeats_an_undone_put_back_only_for_other_files() {
 
     // One of its files gone since: not the orphan whose put-back you undid.
     std::fs::remove_file(at(&ws.root, &format!("{MOVED}/{}", FILES[1]))).unwrap();
-    let report = ws.reopened(done).recover().await.unwrap();
+    let report = ws.reopened(Some(done)).recover().await.unwrap();
     assert_eq!(report.put_back.len(), 1, "{report:?}");
     assert!(at(&ws.root, &format!("{RUN}/{}", FILES[0])).is_file());
 }

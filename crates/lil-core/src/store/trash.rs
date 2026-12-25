@@ -1012,10 +1012,12 @@ impl Store {
         .map_err(|e| StoreError::io(&at, &e))
     }
 
-    /// [`Store::trash`] after its checks.
+    /// [`Store::trash`] after its checks. The wait for git may have been long, so a link on the
+    /// way is looked for again.
     async fn trash_now(&self, rel: &WsPath, reason: &str) -> Result<TrashRecord, StoreError> {
         let abs = rel.abs(self.root());
         let _held = self.lock_path(rel).await;
+        self.refuse_links(rel).await?;
         let (root, probe) = (self.root().to_path_buf(), self.probe().clone());
         blocking(move || refuse_linked_trash(&root, probe.as_ref()))
             .await

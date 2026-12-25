@@ -498,10 +498,10 @@ pub struct WorkspaceHub {
 /// as a fix run you can undo.
 pub type PutBackHook = Arc<dyn Fn(&WorkspaceRef, Vec<PutBack>) + Send + Sync>;
 
-/// Gives the put-backs earlier opens' recovery made in the workspace and you undid
-/// (`Store::with_undone_put_backs`). The server sets it
-/// (`WorkspaceHub::set_undone_put_backs_hook`): Diagnostics keeps their fix runs.
-pub type UndonePutBacksHook = Arc<dyn Fn(&WorkspaceRef) -> Vec<PutBack> + Send + Sync>;
+/// Gives the put-backs of the workspace you undid, or `None` when Diagnostics, which keeps
+/// their fix runs, can't record one now (`Store::with_undone_put_backs`). The server sets it
+/// (`WorkspaceHub::set_undone_put_backs_hook`).
+pub type UndonePutBacksHook = Arc<dyn Fn(&WorkspaceRef) -> Option<Vec<PutBack>> + Send + Sync>;
 
 /// Given, after a maintenance pass of a read-write workspace purged deleted assets
 /// ([`MaintenanceReport::purged_assets`](crate::store::MaintenanceReport)), the workspace's
@@ -787,7 +787,7 @@ impl WorkspaceHub {
             )
             .with_access(access)
             .with_machine(&self.env.machine_id())
-            .with_undone_put_backs(undone.map_or_else(Vec::new, |hook| hook(ws)))
+            .with_undone_put_backs(undone.map_or_else(|| Some(Vec::new()), |hook| hook(ws)))
             .with_diagnostics(self.placed(ws)),
         );
         let mut conflicts = None;

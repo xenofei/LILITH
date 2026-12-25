@@ -872,6 +872,41 @@ async fn trash_waits_at_the_git_gate() {
     assert!(store.trash_list().await.unwrap().is_empty());
 }
 
+/// A folder that became a link while the trash waited for git is found before the move:
+/// nothing outside the workspace moves.
+#[tokio::test(start_paused = true)] // spec: ARCH-058, ARCH-083, CORE-038
+#[allow(clippy::disallowed_methods)] // the test swaps the folder as an outside program would
+async fn trash_looks_for_links_again_after_the_wait_for_git() {
+    let ws = workspace();
+    let store = ws.store();
+    write_file(&ws.file("notes/a.txt"), b"a");
+    let lock = ws.file(".git/index.lock");
+    write_file(&lock, b"");
+    let trashing = {
+        let store = store.clone();
+        tokio::spawn(async move { store.trash(&p("notes/a.txt"), "test").await })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!trashing.is_finished(), "the trash waits while git works");
+
+    let outside = tempfile::tempdir().unwrap();
+    write_file(&outside.path().join("a.txt"), b"outside");
+    std::fs::rename(ws.file("notes"), ws.file("notes-before")).unwrap();
+    junction(&ws.file("notes"), outside.path());
+    std::fs::remove_file(&lock).unwrap();
+
+    let refused = trashing.await.unwrap();
+    assert!(
+        matches!(&refused, Err(StoreError::PathInvalid { why, .. }) if why.contains("link")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        std::fs::read(outside.path().join("a.txt")).unwrap(),
+        b"outside"
+    );
+    assert!(store.trash_list().await.unwrap().is_empty());
+}
+
 /// Plan-2b Minor 4: `Store::trash` refuses a sealed version folder and anything in it at once,
 /// also by an 8.3 short name, even while git works; an ordinary path waits at the git gate.
 /// Nothing moves either way.
