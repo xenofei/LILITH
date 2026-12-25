@@ -403,7 +403,7 @@ todo = "Remove region notes you no longer need, then add the new one."
 ["diagnostics.store_unavailable"]
 happened = "Diagnostics couldn't open its database on disk or write to it, so it keeps its records in memory only until the core exits."
 matters = "Findings and their details from now on are lost when the core exits."
-todo = "Save a bundle from the Diagnostics panel to keep them. If the disk is full, free space on it, then choose \"Restart the core\"."
+todo = "Save a bundle from the Diagnostics panel to keep them. If the disk is full, free space on it, then choose \"Restart the core\". A damaged database was set aside in its folder under the name the finding gives, and the restart makes a new one."
 
 ["diagnostics.heartbeat_missed"]
 happened = "One of the detectors or diagnostics checks, in the core or in an app, has been silent for twice its usual interval."

@@ -14,7 +14,7 @@ use lil_core::diagnostics::store::{
     PRUNE_EVERY, Row, RunRow, STORE_CAP, TABLES, USER_VERSION, migration_copy, ms,
 };
 use lil_core::diagnostics::{
-    DIAGNOSTICS_TOPIC, Detail, Diagnostics, DiagnosticsSources, STORE_FILE, Store,
+    Component, DIAGNOSTICS_TOPIC, Detail, Diagnostics, DiagnosticsSources, Place, STORE_FILE, Store,
 };
 use lil_core::events::EventBus;
 use lil_platform::{Clock, SystemClock};
@@ -936,4 +936,217 @@ fn a_burst_of_events_neither_slows_publish_nor_outgrows_the_cap() {
     assert_eq!(occurrence_seqs(&path, "eeeeee01").len(), 60);
     assert_eq!(occurrence_seqs(&path, "eeeeee03").len(), 60);
     assert_eq!(occurrence_seqs(&path, "eeeeee02").len(), 0);
+}
+
+/// The files in `env`'s local folder named `diagnostics.db.damaged-…`.
+fn set_aside(env: &TestEnv) -> Vec<PathBuf> {
+    std::fs::read_dir(env.env.local_dir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("diagnostics.db.damaged-"))
+        })
+        .collect()
+}
+
+/// Diagnostics over the store at `env`'s path, on `clock`.
+fn diagnostics(env: &TestEnv, clock: &Arc<FakeClock>) -> Arc<Diagnostics> {
+    let clock: Arc<dyn Clock> = clock.clone();
+    Diagnostics::new(
+        env.env.clone(),
+        clock.clone(),
+        Arc::new(EventBus::new(clock.clone())),
+        DiagnosticsSources::default(),
+        Store::open(&store_path(env), clock),
+    )
+}
+
+/// Overwrites the first page of `table` in the closed file at `path`.
+#[allow(clippy::disallowed_methods)]
+fn damage_table(path: &Path, table: &str) {
+    let (root, size) = {
+        let conn = Connection::open(path).unwrap();
+        let _: i64 = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .unwrap();
+        let root: i64 = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_master WHERE name = ?1",
+                [table],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let size: i64 = conn
+            .pragma_query_value(None, "page_size", |r| r.get(0))
+            .unwrap();
+        (
+            usize::try_from(root).unwrap(),
+            usize::try_from(size).unwrap(),
+        )
+    };
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[(root - 1) * size..root * size].fill(0xA5);
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// A file that isn't a database: this run is kept in memory, and says where the file went; the
+/// next start is on a new one.
+#[test] // spec: QA-105
+fn a_file_that_is_no_database_is_set_aside_for_the_next_start() {
+    let env = TestEnv::new();
+    let path = store_path(&env);
+    let garbage = b"not a database at all, ".repeat(400);
+    write_file(&path, &garbage);
+    let clock = FakeClock::new();
+    let d = diagnostics(&env, &clock);
+    assert!(d.store().is_memory_only(), "this run is kept in memory");
+    let aside = set_aside(&env);
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    assert_eq!(std::fs::read(&aside[0]).unwrap(), garbage);
+    let named = aside[0].file_name().unwrap().to_string_lossy().into_owned();
+    let raised = unavailable(&d);
+    assert!(
+        raised.occurrences[0].message.contains(&named),
+        "{raised:?} names {named}"
+    );
+    drop(d);
+
+    let d = diagnostics(&env, &clock);
+    assert!(!d.store().is_memory_only(), "the next start is on disk");
+    assert!(d.findings(None, None).findings.is_empty());
+    assert_eq!(set_aside(&env), aside, "the damaged file stays");
+}
+
+/// A database whose findings can't be read any more is set aside as well: a start never goes on
+/// as if it held none.
+#[test] // spec: QA-105
+fn a_file_whose_findings_are_damaged_is_set_aside() {
+    let env = TestEnv::new();
+    let path = store_path(&env);
+    let store = open(&env);
+    store.write(vec![finding("abcdef01", "ongoing", None)]);
+    store.close();
+    drop(store);
+    damage_table(&path, "findings");
+    let store = open(&env);
+    assert!(store.is_memory_only());
+    drop(store);
+    assert_eq!(set_aside(&env).len(), 1);
+    let store = open(&env);
+    assert!(!store.is_memory_only());
+}
+
+/// One damaged table: a write on it moves the store to memory with every other table's rows,
+/// and the file is set aside for the next start.
+#[test] // spec: QA-105
+fn one_damaged_table_leaves_the_others_in_the_memory_copy() {
+    let env = TestEnv::new();
+    let path = store_path(&env);
+    let clock = FakeClock::new();
+    {
+        let d = diagnostics(&env, &clock);
+        d.report(
+            &lil_protocol::codes::STORE_IO,
+            Place::new(Component::File, "a.txt"),
+            "it failed",
+            Value::Null,
+        );
+        d.record_error("store.io", None, "kept", ms(clock.utc_now()));
+    }
+    damage_table(&path, "events");
+    let d = diagnostics(&env, &clock);
+    let id = d.findings(None, None).findings[0].id.clone();
+    d.store()
+        .write(vec![event(ms(clock.utc_now()), 1, "{}".into())]);
+    d.store().flush();
+    assert!(d.store().is_memory_only());
+    assert_eq!(d.recent(50).len(), 1, "the errors are still there");
+    let detail = d.finding(&id).unwrap();
+    assert_eq!(detail.occurrences.len(), 1, "{detail:?}");
+    drop(d);
+    assert_eq!(set_aside(&env).len(), 1);
+    assert!(!open(&env).is_memory_only());
+}
+
+/// A copy that was interrupted before a migration is made again: what it left isn't taken for
+/// the copy.
+#[test] // spec: QA-105
+fn an_interrupted_copy_before_a_migration_is_made_again() {
+    let env = TestEnv::new();
+    let path = store_path(&env);
+    write_file(&path, b"");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE legacy (x TEXT); INSERT INTO legacy VALUES ('kept');")
+        .unwrap();
+    let copy = migration_copy(&path, 0);
+    let mut part = copy.clone().into_os_string();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    write_file(&part, b"half a copy");
+    let store = open(&env);
+    assert!(!store.is_memory_only());
+    drop(store);
+    assert_eq!(query(&copy, "SELECT COUNT(*) FROM legacy"), 1);
+    assert!(!part.exists());
+}
+
+/// A wall clock that stands far ahead takes no history with it: the ordinary pruning by age
+/// waits until the store has kept rows under that clock for a day.
+#[test] // spec: QA-105
+fn a_clock_far_ahead_costs_no_history() {
+    let env = TestEnv::new();
+    let path = store_path(&env);
+    let clock = FakeClock::new();
+    let store = Store::open(&path, clock.clone());
+    let now = ms(clock.utc_now());
+    store.write(vec![
+        error(now - 91 * DAY_MS, "old".into()),
+        error(now - 60 * DAY_MS, "kept".into()),
+        error(now - 2 * DAY_MS, "kept".into()),
+    ]);
+    store.flush();
+    let ahead = 100 * 24 * 3600;
+    clock.shift_utc(ahead);
+    clock.advance(PRUNE_EVERY);
+    store.write(vec![error(ms(clock.utc_now()), "ahead".into())]);
+    store.flush();
+    assert_eq!(query(&path, "SELECT COUNT(*) FROM errors"), 4);
+    // Right again: the rows past their age go, and only those.
+    clock.shift_utc(-ahead);
+    clock.advance(PRUNE_EVERY);
+    store.flush();
+    assert_eq!(query(&path, "SELECT COUNT(*) FROM errors"), 3);
+    assert_eq!(
+        query(&path, "SELECT COUNT(*) FROM errors WHERE message = 'old'"),
+        0
+    );
+}
+
+/// Rows written while the wall clock stood far behind are as new as the rows around them:
+/// neither the pruning by age nor the one by size takes them for the oldest.
+#[test] // spec: QA-105
+fn rows_written_under_a_clock_far_behind_go_in_their_turn() {
+    let env = TestEnv::new();
+    let store = open(&env);
+    let path = store_path(&env);
+    // 130 rows of 1 MB, then 5 stamped a year behind, then a last one.
+    for chunk in filler(130, NOW_MS - 10 * DAY_MS, MB).chunks(10) {
+        store.write(chunk.to_vec());
+    }
+    let mut behind: Vec<Row> = (0..5)
+        .map(|_| error(NOW_MS - 365 * DAY_MS, "behind".into()))
+        .collect();
+    behind.push(error(NOW_MS, "last".into()));
+    store.write(behind);
+    store.prune(at(NOW_MS));
+    assert!(store.bytes() < STORE_CAP, "{}", store.bytes());
+    assert_eq!(
+        query(
+            &path,
+            "SELECT COUNT(*) FROM errors WHERE message = 'behind'"
+        ),
+        5
+    );
 }

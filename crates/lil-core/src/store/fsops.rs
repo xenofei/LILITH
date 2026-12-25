@@ -851,6 +851,16 @@ pub fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
     lil_platform::fs::move_new(from, to)
 }
 
+/// [`move_new`] of a file its writer didn't flush (SQLite's `VACUUM INTO`): its data reaches the
+/// disk first, so `to` is only ever a whole file.
+#[allow(clippy::disallowed_methods)]
+pub fn move_new_flushed(from: &Path, to: &Path) -> std::io::Result<()> {
+    let file = OpenOptions::new().write(true).open(long_path(from))?;
+    lil_platform::fs::flush(&file)?;
+    drop(file);
+    move_new(from, to)
+}
+
 /// Deletes a file, clearing `FILE_ATTRIBUTE_READONLY` first (`DeleteFile` fails with
 /// `ERROR_ACCESS_DENIED` on a read-only file).
 #[allow(clippy::disallowed_methods)]
@@ -974,10 +984,10 @@ pub fn copy_new(from: &Path, to: &Path) -> std::io::Result<u64> {
     lil_platform::fs::copy_new(from, to)
 }
 
-/// Sets a damaged or foreign-version `telemetry.db` aside: it and its `-wal`, `-shm` and
-/// `-journal` files are renamed to `<name>.damaged-<utc>` (`lil_platform::sqlite_files::set_aside`),
-/// and nothing is deleted or replaced. For the disposable `telemetry.db` only (CORE-004): a
-/// `state.db` is set aside by `lil doctor` alone, after a yes.
+/// Sets a damaged or foreign-version `telemetry.db`, or a damaged `diagnostics.db`, aside: it
+/// and its `-wal`, `-shm` and `-journal` files are renamed to `<name>.damaged-<utc>`
+/// (`lil_platform::sqlite_files::set_aside`), and nothing is deleted or replaced. For the disposable `telemetry.db` (CORE-004) and for
+/// `diagnostics.db` (QA-105) only: a `state.db` is set aside by `lil doctor` alone, after a yes.
 #[allow(clippy::disallowed_methods)]
 pub fn set_aside_db(db: &Path, utc: &str) -> std::io::Result<Vec<PathBuf>> {
     lil_platform::sqlite_files::set_aside(db, utc)
