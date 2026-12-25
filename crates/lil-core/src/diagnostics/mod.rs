@@ -139,8 +139,8 @@ pub use checks::{
 };
 pub use detectors::{Detector, DetectorBeat, DetectorSources};
 pub use findings::{
-    Detail, Finding, GOOD_RUNS, Listed, MAX_LISTED, MAX_SHOWN_OCCURRENCES, OCCURRENCE_WINDOW,
-    Occurrence, Refused, State, finding_id, finding_key,
+    Detail, Finding, GOOD_RUNS, Listed, MAX_LISTED, MAX_OPEN_ROWS, MAX_SHOWN_OCCURRENCES,
+    OCCURRENCE_WINDOW, Occurrence, Refused, State, finding_id, finding_key,
 };
 use findings::{Effects, Findings, Kept, claimed_entry};
 pub use fixes::{

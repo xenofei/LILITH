@@ -25,10 +25,12 @@ function aboutText(core, data) {
     return project !== "" ? "Project " + shown(core, project) : ""
 }
 
-// Which projects and assets a finding is about, when its occurrences name more than one; else "".
+// Which projects and assets a finding is about, when its occurrences name more than one: the first
+// five, and how many more; else "".
 function aboutLine(core, occurrences) {
-    const names = new Set((occurrences || []).map(o => aboutText(core, o.data)).filter(t => t !== ""))
-    return names.size > 1 ? "It happened in more than one place: " + Array.from(names).sort().join(", ") : ""
+    const names = Array.from(new Set((occurrences || []).map(o => aboutText(core, o.data)).filter(t => t !== ""))).sort()
+    const more = names.length > 5 ? " and " + (names.length - 5) + " more" : ""
+    return names.length > 1 ? "It happened in more than one place: " + names.slice(0, 5).join(", ") + more : ""
 }
 
 // An RFC 3339 time in this PC's time; a time that doesn't read is shown as it came.
