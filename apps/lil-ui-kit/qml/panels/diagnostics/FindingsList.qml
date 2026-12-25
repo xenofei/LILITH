@@ -3,6 +3,8 @@
 // code's page's first sentence, once per group; a caused finding sits under its cause and says its
 // own title on its row, and "Comes with the finding above." instead of "Needs you", as it counts
 // with its cause (its accessible description names the cause: "Comes from: <its cause's title>").
+// The findings at a place LILITH doesn't look at any more are the last group, under a heading and a
+// line of its own, and none of them says it needs you (Words.ordered).
 // Each row says where, its state, how often and when, in words. A row is a tab stop: Enter,
 // Return, Space or a click opens it (`selected`). Until the list's first answer a line says it
 // isn't there yet; `gone` says the finding opened last is no longer kept. No code, raw place or id
@@ -135,13 +137,26 @@ LCard {
                 readonly property alias button: rowButton
                 // A caused finding counts with its cause, so it points to its cause, not "Needs you";
                 // a reader hears the cause's title.
-                readonly property bool needsYou: !!finding.needs_you && !modelData.caused
+                readonly property bool needsYou: !!finding.needs_you && !modelData.caused && !finding.not_checked
                 readonly property string causeText: modelData.caused
                     ? "Comes from: " + Words.findingTitle(root.core, modelData.cause.code).replace(/[.!?]$/, "") : ""
 
                 width: parent ? parent.width : 0
                 spacing: 2
 
+                LineText {
+                    objectName: "notCheckedHeading"
+                    visible: row.modelData.unchecked === true
+                    text: Words.notCheckedHeading
+                    font.bold: true
+                    font.pixelSize: Theme.fontSize + 2
+                    topPadding: row.index === 0 ? 0 : Theme.spacing
+                }
+                LineText {
+                    visible: row.modelData.unchecked === true
+                    tone: "muted"
+                    text: Words.notCheckedLine
+                }
                 LineText {
                     objectName: "groupHeading"
                     visible: row.startsGroup

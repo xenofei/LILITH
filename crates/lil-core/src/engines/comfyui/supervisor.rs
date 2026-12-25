@@ -506,6 +506,10 @@ impl Comfy {
         });
     }
 
+    pub(crate) fn config_unread(&self) -> bool {
+        self.config_error.is_some()
+    }
+
     pub(crate) fn config(&self) -> Option<&ComfyConfig> {
         self.config.as_ref()
     }

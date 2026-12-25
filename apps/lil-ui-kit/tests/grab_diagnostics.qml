@@ -4,7 +4,7 @@
 // everything in order (Diagnostics' checks all passing), the same with problems on each card and
 // findings that need you, scrolled to its end, the panel docked in the shell's Default layout,
 // each with Diagnostics answered, and the Backups panel's empty state; and the quiet panel's states
-// (findings-none, findings-some, finding-open, finding-open-end with its id line, health-card and
+// (findings-none, findings-some, findings-not-checked, finding-not-checked, finding-open, finding-open-end with its id line, health-card and
 // suggested-setup) with the
 // confirmations its buttons ask (suggested-setup-confirmation, orphan-trash-confirmation and
 // restart-core-confirmation); and the bundle's preview (bundle-preview, bundle-save-step) and the
@@ -369,6 +369,26 @@ TestCase {
         loadQuietFindings(core)
         tryVerify(() => host.panel.findingsList.repeater.count === 5, 5000)
         save(host, "findings-some")
+    }
+
+    // The last group, findings LILITH doesn't check any more, and the page of one of them.
+    function test_grab_findings_not_checked() { // spec: QA-113, QA-116
+        const core = fakeComponent.createObject(tc)
+        const host = makeHost(core)
+        load(core)
+        const findings = Shapes.quietFindings().concat(Shapes.notCheckedFindings())
+        loadDiagnostics(core, findings)
+        answer(core, isTool("workspaces.list"), {workspaces: Shapes.workspacesWithAnOldOne(), next_cursor: null})
+        tryVerify(() => host.panel.findingsList.repeater.count === findings.length, 5000)
+        host.panel.scroller.contentY = host.panel.findingsList.y
+        save(host, "findings-not-checked")
+        const f = Shapes.notCheckedFindings()[0]
+        host.panel.findingsList.selected(f.id)
+        answer(core, isTool("diagnostics.finding"), Shapes.findingDetail(f, []))
+        tryVerify(() => host.panel.findingDetail.finding !== null, 5000)
+        wait(300)
+        host.panel.scroller.contentY = host.panel.findingDetail.y
+        save(host, "finding-not-checked")
     }
 
     function test_grab_finding_open() { // spec: QA-111, QA-114

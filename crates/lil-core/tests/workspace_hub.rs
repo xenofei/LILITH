@@ -307,6 +307,26 @@ fn read_only_open_without_a_state_db_uses_memory_and_creates_nothing() {
     );
 }
 
+/// QA-113: the core looks at the default workspace and the open ones, not at one whose open
+/// failed.
+#[test] // spec: QA-113
+fn a_failed_open_isnt_looked_at() {
+    let env = TestEnv::new();
+    let [default, broken] = ["default", "broken"].map(|n| workspace_ref(&env.make_workspace(n)));
+    env.register_workspace(&default.path, true);
+    let db = env.env.workspace_local_dir(&broken.path).unwrap();
+    write_file(&db.join("state.db"), &b"not a database".repeat(100));
+    let states = registry(&env.env);
+    let (hub, _) = hub(&env.env, &states);
+    hub.refresh_default();
+    let rt = runtime();
+    assert!(rt.block_on(hub.open(&broken)).is_err());
+    let looked_at = hub.looked_at().expect("the default is known");
+    assert_eq!(looked_at, [default.id].into());
+    rt.block_on(hub.close_all());
+    states.close();
+}
+
 /// Of two switches at the same time, the one that ends last lets go of the others, but not of the
 /// workspace the other switch made the default.
 #[test] // spec: ARCH-028, ARCH-090

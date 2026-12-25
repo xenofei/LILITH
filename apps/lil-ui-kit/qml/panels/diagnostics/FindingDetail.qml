@@ -24,7 +24,10 @@
 // Messages and values come from outside: shown as untrusted text. No code, raw place or other id
 // is shown, but for the operation of a core's fault that has no words, in small print.
 // While its fix is being checked, a line says what the good runs so far prove (Words.claimText). A
-// finding nothing can test (Words.onlyDismissed) says so, and has no "Mark as fixed".
+// finding nothing can test (Words.onlyDismissed) says so, and has no "Mark as fixed". One at a
+// place LILITH doesn't look at any more says so and why (Words.notCheckedText): the core offers it no
+// fix, so no Undo shows either, its page's "What to do" says how they come back, and Snooze and
+// Mark as fixed, which would do nothing, aren't offered.
 pragma ComponentBehavior: Bound
 import QtQuick
 import Lilith.Core
@@ -41,6 +44,8 @@ LCard {
     property string findingId
     // Each workspace's name by its id, for the place.
     property var workspaceNames: ({})
+    // The ids of the workspaces the app can make the default now.
+    property var workspacesOffered: []
 
     // Whether the page's heading shows in the window in front, scrolled into view and with nothing
     // over it: the panel's (QA-113).
@@ -412,6 +417,9 @@ LCard {
                 root.unknown()
         }
         onTopicEvent: data => {
+            // `health` also comes when a finding became not checked any more, or is checked again.
+            if (data && data.kind === "health")
+                root.detailRead.request()
             if (!data || data.finding !== root.findingId)
                 return
             if (data.kind === "fix_ran")
@@ -456,6 +464,11 @@ LCard {
             visible: root.findingOpen && Words.onlyDismissed(root.finding)
             text: Words.onlyDismissedText(root.finding)
         }
+        LineText {
+            objectName: "notCheckedLine"
+            visible: text !== ""
+            text: Words.notCheckedText(root.finding)
+        }
 
         PageSection {
             id: pageSection
@@ -464,6 +477,7 @@ LCard {
             code: root.finding ? root.finding.code : ""
             // The card's title is its first sentence already.
             skip: root.title
+            note: Words.notCheckedTodo(root.core, root.finding, root.workspacesOffered)
             expanded: true
         }
 
@@ -488,7 +502,7 @@ LCard {
         }
 
         LineText {
-            visible: root.answer !== null
+            visible: root.answer !== null && !(root.finding && root.finding.not_checked)
             text: root.fixes.length === 0 ? "No button fixes this: do what the page says under What to do." : "Fixes"
             font.bold: root.fixes.length > 0
             tone: root.fixes.length === 0 ? "muted" : ""
@@ -547,9 +561,12 @@ LCard {
                     required property var modelData
                     objectName: modelData.name
                     // Marking it fixed again while its fix is being checked claims nothing new, and
-                    // of a finding nothing can test it would never be checked.
-                    visible: modelData.name !== "markFixed" || (!!root.finding && root.finding.state !== "verifying"
-                                                                && !Words.onlyDismissed(root.finding))
+                    // of a finding nothing can test it would never be checked. One not checked any
+                    // more is quiet already, and can only be dismissed.
+                    visible: modelData.name === "dismiss"
+                             || (!(root.finding && root.finding.not_checked)
+                                 && (modelData.name !== "markFixed" || (!!root.finding && root.finding.state !== "verifying"
+                                                                        && !Words.onlyDismissed(root.finding))))
                     text: modelData.text
                     requiresCore: true
                     enabled: !root.running

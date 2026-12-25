@@ -2449,6 +2449,81 @@ TestCase {
             verifyPlainWords([LilShim.accessibleOf(row.button).name], ["store.orphan", "confirm.denied", "check.workspace.orphans"])
     }
 
+    // The findings LILITH doesn't check any more are the last group, under a heading and a line of
+    // its own: listed as any other, without "Needs you" and out of the count, which is the core's own
+    // of the same list (diagnostics_notify.rs, the_core_and_the_panel_count_the_same_list). A
+    // page says why, offers Dismiss alone and no fix; checked again, it is as before.
+    function test_what_isnt_checked_any_more_is_the_last_group() { // spec: QA-113, QA-116
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const path = Qt.resolvedUrl("../../../crates/lil-core/tests/fixtures/findings_counted.json").toString()
+        const counted = JSON.parse(TestFiles.read(path.replace("file:///", "")))
+        loadDiagnostics(core, counted.findings)
+        answer(core, isTool("workspaces.list"), ok({workspaces: Shapes.workspacesWithAnOldOne(), next_cursor: null}))
+        tryVerify(() => panel.findingsList.repeater.count === counted.findings.length, 5000)
+        compare(panel.statusLine.line, counted.needs_you + " things need you")
+        const rows = findingRows(panel)
+        const away = counted.findings.filter(f => f.not_checked)
+        verify(away.length > 1 && away.length < rows.length)
+        const first = rows.length - away.length
+        compare(rows.slice(first).map(r => r.finding.not_checked), away.map(() => true), "last")
+        const heading = r => find(r, i => i.objectName === "notCheckedHeading")
+        compare(rows.map((r, i) => heading(r).visible ? i : -1).filter(i => i >= 0), [first], "one heading")
+        compare(heading(rows[first]).text, "Not checked any more")
+        verify(shows(rows[first], Words.notCheckedLine))
+        verify(shows(rows[0], "Needs you"), "the others are as before")
+        for (const r of rows.slice(first)) {
+            verify(r.startsGroup && shows(r, Words.findingTitle(core, r.finding.code)), "its own title")
+            verify(!shows(r, "Needs you") && LilShim.accessibleOf(r.button).name.endsWith("not checked any more"),
+                   LilShim.accessibleOf(r.button).name)
+        }
+
+        const f = away.find(f => f.code === "store.orphan")
+        const detail = panel.findingDetail
+        panel.findingsList.selected(f.id)
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(f, [])))
+        tryVerify(() => shows(detail, Words.notCheckedText(f)), 5000, texts(detail).join(" | "))
+        verify(Words.notCheckedText(f).indexOf("this workspace isn't open and isn't the default") > 0)
+        verify(Words.notCheckedText(Shapes.notCheckedFindings()[1]).indexOf("doesn't use this drive any more") > 0)
+        // The way back stands right under "What to do", and nothing else speaks of buttons.
+        const page = find(detail, i => i.objectName === "findingPage")
+        const note = find(page, i => i.objectName === "todoNote")
+        const todo = find(page, i => i.objectName === "todo")
+        compare(note.text, "The buttons this page names come back once LILITH checks there again: make this workspace the default first.")
+        verify(note.visible && note.parent === todo.parent)
+        tryVerify(() => note.y > todo.y, 5000)
+        verify(!shows(detail, "No button fixes this: do what the page says under What to do."))
+        const offered = ["fedcba9876543210"]
+        compare(Words.notCheckedTodo(core, Shapes.finding({code: "manifest.needs_repair", place: f.place, not_checked: true}),
+                                     offered), "To have LILITH check this again, make this workspace the default.")
+        compare(Words.notCheckedTodo(core, Shapes.notCheckedFindings()[1], offered), "", "a full drive's page names no button")
+        compare(Words.notCheckedTodo(core, f, []), "", "not listed, or the list isn't read")
+        const actions = [0, 1, 2, 3, 4].map(i => detail.actionRepeater.itemAt(i)).filter(b => b.visible)
+        compare(actions.map(b => b.text), ["Dismiss"])
+        verifyPlainWords(ownTexts(panel), counted.findings.map(f => f.code))
+
+        // With its folder gone the app can't make it the default, so the page doesn't say to.
+        wait(1100)
+        core.emit("diagnostics", "event", Object.assign({kind: "health"}, Shapes.diagnosticsHealth()))
+        const gone = Shapes.workspacesWithAnOldOne().map(w => Object.assign({}, w, {missing: !w.default}))
+        answer(core, isTool("workspaces.list"), ok({workspaces: gone, next_cursor: null}))
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(f, [])))
+        answer(core, isTool("diagnostics.findings"), ok({findings: counted.findings}))
+        tryVerify(() => !note.visible, 5000)
+        verify(shows(detail, Words.notCheckedText(f)))
+
+        wait(1100)
+        const back = Object.assign({}, f, {not_checked: undefined})
+        // The core has no event for the move: its `health` brings both reads.
+        core.emit("diagnostics", "event", Object.assign({kind: "health"}, Shapes.diagnosticsHealth()))
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(back, [])))
+        answer(core, isTool("diagnostics.findings"), ok({findings: counted.findings.map(o => o.id === f.id ? back : o)}))
+        tryCompare(panel.statusLine, "line", (counted.needs_you + 1) + " things need you", 5000)
+        tryVerify(() => !shows(detail, Words.notCheckedText(f)) && button(detail, "Mark as fixed") !== null, 5000)
+        verify(!note.visible)
+    }
+
     // Faults of different operations of the core's own code read apart: by what the core was doing
     // where that has words, else by the operation's id in small print; a reader hears both.
     function test_two_core_faults_read_apart() { // spec: QA-113

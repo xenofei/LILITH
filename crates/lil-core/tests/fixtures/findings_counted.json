@@ -1,0 +1,11 @@
+{
+  "needs_you": 2,
+  "findings": [
+    {"id": "F-1b8f06", "code": "core.record_failed", "place": "process:lil-core", "state": "new", "needs_you": true, "first_at": "2027-01-15T08:00:00.000Z", "last_at": "2027-01-15T08:00:00.000Z", "occurrences": 1, "caused_by": "F-9aeccf", "causes": [], "explanation": "core.record_failed"},
+    {"id": "F-9aeccf", "code": "disk.filling", "place": "volume:0a1b2c3d-0000-4000-8000-00000000000a", "state": "new", "needs_you": true, "first_at": "2027-01-15T08:00:00.000Z", "last_at": "2027-01-15T08:00:00.000Z", "occurrences": 1, "causes": ["F-1b8f06"], "explanation": "disk.filling"},
+    {"id": "F-d2feaf", "code": "store.orphan", "place": "workspace:0123456789abcdef", "state": "ongoing", "needs_you": true, "first_at": "2027-01-15T08:00:00.000Z", "last_at": "2027-01-15T08:00:00.000Z", "occurrences": 1, "causes": [], "explanation": "store.orphan"},
+    {"id": "F-6f54d9", "code": "cap.alert", "place": "cap:monthly", "state": "new", "needs_you": false, "first_at": "2027-01-15T08:00:00.000Z", "last_at": "2027-01-15T08:00:00.000Z", "occurrences": 1, "causes": [], "explanation": "cap.alert"},
+    {"id": "F-5aaeb4", "code": "git.lock_stale", "place": "workspace:fedcba9876543210", "state": "new", "needs_you": true, "not_checked": true, "first_at": "2027-01-15T08:00:00.000Z", "last_at": "2027-01-15T08:00:00.000Z", "occurrences": 1, "causes": [], "explanation": "git.lock_stale"},
+    {"id": "F-772e3d", "code": "store.orphan", "place": "workspace:fedcba9876543210", "state": "new", "needs_you": true, "not_checked": true, "first_at": "2027-01-15T08:00:00.000Z", "last_at": "2027-01-15T08:00:00.000Z", "occurrences": 1, "causes": [], "explanation": "store.orphan"}
+  ]
+}

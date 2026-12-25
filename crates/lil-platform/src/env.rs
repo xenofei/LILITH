@@ -483,16 +483,21 @@ impl Env {
     /// file, writes nothing and warns about nothing: the core's open warns about a malformed
     /// `id`.
     pub fn workspace_id(canonical: &Path) -> String {
+        Self::read_workspace_id(canonical).unwrap_or_else(|| Self::workspace_hash(canonical))
+    }
+
+    /// [`Env::workspace_id`] only when `lilith.yaml` itself says it: its valid `id`, or the hash
+    /// when it was read and has none. `None` when the file is missing, can't be read or is
+    /// malformed: the hash that stands in then may not be the id the workspace has otherwise.
+    pub fn read_workspace_id(canonical: &Path) -> Option<String> {
+        use lil_schema::workspace_yaml::{WorkspaceIdKey, workspace_id_key};
         let file = strip_verbatim(canonical).join(names::WORKSPACE_FILE);
-        std::fs::read_to_string(file)
-            .ok()
-            .and_then(
-                |text| match lil_schema::workspace_yaml::workspace_id_key(&text) {
-                    Ok(lil_schema::workspace_yaml::WorkspaceIdKey::Valid(id)) => Some(id),
-                    _ => None,
-                },
-            )
-            .unwrap_or_else(|| Self::workspace_hash(canonical))
+        let text = std::fs::read_to_string(file).ok()?;
+        match workspace_id_key(&text) {
+            Ok(WorkspaceIdKey::Valid(id)) => Some(id),
+            Ok(WorkspaceIdKey::Absent) => Some(Self::workspace_hash(canonical)),
+            _ => None,
+        }
     }
 
     /// Per-workspace local data folder. Canonicalises `workspace` (so it must exist), then

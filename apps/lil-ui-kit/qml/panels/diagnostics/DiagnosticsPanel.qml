@@ -37,6 +37,7 @@ import QtQuick
 import Lilith.Core
 import Lilith.Shim
 import Lilith.UiKit
+import "../../core/CoreGate.js" as CoreGate
 import "DiagnosticsText.js" as Words
 
 Rectangle {
@@ -352,8 +353,11 @@ Rectangle {
         // The status line stands on it: a read that failed is made again by itself.
         retryWhenWindowEnds: true
         onTopicEvent: data => {
-            if (data && (data.kind === "finding_changed" || data.kind === "failure" || data.kind === "fix_ran"))
+            // `health` also comes when a finding became not checked any more, or is checked again.
+            if (data && ["finding_changed", "failure", "fix_ran", "health"].indexOf(data.kind) >= 0)
                 root.findingsRead.request()
+            if (data && data.kind === "health")
+                root.workspacesRead.request()
         }
     }
 
@@ -394,6 +398,9 @@ Rectangle {
         }
         return names
     }
+    // The ids of those the switcher offers to make the default; none while the list isn't read.
+    readonly property var workspacesOffered: workspacesRead.error || !workspacesRead.result ? []
+        : (workspacesRead.result.workspaces || []).filter(w => w && CoreGate.canBeDefault(w)).map(w => w.id)
 
     readonly property ToolRead checksRead: ToolRead {
         core: root.core
@@ -649,6 +656,7 @@ Rectangle {
                          && OpenPrompts.count === 0 && !bundlePreview.opened && headingInView
                 findingId: root.selectedFinding
                 workspaceNames: root.workspaceNames
+                workspacesOffered: root.workspacesOffered
                 onShowJob: jobId => root.showJob(jobId)
                 bundleEnabled: !root.exporting && !bundlePreview.opened
                 onBundleAsked: findingId => root.exportBundle(findingId)

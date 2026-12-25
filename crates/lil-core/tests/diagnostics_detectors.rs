@@ -25,7 +25,8 @@ use lil_core::diagnostics::detectors::{
     WorkspaceGit, registry,
 };
 use lil_core::diagnostics::{
-    DetectorSources, Diagnostics, DiagnosticsSources, Finding, STORE_FILE, State, Store,
+    Component, DetectorSources, Diagnostics, DiagnosticsSources, Finding, Place, STORE_FILE, State,
+    Store,
 };
 use lil_core::events::EventBus;
 use lil_core::jobs::{Lane, PauseReason};
@@ -423,6 +424,107 @@ fn a_volume_that_cant_be_read_keeps_its_fault() {
     assert_eq!(healthy.state, State::VerifiedFixed, "{healthy:?}");
 }
 
+/// QA-113, QA-116: the problems of a workspace that is neither open nor the default aren't
+/// checked any more: out of the count, with no fix, their state kept. Once it is the default again
+/// they are back with that state, or verified fixed when the open's own look passes. A default
+/// whose `lilith.yaml` can't be read leaves every workspace's in the normal list.
+#[test] // spec: QA-113, QA-116
+fn a_workspace_left_behind_isnt_checked_any_more() {
+    let env = TestEnv::new();
+    let (first, second) = (env.make_workspace("first"), env.make_workspace("second"));
+    env.register_workspace(&first, true);
+    env.register_workspace(&second, false);
+    let core = core_on(&env, FakeClock::new(), |_| {});
+    let d = diagnostics_of(&core);
+    let mut pipe = session(&env);
+    let mut n = 0;
+    let mut make_default = |ws: &Path| {
+        n += 1;
+        let key = format!("default-{n}");
+        pipe.tool_ok(
+            "workspace.set_default",
+            json!({"path": path_str(ws)}),
+            Some(&key),
+        );
+    };
+    let open = |ws: &Path| {
+        let mut pipe = RawPipe::connect(&env);
+        let hello = pipe.hello(json!({"workspace": env.workspace_id(ws)}));
+        assert_eq!(hello["result"]["status"], "ok", "{hello}");
+        pipe.tool_ok("trash.list", json!({"scope": "workspace"}), None);
+        pipe
+    };
+    drop(open(&first));
+    let place = Place::new(Component::Workspace, &env.workspace_id(&first));
+    for code in [&codes::WATCH_RESCAN_FAILED, &codes::STORE_ORPHAN] {
+        d.report(code, place.clone(), "it happened", Value::Null);
+    }
+    let of = |code: &str| the_finding(&d, code, &place.to_string()).0;
+    let id = of(codes::WATCH_RESCAN_FAILED.code).id;
+    d.seen(std::slice::from_ref(&id)).unwrap();
+    let is = |code: &str, state: State, not_checked: bool, needs_you: u64, what: &str| {
+        let f = of(code);
+        assert_eq!(
+            (f.state, f.not_checked),
+            (state, not_checked),
+            "{what}: {f:?}"
+        );
+        assert_eq!(d.needs_you(), needs_you, "{what}");
+    };
+    let rescan = codes::WATCH_RESCAN_FAILED.code;
+    is(rescan, State::Ongoing, false, 2, "the default");
+
+    make_default(&second);
+    is(rescan, State::Ongoing, true, 0, "left behind");
+    is(codes::STORE_ORPHAN.code, State::New, true, 0, "left behind");
+    let mut other = session(&env);
+    let page = other.tool_ok("diagnostics.finding", json!({"id": id}), None);
+    assert_eq!(page["finding"]["not_checked"], true, "{page}");
+    assert_eq!(page["fixes"], json!([]), "{page}");
+    let refused = other.tool(
+        "diagnostics.fix",
+        json!({"finding": id, "fix": "restart_core"}),
+        Some("k-fix"),
+    );
+    assert_eq!(refused["error"]["code"], "params.invalid", "{refused}");
+
+    make_default(&first);
+    is(rescan, State::Ongoing, false, 2, "the default again");
+    drop(open(&first));
+    let orphans = codes::STORE_ORPHAN.code;
+    is(orphans, State::VerifiedFixed, false, 1, "its open passed");
+
+    make_default(&second);
+    is(rescan, State::Ongoing, true, 0, "left behind again");
+    write_file(&second.join("lilith.yaml"), b"name: [not closed\n");
+    core.core().hub().refresh_default();
+    is(
+        rescan,
+        State::Ongoing,
+        false,
+        1,
+        "the default's id isn't known",
+    );
+}
+
+/// QA-113, QA-116: with a mistake in `[engines.comfyui]` the model folder isn't known, so a full
+/// drive that holds no other folder stays in the normal list; with no such table there is none.
+#[test] // spec: QA-113, QA-116
+fn an_unread_model_folder_keeps_a_full_drive_checked() {
+    let place = Place::new(Component::Volume, "0a1b2c3d-0000-4000-8000-00000000000a");
+    for (settings, not_checked) in [("", true), ("[engines.comfyui]\nport = 'x'\n", false)] {
+        let env = TestEnv::new();
+        env.register_workspace(&env.make_workspace("w"), true);
+        env.suite_toml_set(settings);
+        let core = core_on(&env, FakeClock::new(), |_| {});
+        let d = diagnostics_of(&core);
+        d.report(&codes::DISK_FILLING, place.clone(), "it fills", Value::Null);
+        assert!(block(d.run_detector("disk_filling")));
+        let full = the_finding(&d, codes::DISK_FILLING.code, &place.to_string()).0;
+        assert_eq!(full.not_checked, not_checked, "{settings:?}: {full:?}");
+    }
+}
+
 /// Every network share is at `volume:network`, one place for them all, each share keyed by its
 /// own root: a healthy share leaves the low one's finding open there.
 #[test] // spec: QA-109
@@ -741,8 +843,7 @@ fn telemetry_memory_only_is_a_finding() {
             &clock,
             DiagnosticsSources {
                 telemetry: Some(telemetry),
-                engines: None,
-                probe: None,
+                ..DiagnosticsSources::default()
             },
             DetectorSources::default(),
         )

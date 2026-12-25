@@ -87,8 +87,10 @@ const FINDINGS_DESCRIPTION: &str = "Lists Diagnostics' findings, one per problem
     came_back, snoozed, verifying, verified_fixed or dismissed), whether it needs you, its first \
     and last occurrence (RFC 3339 UTC) and how many times it happened. Every open finding is \
     listed, and a closed one until 90 days after it last happened; `state` and `needs_you` \
-    narrow the list. At most 1,000 are listed (those that need you, then the open, then the \
-    newest); `left_out` says how many more there were.";
+    narrow the list. An open one with `not_checked` true is at a drive or a workspace LILITH \
+    doesn't look at any more: it is listed last, needs nothing of you now, offers no fix and \
+    stays until it is dismissed or LILITH looks there again. At most 1,000 are listed (those that \
+    need you, then the open, then the newest); `left_out` says how many more there were.";
 
 const FINDING_DESCRIPTION: &str = "Returns one finding by its id (F- and 6 hex digits) with its \
     newest 100 occurrence rows, oldest first: each with its time, message (redacted as a \
@@ -280,7 +282,8 @@ struct FindingAnswer {
     known_issue: Option<&'static KnownIssue>,
     /// What changed since the last run that worked.
     what_changed: WhatChanged,
-    /// The fixes it offers ([`Diagnostics::fix_offers`]), the first the default; empty for none.
+    /// The fixes it offers ([`Diagnostics::fix_offers`]), the first the default; empty for none,
+    /// as while it isn't checked any more.
     fixes: Vec<FixOffer>,
 }
 
@@ -812,7 +815,12 @@ fn register_findings_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
                 let detail = tokio::task::spawn_blocking(move || {
                     d.finding(&id).map(|detail| {
                         let known = known::for_finding(&d, &detail.finding);
-                        let fixes = d.fix_offers(&detail.finding.code, &detail.finding.place);
+                        let f = &detail.finding;
+                        let fixes = if f.not_checked {
+                            Vec::new()
+                        } else {
+                            d.fix_offers(&f.code, &f.place)
+                        };
                         FindingAnswer::of(detail, known, fixes)
                     })
                 })
@@ -975,6 +983,7 @@ mod tests {
                 place: "engine:comfyui".into(),
                 state: State::New,
                 needs_you: true,
+                not_checked: false,
                 first_at: "2026-12-19T00:00:00.000Z".into(),
                 last_at: "2026-12-19T00:00:00.000Z".into(),
                 occurrences: 1,

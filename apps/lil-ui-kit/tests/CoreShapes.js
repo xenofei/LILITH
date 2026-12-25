@@ -926,6 +926,21 @@ function quietWorkspaces() {
     return [{id: "0123456789abcdef", path: "D:/art/sketchbook", name: "Sketchbook", default: true, served: true, missing: false}]
 }
 
+// Findings at places the core doesn't look at any more (findings.rs, "Not checked any more"): a
+// workspace that is neither open nor the default, and a drive that holds none of the folders.
+function notCheckedFindings() {
+    return [
+        finding({id: "F-0a1b40", place: "workspace:fedcba9876543210", state: "ongoing", not_checked: true}),
+        finding({id: "F-0a1b41", code: "disk.filling", place: "volume:0a1b2c3d-0000-4000-8000-00000000000a", not_checked: true})
+    ]
+}
+
+// `workspaces.list`'s rows with the workspace of those findings.
+function workspacesWithAnOldOne() {
+    return quietWorkspaces().concat([{id: "fedcba9876543210", path: "D:/art/harbor", name: "Harbor", default: false,
+                                      served: false, missing: false}])
+}
+
 // `diagnostics.finding`'s answer for the quiet findings' orphan (`f`): its two fixes, one occurrence
 // and what changed since the last run that worked.
 function quietDetail(f) {
