@@ -71,9 +71,12 @@
 //!   the log lines ([`super::kept_logs`]): kept as long as it is, in what the occurrences leave
 //!   of [`PINNED_CAP`], the events first, the newest of each first. The freed pages
 //!   are given back to the file system (`auto_vacuum = INCREMENTAL`).
-//! - **A wrong wall clock** costs no history. Pruning by age waits until the store holds a row
+//! - **A wrong wall clock** costs no history when it is more than [`CLOCK_KNOWN`] off and is
+//!   set right within a day. Pruning by age waits until the store holds a row
 //!   between [`CLOCK_SETTLED`] and [`CLOCK_KNOWN`] old, so for a day after the clock jumped far
-//!   (or nothing was kept for that long). A row goes by age only when every row written before
+//!   (or nothing was kept for that long). A clock less far ahead can't be told from a PC that
+//!   was off that long, so it prunes by that much too early, and one that stays wrong is
+//!   trusted once the store has kept rows under it for a day. A row goes by age only when every row written before
 //!   it is that old too, and by size in the order the rows were written, so a row stamped while
 //!   the clock stood behind is never the oldest.
 //! - **A store that can't open or write** (Appendix M): [`Store::open`] never fails. A file
@@ -1428,19 +1431,15 @@ fn copy_into(conn: &Connection, file: &Path) -> rusqlite::Result<()> {
             tracing::info!(table, error = %e, "a table of {STORE_FILE} can't be read");
         }
     }
-    // The ids the file gave, so the copy never gives one again (an emptied table's too).
-    let given: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM disk.sqlite_master WHERE name = 'sqlite_sequence')",
-        [],
-        |r| r.get(0),
-    )?;
-    if given {
-        conn.execute("DELETE FROM main.sqlite_sequence", [])?;
-        conn.execute(
-            "INSERT INTO main.sqlite_sequence SELECT * FROM disk.sqlite_sequence",
-            [],
-        )?;
+    // The ids the file gave, so the copy never gives one again (an emptied table's too). When
+    // they can't be read, SQLite goes on from the highest id of the rows copied.
+    if let Err(e) = conn.execute_batch(
+        "DELETE FROM main.sqlite_sequence; \
+         INSERT INTO main.sqlite_sequence SELECT * FROM disk.sqlite_sequence;",
+    ) {
+        tracing::info!(error = %e, "the last ids of {STORE_FILE} can't be read");
     }
+    // Whatever failed: a file that is still attached can't be set aside.
     conn.execute("DETACH DATABASE disk", []).map(|_| ())
 }
 
@@ -1570,8 +1569,8 @@ fn open_file(path: &Path) -> Result<Connection, Unusable> {
     Ok(conn)
 }
 
-/// The tables Diagnostics loads whole at a start.
-const LOADED: [&str; 4] = ["findings", "finding_keys", "fix_runs", "heartbeats"];
+/// The tables a start reads whole: Diagnostics' own state, and `meta` with the install's key.
+const LOADED: [&str; 5] = ["findings", "finding_keys", "fix_runs", "heartbeats", "meta"];
 
 /// Reads every value of `table`.
 fn read_whole(conn: &Connection, table: &str) -> rusqlite::Result<()> {
