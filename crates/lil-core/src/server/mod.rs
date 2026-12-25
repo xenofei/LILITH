@@ -793,6 +793,7 @@ async fn start_serving_unboxed(
     }
     // The diagnostics (P4a-R24): recent errors from the dispatcher, the bundle, and the
     // versions of the apps that say hello.
+    let looked_at = Arc::downgrade(&hub);
     let diagnostics = Diagnostics::new(
         cfg.env.clone(),
         cfg.clock.clone(),
@@ -801,6 +802,7 @@ async fn start_serving_unboxed(
             telemetry: Some(telemetry.clone()),
             engines: Some(engine_slot.clone()),
             probe: Some(cfg.probe.clone()),
+            workspaces: Some(Arc::new(move || looked_at.upgrade()?.looked_at())),
         },
         diagnostics_store,
     );
@@ -1186,7 +1188,7 @@ async fn start_serving_unboxed(
                 folders: Arc::new(move || {
                     let mut folders = Vec::new();
                     if let Some(ws) = hub.default_ref() {
-                        folders.push(("the workspace", ws.path));
+                        folders.push((crate::diagnostics::detectors::WORKSPACE_FOLDER, ws.path));
                     }
                     folders.push(("the local data", local.clone()));
                     if let Some(models) = &models {
@@ -1194,6 +1196,7 @@ async fn start_serving_unboxed(
                     }
                     folders
                 }),
+                models_unread: engines.comfy_unread(),
                 volume,
                 held_jobs: Arc::new(move || {
                     held.upgrade().map(|j| j.held_jobs()).unwrap_or_default()

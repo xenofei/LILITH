@@ -67,7 +67,14 @@
 //!   among those that need you ([`Findings::needs_you`]), so one problem counts once. When the
 //!   cause closes, the findings it held back may notify ([`Findings::release`]). A volume about
 //!   to fill causes nothing unless it holds the workspace or the local data
-//!   ([`Findings::written_volumes`]).
+//!   ([`Findings::volumes`]).
+//! - **Not checked any more** (QA-113, QA-116): an open finding at a place the suite doesn't look
+//!   at now (`not_checked`): `disk.filling` at a volume that holds none of the folders
+//!   `disk_filling` reads ([`Findings::volumes`]), or one of [`AT_A_WORKSPACE`] at a workspace that
+//!   is neither open nor the default ([`Findings::workspaces`]). It is worked out at each read,
+//!   never stored, and only from what is known: a place that can't be told is looked at. It keeps
+//!   its state, but causes nothing, doesn't count among those that need you and doesn't notify,
+//!   until the suite looks there again.
 //!
 //! [`Findings`] holds every finding in memory, loaded from the store at start; each change is
 //! written whole to the store, so the store's rows follow the memory's.
@@ -76,7 +83,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
-use lil_protocol::{codes, codes_meta};
+use lil_protocol::{CodeSpec, codes, codes_meta};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -105,6 +112,20 @@ pub const GOOD_RUNS: u64 = 5;
 /// The most operation keys a finding keeps in an episode (Appendix M "Values"): a claim on
 /// one met by more verifies on these.
 pub const MAX_KEYS: usize = 256;
+
+/// The codes at a workspace that only an open workspace, or a check of the default one, looks at
+/// again (module docs, "Not checked any more"). The others at a workspace's place are one-off
+/// events, or a fault of the core's own code wherever it runs.
+const AT_A_WORKSPACE: [&CodeSpec; 8] = [
+    &codes::GIT_LOCK_STALE,
+    &codes::INBOX_WATCH_FAILED,
+    &codes::INDEX_UNAVAILABLE,
+    &codes::MANIFEST_NEEDS_REPAIR,
+    &codes::STORE_ORPHAN,
+    &codes::WATCH_LOST,
+    &codes::WATCH_RESCAN_FAILED,
+    &codes::WORKSPACE_READ_ONLY,
+];
 
 /// The whole SHA-256, in lower-case hex, of `code`, a line feed and `place`: the store's key.
 pub fn finding_key(code: &str, place: &Place) -> String {
@@ -183,6 +204,10 @@ pub struct Finding {
     pub state: State,
     /// Its code's `needs_you`.
     pub needs_you: bool,
+    /// Open, at a drive or a workspace LILITH doesn't look at any more (module docs); left out
+    /// when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_checked: bool,
     pub first_at: String,
     pub last_at: String,
     /// How many times it happened, repeats included.
@@ -295,8 +320,8 @@ pub(crate) struct Effects {
     /// in order: each may notify (Diagnostics' notifications); and of those that closed: its
     /// notification goes.
     pub toasts: Vec<String>,
-    /// The codes whose findings a finding that closed caused: each of their open findings may
-    /// notify now ([`Findings::release`]).
+    /// The codes whose findings a finding that closed caused, or that `looks_changed` names: each
+    /// of their open findings may notify now ([`Findings::release`]).
     pub released: Vec<&'static str>,
     /// Each finding written, as its code, a line feed and its place, with the operation keys
     /// its claim counts good runs for: `None` unless it is open and carries a claim.
@@ -501,6 +526,7 @@ impl Entry {
             place: self.place.clone(),
             state: self.state,
             needs_you: self.needs_you(),
+            not_checked: false,
             first_at: format_ts(self.first_at_ms),
             last_at: format_ts(self.last_at_ms),
             occurrences: self.occurrences,
@@ -646,6 +672,14 @@ fn changed(id: &str, state: State, was: Option<State>) -> Value {
     })
 }
 
+/// Where the suite looks for `code` changed: what its findings held back may notify, and so may
+/// its own that never did.
+fn looks_changed(code: &CodeSpec, fx: &mut Effects) {
+    fx.released.push(code.code);
+    fx.released
+        .extend(codes_meta::meta(code.code).map_or(&[][..], |m| m.causes));
+}
+
 /// Every finding, in memory (module docs).
 #[derive(Debug, Default)]
 pub(crate) struct Findings {
@@ -653,9 +687,18 @@ pub(crate) struct Findings {
     /// The finding ids this build's commits name (`Fixes:`), which a build's claim needs for a
     /// good run to count.
     pub fixed_here: HashSet<String>,
-    /// The places of the volumes the suite writes its records to ([`Findings::written_volumes`]);
-    /// `None` until `disk_filling` has run.
+    /// The places of the volumes the suite writes its records to ([`Findings::volumes`]); `None`
+    /// until `disk_filling` has read them.
     written: Option<BTreeSet<String>>,
+    /// The places of the volumes `disk_filling` looks at ([`Findings::volumes`]); `None` while
+    /// they can't be told.
+    volumes: Option<BTreeSet<String>>,
+    /// The ids of the workspaces the core looks at ([`Findings::workspaces`]); `None` while they
+    /// can't be told.
+    workspaces: Option<BTreeSet<String>>,
+    /// An open finding became not checked any more, or is checked again, since this was last
+    /// taken ([`Findings::take_moved`]).
+    moved: bool,
 }
 
 impl Findings {
@@ -675,6 +718,9 @@ impl Findings {
                 .collect(),
             fixed_here: HashSet::new(),
             written: None,
+            volumes: None,
+            workspaces: None,
+            moved: false,
         }
     }
 
@@ -1162,7 +1208,14 @@ impl Findings {
         });
         let left_out = kept.len().saturating_sub(MAX_LISTED);
         kept.truncate(MAX_LISTED);
-        kept.sort_by_key(|e| (Reverse(e.needs_you()), e.code.as_str(), e.place.as_str()));
+        kept.sort_by_key(|e| {
+            (
+                self.not_checked(e),
+                Reverse(e.needs_you()),
+                e.code.as_str(),
+                e.place.as_str(),
+            )
+        });
         let views = kept.into_iter().map(Entry::view).collect();
         Listed {
             findings: self.linked(views),
@@ -1281,19 +1334,74 @@ impl Findings {
         Ok(self.linked(views))
     }
 
-    /// `places` are those of the volumes that hold the workspace or the suite's local data, as
-    /// `disk_filling` knows them now. Another one about to fill, such as one that holds only the
-    /// model folder, keeps no record of the suite from being written, so it causes nothing: what
-    /// it held back may notify now.
-    pub fn written_volumes(&mut self, places: BTreeSet<String>, fx: &mut Effects) {
-        if self.written.as_ref() != Some(&places) {
-            self.written = Some(places);
-            let full = codes_meta::meta(codes::DISK_FILLING.code);
-            fx.released.extend(full.map_or(&[][..], |m| m.causes));
+    /// What `disk_filling` knows now of the volumes: `looked_at`, the places of those that hold a
+    /// folder it reads, and `written`, of those that hold the workspace or the suite's local data
+    /// (each `None` while it can't be told). A finding at a volume it doesn't look at is not
+    /// checked any more (module docs). Another one than the `written` about to fill, such as one
+    /// that holds only the model folder, keeps no record of the suite from being written, so it
+    /// causes nothing: what it held back may notify now.
+    pub fn volumes(
+        &mut self,
+        looked_at: Option<BTreeSet<String>>,
+        written: Option<BTreeSet<String>>,
+        fx: &mut Effects,
+    ) {
+        let written = written.or_else(|| self.written.clone());
+        if self.volumes != looked_at || self.written != written {
+            let before = self.away();
+            (self.volumes, self.written) = (looked_at, written);
+            self.moved |= self.away() != before;
+            looks_changed(&codes::DISK_FILLING, fx);
         }
     }
 
-    /// Whether `e` is a full volume the suite writes no records to ([`Findings::written_volumes`]).
+    /// The core looks at the workspaces `ids` now, the open ones and the default (`None`: it
+    /// can't be told): a finding of [`AT_A_WORKSPACE`] at another is not checked any more (module
+    /// docs).
+    pub fn workspaces(&mut self, ids: Option<BTreeSet<String>>, fx: &mut Effects) {
+        if self.workspaces != ids {
+            let before = self.away();
+            self.workspaces = ids;
+            self.moved |= self.away() != before;
+            for code in AT_A_WORKSPACE {
+                looks_changed(code, fx);
+            }
+        }
+    }
+
+    /// The keys of the findings not checked any more.
+    fn away(&self) -> BTreeSet<String> {
+        let away = self.by_key.values().filter(|e| self.not_checked(e));
+        away.map(|e| e.key.clone()).collect()
+    }
+
+    /// Whether what the suite looks at changed so that an open finding moved in or out of those
+    /// not checked any more, since this was last asked.
+    pub fn take_moved(&mut self) -> bool {
+        std::mem::take(&mut self.moved)
+    }
+
+    /// Whether `e` is open at a place the suite doesn't look at (module docs, "Not checked any
+    /// more").
+    fn not_checked(&self, e: &Entry) -> bool {
+        if !e.state.is_open() {
+            return false;
+        }
+        let away = |looked_at: &Option<BTreeSet<String>>, place: &str| {
+            looked_at.as_ref().is_some_and(|l| !l.contains(place))
+        };
+        match e.place.split_once(':') {
+            Some(("volume", _)) if e.code == codes::DISK_FILLING.code => {
+                away(&self.volumes, &e.place)
+            }
+            Some(("workspace", id)) if AT_A_WORKSPACE.iter().any(|c| c.code == e.code) => {
+                away(&self.workspaces, id)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `e` is a full volume the suite writes no records to ([`Findings::volumes`]).
     fn unwritten(&self, e: &Entry) -> bool {
         e.code == codes::DISK_FILLING.code
             && self.written.as_ref().is_some_and(|w| !w.contains(&e.place))
@@ -1304,11 +1412,9 @@ impl Findings {
     /// others back.
     fn causes(&self) -> HashMap<&'static str, Vec<&Entry>> {
         let mut by: HashMap<&'static str, Vec<&Entry>> = HashMap::new();
-        for e in self
-            .by_key
-            .values()
-            .filter(|e| e.state.is_open() && e.needs_you() && !self.unwritten(e))
-        {
+        for e in self.by_key.values().filter(|e| {
+            e.state.is_open() && e.needs_you() && !self.unwritten(e) && !self.not_checked(e)
+        }) {
             for caused in codes_meta::meta(&e.code).map_or(&[][..], |m| m.causes) {
                 by.entry(*caused).or_default().push(e);
             }
@@ -1341,13 +1447,19 @@ impl Findings {
             .copied()
     }
 
-    /// `view` with its `caused_by` and `causes` (module docs, "Inhibition").
+    /// `view` with its `not_checked`, `caused_by` and `causes` (module docs).
     fn link(&self, view: Finding) -> Finding {
         self.linked(vec![view]).remove(0)
     }
 
-    /// `views` with their `caused_by` and `causes` (module docs, "Inhibition").
+    /// `views` with their `not_checked`, `caused_by` and `causes` (module docs).
     fn linked(&self, mut views: Vec<Finding>) -> Vec<Finding> {
+        for view in &mut views {
+            view.not_checked = self
+                .by_key
+                .get(&key_of(&view.code, &view.place))
+                .is_some_and(|e| self.not_checked(e));
+        }
         let causes = self.causes();
         if causes.is_empty() {
             return views;
@@ -1380,12 +1492,13 @@ impl Findings {
     /// or `came_back`, its code needs you, and no open finding caused it (module docs,
     /// "Inhibition"), and its notification for this change isn't settled yet
     /// ([`Findings::settle`]). `None` otherwise: seen, claimed, verified or dismissed since, held
-    /// back by its cause, or notified already.
+    /// back by its cause, not checked any more, or notified already.
     pub fn toast_due(&self, key: &str) -> Option<(Finding, bool)> {
         let entry = self.by_key.get(key)?;
         if entry.toasted
             || !matches!(entry.state, State::New | State::CameBack)
             || !entry.needs_you()
+            || self.not_checked(entry)
         {
             return None;
         }
@@ -1423,9 +1536,9 @@ impl Findings {
         }
     }
 
-    /// A finding that caused others closed (`fx.released`): the open findings of the codes it
-    /// caused may notify now, since it held them back; [`Findings::toast_due`] decides, as
-    /// another open cause may still hold one back.
+    /// A finding that caused others closed, or what the suite looks at changed (`fx.released`): the
+    /// open findings of these codes may notify now, since they were held back;
+    /// [`Findings::toast_due`] decides, as another open cause may still hold one back.
     pub(crate) fn release(&self, fx: &mut Effects) {
         let codes = std::mem::take(&mut fx.released);
         if codes.is_empty() {
@@ -1444,14 +1557,15 @@ impl Findings {
 
     /// How many things need you (QA-116's count): the open findings whose code needs you but
     /// those `verifying` (you have acted: a claimed fix or recovery's put-back), less those an
-    /// open finding caused, which count with their cause (module docs, "Inhibition").
+    /// open finding caused, which count with their cause, and those not checked any more (module
+    /// docs).
     pub fn needs_you(&self) -> u64 {
         let causes = self.causes();
         let n = self
             .by_key
             .values()
             .filter(|e| e.state.is_open() && e.state != State::Verifying && e.needs_you())
-            .filter(|e| Findings::cause_of(&causes, e).is_none())
+            .filter(|e| !self.not_checked(e) && Findings::cause_of(&causes, e).is_none())
             .count();
         u64::try_from(n).unwrap_or(u64::MAX)
     }
@@ -1577,6 +1691,24 @@ mod tests {
             &mut fx,
         );
         assert_eq!(findings.of(code, &place).unwrap().state, State::CameBack);
+    }
+
+    /// QA-111, QA-113: the page of a code that can be not checked any more names a button, in
+    /// quotes, exactly when the code has a fix: the panel tells by the quotes whether to say that
+    /// its buttons come back (`notCheckedTodo` in DiagnosticsText.js).
+    #[test] // spec: QA-111, QA-113
+    fn a_page_quotes_a_button_when_its_code_has_a_fix() {
+        for code in AT_A_WORKSPACE.iter().chain([&&codes::DISK_FILLING]) {
+            let page = lil_protocol::explanations::page(code.code).expect("its page");
+            let fixes = codes_meta::meta(code.code).expect("its row").fixes;
+            assert_eq!(
+                page.todo.contains('"'),
+                !fixes.is_empty(),
+                "{}: {}",
+                code.code,
+                page.todo
+            );
+        }
     }
 
     #[test] // spec: QA-113

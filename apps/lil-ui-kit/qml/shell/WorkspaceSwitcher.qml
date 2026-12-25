@@ -110,11 +110,6 @@ Item {
     // it moves the `mcp` and `cli` fallbacks and the inbox too (ARCH-030).
     readonly property string defaultAlsoText: "also changes where agents and the inbox work"
 
-    // The folder is there, so it can be the default.
-    function canBeDefault(w) {
-        return !w.default && !w.missing && !w.problem && !w.row_cut
-    }
-
     function refusedText(what, error) {
         return what + ": " + shown(error && error.message ? error.message : "the core didn't answer.", 300)
     }
@@ -320,7 +315,7 @@ Item {
                 anchors.right: parent.right
                 anchors.rightMargin: Theme.spacing
                 anchors.verticalCenter: parent.verticalCenter
-                visible: root.canBeDefault(row.modelData)
+                visible: CoreGate.canBeDefault(row.modelData)
                 spacing: 2
 
                 LButton {

@@ -197,7 +197,8 @@ function stateText(core, finding) {
     case "ongoing": return "Ongoing"
     case "came_back": return "Came back"
     case "snoozed": return finding.snoozed_until ? "Snoozed until " + when(core, finding.snoozed_until) : "Snoozed"
-    case "verifying": return onlyDismissed(finding) ? "Marked as fixed" : "Fix claimed, being checked"
+    case "verifying": return onlyDismissed(finding) ? "Marked as fixed"
+                           : finding.not_checked ? "Fix claimed" : "Fix claimed, being checked"
     case "verified_fixed": return "Fixed"
     case "dismissed": return "Dismissed"
     default: return notKnown
@@ -226,6 +227,31 @@ function onlyDismissedText(finding) {
          : "Qt's warning names no file, so LILITH can't test whether it is fixed. It stays here until you dismiss it."
 }
 
+// The last group's heading and its line: the open findings at a drive or a workspace LILITH doesn't
+// look at any more (`not_checked`; Appendix M "Not checked any more").
+const notCheckedHeading = "Not checked any more"
+const notCheckedLine = "LILITH no longer looks at these places, so it can't tell whether these problems are still there."
+// Such a finding's page's line, by its place, or "".
+function notCheckedText(finding) {
+    if (!finding || !finding.not_checked)
+        return ""
+    return String(finding.place).startsWith("volume:")
+         ? "LILITH no longer checks this, because it doesn't use this drive any more. It stays here until you dismiss it or LILITH uses the drive again."
+         : "LILITH no longer checks this, because this workspace isn't open and isn't the default. It stays here until you dismiss it or LILITH looks there again."
+}
+
+// The way back for one at a workspace, under its page's "What to do", or "": only the default one's
+// buttons work, and only one of `offered` (ids) can be made the default. A page names its buttons in
+// quotes, as findings.rs checks. A drive's page names none, so nothing is said there.
+function notCheckedTodo(core, finding, offered) {
+    if (!finding || !finding.not_checked || !offered.some(id => finding.place === "workspace:" + id))
+        return ""
+    const shipped = page(core, finding.code)
+    return shipped && String(shipped.todo).indexOf('"') >= 0
+         ? "The buttons this page names come back once LILITH checks there again: make this workspace the default first."
+         : "To have LILITH check this again, make this workspace the default."
+}
+
 // What the good runs since a finding's claim say, or "": for a finding whose good runs are your
 // sessions of an app, how many of them and when the next one counts; for a core's fault, whose good
 // runs are its operation's on anything, whether what failed was among them.
@@ -248,7 +274,9 @@ function claimText(finding) {
 function findingName(core, f, names) {
     const parts = [findingTitle(core, f.code), "at " + placeText(core, f.place, names), operationLine(core, f.place),
                    stateText(core, f), timesText(core, f)].filter(p => p !== "")
-    if (f.needs_you)
+    if (f.not_checked)
+        parts.push("not checked any more")
+    else if (f.needs_you)
         parts.push("needs you")
     return parts.join(", ")
 }
@@ -261,13 +289,15 @@ function grouped(n) {
 // The open findings, ordered as the list shows them (QA-113): grouped by code and place, those
 // that need you first, each caused one right after its cause (inhibition). `heading`: the row
 // starts its code's group, a root whose code isn't the root's before it; a caused row never does,
-// as it sits under its cause (`cause`) and says its own title.
+// as it sits under its cause (`cause`) and says its own title. Those not checked any more come last,
+// grouped the same way; `unchecked` marks the first of them.
 function ordered(findings) {
     const open = (findings || []).filter(f => openStates.indexOf(f.state) >= 0)
     const ids = open.map(f => f.id)
     const byKey = (a, b) => (b.needs_you - a.needs_you) || (a.code < b.code ? -1 : a.code > b.code ? 1 : 0)
                            || (a.place < b.place ? -1 : a.place > b.place ? 1 : 0)
-    const roots = open.filter(f => !f.caused_by || ids.indexOf(f.caused_by) < 0).sort(byKey)
+    const isRoot = f => !f.not_checked && (!f.caused_by || ids.indexOf(f.caused_by) < 0)
+    const roots = open.filter(isRoot).sort(byKey)
     const out = []
     let code = null
     for (const f of roots) {
@@ -276,15 +306,21 @@ function ordered(findings) {
         for (const c of open.filter(c => c.caused_by === f.id).sort(byKey))
             out.push({finding: c, caused: true, heading: false, cause: f})
     }
+    code = null
+    for (const f of open.filter(f => f.not_checked).sort(byKey)) {
+        out.push({finding: f, caused: false, heading: f.code !== code, unchecked: code === null})
+        code = f.code
+    }
     return out
 }
 
 // How many things need you (Appendix M "The status line"): the findings whose code needs you that
-// are new, ongoing, came back or snoozed, a caused one counting with its open cause.
+// are new, ongoing, came back or snoozed, a caused one counting with its open cause and one not
+// checked any more not at all.
 function needsYouCount(findings) {
     const list = findings || []
     const open = list.filter(f => openStates.indexOf(f.state) >= 0).map(f => f.id)
-    return list.filter(f => f.needs_you && countedStates.indexOf(f.state) >= 0
+    return list.filter(f => f.needs_you && !f.not_checked && countedStates.indexOf(f.state) >= 0
                             && !(f.caused_by && open.indexOf(f.caused_by) >= 0)).length
 }
 

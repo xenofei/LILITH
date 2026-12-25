@@ -55,7 +55,9 @@ use lil_protocol::{CodeSpec, SpanKind, SpanStatus, codes};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-pub use disk::{DISK_LOW_BYTES, FULL_WITHIN, MODEL_FOLDER, RATE_WINDOW, VOLUME_READ_TIMEOUT};
+pub use disk::{
+    DISK_LOW_BYTES, FULL_WITHIN, MODEL_FOLDER, RATE_WINDOW, VOLUME_READ_TIMEOUT, WORKSPACE_FOLDER,
+};
 pub use queue::JOB_HELD_AFTER;
 
 use super::checks::SpanGuard;
@@ -154,7 +156,7 @@ pub fn raises(code: &str) -> bool {
     REGISTRY.iter().any(|d| d.code.code == code)
 }
 
-/// The folders whose volumes `disk_filling` watches, each with what it is ("the workspace",
+/// The folders whose volumes `disk_filling` watches, each with what it is ([`WORKSPACE_FOLDER`],
 /// "the local data", [`MODEL_FOLDER`]).
 pub type Folders = Arc<dyn Fn() -> Vec<(&'static str, PathBuf)> + Send + Sync>;
 /// Reads the volume that holds a folder: its id and the bytes free (`Err`: why it can't).
@@ -225,6 +227,9 @@ pub fn read_volume(path: &Path) -> Result<VolumeRead, String> {
 #[derive(Clone)]
 pub struct DetectorSources {
     pub folders: Folders,
+    /// Whether [`MODEL_FOLDER`] isn't among them because the settings that name it couldn't be
+    /// read: which volumes hold the folders can't be told then.
+    pub models_unread: bool,
     pub volume: ReadVolume,
     pub held_jobs: HeldJobs,
     /// How long a held job waits before it is a finding: [`JOB_HELD_AFTER`], or a test
@@ -240,6 +245,7 @@ impl Default for DetectorSources {
     fn default() -> DetectorSources {
         DetectorSources {
             folders: Arc::new(Vec::new),
+            models_unread: false,
             volume: Arc::new(read_volume),
             held_jobs: Arc::new(Vec::new),
             job_held_after: JOB_HELD_AFTER,

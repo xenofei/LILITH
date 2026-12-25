@@ -401,6 +401,12 @@ impl Engines {
         self.comfy.config()
     }
 
+    /// Whether the core has a `suite.toml` or an `[engines.comfyui]` it couldn't read: then
+    /// [`Engines::comfy_config`] says nothing about ComfyUI's folder.
+    pub fn comfy_unread(&self) -> bool {
+        self.comfy.config_unread()
+    }
+
     pub(crate) fn comfy(&self) -> &Arc<comfyui::supervisor::Comfy> {
         &self.comfy
     }

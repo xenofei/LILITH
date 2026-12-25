@@ -224,13 +224,18 @@ pub struct LoggedEvent {
 
 /// Where the bundle reads the hardware and the engines; either may be missing (tests). And
 /// what tells whether a folder is synced (`diagnostics.bundle_destination`): the core's probe,
-/// or with none the system's.
+/// or with none the system's. And the workspaces the core looks at ([`LookedAt`]).
 #[derive(Clone, Default)]
 pub struct DiagnosticsSources {
     pub telemetry: Option<Arc<Telemetry>>,
     pub engines: Option<EnginesSlot>,
     pub probe: Option<Arc<dyn lil_platform::fs::Probe>>,
+    pub workspaces: Option<LookedAt>,
 }
+
+/// The ids of the workspaces the core looks at now, the open ones and the default (`None`: it
+/// can't be told): a finding at another is not checked any more ([`findings`] module docs).
+pub type LookedAt = Arc<dyn Fn() -> Option<BTreeSet<String>> + Send + Sync>;
 
 /// The core's diagnostics (module docs).
 pub struct Diagnostics {
@@ -717,12 +722,14 @@ impl Diagnostics {
         findings
     }
 
-    /// Runs `change` on the findings after the snoozes whose time has come end, and applies
-    /// what it did.
+    /// Runs `change` on the findings, told which workspaces the core looks at now, after the
+    /// snoozes whose time has come end, and applies what it did.
     fn change<T>(&self, change: impl FnOnce(&mut Findings, i64, &mut Effects) -> T) -> T {
         let now_ms = store::ms(self.clock.utc_now());
+        let workspaces = self.sources.workspaces.as_ref().and_then(|ids| ids());
         let mut findings = self.kept_findings();
         let mut fx = Effects::default();
+        findings.workspaces(workspaces, &mut fx);
         findings.wake(now_ms, &mut fx);
         let out = change(&mut findings, now_ms, &mut fx);
         self.apply(&findings, fx);

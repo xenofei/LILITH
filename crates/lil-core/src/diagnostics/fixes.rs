@@ -1363,10 +1363,10 @@ impl Diagnostics {
     /// `diagnostics.fix`: runs fix `fix` of the finding `finding` for `session` (module docs).
     ///
     /// # Errors
-    /// `diagnostics.finding_unknown`; `params.invalid` for a fix that isn't the finding's or a
-    /// closed finding; `caller.not_allowed` for an agent's offer; `diagnostics.fix_failed` for a
-    /// fix not built yet or one that ran and failed; `confirm.unavailable` and
-    /// `state.unavailable` for a fix that asks.
+    /// `diagnostics.finding_unknown`; `params.invalid` for a fix that isn't the finding's, a
+    /// finding not checked any more or a closed one; `caller.not_allowed` for an agent's offer;
+    /// `diagnostics.fix_failed` for a fix not built yet or one that ran and failed;
+    /// `confirm.unavailable` and `state.unavailable` for a fix that asks.
     pub async fn fix(
         self: &Arc<Self>,
         finding: &str,
@@ -1384,7 +1384,12 @@ impl Diagnostics {
                 "This core runs no fixes; nothing was changed.".to_string(),
             )
         })?;
-        let its = fixes_at(&found.code, &found.place);
+        // A fix acts on what the core looks at.
+        let its = if found.not_checked {
+            &[]
+        } else {
+            fixes_at(&found.code, &found.place)
+        };
         let Some(chosen) = fixes.get(fix).filter(|f| its.contains(&f.id)) else {
             let names: Vec<&str> = its.iter().map(|f| f.id()).collect();
             return Err(error(

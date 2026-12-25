@@ -60,7 +60,9 @@
 //! - **The watch** ([`watch_by_itself`]): with the detectors, every
 //!   [`super::detectors::DETECTOR_INTERVAL`] (a test channel's `LIL_TEST_DETECTORS_EVERY_MS`);
 //!   each watch also publishes `diagnostics` `health` (the fields of `diagnostics.health`) when a
-//!   count, the store's state or a heartbeat's lateness changed since the last.
+//!   count, the store's state or a heartbeat's lateness changed since the last, or a finding
+//!   became not checked any more or is checked again ([`super::findings`]), which has no event of
+//!   its own: an open panel reads the findings again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, OnceLock, Weak};
@@ -784,8 +786,10 @@ impl Diagnostics {
     }
 
     /// Publishes `diagnostics` `health` when the health changed since the last watch (module
-    /// docs); the first watch only takes it in.
+    /// docs; the first watch only takes it in), or a finding moved in or out of those not checked
+    /// any more.
     fn publish_health(&self) {
+        let moved = self.change(|f, _, _| f.take_moved());
         let health = self.health();
         let seen = signature(&health);
         let changed = {
@@ -794,7 +798,7 @@ impl Diagnostics {
             w.shown = Some(seen);
             changed
         };
-        if !changed {
+        if !changed && !moved {
             return;
         }
         let mut data = json!({"kind": "health"});

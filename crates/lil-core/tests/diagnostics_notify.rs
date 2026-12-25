@@ -14,13 +14,14 @@
 //! an in-process core on a test channel, whose fake desktop records each toast. No real toast
 //! is posted (QA-038). Wall-clock durations are failure deadlines only.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lil_core::desktop::{DesktopSettingsStore, DesktopWatch, UiApps};
-use lil_core::diagnostics::detectors::{MODEL_FOLDER, VolumeRead, registry};
+use lil_core::diagnostics::detectors::{MODEL_FOLDER, VolumeRead, WORKSPACE_FOLDER, registry};
 use lil_core::diagnostics::notify::{
     CAME_BACK_TITLE, NEW_TITLE, RATE_CAP, RemoveToast, SUMMARY_TAG, summary_title,
 };
@@ -53,13 +54,39 @@ const WS2: &str = "fedcba9876543210";
 
 /// Diagnostics over `env`'s store, on `clock`.
 fn diagnostics(env: &TestEnv, clock: &Arc<FakeClock>) -> Arc<Diagnostics> {
+    diagnostics_on(env, clock, DiagnosticsSources::default())
+}
+
+/// The workspaces the core looks at, as a test sets them.
+type LookedAt = Arc<Mutex<Option<BTreeSet<String>>>>;
+
+/// Diagnostics whose core looks at the workspaces `ids` at first.
+fn looking_at(env: &TestEnv, clock: &Arc<FakeClock>, ids: &[&str]) -> (Arc<Diagnostics>, LookedAt) {
+    let looked_at: LookedAt = Arc::new(Mutex::new(set(ids)));
+    let now = looked_at.clone();
+    let sources = DiagnosticsSources {
+        workspaces: Some(Arc::new(move || now.lock().unwrap().clone())),
+        ..DiagnosticsSources::default()
+    };
+    (diagnostics_on(env, clock, sources), looked_at)
+}
+
+fn set(ids: &[&str]) -> Option<BTreeSet<String>> {
+    Some(ids.iter().map(ToString::to_string).collect())
+}
+
+fn diagnostics_on(
+    env: &TestEnv,
+    clock: &Arc<FakeClock>,
+    sources: DiagnosticsSources,
+) -> Arc<Diagnostics> {
     let clock: Arc<dyn Clock> = clock.clone();
     let bus = Arc::new(EventBus::new(clock.clone()));
     let d = Diagnostics::new(
         env.env.clone(),
         clock.clone(),
         bus.clone(),
-        DiagnosticsSources::default(),
+        sources,
         Store::open(&env.env.local_dir().join(STORE_FILE), clock),
     );
     bus.set_sink(d.store().event_sink());
@@ -417,6 +444,197 @@ async fn a_full_drive_of_models_alone_causes_nothing() {
     *models_on.lock().unwrap() = ROOMY;
     assert!(d.run_detector("disk_filling").await);
     assert_eq!(d.needs_you(), 1);
+}
+
+/// QA-113, QA-116: an open problem at a workspace the core doesn't look at any more keeps its
+/// state, but isn't counted, holds nothing back and doesn't notify; dismissed it closes. Where
+/// that can't be told it is as any other, and so it is once the core looks there again: only a
+/// notification it never had is due then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-113, QA-115, QA-116
+async fn a_problem_not_checked_any_more_is_quiet_and_holds_nothing_back() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, looked_at) = looking_at(&env, &clock, &[WS, WS2]);
+    let mut rx = recording(&d);
+    let left = Place::new(Component::Workspace, WS2);
+    let check = Place::new(Component::Check, "workspace.orphans");
+    report(&d, &codes::STORE_ORPHAN, &left);
+    let orphan = id_of(&d, &codes::STORE_ORPHAN, &left);
+    assert_eq!(next(&mut rx).await.finding, orphan);
+    clock.advance(RATE_CAP);
+    report(&d, &codes::CHECK_WORKSPACE_ORPHANS, &check);
+    assert_eq!(fence(&d, &mut rx).await, Vec::new(), "held back");
+    let fences = d.needs_you() - 1;
+
+    clock.advance(RATE_CAP);
+    *looked_at.lock().unwrap() = set(&[WS]);
+    assert_eq!(d.needs_you() - fences, 1, "the check's alone");
+    let caused = id_of(&d, &codes::CHECK_WORKSPACE_ORPHANS, &check);
+    assert_eq!(next(&mut rx).await.finding, caused, "nothing holds it back");
+    let away = finding(&d, &codes::STORE_ORPHAN, &left);
+    assert!(away.not_checked && away.state == State::New, "{away:?}");
+    assert!(away.causes.is_empty(), "{away:?}");
+    assert_eq!(
+        d.findings(None, None).findings.last().map(|f| &f.id),
+        Some(&orphan),
+        "listed last"
+    );
+    clock.advance(RATE_CAP);
+    report(&d, &codes::GIT_LOCK_STALE, &left);
+    let lock = id_of(&d, &codes::GIT_LOCK_STALE, &left);
+    assert_eq!(fence(&d, &mut rx).await, Vec::new(), "quiet there");
+    let fences = fences + 1;
+    d.dismiss(&orphan).unwrap();
+    let closed = finding(&d, &codes::STORE_ORPHAN, &left);
+    assert!(!closed.not_checked && closed.state == State::Dismissed);
+
+    // It can't be told: as any other.
+    clock.advance(RATE_CAP);
+    *looked_at.lock().unwrap() = None;
+    let told = finding(&d, &codes::GIT_LOCK_STALE, &left);
+    assert!(!told.not_checked && told.state == State::New, "{told:?}");
+    assert_eq!(d.needs_you() - fences, 2);
+    assert_eq!(next(&mut rx).await.finding, lock, "it never notified");
+    clock.advance(RATE_CAP);
+    for ids in [set(&[WS]), set(&[WS, WS2])] {
+        *looked_at.lock().unwrap() = ids;
+        d.needs_you();
+    }
+    assert_eq!(finding(&d, &codes::GIT_LOCK_STALE, &left).occurrences, 1);
+    assert_eq!(fence(&d, &mut rx).await, Vec::new(), "no second one");
+}
+
+/// QA-113: what an open panel follows. A finding that moves into those not checked any more or
+/// out of them brings one `health` with the next watch; reads bring none, nor does a change of
+/// what the core looks at that moves nothing.
+#[test] // spec: QA-113, QA-117
+fn a_move_is_published_once() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, looked_at) = looking_at(&env, &clock, &[WS, WS2]);
+    report(
+        &d,
+        &codes::STORE_ORPHAN,
+        &Place::new(Component::Workspace, WS2),
+    );
+    let healths = || {
+        let log = d.event_history(None, None, 1000).events;
+        log.iter()
+            .filter(|e| e.event.data["kind"] == "health")
+            .count()
+    };
+    d.watch_itself();
+    let mut expected = healths();
+    for (ids, moves) in [
+        (set(&[WS, WS2]), false),
+        (set(&[WS]), true),
+        (set(&[WS, "00000000000000aa"]), false),
+        (None, true),
+        (set(&[WS2]), false),
+        (set(&[WS]), true),
+    ] {
+        *looked_at.lock().unwrap() = ids.clone();
+        for _ in 0..3 {
+            d.findings(None, None);
+            d.watch_itself();
+        }
+        expected += usize::from(moves);
+        assert_eq!(healths(), expected, "{ids:?}");
+    }
+}
+
+/// QA-113, QA-116: a full drive none of the watched folders is on any more isn't checked any more
+/// and holds nothing back; while the drive of one of them was never read that can't be told, and
+/// a drive that is only away is still one of theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-109, QA-113, QA-116
+async fn a_full_drive_no_folder_is_on_isnt_checked_any_more() {
+    const OLD: &str = "0a1b2c3d-0000-4000-8000-00000000000a";
+    const NEW: &str = "0a1b2c3d-0000-4000-8000-00000000000b";
+    const MODELS: &str = "0a1b2c3d-0000-4000-8000-00000000000c";
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let d = diagnostics(&env, &clock);
+    let workspace = Arc::new(Mutex::new(PathBuf::from(r"D:\ws")));
+    let models_there = Arc::new(AtomicBool::new(false));
+    let (now, there) = (workspace.clone(), models_there.clone());
+    d.set_detectors(
+        registry(),
+        DetectorSources {
+            folders: Arc::new(move || {
+                vec![
+                    (WORKSPACE_FOLDER, now.lock().unwrap().clone()),
+                    (MODEL_FOLDER, PathBuf::from(r"E:\models")),
+                ]
+            }),
+            volume: Arc::new(move |path: &Path| {
+                let id = match path.to_str().unwrap().split_once(':').unwrap().0 {
+                    "D" => OLD,
+                    "C" => NEW,
+                    _ if there.load(Ordering::SeqCst) => MODELS,
+                    _ => return Err("the drive isn't connected".to_string()),
+                };
+                Ok(VolumeRead {
+                    id: format!(r"\\?\Volume{{{id}}}\"),
+                    network: false,
+                    free_bytes: if id == NEW { 1 << 40 } else { 1000 },
+                })
+            }),
+            ..DetectorSources::default()
+        },
+    );
+    let [old, models] = [OLD, MODELS].map(|id| Place::new(Component::Volume, id));
+    assert!(d.run_detector("disk_filling").await);
+    let core = Place::new(Component::Process, "lil-core");
+    report(&d, &codes::CORE_RECORD_FAILED, &core);
+    assert_eq!(d.needs_you(), 1, "the full drive's");
+
+    *workspace.lock().unwrap() = PathBuf::from(r"C:\ws");
+    assert!(d.run_detector("disk_filling").await);
+    assert!(!finding(&d, &codes::DISK_FILLING, &old).not_checked);
+    assert_eq!(d.needs_you(), 2, "the models may be on it");
+
+    models_there.store(true, Ordering::SeqCst);
+    assert!(d.run_detector("disk_filling").await);
+    let away = finding(&d, &codes::DISK_FILLING, &old);
+    assert!(away.not_checked && away.causes.is_empty(), "{away:?}");
+    assert_eq!(d.needs_you(), 2, "the models' drive and the record");
+    models_there.store(false, Ordering::SeqCst);
+    assert!(d.run_detector("disk_filling").await);
+    assert!(!finding(&d, &codes::DISK_FILLING, &models).not_checked);
+    assert_eq!(d.needs_you(), 2);
+
+    *workspace.lock().unwrap() = PathBuf::from(r"D:\ws");
+    assert!(d.run_detector("disk_filling").await);
+    let back = finding(&d, &codes::DISK_FILLING, &old);
+    assert!(!back.not_checked && back.state == State::New, "{back:?}");
+}
+
+/// QA-116: the core's count and the panel's are of the same findings: this list, as the core
+/// gives it, is the one `tst_diagnostics.qml` hands the panel, which must count as many.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-116
+async fn the_core_and_the_panel_count_the_same_list() {
+    const COUNTED: &str = include_str!("fixtures/findings_counted.json");
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, _looked_at) = looking_at(&env, &clock, &[WS]);
+    let disk = Place::new(Component::Volume, "0a1b2c3d-0000-4000-8000-00000000000a");
+    let core = Place::new(Component::Process, "lil-core");
+    let [here, left] = [WS, WS2].map(|id| Place::new(Component::Workspace, id));
+    for (code, place) in [
+        (&codes::DISK_FILLING, &disk),
+        (&codes::CORE_RECORD_FAILED, &core),
+        (&codes::STORE_ORPHAN, &here),
+        (&codes::STORE_ORPHAN, &left),
+        (&codes::GIT_LOCK_STALE, &left),
+        (&codes::CAP_ALERT, &Place::new(Component::Cap, "monthly")),
+    ] {
+        report(&d, code, place);
+    }
+    d.seen(&[id_of(&d, &codes::STORE_ORPHAN, &here)]).unwrap();
+    let counted: Value = serde_json::from_str(COUNTED).unwrap();
+    let listed = serde_json::to_value(d.findings(None, None).findings).unwrap();
+    assert_eq!(listed, counted["findings"], "{listed:#}");
+    assert_eq!(d.needs_you(), counted["needs_you"]);
 }
 
 /// QA-115 inhibition: once the cause closes, the finding it held back stands alone, and, still

@@ -24,7 +24,7 @@
 //! closes once no call holds it, and until then an open in the same core takes it back as it
 //! is, so this core's own running idempotency rows are never released by a reopen.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -484,6 +484,9 @@ pub struct WorkspaceHub {
     watch: WatchConfig,
     /// The default workspace of `suite.toml`, as last read.
     default: Mutex<Option<WorkspaceRef>>,
+    /// Whether its `lilith.yaml` said the default's id when it was last read
+    /// ([`Env::read_workspace_id`]).
+    default_id_read: AtomicBool,
     opens: Mutex<Opens>,
     /// Given the deleted assets each maintenance pass purged (`set_purged_assets_hook`); read
     /// at purge time, so it applies to workspaces opened before it was set too.
@@ -553,6 +556,7 @@ impl WorkspaceHub {
             probe,
             watch,
             default: Mutex::new(None),
+            default_id_read: AtomicBool::new(false),
             opens: Mutex::new(Opens::default()),
             purged_assets_hook: Arc::new(Mutex::new(None)),
             put_back_hook: Mutex::new(None),
@@ -621,6 +625,23 @@ impl WorkspaceHub {
             .collect()
     }
 
+    /// The ids of the workspaces the core looks at: the default, and those that are open or being
+    /// opened right now; one whose open failed is neither. `None` when that can't be told: no
+    /// default workspace, or one whose `lilith.yaml` didn't say its id.
+    pub fn looked_at(&self) -> Option<BTreeSet<String>> {
+        let default = self.default_id()?;
+        if !self.default_id_read.load(Ordering::SeqCst) {
+            return None;
+        }
+        let opens = lock(&self.opens);
+        // An open that runs holds its cell; a failed one leaves it empty.
+        let looked_at = |c: &Arc<OnceCell<_>>| c.initialized() || Arc::strong_count(c) > 1;
+        let open = opens.cells.iter().filter(|(_, c)| looked_at(c));
+        let mut ids: BTreeSet<String> = open.map(|(id, _)| id.clone()).collect();
+        ids.insert(default);
+        Some(ids)
+    }
+
     /// The default workspace, as last read from `suite.toml`.
     pub fn default_ref(&self) -> Option<WorkspaceRef> {
         lock(&self.default).clone()
@@ -630,7 +651,12 @@ impl WorkspaceHub {
     /// or a default whose folder is gone is no default.
     pub fn refresh_default(&self) {
         let found = default_of(&self.env);
-        *lock(&self.default) = found;
+        let read = found
+            .as_ref()
+            .is_some_and(|w| Env::read_workspace_id(&w.path).as_ref() == Some(&w.id));
+        let mut default = lock(&self.default);
+        self.default_id_read.store(read, Ordering::SeqCst);
+        *default = found;
     }
 
     /// `workspace.unsupported` for a session in `ws`, which is not the default workspace

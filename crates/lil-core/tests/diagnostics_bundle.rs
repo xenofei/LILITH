@@ -830,7 +830,7 @@ async fn sources_naming(
         DiagnosticsSources {
             telemetry: Some(telemetry),
             engines: Some(slot),
-            probe: None,
+            ..DiagnosticsSources::default()
         },
         states,
     )

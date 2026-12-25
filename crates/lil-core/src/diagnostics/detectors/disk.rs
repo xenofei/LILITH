@@ -5,11 +5,11 @@
 //! The rate needs a read at least [`RATE_WINDOW`] old: until then only the free space counts.
 //! A folder whose volume can't be read within [`VOLUME_READ_TIMEOUT`] leaves the volume it was
 //! on at its last read unread: its fault goes on, and its rate's reads are kept.
-//! Each run also says which places hold a folder the suite writes its records to, any but the
-//! model folder: only a full one of those causes other findings (`Findings::written_volumes`).
+//! Each run also says which places hold one of the folders, and which a folder the suite writes
+//! its records to, any but the model folder (`Findings::volumes`): a finding at any other place is
+//! not checked any more, and only a full one of the second causes other findings.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::json;
@@ -18,6 +18,8 @@ use super::{
     Component, DetectorFuture, Diagnostics, NETWORK_VOLUME, Observed, Place, Seen, VolumeRead, lock,
 };
 
+/// What [`super::Folders`] calls the workspace's folder.
+pub const WORKSPACE_FOLDER: &str = "the workspace";
 /// What [`super::Folders`] calls the model folder.
 pub const MODEL_FOLDER: &str = "the model folder";
 /// A volume with less free is about to fill (Appendix M "Values").
@@ -35,11 +37,7 @@ pub(super) fn run(d: &Diagnostics) -> DetectorFuture<'_> {
             return Vec::new();
         };
         let (folders, read) = ((sources.folders)(), sources.volume.clone());
-        let written: Vec<PathBuf> = folders
-            .iter()
-            .filter(|(what, _)| *what != MODEL_FOLDER)
-            .map(|(_, folder)| folder.clone())
-            .collect();
+        let listed = folders.clone();
         let reading = lock(&d.detectors.memory).reading.clone();
         // A volume read can block (a sleeping disk, a share): each folder's runs off the
         // runtime, all within one VOLUME_READ_TIMEOUT. A read still running from an earlier
@@ -89,13 +87,22 @@ pub(super) fn run(d: &Diagnostics) -> DetectorFuture<'_> {
         let mut memory = lock(&d.detectors.memory);
         memory.folder_volumes.extend(read_on);
         // None while the volume of one of them was never read: which places they are can't be told.
-        let written: Option<BTreeSet<String>> = written
-            .iter()
-            .map(|folder| {
-                let (id, network) = memory.folder_volumes.get(folder)?;
-                Some(Place::new(Component::Volume, &subject(id, *network)).to_string())
-            })
-            .collect();
+        let places = |of: &dyn Fn(&str) -> bool| -> Option<BTreeSet<String>> {
+            listed
+                .iter()
+                .filter(|(what, _)| of(what))
+                .map(|(_, folder)| {
+                    let (id, network) = memory.folder_volumes.get(folder)?;
+                    Some(Place::new(Component::Volume, &subject(id, *network)).to_string())
+                })
+                .collect()
+        };
+        let written = places(&|what| what != MODEL_FOLDER);
+        // Nor can it with no workspace among them, as its drive may only be away, or with the model
+        // folder not known.
+        let all =
+            !sources.models_unread && listed.iter().any(|(what, _)| *what == WORKSPACE_FOLDER);
+        let looked_at = all.then(|| places(&|_| true)).flatten();
         // A folder not read now leaves the volume it was on unread, unless another folder read it.
         let unread: BTreeMap<String, bool> = unread
             .iter()
@@ -136,9 +143,7 @@ pub(super) fn run(d: &Diagnostics) -> DetectorFuture<'_> {
             observed: Observed::Unread,
         }));
         drop(memory);
-        if let Some(written) = written {
-            d.change(|f, _, fx| f.written_volumes(written, fx));
-        }
+        d.change(|f, _, fx| f.volumes(looked_at, written, fx));
         seen
     })
 }
