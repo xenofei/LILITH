@@ -166,7 +166,7 @@ impl State {
 }
 
 /// A finding, as `diagnostics.findings` lists it (Appendix M "A finding"). Times are RFC 3339
-/// UTC. `known_issue` comes with the task that fills it.
+/// UTC. `known_issue` is filled as it is listed ([`super::known`]).
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct Finding {
     /// `F-` and 6 lower-case hex digits.

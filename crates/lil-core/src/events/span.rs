@@ -26,7 +26,7 @@
 //!   too. `took_ms` is the span's time at that look, so at most one tick past the budget. An
 //!   end looks once more, so a span that overran and ended between two ticks still reports
 //!   (once). A span that ends within its budget publishes nothing. The time is the bus
-//!   clock's monotonic time. While no budgeted span is open the watchdog sleeps until one
+//!   clock's monotonic time, less the time this PC slept. While no budgeted span is open the watchdog sleeps until one
 //!   opens.
 
 use std::future::Future;
@@ -62,6 +62,9 @@ pub struct Span {
     kind: SpanKind,
     /// When it opened, by the bus clock's monotonic time.
     opened: Duration,
+    /// How long this PC had slept by then ([`lil_platform::Clock::slept`]), when it has a
+    /// budget.
+    slept: Option<Duration>,
     /// Its kind's slow-operation budget, in milliseconds.
     budget_ms: Option<u64>,
     status: Mutex<SpanStatus>,
@@ -174,6 +177,7 @@ impl EventBus {
             links,
             kind,
             opened: self.clock.monotonic(),
+            slept: budget_ms.and_then(|_| self.clock.slept()),
             budget_ms,
             status: Mutex::new(SpanStatus::Unset),
             ended: AtomicBool::new(false),
@@ -192,7 +196,7 @@ impl EventBus {
         if span.ended.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.report_overrun(span, self.clock.monotonic());
+        self.report_overrun(span);
         self.budgeted
             .lock()
             .retain(|w| w.upgrade().is_some_and(|s| !Arc::ptr_eq(&s, span)));
@@ -202,7 +206,6 @@ impl EventBus {
     /// that has run past its budget and hasn't reported yet, and forgets the spans that have
     /// ended, reported or been dropped.
     pub fn check_span_budgets(&self) {
-        let now = self.clock.monotonic();
         let open: Vec<Arc<Span>> = {
             let mut list = self.budgeted.lock();
             list.retain(|w| {
@@ -213,17 +216,22 @@ impl EventBus {
             list.iter().filter_map(Weak::upgrade).collect()
         };
         for span in &open {
-            self.report_overrun(span, now);
+            self.report_overrun(span);
         }
     }
 
-    /// Publishes `span`'s `slow_operation`, in the span, when at `now` it has run past its
-    /// budget and hasn't reported yet.
-    fn report_overrun(&self, span: &Arc<Span>, now: Duration) {
+    /// Publishes `span`'s `slow_operation`, in the span, when it has run past its budget by now
+    /// and hasn't reported yet.
+    fn report_overrun(&self, span: &Arc<Span>) {
         let Some(budget_ms) = span.budget_ms else {
             return;
         };
-        let took = now.saturating_sub(span.opened);
+        // A sleep that can't be read counts as none.
+        let asleep = (self.clock.slept().zip(span.slept))
+            .map_or(Duration::ZERO, |(now, then)| now.saturating_sub(then));
+        let took = (self.clock.monotonic())
+            .saturating_sub(span.opened)
+            .saturating_sub(asleep);
         let took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
         if took_ms <= budget_ms || span.reported.swap(true, Ordering::SeqCst) {
             return;
@@ -315,6 +323,30 @@ mod tests {
         let kinds: Vec<SpanKind> = SPAN_BUDGETS.iter().map(|b| b.kind).collect();
         assert_eq!(kinds, [SpanKind::Server, SpanKind::Internal]);
         assert_eq!(span_budget(SpanKind::Consumer), None);
+    }
+
+    /// The time this PC slept is no part of a span's: a night asleep under an open span is no
+    /// slow operation, and the time it then takes awake is all it reports.
+    #[tokio::test] // spec: QA-107
+    async fn time_asleep_is_no_part_of_a_spans_budget() {
+        let clock = FakeClock::new();
+        let bus = EventBus::new(clock.clone());
+        bus.subscribe(1, &[SLOW_TOPIC.to_string()], &Default::default())
+            .await;
+        let budget = span_budget(SpanKind::Server).expect("a tool call's budget");
+        let slept = bus.open_span(SpanKind::Server, Vec::new());
+        let slow = bus.open_span(SpanKind::Server, Vec::new());
+        clock.sleep(Duration::from_secs(8 * 3600));
+        clock.advance(Duration::from_millis(10));
+        bus.check_span_budgets();
+        bus.end_span(&slept);
+        assert!(bus.queued_events(1).is_empty(), "nothing ran past a budget");
+        clock.advance(Duration::from_millis(budget));
+        bus.check_span_budgets();
+        let events = bus.queued_events(1);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].data["took_ms"], budget + 10, "{events:?}");
+        bus.end_span(&slow);
     }
 
     #[tokio::test(start_paused = true)] // spec: QA-107
