@@ -821,7 +821,10 @@ pub async fn watch_by_itself(
             return;
         };
         // It reads the store's size: off the runtime's workers.
-        let watched = tokio::task::spawn_blocking(move || d.watch_itself());
+        let watched = tokio::task::spawn_blocking(move || {
+            d.watch_itself();
+            d.keep_logs_by_the_clock();
+        });
         tokio::select! {
             () = stop.cancelled() => return,
             _ = watched => {}

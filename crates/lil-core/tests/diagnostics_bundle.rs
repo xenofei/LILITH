@@ -231,6 +231,83 @@ async fn health_is_first_in_the_bundle() {
     assert_eq!(preview.files[0].name, "health.json", "{preview:?}");
 }
 
+/// QA-105: the log lines of an open finding's time outlast the logs' own day files, for every
+/// process, and the finding's bundle reads them, redacted as the logs are. Once no such finding
+/// needs them they go. A bundle whose finding's logs are gone says of which occurrences.
+#[tokio::test] // spec: QA-105, QA-120
+async fn an_incidents_log_lines_outlast_the_day_files() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, events) = diagnostics_on(&env.env, &clock);
+    let ctx = common::ctx(&env, CallerKind::Cli, &events);
+    let code = &codes::COMFYUI_UNREACHABLE;
+    let place = |subject: &str| Place::new(Component::Engine, subject);
+    let id = |subject: &str| finding_id(code.code, &place(subject));
+    // At 08:00 of the first day, and at 08:00 of the next.
+    d.report(code, place("comfyui"), "first", Value::Null);
+    clock.advance(Duration::from_secs(24 * 3600));
+    d.report(code, place("other"), "second", Value::Null);
+    d.store().flush();
+
+    let logs = env.env.logs_dir();
+    let write = |process: &str, day: &str, text: &str| {
+        write_file(&logs.join(format!("{process}.{day}.log")), text.as_bytes());
+    };
+    let day = "2027-01-15";
+    let lines = |name: &str| {
+        format!(
+            "{}{}{}",
+            log_line(day, "07:49:00", &format!("early-{name}")),
+            log_line(
+                day,
+                "08:05:00",
+                &format!(r"in-{name} at C:\Users\Fake\a.txt")
+            ),
+            log_line(day, "08:11:00", &format!("late-{name}")),
+        )
+    };
+    for process in ["lil-core", "lil-image"] {
+        write(process, day, &lines(process));
+        // The seven newer days each has written since; the second finding's day is among them.
+        for n in 16..=22 {
+            write(process, &format!("2027-01-{n}"), "");
+        }
+    }
+    // As the core does by itself; then the day files go, as after 14 newer ones.
+    clock.advance(Duration::from_secs(2 * 24 * 3600));
+    d.keep_incident_logs();
+    #[allow(clippy::disallowed_methods)]
+    std::fs::remove_dir_all(&logs).unwrap();
+
+    let kept = d.bundle(&ctx, None, Some(&id("comfyui"))).await.unwrap();
+    let found = by_name(Path::new(&kept.path));
+    for process in ["lil-core", "lil-image"] {
+        let text = &found[&format!("logs/{process}.{day}.log")];
+        assert!(text.contains(&format!("in-{process} at")), "{text}");
+        assert!(!text.contains("early") && !text.contains("late"), "{text}");
+        assert!(!text.contains("Fake"), "redacted: {text}");
+    }
+    let entry: Value = serde_json::from_str(&found["finding.json"]).unwrap();
+    assert!(entry.get("logs_not_kept").is_none(), "{entry}");
+
+    let gone = d.bundle(&ctx, None, Some(&id("other"))).await.unwrap();
+    let found = by_name(Path::new(&gone.path));
+    let entry: Value = serde_json::from_str(&found["finding.json"]).unwrap();
+    assert_eq!(
+        entry["logs_not_kept"],
+        json!([entry["occurrences"][0]["at"]])
+    );
+
+    // Neither finding is open any more: nothing is kept for them.
+    for subject in ["comfyui", "other"] {
+        d.dismiss(&id(subject)).unwrap();
+    }
+    d.store().flush();
+    d.keep_incident_logs();
+    let folder = env.env.local_dir().join("diagnostics-logs");
+    assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
+}
+
 /// QA-120 "The incident's time": a bundle made from a finding holds every process's log lines
 /// within 10 minutes of one of its occurrences, from every day file that time covers (here
 /// two, across midnight), and no other line or file: not the day before, not the newest file

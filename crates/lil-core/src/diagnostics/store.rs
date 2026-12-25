@@ -66,7 +66,10 @@
 //!   evidence passes [`PINNED_CAP`], the largest finding's middle occurrences go first (it
 //!   keeps its first [`KEEP_FIRST`] and last [`KEEP_LAST`]), then the next largest's, until
 //!   it is under the cap or every finding is down to its ends. Each finding's middle goes
-//!   oldest first, only as much of it as brings the evidence under the cap. The freed pages
+//!   oldest first, only as much of it as brings the evidence under the cap.
+//!   The events within [`INCIDENT_MARGIN`] of a pinned occurrence are evidence too, and so are
+//!   the log lines ([`super::kept_logs`]): kept as long as it is, in what the occurrences leave
+//!   of [`PINNED_CAP`], the events first, the newest of each first. The freed pages
 //!   are given back to the file system (`auto_vacuum = INCREMENTAL`).
 //! - **A wrong wall clock** costs no history. Pruning by age waits until the store holds a row
 //!   between [`CLOCK_SETTLED`] and [`CLOCK_KNOWN`] old, so for a day after the clock jumped far
@@ -100,6 +103,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lil_platform::Clock;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 
+use super::bundle::INCIDENT_MARGIN;
 use crate::events::EventSink;
 use crate::store::fsops;
 
@@ -289,6 +293,13 @@ fn base_run(key: &str, id: &str) -> String {
 const OCCURRENCE_BYTES: &str = "(length(CAST(message AS BLOB)) \
      + COALESCE(length(CAST(data AS BLOB)), 0) + COALESCE(length(env_record), 0) \
      + COALESCE(length(span), 0) + 32)";
+
+/// An event row's size as pinned evidence.
+const EVENT_BYTES: &str = "(length(CAST(data AS BLOB)) + 32)";
+
+/// The condition on an `events` row in none of the windows [`keep_incidents`] left.
+const LOOSE_EVENT: &str = "COALESCE((SELECT to_at FROM temp.incident WHERE from_at <= at \
+     ORDER BY from_at DESC LIMIT 1), at - 1) < at";
 
 /// One error outcome (`diagnostics.recent`'s rows). Times are ms since the Unix epoch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -563,6 +574,9 @@ struct Shared {
     writer_gone: AtomicBool,
     memory_only: AtomicBool,
     failed_writes: AtomicU64,
+    /// The bytes of the events, and of the log lines, kept as pinned evidence (module docs).
+    incident_events: AtomicU64,
+    incident_logs: AtomicU64,
     /// Why the store went to memory, until the hook has been handed it.
     unavailable: Mutex<Unavailable>,
     /// What the writer makes of the events' lines before it keeps them; as published without.
@@ -762,6 +776,8 @@ impl Store {
             writer_gone: AtomicBool::new(false),
             memory_only: AtomicBool::new(false),
             failed_writes: AtomicU64::new(0),
+            incident_events: AtomicU64::new(0),
+            incident_logs: AtomicU64::new(0),
             unavailable: Mutex::new(Unavailable::default()),
             scrub: Mutex::new(None),
             forgotten: Mutex::new(Vec::new()),
@@ -853,25 +869,38 @@ impl Store {
     }
 
     /// The pinned evidence committed as of `now` (module docs), in bytes as [`PINNED_CAP`]
-    /// counts them; 0 when it can't be read.
+    /// counts them, the incidents' events and log lines as of their last pruning; 0 when it
+    /// can't be read.
     pub fn pinned_bytes(&self, now: SystemTime) -> u64 {
         let fixed = ms(now).saturating_sub(ms_of(PINNED_AFTER_FIX));
         let guard = self.shared.reads();
-        guard
+        let rows = guard
             .as_ref()
-            .and_then(|c| {
-                c.query_row(
-                    &format!(
-                        "SELECT COALESCE(SUM({OCCURRENCE_BYTES}), 0) FROM occurrences \
-                         WHERE finding IN ({})",
-                        pinned(1)
-                    ),
-                    [fixed],
-                    |r| r.get::<_, i64>(0),
-                )
-                .ok()
-            })
-            .map_or(0, |b| u64::try_from(b).unwrap_or(0))
+            .and_then(|c| pinned_occurrence_bytes(c, fixed).ok())
+            .map_or(0, |b| u64::try_from(b).unwrap_or(0));
+        rows + self.shared.incident_events.load(Ordering::SeqCst)
+            + self.shared.incident_logs.load(Ordering::SeqCst)
+    }
+
+    /// The times (Unix ms, ascending) of the pinned occurrences committed as of `now`, and the
+    /// bytes they and their events leave of [`PINNED_CAP`] for their log lines; `None` while the
+    /// store can't be read, or `now` may be a wrong clock's (module docs).
+    pub(super) fn incident_evidence(&self, now: SystemTime) -> Option<(Vec<i64>, u64)> {
+        let fixed = ms(now).saturating_sub(ms_of(PINNED_AFTER_FIX));
+        let logs = self.shared.incident_logs.load(Ordering::SeqCst);
+        let others = self.pinned_bytes(now).saturating_sub(logs);
+        let guard = self.shared.reads();
+        let conn = guard.as_ref()?;
+        if !clock_settled(conn, ms(now)).ok()? {
+            return None;
+        }
+        let times = pinned_times(conn, fixed).ok()?;
+        Some((times, PINNED_CAP.saturating_sub(others)))
+    }
+
+    /// The incidents' log lines kept now take `bytes` ([`super::kept_logs`]).
+    pub(super) fn set_kept_logs(&self, bytes: u64) {
+        self.shared.incident_logs.store(bytes, Ordering::SeqCst);
     }
 
     /// Whether the store keeps this run's rows in memory only (module docs).
@@ -1997,13 +2026,15 @@ fn key_of_hex(hex: &str) -> Option<[u8; 32]> {
 /// the store has kept rows under this clock for a day.
 fn prune(shared: &Shared, conn: &mut Connection, now_ms: i64, known: bool) -> rusqlite::Result<()> {
     let fixed = now_ms.saturating_sub(ms_of(PINNED_AFTER_FIX));
-    let mut deleted = 0;
-    // 1. Older than 90 days.
+    // 1. Pinned evidence over its cap: the largest finding's middle first; then which events
+    // are kept with it.
+    let mut deleted = trim_pinned(conn, fixed)?;
+    let events = keep_incidents(conn, fixed)?;
+    shared.incident_events.store(events, Ordering::SeqCst);
+    // 2. Older than 90 days.
     if known || clock_settled(conn, now_ms)? {
         deleted += prune_old(shared, conn, now_ms, fixed)?;
     }
-    // 2. Pinned evidence over its cap: the largest finding's middle first.
-    deleted += trim_pinned(conn, fixed)?;
     // 3. The oldest unpinned rows until the pages in use are under the cap.
     deleted += trim_to_cap(conn, fixed)?;
     if deleted > 0 {
@@ -2053,9 +2084,9 @@ fn prune_old(
         )
     };
     let mut deleted = 0;
-    for table in ["errors", "events"] {
+    for (table, loose) in [("errors", "1"), ("events", LOOSE_EVENT)] {
         deleted += conn.execute(
-            &format!("DELETE FROM {table} WHERE {}", in_turn(table)),
+            &format!("DELETE FROM {table} WHERE {} AND {loose}", in_turn(table)),
             [old],
         )?;
     }
@@ -2109,20 +2140,75 @@ fn prune_old(
     Ok(deleted)
 }
 
+/// The bytes of the pinned occurrences ([`OCCURRENCE_BYTES`]).
+fn pinned_occurrence_bytes(conn: &Connection, fixed: i64) -> rusqlite::Result<i64> {
+    let sql = format!(
+        "SELECT COALESCE(SUM({OCCURRENCE_BYTES}), 0) FROM occurrences WHERE finding IN ({})",
+        pinned(1)
+    );
+    conn.query_row(&sql, [fixed], |r| r.get(0))
+}
+
+/// The times of the pinned occurrences, ascending.
+fn pinned_times(conn: &Connection, fixed: i64) -> rusqlite::Result<Vec<i64>> {
+    conn.prepare(&format!(
+        "SELECT DISTINCT at FROM occurrences WHERE finding IN ({}) ORDER BY at",
+        pinned(1)
+    ))?
+    .query_map([fixed], |r| r.get(0))?
+    .collect()
+}
+
+/// Lists in `temp.incident` the times whose events are kept with the pinned occurrences (module
+/// docs): [`INCIDENT_MARGIN`] around each, no window touching another, as far back as what the
+/// occurrences leave of [`PINNED_CAP`] holds their events; those events' bytes.
+fn keep_incidents(conn: &Connection, fixed: i64) -> rusqlite::Result<u64> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS incident (from_at INTEGER PRIMARY KEY, to_at INTEGER); \
+         DELETE FROM temp.incident;",
+    )?;
+    let margin = ms_of(INCIDENT_MARGIN);
+    let mut windows: Vec<(i64, i64)> = Vec::new();
+    for at in pinned_times(conn, fixed)? {
+        let (from, to) = (at.saturating_sub(margin), at.saturating_add(margin));
+        match windows.last_mut() {
+            Some(last) if from <= last.1 => last.1 = to,
+            _ => windows.push((from, to)),
+        }
+    }
+    let mut add = conn.prepare("INSERT INTO temp.incident VALUES (?1, ?2)")?;
+    for window in windows {
+        add.execute(window)?;
+    }
+    let cap = i64::try_from(PINNED_CAP).unwrap_or(i64::MAX);
+    let room = cap.saturating_sub(pinned_occurrence_bytes(conn, fixed)?);
+    let mut events = conn.prepare(&format!(
+        "SELECT at, {EVENT_BYTES} FROM temp.incident JOIN events ON at BETWEEN from_at AND to_at \
+         ORDER BY at DESC"
+    ))?;
+    let mut rows = events.query([])?;
+    let mut bytes = 0;
+    while let Some(row) = rows.next()? {
+        let (at, size): (i64, i64) = (row.get(0)?, row.get(1)?);
+        if bytes + size > room {
+            conn.execute("DELETE FROM temp.incident WHERE to_at <= ?1", [at])?;
+            conn.execute(
+                "UPDATE temp.incident SET from_at = ?1 + 1 WHERE from_at <= ?1",
+                [at],
+            )?;
+            break;
+        }
+        bytes += size;
+    }
+    Ok(u64::try_from(bytes).unwrap_or(0))
+}
+
 fn trim_pinned(conn: &Connection, fixed: i64) -> rusqlite::Result<usize> {
     let mut deleted = 0;
     let keep = i64::from(KEEP_FIRST + KEEP_LAST);
     let cap = i64::try_from(PINNED_CAP).unwrap_or(i64::MAX);
     loop {
-        let pinned_bytes: i64 = conn.query_row(
-            &format!(
-                "SELECT COALESCE(SUM({OCCURRENCE_BYTES}), 0) FROM occurrences \
-                 WHERE finding IN ({})",
-                pinned(1)
-            ),
-            [fixed],
-            |r| r.get(0),
-        )?;
+        let pinned_bytes = pinned_occurrence_bytes(conn, fixed)?;
         if pinned_bytes <= cap {
             return Ok(deleted);
         }
@@ -2190,7 +2276,7 @@ fn trim_to_cap(conn: &Connection, fixed: i64) -> rusqlite::Result<usize> {
         let upto: Vec<(i64, i64)> = conn
             .prepare(&format!(
                 "WITH rows AS (SELECT 0 AS t, id, at FROM errors \
-                     UNION ALL SELECT 1, id, at FROM events \
+                     UNION ALL SELECT 1, id, at FROM events WHERE {LOOSE_EVENT} \
                      UNION ALL SELECT 2, id, at FROM occurrences WHERE finding NOT IN ({})), \
                  aged AS (SELECT t, id, \
                      MAX(at) OVER (PARTITION BY t ORDER BY id) AS newest FROM rows) \
@@ -2204,7 +2290,10 @@ fn trim_to_cap(conn: &Connection, fixed: i64) -> rusqlite::Result<usize> {
         for (table, id) in upto {
             gone += match table {
                 0 => conn.execute("DELETE FROM errors WHERE id <= ?1", [id])?,
-                1 => conn.execute("DELETE FROM events WHERE id <= ?1", [id])?,
+                1 => conn.execute(
+                    &format!("DELETE FROM events WHERE id <= ?1 AND {LOOSE_EVENT}"),
+                    [id],
+                )?,
                 _ => conn.execute(
                     &format!(
                         "DELETE FROM occurrences WHERE id <= ?1 AND finding NOT IN ({})",
@@ -2276,6 +2365,8 @@ mod tests {
             writer_gone: AtomicBool::new(false),
             memory_only: AtomicBool::new(false),
             failed_writes: AtomicU64::new(0),
+            incident_events: AtomicU64::new(0),
+            incident_logs: AtomicU64::new(0),
             unavailable: Mutex::new(Unavailable::default()),
             scrub: Mutex::new(None),
             forgotten: Mutex::new(Vec::new()),

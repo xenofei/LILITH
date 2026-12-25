@@ -317,6 +317,83 @@ fn verified_fixed_evidence_goes_after_14_days() {
     assert_eq!(query(&path, "SELECT COUNT(*) FROM findings"), 2);
 }
 
+/// The events in the file, as `<seq>`s in order.
+fn event_seqs(path: &Path) -> Vec<i64> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let mut stmt = conn.prepare("SELECT seq FROM events ORDER BY seq").unwrap();
+    let seqs = stmt.query_map([], |r| r.get(0)).unwrap();
+    seqs.collect::<rusqlite::Result<_>>().unwrap()
+}
+
+/// QA-105: the events of the time of an open finding's kept occurrences, within 10 minutes of
+/// one, outlast both prunings (by age and by size) as its occurrences do, and go with them 14
+/// days after it is verified fixed. A dismissed finding's go as any other's.
+#[test] // spec: QA-105
+fn an_incidents_events_outlast_pruning() {
+    let env = TestEnv::new();
+    let store = open(&env);
+    let path = store_path(&env);
+    let then = NOW_MS - 100 * DAY_MS;
+    let minute = 60_000;
+    let mut rows = vec![
+        finding("eeeeee01", "ongoing", None),
+        finding("eeeeee02", "dismissed", None),
+    ];
+    // At one minute past `then`, and at one minute past the next day.
+    rows.extend(occurrences("eeeeee01", 1, then, 100));
+    rows.extend(occurrences("eeeeee02", 1, then + DAY_MS, 100));
+    for (seq, minutes) in [(1, -10), (2, -9), (3, 1), (4, 11), (5, 12)] {
+        rows.push(event(then + minutes * minute, seq, "{}".into()));
+    }
+    rows.push(event(then + DAY_MS + minute, 6, "{}".into()));
+    store.write(rows);
+    store.prune(at(NOW_MS));
+    assert_eq!(event_seqs(&path), [2, 3, 4]);
+
+    // 110 MB of newer rows: the size cap takes the oldest of them, never the incident's.
+    for chunk in filler(110, NOW_MS - 10 * DAY_MS, MB).chunks(10) {
+        store.write(chunk.to_vec());
+    }
+    store.prune(at(NOW_MS));
+    assert!(store.bytes() < STORE_CAP, "{}", store.bytes());
+    assert_eq!(event_seqs(&path)[..3], [2, 3, 4]);
+
+    store.write(vec![finding("eeeeee01", "verified_fixed", Some(NOW_MS))]);
+    store.prune(at(NOW_MS + 14 * DAY_MS - minute));
+    assert_eq!(event_seqs(&path)[..3], [2, 3, 4]);
+    store.prune(at(NOW_MS + 14 * DAY_MS));
+    assert!(!event_seqs(&path).contains(&3));
+}
+
+/// QA-105: an incident's events count toward the 50 MB of pinned evidence and go before any
+/// occurrence does, the oldest first.
+#[test] // spec: QA-105
+fn an_incidents_events_go_before_its_occurrences() {
+    let env = TestEnv::new();
+    let store = open(&env);
+    let path = store_path(&env);
+    let then = NOW_MS - 100 * DAY_MS;
+    // 40 MB of occurrences and 20 MB of events of their time.
+    store.write(vec![finding("eeeeee03", "ongoing", None)]);
+    for chunk in occurrences("eeeeee03", 40, then, MB).chunks(10) {
+        store.write(chunk.to_vec());
+    }
+    for seq in 1..=20 {
+        let data = format!("\"{}\"", "v".repeat(MB));
+        store.write(vec![event(
+            then + i64::try_from(seq).unwrap() * 60_000,
+            seq,
+            data,
+        )]);
+    }
+    store.prune(at(NOW_MS));
+    assert_eq!(occurrence_seqs(&path, "eeeeee03").len(), 40);
+    // The occurrences leave a little under 10 MB, which hold 9 events.
+    assert_eq!(event_seqs(&path), (12..=20).collect::<Vec<i64>>());
+    let pinned = store.pinned_bytes(at(NOW_MS));
+    assert!(pinned <= PINNED_CAP && pinned > 48_000_000, "{pinned}");
+}
+
 #[test] // spec: QA-105
 fn pinned_evidence_over_50_mb_keeps_first_and_last_20() {
     let env = TestEnv::new();
