@@ -760,18 +760,19 @@ impl<'a> Resolver<'a> {
             }) => ((slug, asset), version),
             Ok(LinkRef::Library { .. } | LinkRef::Style(_)) => return None,
             Err(_) => {
+                let invalid = |why: String| {
+                    Err(ErrorBody::new(&REF_INVALID, why, "").about(json!({ "ref": text })))
+                };
                 return Some(match text.parse::<AssetRef>() {
                     Ok(AssetRef::Sealed { ws, .. } | AssetRef::Candidate { ws, .. })
                         if ws != ws_id =>
                     {
-                        Err(ErrorBody::new(
-                            &REF_INVALID,
-                            format!("This ref is of the workspace {ws}, not of this one: `{text}`"),
-                            "",
+                        invalid(format!(
+                            "This ref is of the workspace {ws}, not of this one."
                         ))
                     }
                     Ok(r) => self.resolve_ref(&r).await,
-                    Err(why) => Err(ErrorBody::new(&REF_INVALID, why, "")),
+                    Err(why) => invalid(why),
                 });
             }
         };

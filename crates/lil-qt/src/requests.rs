@@ -139,8 +139,11 @@ pub fn named(mut error: ErrorBody) -> ErrorBody {
         let name = error.data.as_ref()?.get(key)?.as_str()?;
         (!name.is_empty() && !says(&error.message, name)).then(|| name.to_string())
     };
-    // The input or pin of the asset the error is about.
-    let link = name("ref").map_or_else(String::new, |link| format!(" ({link})"));
+    // The ref the error is about: an input or a pin of the asset, or the one the call gave.
+    let given = name("ref");
+    let link = given
+        .as_ref()
+        .map_or_else(String::new, |r| format!(" ({r})"));
     let what = match (name("project"), name("asset_id")) {
         (Some(project), Some(asset)) => format!("Asset {project}/{asset}{link}"),
         (None, Some(asset)) => format!("Asset {asset}{link}"),
@@ -148,7 +151,10 @@ pub fn named(mut error: ErrorBody) -> ErrorBody {
         (None, None) => match (name("collection"), name("file")) {
             (Some(collection), _) => format!("\u{201c}{collection}\u{201d}"),
             (None, Some(file)) => file,
-            (None, None) => return error,
+            (None, None) => match given {
+                Some(given) => format!("Ref {given}"),
+                None => return error,
+            },
         },
     };
     error.message = format!("{what}: {}", error.message);
@@ -270,6 +276,10 @@ mod tests {
                 json!({"project": "sketchbook", "asset_id": "crane", "ref": "kite@1.0.0"})
             ),
             "Asset sketchbook/crane (kite@1.0.0): It was needed for an input of an asset."
+        );
+        assert_eq!(
+            shown("This is not a valid ref.", json!({"ref": "crane@1.0.0"})),
+            "Ref crane@1.0.0: This is not a valid ref."
         );
         assert_eq!(
             shown("Taken.", json!({"project": "harbor"})),

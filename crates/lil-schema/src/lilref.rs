@@ -95,18 +95,20 @@ fn json_string(s: &str) -> String {
 /// `r` is a sealed `lil://` ref that carries its content hash, written the canonical way.
 fn check_ref(r: &str) -> Result<(), String> {
     if !r.starts_with(SCHEME) {
-        return Err(format!("This is not a lil ref: `{r}`"));
+        return Err("Its ref doesn't start with the suite's lil scheme.".to_string());
     }
     match r.parse::<AssetRef>()? {
         AssetRef::Sealed {
             sha256: Some(_), ..
         } => Ok(()),
-        AssetRef::Sealed { sha256: None, .. } => Err(format!(
-            "`{r}` has no `#sha256=<hex>`: a .lilref names a sealed version with its content hash"
-        )),
-        AssetRef::Candidate { .. } => Err(format!(
-            "`{r}` is a candidate ref: candidates are for viewing only, a .lilref names a sealed version"
-        )),
+        AssetRef::Sealed { sha256: None, .. } => Err(
+            "Its ref has no `#sha256=<hex>`: a .lilref names a sealed version with its content hash"
+                .to_string(),
+        ),
+        AssetRef::Candidate { .. } => Err(
+            "Its ref is a candidate ref: candidates are for viewing only, a .lilref names a sealed version"
+                .to_string(),
+        ),
     }
 }
 

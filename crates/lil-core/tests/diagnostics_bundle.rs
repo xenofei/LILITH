@@ -3227,6 +3227,13 @@ fn names_given_to_the_tools_are_numbered_in_the_shareable_bundle() {
     assert_eq!(e["data"]["asset_id"], ASSET, "{e}");
     let gone = json!({"project": SLUG, "asset_id": "sample_other"});
     refused(&mut pipe, "asset.get", gone, "gone");
+    // A ref with no slash, which no path rule cuts, given to each tool that parses one.
+    let bare = format!("{ASSET}@1.0.0");
+    for tool in ["ref.resolve", "lilref.write"] {
+        let e = refused(&mut pipe, tool, json!({"ref": bare}), tool);
+        assert_eq!(e["code"], "ref.invalid", "{e}");
+        assert_eq!(e["data"]["ref"], bare, "{e}");
+    }
     let list = json!({"name": COLLECTION, "refs": [format!("{SLUG}/{ASSET}")]});
     pipe.tool_ok("collection.save", list.clone(), Some("save"));
     let taken = refused(&mut pipe, "collection.save", list, "again");

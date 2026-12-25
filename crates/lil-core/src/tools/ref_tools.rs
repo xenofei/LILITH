@@ -96,8 +96,7 @@ async fn resolve(ctx: &CallCtx, args: ResolveArgs) -> Result<(Resolved, String),
             let (AssetRef::Sealed { ws, .. } | AssetRef::Candidate { ws, .. }) = &parsed;
             if *ws != open.ws.id {
                 return Err(refused(format!(
-                    "This ref is of another workspace ({ws}); this session's workspace is {}. \
-                     The ref: `{text}`",
+                    "This ref is of another workspace ({ws}); this session's workspace is {}.",
                     open.ws.id
                 )));
             }
