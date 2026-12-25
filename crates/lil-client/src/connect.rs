@@ -947,7 +947,7 @@ fn unexpected_pending(method: &str) -> ClientError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
 
     use lil_protocol::CallerKind;
@@ -1039,13 +1039,24 @@ mod tests {
 
     /// A client connected to a fake server on a pipe of its own, named after `label`.
     async fn fake_pair(label: &str) -> (Client, NamedPipeServer) {
+        fake_pair_sharing(label, fake_hello().capabilities).await
+    }
+
+    /// [`fake_pair`], the fake server sharing `capabilities`.
+    pub(crate) async fn fake_pair_sharing(
+        label: &str,
+        capabilities: Vec<String>,
+    ) -> (Client, NamedPipeServer) {
         let name = format!(r"\\.\pipe\lil-client-unit-{}-{label}", std::process::id());
         let server = lil_platform::pipe::create_instance(&name, true).expect("fake server");
         let pipe = open_client(&name).expect("open the fake server");
         server.connect().await.expect("accept");
         let client = Client {
             conn: Conn::start(pipe),
-            hello: fake_hello(),
+            hello: HelloResult {
+                capabilities,
+                ..fake_hello()
+            },
             proof_warning: None,
         };
         (client, server)

@@ -25,6 +25,7 @@ mod conn;
 mod connect;
 pub mod doctor;
 pub mod session;
+pub mod waiting;
 mod workspace;
 
 use std::ffi::OsString;

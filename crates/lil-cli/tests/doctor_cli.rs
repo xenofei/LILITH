@@ -886,23 +886,76 @@ fn a_core_that_starts_while_the_workspace_question_is_asked_keeps_its_database()
     assert!(set_aside_files(&db).is_empty());
 }
 
-/// A workspace open that never finishes doesn't hang the doctor: it ends with the client's
-/// words for a core that doesn't answer, and says nothing about the workspace database.
-#[test] // spec: CORE-004
-fn a_workspace_open_that_never_finishes_ends_the_doctor() {
+/// Waits until `doctor` has said `line` on stderr; its next look is due after 15 s.
+fn said(doctor: &mut lil_testkit::LilChild, line: &str) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !doctor.stderr_so_far().lines().any(|l| l == line) {
+        let ended = doctor.wait(std::time::Duration::ZERO).is_some();
+        assert!(
+            !ended && std::time::Instant::now() < until,
+            "never said {line:?} (ended: {ended}): {}",
+            doctor.stderr_so_far()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// A slow first open is waited for past the client's start limit (10 s), as long as the core
+/// answers: the doctor says that it waits, says so again after 15 s, and goes on once the open is
+/// over.
+#[test] // spec: CORE-004, CORE-040
+fn a_slow_workspace_open_is_waited_for() {
     let env = TestEnv::with_label("Ünïcödé space");
     let db = default_workspace_db(&env);
     std::fs::write(&db, b"").unwrap();
     std::fs::write(beside(&db, "-journal"), JOURNAL_START).unwrap();
-    let (_core, _gate) = held_open(&env);
-    let out = env.lil(&["--non-interactive", "doctor"]);
-    assert_eq!(out.code, 2, "{out:?}");
-    assert_eq!(
-        out.stderr.trim_end(),
-        "The LILITH core did not answer in time.",
-        "{out:?}"
+    let (_core, gate) = held_open(&env);
+    let mut doctor = env.lil_spawn(&["--non-interactive", "doctor"]);
+    said(
+        &mut doctor,
+        "Still waiting for LILITH to open the workspace\u{2026}",
     );
-    assert!(!out.stdout.contains("workspace state database"), "{out:?}");
+    assert!(
+        doctor
+            .stderr_so_far()
+            .starts_with("Waiting for LILITH to open the workspace\u{2026}"),
+        "{}",
+        doctor.stderr_so_far()
+    );
+    std::fs::remove_file(beside(&db, "-journal")).unwrap();
+    release(&gate);
+    let lines = all_lines(&mut doctor);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == "ok: the workspace state database is healthy"),
+        "{lines:?}\n{}",
+        doctor.stderr_so_far()
+    );
+}
+
+/// A check held in the core (here by the open of its workspace) is waited for the same way,
+/// alone and with every other.
+#[test] // spec: CORE-040, QA-108
+fn a_slow_check_is_waited_for() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    default_workspace_db(&env);
+    let (_core, gate) = held_open(&env);
+    let mut whole = env.lil_spawn(&["--non-interactive", "doctor"]);
+    let mut one = env.lil_spawn(&["doctor", "--check", "git.repository"]);
+    for (doctor, first) in [
+        (&mut whole, "Checking the workspace\u{2026}"),
+        (&mut one, "Checking\u{2026}"),
+    ] {
+        said(doctor, "Still checking\u{2026}");
+        let said = doctor.stderr_so_far();
+        assert!(said.starts_with(first), "{said}");
+    }
+    release(&gate);
+    let is_git = "ok: not a git repository; git checks skipped";
+    let lines = all_lines(&mut whole);
+    assert!(lines.iter().any(|l| l == is_git), "{lines:?}");
+    assert_eq!(all_lines(&mut one), [is_git]);
 }
 
 /// A core that starts while the recovery question is on screen: after the `y`, SQLite's
