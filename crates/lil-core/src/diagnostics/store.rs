@@ -2208,6 +2208,20 @@ fn pinned_times(conn: &Connection, fixed: i64) -> rusqlite::Result<Vec<i64>> {
     .collect()
 }
 
+/// [`INCIDENT_MARGIN`] around each of `times` (Unix ms, ascending), no window touching another.
+pub(super) fn windows(times: &[i64]) -> Vec<(i64, i64)> {
+    let margin = ms_of(INCIDENT_MARGIN);
+    let mut windows: Vec<(i64, i64)> = Vec::new();
+    for at in times {
+        let (from, to) = (at.saturating_sub(margin), at.saturating_add(margin));
+        match windows.last_mut() {
+            Some(last) if from <= last.1 => last.1 = to,
+            _ => windows.push((from, to)),
+        }
+    }
+    windows
+}
+
 /// Lists in `temp.incident` the times whose events are kept with the pinned occurrences (module
 /// docs): [`INCIDENT_MARGIN`] around each, no window touching another, as far back as what the
 /// occurrences leave of [`PINNED_CAP`] holds their events; those events' bytes.
@@ -2216,17 +2230,8 @@ fn keep_incidents(conn: &Connection, fixed: i64) -> rusqlite::Result<u64> {
         "CREATE TEMP TABLE IF NOT EXISTS incident (from_at INTEGER PRIMARY KEY, to_at INTEGER); \
          DELETE FROM temp.incident;",
     )?;
-    let margin = ms_of(INCIDENT_MARGIN);
-    let mut windows: Vec<(i64, i64)> = Vec::new();
-    for at in pinned_times(conn, fixed)? {
-        let (from, to) = (at.saturating_sub(margin), at.saturating_add(margin));
-        match windows.last_mut() {
-            Some(last) if from <= last.1 => last.1 = to,
-            _ => windows.push((from, to)),
-        }
-    }
     let mut add = conn.prepare("INSERT INTO temp.incident VALUES (?1, ?2)")?;
-    for window in windows {
+    for window in windows(&pinned_times(conn, fixed)?) {
         add.execute(window)?;
     }
     let cap = i64::try_from(PINNED_CAP).unwrap_or(i64::MAX);
