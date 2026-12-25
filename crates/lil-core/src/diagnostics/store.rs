@@ -46,7 +46,8 @@
 //!   (topic, id) serves its `topics` filter, one ordered read per topic.
 //! - **Migration:** forward only. Before a migration from an older version the writer copies
 //!   the file to `diagnostics.db.v<old version>` with `VACUUM INTO` (an existing copy of that
-//!   version is kept); a new, empty file is no migration. A migrated file is then vacuumed
+//!   version is kept; the copy gets that name once it is whole, so an interrupted one is made
+//!   again); a new, empty file is no migration. A migrated file is then vacuumed
 //!   into `auto_vacuum = INCREMENTAL`, as a new file is made. A file of a newer version is
 //!   left alone, as a store that can't open (below).
 //! - **Pruning** ([`Store::prune`]) runs when the writer starts and every [`PRUNE_EVERY`] of the
@@ -67,12 +68,17 @@
 //! - **A store that can't open or write** (Appendix M): [`Store::open`] never fails. A file
 //!   that can't be opened, is read-only, is of a newer version or fails its migration gives a
 //!   store with the same tables in memory (SQLite `:memory:`) for the run; a write that fails
-//!   later moves the store to memory too, with a copy of what the file holds (as far as it
-//!   can still be read; empty tables when it can't) and that batch. [`Store::failed_writes`]
+//!   later moves the store to memory too, with a copy of what the file holds (each table that
+//!   can still be read; the others empty) and that batch. [`Store::failed_writes`]
 //!   counts a failed open, each write that failed on the file, and each batch kept in memory
 //!   after that, and the first failure of the run is handed once to the hook
 //!   Diagnostics sets ([`Store::set_unavailable_hook`]), which raises
 //!   `diagnostics.store_unavailable`.
+//! - **A damaged file** (one that isn't a database, or is malformed: at its open, in the rows a
+//!   start loads, or at a later write) is also set aside, as `diagnostics.db.damaged-<utc>`
+//!   beside it with its side files (`fsops::set_aside_db`), so the next start makes a new one;
+//!   the reason handed to the hook names it. This run stays in memory. Nothing is deleted, and
+//!   any other file that can't be used stays where it is.
 //!
 //! Every other module reports through `Diagnostics`; none names the store.
 
@@ -84,7 +90,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lil_platform::Clock;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 
 use crate::events::EventSink;
 use crate::store::fsops;
@@ -701,13 +707,20 @@ impl Store {
     pub fn open(path: &Path, clock: Arc<dyn Clock>) -> Store {
         let (conn, why) = match open_file(path) {
             Ok(conn) => (conn, None),
-            Err(why) => (
-                memory().expect("SQLite opens in memory"),
-                Some(format!(
-                    "{STORE_FILE} can't be opened ({why}); this run's diagnostics are kept in \
-                     memory"
-                )),
-            ),
+            Err(Unusable { why, damaged }) => {
+                let aside = if damaged {
+                    set_aside(path, &*clock)
+                } else {
+                    String::new()
+                };
+                (
+                    memory().expect("SQLite opens in memory"),
+                    Some(format!(
+                        "{STORE_FILE} can't be opened ({why}); this run's diagnostics are kept \
+                         in memory{aside}"
+                    )),
+                )
+            }
         };
         // `events` is AUTOINCREMENT: a new row's id is above every id the table ever gave, so
         // above this one, even once the writer's first prune (after this) has emptied the table.
@@ -1325,53 +1338,114 @@ fn create(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "user_version", USER_VERSION)
 }
 
-/// A new in-memory store holding what the file at `file` holds, as far as it can be read;
-/// with empty tables when it can't (module docs).
+/// A new in-memory store holding what the file at `file` holds: each table that can be read,
+/// the others empty (module docs).
 fn memory_from(file: Option<&Path>) -> rusqlite::Result<Connection> {
     let conn = memory()?;
-    match file.map(|f| copy_into(&conn, f)) {
-        Some(Err(_)) => {
-            drop(conn);
-            memory()
-        }
-        _ => Ok(conn),
+    if let Some(file) = file
+        && let Err(e) = copy_into(&conn, file)
+    {
+        tracing::warn!(error = %e, "{STORE_FILE} can't be read into memory");
     }
+    Ok(conn)
 }
 
-/// Copies every table of the file at `file` into `conn`'s, in one transaction.
+/// Copies every table of the file at `file` into `conn`'s, each by itself: one that can't be
+/// read (a damaged page) stays empty.
 fn copy_into(conn: &Connection, file: &Path) -> rusqlite::Result<()> {
     let name = file
         .to_str()
         .ok_or_else(|| rusqlite::Error::InvalidPath(file.to_path_buf()))?;
     conn.execute("ATTACH DATABASE ?1 AS disk", [name])?;
-    let copied = conn.unchecked_transaction().and_then(|tx| {
-        for table in TABLES {
-            tx.execute(
-                &format!("INSERT INTO main.{table} SELECT * FROM disk.{table}"),
-                [],
-            )?;
-        }
-        // The ids the file gave, so the copy never gives one again (an emptied table's too).
-        let given: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM disk.sqlite_master WHERE name = 'sqlite_sequence')",
+    for table in TABLES {
+        if let Err(e) = conn.execute(
+            &format!("INSERT INTO main.{table} SELECT * FROM disk.{table}"),
             [],
-            |r| r.get(0),
-        )?;
-        if given {
-            tx.execute("DELETE FROM main.sqlite_sequence", [])?;
-            tx.execute(
-                "INSERT INTO main.sqlite_sequence SELECT * FROM disk.sqlite_sequence",
-                [],
-            )?;
+        ) {
+            tracing::warn!(table, error = %e, "a table of {STORE_FILE} can't be read");
         }
-        tx.commit()
-    });
-    let detached = conn.execute("DETACH DATABASE disk", []);
-    copied.and(detached.map(|_| ()))
+    }
+    // The ids the file gave, so the copy never gives one again (an emptied table's too).
+    let given: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM disk.sqlite_master WHERE name = 'sqlite_sequence')",
+        [],
+        |r| r.get(0),
+    )?;
+    if given {
+        conn.execute("DELETE FROM main.sqlite_sequence", [])?;
+        conn.execute(
+            "INSERT INTO main.sqlite_sequence SELECT * FROM disk.sqlite_sequence",
+            [],
+        )?;
+    }
+    conn.execute("DETACH DATABASE disk", []).map(|_| ())
+}
+
+/// Why the file can't be used ([`open_file`]).
+struct Unusable {
+    why: String,
+    /// It isn't a database, or is malformed: it is set aside (module docs).
+    damaged: bool,
+}
+
+impl From<rusqlite::Error> for Unusable {
+    fn from(e: rusqlite::Error) -> Unusable {
+        Unusable {
+            damaged: is_damaged(&e),
+            why: e.to_string(),
+        }
+    }
+}
+
+impl From<String> for Unusable {
+    fn from(why: String) -> Unusable {
+        Unusable {
+            why,
+            damaged: false,
+        }
+    }
+}
+
+impl Unusable {
+    /// `e`, met while `doing`.
+    fn at(doing: &str, e: &rusqlite::Error) -> Unusable {
+        Unusable {
+            damaged: is_damaged(e),
+            why: format!("{doing}: {e}"),
+        }
+    }
+}
+
+/// Whether `e` says the file isn't a database (`SQLITE_NOTADB`) or is malformed
+/// (`SQLITE_CORRUPT`).
+fn is_damaged(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+    )
+}
+
+/// Sets the damaged file at `path`, which no connection holds, aside (module docs); what it
+/// returns ends the reason the store is in memory with where the file went.
+fn set_aside(path: &Path, clock: &dyn Clock) -> String {
+    let stamp = lil_schema::time::compact(ms(clock.utc_now()).div_euclid(1000));
+    match fsops::set_aside_db(path, &stamp) {
+        Ok(_) => format!(
+            ". The file is damaged, so it was set aside in its folder as \
+             {STORE_FILE}.damaged-{stamp}, and the next start makes a new one"
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "the damaged {STORE_FILE} can't be set aside");
+            format!(
+                ". The file is damaged and can't be set aside ({})",
+                e.kind()
+            )
+        }
+    }
 }
 
 /// The file at `path`, opened, migrated forward and checked; `Err` says why it can't be used.
-fn open_file(path: &Path) -> Result<Connection, String> {
+fn open_file(path: &Path) -> Result<Connection, Unusable> {
     if let Some(parent) = path.parent() {
         fsops::ensure_dir(parent).map_err(|e| format!("its folder can't be made: {e}"))?;
     }
@@ -1380,66 +1454,73 @@ fn open_file(path: &Path) -> Result<Connection, String> {
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| e.to_string())?;
+    )?;
     // SQLite opens a write-protected file read-only rather than failing.
-    if conn
-        .is_readonly(rusqlite::MAIN_DB)
-        .map_err(|e| e.to_string())?
-    {
-        return Err("the file is read-only".to_string());
+    if conn.is_readonly(rusqlite::MAIN_DB)? {
+        return Err("the file is read-only".to_string().into());
     }
-    conn.busy_timeout(BUSY_TIMEOUT).map_err(|e| e.to_string())?;
-    let version: i64 = conn
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .map_err(|e| e.to_string())?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version > USER_VERSION {
-        return Err(format!(
-            "user_version {version} is newer than this core's {USER_VERSION}"
-        ));
+        return Err(
+            format!("user_version {version} is newer than this core's {USER_VERSION}").into(),
+        );
     }
-    let tables: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
+    let tables: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'",
+        [],
+        |r| r.get(0),
+    )?;
     let fresh = version == 0 && tables == 0;
     if fresh {
         // Only an empty file takes a new vacuum mode without a VACUUM.
-        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
-            .map_err(|e| e.to_string())?;
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
     }
-    let _mode: String = conn
-        .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
-        .map_err(|e| e.to_string())?;
-    conn.pragma_update(None, "synchronous", "NORMAL")
-        .map_err(|e| e.to_string())?;
+    let _mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
     if version < USER_VERSION {
         if !fresh {
             copy_before_migration(&conn, path, version)?;
         }
         migrate(&mut conn, version)?;
-        let vacuum: i64 = conn
-            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
-            .map_err(|e| e.to_string())?;
+        let vacuum: i64 = conn.pragma_query_value(None, "auto_vacuum", |r| r.get(0))?;
         if vacuum != 2 {
             // An older file takes the vacuum mode of a new one with a VACUUM.
             conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
-                .map_err(|e| format!("the vacuum after the migration failed: {e}"))?;
+                .map_err(|e| Unusable::at("the vacuum after the migration failed", &e))?;
         }
     }
+    let in_table = |table: &str, e: &rusqlite::Error| Unusable::at(&format!("table {table}"), e);
     for table in TABLES {
         conn.prepare(&format!("SELECT * FROM {table} LIMIT 0"))
-            .map_err(|e| format!("table {table}: {e}"))?;
+            .map_err(|e| in_table(table, &e))?;
     }
     // A file an earlier build of version 1 made may lack a later column: it isn't used.
     for (table, columns) in CHECKED_COLUMNS {
         conn.prepare(&format!("SELECT {columns} FROM {table} LIMIT 0"))
-            .map_err(|e| format!("table {table}: {e}"))?;
+            .map_err(|e| in_table(table, &e))?;
+    }
+    // What a start loads whole: a damaged page there would read as no findings.
+    for table in LOADED {
+        read_whole(&conn, table).map_err(|e| in_table(table, &e))?;
     }
     Ok(conn)
+}
+
+/// The tables Diagnostics loads whole at a start.
+const LOADED: [&str; 4] = ["findings", "finding_keys", "fix_runs", "heartbeats"];
+
+/// Reads every value of `table`.
+fn read_whole(conn: &Connection, table: &str) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(&format!("SELECT * FROM {table}"))?;
+    let columns = stmt.column_count();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        for i in 0..columns {
+            row.get_ref(i)?;
+        }
+    }
+    Ok(())
 }
 
 /// `diagnostics.db.v<version>` beside `path`, the copy made before a migration.
@@ -1449,8 +1530,9 @@ pub fn migration_copy(path: &Path, version: i64) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Copies the file, at `version`, with `VACUUM INTO` (module docs).
-fn copy_before_migration(conn: &Connection, path: &Path, version: i64) -> Result<(), String> {
+/// Copies the file, at `version`, with `VACUUM INTO` (module docs): into `<copy>.part`, which
+/// `VACUUM INTO` neither flushes nor removes when it is interrupted, and from there whole.
+fn copy_before_migration(conn: &Connection, path: &Path, version: i64) -> Result<(), Unusable> {
     let copy = migration_copy(path, version);
     if copy
         .try_exists()
@@ -1459,27 +1541,40 @@ fn copy_before_migration(conn: &Connection, path: &Path, version: i64) -> Result
         // A copy of this version was made by an earlier attempt: it is kept as it is.
         return Ok(());
     }
-    let target = copy
+    let failed = |e: std::io::Error| format!("the copy before the migration failed: {e}");
+    let mut part = copy.clone().into_os_string();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    if part.try_exists().map_err(failed)? {
+        fsops::remove_file(&part).map_err(failed)?;
+    }
+    let target = part
         .to_str()
         .ok_or_else(|| "the copy's path isn't Unicode".to_string())?;
     conn.execute("VACUUM INTO ?1", [target])
-        .map_err(|e| format!("the copy before the migration failed: {e}"))?;
+        .map_err(|e| Unusable::at("the copy before the migration failed", &e))?;
+    fsops::move_new_flushed(&part, &copy).map_err(failed)?;
     Ok(())
 }
 
 /// Brings `conn` from `from` to [`USER_VERSION`], each step and its `user_version` in one
 /// transaction.
-fn migrate(conn: &mut Connection, from: i64) -> Result<(), String> {
+fn migrate(conn: &mut Connection, from: i64) -> Result<(), Unusable> {
     for version in from..USER_VERSION {
         let step = usize::try_from(version)
             .ok()
             .and_then(|v| MIGRATIONS.get(v))
             .ok_or_else(|| format!("no migration from user_version {version}"))?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let tx = conn.transaction()?;
         tx.execute_batch(step)
             .and_then(|()| tx.pragma_update(None, "user_version", version + 1))
             .and_then(|()| tx.commit())
-            .map_err(|e| format!("the migration from user_version {version} failed: {e}"))?;
+            .map_err(|e| {
+                Unusable::at(
+                    &format!("the migration from user_version {version} failed"),
+                    &e,
+                )
+            })?;
     }
     Ok(())
 }
@@ -1494,7 +1589,7 @@ fn used_bytes(conn: &Connection) -> rusqlite::Result<i64> {
 
 /// The writer (module docs).
 fn write_loop(shared: &Shared, rx: &Receiver<Command>, clock: &dyn Clock) {
-    run(shared, |conn| prune(conn, ms(clock.utc_now())));
+    run(shared, clock, |conn| prune(conn, ms(clock.utc_now())));
     let mut pending: Vec<Row> = Vec::new();
     let mut batch_due: Option<Instant> = None;
     let mut prune_due = clock.monotonic() + PRUNE_EVERY;
@@ -1507,7 +1602,7 @@ fn write_loop(shared: &Shared, rx: &Receiver<Command>, clock: &dyn Clock) {
         // The hourly prune, by the clock, before the command: a flush that woke the writer
         // past the hour answers after it.
         if clock.monotonic() >= prune_due {
-            run(shared, |conn| prune(conn, ms(clock.utc_now())));
+            run(shared, clock, |conn| prune(conn, ms(clock.utc_now())));
             prune_due = clock.monotonic() + PRUNE_EVERY;
         }
         match command {
@@ -1519,12 +1614,12 @@ fn write_loop(shared: &Shared, rx: &Receiver<Command>, clock: &dyn Clock) {
                 batch_due.get_or_insert_with(|| Instant::now() + BATCH_EVERY);
             }
             Ok(Command::Flush(done)) => {
-                commit(shared, &mut pending, &mut batch_due);
+                commit(shared, clock, &mut pending, &mut batch_due);
                 let _ = done.send(());
             }
             Ok(Command::Prune(now_ms, done)) => {
-                commit(shared, &mut pending, &mut batch_due);
-                run(shared, |conn| prune(conn, now_ms));
+                commit(shared, clock, &mut pending, &mut batch_due);
+                run(shared, clock, |conn| prune(conn, now_ms));
                 let _ = done.send(());
             }
             Ok(Command::Close) | Err(RecvTimeoutError::Disconnected) => {
@@ -1534,7 +1629,7 @@ fn write_loop(shared: &Shared, rx: &Receiver<Command>, clock: &dyn Clock) {
                     let _lines = shared.lines();
                     shared.writer_gone.store(true, Ordering::SeqCst);
                 }
-                commit(shared, &mut pending, &mut batch_due);
+                commit(shared, clock, &mut pending, &mut batch_due);
                 shared.close_reader();
                 if let Some(conn) = shared.conn().take() {
                     let _ = conn.close();
@@ -1546,14 +1641,19 @@ fn write_loop(shared: &Shared, rx: &Receiver<Command>, clock: &dyn Clock) {
         let now = Instant::now();
         let waiting = pending.len() + shared.lines().len();
         if waiting >= BATCH_ROWS || batch_due.is_some_and(|due| due <= now) {
-            commit(shared, &mut pending, &mut batch_due);
+            commit(shared, clock, &mut pending, &mut batch_due);
         }
     }
 }
 
 /// Commits the pending rows, and the events the sink queued, in one transaction (module docs:
 /// a failure moves the store to memory with them).
-fn commit(shared: &Shared, pending: &mut Vec<Row>, batch_due: &mut Option<Instant>) {
+fn commit(
+    shared: &Shared,
+    clock: &dyn Clock,
+    pending: &mut Vec<Row>,
+    batch_due: &mut Option<Instant>,
+) {
     *batch_due = None;
     let lines = std::mem::replace(&mut *shared.lines(), Vec::with_capacity(BATCH_ROWS));
     let texts: Vec<String> = {
@@ -1578,7 +1678,7 @@ fn commit(shared: &Shared, pending: &mut Vec<Row>, batch_due: &mut Option<Instan
         return;
     }
     let in_memory = shared.memory_only.load(Ordering::SeqCst);
-    run(shared, |conn| insert(conn, &rows));
+    run(shared, clock, |conn| insert(conn, &rows));
     if in_memory {
         // A batch that couldn't go to the file (module docs).
         shared.failed_writes.fetch_add(1, Ordering::SeqCst);
@@ -1587,8 +1687,9 @@ fn commit(shared: &Shared, pending: &mut Vec<Row>, batch_due: &mut Option<Instan
 
 /// Runs `step` on the store's connection. When it fails on the file, the failure is counted,
 /// the store moves to memory with a copy of the file's rows, and `step` runs again there (a
-/// step that fails in memory too is given up).
-fn run(shared: &Shared, step: impl Fn(&mut Connection) -> rusqlite::Result<()>) {
+/// step that fails in memory too is given up). A file it finds damaged is set aside (module
+/// docs).
+fn run(shared: &Shared, clock: &dyn Clock, step: impl Fn(&mut Connection) -> rusqlite::Result<()>) {
     let failed = {
         let mut guard = shared.conn();
         let Some(conn) = guard.as_mut() else {
@@ -1616,8 +1717,16 @@ fn run(shared: &Shared, step: impl Fn(&mut Connection) -> rusqlite::Result<()>) 
         }
     };
     if let Some(e) = failed {
+        // Both connections are closed before the file is moved.
+        shared.memory_only.store(true, Ordering::SeqCst);
+        shared.close_reader();
+        let aside = match &shared.file {
+            Some(file) if is_damaged(&e) => set_aside(file, clock),
+            _ => String::new(),
+        };
         shared.went_to_memory(format!(
-            "a write to {STORE_FILE} failed ({e}); this run's diagnostics are kept in memory"
+            "a write to {STORE_FILE} failed ({e}); this run's diagnostics are kept in \
+             memory{aside}"
         ));
     }
 }
