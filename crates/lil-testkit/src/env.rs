@@ -21,9 +21,10 @@
 //! ([`sweep`]): in the temporary folder and in the real local folder, every folder named
 //! `lil-testenv-*` or `LILITH-test-<id>`, and the registry root of each id they name, looked up
 //! by its exact name (a root without an owner, an older test kit's, goes with the folder that
-//! names it too). A few at a time, under a cross-process lock and at most every 10 minutes
-//! ([`sweep_when_due`]). It also renames a long leftovers log to `<log>.old` and cuts that copy
-//! to its tail ([`trim_log`]).
+//! names it too). A few at a time, under a cross-process lock: the next processes go on at once
+//! until all ids had their turn, and then none sweeps for 10 minutes ([`sweep_when_due`]). It
+//! also renames a long leftovers log to `<log>.old` and cuts that copy to its tail
+//! ([`trim_log`]).
 //!
 //! A registry root with no folder left is never found that way, and stays. Finding it takes a
 //! listing of `HKCU\Software`, which can take seconds while other tests write their keys there and
@@ -682,8 +683,8 @@ const FOLDER_PREFIX: &str = "lil-testenv-";
 /// `LILITH-test-<id>`.
 const QT_CACHE_PREFIX: &str = "LILITH-test-";
 
-/// How many ids one sweep looks up at most, and how many folders it removes at most, so that a
-/// temporary folder full of leftovers doesn't hold up the test whose process sweeps.
+/// How many ids one sweep looks up at most, and after how many removed folders it begins no other
+/// id, so that a temporary folder full of leftovers doesn't hold up the test whose process sweeps.
 const SWEEP_LIMIT: usize = 40;
 
 /// The leftovers log is renamed to `<log>.old`, and that copy cut to [`LOG_KEEP`] bytes, once the
@@ -691,11 +692,11 @@ const SWEEP_LIMIT: usize = 40;
 const LOG_LIMIT: u64 = 4 * 1024 * 1024;
 const LOG_KEEP: u64 = 1024 * 1024;
 
-/// How long after a sweep the next one is due.
+/// How long after a sweep that got through everything the next one is due.
 const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
 
 /// The file whose modification time is when the last sweep that ended began, and whose text is
-/// the id it ended at, in the system temporary folder.
+/// the id it ended at (empty when it got through everything), in the system temporary folder.
 const SWEEP_STAMP: &str = "lil-testkit-last-sweep";
 
 /// The mutex that lets one process at a time sweep and trim the log.
@@ -844,7 +845,8 @@ fn remove_root(id: &str) -> std::io::Result<()> {
 /// What a [`sweep`] has to say.
 #[derive(Debug, Default)]
 pub struct Swept {
-    /// The last id it looked up: the next sweep begins after it.
+    /// The last id it looked up, for the next sweep to begin after; empty when no id was left
+    /// after it, so the round is complete.
     pub last: String,
     /// The registry roots it couldn't read or remove, with why.
     pub failed: Vec<(String, String)>,
@@ -863,9 +865,11 @@ pub struct Swept {
 /// - The root goes before its folders, and while it stays, for whatever reason, they stay: a
 ///   sweep killed part-way, or a root that can't be read or removed, leaves what leads to it.
 ///
-/// At most `limit` ids are looked up and at most `limit` folders removed, in the order of the ids,
-/// from the first one after `after` and round to it again. So ids that have to stay are passed by,
-/// and every id has its turn however many of them there are.
+/// The ids have their turn in their order, from the first one after `after`. The sweep ends once
+/// `limit` ids are looked up or `limit` folders removed (all of an id's go together), and the next
+/// one goes on from there. A round is complete when a sweep gets past the highest id. So ids that
+/// have to stay are passed by, once a round however many there are, and one that is new behind the
+/// sweep waits for the next round.
 pub fn sweep(
     entries: Vec<SweepEntry>,
     after: &str,
@@ -881,19 +885,16 @@ pub fn sweep(
         }
     }
     ids.retain(|_, folders| folders.iter().any(|f| old(&f)));
-    let turn = ids
-        .range::<str, _>((Bound::Excluded(after), Bound::Unbounded))
-        .chain(ids.range::<str, _>((Bound::Unbounded, Bound::Included(after))));
-    let mut swept = Swept {
-        last: after.to_string(),
-        failed: Vec::new(),
-    };
-    let mut room = limit;
-    for (id, folders) in turn.take(limit) {
-        if room == 0 {
+    let turn = ids.range::<str, _>((Bound::Excluded(after), Bound::Unbounded));
+    let mut swept = Swept::default();
+    let mut last = after;
+    let mut removed = 0;
+    for (looked_up, (id, folders)) in turn.enumerate() {
+        if looked_up >= limit || removed >= limit {
+            swept.last = last.to_string();
             break;
         }
-        swept.last.clone_from(id);
+        last = id;
         let root_gone = left.root(id).and_then(|root| match root {
             None => Ok(true),
             Some(root)
@@ -906,8 +907,8 @@ pub fn sweep(
         });
         match root_gone {
             Ok(true) => {
-                for folder in folders.iter().filter(old).take(room) {
-                    room -= 1;
+                for folder in folders.iter().filter(old) {
+                    removed += 1;
                     left.remove_folder(&folder.path);
                 }
             }
@@ -991,13 +992,15 @@ pub fn orphaned_keys(
 }
 
 /// Runs `sweep` for the first `TestEnv` of a process, unless the stamp in `stamp_dir` says a
-/// sweep began less than [`SWEEP_EVERY`] ago, so that not every test waits for one. One process at
-/// a time sweeps: one that finds the mutex `lock` taken skips it and doesn't wait.
+/// sweep that got through everything began less than [`SWEEP_EVERY`] ago, so that not every test
+/// waits for one. One process at a time sweeps: one that finds the mutex `lock` taken skips it and
+/// doesn't wait.
 ///
-/// `sweep` gets the id the last one ended at (empty when that isn't known) and gives the id it
-/// ended at itself. The stamp is written then, so the next process makes up for a sweep that
-/// failed or was killed. A stamp from the future (a clock set back) counts as old, and one that
-/// can't be read or written as none: nothing here fails a test.
+/// `sweep` gets the id the last one ended at (empty when that got through everything or isn't
+/// known) and gives the id it ended at itself, or an empty text when it got through everything.
+/// The stamp is written then, so the next process makes up for a sweep that failed or was killed.
+/// A stamp from the future (a clock set back) counts as old, and one that can't be read or written
+/// as none: nothing here fails a test.
 pub fn sweep_when_due(
     lock: &str,
     stamp_dir: &Path,
@@ -1010,14 +1013,17 @@ pub fn sweep_when_due(
     };
     let stamp = stamp_dir.join(SWEEP_STAMP);
     let now = clock();
+    let ended_at = std::fs::read_to_string(&stamp).unwrap_or_default();
     let last = std::fs::metadata(&stamp).and_then(|m| m.modified());
-    if last.is_ok_and(|last| {
-        now.duration_since(last)
-            .is_ok_and(|since| since < SWEEP_EVERY)
-    }) {
+    if ended_at.is_empty()
+        && last.is_ok_and(|last| {
+            now.duration_since(last)
+                .is_ok_and(|since| since < SWEEP_EVERY)
+        })
+    {
         return;
     }
-    match sweep(&std::fs::read_to_string(&stamp).unwrap_or_default()) {
+    match sweep(&ended_at) {
         Ok(ended_at) => {
             let _ = std::fs::File::create(&stamp).and_then(|mut f| {
                 f.write_all(ended_at.as_bytes())?;
