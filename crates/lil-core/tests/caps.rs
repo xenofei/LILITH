@@ -1159,6 +1159,62 @@ async fn a_caps_key_that_is_not_a_cap_is_reported_once_each_time_it_appears() {
     assert_eq!(occurrences(&d), 3);
 }
 
+#[tokio::test(flavor = "multi_thread")] // spec: QA-106, CORE-087
+async fn caps_that_cant_be_used_are_reported_once_each_time_they_appear() {
+    let rig = Rig::new("[caps]\nmonthly = \"ten\"\nper_call_max = \"ten\"\n");
+    let d = diagnostics(&rig);
+    for _ in 0..5 {
+        rig.caps.display_currency();
+    }
+    let f = the_finding(&d).expect("the unusable caps are reported");
+    assert_eq!(
+        (f.code.as_str(), f.place.as_str(), f.occurrences),
+        ("store.file_unusable", "file:suite.toml", 1),
+        "one change, one report"
+    );
+    // A file that can't be read blocks every paid call too.
+    let write = |bytes: &[u8]| lil_testkit::files::write_file(&rig.env.env.suite_toml(), bytes);
+    write(b"[caps]\nmonthly = \"\xff\"\n");
+    for _ in 0..3 {
+        rig.caps.display_currency();
+    }
+    assert_eq!(occurrences(&d), 2);
+    // Corrected, then unusable again: reported again.
+    write(MONTHLY_1.as_bytes());
+    rig.caps.display_currency();
+    write(b"[caps]\nmonthly = \"ten\"\n");
+    rig.caps.display_currency();
+    rig.caps.display_currency();
+    assert_eq!(occurrences(&d), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")] // spec: QA-106, QA-114
+async fn money_settings_that_cant_be_read_are_reported_and_no_good_run() {
+    let rig = Rig::new(MONTHLY_1);
+    let d = diagnostics(&rig);
+    let write = |bytes: &[u8]| lil_testkit::files::write_file(&rig.env.env.suite_toml(), bytes);
+    write(b"[money]\ndisplay_currency = \"\xff\"\n");
+    for _ in 0..6 {
+        rig.meter.money_settings().await;
+    }
+    let f = the_finding(&d).expect("the unreadable file is reported");
+    assert_eq!(
+        (f.code.as_str(), f.place.as_str(), f.occurrences),
+        ("store.file_unusable", "file:suite.toml", 1)
+    );
+    // Reads that fail again are no good runs: a claimed fix stays unproved.
+    d.mark_fixed(&f.id).expect("the finding is claimed");
+    for _ in 0..6 {
+        rig.meter.money_settings().await;
+    }
+    assert_eq!(the_finding(&d).unwrap().state, State::Verifying);
+    write(MONTHLY_1.as_bytes());
+    for _ in 0..5 {
+        rig.meter.money_settings().await;
+    }
+    assert_eq!(the_finding(&d).unwrap().state, State::VerifiedFixed);
+}
+
 #[tokio::test(flavor = "multi_thread")] // spec: QA-106
 async fn a_money_entry_left_out_is_reported_once_each_time_it_appears() {
     let currency = |code: &str| format!("[money]\ndisplay_currency = \"{code}\"\n");

@@ -273,6 +273,11 @@ struct Shared {
 /// `watch.rescan_failed`'s failure mode).
 pub const BEFORE_RESCAN: &str = "watch.before_rescan";
 
+/// The operation that writes an outside edit to its asset's manifest, on the edited file
+/// (`core.record_failed`), and the one that writes which agent made it.
+const RECORD_EDIT: &str = "watch.record_edit";
+const RECORD_AUTHOR: Op<'static> = Op::of("watch.record_author");
+
 /// The operation that re-checks the index's parked paths, after a batch or on the background
 /// tick, with or without a watcher: its `core.upkeep_failed` reports and passes (QA-114).
 pub(crate) const RETRY_PARKED: &str = "index.retry_parked";
@@ -1124,16 +1129,47 @@ impl Shared {
             .edit_manifest(&manifest, &edit, Writer::Other)
             .await
         {
-            Ok(_) if claimed.load(Ordering::SeqCst) => {
-                lock(&self.unclaimed).remove(&path_key(path.as_str()));
-                tracing::info!(path = %path, kind = actor.kind.as_str(), "a recorded human edit was claimed by the agent that reported it");
-                self.publish_asset(path, json!({"kind": "manifest"}));
+            Ok(_) => {
+                self.store
+                    .diagnostics()
+                    .passed(&codes::CORE_RECORD_FAILED, RECORD_AUTHOR);
+                if claimed.load(Ordering::SeqCst) {
+                    lock(&self.unclaimed).remove(&path_key(path.as_str()));
+                    tracing::info!(path = %path, kind = actor.kind.as_str(), "a recorded human edit was claimed by the agent that reported it");
+                    self.publish_asset(path, json!({"kind": "manifest"}));
+                }
             }
-            Ok(_) => {}
+            // A manifest that is broken or gone has its own finding, or none is due.
+            Err(StoreError::NeedsRepair(_)) => {
+                tracing::info!(path = %path, "the actor of a recorded human edit wasn't written: the manifest needs repair");
+            }
             Err(e) => {
-                tracing::info!(path = %path, error = %e, "the actor of a recorded human edit couldn't be written");
+                tracing::warn!(path = %path, error = %e, "the actor of a recorded human edit couldn't be written");
+                let diagnostics = self.store.diagnostics();
+                diagnostics.report(
+                    &codes::CORE_RECORD_FAILED, RECORD_AUTHOR,
+                    &format!("Which agent made an outside edit couldn't be written to its asset's manifest, so the edit counts as made by hand ({e}): {path}"),
+                    json!({"path": path.as_str()}),
+                );
             }
         }
+    }
+
+    /// An outside edit of `path` that couldn't be written to its asset's manifest: reported,
+    /// each time a scan tries again and fails. A manifest that is broken or gone (its asset
+    /// moved meanwhile) isn't this failure: a broken one has its own finding.
+    fn unrecorded(&self, path: &WsPath, e: &StoreError) {
+        if matches!(e, StoreError::NeedsRepair(_)) {
+            tracing::info!(path = %path, error = %e, "a human edit can't be recorded: its manifest needs repair");
+            return;
+        }
+        tracing::warn!(path = %path, error = %e, "a human edit couldn't be recorded in its manifest");
+        let diagnostics = self.store.diagnostics();
+        diagnostics.report(
+            &codes::CORE_RECORD_FAILED, Op::new(RECORD_EDIT, path.as_str()),
+            &format!("An edit made outside the suite couldn't be written to its asset's manifest; a later scan tries again ({e}): {path}"),
+            json!({"path": path.as_str()}),
+        );
     }
 
     /// A whole-workspace reconcile, every manifest re-parsed first, then a decision for every
@@ -1562,7 +1598,7 @@ impl Shared {
                 return;
             }
             Err(e) => {
-                tracing::info!(path = %path, error = %e, "a human edit can't be recorded: its manifest can't be read");
+                self.unrecorded(path, &e);
                 return;
             }
         }
@@ -1613,7 +1649,13 @@ impl Shared {
             .store
             .edit_manifest(manifest, &edit, Writer::Other)
             .await
-        {
+            // The edit of this file is written: that settles a failure to write it before.
+            .inspect(|_| {
+                self.store.diagnostics().settled(
+                    &codes::CORE_RECORD_FAILED,
+                    Op::new(RECORD_EDIT, path.as_str()),
+                );
+            }) {
             Ok(_) if claimed.load(Ordering::SeqCst) => {
                 lock(&self.unclaimed).remove(&path_key(path.as_str()));
                 self.accept(path, sha256, FileState::HumanEdit).await;
@@ -1640,9 +1682,7 @@ impl Shared {
                     }),
                 );
             }
-            Err(e) => {
-                tracing::info!(path = %path, error = %e, "a human edit couldn't be recorded in its manifest");
-            }
+            Err(e) => self.unrecorded(path, &e),
         }
     }
 

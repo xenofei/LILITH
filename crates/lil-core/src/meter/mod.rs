@@ -736,27 +736,32 @@ impl Meter {
     }
 
     /// `suite.toml`'s `[money]` and `[[fixed_costs]]`, read now (a file that can't be read or
-    /// parsed gives the defaults, logged). A file that doesn't parse, and each entry left out,
-    /// is reported when a read first finds it ([`newly_found`]).
+    /// parsed gives the defaults, logged). A file that can't be read or doesn't parse, and each
+    /// entry left out, is reported when a read first finds it ([`newly_found`]). No file is no
+    /// settings.
     pub async fn money_settings(&self) -> MoneySettings {
         let env = self.env.clone();
         let text = tokio::task::spawn_blocking(move || env.read_suite_toml())
             .await
-            .ok();
-        let (money, unparsed) = match text {
-            Some(Ok(text)) => match SuiteToml::parse(&text) {
-                Ok(suite) => (MoneySettings::from_suite_toml(&suite), None),
-                Err(e) => (MoneySettings::default(), Some(e.to_string())),
-            },
-            _ => (MoneySettings::default(), None),
-        };
-        // A file that doesn't parse counts as one problem, whatever its error says.
+            .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+        // A file that can't be read, or doesn't parse, counts as one problem, whatever its
+        // error says.
+        const UNREAD: &str = "\u{0}unread";
         const UNPARSED: &str = "\u{0}unparsed";
+        let (money, unusable) = match text {
+            Ok(text) => match SuiteToml::parse(&text) {
+                Ok(suite) => (MoneySettings::from_suite_toml(&suite), None),
+                Err(e) => (MoneySettings::default(), Some((UNPARSED, e.to_string()))),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (MoneySettings::default(), None),
+            Err(e) => (MoneySettings::default(), Some((UNREAD, e.to_string()))),
+        };
         let mut problems = money.left_out.clone();
-        if unparsed.is_some() {
-            problems.push(UNPARSED.to_string());
+        if let Some((problem, _)) = &unusable {
+            problems.push((*problem).to_string());
         }
-        // Read, parsed and every money entry usable: a good run of the reading (QA-114).
+        // No file, or read, parsed and every money entry usable: a good run of the reading
+        // (QA-114).
         if problems.is_empty() {
             self.diagnostics(None).file("suite.toml").passed(
                 &codes::STORE_FILE_UNUSABLE,
@@ -764,16 +769,18 @@ impl Meter {
             );
         }
         for problem in newly_found(&self.money_problems, &problems) {
-            if problem == UNPARSED {
-                let e = unparsed.as_deref().unwrap_or_default();
-                tracing::warn!(error = %e, "suite.toml doesn't parse; [money] has its defaults");
+            if let Some((_, e)) = unusable.as_ref().filter(|(p, _)| *p == problem) {
+                let what = if problem == UNREAD {
+                    "can't be read"
+                } else {
+                    "doesn't parse"
+                };
+                tracing::warn!(error = %e, "suite.toml {what}; [money] has its defaults");
                 let diagnostics = self.diagnostics(None).file("suite.toml");
                 diagnostics.report(
                     &codes::STORE_FILE_UNUSABLE,
                     Op::of("meter.read_money_settings"),
-                    &format!(
-                        "suite.toml doesn't parse, so the money settings keep their defaults: {e}"
-                    ),
+                    &format!("suite.toml {what}, so the money settings keep their defaults: {e}"),
                     json!({"file": "suite.toml"}),
                 );
             } else {
