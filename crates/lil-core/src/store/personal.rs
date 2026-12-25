@@ -198,6 +198,11 @@ impl Personal {
     /// `store.path_invalid` for the trash or a link on the way, `store.io` (`store.busy`,
     /// `store.disk_full`) when a file call fails, also when a file is at `rel` already.
     pub async fn write_new(&self, rel: &WsPath, bytes: Vec<u8>) -> Result<(), StoreError> {
+        crate::write_gate::writing(self.write_new_held(rel, bytes)).await
+    }
+
+    /// [`Personal::write_new`], under the write gate's permit (ARCH-084).
+    async fn write_new_held(&self, rel: &WsPath, bytes: Vec<u8>) -> Result<(), StoreError> {
         self.refusal(rel).await?;
         let (path, tmp) = (rel.abs(&self.root), format!(".{}.tmp", self.ids.id("tmp")));
         blocking(move || fsops::write_new_file(&path, &tmp, &bytes, &FailPoints::none()))
@@ -213,6 +218,11 @@ impl Personal {
     /// `store.path_invalid` for the trash, a link or a folder; `store.io` when there is nothing
     /// at `rel` or a file call fails.
     pub async fn trash(&self, rel: &WsPath, reason: &str) -> Result<TrashRecord, StoreError> {
+        crate::write_gate::writing(self.trash_held(rel, reason)).await
+    }
+
+    /// [`Personal::trash`], under the write gate's permit (ARCH-084).
+    async fn trash_held(&self, rel: &WsPath, reason: &str) -> Result<TrashRecord, StoreError> {
         self.refusal(rel).await?;
         let (root, probe) = (self.root.clone(), self.probe.clone());
         blocking(move || refuse_linked_trash(&root, probe.as_ref()))
@@ -373,6 +383,16 @@ impl Personal {
         to: Option<&str>,
         rewrite: Option<RestoreRewrite>,
     ) -> Result<WsPath, StoreError> {
+        crate::write_gate::writing(self.trash_restore_to_held(entry_id, to, rewrite)).await
+    }
+
+    /// [`Personal::trash_restore_to`], under the write gate's permit (ARCH-084).
+    async fn trash_restore_to_held(
+        &self,
+        entry_id: &str,
+        to: Option<&str>,
+        rewrite: Option<RestoreRewrite>,
+    ) -> Result<WsPath, StoreError> {
         let entry = self.find_entry(entry_id).await?;
         let original = WsPath::parse(&entry.record.original_path)?;
         let rel = match to {
@@ -528,7 +548,11 @@ impl Personal {
             }
             let (dir, day) = (entry.dir.clone(), entry.day.clone());
             let (root, probe) = (self.root.clone(), self.probe.clone());
-            match blocking(move || purge_entry(&root, probe.as_ref(), &dir, &day)).await {
+            let purge = crate::write_gate::writing(blocking(move || {
+                purge_entry(&root, probe.as_ref(), &dir, &day)
+            }))
+            .await;
+            match purge {
                 Ok(()) => {
                     self.diagnostics.settled(
                         &codes::CORE_UPKEEP_FAILED,
@@ -552,7 +576,10 @@ impl Personal {
         // Entry folders an earlier purge left with neither record nor payload.
         let husks = {
             let (root, probe) = (self.root.clone(), self.probe.clone());
-            blocking(move || clear_husks(&root, probe.as_ref(), now_utc)).await
+            crate::write_gate::writing(blocking(move || {
+                clear_husks(&root, probe.as_ref(), now_utc)
+            }))
+            .await
         };
         report_husks(&self.diagnostics, husks);
         Ok(purged)

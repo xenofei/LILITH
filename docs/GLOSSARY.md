@@ -12,7 +12,7 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 |---|---|---|---|
 | Core (`lil-core`) | The per-user headless Rust service that owns all workspace state and engines; the only writer of workspace files. | server, daemon, backend | ARCH-001, ARCH-002, ARCH-004 |
 | App | A Qt/QML process that is a client of the core and is usable on its own (for example `lil-image`). | module (a core part), plugin | APP-001, ARCH-003 |
-| Studio | An app that is an asset generator: you describe an asset, get takes and revise them. Each has a proper name: ATHANOR, the Image studio; ALEMBIC, the 2D studio; CRUCIBLE, the 3D studio; AETHER, the Audio studio; MERCURIUS, the Animation studio; TERRA, the World studio; GRIMOIRE, the Narrative studio; SPECULUM, the Video studio; HOMUNCULUS, the Avatar studio. Window titles and splashes use the proper name; launchers and menus lead with the plain name. ATHANOR owns every single picture (adult work, general artwork, concept art and flat textures) and gains a seamless-tile mode; ALEMBIC owns game-ready sets that follow rules (sprites, animation frames, pixel art, tilesets and UI kits); CRUCIBLE owns surface materials for 3D. | Prompt Studio (a tab, not a studio), module (for a studio), app (when the asset loop is meant) | APP-161, APP-164, IMG-001 |
+| Studio | An app that is an asset generator: you describe an asset, get takes and revise them. Each has a proper name: ATHANOR, the Image studio; ALEMBIC, the 2D studio; CRUCIBLE, the 3D studio; AETHER, the Audio studio; MERCURIUS, the Animation studio; TERRA, the World studio; GRIMOIRE, the Narrative studio; SPECULUM, the Video studio; HOMUNCULUS, the Avatar studio. Window titles and splashes use the proper name; launchers and menus lead with the plain name. ATHANOR owns every single picture (adult work, general artwork, concept art and flat textures), animates a picture into a short clip, and gains a seamless-tile mode; ALEMBIC owns game-ready sets that follow rules (sprites, animation frames, pixel art, tilesets and UI kits); CRUCIBLE owns surface materials for 3D. | Prompt Studio (a tab, not a studio), module (for a studio), app (when the asset loop is meant) | APP-161, APP-164, IMG-001 |
 | Image studio (ATHANOR) | The first studio, `lil-image`: canvas, ComfyUI graph and embedded ComfyUI web UI. | image app, image editor | IMG-001, IMG-002, APP-164 |
 | LILITH (the shell) | The shared shell every studio runs in; it has no other name, and the Asset browser and Review are panels in it. | Hub (the later app), studio | APP-164 |
 | Prompt Studio | In M1, a main-area tab of the Image studio, backed by the core module `prompt`, that turns a request into a brief and compiles it; a standalone app is Later. | studio (it is not one) | APP-149, AI-157 |
@@ -40,7 +40,7 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | Workspace | A folder holding projects, assets, registries and logs, versioned with git and LFS; `suite.toml` lists the known ones, and in M1 the core serves one. | project (one level down), repo | Appendix E (workspace format I1), ARCH-090, ARCH-123 |
 | Project | A folder of assets inside a workspace, with its own `project.yaml` settings; the active project is per client session. | workspace | ARCH-088, CORE-057 |
 | Gallery project | A project of type `gallery`, for pictures with no game attached: the same machinery as every project, with keeping a take as one key and no export or release steps. A new workspace's default project, "Gallery", is one; an older workspace's `sketchbook` project, its default, is read as one. | sketchbook, media project | CORE-182 |
-| Local-only project | A project whose switch makes the core refuse every hosted route for its calls, helper calls included. | adult project, private project, NSFW | AI-256 |
+| Local-only project | A project set to "Everything stays here", so the core refuses every hosted route for its calls, helper calls included. The other two settings are "Words only" and "Ask each time". | adult project, private project, NSFW | AI-256 |
 | Project module | One value of a project's `modules` list (`direction`, `style`, `concept`, `2d` and so on), which turns that part of the suite on for the project; tool suggestions are filtered by it. | module (alone: a core part), feature flag | CORE-057, CORE-058, workspace format I4 |
 | Style bible | A project's versioned art and audio direction file (`style/bible.md`, at its `style_version`); every run records it as a `style@<n>` input. | style guide, style preset (a Library resource) | CORE-025, workspace format I4 |
 | Workspace format | The on-disk schemas for workspace, project, asset manifests, registries and job records. | manifest format (only one part) | CORE-178, CORE-148, Appendix E |
@@ -67,6 +67,8 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | Document | A hand-edited working file in the LILITH document format: a folder in a workspace, or a `.lildoc` outside one. | asset (a document is not versioned by sign-off), canvas file | APP-083, APP-085, CORE-137 |
 | Proposal | A staged change to a document, such as an inpaint result, that you accept or discard. | candidate | CORE-043, APP-057 |
 | Proposal run | One generation for a document, kept under the document's `proposals/<run_id>/`, separate from candidate runs. | candidate run | CORE-043 |
+| Region detail pass | Redrawing small detected regions of a picture, such as faces and hands, each in its own frame, pasted back exactly. | detailer, face fix, ADetailer | IMG-186 |
+| Refine pass | A second, low-denoise image-to-image pass over an upscaled generation, recorded as part of the same recipe. | hires fix, upscale (an upscale alone redraws nothing) | IMG-187 |
 | Staging bar | The Image studio's bar where a document's proposals wait for you to accept, keep as a hidden layer or discard. | staging (alone: `.lilith\staging\` is another thing), inbox, tray | IMG-086 |
 | Library resource | A typed reusable resource (swatch, palette, preset, model profile, workflow) in the workspace or personal scope. | library item, asset | APP-078, APP-079, APP-080 |
 | Library item | A promoted asset in `library/<kind>/`, referenced with `lib:` links (Later). | library resource | Appendix E, workspace format I7 |
@@ -144,6 +146,7 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | Reservation | The upper-bound cost a call holds against the caps until it settles to the actual cost. | hold, charge | CORE-086, CORE-088 |
 | Cost and time chip | The estimate shown before an action that spends GPU time or money. | price tag, quote | APP-140, CORE-161 |
 | Price ceiling | A per-million-token price you set for a route whose price is unknown or zero; the route runs only under it, and it is used as the price. | ceiling (alone: a task ceiling limits child tasks), cap | AI-217 |
+| Model status check | The read-only daily and weekly checks that flag model entries whose status, price or shutdown date changed; they never change a default. | add-on check (the hubs'), dependency check (`lil dev deps-check`), update check | AI-257 |
 | Assistant | The suite's built-in AI with its three surfaces, ORACLE, TETHER and MAGI Core, which share one conversation store, the engines and the tool registry. | helper (a helper call isn't the assistant), co-pilot, mode | AI-003 |
 | ORACLE | The general chat surface, which never acts and makes no tool calls. | co-pilot, assistant mode | AI-200, AI-003 |
 | TETHER | The tool-using assistant inside a studio, a level of its Assistant panel. | co-pilot (its former name) | AI-039, AI-003 |
@@ -209,10 +212,17 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 
 | Term | Meaning | Avoid | Defined in |
 |---|---|---|---|
-| Add-on | A file used on top of a base model (a LoRA or slider, an embedding, an upscaler, a ControlNet, a detailer model, a VAE or a wildcard list), with one or more kinds and one base family. | LoRA (one kind of add-on), extension, plugin | (not yet specified; roadmap N55) |
-| Character | A saved character for pictures: body traits as plain values mapped per base family to add-ons and weights, pinned add-ons, trigger words and optional reference pictures. | avatar (the Avatar studio's), persona | (not yet specified; roadmap N55, N57) |
-| Template | A saved picture setup: characters by link, scene, look, effects, the add-on stack with weights, prompt, model settings and a seed rule. | preset (a style or prompt preset is a Library resource), recipe (the exact record of one run) | (not yet specified; roadmap N55) |
+| Add-on | A file used on top of a base model (a LoRA or slider, an embedding, an upscaler, a ControlNet, a detailer model, a VAE or a wildcard list, which is stored as the Libraries `wildcard` resource), with one or more kinds and one base family. | LoRA (one kind of add-on), extension, plugin | IMG-162 (wildcard lists); otherwise not yet specified (roadmap N55) |
+| Character | A saved character for pictures: body traits as plain values mapped per base family to add-ons and strengths, pinned add-ons, trigger words and optional reference pictures. | avatar (the Avatar studio's), persona | (not yet specified; roadmap N55, N57) |
+| Pose picture | A picture you choose whose pose the next generation follows. | pose library, reference image (IMG-019) | IMG-190 |
+| Clip | A short moving picture made from one picture and kept with it. | video (longer scenes, the Video studio's), animation frames (the 2D studio's), clip to below (a layer flag) | IMG-194 |
+| Template | A saved picture setup: characters by link, scene, look, effects, the add-on stack with strengths, prompt, model settings and a seed rule. | preset (a style or prompt preset is a Library resource), recipe (the exact record of one run) | (not yet specified; roadmap N55) |
 | Add-on check | The opt-in weekly look, or "Check now", for updates, new add-ons and better replacements on the hubs; it suggests and never installs without your tick. | auto-update, update check | (not yet specified; roadmap N56) |
+| Architecture (model) | The hard part of a model file's base family: what it loads with, read from its header. A file of another architecture won't load or does nothing. | family (alone), base model | IMG-183 |
+| Lineage (model) | The soft part of a model file's base family: the fine-tune line it was made for, such as Pony, Illustrious or NoobAI on SDXL. | family (alone), architecture | IMG-183 |
+| Weights hash | The SHA-256 of a safetensors file's tensor bytes with the header excluded, so files with the same weights match whatever their metadata. | model hash, file hash (the whole file's SHA-256) | CORE-183 |
+| Strength (add-on) | How strongly an add-on acts on a generation; a LoRA has two, one on the model and one on the text encoder. | weight (that word is for prompt weighting, such as `(text:1.2)`) | IMG-107, IMG-184 |
+| Family fit | How an add-on matches the current model: by architecture (hard), lineage (soft), or unknown. | compatibility, base match | IMG-109 |
 
 ## Storage and backup
 
@@ -221,6 +231,10 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | `store` (module) | The one core module that writes workspace files. | storage, the large-file store | ARCH-002, ARCH-112 |
 | Large-file store | Where Git LFS objects live besides this PC: none ("This PC only"), an external or second drive, or S3-compatible cloud (M1.5). | store (alone), destination | §7.2, OPS-008 |
 | Destination | A backup target, a restic repository: the local primary drive plus optional cloud destinations. | store, remote | OPS-001, OPS-058 |
+| Repository | The encrypted, deduplicated restic folder at a destination that holds its backups. | repo (alone: the suite's git repository), store, archive | OPS-050, OPS-051, Appendix L |
+| Backup | One kept copy of the workspace, the settings and the local data as they were at one moment, in a repository; the UI names it by its time ("Backup of 12 December, 14:03"). restic calls it a snapshot, a word only code that maps restic's output uses. | snapshot (an autosave's), version, checkpoint | OPS-071, OPS-074, Appendix L |
+| Restore (from a backup) | Bringing a backup's files back, always into a side folder of its own; what you want then comes back into the workspace through the usual import paths. | restore (alone, where a trash or version restore could be meant), rollback | OPS-075, OPS-087, Appendix L |
+| Recovery sheet | The backup password, shown once when it is made so you can print it or save it off this PC; without it no backup can be restored. | recovery key, backup key | OPS-050, Appendix L |
 | Snapshot store | The per-workspace content-addressed store of a document's rolling autosave snapshots. | version, backup | APP-090, CORE-005 |
 | Chunk store | Where a document's layers live: content-addressed chunks of tiles. | tile cache | IMG-024, IMG-028 |
 | Sync | The button that commits the workspace on this PC and, with a drive store, pushes to that drive. A workspace lives on one PC, so Sync never means a second PC or a git host. | sync between machines (withdrawn), push to GitHub | OPS-037, §7.3 |

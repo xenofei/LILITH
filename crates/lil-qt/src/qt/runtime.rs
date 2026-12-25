@@ -562,6 +562,39 @@ impl Runtime {
         )
     }
 
+    /// `Core.sheetShown`: `backup/sheet_shown` for `destination`, never sent again, bound to
+    /// `workspace` as [`Runtime::call`] is, so it goes on the connection that got the add's
+    /// answer.
+    pub fn sheet_shown(
+        &self,
+        id: String,
+        destination: String,
+        workspace: Option<String>,
+    ) -> Option<AbortHandle> {
+        let shared = self.shared().clone();
+        Some(
+            self.rt()
+                .spawn(sheet_shown(shared, id, destination, workspace))
+                .abort_handle(),
+        )
+    }
+
+    /// `Core.addState`: `backup/add_state` for `destination`, bound to `workspace` as
+    /// [`Runtime::call`] is, answered once.
+    pub fn add_state(
+        &self,
+        id: String,
+        destination: String,
+        workspace: Option<String>,
+    ) -> Option<AbortHandle> {
+        let shared = self.shared().clone();
+        Some(
+            self.rt()
+                .spawn(add_state(shared, id, destination, workspace))
+                .abort_handle(),
+        )
+    }
+
     /// `Core.setWorkspace`: a new hello naming the workspace `ws` (P4a-R34); the hello, or
     /// the refusal (`workspace.unsupported`), is delivered for `id`.
     pub fn set_workspace(&self, id: String, ws: String) -> Option<AbortHandle> {
@@ -1564,7 +1597,17 @@ async fn app_call(
         }
         Err(e) => Err(e),
     };
-    let delivery = match outcome {
+    shared.gui.push(answered(id, outcome, &trace));
+}
+
+/// The delivery of a request answered once, never sent again (`Core.appCall`,
+/// `Core.sheetShown`, `Core.addState`): `outcome`, or the client's error under `trace`.
+fn answered<T: serde::Serialize>(
+    id: String,
+    outcome: Result<Outcome<T>, ClientError>,
+    trace: &str,
+) -> Delivery {
+    match outcome {
         Ok(Outcome::Ok(v)) => Delivery::Finished {
             id,
             json: to_json(&v),
@@ -1580,10 +1623,42 @@ async fn app_call(
         },
         Err(e) => Delivery::Failed {
             id,
-            json: to_json(&client_error(&e, &trace)),
+            json: to_json(&client_error(&e, trace)),
         },
+    }
+}
+
+/// One `Core.sheetShown`, bound to `expected` (module docs, "Bound calls").
+async fn sheet_shown(
+    shared: Arc<Shared>,
+    id: String,
+    destination: String,
+    expected: Option<String>,
+) {
+    let trace = lil_client::mint_id("t");
+    let outcome = match shared.session() {
+        Ok(session) => {
+            session
+                .backup_sheet_shown_in(expected.as_deref(), &destination)
+                .await
+        }
+        Err(e) => Err(e),
     };
-    shared.gui.push(delivery);
+    shared.gui.push(answered(id, outcome, &trace));
+}
+
+/// One `Core.addState`, bound to `expected` (module docs, "Bound calls").
+async fn add_state(shared: Arc<Shared>, id: String, destination: String, expected: Option<String>) {
+    let trace = lil_client::mint_id("t");
+    let outcome = match shared.session() {
+        Ok(session) => {
+            session
+                .backup_add_state_in(expected.as_deref(), &destination)
+                .await
+        }
+        Err(e) => Err(e),
+    };
+    shared.gui.push(answered(id, outcome, &trace));
 }
 
 /// One `Core.call`, bound to `expected` (module docs, "Bound calls"), its automatic retry

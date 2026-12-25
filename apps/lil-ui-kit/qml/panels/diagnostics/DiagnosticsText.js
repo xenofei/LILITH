@@ -1,11 +1,9 @@
-// The words and small formats the Diagnostics cards and the Backups panel share.
+// The words and small formats the Diagnostics cards share, also used by the Libraries and Settings
+// panels and the first-start card.
 .pragma library
 
 // What every card says of a version or a figure it can't read: never an empty line.
 const notKnown = "not known"
-
-// The backup status line (APP-134) and the Backups panel's empty state (APP-133).
-const noBackups = "No backups yet: backups arrive in a later version of LILITH"
 
 // Untrusted text as shown (Core.shownText, P4a-R8); nothing once the core has gone.
 function shown(core, text, maxChars) {

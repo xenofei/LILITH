@@ -230,6 +230,8 @@ Rectangle {
     // How much of each kind of outside text is shown (Core.shownText).
     readonly property int nameChars: 60
     readonly property int messageChars: 300
+    // An error's `detail` (a tool's own text), which the core caps at 1000 characters.
+    readonly property int detailChars: 1001
 
     property var _pendingLanes: ({})
     // The `jobs` events' jobs waiting for this frame's pass.
@@ -317,11 +319,9 @@ Rectangle {
         return PausedText.laneLabel(lane, core)
     }
 
+    // A phase key's words (lil-protocol's map, shared with lil), or the phase as it is.
     function phaseLabel(phase) {
-        const known = {loading_models: "Loading models", encoding: "Encoding", sampling: "Sampling",
-                       decoding: "Decoding", saving: "Saving", ingesting: "Bringing in the outputs",
-                       other: "Working"}
-        return word(known, phase)
+        return JobText.phaseWord(phase) || shown(phase)
     }
 
     // A running job's substatus: nothing for `executing`, else its words or its name.

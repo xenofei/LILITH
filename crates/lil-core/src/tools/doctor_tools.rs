@@ -4,7 +4,7 @@
 //!
 //! | Tool | Effect | Arguments | `structured` result |
 //! |---|---|---|---|
-//! | `workspace.doctor` | write | `{fix, offers?}` | `{checks: [{id, state: "ok"\|"fixed"\|"problem"\|"info"\|"skipped", detail}]}` |
+//! | `workspace.doctor` | write | `{fix, offers?}` | `{checks: [{id, state: "ok"\|"fixed"\|"problem"\|"warning"\|"info"\|"skipped", detail}]}` |
 //!
 //! The checks, in this order:
 //! - `git.repository`: whether the workspace root holds `.git`. Without it the three git checks
@@ -86,12 +86,18 @@
 //!   folder itself has such a component (registered before the workspace tools refused one),
 //!   so every write the core makes in it lands in a folder Claude Code reads. The detail names
 //!   the folder and says to move the workspace out of it. Nothing is changed.
+//! - The backup checks (OPS-103; Appendix L "`lil doctor`'s backup checks"), last, in a core
+//!   that serves backups ([`Backups::doctor_checks`]): `backup.restic`, the tool against its
+//!   pin; `backup.destinations` (`warning`) when there is no backup drive; one
+//!   `backup.drive.<destination id>` per drive; and `backup.age`, the workspace's newest backup. A
+//!   `warning` is worth a look, and nothing fails.
 //!
 //! **A check that couldn't look at everything**, and found no problem in the rest, is `skipped`
 //! and names what it couldn't look at: a file, a folder, the index, a cloud-only manifest. It is
 //! no pass, so it closes no finding of the check, and no problem, so it opens none (Appendix M
 //! "Diagnostics checks"). While the workspace folder itself can't be listed, that is every
-//! check ([`folder_gone`]).
+//! check of the workspace ([`folder_gone`]); the backup checks still run, as they look at the
+//! drives.
 //!
 //! Git runs go through [`Store::git`](crate::store::Store::git) with the core's git
 //! environment, `GIT_OPTIONAL_LOCKS=0` and `--no-optional-locks`, so a check never takes a git
@@ -126,6 +132,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::backup_tools::Backups;
 use super::registry::{CallCtx, Registry, typed_tool};
 use super::workspace_tools::{
     GITATTRIBUTES_ENTRY, GITIGNORE_ENTRIES, HookState, LFS_BEGIN, LFS_CLASSES, LFS_END, LfsBlock,
@@ -155,8 +162,10 @@ const DOCTOR_DESCRIPTION: &str = "Check the session's workspace and repair what 
     Git LFS, an inherited core.autocrlf, sealed files edited outside the suite, a \
     network, cloud or ID-less volume, a missing folder watch, orphans, manifests that need \
     repair, missing files and missing Claude Code permission rules for the suite's tools in \
-    .claude/settings.json. With fix false nothing is changed. Running it twice changes \
-    nothing the second time.";
+    .claude/settings.json. Last come the backup checks: restic against its pin, each backup \
+    drive and its backups, and the newest backup's age. With fix false nothing is changed, \
+    except that opening a drive's backups may write restic's cache and, on a backup drive, \
+    restic's lock files. Running it twice changes nothing the second time.";
 
 /// The `ok` state.
 const OK: &str = "ok";
@@ -232,9 +241,9 @@ pub enum DoctorOffer {
 pub struct DoctorCheck {
     /// The check, for example `git.core_longpaths`.
     pub id: String,
-    /// One of five states: `ok` (nothing to do), `fixed` (repaired by this run), `problem`
-    /// (needs you; the detail says what to do), `info` (worth knowing, nothing to do) or
-    /// `skipped` (left as it is on purpose).
+    /// One of six states: `ok` (nothing to do), `fixed` (repaired by this run), `problem`
+    /// (needs you; the detail says what to do), `warning` (worth a look; nothing fails), `info`
+    /// (worth knowing, nothing to do) or `skipped` (left as it is on purpose).
     pub state: String,
     /// What was found or done, in plain words; a `problem` says ` — <what to do>`. A path, a
     /// list of paths or an error that may name one comes last on its line, after `: `, so the
@@ -284,13 +293,15 @@ pub type DoctorResultsSlot = Arc<OnceLock<Arc<dyn DoctorResults>>>;
 
 /// What the tool keeps: the core's probe and git environment (with `GIT_OPTIONAL_LOCKS=0`), how
 /// long one git run may take, every registered tool's descriptor (set once every tool is
-/// registered), and where its results go.
+/// registered), where its results go, and the backup services (set when the backup tools are
+/// registered; empty for the named checks, which run none of the backup checks).
 struct Doctor {
     probe: Arc<dyn Probe>,
     git_env: Arc<Vec<(OsString, OsString)>>,
     git_limit: Duration,
     tools: Arc<OnceLock<Vec<ToolDescriptor>>>,
     results: DoctorResultsSlot,
+    backups: Arc<OnceLock<Arc<Backups>>>,
 }
 
 impl Doctor {
@@ -299,6 +310,7 @@ impl Doctor {
         git_env: &[(OsString, OsString)],
         tools: Arc<OnceLock<Vec<ToolDescriptor>>>,
         results: DoctorResultsSlot,
+        backups: Arc<OnceLock<Arc<Backups>>>,
     ) -> Doctor {
         let mut env = git_env.to_vec();
         env.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));
@@ -308,6 +320,7 @@ impl Doctor {
             git_limit: GIT_RUN_LIMIT,
             tools,
             results,
+            backups,
         }
     }
 }
@@ -363,6 +376,7 @@ impl DoctorChecks {
                 git_env,
                 tools,
                 DoctorResultsSlot::default(),
+                Arc::default(),
             )),
             hub,
         }
@@ -377,6 +391,7 @@ impl DoctorChecks {
             git_limit: limit,
             tools: self.doctor.tools.clone(),
             results: self.doctor.results.clone(),
+            backups: self.doctor.backups.clone(),
         });
         self
     }
@@ -676,7 +691,13 @@ pub fn register_doctor_tools(
     git_env: Arc<Vec<(OsString, OsString)>>,
     results: DoctorResultsSlot,
 ) {
-    let doctor = Arc::new(Doctor::new(probe, &git_env, reg.all_tools(), results));
+    let doctor = Arc::new(Doctor::new(
+        probe,
+        &git_env,
+        reg.all_tools(),
+        results,
+        reg.backups(),
+    ));
     reg.register(typed_tool(
         "workspace.doctor",
         DOCTOR_DESCRIPTION,
@@ -706,13 +727,22 @@ async fn run(
     if !args.offers.is_empty() {
         refuse_offers(ctx)?;
     }
-    let checks = match folder_gone(&open).await {
-        Some(why) => CHECK_IDS
-            .iter()
-            .map(|id| DoctorCheck::new(id, SKIPPED, why.as_str()))
-            .collect(),
-        None => timed_pass("workspace.doctor", Box::pin(every_check(d, &open, &pass))).await,
-    };
+    let checks = timed_pass(
+        "workspace.doctor",
+        Box::pin(async {
+            let mut checks = match folder_gone(&open).await {
+                Some(why) => CHECK_IDS
+                    .iter()
+                    .map(|id| DoctorCheck::new(id, SKIPPED, why.as_str()))
+                    .collect(),
+                None => every_check(d, &open, &pass).await,
+            };
+            // Last, and also without the workspace's folder: they look at the drives.
+            checks.extend(step("backup.restic", backup_checks(d, &open)).await);
+            checks
+        }),
+    )
+    .await;
     if let Some(results) = d.results.get() {
         results.reported(&open.ws.id, &checks);
     }
@@ -762,6 +792,19 @@ async fn every_check(d: &Doctor, open: &OpenWorkspace, pass: &Pass) -> Vec<Docto
     checks.extend(instruction_folder_check(open));
     checks.extend(step("instruction.files", instruction_check(open)).await);
     checks
+}
+
+/// The backup checks ([`Backups::doctor_checks`]), last in a pass (module docs); none in a core
+/// that serves no backups.
+async fn backup_checks(d: &Doctor, open: &OpenWorkspace) -> Vec<DoctorCheck> {
+    let Some(backups) = d.backups.get() else {
+        return Vec::new();
+    };
+    let checks = backups.doctor_checks(&open.ws.id).await;
+    checks
+        .into_iter()
+        .map(|(id, state, detail)| DoctorCheck::new(&id, state, detail))
+        .collect()
 }
 
 /// Runs the pass's check `id` and logs how long it took ([`timing`]).
@@ -2949,7 +2992,13 @@ mod tests {
             Arc::new(lil_testkit::SeqIds::new()),
             probe.clone(),
         );
-        let mut d = Doctor::new(probe, &env.git_env(), Arc::default(), Arc::default());
+        let mut d = Doctor::new(
+            probe,
+            &env.git_env(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+        );
         d.git_limit = Duration::ZERO;
         let key = "core.longpaths";
         let set = git_setting(&d, &store, "git.core_longpaths", key, None, true, true).await;

@@ -239,7 +239,7 @@ impl ConfirmationView {
             files.truncate(ITEMS_LISTED);
             self.files_truncated = true;
         }
-        if let Some(facts) = self.facts.as_mut()
+        if let Some(facts) = self.facts.as_mut().and_then(ConfirmFacts::trash_mut)
             && facts.versions.len() > ITEMS_LISTED
         {
             facts.versions.truncate(ITEMS_LISTED);
@@ -272,13 +272,88 @@ pub struct Touch {
     pub access: TouchAccess,
 }
 
-/// A confirmation's facts (Appendix H "Trash an asset"): the refs of the dependents shown (at
+/// A confirmation's facts: a tool-defined JSON object (Appendix H "Confirmations"), one of the
+/// shapes the tools that have facts define. On the wire it is the variant's object alone, with
+/// no tag; each variant has required fields no other variant has (`dependents`, `volume_guid`,
+/// `id`), and the backup variants refuse unknown fields, so a view reads back as the variant
+/// it was written as.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ConfirmFacts {
+    /// `asset.trash`'s (Appendix H "Trash an asset").
+    Trash(TrashFacts),
+    /// `backup.destination_add`'s (Appendix L "Their confirmations").
+    BackupAdd(BackupAddFacts),
+    /// `backup.destination_remove`'s (Appendix L "Their confirmations").
+    BackupRemove(BackupRemoveFacts),
+}
+
+impl ConfirmFacts {
+    /// `asset.trash`'s facts, when these are they.
+    #[must_use]
+    pub fn trash(&self) -> Option<&TrashFacts> {
+        match self {
+            ConfirmFacts::Trash(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// `asset.trash`'s facts, when these are they, to change.
+    pub fn trash_mut(&mut self) -> Option<&mut TrashFacts> {
+        match self {
+            ConfirmFacts::Trash(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+impl From<TrashFacts> for ConfirmFacts {
+    fn from(facts: TrashFacts) -> ConfirmFacts {
+        ConfirmFacts::Trash(facts)
+    }
+}
+
+/// Where `backup.destination_add` shows the recovery sheet it makes (Appendix L): the Backups
+/// panel for a `ui:*` caller, the terminal that asked for a `cli` one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SheetTo {
+    Panel,
+    Terminal,
+}
+
+/// `backup.destination_add`'s facts (Appendix L "Their confirmations"): the drive, where it is
+/// mounted now, its volume label, the destination's label, its free bytes, whether the call
+/// makes the backup password (and so shows a recovery sheet), and where the sheet goes. No
+/// secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BackupAddFacts {
+    pub volume_guid: String,
+    pub root: String,
+    pub volume_label: String,
+    pub label: String,
+    pub free_bytes: u64,
+    pub new_password: bool,
+    pub sheet_to: SheetTo,
+}
+
+/// `backup.destination_remove`'s facts (Appendix L "Their confirmations"): the destination
+/// forgotten and its label.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BackupRemoveFacts {
+    pub id: String,
+    pub label: String,
+}
+
+/// `asset.trash`'s facts (Appendix H "Trash an asset"): the refs of the dependents shown (at
 /// most 50), how many there are in all, and the sealed versions; and (owner decision
 /// 2026-11-07) the locked paths the asset holds, for the card's warning "This asset holds N
 /// locked files: <paths>", at most 50 shown, with how many there are in all. `locked` and
 /// `locked_total` are absent when there are none.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ConfirmFacts {
+pub struct TrashFacts {
     pub dependents: Vec<String>,
     pub dependents_total: u32,
     pub versions: Vec<String>,
@@ -782,6 +857,70 @@ pub struct DiagnosticsReportResult {}
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Appendix H "Confirmations", Appendix L "Their confirmations": each facts shape goes on
+    /// the wire as its own object, with no tag, and reads back as the variant it was written
+    /// as; `asset.trash`'s wire is unchanged. A backup shape with a field it doesn't define is
+    /// refused, so it can't be read as another one.
+    #[test] // spec: CORE-109, APP-115
+    fn each_facts_shape_round_trips_as_its_own_variant() {
+        let trash = ConfirmFacts::Trash(TrashFacts {
+            dependents: vec!["p/b".into()],
+            dependents_total: 1,
+            versions: vec!["1.0.0".into()],
+            locked: vec!["projects/p/assets/a/x.png".into()],
+            locked_total: 1,
+            versions_truncated: false,
+        });
+        assert_eq!(
+            serde_json::to_value(&trash).unwrap(),
+            json!({"dependents": ["p/b"], "dependents_total": 1, "versions": ["1.0.0"],
+                   "locked": ["projects/p/assets/a/x.png"], "locked_total": 1})
+        );
+        let bare = json!({"dependents": [], "dependents_total": 0, "versions": []});
+        let add = ConfirmFacts::BackupAdd(BackupAddFacts {
+            volume_guid: "{aaaaaaaa-0000-0000-0000-000000000001}".into(),
+            root: "X:\\".into(),
+            volume_label: "BLUE".into(),
+            label: "Blue drive".into(),
+            free_bytes: 5,
+            new_password: true,
+            sheet_to: SheetTo::Terminal,
+        });
+        assert_eq!(
+            serde_json::to_value(&add).unwrap(),
+            json!({"volume_guid": "{aaaaaaaa-0000-0000-0000-000000000001}", "root": "X:\\",
+                   "volume_label": "BLUE", "label": "Blue drive", "free_bytes": 5,
+                   "new_password": true, "sheet_to": "terminal"})
+        );
+        let remove = ConfirmFacts::BackupRemove(BackupRemoveFacts {
+            id: "dst_0123abcd".into(),
+            label: "Blue drive".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(&remove).unwrap(),
+            json!({"id": "dst_0123abcd", "label": "Blue drive"})
+        );
+        for facts in [trash, add, remove] {
+            let text = serde_json::to_string(&facts).unwrap();
+            assert_eq!(serde_json::from_str::<ConfirmFacts>(&text).unwrap(), facts);
+        }
+        assert!(matches!(
+            serde_json::from_value::<ConfirmFacts>(bare).unwrap(),
+            ConfirmFacts::Trash(_)
+        ));
+        // A remove's shape with one more field is no variant; an add's without one neither.
+        assert!(
+            serde_json::from_value::<ConfirmFacts>(
+                json!({"id": "dst_0123abcd", "label": "x", "root": "X:\\"})
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ConfirmFacts>(json!({"volume_guid": "{x}", "label": "x"}))
+                .is_err()
+        );
+    }
 
     /// ARCH-025: the one JSON cut every listed row uses: `None` for JSON of at most
     /// [`JSON_LISTED_BYTES`]; past that, the string of its first bytes, stopped before a

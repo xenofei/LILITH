@@ -12,7 +12,8 @@
 //! 2. **Validate.** The tool checks the arguments (`params.invalid`). For effect ≠ `read`,
 //!    `idem_begin` in the session's workspace `state.db`, or the suite one without a
 //!    workspace, under the scope `"<caller kind>|<workspace id or none>"`: a finished call
-//!    with the same arguments is replayed byte for byte, another hash is
+//!    with the same arguments is replayed byte for byte (unless the tool's `replay` hook
+//!    refuses a stored `ok`, [`ToolMeta::replay`](super::ToolMeta::replay)), another hash is
 //!    `idempotency.conflict`, a running one `idempotency.in_progress`.
 //! 3. **Settings**, 4. **estimate**, 5. **confirm and caps** (`confirm.unavailable`,
 //!    `cap.exceeded`, or a `pending_confirmation` result), 6. **reserve** (under a fresh
@@ -110,7 +111,7 @@ use serde_json::{Value, json};
 use tokio::task::JoinError;
 use tracing::Instrument as _;
 
-use super::registry::{CallCtx, Registry, Tool};
+use super::registry::{CallCtx, CallHold, Delivery, FinishedCall, Registry, Tool};
 use super::stages::{
     Approval, ConfirmDecision, ConfirmInput, IdemRef, PipelineHooks, ReplayDecision, ReserveInput,
     ReserveOutcome, SettingsInput, SettleInput,
@@ -137,6 +138,27 @@ pub trait ErrorSink: Send + Sync + 'static {
 /// A finding's place's component, defined with the reporting route in `events`.
 pub use crate::events::PlaceComponent;
 
+/// Hears of every `tools/call` as it starts and ends, with its caller and its tool's effect
+/// (`None` for a tool this core doesn't have): the integrity pass's idle time (OPS-109), which
+/// judges which calls hold it off.
+pub trait CallObserver: Send + Sync + 'static {
+    fn call_started(&self, caller: &CallerKind, effect: Option<EffectClass>);
+    fn call_ended(&self, caller: &CallerKind, effect: Option<EffectClass>);
+}
+
+/// A call [`CallObserver::call_started`] was told of: its end is told when this is dropped.
+struct Observed {
+    observer: Arc<dyn CallObserver>,
+    caller: CallerKind,
+    effect: Option<EffectClass>,
+}
+
+impl Drop for Observed {
+    fn drop(&mut self) {
+        self.observer.call_ended(&self.caller, self.effect);
+    }
+}
+
 /// Runs `tools/call` (module docs).
 #[derive(Clone)]
 pub struct Dispatcher {
@@ -160,6 +182,8 @@ struct Inner {
     jobs: Arc<Jobs>,
     /// Where each error outcome goes ([`Dispatcher::set_error_sink`]).
     errors: OnceLock<Arc<dyn ErrorSink>>,
+    /// Who hears of every call's start and end ([`Dispatcher::set_call_observer`]).
+    calls: OnceLock<Arc<dyn CallObserver>>,
 }
 
 impl std::fmt::Debug for Dispatcher {
@@ -209,6 +233,7 @@ impl Dispatcher {
                 active: Arc::new(ActiveProjects::new()),
                 jobs,
                 errors: OnceLock::new(),
+                calls: OnceLock::new(),
             }),
         }
     }
@@ -217,6 +242,12 @@ impl Dispatcher {
     /// first call counts.
     pub fn set_error_sink(&self, sink: Arc<dyn ErrorSink>) {
         let _ = self.inner.errors.set(sink);
+    }
+
+    /// Tells `observer` of every later call's start and end (the server sets the integrity
+    /// pass's); only the first call counts.
+    pub fn set_call_observer(&self, observer: Arc<dyn CallObserver>) {
+        let _ = self.inner.calls.set(observer);
     }
 
     /// Tells the error sink of `error`, an error outcome of `tool` that the router answered
@@ -478,7 +509,19 @@ impl Dispatcher {
 
     /// Runs one `tools/call` through every stage (module docs). Never fails: every failure is
     /// an `Outcome::Error`, and each goes to the error sink, also when the caller has gone.
+    /// The answer counts as delivered once returned ([`Delivery::assumed`]).
     pub async fn call(&self, session: Arc<Session>, p: ToolCallParams) -> Outcome<ToolOutput> {
+        self.call_answered(session, p, Delivery::assumed()).await
+    }
+
+    /// [`Dispatcher::call`], for a caller that tells, through `delivery`, whether the answer
+    /// reached it: a tool's [`ToolMeta::finished`](super::ToolMeta::finished) hook gets it.
+    pub async fn call_answered(
+        &self,
+        session: Arc<Session>,
+        p: ToolCallParams,
+        delivery: Delivery,
+    ) -> Outcome<ToolOutput> {
         let trace_id = match p.trace_id.as_deref() {
             Some(t) if is_trace_id(t) => t.to_string(),
             other => {
@@ -503,6 +546,15 @@ impl Dispatcher {
             self.inner.record_error(&p.name, &refused);
             return refused;
         };
+        let observed = self.inner.calls.get().map(|observer| {
+            let effect = self.inner.reg.get(&p.name).map(|t| t.descriptor().effect);
+            observer.call_started(&session.caller, effect);
+            Observed {
+                observer: observer.clone(),
+                caller: session.caller.clone(),
+                effect,
+            }
+        });
         let (name, inner, trace) = (p.name.clone(), self.inner.clone(), trace_id.clone());
         // ERROR level, so the span and its `trace_id` stay on every line even under a raised
         // level filter.
@@ -526,7 +578,10 @@ impl Dispatcher {
         let pipeline = tokio::spawn(
             call.clone()
                 .scope(async move {
-                    let outcome = inner.pipeline(&in_flight, &call, session, p, trace).await;
+                    let _observed = observed;
+                    let outcome = inner
+                        .pipeline(&in_flight, &call, session, p, trace, delivery)
+                        .await;
                     inner.events.end_span(&call);
                     outcome
                 })
@@ -610,9 +665,12 @@ impl Inner {
         session: Arc<Session>,
         p: ToolCallParams,
         trace_id: String,
+        delivery: Delivery,
     ) -> Outcome<ToolOutput> {
         let name = p.name.clone();
-        let outcome = self.stages(in_flight, &session, p, &trace_id).await;
+        let outcome = self
+            .stages(in_flight, &session, p, &trace_id, delivery)
+            .await;
         match &outcome {
             Outcome::Ok(_) => {
                 tracing::info!(tool = %name, caller = %session.caller, trace_id, "tool call ok")
@@ -636,6 +694,7 @@ impl Inner {
         session: &Arc<Session>,
         p: ToolCallParams,
         trace_id: &str,
+        delivery: Delivery,
     ) -> Outcome<ToolOutput> {
         let fail = |spec: &CodeSpec, message: String| Outcome::Error {
             error: ErrorBody::new(spec, message, trace_id),
@@ -676,7 +735,7 @@ impl Inner {
                 error: StoreError::ReadOnly.to_error(trace_id),
             };
         }
-        let scope = format!("{}|{}", session.caller, session.workspace_id());
+        let scope = session.idem_scope();
 
         // 2. Validate.
         let args = Value::Object(p.arguments);
@@ -702,7 +761,33 @@ impl Inner {
                     .await
                 {
                     Ok(Begun::Fresh(claim)) => (Some(claim), None),
-                    Ok(Begun::Done(outcome)) => return *outcome,
+                    Ok(Begun::Done(outcome)) => {
+                        // A stored `ok` its tool says may not be replayed now.
+                        if let Outcome::Ok(stored) = &*outcome
+                            && let Some(refuse) = &self.reg.meta(&p.name).replay
+                        {
+                            // A test may hold the replay here, after the row was read and
+                            // before the tool is asked: it waits while the fail point errs, a
+                            // minute at most.
+                            let fp = self.hub.failpoints();
+                            let point = "tools.before_replay_hook";
+                            let released =
+                                tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                                    while fp.hit(point).is_err() {
+                                        tokio::time::sleep(std::time::Duration::from_millis(10))
+                                            .await;
+                                    }
+                                })
+                                .await;
+                            if released.is_err() {
+                                fp.hold_ran_out(point);
+                            }
+                            if let Some(error) = refuse(&scope, key, stored, trace_id) {
+                                return Outcome::Error { error };
+                            }
+                        }
+                        return *outcome;
+                    }
                     Ok(Begun::Pending { db, stored }) => {
                         let idem = IdemRef {
                             scope: &scope,
@@ -731,9 +816,18 @@ impl Inner {
             key,
             args_hash: &hash,
         });
+        let hold = CallHold::default();
         let (outcome, _) = self
             .run(
-                session, workspace, &tool, args, idem, trace_id, None, approved,
+                session,
+                workspace,
+                &tool,
+                args,
+                idem,
+                trace_id,
+                None,
+                approved,
+                hold.clone(),
             )
             .await;
 
@@ -745,7 +839,9 @@ impl Inner {
         let encoded = serde_json::to_string(&outcome).expect("an Outcome serialises");
         let cut = match &outcome {
             Outcome::Ok(output)
-                if effect != EffectClass::Read && !fits_response_result(&encoded) =>
+                if effect != EffectClass::Read
+                    && (!fits_response_result(&encoded)
+                        || self.hub.failpoints().hit("tools.result_too_large").is_err()) =>
             {
                 truncated(output)
             }
@@ -774,17 +870,93 @@ impl Inner {
             (outcome, encoded, true)
         };
 
+        // What the row keeps: the outcome as sent, or for a tool whose meta says so, what its
+        // `stored` function keeps of an `ok` (a secret the caller gets once, Appendix L).
+        let encoded = match (&outcome, self.reg.meta(&p.name).stored) {
+            (Outcome::Ok(output), Some(stored)) if keep => {
+                serde_json::to_string(&Outcome::Ok(stored(output))).expect("an Outcome serialises")
+            }
+            _ => encoded,
+        };
+
         // Finish the idempotency row: `ok` and `pending_confirmation` are stored, an error
         // releases the key (except the one above). A row that can't be finished after the
-        // tool ran stays `running`: the tool must not run again for this key.
-        match claim {
-            None => outcome,
+        // tool ran stays `running`: the tool must not run again for this key (unless its
+        // `finished` hook, below, undid what it did).
+        let finished = self.reg.meta(&p.name).finished.clone();
+        let ran_ok = match &outcome {
+            Outcome::Ok(output) if finished.is_some() => Some(output.clone()),
+            _ => None,
+        };
+        let db = claim.as_ref().map(|c| c.db.clone());
+        // Until the hook has run: a call that ends some other way (a panic, a dropped future)
+        // after its tool held something releases its row, as the held value's drop undoes the
+        // tool's work ([`CallHold`]).
+        let unsettled = Unsettled {
+            hold: hold.clone(),
+            fp: self.hub.failpoints().clone(),
+            row: db
+                .clone()
+                .zip(key.clone())
+                .map(|(db, key)| (db, scope.clone(), key)),
+        };
+        let (answer, saved) = match claim {
+            None => (outcome, true),
             Some(claim) => match claim.finish(keep.then(|| (encoded, self.now_secs()))).await {
-                Ok(()) => outcome,
-                Err(e) if keep => ran_but_not_saved(&e, &p.name, trace_id),
-                Err(e) => state_unavailable(&e, trace_id),
+                Ok(()) => (outcome, true),
+                Err(e) if keep => (ran_but_not_saved(&e, &p.name, trace_id), false),
+                Err(e) => (state_unavailable(&e, trace_id), true),
             },
+        };
+        // A test's panic between the tool and its hook (the hook must not be what releases).
+        let _ = self.hub.failpoints().hit("tools.before_finished");
+        // The tool's own last word ([`ToolMeta::finished`]).
+        let Some(finished) = finished else {
+            unsettled.settled();
+            return answer;
+        };
+        let call = FinishedCall {
+            hold,
+            output: ran_ok,
+            saved,
+            scope: scope.clone(),
+            key: key.clone(),
+            trace_id: trace_id.to_string(),
+            delivery,
+            release: KeyRelease {
+                fp: self.hub.failpoints().clone(),
+                row: db
+                    .clone()
+                    .zip(key.clone())
+                    .map(|(db, key)| (db, scope.clone(), key)),
+            },
+        };
+        let replaced = finished(call).await;
+        unsettled.settled();
+        let Some(replaced) = replaced else {
+            return answer;
+        };
+        // The tool undid what it did: its row goes, stored or left `running`, so no replay
+        // answers with what was undone and a retry with the same key runs as a new call.
+        if let (Some(db), Some(key)) = (db, &key) {
+            let diagnostics = self
+                .events
+                .diagnostics_sink()
+                .at(PlaceComponent::Process, CORE_PROCESS);
+            let op = Op::new("tools.release_row", &p.name);
+            if let Err(e) = db.get().idem_forget(&scope, key).await {
+                tracing::warn!(tool = %p.name, trace_id, kind = e.kind(), "an undone call's idempotency row couldn't be released; a retry with its key finds that row as it is (the tool's replay hook may refuse it)");
+                diagnostics.report(
+                    &codes::CORE_UPKEEP_FAILED,
+                    op,
+                    "The record of a call that was undone couldn't be removed, so asking for the same thing again may be refused.",
+                    json!({"tool": p.name, "error": e.kind()}),
+                );
+            } else {
+                diagnostics.passed(&codes::CORE_UPKEEP_FAILED, op);
+            }
         }
+        replaced
     }
 
     /// Stage 1's workspace part: `None` without a session workspace; `workspace.unsupported`
@@ -1014,6 +1186,7 @@ impl Inner {
         trace_id: &str,
         retry: Option<Retrying>,
         approved: Option<Approval>,
+        hold: CallHold,
     ) -> (Outcome<ToolOutput>, Option<JobId>) {
         let hooks = &self.hooks;
         let d = tool.descriptor();
@@ -1164,6 +1337,7 @@ impl Inner {
                     args_hash: i.args_hash.to_string(),
                 }),
             }),
+            hold,
         };
         let running = tool.clone();
         let run_ctx = ctx.clone();
@@ -1280,6 +1454,15 @@ impl Inner {
                     origin.tool
                 ))
             })?;
+        // A tool whose `finished` hook settles each call's answer isn't run again here: the
+        // retry has no call of the tool's own for the hook to settle, so what the tool held
+        // for it would be undone (registry, `ToolMeta::finished`).
+        if self.reg.meta(&origin.tool).finished.is_some() {
+            return Err(not_retryable(format!(
+                "Job {id} can't be retried: call {} again instead.",
+                origin.tool
+            )));
+        }
         tool.validate(&origin.arguments).map_err(|why| {
             not_retryable(format!(
                 "Job {id}'s arguments no longer fit {}: {why}",
@@ -1305,6 +1488,7 @@ impl Inner {
                 always_confirm: interrupted_with_side_effects,
             }),
             approved,
+            CallHold::default(),
         ))
         .await;
         match outcome {
@@ -1566,6 +1750,117 @@ impl DbHandle {
         match self {
             DbHandle::Suite(states) => states.suite(),
             DbHandle::Workspace(open) => &open.state,
+        }
+    }
+}
+
+/// A call's idempotency row, for its tool's `finished` hook to release later
+/// ([`FinishedCall::release`]).
+pub struct KeyRelease {
+    fp: Arc<crate::store::failpoints::FailPoints>,
+    row: Option<(DbHandle, String, String)>,
+}
+
+impl std::fmt::Debug for KeyRelease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyRelease")
+            .field(
+                "row",
+                &self.row.as_ref().map(|(_, scope, key)| (scope, key)),
+            )
+            .finish()
+    }
+}
+
+impl KeyRelease {
+    /// Removes the row, stored or not, so no replay answers with what the tool undid and a
+    /// retry with the key runs as a new call. A call without a key has none. Whether the row
+    /// is gone (else the tool keeps the key refused, and has a later start release it).
+    pub async fn release(self) -> bool {
+        let Some((db, scope, key)) = self.row else {
+            return true;
+        };
+        // The error's kind only: its text may name a path or be SQLite's own.
+        let forgot = match self.fp.hit("tools.row_release") {
+            Ok(()) => db
+                .get()
+                .idem_forget(&scope, &key)
+                .await
+                .map_err(|e| e.kind()),
+            Err(_) => Err("io"),
+        };
+        if let Err(kind) = &forgot {
+            tracing::warn!(
+                scope,
+                key,
+                kind,
+                "an undone call's idempotency row couldn't be released; its tool is told, to keep the key refused"
+            );
+        }
+        forgot.is_ok()
+    }
+}
+
+/// A call between its row's finish and its tool's `finished` hook ([`CallHold`]): dropped
+/// unsettled after the tool held something, it releases the call's idempotency row.
+struct Unsettled {
+    hold: CallHold,
+    fp: Arc<crate::store::failpoints::FailPoints>,
+    row: Option<(DbHandle, String, String)>,
+}
+
+impl Unsettled {
+    /// The hook ran (or the tool has none): nothing to release.
+    fn settled(mut self) {
+        self.row = None;
+    }
+}
+
+impl Drop for Unsettled {
+    fn drop(&mut self) {
+        let Some((db, scope, key)) = self.row.take() else {
+            return;
+        };
+        if !self.hold.used() {
+            return;
+        }
+        tracing::warn!(
+            scope,
+            key,
+            "a call ended before its tool's finished hook; its idempotency row is released"
+        );
+        // What the tool held is told first that it is being undone (a replay of the stored
+        // answer meanwhile is the tool's to refuse, [`ToolMeta::replay`](super::ToolMeta)).
+        // Then the row, then what the tool held (whose drop undoes its work): a retry that
+        // finds the work undone also finds its key free.
+        self.hold.end_unsettled();
+        let held = self.hold.take_any();
+        let (fp, hold) = (self.fp.clone(), self.hold.clone());
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                // A test may hold the release here, the row still stored: it waits while the
+                // fail point errs, a minute at most.
+                let point = "tools.before_unsettled_release";
+                let released = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                    while fp.hit(point).is_err() {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+                if released.is_err() {
+                    fp.hold_ran_out(point);
+                }
+                // The error's kind only: its text may name a path or be SQLite's own.
+                let forgot = match fp.hit("tools.row_release") {
+                    Ok(()) => db.get().idem_forget(&scope, &key).await.map_err(|e| e.kind()),
+                    Err(_) => Err("io"),
+                };
+                if let Err(kind) = forgot {
+                    tracing::warn!(scope, key, kind, "the idempotency row of an unsettled call couldn't be released; its tool is told through what it held, to keep the key refused");
+                    hold.keep_row();
+                }
+                drop(held);
+            });
         }
     }
 }

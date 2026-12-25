@@ -73,7 +73,9 @@
 //! workspace is created and served as one without stable IDs. The same check
 //! ([`volume_warnings`]) runs at `workspace.set_default`, which returns its warnings, and at
 //! every open of a workspace (`WorkspaceHub::open`), which publishes them, with the workspace's id
-//! and path, as a `volume_warning` event.
+//! and path, as a `volume_warning` event. A restored workspace whose new local data folder
+//! couldn't be filled gives a warning too, from a `workspace.create` that doesn't open it; a
+//! call that would open it is refused instead (Appendix L "Bringing work back").
 //!
 //! **`workspace.set_default`:** the folder must hold a workspace file (`lilith.yaml`, or the
 //! legacy one), and is refused like `workspace.create`'s under an instruction-named component
@@ -107,6 +109,7 @@ use serde_json::json;
 
 use super::paging::{offset_of, offset_page};
 use super::registry::{CallCtx, Registry, typed_tool};
+use crate::events::{CORE_PROCESS, PlaceComponent};
 use crate::store::git_config::{GIT_RUN_LIMIT, GitFailure};
 use crate::store::{
     Store, StoreError, Writer, WsPath, fsops, instruction_component, register_workspace_moving,
@@ -821,6 +824,71 @@ async fn adopt(
     Ok((ws, None))
 }
 
+/// A restored workspace (`<side folder>\workspace`, Appendix L "Bringing work back") whose local
+/// data folder doesn't exist yet, as a copy beside its original or in place of it on another
+/// volume: that folder is filled from the side folder's `local-data\workspace\` before its first
+/// open ([`crate::backup::restore::fill_local_data`]). An existing local data folder, the
+/// original's, is left as it is. A fill that fails leaves no local data folder and is logged by
+/// the workspace's id only. When the call would open the workspace (`opens`), which would make
+/// it a new local data folder, the call is refused (`store.disk_full` with no room, else
+/// `store.io`) before anything is registered, so trying it again fills the folder; otherwise the
+/// call goes on with a warning that the fill is tried again.
+async fn fill_restored(
+    t: &Tools,
+    ws: &WorkspaceRef,
+    opens: bool,
+    trace_id: &str,
+) -> Result<Option<String>, ErrorBody> {
+    use crate::backup::restore::{FillError, fill_local_data};
+    let (env, path, id) = (t.env.clone(), ws.path.clone(), ws.id.clone());
+    let fp = t.hub.failpoints().clone();
+    let diagnostics = t
+        .hub
+        .events()
+        .diagnostics_sink()
+        .at(PlaceComponent::Process, CORE_PROCESS);
+    let filled = tokio::task::spawn_blocking(move || {
+        let local = env
+            .workspace_local_dir_for(&path, &id)
+            .map_err(|_| FillError::Io(std::io::ErrorKind::InvalidInput))?;
+        fill_local_data(
+            &path,
+            &local,
+            &lil_platform::volume::free_bytes,
+            &fp,
+            &diagnostics,
+        )
+    })
+    .await
+    .unwrap_or(Err(FillError::Io(std::io::ErrorKind::Other)));
+    match filled {
+        Ok(true) => {
+            tracing::info!(
+                id = %ws.id,
+                "a restored workspace's new local data folder was filled from its side folder"
+            );
+            Ok(None)
+        }
+        Ok(false) => Ok(None),
+        Err(e) => {
+            tracing::warn!(answered = true,
+                id = %ws.id,
+                why = %e.why(),
+                refused = opens,
+                "a restored workspace's new local data folder couldn't be filled"
+            );
+            if !opens {
+                return Ok(Some(e.warning()));
+            }
+            let code = match e {
+                FillError::NoRoom { .. } => &codes::STORE_DISK_FULL,
+                FillError::Io(_) => &codes::STORE_IO,
+            };
+            Err(ErrorBody::new(code, e.refusal(), trace_id))
+        }
+    }
+}
+
 /// The registered workspace folder `ws` is a copy of (ruling R5): another registered folder
 /// (`default_workspace` or a `[[workspaces]]` entry, compared with `folder_key`) that still
 /// exists and whose workspace id is `id`. `None` when there is none or `suite.toml` can't be
@@ -1305,6 +1373,12 @@ async fn create(
     } else {
         let (ws, copied) = adopt(t, ws, trace_id).await?;
         warnings.extend(copied);
+        // Whether this call makes it the default, and so opens it (step 5).
+        let opens = args.default.unwrap_or_else(|| {
+            t.hub.refresh_default();
+            t.hub.default_ref().is_none()
+        });
+        warnings.extend(fill_restored(t, &ws, opens, trace_id).await?);
         ws
     };
     if created {
@@ -1388,6 +1462,7 @@ async fn set_default(
     let mut warnings = volume_warnings(t.probe.as_ref(), &ws.path);
     let (ws, copied) = adopt(t, ws, trace_id).await?;
     warnings.extend(copied);
+    warnings.extend(fill_restored(t, &ws, true, trace_id).await?);
     t.hub.refresh_default();
     let old = t.hub.default_ref();
     let registered = register_workspace_moving(&t.env, &ws.path, true, t.hub.failpoints())

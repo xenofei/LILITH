@@ -5,12 +5,14 @@
 //! the trait, with [`MemoryCredentialStore`] standing in for Credential Manager in tests.
 //!
 //! **Targets.** The real store, [`WindowsCredentialStore`], only touches targets under
-//! [`DEV_PREFIX`] (owner tooling such as the agent token), or under the test prefix
-//! `LILITH-test-<id>/` (tests; [`crate::Env::credential_prefix`] of a test channel). Anything
-//! else, including either name's stable channel prefix, other channels and the owner-tooling
-//! and test prefixes from before the rename, is refused before any Windows call
-//! ([`check_target`]). Once the harness guard is armed, an owner-tooling target under either
-//! name also trips it (QA-040).
+//! [`DEV_PREFIX`] (owner tooling such as the agent token), under the test prefix
+//! `LILITH-test-<id>/` (tests; [`crate::Env::credential_prefix`] of a test channel), or under
+//! [`STABLE_BACKUP_PREFIX`], the stable channel's backup passwords (`LILITH/backup/<destination
+//! id>`, Appendix L). Anything else, including the rest of either name's stable channel prefix,
+//! other channels and the owner-tooling and test prefixes from before the rename, is refused
+//! before any Windows call ([`check_target`]). Once the harness guard is armed, an
+//! owner-tooling or stable target under either name also trips it (QA-040), so no test reaches
+//! a real backup password (OPS-090).
 //!
 //! **Secrets** are kept in [`Zeroizing`] strings, never printed, and `Debug` redacts them.
 //! A credential's comment is non-secret metadata (for the agent token, the expiry the owner
@@ -37,6 +39,9 @@ use crate::names;
 pub const DEV_PREFIX: &str = names::DEV_CREDENTIAL_PREFIX;
 /// The test channels' prefix: `Env::credential_prefix` of `test-<id>` is `LILITH-test-<id>/`.
 const TEST_PREFIX: &str = "LILITH-test-";
+/// The stable channel's backup passwords: `<credential prefix>backup/<destination id>` with the
+/// stable channel's prefix `LILITH/` (Appendix L). Nothing else under `LILITH/` is used.
+pub const STABLE_BACKUP_PREFIX: &str = "LILITH/backup/";
 /// Credential Manager's limit on a generic credential's secret, in bytes.
 pub const MAX_SECRET_BYTES: usize = 2560;
 /// Credential Manager's limit on a comment, in UTF-16 units.
@@ -77,7 +82,7 @@ impl fmt::Display for CredentialError {
         match self {
             CredentialError::TargetRefused(t) => write!(
                 f,
-                "credential target {t:?} is refused: only {DEV_PREFIX}... and {TEST_PREFIX}<id>/... are used"
+                "credential target {t:?} is refused: only {DEV_PREFIX}..., {TEST_PREFIX}<id>/... and {STABLE_BACKUP_PREFIX}... are used"
             ),
             CredentialError::Invalid(why) => write!(f, "the credential can't be stored: {why}"),
             CredentialError::Windows { call, message } => write!(f, "{call} failed: {message}"),
@@ -100,7 +105,8 @@ pub trait CredentialStore {
 /// `Ok` for (ASCII case-insensitive, like Credential Manager):
 ///
 /// - `<DEV_PREFIX><name>`;
-/// - `<TEST_PREFIX><id>/<name>`, where `<id>` is a valid test channel id.
+/// - `<TEST_PREFIX><id>/<name>`, where `<id>` is a valid test channel id;
+/// - `<STABLE_BACKUP_PREFIX><name>`: a backup password of the stable channel.
 ///
 /// `<name>` is never empty, and no control characters are allowed anywhere. Every use (read,
 /// write, delete) gets the same answer.
@@ -115,6 +121,8 @@ pub fn check_target(target: &str) -> Result<(), CredentialError> {
     }
     let lower = target.to_ascii_lowercase();
     let name = if let Some(rest) = lower.strip_prefix(&DEV_PREFIX.to_ascii_lowercase()) {
+        rest
+    } else if let Some(rest) = lower.strip_prefix(&STABLE_BACKUP_PREFIX.to_ascii_lowercase()) {
         rest
     } else if let Some(rest) = lower.strip_prefix(&TEST_PREFIX.to_ascii_lowercase()) {
         match rest.split_once('/') {
@@ -397,7 +405,46 @@ mod tests {
         for t in ["git:https://github.com", "gh:github.com:", ""] {
             all.push(t.to_string());
         }
+        // The stable prefix holds the backup passwords only, under the current name only.
+        for t in [
+            "LILITH/backup/".to_string(),
+            "LILITH/backupx/dst_0123abcd".to_string(),
+            "LILITH/x".to_string(),
+            "LILITH-stable/backup/dst_0123abcd".to_string(),
+            format!("{LEGACY_APP_NAME}/backup/dst_0123abcd"),
+        ] {
+            all.push(t);
+        }
         all
+    }
+
+    /// The stable channel's backup passwords, `LILITH/backup/<destination id>` (Appendix L),
+    /// are the one target accepted under the stable prefix: what `Env::credential_prefix` of
+    /// the stable channel makes for them.
+    #[test] // spec: OPS-050, QA-079
+    fn the_stable_backup_prefix_is_accepted() {
+        for t in [
+            "LILITH/backup/dst_0123abcd",
+            "lilith/BACKUP/dst_0123abcd",
+            "LILITH/backup/dst_0123abcd/key",
+        ] {
+            assert_eq!(check_target(t), Ok(()), "{t:?}");
+        }
+        let env = crate::Env::with_roots(
+            Channel::Stable,
+            crate::Roots {
+                roaming: r"C:\Fake\R".into(),
+                local: r"C:\Fake\L".into(),
+                user_profile: r"C:\Fake\U".into(),
+            },
+            "S-1".into(),
+        );
+        let target = format!("{}backup/dst_0123abcd", env.credential_prefix());
+        assert_eq!(target, "LILITH/backup/dst_0123abcd");
+        assert_eq!(check_target(&target), Ok(()));
+        let store = MemoryCredentialStore::new();
+        store.set(&target, &cred("s")).unwrap();
+        assert_eq!(store.get(&target).unwrap(), Some(cred("s")));
     }
 
     #[test] // spec: QA-079

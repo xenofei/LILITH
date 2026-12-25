@@ -93,6 +93,12 @@ const LOGGED: &[&str] = &[
 /// None has a field for the name of a project, an asset or a collection. An error's kind
 /// (`e.kind()`) and a time that passed (`start.elapsed()`) need no entry.
 const DEBUGGED: &[(&str, &[&str])] = &[
+    ("crates/lil-core/src/backup/records.rs", &["e.line"]),
+    ("crates/lil-core/src/backup/restic.rs", &["streamed.code"]),
+    (
+        "crates/lil-core/src/backup/run.rs",
+        &["end", "r.outcome", "r.failed_step", "step.step"],
+    ),
     ("crates/lil-core/src/docs/holds.rs", &["e"]),
     (
         "crates/lil-core/src/engines/comfyui/handler.rs",

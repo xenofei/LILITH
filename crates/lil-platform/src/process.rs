@@ -1165,6 +1165,35 @@ pub fn run_hidden_streaming(
     within: Duration,
     on_line: &mut dyn FnMut(&str) -> ControlFlow<()>,
 ) -> io::Result<Streamed> {
+    run_hidden_streaming_observed(
+        exe,
+        args,
+        cwd,
+        env,
+        remove,
+        input,
+        within,
+        &mut |_, _| {},
+        on_line,
+    )
+}
+
+/// [`run_hidden_streaming`], also telling `on_started` the child's process id and creation time
+/// (100 ns ticks since 1601, a `FILETIME`, as [`ProcessInspector::started`] reads it) once it is
+/// in its job and before it runs: the core's backup module records each restic it starts this
+/// way, so it can tell that restic from a process that later takes its id (Appendix L).
+#[allow(clippy::too_many_arguments)]
+pub fn run_hidden_streaming_observed(
+    exe: &Path,
+    args: &[&OsStr],
+    cwd: &Path,
+    env: &[(OsString, OsString)],
+    remove: &[&str],
+    input: &[u8],
+    within: Duration,
+    on_started: &mut dyn FnMut(u32, u64),
+    on_line: &mut dyn FnMut(&str) -> ControlFlow<()>,
+) -> io::Result<Streamed> {
     use std::os::windows::process::CommandExt as _;
     let deadline = std::time::Instant::now() + within;
     let mut command = std::process::Command::new(exe);
@@ -1189,6 +1218,8 @@ pub fn run_hidden_streaming(
         let own =
             unsafe { BorrowedHandle::borrow_raw(child.as_raw_handle()) }.try_clone_to_owned()?;
         job.assign(&ProcessHandle::from_owned(own, child.id()))?;
+        let created = creation_time(HANDLE(child.as_raw_handle()))?;
+        on_started(child.id(), created);
         resume_threads(child.id())
     })();
     if let Err(e) = started {

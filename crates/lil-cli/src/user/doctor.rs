@@ -32,9 +32,14 @@
 //!    `pre_commit`; ARCH-086) is asked about the same way, and only a `y` calls
 //!    `workspace.doctor {fix: true, offers: [<offer>]}`, so the core appends the LFS baseline
 //!    block to `.gitattributes` or installs the pre-commit size guard; never with
-//!    `--non-interactive`. Beside `workspace.doctor`'s checks, the diagnostics check `git_floor`
-//!    (OPS-006: Git 2.38 and Git LFS 3.8 or later) runs over the same connection as
-//!    `--check git_floor` runs it, printing `<state>: <detail>`; it only reports.
+//!    `--non-interactive`. Its last checks open each backup drive's backups, one drive after
+//!    another, each in at most [`PROBE_CALLS`] restic calls of [`PROBE_SECS`] (`snapshots`, and
+//!    on a stale lock `unlock` and `snapshots` once more): when `suite.toml` lists a backup drive
+//!    ([`lists_backup_drives`], which touches no drive), [`backup_checks_line`] goes to stderr
+//!    before every call, an offer's included, so a wait there is explained.
+//!    Beside `workspace.doctor`'s checks, the diagnostics check `git_floor` (OPS-006: Git 2.38
+//!    and Git LFS 3.8 or later) runs over the same connection as `--check git_floor` runs it,
+//!    printing `<state>: <detail>`; it only reports.
 //! 4. Claude Code (AI-114, AI-117, ARCH-104, ARCH-108): `claude.exe` on `PATH` (on a test channel
 //!    only the test kit's, in this executable's folder); the plugin `worldwright@lilith` at
 //!    1.3.1 in the default profile (the folder `CLAUDE_CONFIG_DIR` names, else Claude Code's
@@ -76,8 +81,8 @@ use lil_client::blocking::BlockingClient;
 use lil_client::doctor::{
     SUITE_STATE_SCHEMA, StateFileState, SuiteTomlState, WORKSPACE_STATE_SCHEMA,
     comfy_pass_env_problems, comfy_pass_env_warnings, core_running, finish_recovery_at,
-    inspect_state_db, inspect_suite_toml, set_aside_db, set_aside_suffix, set_repo_autocrlf_false,
-    workspace_state_db,
+    inspect_state_db, inspect_suite_toml, lists_backup_drives, set_aside_db, set_aside_suffix,
+    set_repo_autocrlf_false, workspace_state_db,
 };
 use lil_client::{ClientError, StartPolicy, WorkspaceOrigin, WorkspaceSource};
 use lil_platform::desktop::{
@@ -90,7 +95,8 @@ use lil_platform::names::{
 use lil_platform::paths::folder_key;
 use lil_platform::process::{current_exe_dir, find_on_path, run_hidden};
 use lil_platform::{Channel, ENV_CHANNEL, ENV_TEST_DOCTOR_STDIN, Env};
-use lil_protocol::Outcome;
+use lil_protocol::backup::{PROBE_CALLS, PROBE_SECS};
+use lil_protocol::{Outcome, ToolOutput};
 use serde_json::{Map, Value};
 
 use super::{EXIT_ERROR_RESULT, EXIT_OK, Exit, GlobalArgs, cannot_run, config, print_line};
@@ -159,7 +165,14 @@ pub(super) fn run(global: &GlobalArgs) -> Result<i32, Exit> {
     let claude = find_claude(&env);
 
     // 1.
-    let blocked = state_db(&env, &Db::suite(&env), interactive, &mut report);
+    let blocked = state_db(
+        global,
+        &env,
+        &Db::suite(&env),
+        None,
+        interactive,
+        &mut report,
+    )?;
 
     // 2.
     let workspace = match inspect_suite_toml(&env) {
@@ -205,9 +218,16 @@ pub(super) fn run(global: &GlobalArgs) -> Result<i32, Exit> {
     }
 
     // 2b.
-    if let Some((default, _)) = &workspace {
+    if let Some((default, id)) = &workspace {
         let blocked = match workspace_state_db(&env, default) {
-            Ok(path) => state_db(&env, &Db::workspace(path), interactive, &mut report),
+            Ok(path) => state_db(
+                global,
+                &env,
+                &Db::workspace(path),
+                Some((default, id)),
+                interactive,
+                &mut report,
+            )?,
             Err(e) => {
                 report.problem(&format!(
                     "the local folder of the workspace {} can't be found: {e} — check that \
@@ -227,7 +247,16 @@ pub(super) fn run(global: &GlobalArgs) -> Result<i32, Exit> {
     let core_was_running = core_running(&env);
     if let Some((default, id)) = workspace {
         let claude_here = claude.is_some();
-        workspace_checks(global, interactive, &default, id, claude_here, &mut report)?;
+        let backup_drives = lists_backup_drives(&env);
+        workspace_checks(
+            global,
+            interactive,
+            &default,
+            id,
+            claude_here,
+            backup_drives,
+            &mut report,
+        )?;
     }
 
     // 4.
@@ -267,6 +296,9 @@ struct Db {
     fresh: &'static str,
     /// The `ok` line when there is none yet.
     missing: &'static str,
+    /// It holds the marks of the backup drives whose recovery sheet isn't known to have been
+    /// seen (the suite one): setting it aside drops them ([`MARKS_SET_ASIDE`]).
+    holds_marks: bool,
 }
 
 impl Db {
@@ -282,6 +314,7 @@ impl Db {
             explained: SET_ASIDE_EXPLAINED,
             fresh: "the core starts with a fresh database",
             missing: "no suite state database yet; the core creates one when it starts",
+            holds_marks: true,
         }
     }
 
@@ -298,6 +331,7 @@ impl Db {
             fresh: "the core makes a fresh one when it opens the workspace",
             missing: "no workspace state database yet; the core creates one when it opens the \
                  workspace",
+            holds_marks: false,
         }
     }
 }
@@ -308,11 +342,158 @@ impl Db {
 /// without their database are set aside the same way. Nothing is offered while a core runs on
 /// the channel, and nothing is asked or moved with `--non-interactive`. Returns why step 3 is
 /// skipped when a problem remains.
-fn state_db(env: &Env, db: &Db, interactive: bool, report: &mut Report) -> Option<String> {
+///
+/// A core that runs is first waited for until it has finished starting ([`core_started`]),
+/// since a starting core may be creating the database; one that doesn't answer in time ends
+/// the doctor with the client's words, and nothing is said about the database.
+///
+/// A database read as having a hot journal or as damaged may be one that is being made: it is
+/// read again once that is over when a core has started since the first look (its handshake
+/// comes once its suite `state.db` is open), and, for the default workspace's (`workspace`,
+/// its folder and id), when a core runs at all, after that core's open of the workspace
+/// ([`workspace_opened`]): a core that serves opens it in the background, and that open
+/// creates the database. The other states need no second look, and leftover side files never
+/// get one: an open would make a fresh database beside them.
+fn state_db(
+    global: &GlobalArgs,
+    env: &Env,
+    db: &Db,
+    workspace: Option<(&Path, &str)>,
+    interactive: bool,
+    report: &mut Report,
+) -> Result<Option<String>, Exit> {
+    let mut running = core_started(global, env)?;
+    let mut state = inspect_state_db(&db.path, !running, db.known);
+    if matches!(
+        state,
+        StateFileState::HotJournal | StateFileState::Damaged(_)
+    ) {
+        let look_again = if running {
+            workspace.is_some()
+        } else {
+            running = core_started(global, env)?;
+            running
+        };
+        if look_again {
+            if let Some((default, id)) = workspace {
+                workspace_opened(global, default, id)?;
+                running = core_started(global, env)?;
+            }
+            state = inspect_state_db(&db.path, !running, db.known);
+        }
+    }
+    Ok(check_state_db(env, db, interactive, running, state, report))
+}
+
+/// Waits until the running core's open of the workspace `id` (at `default`) is over, or isn't
+/// happening: one light read in it (`projects.list`), never starting a core. A call in the
+/// workspace joins its open when one runs, and an open that fails answers an error; either
+/// answer, or the core going away, ends the wait. The connect and the read together have the
+/// client's start limit (`start_timeout`).
+///
+/// # Errors
+/// The client's words for a core that doesn't answer in time ([`ClientError::Timeout`]).
+fn workspace_opened(global: &GlobalArgs, default: &Path, id: &str) -> Result<(), Exit> {
+    let mut cfg = config(global, StartPolicy::NoStart)?;
+    cfg.start = StartPolicy::NoStart;
+    cfg.workspace = id.to_string();
+    cfg.workspace_origin = Some(WorkspaceOrigin {
+        path: default.to_path_buf(),
+        source: WorkspaceSource::Default,
+    });
+    let limit = cfg.start_timeout;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let timed_out = match BlockingClient::connect(&cfg) {
+            Ok(client) => matches!(
+                client.call_tool("projects.list", Map::new(), None),
+                Err(ClientError::Timeout)
+            ),
+            Err(e) => matches!(e, ClientError::Timeout),
+        };
+        let _ = tx.send(timed_out);
+    });
+    match rx.recv_timeout(limit) {
+        Ok(true) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(cannot_run(ClientError::Timeout))
+        }
+        // Answered (an error answer included), or the core went away: the open is over.
+        Ok(false) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(()),
+    }
+}
+
+/// Whether a core runs on the channel, once it has finished starting: while one is there,
+/// the doctor connects to it, never starting one, and waits for its handshake, which a core
+/// answers only once its suite `state.db` is open. A core that is gone meanwhile (it may have
+/// stopped on its database), or that answered nothing, is looked for again: another may have
+/// started. The looking has one client start limit (`start_timeout`); a core it has connected
+/// to gets, for its handshake, what was left of the limit when that connect began, counted anew.
+///
+/// It ends in one of three ways, each looked at before a connect: no core on the pipe
+/// (`false`); something there (`true`): a core that answered, or a pipe that is still held by a
+/// program that is not a trusted core ([`ClientError::Untrusted`]) or that can't be opened
+/// ([`ClientError::Io`], access denied, say; a core that is closing can look like either for a
+/// moment), beside which the doctor goes on, reading the databases as beside a running core and
+/// offering no repair (a later step's connect then says what is wrong); or the limit used up.
+///
+/// # Errors
+/// [`ClientError::Timeout`]'s words when the limit is used up with no answer from a core and,
+/// last, no such pipe; a connect that runs out of time after such a pipe was seen counts as
+/// that pipe (the doctor's own look may have taken its one free pipe instance).
+fn core_started(global: &GlobalArgs, env: &Env) -> Result<bool, Exit> {
+    // A pause between two looks, and the least time left worth a connect.
+    const PAUSE: Duration = Duration::from_millis(25);
+    let mut cfg = config(global, StartPolicy::NoStart)?;
+    cfg.start = StartPolicy::NoStart;
+    let deadline = std::time::Instant::now() + cfg.start_timeout;
+    // Whether the last answer, and any answer, of this wait was such a pipe's: an untrusted
+    // program's, or one that can't be opened.
+    let (mut last_held, mut seen_held) = (false, false);
+    loop {
+        if !core_running(env) {
+            return Ok(false);
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left <= PAUSE {
+            return if last_held {
+                Ok(true)
+            } else {
+                Err(cannot_run(ClientError::Timeout))
+            };
+        }
+        cfg.start_timeout = left;
+        match BlockingClient::connect(&cfg) {
+            // A core answered: its handshake, or an answer refusing it.
+            Ok(_)
+            | Err(
+                ClientError::Incompatible { .. }
+                | ClientError::Refused(_)
+                | ClientError::UnknownWorkspace { .. }
+                | ClientError::Protocol(_),
+            ) => return Ok(true),
+            Err(ClientError::Timeout) if seen_held => return Ok(true),
+            Err(e @ ClientError::Timeout) => return Err(cannot_run(e)),
+            Err(e) => {
+                last_held = matches!(e, ClientError::Untrusted { .. } | ClientError::Io(_));
+                seen_held |= last_held;
+                std::thread::sleep(PAUSE);
+            }
+        }
+    }
+}
+
+/// [`state_db`] once whether a core runs (`running`) and what the database is (`state`, read
+/// with `immutable=1` only while none runs) are known.
+fn check_state_db(
+    env: &Env,
+    db: &Db,
+    interactive: bool,
+    running: bool,
+    mut state: StateFileState,
+    report: &mut Report,
+) -> Option<String> {
     let path = &db.path;
     let label = db.label;
-    // A running core may be writing it: then never `immutable=1`.
-    let mut state = inspect_state_db(path, !core_running(env), db.known);
     if state == StateFileState::HotJournal {
         let what = format!(
             "{label} at {} was left mid-write by a crash",
@@ -324,7 +505,7 @@ fn state_db(env: &Env, db: &Db, interactive: bool, report: &mut Report) -> Optio
             ));
             return Some(db.cant_use.to_string());
         }
-        if core_running(env) {
+        if running {
             report.problem(&format!("{what} — {STOP_THE_CORE}"));
             return Some(db.cant_use.to_string());
         }
@@ -338,6 +519,11 @@ fn state_db(env: &Env, db: &Db, interactive: bool, report: &mut Report) -> Optio
             report.problem(&format!(
                 "{what} — run lil doctor again and answer y to let SQLite finish its recovery"
             ));
+            return Some(db.cant_use.to_string());
+        }
+        // A core may have started while the question was on screen.
+        if core_running(env) {
+            report.problem(&format!("{what} — {STOP_THE_CORE}"));
             return Some(db.cant_use.to_string());
         }
         match finish_recovery_at(path, db.known) {
@@ -432,7 +618,7 @@ fn state_db(env: &Env, db: &Db, interactive: bool, report: &mut Report) -> Optio
         return Some(skip);
     }
     // A running core holds the files open: nothing is offered while one does.
-    if core_running(env) {
+    if running {
         report.problem(&format!("{what} — {STOP_THE_CORE}"));
         return Some(skip);
     }
@@ -449,6 +635,11 @@ fn state_db(env: &Env, db: &Db, interactive: bool, report: &mut Report) -> Optio
         ));
         return Some(skip);
     }
+    // A core may have started while the question was on screen.
+    if core_running(env) {
+        report.problem(&format!("{what} — {STOP_THE_CORE}"));
+        return Some(skip);
+    }
     match set_aside_db(path, now) {
         Ok(moved) => {
             let names: Vec<String> = moved
@@ -461,6 +652,13 @@ fn state_db(env: &Env, db: &Db, interactive: bool, report: &mut Report) -> Optio
                 names.join(", "),
                 db.fresh
             ));
+            // What it knew of backups went with it: when each workspace was last backed up,
+            // and the marks of the drives whose sheet wasn't known to be seen (such a drive is
+            // now listed as any other).
+            if db.holds_marks && lists_backup_drives(env) {
+                report.warning(BACKUP_TIMES_SET_ASIDE);
+                report.warning(MARKS_SET_ASIDE);
+            }
             None
         }
         Err(e) => {
@@ -469,6 +667,25 @@ fn state_db(env: &Env, db: &Db, interactive: bool, report: &mut Report) -> Optio
         }
     }
 }
+
+/// The first `warning:` after the suite database was set aside while `suite.toml` lists a
+/// backup drive (Appendix L "`lil doctor`'s backup checks"): what the runs learned (the newest
+/// backup of each workspace and drive) was in it, so the status says there are no backups yet
+/// till the next one; nothing on the drives changed.
+const BACKUP_TIMES_SET_ASIDE: &str = "LILITH no longer knows when it last backed up, so it says \
+    there are no backups yet until your next one — any backups on your drives are still there.";
+
+/// The second `warning:` after the suite database was set aside while `suite.toml` lists a backup
+/// drive (Appendix L "`lil doctor`'s backup checks"): the marks of the drives whose recovery
+/// sheet isn't known to have been seen were in it, so such a drive is listed as any other. All
+/// drives share one password; a new one (and its sheet) comes only with an add once no drive
+/// is left, and a remove deletes the password's entry, so the older backups need the old sheet.
+const MARKS_SET_ASIDE: &str = "a backup drive may be listed whose recovery sheet you never got \
+    — if you have the recovery sheet for your backup drives, there is nothing to do. If you \
+    don't, remove every backup drive in the Backups panel, then add them again: the first one \
+    you add shows a new sheet. If LILITH says a drive already holds backups, add it anyway. \
+    Backups made before that can't be opened without the old sheet, so back up again \
+    afterwards.";
 
 /// The set-aside question for the database itself.
 const SET_ASIDE_QUESTION: &str =
@@ -490,6 +707,29 @@ const WORKSPACE_SET_ASIDE_EXPLAINED: &str = "The core can't open the workspace w
 const STOP_THE_CORE: &str = "a LILITH core is running and holds it open; stop it first \
     (lil core stop), then run lil doctor again";
 
+/// Said before `workspace.doctor` when a backup drive is listed: its backup checks open each
+/// drive's backups in turn, each in at most [`PROBE_CALLS`] restic calls of [`PROBE_SECS`]
+/// (Appendix L "`lil doctor`'s backup checks").
+fn backup_checks_line() -> String {
+    let minutes = (PROBE_CALLS * PROBE_SECS).div_ceil(60);
+    format!("Checking the backup drives\u{2026} (up to {minutes} minutes each)")
+}
+
+/// `workspace.doctor` with `args`. Every call runs the backup checks, so
+/// [`backup_checks_line`] goes before each one when a backup drive is listed (`backup_drives`).
+fn call_doctor(
+    client: &BlockingClient,
+    args: Map<String, Value>,
+    backup_drives: bool,
+) -> Result<Outcome<ToolOutput>, Exit> {
+    if backup_drives {
+        say(&backup_checks_line());
+    }
+    client
+        .call_tool("workspace.doctor", args, None)
+        .map_err(cannot_run)
+}
+
 /// Step 3: `workspace.doctor {fix: true}` in the default workspace and the `git_floor` check,
 /// then the `core.autocrlf`, legacy-name, Claude Code rules and offer questions. The `claude.*` checks are left out when
 /// Claude Code isn't here (`claude_here`).
@@ -499,6 +739,7 @@ fn workspace_checks(
     default: &Path,
     id: String,
     claude_here: bool,
+    backup_drives: bool,
     report: &mut Report,
 ) -> Result<(), Exit> {
     let mut cfg = config(global, StartPolicy::StartIfNeeded)?;
@@ -518,10 +759,7 @@ fn workspace_checks(
     };
     let mut args = Map::new();
     args.insert("fix".into(), Value::Bool(true));
-    let output = match client
-        .call_tool("workspace.doctor", args, None)
-        .map_err(cannot_run)?
-    {
+    let output = match call_doctor(&client, args, backup_drives)? {
         Outcome::Ok(output) => output,
         Outcome::Error { error } => return Err(cannot_run(error.message)),
         Outcome::PendingConfirmation(_) => {
@@ -578,14 +816,14 @@ fn workspace_checks(
         }
     }
     if legacy_problem && interactive {
-        legacy_names(&client, report)?;
+        legacy_names(&client, backup_drives, report)?;
     }
     if rules_missing && interactive {
-        claude_rules(&client, report)?;
+        claude_rules(&client, backup_drives, report)?;
     }
     if interactive {
         for (id, offer, problem) in &offers {
-            offered_fix(&client, report, id, offer, *problem)?;
+            offered_fix(&client, backup_drives, report, id, offer, *problem)?;
         }
     }
     Ok(())
@@ -596,6 +834,7 @@ fn workspace_checks(
 /// problem). Offers this `lil` doesn't know are not asked about.
 fn offered_fix(
     client: &BlockingClient,
+    backup_drives: bool,
     report: &mut Report,
     id: &str,
     offer: &str,
@@ -625,10 +864,7 @@ fn offered_fix(
     let mut args = Map::new();
     args.insert("fix".into(), Value::Bool(true));
     args.insert("offers".into(), Value::Array(vec![Value::from(offer)]));
-    let output = match client
-        .call_tool("workspace.doctor", args, None)
-        .map_err(cannot_run)?
-    {
+    let output = match call_doctor(client, args, backup_drives)? {
         Outcome::Ok(output) => output,
         Outcome::Error { error } => {
             report.problem(&format!(
@@ -658,7 +894,11 @@ fn offered_fix(
 
 /// The legacy-name question (owner question 1): only a `y` lists the offer, and the core then
 /// renames through its store. The lines of the offer's legacy checks replace the problem.
-fn legacy_names(client: &BlockingClient, report: &mut Report) -> Result<(), Exit> {
+fn legacy_names(
+    client: &BlockingClient,
+    backup_drives: bool,
+    report: &mut Report,
+) -> Result<(), Exit> {
     say(&format!(
         "This workspace still uses names from before LILITH's rename. Nothing has been changed. \
          The core can rename them: {LEGACY_WORKSPACE_FILE} becomes {WORKSPACE_FILE}, the \
@@ -675,10 +915,7 @@ fn legacy_names(client: &BlockingClient, report: &mut Report) -> Result<(), Exit
         "offers".into(),
         Value::Array(vec![Value::from("legacy_names")]),
     );
-    let output = match client
-        .call_tool("workspace.doctor", args, None)
-        .map_err(cannot_run)?
-    {
+    let output = match call_doctor(client, args, backup_drives)? {
         Outcome::Ok(output) => output,
         Outcome::Error { error } => {
             report.problem(&format!(
@@ -720,7 +957,7 @@ fn capitalised(text: &str) -> String {
 }
 
 /// On a test channel only, `LIL_TEST_DOCTOR_STDIN=1` lets a test answer through a pipe.
-fn piped_answers_allowed() -> bool {
+pub(super) fn piped_answers_allowed() -> bool {
     std::env::var(ENV_CHANNEL).is_ok_and(|c| c.starts_with("test-"))
         && std::env::var(ENV_TEST_DOCTOR_STDIN).is_ok_and(|v| v == "1")
 }
@@ -1264,7 +1501,11 @@ fn skills_inventory(report: &mut Report) {
 
 /// The Claude Code rules question (AI-114): only a `y` lists the offer, and the core then
 /// writes the missing rules into the workspace's `.claude/settings.json` through its store.
-fn claude_rules(client: &BlockingClient, report: &mut Report) -> Result<(), Exit> {
+fn claude_rules(
+    client: &BlockingClient,
+    backup_drives: bool,
+    report: &mut Report,
+) -> Result<(), Exit> {
     say(
         "The workspace's .claude/settings.json lacks Claude Code permission rules for the \
          suite's tools. Nothing has been changed. The core can add them: allow rules for the \
@@ -1280,10 +1521,7 @@ fn claude_rules(client: &BlockingClient, report: &mut Report) -> Result<(), Exit
         "offers".into(),
         Value::Array(vec![Value::from("claude_rules")]),
     );
-    let output = match client
-        .call_tool("workspace.doctor", args, None)
-        .map_err(cannot_run)?
-    {
+    let output = match call_doctor(client, args, backup_drives)? {
         Outcome::Ok(output) => output,
         Outcome::Error { error } => {
             report.problem(&format!(

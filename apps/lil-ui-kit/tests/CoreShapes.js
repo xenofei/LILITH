@@ -38,6 +38,7 @@ const codes = {
     "repair.not_needed": ["user_fixable", "never"],
     "manifest.needs_repair": ["user_fixable", "after_resolve"],
     "confirm.denied": ["declined", "never"],
+    "confirm.unknown": ["user_fixable", "never"],
     "confirm.expired": ["cancelled", "after_resolve"],
 }
 
@@ -693,7 +694,7 @@ function repairInvalid() {
     return {kind: "invalid"}
 }
 
-// `asset.trash`'s confirmation facts (lil_protocol::app::ConfirmFacts: `{dependents (at most 50),
+// `asset.trash`'s confirmation facts (lil_protocol::app::TrashFacts: `{dependents (at most 50),
 // dependents_total, versions, locked?, locked_total?}`, `locked` and `locked_total` left out when
 // there are none).
 function trashFacts(dependents, total, versions, locked, lockedTotal) {
@@ -861,6 +862,170 @@ function versionFile(version, inside, sha256, primary) {
     const ext = inside.split(".").pop().toLowerCase()
     const kind = ["png", "jpg", "jpeg", "webp", "psd"].indexOf(ext) >= 0 ? "image" : ext === "glb" ? "model_3d" : "other"
     return {path: "v" + version + "/" + inside, sha256: sha256, media_kind: kind, primary: primary}
+}
+
+// --- Plan 6c: the backup tools (crates/lil-core/src/tools/backup_tools.rs, backup/status.rs) ---
+
+// The codes the backup tools refuse with that the list above lacks (lil_protocol::codes).
+codes["backup.no_destination"] = ["user_fixable", "after_resolve"]
+codes["backup.destination_missing"] = ["user_fixable", "after_resolve"]
+codes["backup.synced_folder"] = ["user_fixable", "after_resolve"]
+codes["backup.same_disk"] = ["user_fixable", "never"]
+codes["backup.busy"] = ["transient", "same_idempotency_key"]
+codes["backup.wrong_password"] = ["user_fixable", "after_resolve"]
+codes["backup.tool"] = ["external_down", "after_resolve"]
+codes["store.disk_full"] = ["user_fixable", "after_resolve"]
+// What a core without `backups.v1` answers for a backup tool.
+codes["tool.unknown"] = ["user_fixable", "after_resolve"]
+
+// One destination of `backup.status` (status.rs DestinationStatus): a drive's `pending_copies` 0,
+// `monthly_cost` null, `protection` "this PC"; `last_run` null until a run, `last_seen`/`last_ok`
+// RFC 3339 UTC or null; `checking` true only for a new drive LILITH is still checking.
+function backupDestination(id, label, over) {
+    return Object.assign({id: id, kind: "drive", label: label, seen: true, last_seen: null, last_ok: null,
+                          last_run: null, size_bytes: null, pending_copies: 0, monthly_cost: null,
+                          protection: "this PC", checking: false}, over || {})
+}
+
+// A destination's `last_run` (status.rs LastRunStatus); `files_unread`/`files_unread_cut` only for
+// `ui:*` and `cli`, and only for a partial run.
+function backupLastRun(at, outcome, over) {
+    return Object.assign({at: at, outcome: outcome, code: null, message: null, failed_step: null,
+                          partial_count: 0}, over || {})
+}
+
+// `backup.status`'s answer (status.rs Status): `running` {destination, phase, percent} or null.
+function backupStatus(state, line, destinations, running) {
+    return tool({state: state, line: line, destinations: destinations || [], running: running || null})
+}
+
+// The `backups` topic's `backup_changed` (backup_tools.rs Backups::changed): `destination` an
+// id or null, `phase` a phase key or null, `job` the run's job id or null.
+function backupChanged(state, line, destination, phase, job) {
+    return {kind: "backup_changed", state: state, line: line,
+            destination: destination || null, phase: phase || null, job: job || null}
+}
+
+// A destination's record as `backup.destinations` and `backup.destination_add` give it
+// (backup_tools.rs RecordView).
+function backupRecord(id, label, repoId, guid) {
+    return {id: id, kind: "drive", label: label, created: "2026-12-19T10:00:00Z", repo_id: repoId,
+            volume_guid: guid, marker: id, path: "LILITH-Backups\\" + repoId}
+}
+
+// A drive that could be a destination (backup_tools.rs CandidateView): `why_not` null or
+// "same_disk" | "synced" | "no_room" | "not_fixed_or_removable", `provider` only with "synced",
+// `has_backups` whether it holds LILITH backups no destination here names.
+function backupCandidate(guid, root, label, freeBytes, whyNot, provider, hasBackups) {
+    const c = {volume_guid: guid, root: root, label: label, free_bytes: freeBytes, why_not: whyNot || null,
+               has_backups: hasBackups === true}
+    if (provider)
+        c.provider = provider
+    return c
+}
+
+function backupDestinations(records, candidates) {
+    return tool({destinations: records, candidates: candidates})
+}
+
+// `backup.destination_add`'s answer: the sheet (password in 13 groups of 4, and its text) only to
+// the call that made the password; null otherwise and in a retry's stored answer.
+function backupAdded(record, sheet) {
+    return tool({destination: record, recovery_sheet: sheet || null})
+}
+
+function backupRemoved(id) {
+    return tool({id: id})
+}
+
+// The confirmations' facts (lil_protocol::app::BackupAddFacts, BackupRemoveFacts).
+function backupAddFacts(guid, root, volumeLabel, label, freeBytes, newPassword, sheetTo) {
+    return {volume_guid: guid, root: root, volume_label: volumeLabel, label: label, free_bytes: freeBytes,
+            new_password: newPassword, sheet_to: sheetTo}
+}
+
+function backupRemoveFacts(id, label) {
+    return {id: id, label: label}
+}
+
+// `backup.run`'s job result (backup_tools.rs RunRow), one row per destination.
+function backupRunRow(destination, outcome, over) {
+    return Object.assign({destination: destination, outcome: outcome, code: null, backup_id: null,
+                          bytes_added: null, partial_count: 0, ms: 0}, over || {})
+}
+
+// The refusals with the core's own words (backup_tools.rs NOT_ALLOWED, NO_DESTINATION;
+// backup/run.rs BUSY_MESSAGE).
+function backupNotAllowed() {
+    return refusal("caller.not_allowed", "Backups are started by you, in the Backups panel or with lil backup; this "
+                   + "session can only read their state.")
+}
+
+function backupNoDestination() {
+    return refusal("backup.no_destination", "There is no backup drive yet. Add one in the Backups panel.")
+}
+
+function backupBusy() {
+    return refusal("backup.busy", "A backup is already running. Wait for it to finish.")
+}
+
+// `backup.list`'s answer (backup_tools.rs ListResult): rows newest first, `next_cursor` left out on
+// the last page.
+function backupList(destination, rows, cursor) {
+    const s = {destination: destination, backups: rows}
+    if (cursor)
+        s.next_cursor = cursor
+    return tool(s)
+}
+
+// One backup of `backup.list` (backup_tools.rs BackupRow): no path.
+function backupRow(id, time, workspace, over) {
+    return Object.assign({id: id, time: time, workspace: workspace || null,
+                          tags: workspace ? ["manual", "ws-" + workspace] : ["manual"], files: 12, bytes: 4096},
+                         over || {})
+}
+
+// `backup.run`'s and `backup.restore`'s answer (backup_tools.rs RunSubmitted): the job's summary.
+function backupJobSubmitted(job) {
+    return tool({job: job})
+}
+
+// `job.wait`'s answer (job_tools.rs WaitResult).
+function jobWaited(job, done) {
+    return tool({job: job, done: done})
+}
+
+// A restore job's result (backup_tools.rs Restored), as a `ui:*` caller reads it.
+function backupRestored(folder, over) {
+    return Object.assign({folder: folder, outcome: "ok", files: 3, bytes: 2048, verified: 2, mismatched: [],
+                          overlay: false}, over || {})
+}
+
+// The `job:<id>` topic's events (jobs/runner.rs): a status change with the job's summary, and
+// progress.
+function jobStatusEvent(job) {
+    return {kind: "status", job: job}
+}
+
+function jobProgress(value, max) {
+    return {kind: "progress", value: value, max: max}
+}
+
+// A restore's refusals in the core's words (backup/restore.rs, backup/run.rs).
+const restoreRefusals = {
+    notEmpty: ["params.invalid", "That folder isn't empty. Pick an empty or new folder."],
+    inside: ["params.invalid", "That folder is inside a workspace or LILITH's own folders. Pick a folder outside them."],
+    notAFolder: ["params.invalid", "That is a file, not a folder. Pick an empty or new folder."],
+    synced: ["backup.synced_folder", "That folder is synced by OneDrive. Pick a folder that isn't synced."],
+    noRoom: ["store.disk_full", "That drive has 1.5 GiB free and the restore needs about 2 GiB. Pick another folder."],
+    gone: ["params.invalid", "That backup isn't on Blue drive any more."],
+    notHeld: ["params.invalid", "That backup doesn't hold what you picked."],
+    busy: ["backup.busy", "A backup is running. Wait for it to finish, then restore."],
+}
+
+function restoreRefusal(which) {
+    const r = restoreRefusals[which]
+    return refusal(r[0], r[1])
 }
 
 // lil_core::diagnostics::Finding, as `diagnostics.findings` lists it and `diagnostics.finding`

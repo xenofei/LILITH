@@ -197,7 +197,7 @@ impl Store {
         orphan: &WsPath,
         listed: &[WsPath],
     ) -> Result<PutBack, String> {
-        self.put_back_among(orphan, listed, None).await
+        crate::write_gate::writing(self.put_back_among(orphan, listed, None)).await
     }
 
     /// [`Store::put_back_orphan`]; with `recovery`, matched against the runs it holds, and as
@@ -689,6 +689,11 @@ impl Store {
     /// # Errors
     /// Why it was refused, and then nothing moved; or the file call that stopped it.
     pub async fn undo_put_backs(&self, put_backs: &[PutBack]) -> Result<(), String> {
+        crate::write_gate::writing(self.undo_put_backs_held(put_backs)).await
+    }
+
+    /// [`Store::undo_put_backs`], inside the write gate.
+    async fn undo_put_backs_held(&self, put_backs: &[PutBack]) -> Result<(), String> {
         let refused = |why: String| format!("nothing was moved: {why}");
         self.writable_store()
             .map_err(|_| refused("the workspace is open read-only".to_string()))?;

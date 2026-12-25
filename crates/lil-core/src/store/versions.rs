@@ -398,6 +398,16 @@ impl Store {
         req: SealRequest,
         who: Writer,
     ) -> Result<Sealed, StoreError> {
+        crate::write_gate::writing(self.seal_held(guard, req, who)).await
+    }
+
+    /// [`Store::seal`], under the write gate's permit (ARCH-084).
+    async fn seal_held(
+        &self,
+        guard: &OwnedMutexGuard<()>,
+        req: SealRequest,
+        who: Writer,
+    ) -> Result<Sealed, StoreError> {
         self.writable_store()?;
         let asset = WsPath::parse(&format!("projects/{}/assets/{}", req.project, req.asset_id))?;
         if !Arc::ptr_eq(

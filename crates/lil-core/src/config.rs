@@ -23,12 +23,28 @@ use crate::watch::WatchConfig;
 const DEFAULT_IDLE_AFTER: Duration = Duration::from_secs(600);
 /// A connection that has not said hello after this long is closed.
 const DEFAULT_HELLO_TIMEOUT: Duration = Duration::from_secs(30);
+/// An answer whose delivery a tool waits for that hasn't reached the pipe after this long
+/// counts as not delivered, and its connection closes.
+pub const DEFAULT_DELIVER_WITHIN: Duration = Duration::from_secs(30);
 /// A confirmation expires this long after it was created (CORE-115, owner question 6).
 const DEFAULT_CONFIRM_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
 /// Test channels only: the fake hardware script the sampler reads instead of the real sources
 /// (`lil_testkit::FakeHwScript`, QA-066).
 pub const ENV_TEST_FAKE_HW: &str = "LIL_TEST_FAKE_HW";
+/// Test channels only: the file of fake volumes the backup operations see instead of this PC's
+/// (`lil_platform::volume::fake_volumes`, OPS-090).
+pub const ENV_TEST_FAKE_VOLUMES: &str = "LIL_TEST_FAKE_VOLUMES";
+/// Test channels only: the program the backup operations run as restic instead of the pinned
+/// one (the test kit's stand-in, `lil-test-restic`, OPS-090).
+pub const ENV_TEST_RESTIC_EXE: &str = "LIL_TEST_RESTIC_EXE";
+/// Test channels only: the SHA-256 restic.exe is checked against instead of the compiled pin's
+/// (`crate::backup::pin`, OPS-049), so a test core can pin the stand-in.
+pub const ENV_TEST_RESTIC_PIN: &str = "LIL_TEST_RESTIC_PIN";
+/// Test channels only: how often, in milliseconds, a left backup drive is decided again
+/// (`Setup::left_retry`, and `Setup::away_poll` when shorter); 0 or a value that doesn't parse
+/// is ignored.
+pub const ENV_TEST_LEFT_RETRY_MS: &str = "LIL_TEST_LEFT_RETRY_MS";
 /// Test channels only: a confirmation's lifetime in seconds instead of 30 minutes.
 pub const ENV_TEST_CONFIRM_LIFETIME_SECS: &str = "LIL_TEST_CONFIRM_LIFETIME_SECS";
 
@@ -42,6 +58,9 @@ pub const ENV_TEST_DESKTOP_POLL_MS: &str = "LIL_TEST_DESKTOP_POLL_MS";
 /// Test channels only: each thumbnail render waits this many milliseconds first, so a request
 /// answers `pending` (APP-038; plan 4b's test override).
 pub const ENV_TEST_THUMB_SLOW_MS: &str = "LIL_TEST_THUMB_SLOW_MS";
+/// Test channels only: a file the core waits for once it has claimed its pipe, before it
+/// opens the suite `state.db`, having made `<file>.reached` (so a test holds a core mid-start).
+pub const ENV_TEST_START_GATE: &str = "LIL_TEST_START_GATE";
 /// Test channels only: the ComfyUI inbox's stability wait in milliseconds instead of 2 s
 /// (CORE-179; plan 4b's test override).
 pub const ENV_TEST_INBOX_STABLE_MS: &str = "LIL_TEST_INBOX_STABLE_MS";
@@ -78,6 +97,14 @@ struct TestKnobs {
     thumb_slow: Option<Duration>,
     /// `LIL_TEST_INBOX_STABLE_MS`; a value that does not parse, or 0, is `None`.
     inbox_stable: Option<Duration>,
+    /// `LIL_TEST_FAKE_VOLUMES`.
+    fake_volumes: Option<PathBuf>,
+    /// `LIL_TEST_RESTIC_EXE`.
+    restic_exe: Option<PathBuf>,
+    /// `LIL_TEST_RESTIC_PIN`.
+    restic_pin: Option<String>,
+    /// `LIL_TEST_LEFT_RETRY_MS`; a value that does not parse, or 0, is `None`.
+    left_retry: Option<Duration>,
     /// `LIL_TEST_GIT_VERSIONS`; an empty value is `None`.
     git_versions: Option<String>,
     /// `LIL_TEST_DETECTORS_EVERY_MS`; a value that does not parse, or 0, is `None`.
@@ -113,6 +140,15 @@ fn test_knobs(channel: &Channel, var: &dyn Fn(&str) -> Option<String>) -> TestKn
             .filter(|ms| *ms > 0)
             .map(Duration::from_millis),
         inbox_stable: var(ENV_TEST_INBOX_STABLE_MS)
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|ms| *ms > 0)
+            .map(Duration::from_millis),
+        fake_volumes: path(ENV_TEST_FAKE_VOLUMES),
+        restic_exe: path(ENV_TEST_RESTIC_EXE),
+        restic_pin: var(ENV_TEST_RESTIC_PIN)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty()),
+        left_retry: var(ENV_TEST_LEFT_RETRY_MS)
             .and_then(|v| v.trim().parse().ok())
             .filter(|ms| *ms > 0)
             .map(Duration::from_millis),
@@ -215,6 +251,10 @@ pub struct CoreConfig {
     pub idle_after: Duration,
     /// 30 s.
     pub hello_timeout: Duration,
+    /// How long an answer whose delivery its tool waits for (`backup.destination_add`) may
+    /// take to reach the pipe: 30 s ([`DEFAULT_DELIVER_WITHIN`]); in-process tests may shorten
+    /// it.
+    pub deliver_within: Duration,
     /// How long a confirmation stays answerable: 30 minutes, or
     /// `LIL_TEST_CONFIRM_LIFETIME_SECS` on a test channel.
     pub confirm_lifetime: Duration,
@@ -275,6 +315,20 @@ pub struct CoreConfig {
     /// only the test profile's config, never the system or user one (QA-038). A spawned core
     /// needs nothing here: it inherits the variables from its parent.
     pub git_env: Vec<(OsString, OsString)>,
+    /// What the core's backup operations share: the operations that run restic, the secret
+    /// store `backup/password` reads and the one `BackupLock` (Appendix L). [`CoreConfig::for_env`]
+    /// makes new ones; an in-process test may give its core ones it holds too.
+    pub backup: crate::backup::Shared,
+    /// How the backup operations reach restic and this PC ([`crate::backup::run::Setup`]): this
+    /// PC's volumes and the pinned restic, or on a test channel no volume at all, so no test
+    /// core reaches a real drive (OPS-090), unless `LIL_TEST_FAKE_VOLUMES` names fake ones (the
+    /// protected folders then on the fake disk `FAKE_PROTECTED_DISK`) and `LIL_TEST_RESTIC_EXE`
+    /// the restic to run. An in-process test gives its own.
+    pub backup_setup: crate::backup::run::Setup,
+    /// The integrity pass's idle time, step size, cycle and poll (OPS-109):
+    /// [`Timing::default`](crate::backup::integrity::Timing) (5 minutes, 256 MiB, 30 days, 1 s);
+    /// in-process tests make them small.
+    pub integrity: crate::backup::integrity::Timing,
     /// In-process tests only (`None` from [`CoreConfig::for_env`]): runs before each pipe
     /// instance after the claimed first one is created, and an `Err` is that instance's
     /// creation error. The core then stops as after a fatal error (exit 4).
@@ -301,8 +355,10 @@ impl CoreConfig {
     /// `env` (the running executable's folder on dev and test channels) and no engine tokens,
     /// with the `LIL_TEST_*` overrides from the process environment (read through
     /// `env.test_overrides`, so they apply on test channels only), `LIL_TEST_FAKE_HW`,
-    /// `LIL_TEST_CONFIRM_LIFETIME_SECS`, `LIL_TEST_FAKE_SOCKETS` and `LIL_TEST_GIT_VERSIONS`
-    /// (test channels only too),
+    /// `LIL_TEST_CONFIRM_LIFETIME_SECS`, `LIL_TEST_FAKE_SOCKETS`, `LIL_TEST_STALL_SECS`,
+    /// `LIL_TEST_DESKTOP_POLL_MS`, `LIL_TEST_THUMB_SLOW_MS`, `LIL_TEST_INBOX_STABLE_MS`,
+    /// `LIL_TEST_FAKE_VOLUMES`, `LIL_TEST_RESTIC_EXE`, `LIL_TEST_RESTIC_PIN` and
+    /// `LIL_TEST_GIT_VERSIONS` (test channels only too),
     /// the system socket table, the fail points of
     /// `LIL_TEST_FAILPOINTS` (`FailPoints::from_env`), and the real probe.
     ///
@@ -326,6 +382,29 @@ impl CoreConfig {
         let git_running = knobs
             .git_running
             .filter(|_| crate::store::failpoints::armed(env.channel(), BUILD_CHANNEL));
+        let backup = crate::backup::Shared::for_env(&env);
+        let mut backup_setup =
+            crate::backup::run::Setup::for_env(&env, current_exe_dir()?.join("lil.exe"));
+        if let Some(file) = knobs.fake_volumes {
+            use lil_platform::volume::{FAKE_PROTECTED_DISK, fake_volumes};
+            backup_setup.facts.volumes = Arc::new(move || fake_volumes(&file));
+            backup_setup.facts.protected = Arc::new(|_: &std::path::Path| {
+                (
+                    crate::backup::drive::Location::Local,
+                    vec![FAKE_PROTECTED_DISK],
+                )
+            });
+        }
+        if let Some(exe) = knobs.restic_exe {
+            backup_setup.restic_exe = exe;
+        }
+        if let Some(sha256) = knobs.restic_pin {
+            backup_setup.restic_pin = crate::backup::pin::Pin::expecting(&sha256);
+        }
+        if let Some(every) = knobs.left_retry {
+            backup_setup.left_retry = every;
+            backup_setup.away_poll = backup_setup.away_poll.min(every);
+        }
         Ok(CoreConfig {
             env,
             clock: Arc::new(SystemClock::new()),
@@ -337,6 +416,7 @@ impl CoreConfig {
                 .idle_secs
                 .map_or(DEFAULT_IDLE_AFTER, Duration::from_secs),
             hello_timeout: DEFAULT_HELLO_TIMEOUT,
+            deliver_within: DEFAULT_DELIVER_WITHIN,
             confirm_lifetime: knobs.confirm_lifetime.unwrap_or(DEFAULT_CONFIRM_LIFETIME),
             stall_after: knobs
                 .stall_after
@@ -358,6 +438,9 @@ impl CoreConfig {
             probe: Arc::new(SystemProbe),
             watch: WatchConfig::default(),
             git_env: Vec::new(),
+            backup,
+            backup_setup,
+            integrity: crate::backup::integrity::Timing::default(),
             pipe_instance_fault: None,
             parent_watch_fault: None,
             fix_claims: None,
@@ -445,10 +528,12 @@ mod tests {
 
     /// `LIL_TEST_FAKE_HW`, `LIL_TEST_CONFIRM_LIFETIME_SECS`, `LIL_TEST_FAKE_SOCKETS`,
     /// `LIL_TEST_STALL_SECS`, `LIL_TEST_DESKTOP_POLL_MS`, `LIL_TEST_THUMB_SLOW_MS`,
-    /// `LIL_TEST_INBOX_STABLE_MS`, `LIL_TEST_GIT_VERSIONS`, `LIL_TEST_DETECTORS_EVERY_MS`,
-    /// `LIL_TEST_VOLUME_FREE`, `LIL_TEST_JOB_HELD_SECS` and `LIL_TEST_GIT_RUNNING` count on
-    /// test channels only; a lifetime that does not parse is ignored.
-    #[test] // spec: QA-066, CORE-115
+    /// `LIL_TEST_INBOX_STABLE_MS`, `LIL_TEST_FAKE_VOLUMES`, `LIL_TEST_RESTIC_EXE`,
+    /// `LIL_TEST_RESTIC_PIN`, `LIL_TEST_LEFT_RETRY_MS`, `LIL_TEST_GIT_VERSIONS`,
+    /// `LIL_TEST_DETECTORS_EVERY_MS`, `LIL_TEST_VOLUME_FREE`, `LIL_TEST_JOB_HELD_SECS` and
+    /// `LIL_TEST_GIT_RUNNING` count on test channels only; a lifetime that does not parse is
+    /// ignored.
+    #[test] // spec: QA-066, CORE-115, OPS-090
     fn test_knobs_are_read_on_test_channels_only() {
         let set = |name: &str| match name {
             ENV_TEST_FAKE_HW => Some(r"C:\t\hw.json".to_string()),
@@ -458,6 +543,10 @@ mod tests {
             ENV_TEST_DESKTOP_POLL_MS => Some("50".to_string()),
             ENV_TEST_THUMB_SLOW_MS => Some("2000".to_string()),
             ENV_TEST_INBOX_STABLE_MS => Some("300".to_string()),
+            ENV_TEST_FAKE_VOLUMES => Some(r"C:\t\volumes.json".to_string()),
+            ENV_TEST_RESTIC_EXE => Some(r"C:\t\lil-test-restic.exe".to_string()),
+            ENV_TEST_RESTIC_PIN => Some("ab".repeat(32)),
+            ENV_TEST_LEFT_RETRY_MS => Some("250".to_string()),
             ENV_TEST_GIT_VERSIONS => Some("2.37.1|missing".to_string()),
             ENV_TEST_DETECTORS_EVERY_MS => Some("200".to_string()),
             ENV_TEST_VOLUME_FREE => Some("1000".to_string()),
@@ -476,6 +565,10 @@ mod tests {
                 desktop_poll: Some(Duration::from_millis(50)),
                 thumb_slow: Some(Duration::from_millis(2000)),
                 inbox_stable: Some(Duration::from_millis(300)),
+                fake_volumes: Some(PathBuf::from(r"C:\t\volumes.json")),
+                restic_exe: Some(PathBuf::from(r"C:\t\lil-test-restic.exe")),
+                restic_pin: Some("ab".repeat(32)),
+                left_retry: Some(Duration::from_millis(250)),
                 git_versions: Some("2.37.1|missing".to_string()),
                 detectors_every: Some(Duration::from_millis(200)),
                 volume_free: Some(1000),

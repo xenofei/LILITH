@@ -493,6 +493,9 @@ pub fn register_orphan_tools(reg: &mut Registry, services: &AssetServices) {
                 access: TouchAccess::Delete,
             }],
             facts: None,
+            stored: None,
+            finished: None,
+            replay: None,
         },
     );
 }

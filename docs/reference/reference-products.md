@@ -30,7 +30,7 @@ The products named below were named when the register was started, without resea
 
 | Task | Products | Spec | Researched |
 |---|---|---|---|
-| Backups and restore | 2–3 products: to be researched when the area's plan is written | §7.4 | not yet |
+| Backups and restore | Windows File History; Veeam Agent for Microsoft Windows; Kopia | §7.4 | 2026-12-21 |
 
 ## Diagnostics
 

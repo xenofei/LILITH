@@ -761,10 +761,10 @@ fn migration_10_adds_family_and_captures() {
     db.close().expect("close");
 
     let migrated = StateDb::open(&path, StateScope::Suite, no_fatal()).expect("migrate");
-    // Migrated through 10 to the newest (14, the idempotency rows' finish time).
-    assert_eq!(migrated.schema_version(), 14);
-    assert_eq!(known(), 14);
-    assert_eq!(lil_schema::SUITE_STATE_SCHEMA, 14);
+    // Migrated through 10 to the newest (21, each workspace's newest backup to each drive).
+    assert_eq!(migrated.schema_version(), 21);
+    assert_eq!(known(), 21);
+    assert_eq!(lil_schema::SUITE_STATE_SCHEMA, 21);
     migrated.close();
     let db = read_only(&path);
     let row: (String, Option<String>, i64) = db
@@ -1055,7 +1055,7 @@ async fn old_confirmation_rows_read_after_the_migration() {
 
     // The suite one, through the core: the row reads, and the retry with its key runs.
     let states = Arc::new(StateRegistry::open(&env.env, no_fatal()).expect("migrate"));
-    assert_eq!(states.suite().schema_version(), 14);
+    assert_eq!(states.suite().schema_version(), 21);
     let dyn_clock: Arc<dyn Clock> = clock.clone();
     let ids: Arc<dyn IdSource> = Arc::new(SeqIds::new());
     let events = Arc::new(lil_core::events::EventBus::new(dyn_clock.clone()));

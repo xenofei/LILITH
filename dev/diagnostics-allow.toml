@@ -93,6 +93,41 @@ engine.claude_code.not_signed_in, quota.plan_limit
 
 [[allow]]
 check = "background-warning"
+file = "crates/lil-core/src/backup/records.rs"
+count = 1
+plan = "none"
+reason = "not an event: answered 1 (through a helper or a non-Err value 1)"
+
+[[allow]]
+check = "background-warning"
+file = "crates/lil-core/src/backup/restic.rs"
+count = 2
+plan = "none"
+reason = "not an event: answered 2 (through a helper or a non-Err value 2)"
+
+[[allow]]
+check = "background-warning"
+file = "crates/lil-core/src/backup/retention.rs"
+count = 1
+plan = "none"
+reason = "not an event: answered 1 (in the run's own result 1)"
+
+[[allow]]
+check = "background-warning"
+file = "crates/lil-core/src/backup/run.rs"
+count = 10
+plan = "none"
+reason = "not an event: answered 10 (in the run's own result 10)"
+
+[[allow]]
+check = "background-warning"
+file = "crates/lil-core/src/backup/stage.rs"
+count = 4
+plan = "none"
+reason = "not an event: answered 4 (through a helper or a non-Err value 4)"
+
+[[allow]]
+check = "background-warning"
 file = "crates/lil-core/src/docs/holds.rs"
 count = 3
 plan = "plan 5a"
@@ -191,10 +226,24 @@ reason = "not an event: answered 6 (in an ok result's warnings 6)"
 
 [[allow]]
 check = "background-warning"
+file = "crates/lil-core/src/rpc.rs"
+count = 3
+plan = "none"
+reason = "not an event: answered 3 (by closing the connection 3)"
+
+[[allow]]
+check = "background-warning"
 file = "crates/lil-core/src/server/mod.rs"
 count = 7
 plan = "none"
 reason = "not an event: answered 7 (by the process's exit code 7)"
+
+[[allow]]
+check = "background-warning"
+file = "crates/lil-core/src/store/failpoints.rs"
+count = 1
+plan = "none"
+reason = "not an event: answered 1 (by a test's own fail point 1)"
 
 [[allow]]
 check = "background-warning"
@@ -219,10 +268,17 @@ reason = "not an event: answered 5 (in an ok result's warnings 2, through a help
 
 [[allow]]
 check = "background-warning"
-file = "crates/lil-core/src/tools/dispatcher.rs"
-count = 2
+file = "crates/lil-core/src/tools/backup_tools.rs"
+count = 19
 plan = "none"
-reason = "not an event: answered 2 (in an ok result's warnings 1, through a helper or a non-Err value 1)"
+reason = "not an event: answered 19 (by a backup drive's shown state, a job's or an add's own result, or a doctor check 19)"
+
+[[allow]]
+check = "background-warning"
+file = "crates/lil-core/src/tools/dispatcher.rs"
+count = 5
+plan = "none"
+reason = "not an event: answered 5 (in an ok result's warnings 1, through a helper or a non-Err value 4)"
 
 [[allow]]
 check = "background-warning"
@@ -255,9 +311,9 @@ reason = "not an event: answered 1 (through a helper or a non-Err value 1)"
 [[allow]]
 check = "background-warning"
 file = "crates/lil-core/src/transport/mod.rs"
-count = 2
+count = 3
 plan = "none"
-reason = "not an event: answered 2 (through a helper or a non-Err value 1, by the process's exit code 1)"
+reason = "not an event: answered 3 (through a helper or a non-Err value 2, by the process's exit code 1)"
 
 [[allow]]
 check = "background-warning"

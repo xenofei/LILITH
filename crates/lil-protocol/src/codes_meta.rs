@@ -209,6 +209,18 @@ pub const META: &[(&CodeSpec, CodeMeta)] = &[
     (&c::PICK_LOG_APPEND_FAILED, BACKGROUND),
     (&c::NOTE_UNKNOWN, QUIET),
     (&c::NOTE_LIMIT, NEEDS_YOU),
+    (&c::BACKUP_NO_DESTINATION, NEEDS_YOU),
+    (&c::BACKUP_DESTINATION_MISSING, NEEDS_YOU),
+    (&c::BACKUP_SYNCED_FOLDER, NEEDS_YOU),
+    (&c::BACKUP_SAME_DISK, QUIET),
+    (&c::BACKUP_BUSY, QUIET),
+    (&c::BACKUP_PARTIAL, NEEDS_YOU),
+    (&c::BACKUP_WRONG_PASSWORD, NEEDS_YOU),
+    (&c::BACKUP_PASSWORD_DIFFERS, QUIET),
+    (&c::BACKUP_TOOL, NEEDS_YOU),
+    // Not a background code yet: the integrity pass keeps its findings itself and tells them on
+    // its topic; nothing reports it to Diagnostics.
+    (&c::INTEGRITY_MISMATCH, NEEDS_YOU),
     (
         &c::DIAGNOSTICS_STORE_UNAVAILABLE,
         IMMINENT_LOSS.with_fixes(&[FixId::RestartCore]),

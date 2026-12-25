@@ -731,11 +731,16 @@ Rectangle {
                     id: statusLines
                     width: parent.width
                     core: root.core
+                    active: root.shown
                     settings: root.desktopRead.result
                     canOpenBackups: !!root.shell
                     onOpenBackups: {
                         if (root.shell)
                             root.shell.openPanelOn("backups", "", "", true)
+                    }
+                    onOpenRestore: what => {
+                        if (root.shell)
+                            root.shell.openPanelOn("backups", "showRestore", what, true)
                     }
                 }
 

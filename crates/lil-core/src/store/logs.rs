@@ -103,6 +103,15 @@ pub async fn append_local_line(
     line: String,
     budget: Duration,
 ) -> Result<(), StoreError> {
+    crate::write_gate::writing(append_local_line_held(path, line, budget)).await
+}
+
+/// [`append_local_line`], under the write gate's permit (ARCH-084).
+async fn append_local_line_held(
+    path: PathBuf,
+    line: String,
+    budget: Duration,
+) -> Result<(), StoreError> {
     let shown = WsPath::from_disk(path.display().to_string());
     let (path, line) = (Arc::new(path), Arc::new(line));
     let mut backoff = Backoff::within(budget);
@@ -130,6 +139,16 @@ pub async fn append_local_line(
 
 /// One locked append of `record` to `path` as `machine`, polled under the retry budget.
 async fn append_line(
+    path: PathBuf,
+    machine: String,
+    record: Map<String, Value>,
+    shown: WsPath,
+) -> Result<u64, StoreError> {
+    crate::write_gate::writing(append_line_held(path, machine, record, shown)).await
+}
+
+/// [`append_line`], under the write gate's permit (ARCH-084).
+async fn append_line_held(
     path: PathBuf,
     machine: String,
     record: Map<String, Value>,

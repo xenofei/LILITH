@@ -55,7 +55,9 @@ pub use clock::{Clock, SystemClock};
 pub use credentials::{
     Credential, CredentialError, CredentialStore, MemoryCredentialStore, WindowsCredentialStore,
 };
-pub use env::{Channel, Env, EnvError, Roots, TEST_MACHINE_ID, machine_id_from};
+pub use env::{
+    Channel, Env, EnvError, PINNED_TOOLS, Roots, TEST_MACHINE_ID, dev_tool_path, machine_id_from,
+};
 pub use fs::{FileIdentity, Probe, SystemProbe, VolumeInfo};
 pub use guard::{RealLocations, arm_test_guard, check_workspace, parse_registered_workspaces};
 pub use ids::{IdSource, RandomIds};

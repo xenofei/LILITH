@@ -55,6 +55,7 @@ use super::fsops;
 use super::git_gate::{GIT_WAIT, GitGate};
 use super::paths::{Writer, WsPath, instruction_on_disk, long_rel, reserved_on_disk, writable};
 use crate::events::{Op, PlacedSink};
+use crate::write_gate;
 
 /// The first pause of a retry.
 pub const RETRY_FIRST: Duration = Duration::from_millis(10);
@@ -155,6 +156,11 @@ pub enum StoreError {
 }
 
 impl StoreError {
+    /// The error's code (`store.io`, …), for a log line: never its paths or text (OPS-103).
+    pub fn code(&self) -> String {
+        self.to_error("").code
+    }
+
     /// A refused manifest edit (`Manifest::push` on a value that isn't a list, ruling Q5): the
     /// manifest needs repair and is not written.
     pub fn manifest_edit(rel: &WsPath, e: &EditError) -> StoreError {
@@ -1742,18 +1748,24 @@ impl Store {
                 )
                 .await);
         }
-        let _held = self.lock_path(rel).await;
-        let pending = self
-            .state
-            .pending(rel.as_str())
-            .await
-            .map_err(|e| StoreError::state(rel, &e))?;
-        if let Some(row) = pending
-            && let Err(e) = self.resolve_row(&row, &mut RecoveryReport::default()).await
-        {
-            return Err(self.held_in_backup(rel, &e.to_string()).await);
-        }
-        self.see_bytes(rel).await
+        // Resolving the stopped swap moves files and clears its row: a write, so it runs under
+        // the write gate's permit (ARCH-084), taken before the path lock so that no task waits
+        // at a paused gate holding a path lock a permit holder needs.
+        write_gate::writing(async {
+            let _held = self.lock_path(rel).await;
+            let pending = self
+                .state
+                .pending(rel.as_str())
+                .await
+                .map_err(|e| StoreError::state(rel, &e))?;
+            if let Some(row) = pending
+                && let Err(e) = self.resolve_row(&row, &mut RecoveryReport::default()).await
+            {
+                return Err(self.held_in_backup(rel, &e.to_string()).await);
+            }
+            self.see_bytes(rel).await
+        })
+        .await
     }
 
     /// `store.io` for a missing `rel` whose content a stopped write left in a backup, naming
@@ -1905,6 +1917,16 @@ impl Store {
     /// `store.locked`; `store.git_busy`; `store.hash_conflict` when a file is already at `to`
     /// or `from` is cloud-only; `store.io` when there is no file at `from` or the move fails.
     pub async fn rename_new(
+        &self,
+        from: &WsPath,
+        to: &WsPath,
+        who: Writer,
+    ) -> Result<Written, StoreError> {
+        write_gate::writing(self.rename_new_held(from, to, who)).await
+    }
+
+    /// [`Store::rename_new`], under the write gate's permit (ARCH-084).
+    async fn rename_new_held(
         &self,
         from: &WsPath,
         to: &WsPath,
@@ -2365,10 +2387,11 @@ impl Store {
         Ok(want)
     }
 
-    /// Steps 1–8 without telling the sink; returns what the write was to the index. Boxed:
-    /// its body is large, and [`Store::write`] and the edit loop, which await it, are awaited
-    /// from many places. A plain `fn` compiles it once instead of again in each codegen unit
-    /// that reaches it.
+    /// Steps 1–8 without telling the sink; returns what the write was to the index. It runs
+    /// under a permit of the core's write gate (ARCH-084), so a backup's pause holds it back.
+    /// Boxed: its body is large, and [`Store::write`] and the edit loop, which await it, are
+    /// awaited from many places. A plain `fn` compiles it once instead of again in each codegen
+    /// unit that reaches it.
     pub(crate) fn write_quiet<'a>(
         &'a self,
         rel: &'a WsPath,
@@ -2376,10 +2399,13 @@ impl Store {
         expect: Expect,
         who: Writer,
     ) -> BoxFuture<'a, Result<(Written, ChangeKind), StoreError>> {
-        Box::pin(self.write_quiet_unboxed(rel, bytes, expect, who))
+        Box::pin(write_gate::writing(
+            self.write_quiet_held(rel, bytes, expect, who),
+        ))
     }
 
-    async fn write_quiet_unboxed(
+    /// [`Store::write_quiet`], under the write gate's permit.
+    async fn write_quiet_held(
         &self,
         rel: &WsPath,
         bytes: Vec<u8>,
@@ -2946,6 +2972,11 @@ impl Store {
     /// No content is deleted that isn't the core's own or a duplicate. A read-only store
     /// recovers nothing (`workspace.read_only`).
     pub async fn recover(&self) -> Result<RecoveryReport, StoreError> {
+        write_gate::writing(self.recover_held()).await
+    }
+
+    /// [`Store::recover`], under the write gate's permit (ARCH-084).
+    async fn recover_held(&self) -> Result<RecoveryReport, StoreError> {
         self.writable_store()?;
         let mut report = RecoveryReport::default();
         let root_rel = WsPath::from_disk(String::new());

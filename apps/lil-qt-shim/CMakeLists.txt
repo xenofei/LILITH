@@ -70,3 +70,8 @@ target_link_libraries(lil-qt-shim-qml PRIVATE Qt6::QmlPrivate)
 target_sources(lil-qt-shim-qml PRIVATE src/NotePicker.h src/NotePicker.cpp)
 # Plan 4e, Task 8: NoteGrab, LilShim.grabWindow and maskPicture (QA-093): a note's pictures.
 target_sources(lil-qt-shim-qml PRIVATE src/NoteGrab.h src/NoteGrab.cpp)
+# Plan 6c, Task 11: SheetOut (in Lilith.Shim), the Backups panel's recovery sheet written to the file
+# its FileDialog picked, or printed through the system's print dialog and GDI (SheetPrint.cpp), so
+# the app needs neither Qt Widgets nor Qt PrintSupport.
+target_sources(lil-qt-shim-qml PRIVATE src/SheetOut.h src/SheetOut.cpp src/SheetPrint.h src/SheetPrint.cpp)
+target_link_libraries(lil-qt-shim-qml PRIVATE comdlg32 gdi32)

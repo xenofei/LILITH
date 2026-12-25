@@ -31,8 +31,9 @@ pub struct ProtocolVersion {
     pub minor: u16,
 }
 
-/// The protocol this build speaks: 1.5 (Appendix D, Appendix M; plan DF, PDF-R5): a `lil/event`
-/// may carry `v` and `span`, which an older client ignores. 1.0 to 1.4 clients keep working.
+/// The protocol this build speaks: 1.5 (Appendix D; plan 6c, Appendix L; plan DF, PDF-R5,
+/// Appendix M): a `lil/event` may carry `v` and `span`, which an older client ignores. 1.0 to
+/// 1.4 clients keep working.
 pub const PROTOCOL: ProtocolVersion = ProtocolVersion { major: 1, minor: 5 };
 
 /// The protocol that brought the topic `*` ([`crate::ALL_TOPICS`]; plan DF, Appendix M): a core
@@ -56,7 +57,9 @@ pub fn takes_all_topics(protocol: &str) -> bool {
 /// later capabilities follow them; 1.3 adds `proof.v1`, which says the core answers `core/prove`
 /// (no call needs it: `core/prove` comes before a hello can share anything); 1.4 adds
 /// `assets.v1` (`app/thumbs.request`, `app/asset.trust` and `app/asset.ai_edit` need it); 1.5
-/// adds `diagnostics.v1` (`app/diagnostics.report` needs it).
+/// adds `backups.v1` (`backup/password`, `backup/reconnect`, `backup/sheet_shown` and
+/// `backup/add_state` need it, Appendix L) and `diagnostics.v1` (`app/diagnostics.report` needs
+/// it, Appendix M).
 pub const CAPABILITIES: &[&str] = &[
     "events.v1",
     "tools.v1",
@@ -68,6 +71,7 @@ pub const CAPABILITIES: &[&str] = &[
     "context.v1",
     "proof.v1",
     "assets.v1",
+    "backups.v1",
     "diagnostics.v1",
 ];
 
@@ -208,6 +212,18 @@ pub fn schema_hash() -> String {
             // Unreleased within 1.4: the confirmation list bounded in bytes (ARCH-025).
             schemars::schema_for!(crate::app::ConfirmationGetParams),
             schemars::schema_for!(crate::app::ConfirmationGetResult),
+            // Protocol 1.5 (plan 6c, Appendix L).
+            schemars::schema_for!(crate::backup::BackupPasswordParams),
+            schemars::schema_for!(crate::backup::BackupPasswordResult),
+            schemars::schema_for!(crate::backup::BackupReconnectParams),
+            schemars::schema_for!(crate::backup::BackupReconnectResult),
+            // Unreleased within 1.5 (plan 6c, Appendix L "`lil backup`", "The recovery sheet").
+            schemars::schema_for!(crate::backup::BackupReconnectableParams),
+            schemars::schema_for!(crate::backup::BackupReconnectableResult),
+            schemars::schema_for!(crate::backup::BackupSheetShownParams),
+            schemars::schema_for!(crate::backup::BackupSheetShownResult),
+            schemars::schema_for!(crate::backup::BackupAddStateParams),
+            schemars::schema_for!(crate::backup::BackupAddStateResult),
             // Protocol 1.5 (`EventParams` gained `v` and `span` above).
             schemars::schema_for!(crate::app::DiagnosticsReportParams),
             schemars::schema_for!(crate::app::DiagnosticsReportResult),
@@ -545,15 +561,38 @@ mod tests {
         assert_eq!(serde_json::from_value::<HelloResult>(wire).unwrap(), result);
     }
 
-    /// Protocol 1.4 (Appendix D, P4b-R7): 1.3's list, then `assets.v1`, by content and in
-    /// order; a 1.3 client keeps working and never shares `assets.v1`. Protocol 1.5 (plan DF,
-    /// PDF-R5, PDF-R15) adds the optional `v` and `span` on events and `diagnostics.v1` after
-    /// `assets.v1` (`app/diagnostics.report` needs it); a 1.4 client never shares it.
-    #[test] // spec: ARCH-029, APP-039, APP-043, QA-107, QA-118
-    fn protocol_is_1_5_and_offers_assets_v1() {
+    /// Protocol 1.5 (Appendix D, Appendix L, Appendix M): 1.4's list, then `backups.v1` and
+    /// `diagnostics.v1`, by content and in order; a 1.4 client keeps working and shares
+    /// neither. Plan DF (PDF-R5, PDF-R15) also adds the optional `v` and `span` on events.
+    #[test] // spec: ARCH-029, OPS-050, APP-039, APP-043, QA-107, QA-118
+    fn protocol_is_1_5_and_offers_backups_v1_and_diagnostics_v1() {
         assert_eq!(PROTOCOL.to_string(), "1.5");
         assert_eq!(
-            CAPABILITIES,
+            CAPABILITIES[10..],
+            [crate::backup::BACKUPS_CAPABILITY, "diagnostics.v1"]
+        );
+        let of_1_4: Vec<String> = CAPABILITIES[..10].iter().map(|s| s.to_string()).collect();
+        assert_eq!(of_1_4.last().map(String::as_str), Some("assets.v1"));
+        let shared = shared_capabilities(&of_1_4, CAPABILITIES);
+        assert_eq!(shared, of_1_4, "a 1.4 client shares what it offers");
+        assert!(
+            !shared
+                .iter()
+                .any(|c| c == "backups.v1" || c == "diagnostics.v1")
+        );
+        assert_eq!(
+            negotiate(v(1, 4), PROTOCOL),
+            Negotiation::Compatible { minor: 4 }
+        );
+    }
+
+    /// Protocol 1.4 (Appendix D, P4b-R7): 1.3's list, then `assets.v1`, by content and in
+    /// order (later capabilities follow it); a 1.3 client keeps working and never shares
+    /// `assets.v1`.
+    #[test] // spec: ARCH-029, APP-039, APP-043
+    fn protocol_1_4_offers_assets_v1() {
+        assert_eq!(
+            &CAPABILITIES[..10],
             [
                 "events.v1",
                 "tools.v1",
@@ -565,16 +604,7 @@ mod tests {
                 "context.v1",
                 "proof.v1",
                 "assets.v1",
-                "diagnostics.v1",
             ]
-        );
-        let of_1_4: Vec<String> = CAPABILITIES[..10].iter().map(|s| s.to_string()).collect();
-        let shared = shared_capabilities(&of_1_4, CAPABILITIES);
-        assert_eq!(shared, of_1_4, "a 1.4 client shares what it offers");
-        assert!(!shared.iter().any(|c| c == "diagnostics.v1"));
-        assert_eq!(
-            negotiate(v(1, 4), PROTOCOL),
-            Negotiation::Compatible { minor: 4 }
         );
         let of_1_3: Vec<String> = CAPABILITIES[..9].iter().map(|s| s.to_string()).collect();
         let shared = shared_capabilities(&of_1_3, CAPABILITIES);
@@ -747,8 +777,22 @@ mod tests {
         // `id` and `state` with `row_cut`), `55d598549493d1b6` before. Also unreleased within
         // 1.4: `app/confirmation.get` pages within the line cap (ARCH-025), with
         // `ConfirmationGetParams.cursor` and `ConfirmationGetResult.next_cursor`,
-        // `870d94c6b94750e9` before. 1.5 (plan DF, PDF-R5) added `EventParams`' optional `v`
-        // and `span` (`SpanFields`, `SpanKind`, `SpanStatus`), `534ae80f73ba1792` before. Also
+        // `870d94c6b94750e9` before. 1.5 (plan 6c, Appendix L) added `backup/password`'s
+        // `BackupPasswordParams` and `BackupPasswordResult` and `backup/reconnect`'s
+        // `BackupReconnectParams` and `BackupReconnectResult`, `534ae80f73ba1792` before. Also
+        // unreleased within 1.5 (plan 6c, Appendix L "Their confirmations"): `ConfirmFacts`
+        // became an untagged choice of `TrashFacts` (`asset.trash`'s, its wire unchanged),
+        // `BackupAddFacts` (with `SheetTo`) and `BackupRemoveFacts`, `122cde268010c58f` before.
+        // Also unreleased within 1.5 (plan 6c, Appendix L "`lil backup`" and "The recovery
+        // sheet"): `BackupReconnectParams.repo_id`, and, hashed only from then though added
+        // before, `backup/reconnectable`'s `BackupReconnectableParams` and
+        // `BackupReconnectableResult` (with `ReconnectableDrive`) and `backup/sheet_shown`'s
+        // `BackupSheetShownParams` and `BackupSheetShownResult`, `d0c4046d42c1672e` before
+        // (`5500c619fc99c432` with `repo_id` alone). Then `backup/add_state`'s
+        // `BackupAddStateParams` and `BackupAddStateResult` (with `AddState`), `3fb2c27cf38da4e6`
+        // before. Then `BackupAddStateResult`'s optional `reason` (`AddStateReason`),
+        // `6aed95f30d1a9663` before. 1.5 (plan DF, PDF-R5) also added `EventParams`' optional
+        // `v` and `span` (`SpanFields`, `SpanKind`, `SpanStatus`), `534ae80f73ba1792` before. Also
         // within 1.5, before its release: `app/diagnostics.report`'s `DiagnosticsReportParams`
         // (a report `AppReport` or a heartbeat `AppHeartbeat`) and `DiagnosticsReportResult`
         // (Appendix D, Appendix M "App reports"), `5d2dc9eed5c0162e` before. Also within 1.5,
@@ -759,7 +803,7 @@ mod tests {
         // M "`core/ping`", PDF-R16), `ac4016782e93ee62` before. Also within 1.5, before its
         // release: an app's finished session (`AppSession`, `AppSessionRun` and `AppMet`;
         // Appendix M "App sessions"), `2fee692dfb97fe2e` before.
-        assert_eq!(h, "b49d72bbc744e369");
+        assert_eq!(h, "72fb546a2e877c56");
     }
 
     #[test] // spec: ARCH-029

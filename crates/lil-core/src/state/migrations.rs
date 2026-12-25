@@ -353,6 +353,123 @@ const CAPS_SET: &str = "CREATE TABLE caps_set (
 /// read as their `created_utc`.
 const IDEMPOTENCY_FINISHED: &str = "ALTER TABLE idempotency ADD COLUMN finished_utc INTEGER;";
 
+/// Suite migration 15: what the core learns about each backup destination from its runs
+/// (plan 6c; Appendix L "Destination record": kept here under the destination's id, never in
+/// `suite.toml`). Times are Unix seconds, `NULL` for never: `last_seen_utc` when the run last
+/// found the drive, `last_ok_utc` when its last backup was saved, `check_ok_utc` when the last
+/// `restic check` that passed ended. `last_run` is the JSON of the newest run's record
+/// (`backup::records::LastRun`), `size_bytes` the repository folder's size after it.
+/// `check_failed` is 1 while the newest check failed (it is due again), and `check_round` the
+/// twelfth of the packs the last passing check read (0: none yet).
+const BACKUP_DESTINATIONS: &str = "CREATE TABLE backup_destinations (
+    id TEXT PRIMARY KEY,
+    last_seen_utc INTEGER,
+    last_ok_utc INTEGER,
+    last_run TEXT,
+    size_bytes INTEGER,
+    check_ok_utc INTEGER,
+    check_failed INTEGER NOT NULL DEFAULT 0,
+    check_round INTEGER NOT NULL DEFAULT 0,
+    check_message TEXT
+);";
+
+/// Suite migration 16: the new backup drives whose password nobody is known to have seen
+/// (plan 6c; Appendix L "The recovery sheet"). A row is made before an add that made the
+/// password saves the destination's record, and goes once the app that asked acknowledges its
+/// recovery sheet (`backup/sheet_shown`: the committed removal of the row is what makes the add
+/// stand), or once the add is undone; a row a stopped core left is undone at the next start. It
+/// holds what that undo needs: the drive's volume GUID, the repository folder's id, whether
+/// `LILITH-Backups` was there before (`existed`), and the add's idempotency key (`scope`, `key`,
+/// in the suite's database when `workspace` is `none`, else in that workspace's), with
+/// `key_released` 1 once that key is released.
+const BACKUP_UNSEEN_SHEETS: &str = "CREATE TABLE backup_unseen_sheets (
+    id TEXT PRIMARY KEY,
+    volume_guid TEXT NOT NULL,
+    repo_id TEXT NOT NULL,
+    existed INTEGER NOT NULL,
+    workspace TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    key TEXT NOT NULL,
+    key_released INTEGER NOT NULL DEFAULT 0,
+    marked_utc INTEGER NOT NULL
+);";
+
+/// Suite migration 17: `removed` on a new backup drive's mark, 1 once
+/// `backup.destination_remove` removed its destination (plan 6c; Appendix L "The recovery
+/// sheet"): a later start then only drops the row and never touches the drive.
+const BACKUP_UNSEEN_REMOVED: &str =
+    "ALTER TABLE backup_unseen_sheets ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;";
+
+/// Suite migration 18: the idle-time integrity pass (plan 6c, OPS-109; Appendix L "The integrity
+/// pass"), by scope: a workspace id, or `suite` for the suite's own database.
+/// - `integrity_cycles`: one row per scope. `cycle` counts its cycles (0: none yet), `running` is
+///   1 while one is under way, its cursor the last file checked (`cursor_manifest`, the manifest's
+///   workspace-relative path, and `cursor_file`, the file's path in its asset folder; `NULL`
+///   before the first), `databases_done` the databases of the cycle checked so far, `skipped` the
+///   online-only files the cycle under way skipped and `last_skipped` those of the last cycle that
+///   ended, `percent` the share done, and `last_full_utc` when the last cycle ended (Unix seconds).
+/// - `integrity_findings`: one row per finding, by scope and path (Appendix L "A finding");
+///   `cycle` is the cycle that last found it, so a cycle's end drops the ones it didn't.
+const INTEGRITY: &str = "CREATE TABLE integrity_cycles (
+    scope TEXT PRIMARY KEY,
+    cycle INTEGER NOT NULL DEFAULT 0,
+    running INTEGER NOT NULL DEFAULT 0,
+    cursor_manifest TEXT,
+    cursor_file TEXT,
+    databases_done INTEGER NOT NULL DEFAULT 0,
+    skipped INTEGER NOT NULL DEFAULT 0,
+    last_skipped INTEGER NOT NULL DEFAULT 0,
+    percent INTEGER NOT NULL DEFAULT 0,
+    last_full_utc INTEGER
+);
+CREATE TABLE integrity_findings (
+    scope TEXT NOT NULL,
+    path TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('missing', 'changed', 'damaged', 'database')),
+    ref TEXT,
+    found_utc INTEGER NOT NULL,
+    cycle INTEGER NOT NULL,
+    PRIMARY KEY (scope, path)
+);";
+
+/// Suite migration 19: the integrity pass's file read partway (OPS-109): the hash state of the
+/// one file a step stopped in, so the next step goes on from where it stopped, after a restart
+/// too; and the online-only manifests a cycle couldn't read.
+const INTEGRITY_PARTIAL: &str = "CREATE TABLE integrity_partial (
+    scope TEXT PRIMARY KEY,
+    path TEXT NOT NULL,
+    file_id BLOB,
+    size INTEGER NOT NULL,
+    last_write INTEGER NOT NULL,
+    offset INTEGER NOT NULL,
+    hash_state BLOB NOT NULL,
+    zeros INTEGER NOT NULL,
+    head BLOB NOT NULL
+);
+ALTER TABLE integrity_cycles ADD COLUMN skipped_manifests INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE integrity_cycles ADD COLUMN last_skipped_manifests INTEGER NOT NULL DEFAULT 0;";
+
+/// Suite migration 20: when the integrity pass last checked each database whole (OPS-109), and
+/// since when it has known the database, so one that is never checked shows as overdue.
+const INTEGRITY_DATABASES: &str = "CREATE TABLE integrity_databases (
+    scope TEXT NOT NULL,
+    path TEXT NOT NULL,
+    since_utc INTEGER NOT NULL,
+    checked_utc INTEGER,
+    PRIMARY KEY (scope, path)
+);";
+
+/// Suite migration 21: when each workspace's newest backup to each backup destination was
+/// saved (plan 6c; Appendix L "The status line"), Unix seconds: one row per destination id and
+/// workspace id, made by the first run of that workspace to that destination that saves a
+/// backup. A workspace's status line reads the newest of its rows.
+const BACKUP_WORKSPACES: &str = "CREATE TABLE backup_workspaces (
+    id TEXT NOT NULL,
+    workspace TEXT NOT NULL,
+    last_ok_utc INTEGER NOT NULL,
+    PRIMARY KEY (id, workspace)
+);";
+
 /// The suite `state.db` (`Env::local_dir()\state.db`).
 pub const SUITE_MIGRATIONS: &[&str] = &[
     IDEMPOTENCY_V1,
@@ -369,6 +486,13 @@ pub const SUITE_MIGRATIONS: &[&str] = &[
     CONFIRM_FACTS,
     CAPS_SET,
     IDEMPOTENCY_FINISHED,
+    BACKUP_DESTINATIONS,
+    BACKUP_UNSEEN_SHEETS,
+    BACKUP_UNSEEN_REMOVED,
+    INTEGRITY,
+    INTEGRITY_PARTIAL,
+    INTEGRITY_DATABASES,
+    BACKUP_WORKSPACES,
 ];
 
 /// A workspace's `state.db` (`Env::workspace_local_dir(ws)\state.db`).
@@ -458,7 +582,32 @@ mod tests {
             columns("generated_pending"),
             ["key", "path", "old_sha256", "new_sha256", "started_utc"]
         );
-        assert_eq!(SUITE_MIGRATIONS.len(), 14);
+        assert_eq!(SUITE_MIGRATIONS.len(), 21);
+        assert_eq!(
+            SUITE_MIGRATIONS[20], BACKUP_WORKSPACES,
+            "appended, never inserted"
+        );
+        assert_eq!(
+            SUITE_MIGRATIONS[19], INTEGRITY_DATABASES,
+            "appended, never inserted"
+        );
+        assert_eq!(
+            SUITE_MIGRATIONS[18], INTEGRITY_PARTIAL,
+            "appended, never inserted"
+        );
+        assert_eq!(SUITE_MIGRATIONS[17], INTEGRITY, "appended, never inserted");
+        assert_eq!(
+            SUITE_MIGRATIONS[15], BACKUP_UNSEEN_SHEETS,
+            "appended, never inserted"
+        );
+        assert_eq!(
+            SUITE_MIGRATIONS[16], BACKUP_UNSEEN_REMOVED,
+            "appended, never inserted"
+        );
+        assert_eq!(
+            SUITE_MIGRATIONS[14], BACKUP_DESTINATIONS,
+            "appended, never inserted"
+        );
         assert_eq!(
             SUITE_MIGRATIONS[13], IDEMPOTENCY_FINISHED,
             "appended, never inserted"

@@ -358,6 +358,59 @@ pub const NOTE_UNKNOWN: CodeSpec = spec("note.unknown", C::UserFixable, R::After
 /// An asset already holds 500 counted region notes (CORE-180, OD-20); `data: {limit: 500}`.
 pub const NOTE_LIMIT: CodeSpec = spec("note.limit", C::UserFixable, R::AfterResolve, false);
 
+// Plan 6c (Appendix D, Appendix L), in table order.
+
+/// A backup with no destination to go to (OPS-051).
+pub const BACKUP_NO_DESTINATION: CodeSpec = spec(
+    "backup.no_destination",
+    C::UserFixable,
+    R::AfterResolve,
+    false,
+);
+/// The drive isn't connected, isn't the one added, or holds no repository where its record
+/// says (restic exit code 10; OPS-051).
+pub const BACKUP_DESTINATION_MISSING: CodeSpec = spec(
+    "backup.destination_missing",
+    C::UserFixable,
+    R::AfterResolve,
+    false,
+);
+/// A repository, the workspace or a restore's folder inside a synced folder (OPS-061,
+/// OPS-063); `data: {provider}`.
+pub const BACKUP_SYNCED_FOLDER: CodeSpec = spec(
+    "backup.synced_folder",
+    C::UserFixable,
+    R::AfterResolve,
+    false,
+);
+/// A destination on the physical disk it would protect.
+pub const BACKUP_SAME_DISK: CodeSpec = spec("backup.same_disk", C::UserFixable, R::Never, false);
+/// A run while another is out (one `BackupLock` for the core).
+pub const BACKUP_BUSY: CodeSpec = spec("backup.busy", C::Transient, R::SameIdempotencyKey, false);
+/// restic exit code 3: the backup is kept, some files couldn't be read (OPS-076);
+/// `data: {count}`.
+pub const BACKUP_PARTIAL: CodeSpec = spec("backup.partial", C::UserFixable, R::AfterResolve, false);
+/// restic exit code 12: the password on this PC doesn't open the repository.
+pub const BACKUP_WRONG_PASSWORD: CodeSpec = spec(
+    "backup.wrong_password",
+    C::UserFixable,
+    R::AfterResolve,
+    false,
+);
+/// `backup/reconnect`: the recovery sheet's password opens the repository but isn't the
+/// password the suite's other destinations hold (OPS-050: one password for all).
+pub const BACKUP_PASSWORD_DIFFERS: CodeSpec = spec(
+    "backup.password_differs",
+    C::UserFixable,
+    R::AfterResolve,
+    false,
+);
+/// Any other restic failure; the message is restic's last error with paths removed.
+pub const BACKUP_TOOL: CodeSpec = spec("backup.tool", C::ExternalDown, R::AfterResolve, false);
+/// A finding of the integrity pass (OPS-109), never a call's outcome: it repairs nothing.
+pub const INTEGRITY_MISMATCH: CodeSpec =
+    spec("integrity.mismatch", C::DataConflict, R::Never, false);
+
 // Plan DF (Appendix D, Appendix M), in table order. Every one but `diagnostics.finding_unknown`
 // and `diagnostics.fix_failed` is a Diagnostics entry only, never a call's outcome.
 
@@ -626,6 +679,16 @@ pub const ALL: &[&CodeSpec] = &[
     &PICK_LOG_APPEND_FAILED,
     &NOTE_UNKNOWN,
     &NOTE_LIMIT,
+    &BACKUP_NO_DESTINATION,
+    &BACKUP_DESTINATION_MISSING,
+    &BACKUP_SYNCED_FOLDER,
+    &BACKUP_SAME_DISK,
+    &BACKUP_BUSY,
+    &BACKUP_PARTIAL,
+    &BACKUP_WRONG_PASSWORD,
+    &BACKUP_PASSWORD_DIFFERS,
+    &BACKUP_TOOL,
+    &INTEGRITY_MISMATCH,
     &DIAGNOSTICS_STORE_UNAVAILABLE,
     &DIAGNOSTICS_HEARTBEAT_MISSED,
     &DIAGNOSTICS_FINDING_UNKNOWN,
@@ -908,6 +971,41 @@ mod tests {
         ("note.unknown", C::UserFixable, R::AfterResolve, false),
         ("note.limit", C::UserFixable, R::AfterResolve, false),
         (
+            "backup.no_destination",
+            C::UserFixable,
+            R::AfterResolve,
+            false,
+        ),
+        (
+            "backup.destination_missing",
+            C::UserFixable,
+            R::AfterResolve,
+            false,
+        ),
+        (
+            "backup.synced_folder",
+            C::UserFixable,
+            R::AfterResolve,
+            false,
+        ),
+        ("backup.same_disk", C::UserFixable, R::Never, false),
+        ("backup.busy", C::Transient, R::SameIdempotencyKey, false),
+        ("backup.partial", C::UserFixable, R::AfterResolve, false),
+        (
+            "backup.wrong_password",
+            C::UserFixable,
+            R::AfterResolve,
+            false,
+        ),
+        (
+            "backup.password_differs",
+            C::UserFixable,
+            R::AfterResolve,
+            false,
+        ),
+        ("backup.tool", C::ExternalDown, R::AfterResolve, false),
+        ("integrity.mismatch", C::DataConflict, R::Never, false),
+        (
             "diagnostics.store_unavailable",
             C::Transient,
             R::Never,
@@ -1023,7 +1121,7 @@ mod tests {
 
     #[test] // spec: QA-003, QA-004, QA-005
     fn code_specs_follow_the_table() {
-        assert_eq!(TABLE.len(), 136);
+        assert_eq!(TABLE.len(), 146);
         assert_eq!(ALL.len(), TABLE.len());
         for (spec, (code, category, retry, provisional)) in ALL.iter().zip(TABLE) {
             assert_eq!(spec.code, *code);
@@ -1143,6 +1241,72 @@ mod tests {
             .position(|a| *a == &PICK_LOG_APPEND_FAILED)
             .unwrap();
         assert_eq!(&ALL[at + 1..at + 3], &[&NOTE_UNKNOWN, &NOTE_LIMIT]);
+    }
+
+    /// Plan 6c's ten codes (Appendix D, Appendix L), each with its category and retry, not
+    /// provisional, right after plan 4c's note codes in Appendix D's order.
+    #[test] // spec: QA-003
+    fn the_ten_backup_codes_are_in_the_table() {
+        let want = [
+            (
+                &BACKUP_NO_DESTINATION,
+                ("backup.no_destination", C::UserFixable, R::AfterResolve),
+            ),
+            (
+                &BACKUP_DESTINATION_MISSING,
+                (
+                    "backup.destination_missing",
+                    C::UserFixable,
+                    R::AfterResolve,
+                ),
+            ),
+            (
+                &BACKUP_SYNCED_FOLDER,
+                ("backup.synced_folder", C::UserFixable, R::AfterResolve),
+            ),
+            (
+                &BACKUP_SAME_DISK,
+                ("backup.same_disk", C::UserFixable, R::Never),
+            ),
+            (
+                &BACKUP_BUSY,
+                ("backup.busy", C::Transient, R::SameIdempotencyKey),
+            ),
+            (
+                &BACKUP_PARTIAL,
+                ("backup.partial", C::UserFixable, R::AfterResolve),
+            ),
+            (
+                &BACKUP_WRONG_PASSWORD,
+                ("backup.wrong_password", C::UserFixable, R::AfterResolve),
+            ),
+            (
+                &BACKUP_PASSWORD_DIFFERS,
+                ("backup.password_differs", C::UserFixable, R::AfterResolve),
+            ),
+            (
+                &BACKUP_TOOL,
+                ("backup.tool", C::ExternalDown, R::AfterResolve),
+            ),
+            (
+                &INTEGRITY_MISMATCH,
+                ("integrity.mismatch", C::DataConflict, R::Never),
+            ),
+        ];
+        for (spec, (code, category, retry)) in want {
+            assert_eq!(
+                (spec.code, spec.category, spec.retry),
+                (code, category, retry)
+            );
+            assert!(!spec.provisional, "{code}");
+            assert!(
+                TABLE.contains(&(code, category, retry, false)),
+                "{code} is in the table"
+            );
+        }
+        let specs: Vec<&CodeSpec> = want.iter().map(|(s, _)| *s).collect();
+        let at = ALL.iter().position(|a| *a == &NOTE_LIMIT).unwrap();
+        assert_eq!(&ALL[at + 1..=at + specs.len()], specs.as_slice());
     }
 
     /// The two codes that were only named elsewhere (Appendix D): `provider.content_refused`

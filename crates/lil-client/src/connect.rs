@@ -241,6 +241,88 @@ impl Client {
         }
     }
 
+    /// `backup/password` (protocol 1.5, Appendix L): the repository password of `destination`,
+    /// which the core gives only to a `cli` session whose process restic started for an
+    /// operation of the core that is open. A refusal (`caller.not_allowed`) is an error
+    /// outcome, not a [`ClientError`]. Needs `backups.v1` in the shared capabilities, which
+    /// this client offers; the caller checks the hello first. The answer is never logged.
+    pub async fn backup_password(
+        &self,
+        destination: &str,
+    ) -> Result<Outcome<lil_protocol::backup::BackupPasswordResult>, ClientError> {
+        let params = lil_protocol::backup::BackupPasswordParams {
+            destination: destination.to_string(),
+        };
+        let method = lil_protocol::backup::PASSWORD;
+        let result = self.conn.call(method, to_value(&params)).await?;
+        decode(result, method)
+    }
+
+    /// `backup/sheet_shown` (protocol 1.5, Appendix L "The recovery sheet"): the recovery sheet
+    /// of the add that made `destination` is on screen, so the add stands. Only the connection
+    /// that got the add's answer may send it, and only within the add's wait; a refusal
+    /// (`caller.not_allowed`, `params.invalid`, a late one) is an error outcome, not a
+    /// [`ClientError`]. Needs `backups.v1` in the shared capabilities, which this client offers.
+    pub async fn backup_sheet_shown(
+        &self,
+        destination: &str,
+    ) -> Result<Outcome<lil_protocol::backup::BackupSheetShownResult>, ClientError> {
+        let params = lil_protocol::backup::BackupSheetShownParams {
+            destination: destination.to_string(),
+        };
+        let method = lil_protocol::backup::SHEET_SHOWN;
+        let result = self.conn.call(method, to_value(&params)).await?;
+        decode(result, method)
+    }
+
+    /// `backup/add_state` (protocol 1.5, Appendix L "The recovery sheet"): where the add that
+    /// made `destination` is (`waiting`, `undoing`, `stood` or `undone`), read only: for any
+    /// connection, so a caller whose acknowledgement got no answer reads it on a new one. A
+    /// refusal is an error outcome. Needs `backups.v1` in the shared capabilities, which this
+    /// client offers.
+    pub async fn backup_add_state(
+        &self,
+        destination: &str,
+    ) -> Result<Outcome<lil_protocol::backup::BackupAddStateResult>, ClientError> {
+        let params = lil_protocol::backup::BackupAddStateParams {
+            destination: destination.to_string(),
+        };
+        let method = lil_protocol::backup::ADD_STATE;
+        let result = self.conn.call(method, to_value(&params)).await?;
+        decode(result, method)
+    }
+
+    /// `backup/reconnectable` (protocol 1.5, Appendix L): the repositories on connected drives
+    /// that `lil backup reconnect` can add, one entry each. For a `cli` session whose hello said
+    /// `non_interactive: false` and that shares `backups.v1`; a refusal is an error outcome.
+    pub async fn backup_reconnectable(
+        &self,
+    ) -> Result<Outcome<lil_protocol::backup::BackupReconnectableResult>, ClientError> {
+        let method = lil_protocol::backup::RECONNECTABLE;
+        let params = lil_protocol::backup::BackupReconnectableParams {};
+        let result = self.conn.call(method, to_value(&params)).await?;
+        decode(result, method)
+    }
+
+    /// `backup/reconnect` (protocol 1.5, Appendix L): adds the repository `repo_id` on the
+    /// volume `volume_guid` with the recovery sheet's `password`, under the same rules as
+    /// [`Client::backup_reconnectable`]. The password is never logged.
+    pub async fn backup_reconnect(
+        &self,
+        volume_guid: &str,
+        repo_id: &str,
+        password: &str,
+    ) -> Result<Outcome<lil_protocol::backup::BackupReconnectResult>, ClientError> {
+        let method = lil_protocol::backup::RECONNECT;
+        let params = lil_protocol::backup::BackupReconnectParams {
+            volume_guid: volume_guid.to_string(),
+            repo_id: repo_id.to_string(),
+            password: password.to_string(),
+        };
+        let result = self.conn.call(method, to_value(&params)).await?;
+        decode(result, method)
+    }
+
     /// The connection, for the session's own event sink.
     pub(crate) fn conn(&self) -> &Arc<Conn> {
         &self.conn
