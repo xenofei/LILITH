@@ -1075,6 +1075,11 @@ impl Drop for InFlight<'_> {
 }
 
 impl FixBook {
+    /// The runs of the findings of `keys` go: the store pruned them.
+    pub(super) fn forget(&self, keys: &[String]) {
+        lock(&self.runs).list.retain(|r| !keys.contains(&r.key));
+    }
+
     /// Marks `key` in flight; `None` when it is already.
     fn begin(&self, key: String) -> Option<InFlight<'_>> {
         lock(&self.runs)

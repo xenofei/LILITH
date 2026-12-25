@@ -296,6 +296,7 @@ fn claimed(env: &TestEnv, clock: &Arc<FakeClock>, state: State) -> Arc<Diagnosti
             claim: Some(r#"{"by":"build","build":"abc1234","at":"2027-01-15T07:00:00Z"}"#.into()),
             came_back_after: None,
             ops: None,
+            dismissed_at_ms: None,
         })]);
     }
     let d = diagnostics(env, clock);

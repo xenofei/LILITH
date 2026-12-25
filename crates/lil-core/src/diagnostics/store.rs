@@ -53,7 +53,10 @@
 //! - **Pruning** ([`Store::prune`]) runs when the writer starts and every [`PRUNE_EVERY`] of the
 //!   clock's monotonic time:
 //!   first the rows of `occurrences`, `errors`, `events` and `runs` older than [`KEEP_FOR`],
-//!   and the environment records stored that long ago that no occurrence or run names any more;
+//!   and the environment records stored that long ago that no occurrence or run names any more,
+//!   and each closed finding, with its keys and fix runs, once its close and its last occurrence
+//!   are both that old and none of its occurrences is left (the same problem met again is a new
+//!   finding; [`Store::take_forgotten`] tells Diagnostics);
 //!   then the oldest of `occurrences`, `errors` and `events` until the file's pages are under
 //!   [`STORE_CAP`]. A pinned row is never
 //!   pruned by these: an occurrence of an open finding (any state but `verified_fixed` and
@@ -65,6 +68,11 @@
 //!   it is under the cap or every finding is down to its ends. Each finding's middle goes
 //!   oldest first, only as much of it as brings the evidence under the cap. The freed pages
 //!   are given back to the file system (`auto_vacuum = INCREMENTAL`).
+//! - **A wrong wall clock** costs no history. Pruning by age waits until the store holds a row
+//!   between [`CLOCK_SETTLED`] and [`CLOCK_KNOWN`] old, so for a day after the clock jumped far
+//!   (or nothing was kept for that long). A row goes by age only when every row written before
+//!   it is that old too, and by size in the order the rows were written, so a row stamped while
+//!   the clock stood behind is never the oldest.
 //! - **A store that can't open or write** (Appendix M): [`Store::open`] never fails. A file
 //!   that can't be opened, is read-only, is of a newer version or fails its migration gives a
 //!   store with the same tables in memory (SQLite `:memory:`) for the run; a write that fails
@@ -117,6 +125,10 @@ pub const PINNED_AFTER_FIX: Duration = Duration::from_secs(14 * 24 * 3600);
 pub const KEEP_FIRST: u32 = 20;
 /// …and its last ones.
 pub const KEEP_LAST: u32 = 20;
+/// Pruning by age trusts the wall clock once a row it kept is this old by it…
+const CLOCK_SETTLED: Duration = Duration::from_secs(24 * 3600);
+/// …and at most this old (module docs, "A wrong wall clock").
+const CLOCK_KNOWN: Duration = Duration::from_secs(30 * 24 * 3600);
 /// How often the writer prunes, after the prune at its start.
 pub const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 
@@ -141,7 +153,8 @@ CREATE TABLE findings (
     snoozed_until INTEGER,
     claim TEXT,
     came_back_after TEXT,
-    ops TEXT
+    ops TEXT,
+    dismissed_at INTEGER
 );
 CREATE INDEX findings_id ON findings (id);
 CREATE TABLE finding_keys (
@@ -225,7 +238,7 @@ CREATE TABLE meta (
 const CHECKED_COLUMNS: [(&str, &str); 3] = [
     ("finding_keys", "finding, op_key, last_at, runs"),
     ("occurrences", "run"),
-    ("findings", "ops"),
+    ("findings", "ops, dismissed_at"),
 ];
 
 /// Entry `v` takes the file from version `v` to `v + 1`.
@@ -337,6 +350,8 @@ pub struct FindingRow {
     /// The ids of the operations that ever met it, never their subjects, as a JSON array
     /// (module docs); `None` for none.
     pub ops: Option<String>,
+    /// When it was last `dismissed`: its age once it is closed.
+    pub dismissed_at_ms: Option<i64>,
 }
 
 /// One occurrence row of a finding (Appendix M "An occurrence").
@@ -552,6 +567,8 @@ struct Shared {
     unavailable: Mutex<Unavailable>,
     /// What the writer makes of the events' lines before it keeps them; as published without.
     scrub: Mutex<Option<EventScrub>>,
+    /// The keys of the closed findings the pruning removed ([`Store::take_forgotten`]).
+    forgotten: Mutex<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -747,6 +764,7 @@ impl Store {
             failed_writes: AtomicU64::new(0),
             unavailable: Mutex::new(Unavailable::default()),
             scrub: Mutex::new(None),
+            forgotten: Mutex::new(Vec::new()),
         });
         if let Some(why) = why {
             shared.failed_writes.fetch_add(1, Ordering::SeqCst);
@@ -803,8 +821,20 @@ impl Store {
         }
     }
 
-    /// Prunes as of `now` (module docs), after every row queued before it is committed, and
-    /// waits for it.
+    /// The keys of the closed findings the pruning removed since this was last asked: they go
+    /// from memory too.
+    pub(crate) fn take_forgotten(&self) -> Vec<String> {
+        std::mem::take(
+            &mut *self
+                .shared
+                .forgotten
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Prunes as of `now`, which is taken as right (module docs), after every row queued before
+    /// it is committed, and waits for it.
     pub fn prune(&self, now: SystemTime) {
         let (done, wait) = mpsc::channel();
         if self.tx.send(Command::Prune(ms(now), done)).is_ok() {
@@ -993,7 +1023,8 @@ impl Store {
         };
         conn.prepare_cached(
             "SELECT key, id, code, place, state, first_at, last_at, occurrences, \
-             verified_fixed_at, snoozed_until, claim, came_back_after, ops FROM findings",
+             verified_fixed_at, snoozed_until, claim, came_back_after, ops, dismissed_at \
+             FROM findings",
         )
         .and_then(|mut stmt| {
             stmt.query_map([], |r| {
@@ -1011,6 +1042,7 @@ impl Store {
                     claim: r.get(10)?,
                     came_back_after: r.get(11)?,
                     ops: r.get(12)?,
+                    dismissed_at_ms: r.get(13)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
@@ -1589,7 +1621,9 @@ fn used_bytes(conn: &Connection) -> rusqlite::Result<i64> {
 
 /// The writer (module docs).
 fn write_loop(shared: &Shared, rx: &Receiver<Command>, clock: &dyn Clock) {
-    run(shared, clock, |conn| prune(conn, ms(clock.utc_now())));
+    run(shared, clock, |conn| {
+        prune(shared, conn, ms(clock.utc_now()), false)
+    });
     let mut pending: Vec<Row> = Vec::new();
     let mut batch_due: Option<Instant> = None;
     let mut prune_due = clock.monotonic() + PRUNE_EVERY;
@@ -1602,7 +1636,9 @@ fn write_loop(shared: &Shared, rx: &Receiver<Command>, clock: &dyn Clock) {
         // The hourly prune, by the clock, before the command: a flush that woke the writer
         // past the hour answers after it.
         if clock.monotonic() >= prune_due {
-            run(shared, clock, |conn| prune(conn, ms(clock.utc_now())));
+            run(shared, clock, |conn| {
+                prune(shared, conn, ms(clock.utc_now()), false)
+            });
             prune_due = clock.monotonic() + PRUNE_EVERY;
         }
         match command {
@@ -1619,7 +1655,7 @@ fn write_loop(shared: &Shared, rx: &Receiver<Command>, clock: &dyn Clock) {
             }
             Ok(Command::Prune(now_ms, done)) => {
                 commit(shared, clock, &mut pending, &mut batch_due);
-                run(shared, clock, |conn| prune(conn, now_ms));
+                run(shared, clock, |conn| prune(shared, conn, now_ms, true));
                 let _ = done.send(());
             }
             Ok(Command::Close) | Err(RecvTimeoutError::Disconnected) => {
@@ -1758,8 +1794,8 @@ fn insert(conn: &mut Connection, rows: &[Row]) -> rusqlite::Result<()> {
                 tx.prepare_cached(
                     "INSERT OR REPLACE INTO findings (key, id, code, place, state, first_at, \
                      last_at, occurrences, verified_fixed_at, snoozed_until, claim, \
-                     came_back_after, ops) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                     came_back_after, ops, dismissed_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 )?
                 .execute(params![
                     r.key,
@@ -1774,7 +1810,8 @@ fn insert(conn: &mut Connection, rows: &[Row]) -> rusqlite::Result<()> {
                     r.snoozed_until_ms,
                     r.claim,
                     r.came_back_after,
-                    r.ops
+                    r.ops,
+                    r.dismissed_at_ms
                 ])?;
             }
             Row::Key(r) => {
@@ -1955,20 +1992,100 @@ fn key_of_hex(hex: &str) -> Option<[u8; 32]> {
     Some(key)
 }
 
-/// Prunes as of `now_ms` (module docs).
-fn prune(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<()> {
-    let old = now_ms.saturating_sub(ms_of(KEEP_FOR));
+/// Prunes as of `now_ms` (module docs); by age only when `now_ms` is `known` to be right, or
+/// the store has kept rows under this clock for a day.
+fn prune(shared: &Shared, conn: &mut Connection, now_ms: i64, known: bool) -> rusqlite::Result<()> {
     let fixed = now_ms.saturating_sub(ms_of(PINNED_AFTER_FIX));
+    let mut deleted = 0;
     // 1. Older than 90 days.
-    let mut deleted = conn.execute("DELETE FROM errors WHERE at < ?1", [old])?;
-    deleted += conn.execute("DELETE FROM events WHERE at < ?1", [old])?;
+    if known || clock_settled(conn, now_ms)? {
+        deleted += prune_old(shared, conn, now_ms, fixed)?;
+    }
+    // 2. Pinned evidence over its cap: the largest finding's middle first.
+    deleted += trim_pinned(conn, fixed)?;
+    // 3. The oldest unpinned rows until the pages in use are under the cap.
+    deleted += trim_to_cap(conn, fixed)?;
+    if deleted > 0 {
+        // The pragma frees one page per step: it runs to its end.
+        let mut vacuum = conn.prepare("PRAGMA incremental_vacuum")?;
+        let mut freeing = vacuum.query([])?;
+        while freeing.next()?.is_some() {}
+        drop(freeing);
+        drop(vacuum);
+        let _: Option<i64> = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .optional()?;
+    }
+    Ok(())
+}
+
+/// Whether the store holds a row between [`CLOCK_SETTLED`] and [`CLOCK_KNOWN`] old as of
+/// `now_ms` (module docs, "A wrong wall clock").
+fn clock_settled(conn: &Connection, now_ms: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM errors WHERE at BETWEEN ?1 AND ?2) \
+         OR EXISTS (SELECT 1 FROM events WHERE at BETWEEN ?1 AND ?2) \
+         OR EXISTS (SELECT 1 FROM occurrences WHERE at BETWEEN ?1 AND ?2) \
+         OR EXISTS (SELECT 1 FROM runs WHERE started BETWEEN ?1 AND ?2)",
+        [
+            now_ms.saturating_sub(ms_of(CLOCK_KNOWN)),
+            now_ms.saturating_sub(ms_of(CLOCK_SETTLED)),
+        ],
+        |r| r.get(0),
+    )
+}
+
+/// The rows older than 90 days as of `now_ms` go (module docs).
+fn prune_old(
+    shared: &Shared,
+    conn: &Connection,
+    now_ms: i64,
+    fixed: i64,
+) -> rusqlite::Result<usize> {
+    let old = now_ms.saturating_sub(ms_of(KEEP_FOR));
+    // A row written after one that is still young is young, whatever its time says.
+    let in_turn = |table: &str| {
+        format!(
+            "at < ?1 AND id < COALESCE((SELECT MIN(id) FROM {table} \
+             WHERE at BETWEEN ?1 AND {now_ms}), {})",
+            i64::MAX
+        )
+    };
+    let mut deleted = 0;
+    for table in ["errors", "events"] {
+        deleted += conn.execute(
+            &format!("DELETE FROM {table} WHERE {}", in_turn(table)),
+            [old],
+        )?;
+    }
     deleted += conn.execute(
         &format!(
-            "DELETE FROM occurrences WHERE at < ?1 AND finding NOT IN ({})",
+            "DELETE FROM occurrences WHERE {} AND finding NOT IN ({})",
+            in_turn("occurrences"),
             pinned(2)
         ),
         params![old, fixed],
     )?;
+    // The closed findings with nothing left, and all that is theirs.
+    let gone: Vec<String> = conn
+        .prepare(
+            "SELECT key FROM findings WHERE last_at < ?1 \
+             AND ((state = 'verified_fixed' AND COALESCE(verified_fixed_at, last_at) < ?1) \
+             OR (state = 'dismissed' AND COALESCE(dismissed_at, last_at) < ?1)) \
+             AND key NOT IN (SELECT finding FROM occurrences)",
+        )?
+        .query_map([old], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for key in &gone {
+        conn.execute("DELETE FROM finding_keys WHERE finding = ?1", [key])?;
+        conn.execute("DELETE FROM fix_runs WHERE finding = ?1", [key])?;
+        deleted += conn.execute("DELETE FROM findings WHERE key = ?1", [key])?;
+    }
+    shared
+        .forgotten
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(gone);
     // A run a kept occurrence happened in, or that a pinned finding's "what changed" compares
     // against, is kept, and so is its record (below).
     deleted += conn.execute(
@@ -1988,22 +2105,7 @@ fn prune(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<()> {
          AND hash NOT IN (SELECT env_hash FROM runs WHERE env_hash IS NOT NULL)",
         [old],
     )?;
-    // 2. Pinned evidence over its cap: the largest finding's middle first.
-    deleted += trim_pinned(conn, fixed)?;
-    // 3. The oldest unpinned rows until the pages in use are under the cap.
-    deleted += trim_to_cap(conn, fixed)?;
-    if deleted > 0 {
-        // The pragma frees one page per step: it runs to its end.
-        let mut vacuum = conn.prepare("PRAGMA incremental_vacuum")?;
-        let mut freeing = vacuum.query([])?;
-        while freeing.next()?.is_some() {}
-        drop(freeing);
-        drop(vacuum);
-        let _: Option<i64> = conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
-            .optional()?;
-    }
-    Ok(())
+    Ok(deleted)
 }
 
 fn trim_pinned(conn: &Connection, fixed: i64) -> rusqlite::Result<usize> {
@@ -2082,28 +2184,35 @@ fn trim_to_cap(conn: &Connection, fixed: i64) -> rusqlite::Result<usize> {
         // tenth more; the loop measures again.
         let average = (used / rows).max(1);
         let n = ((used - cap) / average + 1) * 11 / 10 + 16;
-        let cutoff: Option<i64> = conn
-            .query_row(
-                &format!(
-                    "SELECT at FROM (SELECT at FROM errors UNION ALL SELECT at FROM events \
-                     UNION ALL SELECT at FROM occurrences WHERE finding NOT IN ({})) \
-                     ORDER BY at LIMIT 1 OFFSET ?2",
-                    pinned(1)
-                ),
-                params![fixed, n - 1],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let cutoff = cutoff.unwrap_or(i64::MAX);
-        let mut gone = conn.execute("DELETE FROM errors WHERE at <= ?1", [cutoff])?;
-        gone += conn.execute("DELETE FROM events WHERE at <= ?1", [cutoff])?;
-        gone += conn.execute(
-            &format!(
-                "DELETE FROM occurrences WHERE at <= ?1 AND finding NOT IN ({})",
-                pinned(2)
-            ),
-            params![cutoff, fixed],
-        )?;
+        // A row is as new as the newest row its table held when it was written, so the rows go in
+        // the order they were written, across the tables too: from each, those up to an id.
+        let upto: Vec<(i64, i64)> = conn
+            .prepare(&format!(
+                "WITH rows AS (SELECT 0 AS t, id, at FROM errors \
+                     UNION ALL SELECT 1, id, at FROM events \
+                     UNION ALL SELECT 2, id, at FROM occurrences WHERE finding NOT IN ({})), \
+                 aged AS (SELECT t, id, \
+                     MAX(at) OVER (PARTITION BY t ORDER BY id) AS newest FROM rows) \
+                 SELECT t, MAX(id) FROM (SELECT t, id FROM aged ORDER BY newest, id LIMIT ?2) \
+                 GROUP BY t",
+                pinned(1)
+            ))?
+            .query_map(params![fixed, n], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut gone = 0;
+        for (table, id) in upto {
+            gone += match table {
+                0 => conn.execute("DELETE FROM errors WHERE id <= ?1", [id])?,
+                1 => conn.execute("DELETE FROM events WHERE id <= ?1", [id])?,
+                _ => conn.execute(
+                    &format!(
+                        "DELETE FROM occurrences WHERE id <= ?1 AND finding NOT IN ({})",
+                        pinned(2)
+                    ),
+                    params![id, fixed],
+                )?,
+            };
+        }
         if gone == 0 {
             // Only pinned rows are left.
             return Ok(deleted);
@@ -2168,6 +2277,7 @@ mod tests {
             failed_writes: AtomicU64::new(0),
             unavailable: Mutex::new(Unavailable::default()),
             scrub: Mutex::new(None),
+            forgotten: Mutex::new(Vec::new()),
         });
         let (tx, _rx) = mpsc::channel();
         let sink = StoreSink {

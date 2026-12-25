@@ -10,11 +10,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lil_core::diagnostics::store::{
-    EnvRecordRow, ErrorRow, EventRow, FindingRow, MAX_QUEUED_EVENTS, OccurrenceRow, PINNED_CAP,
-    PRUNE_EVERY, Row, RunRow, STORE_CAP, TABLES, USER_VERSION, migration_copy, ms,
+    EnvRecordRow, ErrorRow, EventRow, FindingRow, FixRunRow, KeyRow, MAX_QUEUED_EVENTS,
+    OccurrenceRow, PINNED_CAP, PRUNE_EVERY, Row, RunRow, STORE_CAP, TABLES, USER_VERSION,
+    migration_copy, ms,
 };
 use lil_core::diagnostics::{
-    Component, DIAGNOSTICS_TOPIC, Detail, Diagnostics, DiagnosticsSources, Place, STORE_FILE, Store,
+    Component, DIAGNOSTICS_TOPIC, Detail, Diagnostics, DiagnosticsSources, Place, STORE_FILE,
+    State, Store,
 };
 use lil_core::events::EventBus;
 use lil_platform::{Clock, SystemClock};
@@ -99,6 +101,7 @@ fn finding(key: &str, state: &str, verified_fixed_at_ms: Option<i64>) -> Row {
         claim: None,
         came_back_after: None,
         ops: None,
+        dismissed_at_ms: None,
     })
 }
 
@@ -405,19 +408,23 @@ fn prunes_every_hour_by_the_clock() {
     let clock = FakeClock::new();
     let store = Store::open(&store_path(&env), clock.clone());
     let path = store_path(&env);
-    // Written after the start's prune: an error 91 days old.
+    // Written after the start's prune: an error 91 days old, and one of two days ago, so the
+    // store has kept rows under this clock for a day.
     let now = ms(clock.utc_now());
-    store.write(vec![error(now - 91 * DAY_MS, "old".into())]);
+    store.write(vec![
+        error(now - 91 * DAY_MS, "old".into()),
+        error(now - 2 * DAY_MS, "young".into()),
+    ]);
     store.flush();
-    assert_eq!(query(&path, "SELECT COUNT(*) FROM errors"), 1);
+    assert_eq!(query(&path, "SELECT COUNT(*) FROM errors"), 2);
     // Not yet an hour: no prune.
     clock.advance(PRUNE_EVERY - Duration::from_secs(1));
     store.flush();
-    assert_eq!(query(&path, "SELECT COUNT(*) FROM errors"), 1);
+    assert_eq!(query(&path, "SELECT COUNT(*) FROM errors"), 2);
     // The hour is up: the next time the writer wakes, it prunes before it answers.
     clock.advance(Duration::from_secs(1));
     store.flush();
-    assert_eq!(query(&path, "SELECT COUNT(*) FROM errors"), 0);
+    assert_eq!(query(&path, "SELECT COUNT(*) FROM errors"), 1);
 }
 
 #[test] // spec: QA-105
@@ -1110,6 +1117,7 @@ fn a_clock_far_ahead_costs_no_history() {
     let ahead = 100 * 24 * 3600;
     clock.shift_utc(ahead);
     clock.advance(PRUNE_EVERY);
+    store.flush();
     store.write(vec![error(ms(clock.utc_now()), "ahead".into())]);
     store.flush();
     assert_eq!(query(&path, "SELECT COUNT(*) FROM errors"), 4);
@@ -1148,5 +1156,126 @@ fn rows_written_under_a_clock_far_behind_go_in_their_turn() {
             "SELECT COUNT(*) FROM errors WHERE message = 'behind'"
         ),
         5
+    );
+}
+
+/// "Its rows age out with the rest": a closed finding goes, with its keys and fix runs, once its
+/// close and its last occurrence are both over 90 days old, from a running core's memory too.
+/// Its old id is then no finding, and the same problem met again is a new one.
+#[test] // spec: QA-105
+fn a_closed_finding_ages_out_with_its_keys_and_fix_runs() {
+    let env = TestEnv::new();
+    let path = store_path(&env);
+    let clock = FakeClock::new();
+    let d = diagnostics(&env, &clock);
+    let code = &lil_protocol::codes::STORE_IO;
+    let days = |n: u64| Duration::from_secs(n * 24 * 3600);
+    let place = |name: &str| Place::new(Component::File, name);
+    let id = |name: &str| lil_core::diagnostics::finding_id(code.code, &place(name));
+    let key = |name: &str| lil_core::diagnostics::finding_key(code.code, &place(name));
+    for name in ["gone.txt", "late.txt", "open.txt"] {
+        d.report(code, place(name), "it failed", Value::Null);
+        d.store().write(vec![
+            Row::FixRun(FixRunRow {
+                id: format!("fr_{name}"),
+                finding: key(name),
+                fix: "run_check_again".into(),
+                at_ms: ms(clock.utc_now()),
+                result: "done".into(),
+                undo: None,
+            }),
+            Row::Key(KeyRow {
+                finding: key(name),
+                op_key: "k".into(),
+                last_at_ms: ms(clock.utc_now()),
+                runs: None,
+            }),
+        ]);
+    }
+    d.dismiss(&id("gone.txt")).unwrap();
+    // Closed much later than it last happened.
+    clock.advance(days(80));
+    d.dismiss(&id("late.txt")).unwrap();
+    d.record_error("store.io", None, "a sign of life", ms(clock.utc_now()));
+    // Committed before the clock moves on: the next prune finds it there.
+    d.store().flush();
+    clock.advance(days(11));
+    d.store().flush();
+
+    assert!(d.finding(&id("gone.txt")).is_none());
+    assert!(d.finding(&id("late.txt")).is_some(), "closed 11 days ago");
+    assert!(d.finding(&id("open.txt")).is_some());
+    for table in ["findings", "finding_keys", "fix_runs"] {
+        assert_eq!(
+            query(&path, &format!("SELECT COUNT(*) FROM {table}")),
+            2,
+            "{table}"
+        );
+    }
+    assert!(d.dismiss(&id("gone.txt")).is_err(), "no such finding");
+
+    d.report(code, place("gone.txt"), "it failed again", Value::Null);
+    let again = d.finding(&id("gone.txt")).unwrap();
+    assert_eq!(again.finding.state, State::New);
+    assert_eq!(again.finding.occurrences, 1);
+    assert!(again.fix_runs.is_empty(), "{again:?}");
+}
+
+/// A finding that last happened long ago stays in the list for as long as its evidence stays
+/// after it is fixed.
+#[test] // spec: QA-105, QA-114
+fn a_finding_fixed_long_after_it_last_happened_is_still_listed() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let d = diagnostics(&env, &clock);
+    let code = &lil_protocol::codes::CAP_ALERT;
+    let sink = d.clone();
+    d.report(
+        code,
+        Place::new(Component::Cap, "monthly"),
+        "over",
+        Value::Null,
+    );
+    clock.advance(Duration::from_secs(95 * 24 * 3600));
+    lil_core::events::Reporter::pass(
+        &*sink,
+        code,
+        Component::Cap,
+        "monthly",
+        lil_core::events::Op::of("caps.check"),
+    );
+    let states = || -> Vec<State> {
+        let listed = d.findings(None, None).findings;
+        listed.iter().map(|f| f.state).collect()
+    };
+    assert_eq!(states(), [State::VerifiedFixed]);
+    clock.advance(Duration::from_secs(15 * 24 * 3600));
+    assert!(states().is_empty());
+}
+
+/// An occurrence under a clock that stood ahead doesn't hold its finding's last time there.
+#[test] // spec: QA-113
+fn a_findings_last_time_follows_a_clock_set_right() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let d = diagnostics(&env, &clock);
+    let report = || {
+        d.report(
+            &lil_protocol::codes::STORE_IO,
+            Place::new(Component::File, "a.txt"),
+            "it failed",
+            Value::Null,
+        );
+    };
+    clock.shift_utc(100 * 24 * 3600);
+    report();
+    clock.shift_utc(-100 * 24 * 3600);
+    clock.advance(Duration::from_secs(1));
+    report();
+    let listed = d.findings(None, None).findings;
+    assert_eq!(
+        listed[0].last_at,
+        lil_schema::time::rfc3339(ms(clock.utc_now()) / 1000).replace('Z', ".000Z"),
+        "{listed:?}"
     );
 }

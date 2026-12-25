@@ -586,11 +586,13 @@ impl Diagnostics {
         // report change the finding in between so that this one opens a row after all, it is
         // done under the lock instead.
         let named = findings::named(data);
-        let opens = lock(&self.findings).opens_row(code.code, place, now, &named);
+        let opens = self
+            .kept_findings()
+            .opens_row(code.code, place, now, &named);
         let kept = opens.then(|| self.kept(message, data, span.clone(), env_record.clone(), run));
         let limited = data.get("limited").and_then(Value::as_u64).unwrap_or(0);
         let unrecorded = env_record.is_none();
-        let mut findings = lock(&self.findings);
+        let mut findings = self.kept_findings();
         let mut fx = Effects::default();
         findings.occur(
             code.code,
@@ -666,11 +668,23 @@ impl Diagnostics {
         self.toasts.queue(fx.toasts);
     }
 
+    /// The findings, without the closed ones the store's pruning removed since
+    /// ([`Store::take_forgotten`]), whose fix runs went with them.
+    fn kept_findings(&self) -> MutexGuard<'_, Findings> {
+        let mut findings = lock(&self.findings);
+        let gone = self.store.take_forgotten();
+        if !gone.is_empty() {
+            findings.forget(&gone);
+            self.fixes.forget(&gone);
+        }
+        findings
+    }
+
     /// Runs `change` on the findings after the snoozes whose time has come end, and applies
     /// what it did.
     fn change<T>(&self, change: impl FnOnce(&mut Findings, i64, &mut Effects) -> T) -> T {
         let now_ms = store::ms(self.clock.utc_now());
-        let mut findings = lock(&self.findings);
+        let mut findings = self.kept_findings();
         let mut fx = Effects::default();
         findings.wake(now_ms, &mut fx);
         let out = change(&mut findings, now_ms, &mut fx);
@@ -730,7 +744,7 @@ impl Diagnostics {
 
     /// `diagnostics.dismiss`: `dismissed`.
     pub fn dismiss(&self, id: &str) -> Result<Vec<Finding>, Refused> {
-        self.change(|f, _, fx| f.dismiss(id, fx))
+        self.change(|f, now_ms, fx| f.dismiss(id, now_ms, fx))
     }
 
     /// The apps that said hello, by app, with their `build_id`.
