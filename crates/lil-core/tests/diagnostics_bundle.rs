@@ -308,6 +308,69 @@ async fn an_incidents_log_lines_outlast_the_day_files() {
     assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
 }
 
+/// QA-105, QA-120: a day already kept for one finding gets the lines of another that comes back
+/// while the day's log is still there. One that comes back later says its lines are gone, though
+/// the day is kept for the others and an app that is seldom used still has its own log of it.
+#[tokio::test] // spec: QA-105, QA-120
+async fn a_kept_day_gets_the_lines_of_a_finding_that_comes_back() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, events) = diagnostics_on(&env.env, &clock);
+    let ctx = common::ctx(&env, CallerKind::Cli, &events);
+    let report = |subject: &str| {
+        let place = Place::new(Component::Engine, subject);
+        d.report(&codes::COMFYUI_UNREACHABLE, place, "it failed", Value::Null);
+        d.store().flush();
+    };
+    let id = |subject: &str| {
+        let place = Place::new(Component::Engine, subject);
+        finding_id(codes::COMFYUI_UNREACHABLE.code, &place)
+    };
+    // One at 08:00, one at 10:00 and one at 12:00; only the first stays open.
+    for subject in ["stays", "back", "late"] {
+        report(subject);
+        clock.advance(Duration::from_secs(2 * 3600));
+    }
+    d.dismiss(&id("back")).unwrap();
+    d.dismiss(&id("late")).unwrap();
+    d.store().flush();
+    let day = "2027-01-15";
+    let log = |process: &str, day: &str| env.env.logs_dir().join(format!("{process}.{day}.log"));
+    let lines = [("08", "stays"), ("10", "back"), ("12", "late")]
+        .map(|(hour, name)| log_line(day, &format!("{hour}:05:00"), &format!("in-{name}")));
+    write_file(&log("lil-core", day), lines.concat().as_bytes());
+    write_file(&log("lil-image", day), b"");
+    for n in 16..=22 {
+        write_file(&log("lil-core", &format!("2027-01-{n}")), b"");
+    }
+    clock.advance(Duration::from_secs(2 * 24 * 3600));
+    d.keep_incident_logs();
+    report("back");
+    d.keep_incident_logs();
+    #[allow(clippy::disallowed_methods)]
+    std::fs::remove_file(log("lil-core", day)).unwrap();
+    report("late");
+    d.keep_incident_logs();
+
+    for (subject, there) in [("stays", true), ("back", true), ("late", false)] {
+        let made = d.bundle(&ctx, None, Some(&id(subject))).await.unwrap();
+        let found = by_name(Path::new(&made.path));
+        let text = &found[&format!("logs/lil-core.{day}.log")];
+        assert_eq!(
+            text.contains(&format!("in-{subject}")),
+            there,
+            "{subject}: {text}"
+        );
+        let entry: Value = serde_json::from_str(&found["finding.json"]).unwrap();
+        let gone = entry["logs_not_kept"].as_array().cloned();
+        let first_gone = gone.unwrap_or_default().iter().any(|at| {
+            let at = at.as_str().unwrap_or_default();
+            at.starts_with(day)
+        });
+        assert_eq!(first_gone, !there, "{subject}: {entry}");
+    }
+}
+
 /// QA-120 "The incident's time": a bundle made from a finding holds every process's log lines
 /// within 10 minutes of one of its occurrences, from every day file that time covers (here
 /// two, across midnight), and no other line or file: not the day before, not the newest file

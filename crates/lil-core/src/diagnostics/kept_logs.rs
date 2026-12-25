@@ -7,8 +7,11 @@
 //!
 //! - It runs with the watch ([`super::watch_by_itself`]), at start and every [`PRUNE_EVERY`],
 //!   but not while the clock may be wrong ([`super::store`]).
-//! - A kept file goes once no pinned finding has an occurrence near its day. An empty one says
-//!   the day's log had no line of the incident.
+//! - A kept file's first line names the times it covers (`{"kept": [[from, to], …]}`, Unix ms;
+//!   no log line). While the day's log is there, a day already kept is copied again when a
+//!   finding, another or one that came back, needs a time it doesn't cover ([`covers`]).
+//! - A kept file goes once no pinned finding has an occurrence near its day. One with no line but
+//!   the first says the day's log had none of the incident.
 //! - What is kept counts toward [`super::store::PINNED_CAP`], after the occurrences and the
 //!   incidents' events: the newest days first, and a day that doesn't fit goes whole.
 //! - The lines are as private as the logs, which are written unredacted: they leave the PC only
@@ -16,12 +19,14 @@
 //!   itself is gone ([`incident_files`]).
 
 use std::collections::{BTreeMap, HashSet};
+use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 
 use lil_platform::Env;
+use serde_json::{Value, json};
 
 use super::bundle::{incident_logs, log_files, read_near};
-use super::store::PRUNE_EVERY;
+use super::store::{PRUNE_EVERY, windows};
 use super::{Diagnostics, lock};
 use crate::store::{FailPoints, fsops};
 
@@ -62,12 +67,48 @@ fn ageing(dir: &Path) -> HashSet<PathBuf> {
     old
 }
 
-/// Writes `lines` as the new file `path`.
+/// Writes `lines` as the file `path`, in place of the one kept before.
 fn keep(path: &Path, lines: &[u8]) -> std::io::Result<()> {
     let temp = "keeping.tmp";
-    // An interrupted run's.
+    // An interrupted run's, and the kept file: until this is written, the day's log is there.
     let _ = fsops::remove_file(&path.with_file_name(temp));
+    let _ = fsops::remove_file(path);
     fsops::write_new_file(path, temp, lines, &FailPoints::none())
+}
+
+/// Whether the kept file at `path` covers the time around each of `times` that touches its day
+/// `date` (module docs).
+fn covers(path: &Path, times: &[i64], date: &str) -> bool {
+    let mut first = String::new();
+    let _ = std::fs::File::open(path).and_then(|f| BufReader::new(f).read_line(&mut first));
+    let kept: Vec<(i64, i64)> = serde_json::from_str::<Value>(&first)
+        .ok()
+        .and_then(|head| serde_json::from_value(head["kept"].clone()).ok())
+        .unwrap_or_default();
+    of_day(times, date)
+        .iter()
+        .all(|(from, to)| kept.iter().any(|k| k.0 <= *from && *to <= k.1))
+}
+
+/// The windows around `times` that touch the day `date`.
+fn of_day(times: &[i64], date: &str) -> Vec<(i64, i64)> {
+    let day = |ms: i64| lil_schema::time::date(ms.div_euclid(1000));
+    let mut windows = windows(times);
+    windows.retain(|(from, to)| *day(*from) <= *date && *date <= *day(*to));
+    windows
+}
+
+/// Whether the core's log lines around `at` (Unix ms) are there: its log of that day, or a kept
+/// one that covers it.
+pub(super) fn lines_kept(env: &Env, at: i64) -> bool {
+    let date = lil_schema::time::date(at.div_euclid(1000));
+    let name = format!("lil-core.{date}.log");
+    env.logs_dir().join(&name).exists()
+        || covers(
+            &env.local_dir().join(KEPT_LOGS_DIR).join(name),
+            &[at],
+            &date,
+        )
 }
 
 impl Diagnostics {
@@ -102,7 +143,9 @@ impl Diagnostics {
             }
         }
         for kept in incident_logs(&folder, &times) {
-            wanted.extend(day_of(&kept).map(|day| (day, None)));
+            if let Some(day) = day_of(&kept) {
+                wanted.entry(day).or_default();
+            }
         }
         for (process, date) in log_files(&folder) {
             let path = folder.join(format!("{process}.{date}.log"));
@@ -113,11 +156,16 @@ impl Diagnostics {
         let mut bytes = 0;
         for ((date, process), source) in wanted.into_iter().rev() {
             let path = folder.join(format!("{process}.{date}.log"));
-            let size = match (std::fs::metadata(&path), source) {
-                (Ok(meta), _) => meta.len(),
-                (Err(_), None) => continue,
-                (Err(_), Some(source)) => {
-                    let kept = read_near(&source, &times, u64::MAX).and_then(|lines| {
+            let kept = std::fs::metadata(&path).map(|meta| meta.len()).ok();
+            let source = source.filter(|_| kept.is_none() || !covers(&path, &times, &date));
+            let size = match (kept, source) {
+                (Some(size), None) => size,
+                (None, None) => continue,
+                (_, Some(source)) => {
+                    let kept = read_near(&source, &times, u64::MAX).and_then(|near| {
+                        let mut lines =
+                            format!("{}\n", json!({"kept": of_day(&times, &date)})).into_bytes();
+                        lines.extend(near);
                         let size = lines.len() as u64;
                         if size <= left {
                             keep(&path, &lines)?;

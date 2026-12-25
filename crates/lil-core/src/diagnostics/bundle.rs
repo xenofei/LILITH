@@ -18,7 +18,8 @@
 //!   `what_changed` compares against) and the known issue its record matches. Each "what
 //!   changed" names its run as `against: {kind, run, ended}`, `run` being the first 12 hex
 //!   digits of the SHA-256 of the run's key (a job's id, a core start's span id), never the key.
-//!   `logs_not_kept` lists the times of the occurrences whose day has no log left;
+//!   `logs_not_kept` lists the times of the occurrences whose own time's lines of the core's log
+//!   are gone (its day file, and any kept one that covers it);
 //! - with a job, `job.json`: `{job: {kind, status, code, created, updated, started?,
 //!   finished?}}`, never its arguments, and, in the full form only, `job_full.json`:
 //!   `{job, tool, arguments, untrusted: true}` (the `JobSummary` and the tool call's arguments);
@@ -109,7 +110,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::envrecord::{EnvRecord, NoComparison, WhatChanged, diff};
-use super::kept_logs::incident_files;
+use super::kept_logs::{incident_files, lines_kept};
 use super::place::{MAX_EXTENSION_CHARS, MAX_SUBJECT_CHARS};
 use super::{
     Component, Diagnostics, MAX_MESSAGE_CHARS, MAX_RECENT, Place, STORE_PROCESS, cut_message,
@@ -879,17 +880,12 @@ impl Diagnostics {
         if detail.left_out > 0 {
             entry["left_out"] = json!(detail.left_out);
         }
-        // The occurrences of a day no process's log is left of.
-        let logs = incident_files(&self.env, &times);
-        let days: HashSet<&str> = logs
-            .iter()
-            .filter_map(|f| Some(log_name(f.file_name()?.to_str()?)?.1))
-            .collect();
+        // The occurrences whose own time the core's log lines are gone of.
         let gone: Vec<&str> = detail
             .occurrences
             .iter()
             .map(|o| o.at.as_str())
-            .filter(|at| at.get(..10).is_some_and(|day| !days.contains(day)))
+            .filter(|at| parse_ts(at).is_some_and(|at| !lines_kept(&self.env, at)))
             .collect();
         if !gone.is_empty() {
             entry["logs_not_kept"] = json!(gone);
