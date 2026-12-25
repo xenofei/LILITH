@@ -8,7 +8,7 @@ LILITH (Latent Image & Likeness Instrumentality Toolchain Hub) is a desktop crea
 
 ## Status
 
-Early. The M0 spikes are done, and plans 1 to 4c of the [roadmap](docs/superpowers/plans/2026-10-12-roadmap.md) have built the core, the `lil` command line, the MCP server and the Image app's shell with its shared panels. The canvas and generation come in plans 5 and 6; the first usable build is after plan 6.
+Early. The M0 spikes are done, and plans 1 to 4c of the [roadmap](docs/superpowers/plans/2026-10-12-roadmap.md) have built the core, the `lil` command line, the MCP server and the Image app's shell with its shared panels. The first pictures come next, before the canvas; the roadmap's "Order of work" says what the first usable build waits for.
 
 The shell's panels:
 
