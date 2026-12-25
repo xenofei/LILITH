@@ -48,7 +48,9 @@
 //! - **A part that doesn't answer** is null: the engine's part, Git's versions and telemetry's
 //!   first sample (the driver) are waited for together, at most [`PART_LIMIT`]. Git's versions
 //!   are read once per core run, in a task of their own that no record's limit ends: those that
-//!   come late are in the next record.
+//!   come late are in the next record. A read that failed is tried again at a later record
+//!   ([`GIT_READ_AGAIN`]), which doesn't wait for it. A Git or Git LFS that isn't installed is
+//!   [`NOT_INSTALLED`]; a null one isn't known, which [`diff`] never tells as a change.
 //! - **The newest record** is the last one taken, without the model files of the job it was
 //!   taken for ([`Diagnostics::run_recorded`]): a core start, a job's run, or the end of an
 //!   inventory, which read ComfyUI's version and nodes again.
@@ -68,6 +70,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 use super::checks::GitVersions;
 use super::store::{EnvFillRow, EnvRecordRow, Row, RunRow, ms};
@@ -81,6 +84,11 @@ use crate::telemetry::format_ts;
 pub const CORE_START: &str = "core_start";
 /// How long a record waits for one of its parts (module docs).
 const PART_LIMIT: Duration = Duration::from_secs(5);
+/// How long after a failed read of Git's versions a record may start another (Appendix M
+/// "Values").
+pub const GIT_READ_AGAIN: Duration = Duration::from_secs(5 * 60);
+/// `git` or `git_lfs` in a record when it isn't installed; one that isn't known is null.
+pub const NOT_INSTALLED: &str = "not installed";
 /// This build's commit, as `build.rs` read HEAD (empty with no git).
 pub const SUITE_COMMIT: &str = env!("LIL_SUITE_COMMIT");
 /// This build's commit time in Unix seconds, as `build.rs` read HEAD (empty with no git).
@@ -432,8 +440,9 @@ impl EnvRecord {
         }
         put("torch.version".into(), self.torch.version.as_deref());
         put("torch.cuda".into(), self.torch.cuda.as_deref());
-        put("git".into(), self.git.as_deref());
-        put("git_lfs".into(), self.git_lfs.as_deref());
+        let installed = |v: &&str| *v != NOT_INSTALLED;
+        put("git".into(), self.git.as_deref().filter(installed));
+        put("git_lfs".into(), self.git_lfs.as_deref().filter(installed));
         let mut models: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for m in &self.models {
             models.entry(&m.id).or_default().push(&m.sha256);
@@ -446,6 +455,11 @@ impl EnvRecord {
         }
         out
     }
+}
+
+/// Whether nothing is left to read: Git's version and Git LFS's, or that there is no Git.
+fn all_known((git, lfs): &GitVersions) -> bool {
+    git.as_deref() == Some(NOT_INSTALLED) || (git.is_some() && lfs.is_some())
 }
 
 /// What `part` gives, or `None` when it takes longer than `limit`.
@@ -485,11 +499,18 @@ pub struct FieldChange {
 /// entries by their name: `comfyui.nodes.<name>`, `models.<id>`, `apps.<name>.version`); a
 /// setting by its key (`settings.<key>`) only, never its value or its hash. A field that is
 /// null (not known) counts as absent: from null to a value is `added`, the other way
-/// `removed`.
+/// `removed`. Git and Git LFS are the exception: one that isn't known on either side differs in
+/// nothing, and one that isn't installed is absent.
 pub fn diff(older: &EnvRecord, newer: &EnvRecord) -> Vec<FieldChange> {
     let (a, b) = (older.fields(), newer.fields());
     let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+    let not_read = |k: &str| match k {
+        "git" => older.git.is_none() || newer.git.is_none(),
+        "git_lfs" => older.git_lfs.is_none() || newer.git_lfs.is_none(),
+        _ => false,
+    };
     keys.into_iter()
+        .filter(|k| !not_read(k))
         .filter_map(|k| {
             let (was, now) = (
                 a.get(k).filter(|v| !v.is_empty()),
@@ -631,9 +652,11 @@ pub(super) struct EnvBook {
     /// job run for the rest of the session belong to it (module docs). Set under `open`'s
     /// lock, so an occurrence always finds the core start, open or ended.
     session: Mutex<Option<OpenRun>>,
-    /// Git's and Git LFS's versions, read once per core run (the `git_floor` check reads its
-    /// own each time it runs).
-    git: OnceLock<watch::Receiver<Option<GitVersions>>>,
+    /// Git's and Git LFS's versions as read so far, `None` until the first read has ended (the
+    /// `git_floor` check reads its own each time it runs).
+    git: watch::Sender<Option<GitVersions>>,
+    /// The newest read of them: when it began, by the monotonic clock, and its task.
+    git_read: Mutex<Option<(Duration, JoinHandle<()>)>>,
     /// This Windows' build, read once per core run.
     windows_build: OnceLock<Option<String>>,
 }
@@ -648,15 +671,31 @@ impl Diagnostics {
     }
 
     /// Git's and Git LFS's versions, `None` until they are read: a task reads them once per core
-    /// run, from the first call on, whoever waits for them.
-    fn read_git_once(&self) -> watch::Receiver<Option<GitVersions>> {
-        let read = || {
-            let (tx, rx) = watch::channel(None);
+    /// run, from the first call on, whoever waits for them. When it left one unknown, a call
+    /// [`GIT_READ_AGAIN`] after it began starts another; until that ends, the answer is what is
+    /// known so far, so nobody waits for it.
+    fn read_git(&self) -> watch::Receiver<Option<GitVersions>> {
+        let git = self.envs.git.subscribe();
+        let mut read = lock(&self.envs.git_read);
+        let now = self.clock.monotonic();
+        let due = read.as_ref().is_none_or(|(began, task)| {
+            task.is_finished()
+                && now.saturating_sub(*began) >= GIT_READ_AGAIN
+                && !git.borrow().as_ref().is_some_and(all_known)
+        });
+        if due {
             let versions = self.git_versions();
-            tokio::spawn(async move { tx.send(Some(versions.await)) });
-            rx
-        };
-        self.envs.git.get_or_init(read).clone()
+            let known = self.envs.git.clone();
+            let task = tokio::spawn(async move {
+                let (git, lfs) = versions.await;
+                known.send_modify(|known| {
+                    let (old_git, old_lfs) = known.take().unwrap_or_default();
+                    *known = Some((git.or(old_git), lfs.or(old_lfs)));
+                });
+            });
+            *read = Some((now, task));
+        }
+        git
     }
 
     /// [`Diagnostics::environment`], its parts waited for at most `limit`.
@@ -690,7 +729,7 @@ impl Diagnostics {
             let (whole, bare) = tokio::join!(part(graph), part(None));
             whole.or(bare)
         };
-        let mut git = self.read_git_once();
+        let mut git = self.read_git();
         let git = async { git.wait_for(Option::is_some).await.ok()?.clone() };
         let (driver, engine, git) = tokio::join!(driver, engine, within(limit, git));
         inputs.driver = driver;

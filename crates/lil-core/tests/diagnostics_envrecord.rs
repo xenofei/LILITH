@@ -4,12 +4,14 @@
 //! input of the path test holds a fixture profile path (`C:\Users\Fake`). Wall-clock durations
 //! are failure deadlines only (QA-031).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use lil_core::diagnostics::envrecord::{CORE_START, EnvInputs, EnvRecord, changed, diff};
+use lil_core::diagnostics::envrecord::{
+    CORE_START, EnvInputs, EnvRecord, GIT_READ_AGAIN, NOT_INSTALLED, changed, diff,
+};
 use lil_core::diagnostics::known::for_finding;
 use lil_core::diagnostics::store::ms;
 use lil_core::diagnostics::{
@@ -1212,31 +1214,24 @@ async fn pruning_keeps_the_run_an_open_findings_diff_needs() {
     );
 }
 
-/// Git's versions are read once per core run, however many records wait for them in vain: a
-/// `git lfs version` that hangs isn't started again, and what it says in the end is in the next
-/// record.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-110
-async fn a_git_that_hangs_is_started_once() {
-    let env = TestEnv::new();
-    let clock = FakeClock::new();
-    let d = diagnostics(&env, &clock);
-    // git's own programs folder holds one `git-lfs`, which waits for `go` (at most a minute).
+/// Diagnostics whose git finds the `git-lfs` that `script` is, which first counts its start; how
+/// often it was started is the second.
+fn with_git_lfs(
+    env: &TestEnv,
+    clock: &Arc<FakeClock>,
+    script: &str,
+) -> (Arc<Diagnostics>, impl Fn() -> usize + use<>) {
+    let d = diagnostics(env, clock);
+    // git's own programs folder holds nothing else.
     let dir = env.root().join("git-programs");
-    let (starts, go) = (dir.join("starts"), dir.join("go"));
-    let shown = |p: &PathBuf| p.to_string_lossy().replace('\\', "/");
+    let starts = dir.join("starts");
+    let shown = starts.to_string_lossy().replace('\\', "/");
     write_file(
         &dir.join("git-lfs"),
-        format!(
-            "#!/bin/sh\necho started >> '{}'\nn=0\n\
-             while [ ! -e '{}' ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done\n\
-             echo 'git-lfs/9.8.7 (GitHub; windows amd64; go 1.24.4)'\n",
-            shown(&starts),
-            shown(&go)
-        )
-        .as_bytes(),
+        format!("#!/bin/sh\necho started >> '{shown}'\n{script}").as_bytes(),
     );
     let mut git_env = env.git_env();
-    git_env.push(("GIT_EXEC_PATH".into(), dir.clone().into()));
+    git_env.push(("GIT_EXEC_PATH".into(), dir.into()));
     d.set_checks(
         Vec::new(),
         CheckSources {
@@ -1244,7 +1239,47 @@ async fn a_git_that_hangs_is_started_once() {
             ..CheckSources::default()
         },
     );
-    let started = || std::fs::read_to_string(&starts).map_or(0, |s| s.lines().count());
+    (d, move || {
+        std::fs::read_to_string(&starts).map_or(0, |s| s.lines().count())
+    })
+}
+
+/// A script's wait for the file `go`, at most a minute, then a `git-lfs` that answers.
+fn answers_after(go: &Path) -> String {
+    format!(
+        "n=0\n\
+         while [ ! -e '{}' ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done\n\
+         echo 'git-lfs/9.8.7 (GitHub; windows amd64; go 1.24.4)'\n",
+        go.to_string_lossy().replace('\\', "/")
+    )
+}
+
+/// The first record that `has` what git answered: a slow git's answer is in a later one.
+async fn record_with(d: &Diagnostics, has: impl Fn(&EnvRecord) -> bool) -> EnvRecord {
+    let until = Instant::now() + DEADLINE;
+    loop {
+        let record = d.environment(None).await;
+        if has(&record) {
+            return record;
+        }
+        assert!(Instant::now() < until, "no version came");
+    }
+}
+
+/// Git LFS's version in the first record that has one.
+async fn lfs_at_last(d: &Diagnostics) -> String {
+    let record = record_with(d, |r| r.git_lfs.is_some()).await;
+    record.git_lfs.unwrap()
+}
+
+/// Git's versions are read once per core run, however many records wait for them in vain: a
+/// `git lfs version` that hangs isn't started again, and what it says in the end is in the next
+/// record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-110
+async fn a_git_that_hangs_is_started_once() {
+    let env = TestEnv::new();
+    let go = env.root().join("go");
+    let (d, started) = with_git_lfs(&env, &FakeClock::new(), &answers_after(&go));
 
     let record = d.environment(None).await;
     assert_eq!((record.git, record.git_lfs), (None, None), "not in time");
@@ -1253,13 +1288,112 @@ async fn a_git_that_hangs_is_started_once() {
     assert_eq!(started(), 1, "it is still the first one's");
 
     write_file(&go, b"");
-    let until = Instant::now() + DEADLINE;
-    let lfs = loop {
-        if let Some(lfs) = d.environment(None).await.git_lfs {
-            break lfs;
-        }
-        assert!(Instant::now() < until, "no version came");
-    };
-    assert_eq!(lfs, "9.8.7");
+    assert_eq!(lfs_at_last(&d).await, "9.8.7");
     assert_eq!(started(), 1);
+}
+
+/// A read of git's versions that failed isn't kept for the core's life: a record taken
+/// `GIT_READ_AGAIN` later starts another, which no record waits for, and one that worked is the
+/// last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-110
+async fn a_failed_read_of_gits_versions_is_tried_again() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (works, go) = (env.root().join("works"), env.root().join("go"));
+    let script = format!(
+        "[ -e '{}' ] || exit 3\n{}",
+        works.to_string_lossy().replace('\\', "/"),
+        answers_after(&go)
+    );
+    let (d, started) = with_git_lfs(&env, &clock, &script);
+
+    // Git itself answers.
+    let first = record_with(&d, |r| r.git.is_some()).await;
+    assert_eq!((first.git_lfs, started()), (None, 1));
+    write_file(&works, b"");
+    let soon = d.environment(None).await;
+    assert_eq!((soon.git_lfs, started()), (None, 1), "too soon");
+
+    clock.advance(GIT_READ_AGAIN);
+    let asked = Instant::now();
+    let during = d.environment(None).await;
+    // A record waits 5 s for a part that doesn't answer.
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "it waited for git"
+    );
+    assert_eq!((&during.git, during.git_lfs), (&first.git, None));
+    write_file(&go, b"");
+    assert_eq!(lfs_at_last(&d).await, "9.8.7");
+    assert_eq!(started(), 2);
+
+    clock.advance(GIT_READ_AGAIN);
+    let after = d.environment(None).await;
+    assert_eq!(
+        (after.git, after.git_lfs),
+        (first.git, Some("9.8.7".into()))
+    );
+    assert_eq!(started(), 2, "both versions are known");
+}
+
+/// A Git LFS that isn't installed is known not to be, so it isn't read again; the same for a git
+/// that isn't.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-110, OPS-006
+async fn a_missing_git_lfs_is_not_an_unknown_one() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    // As git says it of a command it doesn't have.
+    let script = "echo \"git: 'lfs' is not a git command. See 'git --help'.\" >&2\nexit 1\n";
+    let (d, started) = with_git_lfs(&env, &clock, script);
+    for _ in 0..2 {
+        assert_eq!(lfs_at_last(&d).await, NOT_INSTALLED);
+        assert_eq!(started(), 1);
+        clock.advance(GIT_READ_AGAIN);
+    }
+
+    let d = diagnostics(&env, &clock);
+    let git_versions = Some("missing|missing".into());
+    d.set_checks(
+        Vec::new(),
+        CheckSources {
+            git_versions,
+            ..CheckSources::default()
+        },
+    );
+    let record = d.environment(None).await;
+    assert_eq!(record.git.as_deref(), Some(NOT_INSTALLED));
+}
+
+/// A version of git that isn't known is no change: only one that is known to be gone, or new, is.
+#[test] // spec: QA-110
+fn a_git_version_not_known_is_no_change() {
+    let with = |git: Option<&str>| {
+        let mut inputs = inputs(1, "2.11.0+cu130");
+        (inputs.git, inputs.git_lfs) = (git.map(str::to_string), git.map(str::to_string));
+        EnvRecord::of(&inputs)
+    };
+    let (known, unknown, gone) = (with(Some("3.6.1")), with(None), with(Some(NOT_INSTALLED)));
+    let shown = |older: &EnvRecord, newer: &EnvRecord| serde_json::to_value(diff(older, newer));
+    for (older, newer) in [
+        (&known, &unknown),
+        (&unknown, &known),
+        (&gone, &unknown),
+        (&unknown, &gone),
+    ] {
+        assert_eq!(shown(older, newer).unwrap(), json!([]));
+    }
+    assert_eq!(
+        shown(&known, &gone).unwrap(),
+        json!([
+            {"field": "git", "change": "removed", "was": "3.6.1"},
+            {"field": "git_lfs", "change": "removed", "was": "3.6.1"},
+        ])
+    );
+    assert_eq!(
+        shown(&gone, &known).unwrap(),
+        json!([
+            {"field": "git", "change": "added", "now": "3.6.1"},
+            {"field": "git_lfs", "change": "added", "now": "3.6.1"},
+        ])
+    );
 }
