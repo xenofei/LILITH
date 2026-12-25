@@ -318,4 +318,73 @@ TestCase {
         log.fetchOlder()
         compare(historyCalls(core)[3].args, {before: 801, limit: 200})
     }
+    // A full log, its oldest row the jobs' seq 101.
+    function fullLog(core) {
+        const log = createTemporaryObject(logComponent, tc, {core: core})
+        started(core)
+        const page = []
+        for (let i = 0; i < 1000; ++i)
+            page.push(row(1001 + i, "jobs", 101 + i, {kind: "job"}))
+        core.respond(historyCalls(core)[0].id, {status: "ok", structured: {events: page, seqs: {jobs: 1100}}})
+        compare(log.rowCount(), 1000)
+        return log
+    }
+
+    function seqsOf(log) {
+        const seqs = []
+        for (let i = 0; i < log.rowCount(); ++i)
+            seqs.push(log.get(i).seq)
+        return seqs
+    }
+
+    // Live rows that come while an older page is read push nothing out that the page then leaves
+    // a gap after; a page that fails leaves the newest rows only, still with no gap.
+    function test_live_rows_during_an_older_page_leave_no_gap() { // spec: APP-134, QA-106
+        const core = createTemporaryObject(fakeComponent, tc)
+        const log = fullLog(core)
+        const live = (from, n) => {
+            for (let i = 0; i < n; ++i)
+                core.coreEvent("jobs", "event", from + i, JSON.stringify({kind: "job"}))
+        }
+        const run = (from, to) => Array.from({length: to - from + 1}, (_, i) => from + i)
+        log.fetchOlder()
+        live(1101, 3)
+        core.respond(historyCalls(core)[1].id, {status: "error", error: {code: "state.unavailable", message: "Busy."}})
+        compare(seqsOf(log), run(104, 1103), "the page failed")
+        log.fetchOlder()
+        compare(historyCalls(core)[2].args, {before: 1004, limit: 200})
+        live(1104, 3)
+        const older = []
+        for (let i = 0; i < 200; ++i)
+            older.push(row(804 + i, "jobs", i - 96, {kind: "job"}))
+        core.respond(historyCalls(core)[2].id, {status: "ok", structured: {events: older}})
+        compare(seqsOf(log), run(-96, 1106), "the page is in")
+    }
+
+    // A core that didn't answer for a while and then does is the same connection: its events came
+    // or still come live, so the log keeps its rows, the older ones read back included, and reads
+    // nothing again. A repeat stays out.
+    function test_a_spell_of_not_answering_keeps_the_rows() { // spec: APP-134, APP-034
+        const core = createTemporaryObject(fakeComponent, tc)
+        const log = fullLog(core)
+        log.fetchOlder()
+        const older = []
+        for (let i = 0; i < 200; ++i)
+            older.push(row(801 + i, "jobs", i - 99, {kind: "job"}))
+        core.respond(historyCalls(core)[1].id, {status: "ok", structured: {events: older}})
+        compare(log.rowCount(), 1200)
+        core.connection = "not_answering"
+        core.connection = "ready"
+        wait(50)
+        verify(log.loaded)
+        compare(historyCalls(core).length, 2, "nothing is read again")
+        core.coreEvent("jobs", "event", 1100, JSON.stringify({kind: "job"}))
+        compare(log.rowCount(), 1200, "a repeat")
+        compare(log.get(0).seq, -99)
+        // It went away after all: the history is read again.
+        core.connection = "not_answering"
+        core.connection = "reconnecting"
+        core.connection = "ready"
+        tryVerify(() => historyCalls(core).length === 3, 5000, "it reads again")
+    }
 }
