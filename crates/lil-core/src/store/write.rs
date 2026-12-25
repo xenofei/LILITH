@@ -1217,7 +1217,7 @@ impl Store {
             diagnostics.report(
                 &codes::STORE_FILE_UNUSABLE,
                 Op::of("store.watch_git"),
-                &format!("{problem}; git is watched at .git instead"),
+                &format!("Git is watched at .git, not where the .git file points: {problem}"),
                 json!({"file": ".git"}),
             );
         } else {

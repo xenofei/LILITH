@@ -179,7 +179,7 @@ pub(super) async fn read_entry(
         diagnostics.report(
             &codes::STORE_FILE_UNUSABLE,
             Op::of("inbox.read_entry"),
-            &format!("The Inbox entry {rel} doesn't parse, so the Inbox leaves it out."),
+            &format!("An Inbox entry doesn't parse, so the Inbox leaves it out: {rel}"),
             json!({"path": rel.as_str()}),
         );
         return Ok(None);

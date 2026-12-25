@@ -591,7 +591,7 @@ fn open_file(
                     &codes::STORE_FILE_UNUSABLE,
                     PlaceComponent::File,
                     &name, Op::of("telemetry.open_db"),
-                    &format!("The database of hardware readings can't be used ({why}), so it is set aside beside a new one, and the Hardware panel's earlier readings are left out."),
+                    &format!("The database of hardware readings can't be used, so it is set aside beside a new one, and the Hardware panel's earlier readings are left out: {why}"),
                     json!({"file": "telemetry.db", "set_aside": moved.len()}),
                 );
             }

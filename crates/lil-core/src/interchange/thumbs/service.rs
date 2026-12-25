@@ -773,9 +773,9 @@ impl ThumbService {
                         &codes::THUMBS_FAILED,
                         job.make_op(),
                         &format!(
-                            "No preview of {} was made: reading it took longer than {} s.",
-                            job.path,
-                            self.deadline.as_secs()
+                            "No preview of a file was made, as reading it took longer than {} s: {}",
+                            self.deadline.as_secs(),
+                            job.path
                         ),
                         json!({"path": job.path}),
                     );
@@ -855,7 +855,7 @@ impl ThumbService {
                     CORE_PROCESS,
                     Op::of("thumbs.render"),
                     &format!(
-                        "A preview's thread stopped on a fault, so {} shows a placeholder: {e}",
+                        "A preview's thread stopped on a fault, so a file shows a placeholder ({e}): {}",
                         job.path
                     ),
                     json!({"thread": "thumbnail"}),
@@ -871,9 +871,9 @@ impl ThumbService {
                     &codes::THUMBS_FAILED,
                     job.make_op(),
                     &format!(
-                        "No preview of {} was made: drawing it took longer than {} s.",
-                        job.path,
-                        self.deadline.as_secs()
+                        "No preview of a file was made, as drawing it took longer than {} s: {}",
+                        self.deadline.as_secs(),
+                        job.path
                     ),
                     json!({"path": job.path}),
                 );
@@ -924,7 +924,7 @@ impl ThumbService {
                         diagnostics.report(
                             &codes::THUMBS_FAILED,
                             job.make_op(),
-                            &format!("The preview of {} could not be saved: {e}", job.path),
+                            &format!("A file's preview could not be saved ({e}): {}", job.path),
                             json!({"path": job.path}),
                         );
                         (sha, None, None)
