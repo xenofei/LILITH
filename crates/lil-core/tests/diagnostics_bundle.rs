@@ -2204,6 +2204,11 @@ async fn a_qml_places_file_is_numbered_unless_it_is_the_suites_own() {
         ("pages/Sample Diary.qml:3", "Sample Diary.qml", "3"),
         ("x.js:2", "x.js", "2"),
         ("Sample Name notes.txt:6", "Sample Name notes.txt", "6"),
+        (
+            "Sample Page (2).qml:7 (js)",
+            "Sample Page (2).qml",
+            "7 (js)",
+        ),
     ];
     for (subject, name, _) in user {
         d.report(
@@ -2244,7 +2249,11 @@ async fn a_qml_places_file_is_numbered_unless_it_is_the_suites_own() {
     }
 
     // The suite's own QML file, by its name and by its repo path, keeps its name.
-    for subject in ["Theme.qml:12", "apps/lil-ui-kit/qml/Theme.qml:12"] {
+    for subject in [
+        "Theme.qml:12",
+        "apps/lil-ui-kit/qml/Theme.qml:12",
+        "apps/lil-ui-kit/qml/Theme.qml:12 (default)",
+    ] {
         let place = Place::new(Component::Qml, subject);
         d.report(
             &codes::UI_QT_WARNING,

@@ -1021,7 +1021,7 @@ impl Findings {
         }
     }
 
-    /// Every finding at a file or QML place (`file:<name>`, `qml:<file>[:<line>]`): its id, its
+    /// Every finding at a file or QML place (`file:<name>`, `qml:<file>[:<line>][ (<category>)]`): its id, its
     /// place and whether operation `op` ever met it, in any episode.
     pub fn at_places(&self, op: &str) -> Vec<(String, String, bool)> {
         self.by_key

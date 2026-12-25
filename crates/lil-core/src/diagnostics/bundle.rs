@@ -1768,7 +1768,7 @@ const SUITE_QML_FILES: &str = include_str!("suite_qml.txt");
 ///   `file:file <n>`, the two counted apart from 1 in the order of the names, with its
 ///   extension when that is one of [`lil_platform::path_text::KEPT_EXTENSIONS`] or
 ///   [`MEDIA_EXTENSIONS`].
-/// - **A QML place** (`qml:<file>[:<line>]`) keeps its file when it is the suite's own: one
+/// - **A QML place** (`qml:<file>[:<line>][ (<category>)]`) keeps its file when it is the suite's own: one
 ///   of [`SUITE_QML_FILES`], the files of the QML modules the apps bundle, by its repo path or
 ///   its name alone, or `<path>`. Any other file, whatever its shape, is
 ///   numbered as a file place's name is, the same name one label; a relative path's name
@@ -1805,8 +1805,10 @@ struct Numbering {
     unknown: Mutex<BTreeMap<String, usize>>,
 }
 
-/// A QML place's file: `<file>` of `<file>:<line>`, or the whole subject with no line.
+/// A QML place's file: `<file>` of `<file>:<line>`, or the whole subject with no line, without
+/// the Qt category after it ([`crate::diagnostics::place::qml_category`]).
 fn qml_place_file(subject: &str) -> &str {
+    let (subject, _) = crate::diagnostics::place::qml_category(subject);
     match subject.rsplit_once(':') {
         Some((file, line)) if !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()) => file,
         _ => subject,

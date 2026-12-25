@@ -398,11 +398,12 @@ fn deny(app: &mut TestApp, confirmation: &Value) {
 const QT_WARNINGS: &str = include_str!("../../lil-protocol/tests/fixtures/qt_warnings.json");
 
 /// QA-118: an app's Qt and QML warnings are occurrences of findings grouped by their place,
-/// a QML warning's file and line (warnings on one line, at other columns and with other words,
-/// its context naming the file or only its text, are one finding) or a Qt message's category,
-/// and never their message's words.
+/// a QML warning's file and line with its category (warnings of one category on one line, at
+/// other columns and with other words, its context naming the file or only its text, are one
+/// finding; two categories there are two) or a Qt message's category, and never their message's
+/// words.
 #[test] // spec: QA-118, QA-113
-fn qml_warning_becomes_one_finding_per_file_and_line() {
+fn qml_warning_becomes_one_finding_per_category_file_and_line() {
     let env = TestEnv::new();
     let clock = FakeClock::new();
     let _core = core(&env, &clock);
@@ -422,11 +423,18 @@ fn qml_warning_becomes_one_finding_per_file_and_line() {
         assert_eq!(answer["result"], json!({"status": "ok"}), "{r}: {answer}");
     }
 
-    let line_40 = "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:40";
+    let line_40 = "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:40 (default)";
     let wanted = [
         (line_40, 3),
-        ("qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:41", 1),
-        ("qml:Main.qml:7", 1),
+        (
+            "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:40 (qt.qml.binding)",
+            1,
+        ),
+        (
+            "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:41 (default)",
+            1,
+        ),
+        ("qml:Main.qml:7 (js)", 1),
         ("qt:qt.qpa.fonts", 1),
         ("qt:default", 1),
     ];

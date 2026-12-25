@@ -4,9 +4,9 @@
 //!
 //! - **A report** is `app/diagnostics.report {code, place, op?, message, data}`: `code` one the
 //!   core lets an app report (`codes_meta`'s `app`), its place and operation an [`At`]
-//!   (`file:<file name>` for a file the app keeps, `qml:<file>:<line>` or `qt:<category>` for a
-//!   Qt message, else `process:<the app's process name>`), and a `message` that names no path:
-//!   [`enqueue`] leaves each path in it out, by the rule the core leaves them out of an
+//!   (`file:<file name>` for a file the app keeps, `qml:<file>:<line> (<category>)` or
+//!   `qt:<category>` for a Qt message, else `process:<the app's process name>`), and a
+//!   `message` that names no path: [`enqueue`] leaves each path in it out, by the rule the core leaves them out of an
 //!   engine's lines by ([`lil_platform::path_text::without_paths`]), so a Qt or QML warning's
 //!   text, which can name any path, keeps none. [`report`] returns at once from any thread: the
 //!   report joins the offline queue and the link's runtime sends it, in order, when it can.
@@ -92,7 +92,8 @@ impl At {
     }
 
     /// A Qt message's place (Appendix M "App reports", QA-118), with no operation:
-    /// `qml:<file>:<line>` when it names a file, else `qt:<category>` (`qt:default` for none).
+    /// `qml:<file>:<line> (<category>)` when it names a file, else `qt:<category>` (`default`
+    /// for no category), so that two categories at one line are two findings.
     /// The file and line are the message's context's (`file`, a QML warning's URL, and `line`);
     /// with no file there, those `message` starts with (`<url>:<line>[:<column>]: `, as the QML
     /// engine writes a warning, [`message_location`]). `<file>` is repo-relative as Appendix K's
@@ -116,8 +117,8 @@ impl At {
         };
         let place = match (file.trim(), line) {
             ("", _) => format!("qt:{category}"),
-            (file, line) if line > 0 => format!("qml:{file}:{line}"),
-            (file, _) => format!("qml:{file}"),
+            (file, line) if line > 0 => format!("qml:{file}:{line} ({category})"),
+            (file, _) => format!("qml:{file} ({category})"),
         };
         At { place, op: None }
     }
@@ -782,7 +783,8 @@ mod tests {
         );
     }
 
-    /// QA-118: a Qt message's place is `qml:<file>:<line>` when it names a file, repo-relative
+    /// QA-118: a Qt message's place is `qml:<file>:<line> (<category>)` when it names a file,
+    /// repo-relative
     /// as Appendix K's source paths make it (a `qrc:` URL of a suite module, or a file inside
     /// the checkout), else its file name alone; `qt:<category>` when it names none. Its report
     /// names no operation.
@@ -794,7 +796,7 @@ mod tests {
         let shell = "qrc:/qt/qml/Lilith/UiKit/qml/shell/ShellWindow.qml";
         assert_eq!(
             place("default", shell, 40),
-            "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:40"
+            "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:40 (default)"
         );
         assert_eq!(
             place(
@@ -802,7 +804,7 @@ mod tests {
                 "file:///C:/src/LILITH/apps/lil-ui-kit/qml/Theme.qml",
                 3
             ),
-            "qml:apps/lil-ui-kit/qml/Theme.qml:3"
+            "qml:apps/lil-ui-kit/qml/Theme.qml:3 (js)"
         );
         // A module of Qt's own, a local file outside the checkout: the file name alone.
         assert_eq!(
@@ -811,29 +813,34 @@ mod tests {
                 "qrc:/qt-project.org/imports/QtQuick/Controls/Button.qml",
                 12
             ),
-            "qml:Button.qml:12"
+            "qml:Button.qml:12 (default)"
         );
         assert_eq!(
             place("default", r"\\?\D:\Work\Client\x.qml", 5),
-            "qml:x.qml:5"
+            "qml:x.qml:5 (default)"
         );
         // An unmapped file keeps its name, so two files at one line are two
         // places; the shareable bundle numbers them.
         assert_eq!(
             place("default", r"D:\Clients\Sample\x.txt", 5),
-            "qml:x.txt:5"
+            "qml:x.txt:5 (default)"
         );
         assert_eq!(
             place("default", r"D:\Clients\Sample\y.cpp", 5),
-            "qml:y.cpp:5"
+            "qml:y.cpp:5 (default)"
         );
         // No line recorded; no file; no category.
         assert_eq!(
             place("default", shell, 0),
-            "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml"
+            "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml (default)"
         );
         assert_eq!(place("qt.qpa.fonts", "", 0), "qt:qt.qpa.fonts");
         assert_eq!(place(" ", "  ", 7), "qt:default");
+        // Two categories at one line are two places.
+        assert_ne!(
+            place("default", shell, 40),
+            place("qt.qml.binding", shell, 40)
+        );
         assert_eq!(At::qt_message("default", shell, 40, "").op(), None);
     }
 
@@ -851,7 +858,7 @@ mod tests {
         let warning = format!("{shell}:40:5: TypeError: Cannot read property 'width' of null");
         assert_eq!(
             at("", 0, &warning),
-            "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:40"
+            "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:40 (default)"
         );
         assert_eq!(
             at(
@@ -859,16 +866,16 @@ mod tests {
                 0,
                 &format!("{shell}:12: Unable to assign [undefined] to int")
             ),
-            "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:12"
+            "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:12 (default)"
         );
         assert_eq!(
             at("", 0, "file:///C:/Users/Fake User/Sketch/Main.qml:7"),
-            "qml:Main.qml:7"
+            "qml:Main.qml:7 (default)"
         );
         // The context's file and line, when there are any, over the text's.
         assert_eq!(
             at(shell, 41, &warning),
-            "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:41"
+            "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:41 (default)"
         );
         // Neither: the category.
         for text in [

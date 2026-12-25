@@ -3,7 +3,7 @@
     "line": {"t_ms": 1200.5, "event": "qt_msg", "type": "warning", "category": "default",
              "file": "qrc:/qt/qml/Lilith/UiKit/qml/shell/ShellWindow.qml", "line": 40,
              "msg": "qrc:/qt/qml/Lilith/UiKit/qml/shell/ShellWindow.qml:40:5: TypeError: Cannot read property 'width' of null"},
-    "report": {"code": "ui.qt_warning", "place": "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:40",
+    "report": {"code": "ui.qt_warning", "place": "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:40 (default)",
                "message": "qrc:/qt/qml/Lilith/UiKit/qml/shell/ShellWindow.qml:40:5: TypeError: Cannot read property 'width' of null",
                "data": {"category": "default"}}
   },
@@ -11,14 +11,14 @@
     "line": {"t_ms": 1201.0, "event": "qt_msg", "type": "warning", "category": "default",
              "file": "qrc:/qt/qml/Lilith/UiKit/qml/shell/ShellWindow.qml", "line": 40,
              "msg": "qrc:/qt/qml/Lilith/UiKit/qml/shell/ShellWindow.qml:40:19: TypeError: Cannot read property 'height' of null"},
-    "report": {"code": "ui.qt_warning", "place": "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:40",
+    "report": {"code": "ui.qt_warning", "place": "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:40 (default)",
                "message": "qrc:/qt/qml/Lilith/UiKit/qml/shell/ShellWindow.qml:40:19: TypeError: Cannot read property 'height' of null",
                "data": {"category": "default"}}
   },
   {
     "line": {"t_ms": 1201.2, "event": "qt_msg", "type": "warning", "category": "default",
              "msg": "qrc:/qt/qml/Lilith/UiKit/qml/shell/ShellWindow.qml:40:31: TypeError: Cannot read property 'x' of null"},
-    "report": {"code": "ui.qt_warning", "place": "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:40",
+    "report": {"code": "ui.qt_warning", "place": "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:40 (default)",
                "message": "qrc:/qt/qml/Lilith/UiKit/qml/shell/ShellWindow.qml:40:31: TypeError: Cannot read property 'x' of null",
                "data": {"category": "default"}}
   },
@@ -26,15 +26,23 @@
     "line": {"t_ms": 1201.5, "event": "qt_msg", "type": "warning", "category": "default",
              "file": "qrc:/qt/qml/Lilith/UiKit/qml/shell/ShellWindow.qml", "line": 41,
              "msg": "qrc:/qt/qml/Lilith/UiKit/qml/shell/ShellWindow.qml:41:5: TypeError: Cannot read property 'width' of null"},
-    "report": {"code": "ui.qt_warning", "place": "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:41",
+    "report": {"code": "ui.qt_warning", "place": "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:41 (default)",
                "message": "qrc:/qt/qml/Lilith/UiKit/qml/shell/ShellWindow.qml:41:5: TypeError: Cannot read property 'width' of null",
                "data": {"category": "default"}}
+  },
+  {
+    "line": {"t_ms": 1201.7, "event": "qt_msg", "type": "warning", "category": "qt.qml.binding",
+             "file": "qrc:/qt/qml/Lilith/UiKit/qml/shell/ShellWindow.qml", "line": 40,
+             "msg": "qrc:/qt/qml/Lilith/UiKit/qml/shell/ShellWindow.qml:40:5: QML Text: Binding loop detected for property \"width\""},
+    "report": {"code": "ui.qt_warning", "place": "qml:apps/lil-ui-kit/qml/shell/ShellWindow.qml:40 (qt.qml.binding)",
+               "message": "qrc:/qt/qml/Lilith/UiKit/qml/shell/ShellWindow.qml:40:5: QML Text: Binding loop detected for property \"width\"",
+               "data": {"category": "qt.qml.binding"}}
   },
   {
     "line": {"t_ms": 1300.0, "event": "qt_msg", "type": "warning", "category": "js",
              "file": "file:///C:/Users/Fake/Documents/Sketch/Main.qml", "line": 7,
              "msg": "file:///C:/Users/Fake/Documents/Sketch/Main.qml:7: ReferenceError: foo is not defined"},
-    "report": {"code": "ui.qt_warning", "place": "qml:Main.qml:7",
+    "report": {"code": "ui.qt_warning", "place": "qml:Main.qml:7 (js)",
                "message": "<path>:7: ReferenceError: foo is not defined",
                "data": {"category": "js"}}
   },
