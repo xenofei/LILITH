@@ -316,6 +316,8 @@ Rectangle {
             if (w && w.id && w.name)
                 names[w.id] = w.name
         }
+        // The status line stands on it: a read that failed is made again by itself.
+        retryWhenWindowEnds: true
         return names
     }
 
