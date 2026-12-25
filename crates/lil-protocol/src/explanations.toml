@@ -468,7 +468,7 @@ todo = "Wait; the suite tries again later. If it keeps happening, save a shareab
 ["store.file_unusable"]
 happened = "A file the suite reads on its own is missing, can't be read, doesn't parse or doesn't match its record, so it was passed over."
 matters = "What that file says is left out until it is mended, for example a trash entry that isn't listed or a setting that isn't applied."
-todo = "Open the file this finding names, in the project or asset its occurrences name if they name one, and correct it, or remove it if it isn't needed."
+todo = "Open the file this finding names and correct it, or remove it if it isn't needed. If its occurrences name a project or an asset, the file is there."
 
 ["store.seal_failed"]
 happened = "A file put back from the trash into a sealed version folder couldn't be made read-only again, or doesn't match the hash its manifest records."
@@ -486,7 +486,7 @@ matters = "The PC may sleep in the middle of a long job, and the job fails or wa
 todo = "Keep the PC awake yourself during long jobs, for example in its power settings, and restart the PC if this keeps happening."
 
 ["core.record_failed"]
-happened = "The suite couldn't write down something it keeps track of, such as a job's state, a paid call's usage, hardware readings, spending set aside or an edit you made outside it."
+happened = "The suite couldn't write down something it keeps track of. That can be a job's state, a paid call's usage, hardware readings, spending set aside or an edit you made outside it."
 matters = "Jobs, Usage, the Hardware panel, your spending caps or an asset's list of edits may show an old or incomplete state. Usage and spending set aside are settled the next time the core starts, and an outside edit is written at a later scan. A record that was lost, such as a job's log line or a hardware reading, isn't written later."
 todo = "Wait; the next start settles what it can. If it keeps happening, save a shareable bundle from the Diagnostics panel so the cause can be looked at."
 
