@@ -285,8 +285,9 @@ fn only_old_leftovers_without_a_live_owner_are_swept() {
     assert!(swept.failed.is_empty(), "{swept:?}");
 }
 
-/// A sweep looks up at most its limit of ids and removes at most as many folders, and the next
-/// one goes on where it ended: leftovers that have to stay never take the others' turn.
+/// A sweep looks up at most its limit of ids and begins no other id once it removed as many
+/// folders, and the next one goes on where it ended: leftovers that have to stay never take the
+/// others' turn.
 #[test] // spec: QA-038
 fn a_sweep_goes_on_where_the_last_one_ended() {
     let now = SystemTime::now();
@@ -307,15 +308,15 @@ fn a_sweep_goes_on_where_the_last_one_ended() {
     third.push("folder lil-testenv-00000005-x1y2z3".to_string());
     assert_eq!(seen, [look_up(0, 1), look_up(2, 3), third, look_up(0, 1)]);
 
-    // Three folders of one id: two now, and the third when its turn comes again.
+    // An id's folders go together, also past the limit; then it is the next sweep's turn.
     entries.truncate(1);
-    entries.extend(["a", "b", "c"].map(|tail| {
-        let name = format!("lil-testenv-00000009-{tail}");
+    entries.extend(["9-a", "9-b", "9-c", "a-a"].map(|tail| {
+        let name = format!("lil-testenv-0000000{tail}");
         entry(&name, true, now, old)
     }));
     let swept = sweep(entries, "00000005", now, 2, &fake);
     assert_eq!(swept.last, "00000009");
-    assert_eq!(fake.take("look up").len(), 2);
+    assert_eq!(fake.take("look up").len(), 3);
 }
 
 /// The sweep over real folders (scratch ones, so no other run's folder can be hit), which it
@@ -532,20 +533,103 @@ fn first_test_env(lock: &str, stamp_dir: &Path, now: SystemTime, ends_at: &str) 
     after.into_inner()
 }
 
-/// Of the processes that start within 10 minutes only one sweeps. Later, or with a stamp from the
-/// future (a clock set back), the next one does, from where the last one ended.
+/// Of the processes that start within 10 minutes of a sweep that got through everything, none
+/// sweeps. Later, or with a stamp from the future (a clock set back), the next one does. After a
+/// sweep that ended at an id, the next one goes on from it at once.
 #[test] // spec: QA-038
 fn test_processes_within_the_interval_sweep_once() {
     let dir = tempfile::tempdir().unwrap();
     let lock = format!(r"Local\lil-testkit-interval-{}", std::process::id());
     let start = SystemTime::now();
     let at = |now, ends_at| first_test_env(&lock, dir.path(), now, ends_at);
-    assert_eq!(at(start, "a").as_deref(), Some(""), "nothing swept yet");
+    assert_eq!(at(start, "").as_deref(), Some(""), "nothing swept yet");
     assert_eq!(at(start + 9 * MINUTE, "x"), None, "within the interval");
-    assert_eq!(at(start + 10 * MINUTE, "b").as_deref(), Some("a"), "over");
-    assert_eq!(at(start + 19 * MINUTE, "x"), None, "from the last sweep");
-    assert_eq!(at(start, "c").as_deref(), Some("b"), "a stamp to come");
+    assert_eq!(at(start + 10 * MINUTE, "a").as_deref(), Some(""), "over");
+    assert_eq!(at(start + 11 * MINUTE, "").as_deref(), Some("a"), "goes on");
+    assert_eq!(at(start + 20 * MINUTE, "x"), None, "from the last sweep");
+    assert_eq!(at(start, "").as_deref(), Some(""), "a stamp to come");
     assert_eq!(at(start + MINUTE, "x"), None, "and is right again");
+}
+
+/// The first `TestEnv` of a process at `now`, with a limit of 2, over the folders `left_over` and
+/// the registry `fake`: the ids it looked up, or `None` when it didn't sweep. The folders it
+/// removed are gone from `left_over`.
+fn next_process(
+    lock: &str,
+    stamp_dir: &Path,
+    now: SystemTime,
+    left_over: &RefCell<Vec<SweepEntry>>,
+    fake: &Fake,
+) -> Option<Vec<String>> {
+    let looked_up = RefCell::new(None);
+    lil_testkit::env::sweep_when_due(lock, stamp_dir, || now, &|after| {
+        let swept = sweep(left_over.borrow().clone(), after, now, 2, fake);
+        let asked = fake.take("key");
+        left_over.borrow_mut().retain(|e| {
+            let name = e.path.file_name().unwrap().to_string_lossy();
+            !asked.contains(&format!("folder {name}"))
+        });
+        let ids = asked
+            .iter()
+            .filter_map(|line| line.strip_prefix("look up "));
+        looked_up.replace(Some(ids.map(str::to_string).collect()));
+        Ok(swept.last)
+    });
+    looked_up.into_inner()
+}
+
+/// More leftovers than one sweep takes are taken by the processes that start next, one after the
+/// other without a wait, and the 10 minutes count once all are gone.
+#[test] // spec: QA-038
+fn a_backlog_is_swept_by_the_next_processes_without_a_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = format!(r"Local\lil-testkit-backlog-{}", std::process::id());
+    let start = SystemTime::now();
+    let fake = Fake::default();
+    let folder = |i| {
+        entry(
+            &format!("lil-testenv-0000000{i}-x1y2z3"),
+            true,
+            start,
+            2 * HOUR,
+        )
+    };
+    let left_over = RefCell::new((0..6).map(folder).collect());
+    let next = |now| next_process(&lock, dir.path(), now, &left_over, &fake);
+    let ids = |a: u32, b: u32| Some(vec![format!("{a:08x}"), format!("{b:08x}")]);
+    let swept: Vec<_> = (0..4).map(|_| next(start)).collect();
+    assert_eq!(swept, [ids(0, 1), ids(2, 3), ids(4, 5), None]);
+    assert!(left_over.borrow().is_empty());
+    assert_eq!(next(start + 9 * MINUTE), None);
+    assert_eq!(next(start + 10 * MINUTE), Some(Vec::new()));
+}
+
+/// More ids that have to stay (a living owner, a key that can't be read or removed) than one
+/// sweep looks up don't make every process sweep: one round over them, then the 10 minutes count.
+#[test] // spec: QA-038
+fn leftovers_that_stay_are_passed_once_and_then_the_wait_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = format!(r"Local\lil-testkit-staying-{}", std::process::id());
+    let start = SystemTime::now();
+    let old = 2 * HOUR;
+    let owners = ["live", "live", "dead", "dead", "live"];
+    let mut fake = Fake::with(
+        (0..)
+            .zip(owners)
+            .map(|(i, owner)| root(&format!("0000000{i}"), Some(owner), start, old)),
+    );
+    fake.unreadable = vec!["00000002"];
+    fake.stuck = vec!["00000003"];
+    let folder = |i| entry(&format!("lil-testenv-0000000{i}-x1y2z3"), true, start, old);
+    let left_over = RefCell::new((0..5).map(folder).collect());
+    let next = |now| next_process(&lock, dir.path(), now, &left_over, &fake);
+    let ids = |a: u32, b: u32| Some(vec![format!("{a:08x}"), format!("{b:08x}")]);
+    let swept: Vec<_> = (0..4).map(|_| next(start)).collect();
+    let last = Some(vec!["00000004".to_string()]);
+    assert_eq!(swept, [ids(0, 1), ids(2, 3), last, None]);
+    assert_eq!(left_over.borrow().len(), 5, "all stay");
+    assert_eq!(next(start + 9 * MINUTE), None);
+    assert_eq!(next(start + 10 * MINUTE), ids(0, 1), "the next round");
 }
 
 /// A sweep that didn't end leaves no stamp, so the next process makes up for it; a stamp that
