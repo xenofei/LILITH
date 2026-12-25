@@ -1255,6 +1255,39 @@ TestCase {
         compare(preview.lineView.contentY, preview.lineView.originY, "the next file from its top")
     }
 
+    // A hit in a file that is still being read: pressed twice it still leads to its line, and
+    // another file chosen meanwhile opens at its own top.
+    function test_a_hit_waits_for_its_own_file() { // spec: QA-121
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const made = previewOf(TestFiles.newDir("bundle-hit-loading"))
+        const rows = n => Array.from({length: 400}, (_, i) => i === n ? "a needle" : "row " + i).join("\n") + "\n"
+        verify(TestFiles.write(made.dir + "/engines.json", rows(300)))
+        verify(TestFiles.write(made.dir + "/logs/lil-core.2027-01-15.log", rows(-1)))
+        for (const f of made.files)
+            f.marks = []
+        const preview = previewed(core, panel, made)
+        const view = preview.lineView
+        preview.search("needle")
+        tryVerify(() => preview.hits.length === 1, 5000)
+        const hit = preview.hits[0]
+        preview.showHit(hit)
+        verify(preview.reading, "its file is being read")
+        preview.showHit(hit)
+        tryVerify(() => !preview.reading && view.count >= 400, 5000)
+        const row = view.itemAtIndex(300)
+        verify(row && row.y >= view.contentY && row.y < view.contentY + view.height, "pressed twice: at the hit")
+
+        preview.fileList.currentIndex = 0
+        tryVerify(() => !preview.reading, 5000)
+        preview.showHit(hit)
+        verify(preview.reading)
+        preview.fileList.currentIndex = 2
+        tryVerify(() => !preview.reading && view.count >= 400, 5000)
+        compare(view.contentY, view.originY, "another file chosen meanwhile, from its top")
+    }
+
     function test_a_file_explorer_cant_show_is_said() { // spec: ARCH-121
         const core = makeCore()
         const shim = makeShim()
@@ -1495,6 +1528,7 @@ TestCase {
         answer(core, isTool("diagnostics.bundle_destination"), ok({synced: false}))
         preview.fullForm.click()
         const other = nextCall(core, isTool("diagnostics.bundle"))
+        compare(preview.confirmSaveButton.text, "Save", "nothing is being saved")
         tryVerify(() => line.visible, 5000)
         compare(line.button.text, "Stop waiting")
         line.button.forceActiveFocus(Qt.TabFocusReason)
@@ -1508,6 +1542,7 @@ TestCase {
 
         preview.confirmSaveButton.click()
         const save = nextCall(core, isTool("diagnostics.bundle_save"))
+        compare(preview.confirmSaveButton.text, "Saving…")
         tryVerify(() => line.visible, 5000)
         compare(line.button.text, "Hide")
         line.button.forceActiveFocus(Qt.TabFocusReason)
@@ -3421,41 +3456,6 @@ TestCase {
         compare(seen(), 6, "a link brought the panel back on another finding")
     }
 
-    // The link's finding comes into view as the panel fills, until you scroll: then it stays
-    // where you put it.
-    function test_a_links_finding_stays_in_view_until_you_scroll() { // spec: APP-020
-        const core = makeCore()
-        const panel = makePanel(core)
-        panel.Window.window.height = 400
-        panel.showFinding("F-0a1b2c")
-        load(core)
-        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(Shapes.finding(), [])))
-        loadDiagnostics(core, Shapes.quietFindings())
-        tryVerify(() => panel.findingsList.repeater.count === 5, 5000)
-        tryVerify(() => inView(panel, panel.findingDetail), 5000, "under the list that came later")
-        verify(panel.scroller.contentY > 0)
-        panel.scroller.forceActiveFocus(Qt.TabFocusReason)
-        keyClick(Qt.Key_Home)
-        compare(panel.scroller.contentY, 0)
-        wait(1100)
-        core.emit("diagnostics", "event", {kind: "finding_changed", finding: "F-0a1b30", state: "dismissed", was: "came_back"})
-        answer(core, isTool("diagnostics.findings"), ok({findings: Shapes.quietFindings().slice(2)}))
-        tryVerify(() => panel.findingsList.repeater.count === 3, 5000)
-        wait(50)
-        compare(panel.scroller.contentY, 0, "where you scrolled to")
-    }
-
-    function test_no_score_anywhere() { // spec: QA-116
-        const core = makeCore()
-        const panel = makePanel(core)
-        load(core)
-        const f = Shapes.finding()
-        loadDiagnostics(core, [f, Shapes.finding({id: "F-0a1b2d", code: "comfyui.out_of_memory", place: "engine:comfyui"})])
-        tryVerify(() => panel.findingsList.repeater.count === 2, 5000)
-        panel.findingsList.selected(f.id)
-        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(f, [Shapes.fixOffer("orphan_put_back", "Put the orphan back", false, "undoable")])))
-        tryCompare(panel.findingDetail.fixRepeater, "count", 1, 5000)
-        for (const t of ownTexts(panel))
     // Twenty findings, more than the view holds.
     function manyFindings() {
         return Array.from({length: 20}, (_, i) => Shapes.finding({id: "F-0b00" + (10 + i)}))
@@ -3512,6 +3512,41 @@ TestCase {
         tryVerify(() => inView(panel, panel.findingDetail), 5000)
     }
 
+    // The link's finding comes into view as the panel fills, until you scroll: then it stays
+    // where you put it.
+    function test_a_links_finding_stays_in_view_until_you_scroll() { // spec: APP-020
+        const core = makeCore()
+        const panel = makePanel(core)
+        panel.Window.window.height = 400
+        panel.showFinding("F-0a1b2c")
+        load(core)
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(Shapes.finding(), [])))
+        loadDiagnostics(core, Shapes.quietFindings())
+        tryVerify(() => panel.findingsList.repeater.count === 5, 5000)
+        tryVerify(() => inView(panel, panel.findingDetail), 5000, "under the list that came later")
+        verify(panel.scroller.contentY > 0)
+        panel.scroller.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Home)
+        compare(panel.scroller.contentY, 0)
+        wait(1100)
+        core.emit("diagnostics", "event", {kind: "finding_changed", finding: "F-0a1b30", state: "dismissed", was: "came_back"})
+        answer(core, isTool("diagnostics.findings"), ok({findings: Shapes.quietFindings().slice(2)}))
+        tryVerify(() => panel.findingsList.repeater.count === 3, 5000)
+        wait(50)
+        compare(panel.scroller.contentY, 0, "where you scrolled to")
+    }
+
+    function test_no_score_anywhere() { // spec: QA-116
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        const f = Shapes.finding()
+        loadDiagnostics(core, [f, Shapes.finding({id: "F-0a1b2d", code: "comfyui.out_of_memory", place: "engine:comfyui"})])
+        tryVerify(() => panel.findingsList.repeater.count === 2, 5000)
+        panel.findingsList.selected(f.id)
+        answer(core, isTool("diagnostics.finding"), ok(Shapes.findingDetail(f, [Shapes.fixOffer("orphan_put_back", "Put the orphan back", false, "undoable")])))
+        tryCompare(panel.findingDetail.fixRepeater, "count", 1, 5000)
+        for (const t of ownTexts(panel))
             verify(!/score|rating|health of \d|\d+ ?%|\d+ ?\/ ?(10|100)\b/i.test(t), "no score: " + t)
     }
 

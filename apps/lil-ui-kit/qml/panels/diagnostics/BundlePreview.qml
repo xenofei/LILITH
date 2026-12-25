@@ -60,6 +60,8 @@ Rectangle {
     property string destination
     property var synced: null
     property bool busy: false
+    // Busy with the save, not with a change of form.
+    property bool saving: false
     // What has waited `slowWaitMs` (CoreCall.SLOW_WAIT_MS; a test sets less): "form", "save" or "".
     property string slowFor
     property int slowWaitMs: CoreCall.SLOW_WAIT_MS
@@ -135,6 +137,7 @@ Rectangle {
     }
 
     function readFile() {
+        _goToLine = -1
         lines = []
         readFailed = ""
         if (!file)
@@ -165,13 +168,15 @@ Rectangle {
                                             form === "full", text)
     }
 
-    // A hit's file opened at its line.
+    // A hit's file opened at its line, once it is read: another file chosen meanwhile forgets it
+    // (readFile).
     function showHit(hit) {
         const index = files.findIndex(f => String(f.name) === hit.file)
-        root._goToLine = hit.line - 1
-        if (index >= 0 && index !== selected)
-            fileList.currentIndex = index
-        else if (index >= 0)
+        if (index < 0)
+            return
+        fileList.currentIndex = index
+        _goToLine = hit.line - 1
+        if (!reading)
             goToLine()
     }
 
@@ -289,6 +294,7 @@ Rectangle {
     function _ended(next) {
         const held = slowLine.button.activeFocus || root.activeFocus
         busy = false
+        saving = false
         slowFor = ""
         if (held)
             next.forceActiveFocus(Qt.TabFocusReason)
@@ -310,6 +316,7 @@ Rectangle {
         if (!preview || busy || synced === null)
             return
         busy = true
+        saving = true
         const args = {preview: String(preview.preview), form: form}
         const where = synced
         if (destination !== "")
@@ -320,6 +327,7 @@ Rectangle {
             slow: () => root.slowFor = "save",
             ok: r => {
                 root.busy = false
+                root.saving = false
                 root.slowFor = ""
                 const id = String(root.preview.preview)
                 root.saved(r.structured, where, root.form)
@@ -588,7 +596,7 @@ Rectangle {
             spacing: Theme.spacing
             LButton {
                 id: confirmSaveButton
-                text: root.busy ? "Saving…" : "Save"
+                text: root.saving ? "Saving…" : "Save"
                 primary: true
                 requiresCore: true
                 enabled: !root.busy && root.synced !== null
