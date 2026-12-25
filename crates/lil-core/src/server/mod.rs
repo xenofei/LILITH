@@ -1190,7 +1190,7 @@ async fn start_serving_unboxed(
                     }
                     folders.push(("the local data", local.clone()));
                     if let Some(models) = &models {
-                        folders.push(("the model folder", models.clone()));
+                        folders.push((crate::diagnostics::detectors::MODEL_FOLDER, models.clone()));
                     }
                     folders
                 }),

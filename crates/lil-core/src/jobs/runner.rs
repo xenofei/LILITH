@@ -1534,11 +1534,7 @@ impl Shared {
         a.restart_held = true;
         // Held since its row was written `queue_paused`: earlier, by an earlier core's
         // pause, or now, by this hold (`Shared::hold`).
-        a.restart_held_since_utc = Some(if row.substatus == Some(Substatus::QueuePaused) {
-            row.updated_utc
-        } else {
-            self.now()
-        });
+        a.restart_held_since_utc = Some(row.paused_utc().unwrap_or_else(|| self.now()));
         a.held_shown = true;
         a.reasons_shown = vec![RESTART_REASON.to_string()];
         a.substatus = row.substatus;

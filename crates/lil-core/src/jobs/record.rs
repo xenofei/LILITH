@@ -140,6 +140,16 @@ fn time_of(secs: i64) -> String {
 }
 
 impl JobRow {
+    /// When a `queue_paused` row became so (Unix seconds): its last status step, which a later
+    /// write that changes no state (a `job.move`) leaves as it is.
+    pub fn paused_utc(&self) -> Option<i64> {
+        if self.substatus != Some(Substatus::QueuePaused) {
+            return None;
+        }
+        let step = self.status_seq.last()?;
+        Some(crate::telemetry::parse_ts(&step.at).map_or(self.updated_utc, |ms| ms / 1000))
+    }
+
     /// The row's summary, with what a job this core runs shows on top of it.
     pub fn summary(&self, live: Option<&LiveView>) -> JobSummary {
         let report = live.and_then(|l| l.report.as_ref()).unwrap_or(&self.report);

@@ -1759,6 +1759,9 @@ fn volume_check(d: &Doctor, root: &Path) -> DoctorCheck {
 fn watcher_check(open: &OpenWorkspace) -> DoctorCheck {
     const ID: &str = "workspace.watcher";
     if open.watch.as_ref().is_some_and(|w| w.watching()) {
+        open.store
+            .diagnostics()
+            .passed(&codes::WATCH_LOST, Op::of("watch.serve"));
         return DoctorCheck::new(ID, OK, "the workspace folder is watched for outside edits");
     }
     DoctorCheck::new(

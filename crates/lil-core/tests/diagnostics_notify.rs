@@ -15,17 +15,18 @@
 //! is posted (QA-038). Wall-clock durations are failure deadlines only.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lil_core::desktop::{DesktopSettingsStore, DesktopWatch, UiApps};
+use lil_core::diagnostics::detectors::{MODEL_FOLDER, VolumeRead, registry};
 use lil_core::diagnostics::notify::{
     CAME_BACK_TITLE, NEW_TITLE, RATE_CAP, RemoveToast, SUMMARY_TAG, summary_title,
 };
 use lil_core::diagnostics::{
-    Component, Diagnostics, DiagnosticsSources, DiagnosticsToast, Place, PostToast, STORE_FILE,
-    State, Store,
+    Component, DetectorSources, Diagnostics, DiagnosticsSources, DiagnosticsToast, Place,
+    PostToast, STORE_FILE, State, Store,
 };
 use lil_core::events::EventBus;
 use lil_core::identity::TrustedDirs;
@@ -316,6 +317,108 @@ async fn caused_findings_are_held_back_and_listed() {
     assert_eq!(detail.finding.caused_by.as_deref(), Some(cause.as_str()));
 }
 
+/// QA-115 inhibition, its own example: a drive about to fill holds back what the suite then
+/// can't write, also what passes the rate cap by itself, so a full disk is one problem.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-115
+async fn a_full_disk_holds_back_what_it_causes() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let d = diagnostics(&env, &clock);
+    let mut rx = recording(&d);
+    let disk = Place::new(Component::Volume, "0a1b2c3d-0000-4000-8000-00000000000a");
+    report(&d, &codes::DISK_FILLING, &disk);
+    let cause = id_of(&d, &codes::DISK_FILLING, &disk);
+    assert_eq!(next(&mut rx).await.finding, cause);
+    clock.advance(RATE_CAP);
+    let core = Place::new(Component::Process, "lil-core");
+    let mut caused = Vec::new();
+    for code in [
+        &codes::CORE_RECORD_FAILED,
+        &codes::DIAGNOSTICS_STORE_UNAVAILABLE,
+    ] {
+        report(&d, code, &core);
+        caused.push(id_of(&d, code, &core));
+    }
+    assert_eq!(d.needs_you(), 1, "one problem");
+    assert_eq!(fence(&d, &mut rx).await, Vec::new(), "held back");
+    caused.sort();
+    assert_eq!(finding(&d, &codes::DISK_FILLING, &disk).causes, caused);
+}
+
+/// QA-115 inhibition: a full drive that holds only the model folder keeps the suite from writing
+/// none of its records, so it causes nothing: what it held back before the first look at the
+/// drives notifies then, and what fails later at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-109, QA-115
+async fn a_full_drive_of_models_alone_causes_nothing() {
+    const LOW: &str = "0a1b2c3d-0000-4000-8000-00000000000a";
+    const ROOMY: &str = "0a1b2c3d-0000-4000-8000-00000000000b";
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let d = diagnostics(&env, &clock);
+    let models_on = Arc::new(Mutex::new(LOW));
+    let on = models_on.clone();
+    let workspace_read = Arc::new(AtomicBool::new(false));
+    let read = workspace_read.clone();
+    d.set_detectors(
+        registry(),
+        DetectorSources {
+            folders: Arc::new(|| {
+                vec![
+                    ("the workspace", PathBuf::from(r"D:\ws")),
+                    (MODEL_FOLDER, PathBuf::from(r"E:\models")),
+                ]
+            }),
+            volume: Arc::new(move |path: &Path| {
+                let models = *on.lock().unwrap();
+                if !path.starts_with(r"E:\") && !read.load(Ordering::SeqCst) {
+                    return Err("the drive didn't answer".to_string());
+                }
+                let id = if path.starts_with(r"E:\") {
+                    models
+                } else if models == LOW {
+                    ROOMY
+                } else {
+                    LOW
+                };
+                Ok(VolumeRead {
+                    id: format!(r"\\?\Volume{{{id}}}\"),
+                    network: false,
+                    free_bytes: if id == LOW { 1000 } else { 1 << 40 },
+                })
+            }),
+            ..DetectorSources::default()
+        },
+    );
+    let mut rx = recording(&d);
+    let disk = Place::new(Component::Volume, LOW);
+    report(&d, &codes::DISK_FILLING, &disk);
+    let cause = id_of(&d, &codes::DISK_FILLING, &disk);
+    assert_eq!(next(&mut rx).await.finding, cause);
+    clock.advance(RATE_CAP);
+    let core = Place::new(Component::Process, "lil-core");
+    report(&d, &codes::CORE_RECORD_FAILED, &core);
+    assert_eq!(d.needs_you(), 1, "nobody has looked at the drives yet");
+
+    assert!(d.run_detector("disk_filling").await);
+    assert_eq!(d.needs_you(), 1, "where the workspace is isn't known yet");
+    workspace_read.store(true, Ordering::SeqCst);
+    assert!(d.run_detector("disk_filling").await);
+    let failed = id_of(&d, &codes::CORE_RECORD_FAILED, &core);
+    assert_eq!(next(&mut rx).await.finding, failed);
+    assert_eq!(d.needs_you(), 2, "two things");
+    clock.advance(RATE_CAP);
+    let app = Place::new(Component::Process, "lil-image");
+    report(&d, &codes::APP_STATE_UNUSABLE, &app);
+    let failed = id_of(&d, &codes::APP_STATE_UNUSABLE, &app);
+    assert_eq!(next(&mut rx).await.finding, failed);
+    assert_eq!(finding(&d, &codes::DISK_FILLING, &disk).causes, [""; 0]);
+
+    // The same drive, once it holds the workspace, is why both failed.
+    *models_on.lock().unwrap() = ROOMY;
+    assert!(d.run_detector("disk_filling").await);
+    assert_eq!(d.needs_you(), 1);
+}
+
 /// QA-115 inhibition: once the cause closes, the finding it held back stands alone, and, still
 /// `new`, notifies then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-115
@@ -585,7 +688,8 @@ async fn a_held_finding_closed_meanwhile_posts_nothing() {
 }
 
 /// QA-115: a finding that warns of work about to be lost (a disk about to fill, a store that
-/// can't write) passes the rate cap.
+/// can't write) passes the rate cap. The store fails first here: under an open `disk.filling` it
+/// is that one's (`a_full_disk_holds_back_what_it_causes`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-115
 async fn imminent_loss_passes_the_rate_cap() {
     let env = TestEnv::new();
@@ -601,15 +705,15 @@ async fn imminent_loss_passes_the_rate_cap() {
 
     let disk = Place::new(Component::Volume, "c4f1a7e2-0000-4000-8000-00000000000a");
     let store = Place::new(Component::Process, "lil-core");
-    report(&d, &codes::DISK_FILLING, &disk);
     report(&d, &codes::DIAGNOSTICS_STORE_UNAVAILABLE, &store);
     assert_eq!(
         next(&mut rx).await.finding,
-        id_of(&d, &codes::DISK_FILLING, &disk)
+        id_of(&d, &codes::DIAGNOSTICS_STORE_UNAVAILABLE, &store)
     );
+    report(&d, &codes::DISK_FILLING, &disk);
     assert_eq!(
         next(&mut rx).await.finding,
-        id_of(&d, &codes::DIAGNOSTICS_STORE_UNAVAILABLE, &store)
+        id_of(&d, &codes::DISK_FILLING, &disk)
     );
     // Anything else is still held.
     report(

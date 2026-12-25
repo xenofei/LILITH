@@ -5617,7 +5617,8 @@ async fn a_held_job_counts_from_the_pause_or_its_requeue() {
 }
 
 /// A restart's hold counts from the row's `queue_paused` write: from the restart for a job that
-/// was waiting (queued 15 minutes before), from the earlier pause's write for one already held.
+/// was waiting (queued 15 minutes before), from the earlier pause's write for one already held,
+/// whatever wrote its row since (a move in the queue).
 #[tokio::test(start_paused = true)] // spec: QA-109, ARCH-022, CORE-160
 async fn a_restart_hold_counts_from_its_queue_paused_write() {
     let fx = Fx::suite().await;
@@ -5633,7 +5634,14 @@ async fn a_restart_hold_counts_from_its_queue_paused_write() {
     let paused = unix_now(&fx);
     assert_eq!(fx.row(&held_before.job_id).await.updated_utc, paused);
 
-    fx.clock.advance(Duration::from_secs(10 * 60));
+    fx.clock.advance(Duration::from_secs(5 * 60));
+    fx.jobs
+        .move_job(&fx.ctx(), &JobId(held_before.job_id.clone()), MoveTo::Next)
+        .await
+        .unwrap();
+    assert_ne!(fx.row(&held_before.job_id).await.updated_utc, paused);
+
+    fx.clock.advance(Duration::from_secs(5 * 60));
     let (restarted, _, _) = restart(&fx).await;
     let restart_at = unix_now(&fx);
     let held: BTreeMap<String, i64> = restarted.held_jobs().into_iter().collect();
