@@ -351,6 +351,118 @@ fn the_sweep_finds_and_removes_real_folders() {
     assert!(kept.iter().all(|d| d.exists()) && file.exists());
 }
 
+/// `lil-test-keys` removes a root only when no sweep can find it (no folder of either kind has
+/// its id, whatever its age), it is past the minimum age and no owner of it runs.
+#[test] // spec: QA-038
+fn only_roots_without_a_folder_are_orphans() {
+    let now = SystemTime::now();
+    let old = 2 * HOUR;
+    let roots = [
+        root("0000000a", Some("dead"), now, old), // an orphan
+        root("0000000b", None, now, old),         // an orphan of an older test kit
+        root("0000000c", Some("live"), now, old),
+        root("0000000d", Some("dead"), now, 5 * MINUTE), // too new
+        root("0000000e", Some("dead"), now, old),        // the sweep's: a folder names it
+        root("0000000f", None, now, old),                // the same, by a new Qt cache folder
+    ];
+    let folders = [
+        entry("lil-testenv-0000000e-x1y2z3", true, now, old),
+        entry("LILITH-test-0000000f", true, now, MINUTE),
+    ];
+    let alive = |owner: &str| owner == "live";
+    assert_eq!(
+        lil_testkit::env::orphaned_roots(&roots, &folders, now, &alive),
+        ["0000000a", "0000000b"]
+    );
+}
+
+/// `key` and every key below it, each with its values, as `reg query /s` prints them.
+fn values_below(key: &str) -> Vec<String> {
+    let out = Command::new("reg").args(["query", key, "/s"]).output();
+    let out = String::from_utf8_lossy(&out.unwrap().stdout).replace("\r\n", "\n");
+    out.split("\n\n")
+        .map(|block| block.trim().to_string())
+        .filter(|block| !block.is_empty())
+        .collect()
+}
+
+/// `lil-test-keys` over real keys and folders of this test's own: the keys are below a parent
+/// inside the test channel's root, so nothing else can be hit, and the drop removes them. Only a
+/// key that has the exact name, no folder of either kind, no living owner and an hour behind it
+/// goes, and only with `remove`.
+#[test] // spec: QA-038
+fn only_an_orphaned_key_is_really_removed() {
+    let env = lil_testkit::TestEnv::new();
+    let root = env.env.registry_root();
+    let parent = format!(r"{root}\keys");
+    let alive = lil_testkit::env::process_owner().expect("this process's start time");
+    let (pid, started) = alive.split_once(':').unwrap();
+    let dead = format!("{pid}:{}", started.parse::<u64>().unwrap() + 1);
+    let owner = lil_platform::desktop::TEST_OWNER;
+    let plant = |key: &str, name: &str, kind: &str, value: &str| {
+        assert!(
+            reg(&["add", key, "/v", name, "/t", kind, "/d", value, "/f"]),
+            "{key}"
+        );
+    };
+
+    let orphan = format!(r"{parent}\LILITH-test-0000000a");
+    let mut keys = vec![orphan.clone()];
+    keys.extend(
+        [
+            "LILITH-test-0000000c", // a folder in the temporary folder
+            "LILITH-test-0000000d", // a Qt cache folder
+            "LILITH-test-homecheck",
+            "LILITH-test-desktop-0123456789abcdef",
+            "LILITH-test-0000001",
+            "LILITH-test-000000012",
+            "LILITH-test-0000001A",
+            "LILITH",
+        ]
+        .map(|name| format!(r"{parent}\{name}")),
+    );
+    keys.push(format!(r"{root}\LILITH-test-0000000f")); // beside the parent
+    for key in &keys {
+        plant(key, owner, "REG_SZ", &dead);
+    }
+    plant(&format!(r"{orphan}\Classes\x"), "v", "REG_SZ", "text");
+    let living = format!(r"{parent}\LILITH-test-0000000b");
+    plant(&living, owner, "REG_SZ", &alive);
+    let unreadable = format!(r"{parent}\LILITH-test-0000000e");
+    plant(&unreadable, owner, "REG_DWORD", "1");
+
+    let dirs = [env.root().join("temp"), env.root().join("app-data")];
+    std::fs::create_dir_all(dirs[0].join("lil-testenv-0000000c-x1y2z3")).unwrap();
+    std::fs::create_dir_all(dirs[1].join("LILITH-test-0000000d")).unwrap();
+
+    let planted = values_below(&root);
+    // The living and the unreadable one, the orphan's two subkeys, the root and the parent.
+    assert_eq!(planted.len(), keys.len() + 6, "{planted:#?}");
+    let run = |now, remove| {
+        let below = parent.strip_prefix(r"HKCU\").unwrap();
+        lil_testkit::env::orphaned_keys(below, &dirs, now, remove).unwrap()
+    };
+    let later = SystemTime::now() + 2 * HOUR;
+
+    let found = run(later, false);
+    assert_eq!(found.orphans, ["0000000a"]);
+    let counts = (found.readable, found.without_folder, found.unreadable);
+    assert_eq!(counts, (4, 2, 1), "{found:?}");
+    assert_eq!(values_below(&root), planted, "counting removes nothing");
+
+    let found = run(SystemTime::now(), true);
+    assert_eq!(values_below(&root), planted, "everything is too new");
+    assert!(found.orphans.is_empty(), "{found:?}");
+
+    let found = run(later, true);
+    let gone = orphan.replace("HKCU", "HKEY_CURRENT_USER");
+    let mut kept = planted;
+    kept.retain(|block| !block.starts_with(&gone));
+    assert_eq!(values_below(&root), kept, "only the orphan goes, whole");
+    assert!(!reg(&["query", &orphan]));
+    assert_eq!((found.orphans.len(), found.failed.len()), (1, 0));
+}
+
 /// The owner test: this process is alive; the same pid with another start time, or a value that
 /// doesn't parse, isn't.
 #[test] // spec: QA-038

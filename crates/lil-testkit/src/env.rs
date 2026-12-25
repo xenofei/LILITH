@@ -32,9 +32,10 @@
 //! things can still part them: a cleaner from outside, such as Windows emptying the temporary
 //! folder, and a program that outlives its test and writes the root again after the removal (a
 //! `lil doctor` or an app that registers its handlers). The root left is one small key that
-//! nothing reads.
+//! nothing reads; `lil-test-keys`, run by hand while no test runs, lists those and removes them
+//! ([`orphaned_keys`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead as _, Read, Write as _};
@@ -698,7 +699,7 @@ const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
 const SWEEP_STAMP: &str = "lil-testkit-last-sweep";
 
 /// The mutex that lets one process at a time sweep and trim the log.
-const SWEEP_LOCK: &str = r"Local\LILITH-testenv-folder-sweep";
+pub const SWEEP_LOCK: &str = r"Local\LILITH-testenv-folder-sweep";
 
 /// The real folders, resolved once from the known folders (never from the environment).
 fn real_locations() -> &'static RealLocations {
@@ -826,7 +827,7 @@ impl Leftovers for RealLeftovers {
 ///
 /// # Errors
 /// When it can't be removed.
-pub fn remove_root(id: &str) -> std::io::Result<()> {
+fn remove_root(id: &str) -> std::io::Result<()> {
     let scratch = std::env::temp_dir().join("lil-registry-sweep");
     let env = Env::with_roots(
         Channel::Test(id.to_string()),
@@ -918,6 +919,75 @@ pub fn sweep(
         }
     }
     swept
+}
+
+/// The ids of the registry `roots` that no sweep finds any more and nothing uses: none of
+/// `folders` has the id, the root is past the minimum age, and no owner of it is `alive`.
+pub fn orphaned_roots(
+    roots: &[TestRegistryRoot],
+    folders: &[SweepEntry],
+    now: SystemTime,
+    alive: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    without_folder(roots, folders)
+        .filter(|root| is_left(root, now, alive))
+        .map(|root| root.id.clone())
+        .collect()
+}
+
+fn without_folder<'a>(
+    roots: &'a [TestRegistryRoot],
+    folders: &[SweepEntry],
+) -> impl Iterator<Item = &'a TestRegistryRoot> {
+    let with_folder: HashSet<String> = folders.iter().filter_map(SweepEntry::id).collect();
+    roots
+        .iter()
+        .filter(move |root| !with_folder.contains(&root.id))
+}
+
+/// What [`orphaned_keys`] found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct OrphanedKeys {
+    /// How many test keys there are, and how many more can't be read (never removed).
+    pub readable: usize,
+    pub unreadable: usize,
+    /// How many of the readable ones no folder names.
+    pub without_folder: usize,
+    /// The ids of the [`orphaned_roots`] among those.
+    pub orphans: Vec<String>,
+    /// The ids of the orphans that couldn't be removed, with why.
+    pub failed: Vec<(String, String)>,
+}
+
+/// `lil-test-keys`: finds the test keys directly below `HKCU\<parent>` that no folder in `dirs`
+/// names ([`orphaned_roots`], at `now`), and with `remove` removes them. Every key it reads or
+/// removes is below `parent`.
+///
+/// # Errors
+/// When `parent` or one of `dirs` can't be listed; nothing is removed then.
+pub fn orphaned_keys(
+    parent: &str,
+    dirs: &[PathBuf],
+    now: SystemTime,
+    remove: bool,
+) -> std::io::Result<OrphanedKeys> {
+    use lil_platform::desktop::{remove_test_registry_root, test_registry_roots};
+    // The roots first, so that a test that starts in between is seen with its folder.
+    let (roots, unreadable) = test_registry_roots(parent)?;
+    let folders = folders_with_ids(dirs)?;
+    let mut found = OrphanedKeys {
+        readable: roots.len(),
+        unreadable,
+        without_folder: without_folder(&roots, &folders).count(),
+        orphans: orphaned_roots(&roots, &folders, now, &owner_alive),
+        failed: Vec::new(),
+    };
+    for id in found.orphans.iter().filter(|_| remove) {
+        if let Err(e) = remove_test_registry_root(parent, id) {
+            found.failed.push((id.clone(), e.to_string()));
+        }
+    }
+    Ok(found)
 }
 
 /// Runs `sweep` for the first `TestEnv` of a process, unless the stamp in `stamp_dir` says a

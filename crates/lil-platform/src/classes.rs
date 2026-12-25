@@ -471,7 +471,17 @@ pub struct TestRegistryRoot {
 /// When the key is there but can't be opened or read, an owner value that isn't a string among
 /// the reasons.
 pub fn test_registry_root(id: &str) -> io::Result<Option<TestRegistryRoot>> {
-    let subkey = HSTRING::from(format!(r"Software\{}-test-{id}", names::APP_NAME));
+    test_registry_root_in("Software", id)
+}
+
+/// `HKCU\<parent>\LILITH-test-<id>`, without `HKCU\`.
+fn test_root_subkey(parent: &str, id: &str) -> String {
+    format!(r"{parent}\{}-test-{id}", names::APP_NAME)
+}
+
+/// [`test_registry_root`] directly below `HKCU\<parent>`.
+fn test_registry_root_in(parent: &str, id: &str) -> io::Result<Option<TestRegistryRoot>> {
+    let subkey = HSTRING::from(test_root_subkey(parent, id));
     let mut key = HKEY::default();
     // SAFETY: the name outlives the call; `key` is a valid out-pointer, closed below on success.
     let opened = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &subkey, None, KEY_READ, &mut key) };
@@ -503,17 +513,41 @@ fn test_env_id(name: &str) -> Option<&str> {
     (id.len() == 8 && id.bytes().all(hex)).then_some(id)
 }
 
-/// Every [`test_registry_root`] directly below `HKCU\Software` that has `TestEnv`'s shape,
-/// `LILITH-test-<8 lowercase hex>` (read-only). Every other name, a desktop-group root among
-/// them, is left out, and so is a key that vanishes or can't be read. No test may call it:
-/// listing `HKCU\Software` can take seconds while other processes write keys there, and holds
-/// them up. It is for a check run by hand.
-pub fn test_registry_roots() -> io::Result<Vec<TestRegistryRoot>> {
-    Ok(subkey_names("Software")?
-        .iter()
-        .filter_map(|name| test_env_id(name))
-        .filter_map(|id| test_registry_root(id).ok()?)
-        .collect())
+/// Every key directly below `HKCU\<parent>` that has the name of a `TestEnv`'s registry root,
+/// `LILITH-test-<8 lowercase hex>` (read-only), and how many more there are that can't be read.
+/// Every other name, a desktop-group root among them, is left out.
+///
+/// The roots are below `Software`, but no test may list that: it can take seconds while other
+/// processes write keys there, and holds them up. It is for `lil-test-keys`, run by hand.
+///
+/// # Errors
+/// When `HKCU\<parent>` can't be listed.
+pub fn test_registry_roots(parent: &str) -> io::Result<(Vec<TestRegistryRoot>, usize)> {
+    let (mut roots, mut unreadable) = (Vec::new(), 0);
+    for name in subkey_names(parent)? {
+        if let Some(id) = test_env_id(&name) {
+            match test_registry_root_in(parent, id) {
+                Ok(root) => roots.extend(root),
+                Err(_) => unreadable += 1,
+            }
+        }
+    }
+    Ok((roots, unreadable))
+}
+
+/// Removes `HKCU\<parent>\LILITH-test-<id>` with everything below it, one of
+/// [`test_registry_roots`]. A missing key is no error.
+///
+/// # Errors
+/// When `id` isn't a `TestEnv`'s (before anything is removed), or the key can't be removed.
+pub fn remove_test_registry_root(parent: &str, id: &str) -> io::Result<()> {
+    if test_env_id(&format!("{}-test-{id}", names::APP_NAME)) != Some(id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a test channel's registry root: {id}"),
+        ));
+    }
+    delete_tree(&test_root_subkey(parent, id))
 }
 
 /// Writes `owner` as a test channel's registry root's [`TEST_OWNER`], creating the root. Refused
