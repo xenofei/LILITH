@@ -225,7 +225,7 @@ mod tests {
     use std::rc::Rc;
     use std::time::Duration;
 
-    use crate::layout_file::{AFTER_SLEEP, SHARE_WAIT};
+    use crate::layout_file::AFTER_SLEEP;
     use lil_platform::{Channel, Roots};
 
     fn env(root: &Path) -> Env {
@@ -375,7 +375,7 @@ mod tests {
     }
 
     /// A hold that lasts isn't waited out: the read and the write each give up while the other
-    /// program still holds the file, having slept for `SHARE_WAIT` at most, since they run on the GUI
+    /// program still holds the file, having slept for 50 ms at most, since they run on the GUI
     /// thread, and Home's next mark tries again.
     #[test] // spec: P4a-R16
     fn a_lasting_hold_fails_without_holding_the_window() {
@@ -385,16 +385,18 @@ mod tests {
         state.set_last_seen("ws_a", "2026-10-27T10:00:00Z").unwrap();
         let path = env.app_state_dir("image").join("state.json");
         let mut again = AppState::load(&env, "image");
+        // Not `SHARE_WAIT`: a longer one must fail here.
+        let longest = Duration::from_millis(50);
         // FILE_SHARE_READ | FILE_SHARE_WRITE, no FILE_SHARE_DELETE.
         let (write, held, slept) = while_held(&path, 0x1 | 0x2, || {
             again.set_last_seen("ws_a", "2026-10-28T10:00:00Z")
         });
         assert!(held, "the write waited the hold out: {write:?}");
         assert!(write.is_err());
-        assert!(slept <= SHARE_WAIT, "the write slept {slept:?}");
+        assert!(slept <= longest, "the write slept {slept:?}");
         let (mut unread, held, slept) = while_held(&path, 0, || AppState::load(&env, "image"));
         assert!(held, "the read waited the hold out");
-        assert!(slept <= SHARE_WAIT, "the read slept {slept:?}");
+        assert!(slept <= longest, "the read slept {slept:?}");
         assert!(
             unread
                 .set_last_seen("ws_a", "2026-10-28T10:00:00Z")

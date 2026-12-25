@@ -251,11 +251,12 @@ pub(crate) fn write_replacing(path: &Path, bytes: &[u8]) -> io::Result<()> {
 pub const SHARE_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// `op`, again while it fails with a sharing violation (or a replace Windows couldn't finish for one),
-/// sleeping 10 ms, doubling up to 100 ms, while the sleeps asked for stay within [`SHARE_WAIT`]; then
-/// its last error. With 50 ms that is 10 and 20 ms, so at most 30 ms of sleep. Every `write_replacing`
-/// writer has it: state.json, layout.json and the CSV exports.
+/// sleeping 10 ms, doubling up to 100 ms, while the time since it began, the tries' own included, and
+/// the next sleep stay within [`SHARE_WAIT`]; then its last error. With 50 ms that is 10 and 20 ms, so
+/// at most 30 ms of sleep, and less when a try is slow. Every `write_replacing` writer has it:
+/// state.json, layout.json and the CSV exports.
 pub(crate) fn retry_shared<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    let mut slept = std::time::Duration::ZERO;
+    let start = std::time::Instant::now();
     let mut pause = std::time::Duration::from_millis(10);
     loop {
         match op() {
@@ -263,10 +264,9 @@ pub(crate) fn retry_shared<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Resu
                 if matches!(
                     lil_platform::fs::classify(&e),
                     RetryClass::SharingViolation | RetryClass::ReplaceRetry
-                ) && slept + pause <= SHARE_WAIT =>
+                ) && start.elapsed() + pause <= SHARE_WAIT =>
             {
                 std::thread::sleep(pause);
-                slept += pause;
                 #[cfg(test)]
                 AFTER_SLEEP.with_borrow_mut(|told| told(pause));
                 pause = (pause * 2).min(std::time::Duration::from_millis(100));
