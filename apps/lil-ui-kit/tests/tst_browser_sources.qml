@@ -743,7 +743,7 @@ TestCase {
         tryVerify(() => open(core, "collection.save").length === 1, 2000)
         answer(core, open(core, "collection.save")[0], Shapes.nameTaken("Moodboard"))
         tryVerify(() => dialog.errorText.visible, 2000, "the refusal is said")
-        compare(dialog.errorText.text, "A saved search or collection is already called Moodboard.")
+        compare(dialog.errorText.text, "A saved search or collection is already called Moodboard.", "the panel's words (refusalText)")
         verify(dialog.visible, "the dialog stays open")
         compare(dialog.nameField.selectedText, "Moodboard", "with the name selected")
         verify(dialog.nameField.activeFocus)
@@ -776,14 +776,16 @@ TestCase {
         compare(open(core, "trash.restore")[0].args, {entry_id: "tr_1"})
         answer(core, open(core, "trash.restore")[0], Shapes.trashRestored())
         tryVerify(() => !sources.recentLine.visible, 2000, "gone once restored")
-        // A refusal is said, and the line stays.
+        // A refusal is said, and the line stays (pipeline/collections.rs restore).
+        const taken = "Another saved search or collection has this name already, so this one wasn't restored; rename that "
+                    + "one first (collection.save {id: " + s1 + ", name}), then restore again."
         core.emit("workspace", "event", Shapes.collectionEvent(c1, {id: c1, name: "Moodboard", kind: "collection", refs: []}, "tr_2"))
         tryVerify(() => sources.recentLine.visible, 2000)
         clickRow(panel, sources.restoreButton)
         tryVerify(() => open(core, "trash.restore").length === 1, 2000)
-        answer(core, open(core, "trash.restore")[0], Shapes.refusal("trash.restore_conflict", "A collection is already called Moodboard."))
+        answer(core, open(core, "trash.restore")[0], Shapes.refusal("trash.restore_conflict", taken))
         tryVerify(() => sources.message !== "", 2000)
-        compare(sources.message, "“Moodboard” wasn't brought back: A collection is already called Moodboard.")
+        compare(sources.message, "“Moodboard” wasn't brought back: " + taken)
         verify(sources.recentLine.visible)
         // Another entry takes its place: the latest only.
         answerLists(core)

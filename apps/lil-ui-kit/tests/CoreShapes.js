@@ -363,9 +363,11 @@ function collectionEvent(id, previous, replacedEntryId) {
     return e
 }
 
-// The core's words for a name in use (pipeline/collections.rs name_taken).
+// The core's words for a name in use (pipeline/collections.rs name_taken), after the name the
+// app puts before them from the error's data (lil-qt requests.rs named).
 function nameTaken(name) {
-    return refusal("collection.name_taken", "A saved search or collection is already called " + name + ".")
+    return refusalWith("collection.name_taken", "“" + name + "”: A saved search or collection has this name already.",
+                       {name: name, collection: name})
 }
 
 // lil_protocol::app::ConfirmationView, and `app/confirmations.list`'s answer.
@@ -798,7 +800,8 @@ function resolvedOutside() {
     return resolved("outside")
 }
 
-// The refusals, each in the core's words and with its `data` (projects/resolve.rs).
+// The refusals, each in the core's words and with its `data` (projects/resolve.rs); one whose data
+// names an asset comes with that name before it (lil-qt requests.rs named).
 function hashMismatch(ref, name, version, redirectedFrom) {
     return refusalWith("ref.hash_mismatch", "The ref names a version with a content hash that version doesn't have: it "
                        + "was renumbered or its files changed. asset.get lists its versions with their hashes. The "
@@ -812,8 +815,8 @@ function assetTrashed(entryId) {
 }
 
 function assetUnknownName(project, id) {
-    return refusalWith("asset.unknown", "There is no asset `" + id + "` in the project `" + project + "`, no redirect from "
-                       + "it and nothing of it in the trash; assets.query lists the assets there are.",
+    return refusalWith("asset.unknown", "Asset " + project + "/" + id + ": There is no such asset in this project, no "
+                       + "redirect from it and nothing of it in the trash; assets.query lists the assets there are.",
                        {project: project, asset_id: id})
 }
 

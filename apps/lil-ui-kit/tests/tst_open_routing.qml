@@ -742,7 +742,7 @@ TestCase {
         for (const line of lines())
             verify(clean(line), line)
         openWith(shell, "ref", "lil://" + wsId + "/sketchbook/" + token, Shapes.assetUnknownName("sketchbook", token))
-        verify(noteOf(shell).outcomeText.indexOf("There is no asset") === 0, noteOf(shell).outcomeText)
+        verify(noteOf(shell).outcomeText.indexOf(": There is no such asset") > 0, noteOf(shell).outcomeText)
         for (const line of lines())
             verify(clean(line), line)
         const other = "lil://fedcba9876543210/sketchbook/chr_paper_crane@1.0.0#sha256=" + token + token
