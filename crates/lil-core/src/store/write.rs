@@ -1161,8 +1161,9 @@ pub struct Store {
     /// Where the store reports a background failure: the core's reporting route, at the
     /// workspace's place ([`Store::with_diagnostics`]); unrouted until then.
     diagnostics: PlacedSink,
-    /// The put-backs recovery doesn't make again ([`Store::with_undone_put_backs`]).
-    undone_put_backs: Vec<super::PutBack>,
+    /// The put-backs recovery doesn't make again; `None`: it makes none
+    /// ([`Store::with_undone_put_backs`]).
+    undone_put_backs: Option<Vec<super::PutBack>>,
 }
 
 impl std::fmt::Debug for Store {
@@ -1200,7 +1201,7 @@ impl Store {
             version_locks: Mutex::new(HashMap::new()),
             git_gate: Arc::new(GitGate::new(&root)),
             diagnostics: PlacedSink::default(),
-            undone_put_backs: Vec::new(),
+            undone_put_backs: Some(Vec::new()),
             root,
         }
     }
@@ -1241,16 +1242,17 @@ impl Store {
         self
     }
 
-    /// This store with the put-backs an earlier open's recovery made and you undid: recovery
-    /// doesn't put the same orphan, holding the same files, back again.
+    /// This store with the put-backs you undid: recovery doesn't put the same orphan, holding
+    /// the same files, back again. `None` when a put-back can't be recorded or the records
+    /// can't be read: recovery puts nothing back.
     #[must_use]
-    pub fn with_undone_put_backs(mut self, undone: Vec<super::PutBack>) -> Store {
+    pub fn with_undone_put_backs(mut self, undone: Option<Vec<super::PutBack>>) -> Store {
         self.undone_put_backs = undone;
         self
     }
 
-    pub(super) fn undone_put_backs(&self) -> &[super::PutBack] {
-        &self.undone_put_backs
+    pub(super) fn undone_put_backs(&self) -> Option<&[super::PutBack]> {
+        self.undone_put_backs.as_deref()
     }
 
     /// This store with `machine` as the `<machine>` of its append logs (`Env::machine_id`).

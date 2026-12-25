@@ -1031,8 +1031,7 @@ async fn start_serving_unboxed(
     }));
     let weak = Arc::downgrade(&diagnostics);
     hub.set_undone_put_backs_hook(Arc::new(move |ws| {
-        weak.upgrade()
-            .map_or_else(Vec::new, |d| d.undone_at_recovery(&ws.id))
+        weak.upgrade().and_then(|d| d.undone_put_backs(&ws.id))
     }));
     // `asset.trash`'s in-use check (P4b-R32), right after the jobs exist: until now its slot was
     // empty, and an empty slot refuses (fail closed).
