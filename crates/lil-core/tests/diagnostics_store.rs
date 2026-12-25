@@ -1102,55 +1102,60 @@ fn a_file_that_is_no_database_is_set_aside_for_the_next_start() {
     assert_eq!(set_aside(&env), aside, "the damaged file stays");
 }
 
-/// A database whose findings can't be read any more is set aside as well: a start never goes on
-/// as if it held none.
+/// A database with a table that a start reads and can't any more (the findings, or `meta` with
+/// the install's key) is set aside as well: a start never goes on as if it held none.
 #[test] // spec: QA-105
-fn a_file_whose_findings_are_damaged_is_set_aside() {
-    let env = TestEnv::new();
-    let path = store_path(&env);
-    let store = open(&env);
-    store.write(vec![finding("abcdef01", "ongoing", None)]);
-    store.close();
-    drop(store);
-    damage_table(&path, "findings");
-    let store = open(&env);
-    assert!(store.is_memory_only());
-    drop(store);
-    assert_eq!(set_aside(&env).len(), 1);
-    let store = open(&env);
-    assert!(!store.is_memory_only());
+fn a_file_with_a_damaged_table_a_start_reads_is_set_aside() {
+    for table in ["findings", "meta"] {
+        let env = TestEnv::new();
+        let path = store_path(&env);
+        let store = open(&env);
+        store.write(vec![finding("abcdef01", "ongoing", None)]);
+        store.close();
+        drop(store);
+        damage_table(&path, table);
+        let store = open(&env);
+        assert!(store.is_memory_only(), "{table}");
+        drop(store);
+        assert_eq!(set_aside(&env).len(), 1, "{table}");
+        let store = open(&env);
+        assert!(!store.is_memory_only(), "{table}");
+    }
 }
 
 /// One damaged table: a write on it moves the store to memory with every other table's rows,
-/// and the file is set aside for the next start.
+/// and the file is set aside for the next start. SQLite's own `sqlite_sequence`, which every
+/// event's row id comes from, is no exception.
 #[test] // spec: QA-105
 fn one_damaged_table_leaves_the_others_in_the_memory_copy() {
-    let env = TestEnv::new();
-    let path = store_path(&env);
-    let clock = FakeClock::new();
-    {
+    for table in ["events", "sqlite_sequence"] {
+        let env = TestEnv::new();
+        let path = store_path(&env);
+        let clock = FakeClock::new();
+        {
+            let d = diagnostics(&env, &clock);
+            d.report(
+                &lil_protocol::codes::STORE_IO,
+                Place::new(Component::File, "a.txt"),
+                "it failed",
+                Value::Null,
+            );
+            d.record_error("store.io", None, "kept", ms(clock.utc_now()));
+        }
+        damage_table(&path, table);
         let d = diagnostics(&env, &clock);
-        d.report(
-            &lil_protocol::codes::STORE_IO,
-            Place::new(Component::File, "a.txt"),
-            "it failed",
-            Value::Null,
-        );
-        d.record_error("store.io", None, "kept", ms(clock.utc_now()));
+        let id = d.findings(None, None).findings[0].id.clone();
+        d.store()
+            .write(vec![event(ms(clock.utc_now()), 1, "{}".into())]);
+        d.store().flush();
+        assert!(d.store().is_memory_only(), "{table}");
+        assert_eq!(d.recent(50).len(), 1, "{table}: the errors are still there");
+        let detail = d.finding(&id).unwrap();
+        assert_eq!(detail.occurrences.len(), 1, "{table}: {detail:?}");
+        drop(d);
+        assert_eq!(set_aside(&env).len(), 1, "{table}");
+        assert!(!open(&env).is_memory_only(), "{table}");
     }
-    damage_table(&path, "events");
-    let d = diagnostics(&env, &clock);
-    let id = d.findings(None, None).findings[0].id.clone();
-    d.store()
-        .write(vec![event(ms(clock.utc_now()), 1, "{}".into())]);
-    d.store().flush();
-    assert!(d.store().is_memory_only());
-    assert_eq!(d.recent(50).len(), 1, "the errors are still there");
-    let detail = d.finding(&id).unwrap();
-    assert_eq!(detail.occurrences.len(), 1, "{detail:?}");
-    drop(d);
-    assert_eq!(set_aside(&env).len(), 1);
-    assert!(!open(&env).is_memory_only());
 }
 
 /// A copy that was interrupted before a migration is made again: what it left isn't taken for
