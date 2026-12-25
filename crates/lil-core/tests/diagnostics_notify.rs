@@ -458,6 +458,43 @@ async fn a_caused_finding_notifies_once_its_cause_closes() {
     assert_eq!(fence(&d, &mut rx).await, Vec::new(), "once");
 }
 
+/// QA-115 one notification per change, over the core's restarts: a finding its cause or the rate
+/// cap still held back is due after one, and one that notified isn't.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-115
+async fn a_restart_keeps_what_was_held_back_due() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let start = || {
+        let d = diagnostics(&env, &clock);
+        let rx = recording(&d);
+        (d, rx)
+    };
+    let (d, mut rx) = start();
+    let orphans = Place::new(Component::Workspace, WS);
+    let check = Place::new(Component::Check, "workspace.orphans");
+    report(&d, &codes::STORE_ORPHAN, &orphans);
+    let cause = id_of(&d, &codes::STORE_ORPHAN, &orphans);
+    assert_eq!(next(&mut rx).await.finding, cause);
+    report(&d, &codes::CHECK_WORKSPACE_ORPHANS, &check);
+    let caused = id_of(&d, &codes::CHECK_WORKSPACE_ORPHANS, &check);
+    let lock = Place::new(Component::Workspace, WS2);
+    report(&d, &codes::GIT_LOCK_STALE, &lock);
+    let capped = id_of(&d, &codes::GIT_LOCK_STALE, &lock);
+    assert_eq!(fence(&d, &mut rx).await, Vec::new(), "both held back");
+    drop((d, rx));
+
+    let (d, mut rx) = start();
+    assert_eq!(next(&mut rx).await.finding, capped, "the cap's, once");
+    assert_eq!(fence(&d, &mut rx).await, Vec::new(), "the cause is open");
+    clock.advance(RATE_CAP);
+    d.dismiss(&cause).unwrap();
+    assert_eq!(next(&mut rx).await.finding, caused);
+    drop((d, rx));
+
+    let (d, mut rx) = start();
+    assert_eq!(fence(&d, &mut rx).await, Vec::new(), "each notified once");
+}
+
 /// QA-115 one notification per change: a caused finding that notified before its cause opened
 /// doesn't notify again when that cause closes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-115

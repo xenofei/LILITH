@@ -102,6 +102,7 @@ fn finding(key: &str, state: &str, verified_fixed_at_ms: Option<i64>) -> Row {
         came_back_after: None,
         ops: None,
         dismissed_at_ms: None,
+        notified: true,
     })
 }
 

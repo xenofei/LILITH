@@ -166,7 +166,8 @@ CREATE TABLE findings (
     claim TEXT,
     came_back_after TEXT,
     ops TEXT,
-    dismissed_at INTEGER
+    dismissed_at INTEGER,
+    notified INTEGER NOT NULL
 );
 CREATE INDEX findings_id ON findings (id);
 CREATE TABLE finding_keys (
@@ -250,7 +251,7 @@ CREATE TABLE meta (
 const CHECKED_COLUMNS: [(&str, &str); 3] = [
     ("finding_keys", "finding, op_key, last_at, runs"),
     ("occurrences", "run"),
-    ("findings", "ops, dismissed_at"),
+    ("findings", "ops, dismissed_at, notified"),
 ];
 
 /// Entry `v` takes the file from version `v` to `v + 1`.
@@ -371,6 +372,9 @@ pub struct FindingRow {
     pub ops: Option<String>,
     /// When it was last `dismissed`: its age once it is closed.
     pub dismissed_at_ms: Option<i64>,
+    /// Whether the notification for its newest change of state is settled: posted, or kept back
+    /// for good by the notifier's rules. One a cause or the rate cap holds back isn't.
+    pub notified: bool,
 }
 
 /// One occurrence row of a finding (Appendix M "An occurrence").
@@ -1093,7 +1097,7 @@ impl Store {
         };
         conn.prepare_cached(
             "SELECT key, id, code, place, state, first_at, last_at, occurrences, \
-             verified_fixed_at, snoozed_until, claim, came_back_after, ops, dismissed_at \
+             verified_fixed_at, snoozed_until, claim, came_back_after, ops, dismissed_at, notified \
              FROM findings",
         )
         .and_then(|mut stmt| {
@@ -1113,6 +1117,7 @@ impl Store {
                     came_back_after: r.get(11)?,
                     ops: r.get(12)?,
                     dismissed_at_ms: r.get(13)?,
+                    notified: r.get(14)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
@@ -1918,8 +1923,8 @@ fn insert(conn: &mut Connection, rows: &[Row]) -> rusqlite::Result<()> {
                 tx.prepare_cached(
                     "INSERT OR REPLACE INTO findings (key, id, code, place, state, first_at, \
                      last_at, occurrences, verified_fixed_at, snoozed_until, claim, \
-                     came_back_after, ops, dismissed_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                     came_back_after, ops, dismissed_at, notified) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 )?
                 .execute(params![
                     r.key,
@@ -1935,7 +1940,8 @@ fn insert(conn: &mut Connection, rows: &[Row]) -> rusqlite::Result<()> {
                     r.claim,
                     r.came_back_after,
                     r.ops,
-                    r.dismissed_at_ms
+                    r.dismissed_at_ms,
+                    r.notified
                 ])?;
             }
             Row::Key(r) => {

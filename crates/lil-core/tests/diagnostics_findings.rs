@@ -297,6 +297,7 @@ fn claimed(env: &TestEnv, clock: &Arc<FakeClock>, state: State) -> Arc<Diagnosti
             came_back_after: None,
             ops: None,
             dismissed_at_ms: None,
+            notified: true,
         })]);
     }
     let d = diagnostics(env, clock);
