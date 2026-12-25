@@ -428,7 +428,7 @@ fn walk_dir(
                 diagnostics.report(
                     &codes::STORE_FILE_UNUSABLE,
                     Op::of("index.list_folder"),
-                    &format!("The index can't list the folder {rel}, so its files are left out of search and lists: {e}"),
+                    &format!("The index can't list a folder, so its files are left out of search and lists ({e}): {rel}"),
                     json!({"path": rel}),
                 );
                 continue;
@@ -527,7 +527,7 @@ fn walk(
                         diagnostics.report(
                             &codes::STORE_FILE_UNUSABLE,
                             Op::of("index.look_at"),
-                            &format!("The index can't look at {path}, so it is left out of search and lists: {e}"),
+                            &format!("The index can't look at a file or folder, so it is left out of search and lists ({e}): {path}"),
                             json!({"path": path.as_str()}),
                         );
                     }
@@ -720,7 +720,7 @@ impl Judge {
                     &codes::STORE_FILE_UNUSABLE,
                     Op::of("index.look_at"),
                     &format!(
-                        "The index can't look at {}, so it is left out of search and lists: {e}",
+                        "The index can't look at a file, so it is left out of search and lists ({e}): {}",
                         w.rel
                     ),
                     json!({"path": w.rel.as_str()}),
@@ -810,7 +810,7 @@ impl Judge {
                     &codes::STORE_FILE_UNUSABLE,
                     Op::of("index.read_file"),
                     &format!(
-                        "The index can't read {}, so it is left out of search and lists: {e}",
+                        "The index can't read a file, so it is left out of search and lists ({e}): {}",
                         w.rel
                     ),
                     json!({"path": w.rel.as_str()}),

@@ -231,7 +231,7 @@ impl PowerSettings {
                 "suite.toml",
                 Op::of("settings.read_power"),
                 &format!(
-                    "suite.toml's [power] {key} = {text} is not usable, so its default stays."
+                    "A value under suite.toml's [power] is not usable, so its default stays: {key} = {text}"
                 ),
                 json!({"file": "suite.toml", "key": key}),
             );

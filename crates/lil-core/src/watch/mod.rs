@@ -1464,7 +1464,7 @@ impl Shared {
                     let diagnostics = self.store.diagnostics();
                     diagnostics.report(
                         &codes::INDEX_UNAVAILABLE, Op::of("index.note_needs_repair"),
-                        &format!("The index couldn't note that {path} needs repair, so lists may not show it yet: {e}"),
+                        &format!("The index couldn't note that a manifest needs repair, so lists may not show it yet ({e}): {path}"),
                         json!({"path": path.as_str()}),
                     );
                 }
@@ -1492,7 +1492,7 @@ impl Shared {
                     let diagnostics = self.store.diagnostics();
                     diagnostics.report(
                         &codes::INDEX_UNAVAILABLE, Op::of("index.note_missing"),
-                        &format!("The index couldn't note that {path} is missing, so lists may not show it yet: {e}"),
+                        &format!("The index couldn't note that a file is missing, so lists may not show it yet ({e}): {path}"),
                         json!({"path": path.as_str()}),
                     );
                 }
@@ -1525,7 +1525,7 @@ impl Shared {
                 &codes::INDEX_UNAVAILABLE,
                 Op::of("index.accept_change"),
                 &format!(
-                    "The index couldn't take in an outside change to {path}, so lists may lag: {e}"
+                    "The index couldn't take in an outside change to a file, so lists may lag ({e}): {path}"
                 ),
                 json!({"path": path.as_str()}),
             );

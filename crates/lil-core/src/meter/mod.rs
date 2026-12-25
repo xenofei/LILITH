@@ -1154,7 +1154,7 @@ async fn workspace_lines(
                     &codes::STORE_FILE_UNUSABLE,
                     Op::of("meter.read_usage_log"),
                     &format!(
-                        "The usage log {rel} can't be read, so usage summaries leave it out: {e}"
+                        "A usage log can't be read, so usage summaries leave it out ({e}): {rel}"
                     ),
                     json!({"path": rel.as_str()}),
                 );

@@ -774,7 +774,7 @@ impl SettingsStage for CascadeSettings {
                     Op::of(CASCADE),
                     &format!(
                         "A setting in a settings file is ignored ({}): {}",
-                        w.pointer, w.message
+                        w.message, w.pointer
                     ),
                     json!({"at": w.pointer}),
                 );
