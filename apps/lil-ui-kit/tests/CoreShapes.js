@@ -803,8 +803,8 @@ function resolvedOutside() {
 // The refusals, each in the core's words and with its `data` (projects/resolve.rs); one whose data
 // names an asset or a ref comes with that before it (lil-qt requests.rs named).
 function hashMismatch(ref, name, version, redirectedFrom) {
-    return refusalWith("ref.hash_mismatch", "The ref names a version with a content hash that version doesn't have: it "
-                       + "was renumbered or its files changed. asset.get lists its versions with their hashes. The "
+    return refusalWith("ref.hash_mismatch", "Ref " + ref + ": The ref names a version with a content hash that "
+                       + "version doesn't have: it was renumbered or its files changed. asset.get lists its versions with their hashes. The "
                        + "version: " + name + "@" + version,
                        {ref: ref, expected: "a".repeat(64), found: "b".repeat(64), redirected_from: redirectedFrom || []})
 }

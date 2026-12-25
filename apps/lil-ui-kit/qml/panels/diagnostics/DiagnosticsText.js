@@ -26,10 +26,10 @@ function aboutText(core, data) {
 }
 
 // Which projects and assets a finding is about, when its occurrences name more than one: the first
-// five, and how many more; else "".
+// five, and at least how many more (the list may not hold every occurrence); else "".
 function aboutLine(core, occurrences) {
     const names = Array.from(new Set((occurrences || []).map(o => aboutText(core, o.data)).filter(t => t !== ""))).sort()
-    const more = names.length > 5 ? " and " + (names.length - 5) + " more" : ""
+    const more = names.length > 5 ? " and at least " + (names.length - 5) + " more" : ""
     return names.length > 1 ? "It happened in more than one place: " + names.slice(0, 5).join(", ") + more : ""
 }
 
