@@ -144,8 +144,10 @@ pub mod heartbeats;
 pub mod panics;
 pub mod report;
 pub mod span;
+pub mod watched;
 
 pub use heartbeats::{AppHeartbeat, AppHeartbeats};
+pub use watched::spawn_watched;
 
 pub use report::{
     CORE_PROCESS, DiagnosticsSink, FailureLatch, Op, PlaceComponent, PlacedSink, Reporter,

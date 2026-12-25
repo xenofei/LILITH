@@ -12,6 +12,8 @@
 mod common;
 #[path = "backup_tools/doctor.rs"]
 mod doctor;
+#[path = "backup_tools/faults.rs"]
+mod faults;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};

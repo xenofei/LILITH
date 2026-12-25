@@ -149,7 +149,9 @@ use crate::backup::secret::{self, Secret, entry};
 use crate::backup::stage::StageMap;
 use crate::backup::status::{self, Known, Running, Status};
 use crate::backup::{BackupGuard, Shared, adding, restore, stage};
-use crate::events::{CORE_PROCESS, EventBus, FailureLatch, Op, PlaceComponent, PlacedSink};
+use crate::events::{
+    CORE_PROCESS, EventBus, FailureLatch, Op, PlaceComponent, PlacedSink, spawn_watched,
+};
 use crate::jobs::{
     JobCompletion, JobCtx, JobDone, JobFailure, JobFuture, JobHandler, JobSpec, JobSummary, Lane,
     Priority, cancelled_error,
@@ -477,7 +479,8 @@ impl Drop for UnsavedAdd {
                 let (backups, release) = (self.backups.clone(), self.release.take());
                 let (stands, released) = (self.stands, self.released);
                 // Not armed again: a fault in this task leaves the add to the next start.
-                rt.spawn(async move {
+                let sink = backups.events.diagnostics_sink();
+                spawn_watched(&rt, sink, "backup.end_dropped_add", async move {
                     let decided = if stands {
                         Decided::Stands
                     } else {
@@ -2520,7 +2523,9 @@ impl Backups {
                 .expect("the backup tools outlive their calls");
             let delivery = call.delivery;
             let closed = delivery.closed();
-            tokio::spawn(async move {
+            let rt = tokio::runtime::Handle::current();
+            let sink = self.events.diagnostics_sink();
+            spawn_watched(&rt, sink, "backup.settle_add", async move {
                 // A test may hold the add here, its answer stored and not yet known to have
                 // reached the app. Till the add stands or is undone, a retry with its key is
                 // refused ([`Backups::refuse_replay`]).
@@ -3643,6 +3648,8 @@ impl Backups {
             );
             return;
         };
+        self.diagnostics()
+            .passed(&codes::CORE_UPKEEP_FAILED, Op::of("backup.read_marks"));
         for id in stood(&marks) {
             tracing::info!(destination = %id, "a new backup drive's mark is cleared, so its acknowledgement was heard: the add stands");
             self.decided(&id, false).await;
@@ -3844,6 +3851,7 @@ impl Backups {
             );
             return Err(Left::Remnants);
         }
+        self.new_folder_gone(id);
         Ok(true)
     }
 
@@ -4717,6 +4725,7 @@ impl Backups {
         };
         let (root, repo_id, owned) = (volume.root, repo_id.map(str::to_string), id.to_string());
         if blocking(move || adding::undo(&root, &owned, repo_id.as_deref(), existed)).await {
+            self.new_folder_gone(id);
             Folders::Gone
         } else {
             tracing::warn!(
@@ -4726,12 +4735,20 @@ impl Backups {
             let diagnostics = self.diagnostics();
             diagnostics.report(
                 &codes::CORE_UPKEEP_FAILED,
-                Op::new("backup.undo_add", id),
+                Op::new("backup.remove_new_folder", id),
                 "The new folder of a backup drive that couldn't be added is still on the drive.",
                 json!({"destination": id}),
             );
             Folders::Stay
         }
+    }
+
+    /// The folders the add of `id` made are gone from its drive (QA-114).
+    fn new_folder_gone(&self, id: &str) {
+        self.diagnostics().settled(
+            &codes::CORE_UPKEEP_FAILED,
+            Op::new("backup.remove_new_folder", id),
+        );
     }
 
     /// Leaves the new drive `id`, its mark kept, to the left drives' retry as `remnant`
