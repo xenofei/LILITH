@@ -40,7 +40,7 @@ public:
     // Called from the GUI thread and the QML loader's.
     QUrl intercept(const QUrl &url, DataType type) override
     {
-        if (type == QmlFile) {
+        if (type == QmlFile || type == JavaScriptFile) {
             QMutexLocker lock(&m_mutex);
             if (!m_seen.contains(url)) {
                 m_seen.insert(url);

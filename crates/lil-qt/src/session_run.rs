@@ -3,12 +3,14 @@
 //! an app reports with no operation (`ui.frozen`, `ui.qt_warning`, `core.not_answering`).
 //!
 //! - **Only a session you used** is one ([`Run::finished`]): the shell's window was shown for
-//!   [`USED_FOR`] and took a key press or a click. Opening the app and closing it is none.
+//!   [`USED_FOR`], the PC's sleep not counted, and took a key press or a click. Opening the app
+//!   and closing it is none.
 //! - **Only a clean end** tells of it: the app writes it at close, behind the reports still
 //!   unsent ([`crate::diagnostics::save_unsent`]), so it reaches the core after every report of
 //!   its own session. An app that crashed or was killed, frozen or not, writes none, and another
 //!   build drops it with the rest of the file.
-//! - **What it ran:** the QML files it loaded, named as a warning's place names them, and
+//! - **What it ran:** the QML and JavaScript files it loaded, named as a warning's place names
+//!   them, and
 //!   whether the core answered: its calls did get answers, from one core of this build only, and
 //!   no silence was noticed.
 //! - **What it met:** each place where it reported one of the three codes, whether or not the
@@ -16,8 +18,9 @@
 
 use std::collections::BTreeSet;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use lil_platform::Clock;
 use lil_protocol::app::{AppMet, AppSession, AppSessionRun};
 use lil_protocol::session::BUILD_ID;
 use serde_json::Value;
@@ -36,9 +39,11 @@ pub fn run() -> MutexGuard<'static, Run> {
 #[derive(Debug, Default)]
 pub struct Run {
     began_ms: Option<i64>,
-    shown: Option<Instant>,
+    /// When the window was first shown, by the monotonic clock, and how long the PC had slept by
+    /// then.
+    shown: Option<(Duration, Duration)>,
     input: bool,
-    /// The URLs of the QML files loaded.
+    /// The URLs of the QML and JavaScript files loaded.
     files: BTreeSet<String>,
     met: BTreeSet<(String, String)>,
     /// The `instance_id` of the core that serves it.
@@ -68,9 +73,11 @@ impl Run {
         self.began_ms = now.ok().and_then(|d| i64::try_from(d.as_millis()).ok());
     }
 
-    /// The shell's window showed its first frame, at `now`.
-    pub fn window_shown(&mut self, now: Instant) {
-        self.shown.get_or_insert(now);
+    /// The shell's window showed its first frame now.
+    pub fn window_shown(&mut self, clock: &dyn Clock) {
+        if self.shown.is_none() {
+            self.shown = clock.slept().map(|slept| (clock.monotonic(), slept));
+        }
     }
 
     /// The window took a key press or a click.
@@ -78,7 +85,7 @@ impl Run {
         self.input = true;
     }
 
-    /// The QML engine loads the file at `url`.
+    /// The QML engine loads the file at `url`, QML or JavaScript.
     pub fn qml_file(&mut self, url: &str) {
         self.files.insert(url.to_string());
     }
@@ -106,10 +113,15 @@ impl Run {
         self.core_failed = true;
     }
 
-    /// The session as `app/diagnostics.report` takes it, when the app ends cleanly at `now`;
-    /// `None` for one you didn't use (module docs).
-    pub fn finished(&self, now: Instant) -> Option<Value> {
-        let shown = now.saturating_duration_since(self.shown?);
+    /// The session as `app/diagnostics.report` takes it, when the app ends cleanly now;
+    /// `None` for one you didn't use (module docs), or when the time asleep can't be read.
+    pub fn finished(&self, clock: &dyn Clock) -> Option<Value> {
+        let (since, slept) = self.shown?;
+        let asleep = clock.slept()?.saturating_sub(slept);
+        let shown = clock
+            .monotonic()
+            .saturating_sub(since)
+            .saturating_sub(asleep);
         if shown < USED_FOR || !self.input {
             return None;
         }
@@ -136,45 +148,71 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lil_testkit::FakeClock;
     use serde_json::json;
 
-    /// A run that began and used the app for as long as a session that counts.
-    fn used(shown: Instant) -> Run {
+    /// A run whose window was shown for `shown` by now, with input.
+    fn used(clock: &FakeClock, shown: Duration) -> Run {
         let mut run = Run::new();
         run.began();
-        run.window_shown(shown);
+        run.window_shown(clock);
         run.input();
+        clock.advance(shown);
         run
     }
 
     /// Opening the app and closing it tells of no session, nor does leaving it open unused.
     #[test] // spec: QA-114
     fn only_a_session_you_used_counts() {
-        let shown = Instant::now();
-        let end = shown + USED_FOR;
-        assert!(used(shown).finished(end).is_some());
-        let early = end.checked_sub(Duration::from_secs(1)).unwrap();
-        assert_eq!(used(shown).finished(early), None, "closed again");
-        let mut idle = used(shown);
+        let clock = &*FakeClock::new();
+        assert!(used(clock, USED_FOR).finished(clock).is_some());
+        let short = USED_FOR.checked_sub(Duration::from_secs(1)).unwrap();
+        assert_eq!(used(clock, short).finished(clock), None, "closed again");
+        let mut idle = used(clock, USED_FOR);
         idle.input = false;
-        assert_eq!(idle.finished(end), None, "no input");
-        let mut hidden = used(shown);
+        assert_eq!(idle.finished(clock), None, "no input");
+        let mut hidden = used(clock, USED_FOR);
         hidden.shown = None;
-        assert_eq!(hidden.finished(end), None, "no window");
+        assert_eq!(hidden.finished(clock), None, "no window");
     }
 
-    /// The session names the files it loaded as a warning's place names them, and what it met.
+    /// The PC's sleep is no use of the app, nor does an earlier one take anything off.
+    #[test] // spec: QA-114
+    fn time_asleep_is_not_use() {
+        let clock = &*FakeClock::new();
+        let hour = Duration::from_secs(3600);
+        clock.sleep(hour);
+        let short = USED_FOR.checked_sub(Duration::from_secs(1)).unwrap();
+        let run = used(clock, short);
+        clock.sleep(hour);
+        assert_eq!(run.finished(clock), None, "asleep for most of it");
+        clock.advance(Duration::from_secs(1));
+        assert!(run.finished(clock).is_some());
+        clock.set_slept_unreadable(true);
+        assert_eq!(run.finished(clock), None, "it may have slept");
+    }
+
+    /// The session names the files it loaded, QML and JavaScript, as a warning's place names them,
+    /// and what it met.
     #[test] // spec: QA-114, QA-118
     fn a_session_says_what_it_ran_and_met() {
-        let shown = Instant::now();
-        let mut run = used(shown);
+        let clock = &*FakeClock::new();
+        let mut run = used(clock, USED_FOR);
         let url = "qrc:/qt/qml/Lilith/UiKit/qml/shell/TopBar.qml";
+        let helper = "qrc:/qt/qml/Lilith/UiKit/qml/core/CoreCall.js";
         run.qml_file(url);
+        run.qml_file(helper);
         run.met("ui.qt_warning", "qml:apps/lil-ui-kit/qml/Main.qml:3");
-        let session = run.finished(shown + USED_FOR).unwrap()["session"].clone();
-        let at = crate::diagnostics::At::qt_message("qml", url, 7, "");
-        let file = session["files"][0].as_str().unwrap();
-        assert_eq!(at.place(), format!("qml:{file}:7"));
+        let session = run.finished(clock).unwrap()["session"].clone();
+        let at = |url| crate::diagnostics::At::qt_message("qml", url, 7, "");
+        let places: Vec<String> = [helper, url]
+            .map(|url| at(url).place().to_string())
+            .to_vec();
+        let files = session["files"].as_array().unwrap().iter();
+        let named: Vec<String> = files
+            .map(|f| format!("qml:{}:7", f.as_str().unwrap()))
+            .collect();
+        assert_eq!(named, places);
         assert_eq!(
             session["met"],
             json!([{"code": "ui.qt_warning", "place": "qml:apps/lil-ui-kit/qml/Main.qml:3"}])
@@ -185,11 +223,11 @@ mod tests {
     /// The core answered only when the app's calls were, by one core of this build throughout.
     #[test] // spec: QA-114, APP-034
     fn a_core_answered_only_as_one_throughout() {
-        let shown = Instant::now();
+        let clock = &*FakeClock::new();
         let answered = |act: &dyn Fn(&mut Run)| {
-            let mut run = used(shown);
+            let mut run = used(clock, USED_FOR);
             act(&mut run);
-            run.finished(shown + USED_FOR).unwrap()["session"]["core_answered"] == true
+            run.finished(clock).unwrap()["session"]["core_answered"] == true
         };
         let good = |run: &mut Run| {
             run.core_ready("i_1", BUILD_ID);
