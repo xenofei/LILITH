@@ -20,7 +20,9 @@ use lil_core::engines::comfyui::{ModelRef, PROMPT_KIND};
 use lil_core::events::EventBus;
 use lil_core::events::span::Span;
 use lil_core::store::FailPoints;
+use lil_core::telemetry::{HwSources, PowerSettings, Telemetry, TickMode};
 use lil_platform::Clock;
+use lil_platform::hw::{GpuFeatures, GpuSample, GpuSource, ThrottleReasons};
 use lil_protocol::{SpanKind, codes};
 use lil_testkit::{FakeClock, SeqIds, TestEnv};
 use rusqlite::{Connection, OpenFlags};
@@ -920,6 +922,109 @@ async fn a_finding_raised_while_serving_compares_with_the_previous_core_start() 
     );
     assert_eq!(run_findings(&env, "s2"), std::slice::from_ref(&id));
     assert!(run_findings(&env, "s1").is_empty());
+}
+
+/// QA-110: a finding's first occurrence outside a job shows what changed while the core ran, by
+/// that occurrence's own record. When that record lists model files and the core start's it is
+/// compared with lists none, the record of the core start it happened in stands in, so no model
+/// reads as added.
+#[tokio::test] // spec: QA-110
+async fn a_change_while_the_core_runs_shows_by_the_first_occurrences_own_record() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let place = |n: u8| Place::new(Component::Workspace, &format!("00000000000000a{n}"));
+    let id = |n: u8| finding_id(codes::USAGE_PENDING.code, &place(n));
+    let start = "[caps]\nmonthly = 20\n";
+    drop(session(&env, &clock, "s1", start).await);
+    let (d, bus) = session(&env, &clock, "s2", start).await;
+    env.suite_toml_set("[caps]\nmonthly = 30\n");
+    open_run(&d, &bus, "job:test.job", "j1").await;
+    d.run_closed("job:test.job", "j1", true);
+    d.report(&codes::USAGE_PENDING, place(1), "pending", Value::Null);
+    let shown = what_changed(&d, &id(1));
+    assert_eq!(shown["against"]["key"], "s1", "{shown}");
+    assert_eq!(
+        shown["fields"],
+        json!([{"field": "settings.caps.monthly", "change": "changed"}]),
+        "{shown}"
+    );
+
+    d.keep_record(&EnvRecord::of(&inputs(1_700_000_000, "2.11.0+cu130")));
+    d.report(&codes::USAGE_PENDING, place(2), "pending", Value::Null);
+    let shown = what_changed(&d, &id(2));
+    assert_eq!(shown["against"]["key"], "s1", "{shown}");
+    assert_eq!(shown["fields"], json!([]), "{shown}");
+}
+
+/// A GPU whose first sample waits until the test lets it go.
+struct SlowGpu(mpsc::Receiver<()>);
+
+impl GpuSource for SlowGpu {
+    fn sample(&mut self) -> std::io::Result<GpuSample> {
+        let _ = self.0.recv();
+        Ok(GpuSample {
+            name: "Test GPU".into(),
+            driver: "581.57".into(),
+            util_pct: 0,
+            power_mw: None,
+            power_instant_mw: None,
+            energy_mj: None,
+            temp_c: 40,
+            sm_clock_mhz: 0,
+            mem_clock_mhz: 0,
+            fan_pct: None,
+            throttle: ThrottleReasons(0),
+            vram_total_mib: 100,
+            vram_used_mib: 10,
+            sm_by_pid: Vec::new(),
+        })
+    }
+
+    fn features(&self) -> GpuFeatures {
+        GpuFeatures::default()
+    }
+}
+
+/// QA-110: the record a core start takes before the first hardware sample is in waits for it, so
+/// it has the graphics driver, and a later start's doesn't read as a driver added.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-110
+async fn a_record_taken_before_the_first_sample_has_the_driver() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let events = Arc::new(EventBus::new(clock.clone()));
+    let (go, gate) = mpsc::channel();
+    let telemetry = Telemetry::start(
+        HwSources {
+            gpu: Some(Box::new(SlowGpu(gate))),
+            ..HwSources::none()
+        },
+        env.env.local_dir().join("telemetry.db"),
+        clock.clone(),
+        PowerSettings::default(),
+        events.clone(),
+        TickMode::Real,
+    );
+    let d = Diagnostics::new(
+        env.env.clone(),
+        clock.clone(),
+        events,
+        DiagnosticsSources {
+            telemetry: Some(telemetry.clone()),
+            ..DiagnosticsSources::default()
+        },
+        Store::open(&store_path(&env), clock),
+    );
+    let taking = tokio::spawn({
+        let d = d.clone();
+        async move { d.environment(None).await }
+    });
+    // Whichever comes first: the record waits for the sample, which waits for this.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    go.send(()).unwrap();
+    let record = taking.await.unwrap();
+    assert_eq!(record.driver.as_deref(), Some("581.57"));
+    drop(go);
+    telemetry.shutdown().await.expect("telemetry.db closes");
 }
 
 /// QA-110 (the core start's session): an earlier core start whose session had the finding did

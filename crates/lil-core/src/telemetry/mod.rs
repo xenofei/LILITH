@@ -1243,6 +1243,14 @@ impl Telemetry {
         self.snapshot()
     }
 
+    /// Waits for the first sample of a sampler that samples by itself and has a GPU to read; in
+    /// manual mode, or with no GPU source, returns at once.
+    pub async fn first_sample(&self) {
+        if self.inner.mode == TickMode::Real && self.has_gpu() {
+            self.wait_for_samples(1).await;
+        }
+    }
+
     /// Takes `samples` samples now and returns the snapshot after them. A manual-mode call only
     /// (`test.hw_tick`): the real sampler ignores it and returns the current snapshot.
     pub async fn tick(&self, samples: u32) -> Snapshot {

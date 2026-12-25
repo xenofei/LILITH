@@ -156,6 +156,7 @@ use store::{ErrorRow, Row};
 pub use store::{STORE_FILE, Store};
 pub use tools::register_diagnostics_tools;
 
+use crate::engines::comfyui::INVENTORY_KIND;
 use crate::engines::tools::EnginesSlot;
 use crate::events::EventBus;
 use crate::events::{Op, PlaceComponent, Reporter};
@@ -788,6 +789,12 @@ impl JobCompletion for Diagnostics {
                 job.id.as_str(),
                 matches!(outcome, Outcome::Ok(_)),
             );
+            // An inventory read ComfyUI's version and nodes again: from now on they are the
+            // environment ([`envrecord`]).
+            if job.spec.kind == INVENTORY_KIND && matches!(outcome, Outcome::Ok(_)) {
+                let record = self.environment(None).await;
+                self.keep_record(&record);
+            }
         })
     }
 }

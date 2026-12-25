@@ -19,6 +19,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use lil_core::diagnostics::envrecord::CORE_START;
+use lil_core::diagnostics::{
+    Component, Diagnostics, DiagnosticsSources, Place, STORE_FILE, Store, finding_id,
+};
 use lil_core::engines::comfyui::inventory::{self, ModelFile};
 use lil_core::engines::comfyui::{INVENTORY_KIND, environment, prompt_spec};
 use lil_core::engines::{EngineState, EngineStatus, Engines};
@@ -36,7 +40,7 @@ use lil_core::workspace::WorkspaceHub;
 use lil_platform::fs::{FileIdentity, Probe, SystemProbe, VolumeInfo};
 use lil_platform::sockets::OsSockets;
 use lil_platform::{Clock, IdSource};
-use lil_protocol::CallerKind;
+use lil_protocol::{CallerKind, codes};
 use lil_testkit::{FakeClock, FakeComfy, SeqIds, TestEnv};
 use serde_json::{Value, json};
 
@@ -1857,6 +1861,87 @@ async fn environment_lists_changes_between_two_captures() {
     let view = serde_json::to_value(environment::environment(&rig.engines).await.unwrap()).unwrap();
     assert_eq!(view["captures"], json!([newer, older]));
     assert_eq!(view["changes"], changes);
+}
+
+/// QA-110: a custom node updated while the core runs shows in the "what changed" of a finding
+/// that first occurs after it, outside any job. A job that ran in between and used a model lists
+/// that model in its own record, and no such finding's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-110
+async fn a_node_updated_while_the_core_runs_shows_in_what_changed() {
+    let env = TestEnv::new();
+    let fake = FakeComfy::start();
+    attach(&env, &fake, true);
+    let node = fake.root().join("custom_nodes").join("pack-n");
+    let version = |v: &str| {
+        lil_testkit::files::write_file(
+            &node.join("pyproject.toml"),
+            format!("[project]\nname = \"pack-n\"\nversion = \"{v}\"\n").as_bytes(),
+        );
+    };
+    version("1.2.0");
+    lil_testkit::files::write_file(&fake.root().join(r"models\checkpoints\x.safetensors"), b"x");
+    fake.set_object_info(object_info(json!({})));
+    let rig = Rig::new(&env);
+    let clock = FakeClock::new();
+    let slot = Arc::new(std::sync::OnceLock::new());
+    let _ = slot.set(rig.engines.clone());
+    let d = Diagnostics::new(
+        env.env.clone(),
+        clock.clone(),
+        rig.events.clone(),
+        DiagnosticsSources {
+            engines: Some(slot),
+            ..DiagnosticsSources::default()
+        },
+        Store::open(&env.env.local_dir().join(STORE_FILE), clock.clone()),
+    );
+    rig.jobs.add_completion(d.clone());
+    rig.ready().await;
+    rig.observed().await;
+    for key in ["s1", "s2"] {
+        clock.advance(Duration::from_secs(60));
+        d.run_opened(CORE_START, key);
+        d.run_recorded(CORE_START, key, None).await;
+        d.run_closed(CORE_START, key, true);
+    }
+    let changed = |subject: &str| {
+        let place = Place::new(Component::Workspace, subject);
+        clock.advance(Duration::from_secs(1));
+        d.report(&codes::USAGE_PENDING, place.clone(), "pending", Value::Null);
+        let detail = d.finding(&finding_id(codes::USAGE_PENDING.code, &place));
+        let shown = serde_json::to_value(detail.unwrap().what_changed).unwrap();
+        assert_eq!(shown["against"]["kind"], CORE_START, "{shown}");
+        shown["fields"].clone()
+    };
+
+    version("1.3.0");
+    let scan = inventory::inventory_spec(1);
+    let scan = rig.jobs.submit(&rig.caller(), scan).await.unwrap();
+    assert_eq!(rig.done(&scan.job_id).await.status, JobStatus::Succeeded);
+    let updated = json!([{
+        "field": "comfyui.nodes.pack-n", "change": "changed", "was": "1.2.0", "now": "1.3.0",
+    }]);
+    assert_eq!(changed("0000000000000031"), updated);
+
+    let graph = graph_with(json!({
+        "3": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "x.safetensors"}},
+    }));
+    let id = rig.submit(graph).await;
+    rig.done(&id).await;
+    d.store().flush();
+    let record: String = rusqlite::Connection::open(env.env.local_dir().join(STORE_FILE))
+        .unwrap()
+        .query_row(
+            "SELECT record FROM env_records WHERE hash = (SELECT env_hash FROM runs WHERE key = ?1)",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        record.contains("x.safetensors"),
+        "the job used it: {record}"
+    );
+    assert_eq!(changed("0000000000000032"), updated);
 }
 
 #[test] // spec: CORE-130
