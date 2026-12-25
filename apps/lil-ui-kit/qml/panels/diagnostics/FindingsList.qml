@@ -80,6 +80,15 @@ LCard {
         }
     }
 
+    // Whether the keyboard is on finding `id`'s row; if so the list lets go of it, for the caller to
+    // put elsewhere, and a re-read doesn't take it back.
+    function letGo(id) {
+        if (_focusedId !== id)
+            return false
+        _focusedId = ""
+        return true
+    }
+
     title: "Findings"
 
     Column {

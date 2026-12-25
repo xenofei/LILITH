@@ -16,9 +16,10 @@
 // A `diagnostics/` link (APP-020: a notification's click, or any program's) opens a finding or the
 // list (showFinding), scrolled into view until you scroll. It runs, answers and closes nothing; a
 // finding Diagnostics doesn't hold leaves the list with a line that says so, until the panel is
-// no longer shown. A row pressed brings its page into view the same way. However a finding was
-// opened, it is seen once its page shows in the window in front, its heading in the scrolled view
-// (FindingDetail's `inFront`): opening the panel or its list marks nothing.
+// no longer shown. A row pressed brings its page into view the same way, and the keyboard with it,
+// unless the page's heading is in view already (openRow). However a finding was opened, it is seen
+// once its page shows in the window in front, its heading in the scrolled view (FindingDetail's
+// `inFront`): opening the panel or its list marks nothing.
 //
 // The export (QA-121): "Export diagnostics bundle" makes a preview (`diagnostics.bundle` with
 // `preview: true`, nothing written outside the diagnostics folder) and opens it over the panel
@@ -106,6 +107,8 @@ Rectangle {
 
     // The finding opened in the list, or "".
     property string selectedFinding
+    // The row pressed was left for its page, which isn't there yet.
+    property bool _leavingRow: false
     onSelectedFindingChanged: {
         if (selectedFinding !== "")
             findingsList.gone = false
@@ -140,6 +143,27 @@ Rectangle {
     function showJob(jobId) {
         if (shell)
             shell.openPanelOn("jobs", "showJob", jobId, true)
+    }
+
+    // Opens the finding of the row pressed. With its page's heading in view, the list and the
+    // keyboard stay where they are; else the page is scrolled to, and once the finding is there the
+    // keyboard follows from the row (_leaveRow).
+    function openRow(findingId) {
+        selectedFinding = findingId
+        // Places a page that was hidden until now.
+        sections.forceLayout()
+        _leavingRow = !findingDetail.headingInView
+        scroller.follow(_leavingRow ? findingDetail : null)
+        Qt.callLater(_leaveRow)
+    }
+
+    // Not once the view was scrolled away or the keyboard is elsewhere.
+    function _leaveRow() {
+        if (!_leavingRow || !findingDetail.finding)
+            return
+        _leavingRow = false
+        if (scroller.follows(findingDetail) && findingsList.letGo(selectedFinding))
+            findingDetail.takeFocus()
     }
 
     // Opens the finding a link names, or the list for "". A finding open already stays open under
@@ -491,7 +515,7 @@ Rectangle {
         Accessible.name: root.title + " figures"
 
         // The section a link or a row opened, kept at the top of the view as the sections over it
-        // fill, until the view is scrolled any other way.
+        // fill, until the view is scrolled any other way; null for none.
         property Item _followed: null
         property bool _following: false
         readonly property real _followedY: _followed ? Math.max(0, Math.min(_followed.y, contentHeight - height)) : -1
@@ -588,10 +612,7 @@ Rectangle {
                 readFailed: !!root.findingsRead.error
                 selectedId: root.selectedFinding
                 workspaceNames: root.workspaceNames
-                onSelected: findingId => {
-                    root.selectedFinding = findingId
-                    scroller.follow(findingDetail)
-                }
+                onSelected: findingId => root.openRow(findingId)
             }
 
             FindingDetail {
@@ -600,14 +621,15 @@ Rectangle {
                 core: root.core
                 active: root.shown
                 readonly property real headingTop: y + heading.y
+                readonly property bool headingInView: headingTop >= scroller.contentY
+                    && headingTop + heading.height <= scroller.contentY + scroller.height
+                onFindingChanged: Qt.callLater(root._leaveRow)
                 // By the window's focus item, which only the window with the keyboard has:
                 // `Window.active` also holds while a window over it (a floating panel) is the
                 // active one.
                 inFront: root.isOnScreen && root.Window.activeFocusItem !== null
                          && root.Window.window.visibility !== Window.Minimized
-                         && OpenPrompts.count === 0 && !bundlePreview.opened
-                         && headingTop >= scroller.contentY
-                         && headingTop + heading.height <= scroller.contentY + scroller.height
+                         && OpenPrompts.count === 0 && !bundlePreview.opened && headingInView
                 findingId: root.selectedFinding
                 workspaceNames: root.workspaceNames
                 onShowJob: jobId => root.showJob(jobId)
