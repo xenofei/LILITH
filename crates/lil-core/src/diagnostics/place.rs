@@ -1,6 +1,6 @@
 //! A finding's place (QA-113; PDF-R7; Appendix M "Places and finding ids"):
 //! `<component>:<subject>`, such as `engine:comfyui`, `volume:<volume GUID>`,
-//! `workspace:<workspace id>`, `process:lil-image`, `qml:<file>:<line>`, `qt:<category>`,
+//! `workspace:<workspace id>`, `process:lil-image`, `qml:<file>:<line> (<category>)`, `qt:<category>`,
 //! `check:<check id>`, `cap:<cap>` (`cap:monthly`, `cap:provider:<id>`),
 //! `hardware:<alert id>` (`hardware:gpu_spill`) or `file:<file name>` (`file:suite.toml`);
 //! QA-098's alerts are per cap and per alert id, and a finding about one file the core reads
@@ -29,7 +29,9 @@
 //!   [`crate::diagnostics::bundle`]), and the full form keeps it.
 //! - **A QML warning's file** (`qml:`) is kept exactly too: a name alone
 //!   or a relative path as it is (`Page2.qml` stays `Page2.qml`); an absolute path keeps its
-//!   last segment as it is when the shared list keeps that name, else is `<path>`, as above.
+//!   last segment as it is when the shared list keeps that name, else is `<path>`, as above. The
+//!   Qt category the app puts after it ([`qml_category`]) is read as a `qt:` place's is, so two
+//!   categories at one line are two places; a subject without one is a place too.
 //!   The rules below are for every other subject.
 //! - **The numbers in paths.** In a path a run with a digit is dropped too when it is all
 //!   digits or at least [`ID_CHARS`] long (a timestamp, a counter), and otherwise loses its
@@ -185,9 +187,30 @@ fn without_guids(s: &str) -> String {
     out
 }
 
-/// A QML warning's subject: `<file>:<line>`, the file kept as [`qml_file`] keeps it and the
-/// line as it is.
+/// A QML warning's subject and its Qt category, `<subject> (<category>)`; `None` when it ends in
+/// no such category.
+pub(crate) fn qml_category(s: &str) -> (&str, Option<&str>) {
+    s.strip_suffix(')')
+        .and_then(|s| s.rsplit_once(" ("))
+        .filter(|(subject, category)| {
+            !subject.is_empty() && !category.is_empty() && !category.contains([')', '/', '\\'])
+        })
+        .map_or((s, None), |(subject, category)| (subject, Some(category)))
+}
+
+/// A QML warning's subject: `<file>:<line> (<category>)`, the file kept as [`qml_file`] keeps it,
+/// the line as it is and the category as a `qt:` place's.
 fn qml(s: &str) -> String {
+    let (at, category) = qml_category(s);
+    let at = qml_at(at);
+    match category.map(clean).filter(|c| !c.is_empty()) {
+        Some(category) => format!("{at} ({category})"),
+        None => at,
+    }
+}
+
+/// `<file>:<line>` of a QML warning's subject.
+fn qml_at(s: &str) -> String {
     match s.rsplit_once(':') {
         Some((file, line))
             if !file.is_empty() && !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()) =>
@@ -463,6 +486,34 @@ mod tests {
         assert_eq!(
             place(Component::Process, "tmpl_loader-tmp_4f2a1c"),
             "process:tmpl_loader"
+        );
+    }
+
+    /// QA-118: a QML warning's category is part of its place, so two at one line are two; a file
+    /// name that ends in brackets, and a place with no category, stay as they are.
+    #[test] // spec: QA-118, QA-113
+    fn a_qml_places_category_tells_two_warnings_at_one_line_apart() {
+        for subject in [
+            "apps/lil-ui-kit/qml/Theme.qml:3 (default)",
+            "apps/lil-ui-kit/qml/Theme.qml:3 (qt.qml.binding)",
+            "apps/lil-ui-kit/qml/Theme.qml (default)",
+            "Page (2).qml:41 (js)",
+            "Page (2).qml:41",
+        ] {
+            assert_eq!(place(Component::Qml, subject), format!("qml:{subject}"));
+        }
+        assert_eq!(
+            place(Component::Qml, r"file:///D:/Clients/Sample/Main.qml:7 (js)"),
+            "qml:Main.qml:7 (js)"
+        );
+        assert_eq!(
+            place(Component::Qml, r"D:\Clients\Sample (js)"),
+            "qml:<path> (js)"
+        );
+        // Read as a Qt category is: an id in it goes.
+        assert_eq!(
+            place(Component::Qml, "Main.qml:7 (net.0123456789abcdef)"),
+            "qml:Main.qml:7 (net)"
         );
     }
 
