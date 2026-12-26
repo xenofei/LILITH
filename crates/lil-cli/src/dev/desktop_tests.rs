@@ -2515,6 +2515,7 @@ mod tests {
             r"$env:LIL_TESTBINS_DIR = Join-Path $In 'testbins'",
             r"$env:LIL_SANDBOX = '1'",
             r"$env:LIL_DEPLOY_DIR = 'C:\lil\deploy'",
+            r"$env:LIL_DEPLOY_DIR = Join-Path $Work 'deploy'",
             r"Copy-Item -LiteralPath $junit -Destination $Out",
             r"$env:LIL_KEEP_DIR = Join-Path $Out 'kept'",
             "shutdown /s /t 0",

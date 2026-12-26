@@ -18,8 +18,10 @@ kept\ (LIL_KEEP_DIR for the tests) says what happened in a test that failed: a f
 its logs, its diagnostics files and screenshots there itself, in a folder with its name; for a
 test that was killed, whose own folder is still there, this script does (Copy-TestLeftovers).
 
-desktop: copies src\ to C:\lil\work\src (nextest's store must be writable), creates
-C:\lil\work\bin (--extract-to fails on a missing folder) and runs the archive's ignored
+desktop: copies src\ to C:\lil\work\src (nextest's store must be writable) and the deploy folder
+to C:\lil\work\deploy (the core and the app know each other by their folder, so they start from
+the Sandbox's own disk, as an installed suite does), creates C:\lil\work\bin (--extract-to fails
+on a missing folder) and runs the archive's ignored
 desktop_* tests, without the host set (the toast and foreground tests, P4a-R39: they run on
 the PC with `lil dev desktop-tests --host`, because every token in the Sandbox is elevated).
 qml and grabs: runs each ctest.json command with Qt's bin on PATH, without QT_QPA_PLATFORM, with
@@ -128,6 +130,10 @@ try {
         New-Item -ItemType Directory -Force -Path $Work | Out-Null
         Copy-Item -LiteralPath (Join-Path $In 'src') -Destination (Join-Path $Work 'src') -Recurse -Force
         New-Item -ItemType Directory -Force -Path (Join-Path $Work 'bin') | Out-Null
+        if (Test-Path -LiteralPath $env:LIL_DEPLOY_DIR) {
+            Copy-Item -LiteralPath $env:LIL_DEPLOY_DIR -Destination (Join-Path $Work 'deploy') -Recurse -Force
+            $env:LIL_DEPLOY_DIR = Join-Path $Work 'deploy'
+        }
         # The desktop group without the host set (P4a-R39); the runner's unit tests check that
         # this is the filter it builds.
         $Filter = 'test(/^desktop_/) - (test(=desktop_toast_posts_under_the_shortcut_aumid) | test(=desktop_toasts_state_is_ready_on_this_pc) | test(=desktop_second_launch_comes_to_front) | test(=desktop_toast_url_brings_the_confirm_window_to_front))'
