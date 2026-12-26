@@ -8,7 +8,7 @@
 //! other entry is left untouched in the file and listed nowhere ([`load`]). One of the kind `b2`
 //! is reserved for the off-site part; every other one, whose kind or another field is missing or
 //! isn't valid, is a drive's damaged entry, of which only the id is known ([`read_all`]) and what is
-//! recorded of its backups ([`newest_ok`]).
+//! recorded of its backups ([`last_backup`]).
 //! No secret is ever in a record: the repository password is the secret store's entry named
 //! by the destination's id ([`super::secret::entry`]).
 //!
@@ -550,27 +550,43 @@ pub async fn workspace_ok(
     .await
 }
 
-/// When the newest backup of `workspace` (with none, of any) to one of the destinations `ids` was
-/// saved. The status line and `lil doctor` both count the drives' damaged entries ([`read_all`])
-/// this way.
+/// The last backup to some drives, as far as is known. The greater one is the one to tell, so of
+/// several drives' it is the maximum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LastBackup {
+    /// None is recorded.
+    None,
+    /// None is recorded, but a damaged entry's id isn't a destination's either, so what is recorded
+    /// of that drive can't be found.
+    NotKnown,
+    /// When it was saved.
+    At(i64),
+}
+
+/// The last backup of `workspace` (with none, of any) to one of the destinations `ids`. The status
+/// line and `lil doctor` both count the drives' damaged entries ([`read_all`]) this way.
 ///
 /// # Errors
 /// What is recorded of one of them can't be read, as any destination's.
-pub async fn newest_ok(
+pub async fn last_backup(
     db: &StateDb,
     ids: &[String],
     workspace: Option<&str>,
-) -> Result<Option<i64>, StateError> {
-    let mut newest = None;
+) -> Result<LastBackup, StateError> {
+    let mut last = LastBackup::None;
     for id in ids {
         let learned = learned(db, id).await?;
         let ok = match workspace {
             Some(workspace) => workspace_ok(db, id, workspace).await?,
             None => learned.last_ok,
         };
-        newest = newest.max(ok);
+        last = last.max(match ok {
+            Some(at) => LastBackup::At(at),
+            None if is_destination_id(id) => LastBackup::None,
+            None => LastBackup::NotKnown,
+        });
     }
-    Ok(newest)
+    Ok(last)
 }
 
 /// Records the repository's size.

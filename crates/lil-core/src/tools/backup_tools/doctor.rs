@@ -8,7 +8,7 @@ use lil_platform::volume::Volume;
 use super::{Backups, blocking, restic_error};
 use crate::backup::drive::{self, Found};
 use crate::backup::pin;
-use crate::backup::records::{self, Record};
+use crate::backup::records::{self, LastBackup, Record};
 use crate::backup::restic::{self, RepoAddr};
 use crate::backup::run;
 use crate::backup::secret::entry;
@@ -239,7 +239,7 @@ impl Backups {
         history: Vec<(String, bool)>,
         damaged: &[String],
     ) -> DoctorLine {
-        let mut newest_ok = None;
+        let mut last = LastBackup::None;
         let mut unread = false;
         let damaged = damaged.iter().map(|id| (id.clone(), true));
         for (id, read) in history.into_iter().chain(damaged) {
@@ -248,8 +248,8 @@ impl Backups {
                 continue;
             }
             let ids = std::slice::from_ref(&id);
-            match records::newest_ok(self.states.suite(), ids, Some(workspace)).await {
-                Ok(at) => newest_ok = newest_ok.max(at),
+            match records::last_backup(self.states.suite(), ids, Some(workspace)).await {
+                Ok(its) => last = last.max(its),
                 Err(e) => {
                     tracing::warn!(destination = %id, kind = e.kind(), "this workspace's backups to the drive can't be read");
                     unread = true;
@@ -257,14 +257,18 @@ impl Backups {
             }
         }
         let now = self.now();
-        let (state, found) = match newest_ok {
+        let (state, found) = match last {
             _ if unread => ("problem", DOCTOR_HISTORY_UNREAD.to_string()),
-            None => ("warning", "none yet".to_string()),
-            Some(at) if now - at >= status::WARN_AFTER_SECS => (
+            LastBackup::None => ("warning", "none yet".to_string()),
+            LastBackup::NotKnown => (
+                "warning",
+                "not known, because a backup drive's entry in suite.toml isn't valid".to_string(),
+            ),
+            LastBackup::At(at) if now - at >= status::WARN_AFTER_SECS => (
                 "warning",
                 format!("{} days ago; back up now", (now - at) / 86_400),
             ),
-            Some(at) => ("ok", status::when(now - at)),
+            LastBackup::At(at) => ("ok", status::when(now - at)),
         };
         DoctorLine::new("backup.age", state, format!("last backup: {found}"))
     }

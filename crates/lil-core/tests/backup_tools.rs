@@ -6925,7 +6925,10 @@ fn is_status_line(line: &str, spec: &str) -> bool {
         "Last backup failed: open the Backups panel to see why",
         "Backup drive not seen for 7 days",
         "Backing up…",
+        "LILITH can't tell when you last backed up: a backup drive's entry in suite.toml isn't valid",
     ];
+    let none_can_run =
+        ", but no backup can run now: a backup drive's entry in suite.toml isn't valid";
     for words in fixed {
         assert!(
             spec.contains(&format!("\"{words}")),
@@ -6936,6 +6939,7 @@ fn is_status_line(line: &str, spec: &str) -> bool {
         "\"Backed up <when>\"",
         "\"Backing up… <n>%\"",
         "\"Not backed up for <n> days\"",
+        &format!("\"Backed up <when>{none_can_run}\""),
     ] {
         assert!(spec.contains(form), "{form}: not in Appendix L");
     }
@@ -6948,7 +6952,9 @@ fn is_status_line(line: &str, spec: &str) -> bool {
             })
     };
     fixed.contains(&line)
-        || line.strip_prefix("Backed up ").is_some_and(when)
+        || line
+            .strip_prefix("Backed up ")
+            .is_some_and(|l| when(l.strip_suffix(none_can_run).unwrap_or(l)))
         || line
             .strip_prefix("Backing up… ")
             .and_then(|r| r.strip_suffix('%'))
@@ -7735,12 +7741,12 @@ fn every_backup_tool_line_is_plain_and_appendix_ls() {
     assert!(sites >= 8, "{sites} sites");
 }
 
-/// The six warning lines of `backup.status`, each reached through the status a
-/// destination's learned facts give, word for word as Appendix L writes them, its placeholders
-/// filled.
+/// The eight warning lines of `backup.status`, each reached through the status a
+/// destination's learned facts give, or the last backup of a damaged entry's drive, word for word
+/// as Appendix L writes them, its placeholders filled.
 #[test] // spec: APP-134
 fn every_warning_status_line_is_appendix_ls() {
-    use lil_core::backup::records::{LastRun, Learned, Record, RunOutcome, Step};
+    use lil_core::backup::records::{LastBackup, LastRun, Learned, Record, RunOutcome, Step};
     use lil_core::backup::status::{Known, State, status};
     let spec = appendix_l();
     const NOW: i64 = 1_900_000_000;
@@ -7804,6 +7810,28 @@ fn every_warning_status_line_is_appendix_ls() {
         failed_step: Some(Step::Retention),
         ..check.learned.last_run.clone().unwrap()
     });
+    let is = |known: &[Known], damaged: LastBackup, form: &str, filled: &str| {
+        assert!(
+            spec.contains(&format!("\"{form}\"")),
+            "{form}: not in Appendix L"
+        );
+        let s = status(known, damaged, None, NOW, false);
+        assert_eq!(
+            (s.state, s.line.as_str()),
+            (State::Warning, filled),
+            "{form}"
+        );
+        assert_owner_words("a warning status line", &s.line);
+    };
+    let not_known = "LILITH can't tell when you last backed up: a backup drive's entry in suite.toml isn't valid";
+    is(&[], LastBackup::NotKnown, not_known, not_known);
+    let why = "but no backup can run now: a backup drive's entry in suite.toml isn't valid";
+    is(
+        &[],
+        LastBackup::At(NOW - DAY),
+        &format!("Backed up <when>, {why}"),
+        &format!("Backed up 1 day ago, {why}"),
+    );
     for (k, form, filled) in [
         (
             check,
@@ -7836,17 +7864,7 @@ fn every_warning_status_line_is_appendix_ls() {
             format!("Old backups on Blue couldn't be removed: {message}"),
         ),
     ] {
-        assert!(
-            spec.contains(&format!("\"{form}\"")),
-            "{form}: not in Appendix L"
-        );
-        let s = status(std::slice::from_ref(&k), None, None, NOW, false);
-        assert_eq!(
-            (s.state, s.line.as_str()),
-            (State::Warning, filled.as_str()),
-            "{form}"
-        );
-        assert_owner_words("a warning status line", &s.line);
+        is(&[k], LastBackup::None, form, &filled);
     }
 }
 
