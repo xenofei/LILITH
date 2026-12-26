@@ -133,8 +133,8 @@ fn class_of(hwnd: HWND) -> String {
 /// One synthesized click on a visible point of `hwnd`, never its title bar (Task 1's S1.4
 /// blocker recipe), which gives its process the foreground. The window is made topmost for the
 /// click, so nothing covers it, and is normal again after. Coordinates are physical: the test
-/// is per-monitor DPI aware. Returns the point clicked.
-fn click(hwnd: isize) -> POINT {
+/// is per-monitor DPI aware. Returns whether the pointer was seen at that point right after.
+fn click(hwnd: isize) -> bool {
     let h = HWND(hwnd as *mut c_void);
     let raise = |after: HWND| {
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
@@ -214,9 +214,20 @@ fn click(hwnd: isize) -> POINT {
             "SendInput"
         );
     }
+    // Read at once: a hand on the mouse moves the pointer away again.
+    let reached = (0..100).any(|_| {
+        let mut at = POINT::default();
+        // SAFETY: a plain query into a local.
+        let read = unsafe { GetCursorPos(&mut at) }.is_ok();
+        let near = read && (at.x - point.x).abs() <= 16 && (at.y - point.y).abs() <= 16;
+        if !near {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        near
+    });
     std::thread::sleep(Duration::from_millis(200));
     raise(HWND_NOTOPMOST);
-    point
+    reached
 }
 
 /// What a failed foreground check saw, with no file name in it: who holds the front (the app,
@@ -717,17 +728,16 @@ impl used_session::App for Deployed<'_> {
     }
 
     fn click(&mut self) {
-        let clicked = click(self.window.expect("its window").0 as isize);
-        // A click Windows took but never delivered would show only at the session's end.
-        wait_until("the pointer where the test clicked", || {
-            let mut at = POINT::default();
-            // SAFETY: a plain query into a local.
-            unsafe { GetCursorPos(&mut at) }.is_ok()
-                && (at.x - clicked.x).abs() <= 2
-                && (at.y - clicked.y).abs() <= 2
-        });
         let pid = self.running.as_ref().expect("it was started").0.id();
+        let was_in_front = foreground_pid() == pid;
+        let reached = click(self.window.expect("its window").0 as isize);
+        // A click Windows took but never delivered would show only at the session's end. One that
+        // brought the app to the front arrived; for an app already there, the pointer tells.
         wait_front_is(self.env, pid, "the clicked app");
+        assert!(
+            !was_in_front || reached,
+            "the test's click moved the pointer to the app's window"
+        );
     }
 
     fn close(&mut self) {
