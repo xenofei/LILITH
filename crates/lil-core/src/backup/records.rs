@@ -551,8 +551,8 @@ pub async fn workspace_ok(
 }
 
 /// When the newest backup of `workspace` (with none, of any) to one of the destinations `ids` was
-/// saved. For the drives' damaged entries ([`read_all`]), which the status line and `lil doctor`
-/// both count this way.
+/// saved. The status line and `lil doctor` both count the drives' damaged entries ([`read_all`])
+/// this way.
 ///
 /// # Errors
 /// What is recorded of one of them can't be read, as any destination's.

@@ -239,23 +239,16 @@ impl Backups {
         history: Vec<(String, bool)>,
         damaged: &[String],
     ) -> DoctorLine {
-        let suite = self.states.suite();
+        let mut newest_ok = None;
         let mut unread = false;
-        let read = records::newest_ok(suite, damaged, Some(workspace)).await;
-        let mut newest_ok = read.unwrap_or_else(|e| {
-            tracing::warn!(
-                kind = e.kind(),
-                "the backups to a drive whose entry isn't valid can't be read"
-            );
-            unread = true;
-            None
-        });
-        for (id, read) in history {
+        let damaged = damaged.iter().map(|id| (id.clone(), true));
+        for (id, read) in history.into_iter().chain(damaged) {
             if !read {
                 unread = true;
                 continue;
             }
-            match records::workspace_ok(suite, &id, workspace).await {
+            let ids = std::slice::from_ref(&id);
+            match records::newest_ok(self.states.suite(), ids, Some(workspace)).await {
                 Ok(at) => newest_ok = newest_ok.max(at),
                 Err(e) => {
                     tracing::warn!(destination = %id, kind = e.kind(), "this workspace's backups to the drive can't be read");
