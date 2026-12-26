@@ -1,6 +1,7 @@
-//! What Diagnostics is told of an add that doesn't end as it should (QA-106, QA-114): a fault in
-//! any task the new drive passes through on its way to being settled, and the new folder that
-//! can't be removed. What becomes of the add itself is tested in `backup_tools.rs`.
+//! What Diagnostics is told of a step of an add, a reconnect or a remove that fails (QA-106,
+//! QA-114): a fault in any task the new drive passes through on its way to being settled, and
+//! what stays behind, whose finding is verified once it is gone or is no trouble any more. What
+//! becomes of the drive itself is tested in `backup_tools.rs`.
 
 use super::*;
 
@@ -25,6 +26,50 @@ fn findings(pipe: &mut RawPipe, code: &str) -> Vec<Value> {
         .filter(of_code)
         .map(|f| pipe.tool_ok("diagnostics.finding", json!({"id": f["id"]}), None))
         .collect()
+}
+
+/// Marks the one finding of the core's upkeep as fixed, and returns its id.
+fn mark_fixed(pipe: &mut RawPipe) -> Value {
+    let mut found = Vec::new();
+    wait_until("the failure is reported", || {
+        found = findings(pipe, "core.upkeep_failed");
+        !found.is_empty()
+    });
+    assert_eq!(found.len(), 1, "{found:?}");
+    let id = found[0]["finding"]["id"].clone();
+    pipe.tool_ok(
+        "diagnostics.mark_fixed",
+        json!({"id": id}),
+        Some(&next_key()),
+    );
+    assert_ne!(state_of(pipe, &id), "verified_fixed");
+    id
+}
+
+/// The state of the finding `id` now.
+fn state_of(pipe: &mut RawPipe, id: &Value) -> Value {
+    pipe.tool_ok("diagnostics.finding", json!({"id": id}), None)["finding"]["state"].clone()
+}
+
+/// The second write of `suite.toml` from now on fails, at the fail point its writes meet.
+fn second_toml_write_fails(fx: &Fx) {
+    let writes = AtomicUsize::new(0);
+    fx.fp.on(
+        "store.suite_toml",
+        Box::new(move || match writes.fetch_add(1, Ordering::SeqCst) {
+            1 => Err(std::io::Error::other("the test fails the write")),
+            _ => Ok(()),
+        }),
+    );
+}
+
+/// A core whose left drives' retry looks every 50 ms.
+fn quick_retry() -> Fx {
+    let mut fx = Fx::new();
+    fx.stop();
+    fx.away_poll = Some(Duration::from_millis(50));
+    fx.start();
+    fx
 }
 
 /// A panic in any task that holds a new drive whose add isn't settled is a `core.bug` that says
@@ -99,10 +144,7 @@ fn open_unremovable(path: &Path) -> std::io::Result<std::fs::File> {
 /// and once marked fixed it is verified when the retry has removed the folder.
 #[test] // spec: QA-114, OPS-050
 fn a_new_folder_that_stayed_is_verified_gone_by_the_retry() {
-    let mut fx = Fx::new();
-    fx.stop();
-    fx.away_poll = Some(Duration::from_millis(50));
-    fx.start();
+    let mut fx = quick_retry();
     let mut app = fx.app();
     wait_id_recorded(&fx);
     fx.store.refuse_set.store(true, Ordering::SeqCst);
@@ -127,22 +169,104 @@ fn a_new_folder_that_stayed_is_verified_gone_by_the_retry() {
     assert_eq!(added["error"]["code"], "store.io", "{added}");
     assert!(in_use.lock().unwrap().is_some(), "the folder was in use");
     let mut pipe = fx.cli();
-    let found = findings(&mut pipe, "core.upkeep_failed");
-    assert_eq!(found.len(), 1, "{found:?}");
-    let id = found[0]["finding"]["id"].clone();
-    pipe.tool_ok(
-        "diagnostics.mark_fixed",
-        json!({"id": id}),
-        Some(&next_key()),
-    );
+    let id = mark_fixed(&mut pipe);
 
     *in_use.lock().unwrap() = None;
     fx.retry_until("the retry removes the folder", || undone(&fx));
-    let mut state = Value::Null;
     wait_until("the finding is verified", || {
-        let read = pipe.tool_ok("diagnostics.finding", json!({"id": id}), None);
-        state = read["finding"]["state"].clone();
-        state == "verified_fixed"
+        state_of(&mut pipe, &id) == "verified_fixed"
+    });
+    drop((app, pipe));
+    fx.stop();
+}
+
+/// An add that failed can't take its drive out of the list again: once the retry has, the
+/// finding is verified.
+#[test] // spec: QA-114, OPS-050
+fn a_drive_that_stayed_listed_is_verified_gone_by_the_retry() {
+    let mut fx = quick_retry();
+    let mut app = fx.app();
+    wait_id_recorded(&fx);
+    fx.store.refuse_set.store(true, Ordering::SeqCst);
+    second_toml_write_fails(&fx);
+    let args = json!({"kind": "drive", "volume_guid": GUID});
+    let added = add_approved(&mut app, &args, &next_key());
+    assert_eq!(added["error"]["code"], "store.io", "{added}");
+    let mut pipe = fx.cli();
+    let id = mark_fixed(&mut pipe);
+
+    fx.retry_until("the retry undoes the add", || undone(&fx));
+    wait_until("the finding is verified", || {
+        state_of(&mut pipe, &id) == "verified_fixed"
+    });
+    drop((app, pipe));
+    fx.stop();
+}
+
+/// A reconnect that couldn't save the password can't take the drive out of the list again. The
+/// next one saves it, so the drive is rightly listed, and the finding is verified.
+#[test] // spec: QA-114, OPS-103
+fn a_drive_that_stayed_listed_is_settled_by_its_next_reconnect() {
+    let mut fx = Fx::new();
+    put_repository(&fx.drive.root2, "cccc3333", "2026-12-01T10:00:00Z");
+    let mut pipe = fx.cli();
+    wait_id_recorded(&fx);
+    fx.store.refuse_set.store(true, Ordering::SeqCst);
+    second_toml_write_fails(&fx);
+    let failed = reconnect(&mut pipe, GUID2, "cccc3333", SHEET);
+    assert_eq!(failed["error"]["code"], "store.io", "{failed}");
+    let id = mark_fixed(&mut pipe);
+
+    fx.store.refuse_set.store(false, Ordering::SeqCst);
+    let done = reconnect(&mut pipe, GUID2, "cccc3333", SHEET);
+    assert_eq!(done["status"], "ok", "{done}");
+    assert_eq!(done["added"], false, "it was listed: {done}");
+    assert_eq!(state_of(&mut pipe, &id), "verified_fixed");
+    drop(pipe);
+    fx.stop();
+}
+
+/// An add a stopped core left can't be undone, and then its drive is removed: nothing is left to
+/// undo, so the finding is verified.
+#[test] // spec: QA-114, OPS-050
+fn an_add_that_cant_be_undone_is_over_once_its_drive_is_removed() {
+    let mut fx = Fx::new();
+    let (dst, _) = leave_unseen(&mut fx);
+    fx.drive
+        .script(&[row(&["snapshots"], &[restic_failure("Fatal: it broke")], 1)]);
+    fx.start();
+    let mut app = fx.app();
+    let mut pipe = fx.cli();
+    let id = mark_fixed(&mut pipe);
+
+    let (removed, _) = approved(&mut app, "backup.destination_remove", json!({"id": dst}));
+    assert_eq!(removed["status"], "ok", "{removed}");
+    assert_eq!(state_of(&mut pipe, &id), "verified_fixed");
+    drop((app, pipe));
+    fx.stop();
+}
+
+/// The password of a removed drive stays in the store of passwords: the retry removes it, and
+/// the finding is verified.
+#[test] // spec: QA-114, OPS-051
+fn a_removed_drives_password_that_stayed_is_removed_by_the_retry() {
+    let mut fx = quick_retry();
+    let mut app = fx.app();
+    let dst = add_drive(&mut app)["destination"]["id"].clone();
+    let password = entry(dst.as_str().unwrap());
+    fx.store.refuse_remove.store(true, Ordering::SeqCst);
+    let (removed, _) = approved(&mut app, "backup.destination_remove", json!({"id": dst}));
+    assert_eq!(removed["status"], "ok", "{removed}");
+    assert!(fx.store.get(&password).unwrap().is_some());
+    let mut pipe = fx.cli();
+    let id = mark_fixed(&mut pipe);
+
+    fx.store.refuse_remove.store(false, Ordering::SeqCst);
+    fx.retry_until("the retry removes the password", || {
+        fx.store.get(&password).unwrap().is_none()
+    });
+    wait_until("the finding is verified", || {
+        state_of(&mut pipe, &id) == "verified_fixed"
     });
     drop((app, pipe));
     fx.stop();

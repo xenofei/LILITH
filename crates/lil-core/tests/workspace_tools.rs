@@ -24,10 +24,10 @@ use lil_core::tools::workspace_tools::{
 };
 use lil_core::workspace::{Access, WorkspaceHub, WorkspaceRef};
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
-use lil_platform::fs::{FileIdentity, Probe, SystemProbe, VolumeInfo};
+use lil_platform::fs::{FileIdentity, Probe, Share, SystemProbe, VolumeInfo};
 use lil_platform::{Clock, Env};
 use lil_testkit::files::{sha256_file, write_file};
-use lil_testkit::{FakeClock, RawPipe, SeqIds, TestApp, TestEnv, ensure_built};
+use lil_testkit::{FakeClock, HandleHolder, RawPipe, SeqIds, TestApp, TestEnv, ensure_built};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
@@ -2789,6 +2789,51 @@ fn filling_of(local: &Path) -> PathBuf {
         "{}.filling",
         local.file_name().unwrap().to_string_lossy()
     ))
+}
+
+/// A failed fill can't remove its temporary folder: once the next fill has, the finding is
+/// verified, with no further fill.
+#[test] // spec: QA-114, OPS-087
+fn a_failed_fills_temporary_folder_is_verified_gone_by_the_next_fill() {
+    let env = TestEnv::new();
+    let (ws, _) = restored(&env, "beside");
+    let local = env.workspace_local_dir(&ws);
+    let in_use = Arc::new(Mutex::new(None));
+    let fp = FailPoints::none();
+    {
+        let (in_use, fills) = (in_use.clone(), AtomicU64::new(0));
+        let file = filling_of(&local).join("snapshots").join("s1");
+        fp.on(
+            "restore.before_fill_rename",
+            Box::new(move || {
+                if fills.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return Ok(());
+                }
+                *in_use.lock().unwrap() = Some(HandleHolder::hold(&file, Share::None));
+                Err(io::Error::from(io::ErrorKind::StorageFull))
+            }),
+        );
+    }
+    let _core = core_with(&env, Arc::new(SystemProbe), fp);
+    let mut pipe = none(&env);
+    let out = create(&mut pipe, json!({"path": arg(&ws), "default": false}));
+    assert_eq!(out["status"], "ok", "{out}");
+    assert!(filling_of(&local).exists(), "it is in use");
+    let listed = pipe.tool_ok("diagnostics.findings", json!({}), None);
+    let mut found = listed["findings"].as_array().unwrap().iter();
+    let id = found
+        .find(|f| f["code"] == "core.upkeep_failed")
+        .unwrap_or_else(|| panic!("{listed}"))["id"]
+        .clone();
+    pipe.tool_ok("diagnostics.mark_fixed", json!({"id": id}), Some(&key()));
+
+    *in_use.lock().unwrap() = None;
+    let args = json!({"path": arg(&ws)});
+    let out = pipe.tool("workspace.set_default", args, Some(&key()));
+    assert_eq!(out["status"], "ok", "{out}");
+    assert!(!filling_of(&local).exists());
+    let now = pipe.tool_ok("diagnostics.finding", json!({"id": id}), None);
+    assert_eq!(now["finding"]["state"], "verified_fixed", "{now}");
 }
 
 /// A restored workspace whose local data fill fails part way leaves no local data folder and

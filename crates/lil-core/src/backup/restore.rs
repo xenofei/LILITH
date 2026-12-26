@@ -927,7 +927,8 @@ pub fn fill_local_data(
     };
     fsops::ensure_dir(parent).map_err(io)?;
     remove_filling(&filling).map_err(io)?;
-    diagnostics.passed(&codes::CORE_UPKEEP_FAILED, Op::of("backup.remove_filling"));
+    // Gone for good, and the next fill may never come.
+    diagnostics.settled(&codes::CORE_UPKEEP_FAILED, Op::of("backup.remove_filling"));
     let needed = bytes_in(&from).map_err(io)?;
     if let Ok(free) = free_bytes(parent)
         && free < needed
