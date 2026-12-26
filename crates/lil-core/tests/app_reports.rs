@@ -243,30 +243,42 @@ fn a_count_held_back_as_the_second_passes_is_recorded_once() {
     let clock = FakeClock::new();
     let _core = core(&env, &clock);
     let mut app = app(&env);
-    for round in 0..5 {
-        let place = format!("qml:Race{}.qml", char::from(b'A' + round));
+    let limited = |detail: &Value| -> u64 {
+        let rows = detail["occurrences"].as_array().expect("rows");
+        rows.iter()
+            .map(|r| r["data"]["limited"].as_u64().unwrap_or(0))
+            .sum()
+    };
+    let places: Vec<String> = ('A'..='E').map(|c| format!("qml:Race{c}.qml")).collect();
+    for place in &places {
         for _ in 0..4 {
-            report(&mut app, &place);
+            report(&mut app, place);
         }
         // The second passes; a report comes at once, while the flush may run.
         clock.advance(Duration::from_secs(1));
-        report(&mut app, &place);
-        // The flush looks at the clock at least every 250 ms: after a second more, it has.
-        std::thread::sleep(Duration::from_secs(1));
-        let detail = finding_at(&mut app, &place);
-        let rows = detail["occurrences"].as_array().expect("rows");
-        let limited: u64 = rows
-            .iter()
-            .map(|r| r["data"]["limited"].as_u64().unwrap_or(0))
-            .sum();
-        assert_eq!(limited, 3, "round {round}: {detail}");
+        report(&mut app, place);
+        // Recorded by the report or by the flush, whichever took it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let detail = finding_at(&mut app, place);
+            if limited(&detail) > 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the count wasn't recorded: {detail}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    // Once each, also after the flushes of the later rounds.
+    for place in &places {
+        let detail = finding_at(&mut app, place);
+        assert_eq!(limited(&detail), 3, "{detail}");
         // Two occurrences when the report carried the count; three when the flush took it (the
         // report then falls in the flush's row as a repeat, with nothing to carry).
         let occurrences = detail["finding"]["occurrences"].as_u64().unwrap();
-        assert!(
-            occurrences == 2 || occurrences == 3,
-            "round {round}: {detail}"
-        );
+        assert!(occurrences == 2 || occurrences == 3, "{detail}");
     }
 }
 
