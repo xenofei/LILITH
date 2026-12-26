@@ -2035,6 +2035,9 @@ async fn an_old_bundle_the_pruning_cannot_remove_is_a_finding() {
 /// The canary a job's arguments hold, a path in a fixture profile.
 const ARGS_CANARY: &str = r"C:\Users\Fake\Fake User\secret-args.txt";
 
+/// A private value a job's arguments hold, which no form of the bundle shows.
+const ARGS_EMAIL: &str = "args-canary@example.net";
+
 /// QA-084, QA-120: the shareable bundle, the default, holds a job's kind, status, error code
 /// and times, and never its arguments (nor `job_full.json`); a job of no scope is
 /// `job.unknown`, and no bundle is written for it.
@@ -2097,7 +2100,11 @@ fn full_bundle_has_them() {
     let env = TestEnv::new();
     let _core = CoreFixture::start(&env);
     let mut pipe = session(&env);
-    let id = failed_job(&mut pipe, ARGS_CANARY, "job-full");
+    let id = failed_job(
+        &mut pipe,
+        &format!("{ARGS_CANARY} {ARGS_EMAIL}"),
+        "job-full",
+    );
 
     // The full form only from a preview, asked for by name; its answer carries the warning.
     let direct = pipe.tool(
@@ -2158,9 +2165,10 @@ fn full_bundle_has_them() {
     assert!(
         entry["arguments"]["phases"][0]
             .as_str()
-            .is_some_and(|k| k.contains("secret-args.txt")),
+            .is_some_and(|k| k.contains("secret-args.txt") && k.contains("<redacted>")),
         "{entry}"
     );
+    assert!(!found["job_full.json"].contains(ARGS_EMAIL), "{entry}");
     assert_eq!(entry["untrusted"], true, "{entry}");
     assert!(found.contains_key("job.json"), "{full}");
 
@@ -2205,6 +2213,7 @@ fn full_bundle_has_them() {
     )
     .unwrap();
     assert_eq!(entry["arguments"]["fail"], "final", "{entry}");
+    assert!(!found["job_full.json"].contains(ARGS_EMAIL), "{entry}");
     assert!(found.contains_key("job.json"), "{full}");
 }
 
