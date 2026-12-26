@@ -128,10 +128,10 @@ try {
         # The remapped workspace must be writable for nextest's store, and --extract-to fails on
         # a missing folder.
         New-Item -ItemType Directory -Force -Path $Work | Out-Null
-        Copy-Item -LiteralPath (Join-Path $In 'src') -Destination (Join-Path $Work 'src') -Recurse -Force
+        Copy-Item -LiteralPath (Join-Path $In 'src') -Destination (Join-Path $Work 'src') -Recurse -Force -ErrorAction Stop
         New-Item -ItemType Directory -Force -Path (Join-Path $Work 'bin') | Out-Null
         if (Test-Path -LiteralPath $env:LIL_DEPLOY_DIR) {
-            Copy-Item -LiteralPath $env:LIL_DEPLOY_DIR -Destination (Join-Path $Work 'deploy') -Recurse -Force
+            Copy-Item -LiteralPath $env:LIL_DEPLOY_DIR -Destination (Join-Path $Work 'deploy') -Recurse -Force -ErrorAction Stop
             $env:LIL_DEPLOY_DIR = Join-Path $Work 'deploy'
         }
         # The desktop group without the host set (P4a-R39); the runner's unit tests check that

@@ -36,9 +36,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetSystemMetrics,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
-    IsIconic, IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    EnumWindows, GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST,
+    HWND_TOPMOST, IsIconic, IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     SetWindowPos, SwitchToThisWindow, WM_CLOSE, WindowFromPoint,
 };
@@ -133,8 +133,8 @@ fn class_of(hwnd: HWND) -> String {
 /// One synthesized click on a visible point of `hwnd`, never its title bar (Task 1's S1.4
 /// blocker recipe), which gives its process the foreground. The window is made topmost for the
 /// click, so nothing covers it, and is normal again after. Coordinates are physical: the test
-/// is per-monitor DPI aware.
-fn click(hwnd: isize) {
+/// is per-monitor DPI aware. Returns the point clicked.
+fn click(hwnd: isize) -> POINT {
     let h = HWND(hwnd as *mut c_void);
     let raise = |after: HWND| {
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
@@ -216,6 +216,7 @@ fn click(hwnd: isize) {
     }
     std::thread::sleep(Duration::from_millis(200));
     raise(HWND_NOTOPMOST);
+    point
 }
 
 /// What a failed foreground check saw, with no file name in it: who holds the front (the app,
@@ -716,7 +717,17 @@ impl used_session::App for Deployed<'_> {
     }
 
     fn click(&mut self) {
-        click(self.window.expect("its window").0 as isize);
+        let clicked = click(self.window.expect("its window").0 as isize);
+        // A click Windows took but never delivered would show only at the session's end.
+        wait_until("the pointer where the test clicked", || {
+            let mut at = POINT::default();
+            // SAFETY: a plain query into a local.
+            unsafe { GetCursorPos(&mut at) }.is_ok()
+                && (at.x - clicked.x).abs() <= 2
+                && (at.y - clicked.y).abs() <= 2
+        });
+        let pid = self.running.as_ref().expect("it was started").0.id();
+        wait_front_is(self.env, pid, "the clicked app");
     }
 
     fn close(&mut self) {

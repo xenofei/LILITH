@@ -685,7 +685,7 @@ fn run_sandbox(
     println!("Starting Windows Sandbox ({}).", l.wsb.display());
     println!(
         "Keep the PC unlocked until the run is done; the Sandbox's window may stay in the \
-         background."
+         background, but don't minimize it."
     );
     let handle = launcher
         .start(&l.wsb)
