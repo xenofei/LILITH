@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-> Written from the owner's decisions of 2026-12-12 and the spec of 2026-12-19 (§6.12). It waits for the owner's review ("Needs the owner", item 1). Paths and values marked "(read at dispatch)" are fixed by the task's fact gatherer before its implementer starts, as in plan 4c.
+> Written from the owner's decisions of 2026-12-12 and the spec of 2026-12-19 (§6.12). Paths and values marked "(read at dispatch)" are fixed by the task's fact gatherer before its implementer starts, as in plan 4c.
 
 **Goal:** Problems the suite notices are kept, explained and followed to their fix: findings in a local database that outlasts restarts, a code and an event for every background failure, an event log that follows every topic, diagnostics checks and six detectors that run by themselves and only report, "what changed" since the last run that worked, a plain page for every error code, working fix buttons, a quiet Diagnostics panel with one status line, notifications only for what needs you, a better bundle with a redaction preview, and seven build checks that keep all of it current.
 
@@ -335,7 +335,7 @@ Codes the tasks added to the registry's: `diagnostics.bundle_incomplete`, `core.
 **Files:** Modify: `crates/lil-protocol/src/explanations.toml` (a page per code), `crates/lil-protocol/tests/error_catalogue.rs` (the wording test), `dev/diagnostics-allow.toml` (Task 3's explanation rows removed).
 
 - [ ] Tests: `every_page_follows_the_wording_rules` (PDF-R13, each rule a named assertion); the catalogue check passes with no explanation row left.
-- [ ] Hand back ten sample pages for the owner's wording review ("Needs the owner", item 2).
+- [ ] Hand back ten sample pages for the owner's wording review ("Needs the owner", item 1).
 - [ ] Commit.
 
 ### Task 22: Known issues
@@ -366,7 +366,7 @@ Codes the tasks added to the registry's: `diagnostics.bundle_incomplete`, `core.
 **Files:** Modify: `apps/lil-ui-kit/qml/panels/diagnostics/DiagnosticsPanel.qml`, `DiagnosticsText.js` (fixes become `diagnostics.fix` calls); Create: `DiagnosticsStatus.qml`, `FindingsList.qml`, `FindingDetail.qml` (explanation, what changed, known issue, fixes, occurrences); `apps/lil-ui-kit/tests/tst_diagnostics.qml`, `grab_diagnostics.qml`.
 
 - [ ] Tests: the status line's three forms (QA-116, the exact words of the contract); findings grouped by code and place, needs-you first; a fix button calls `diagnostics.fix` and shows what it did, with Undo; a finding links to its code's page; no score anywhere; keyboard and screen-reader names.
-- [ ] Grabs for the owner's look review ("Needs the owner", item 3).
+- [ ] Grabs for the owner's look review ("Needs the owner", item 2).
 - [ ] Commit.
 
 ## Part F — the bundle and the redaction preview
@@ -419,6 +419,5 @@ Codes the tasks added to the registry's: `diagnostics.bundle_incomplete`, `core.
 
 ## Needs the owner (collected)
 
-1. **Review this plan.**
-2. **Taste:** the explanation pages' wording rules (Task 1) and ten sample pages (Task 21).
-3. **Taste:** the Diagnostics panel's look (Task 25's grabs).
+1. **Taste:** the explanation pages' wording rules (Task 1) and ten sample pages (Task 21).
+2. **Taste:** the Diagnostics panel's look (Task 25's grabs).
