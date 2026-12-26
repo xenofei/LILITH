@@ -594,6 +594,10 @@ pub struct Backups {
     /// look of [`Backups::retry_left`], at most [`Setup::away_poll`] ago: the words for them
     /// ([`Backups::still_checking`]) read this, never the volumes.
     away_here: Mutex<Vec<String>>,
+    /// The ids of the removed drives whose password's entry couldn't be removed, for the left
+    /// drives' retry ([`Backups::retry_passwords`]). A core that stops forgets them: the entry
+    /// then stays in Credential Manager.
+    passwords_left: Mutex<Vec<String>>,
     /// By destination id: each add that made the password whose entry left `open_adds`, for a
     /// late `backup/sheet_shown` ([`Backups::sheet_shown`]).
     settled_sheets: Mutex<std::collections::HashMap<String, SettledSheet>>,
@@ -1198,6 +1202,7 @@ impl Backups {
             held_keys: Mutex::new(Vec::new()),
             blind: Mutex::new(Vec::new()),
             away_here: Mutex::new(Vec::new()),
+            passwords_left: Mutex::new(Vec::new()),
             settled_sheets: Mutex::new(std::collections::HashMap::new()),
             open_adds: Mutex::new(Vec::new()),
             fresh_adds: Arc::new(AtomicUsize::new(0)),
@@ -2389,10 +2394,7 @@ impl Backups {
                 // announced as any change of the destinations is.
                 self.changed(Some(&id), None, None).await;
             } else {
-                self.diagnostics().settled(
-                    &codes::CORE_UPKEEP_FAILED,
-                    Op::new("backup.forget_destination", &id),
-                );
+                self.listing_settled(&id);
                 let folders = self
                     .undo(&plan.volume.guid, Some(&record.repo_id), &id, existed)
                     .await;
@@ -3196,10 +3198,64 @@ impl Backups {
             .settled(&codes::CORE_UPKEEP_FAILED, Op::new("backup.flag_mark", id));
     }
 
-    /// Nothing is left to undo of the add of `id`: what stopped its undo before is over (QA-114).
+    /// Nothing is left to undo of the add of `id`: what stopped its undo before is over, its
+    /// record that couldn't be taken out of the list too (QA-114).
     fn add_undone(&self, id: &str) {
         self.diagnostics()
             .settled(&codes::CORE_UPKEEP_FAILED, Op::new("backup.undo_add", id));
+        self.listing_settled(id);
+    }
+
+    /// The drive `id` is out of the list, or rightly in it: that it couldn't be taken out before
+    /// is over (QA-114).
+    fn listing_settled(&self, id: &str) {
+        self.diagnostics().settled(
+            &codes::CORE_UPKEEP_FAILED,
+            Op::new("backup.forget_destination", id),
+        );
+    }
+
+    /// Removes the password's entry of the removed drive `id`; one that can't be removed is
+    /// left to [`Backups::retry_passwords`].
+    fn remove_password(&self, id: &str) {
+        let diagnostics = self.diagnostics();
+        let op = Op::new("backup.remove_password", id);
+        let removed = self.shared.secrets.remove(&entry(id));
+        {
+            let mut left = self
+                .passwords_left
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            left.retain(|l| l != id);
+            if removed.is_err() {
+                left.push(id.to_string());
+            }
+        }
+        if let Err(e) = removed {
+            tracing::warn!(destination = %id, error = %e.0, "a removed backup destination's password entry couldn't be removed; the left drives' retry removes it");
+            diagnostics.report(
+                &codes::CORE_UPKEEP_FAILED,
+                op,
+                "The password of a backup drive you removed is still in Windows' Credential Manager, because it couldn't be removed.",
+                json!({"destination": id}),
+            );
+        } else {
+            diagnostics.settled(&codes::CORE_UPKEEP_FAILED, op);
+        }
+    }
+
+    /// Tries the entries [`Backups::remove_password`] left again. One whose drive `suite.toml`
+    /// lists (put back there by hand) is needed again, so it stays; none goes while that can't
+    /// be read.
+    fn retry_passwords(&self, left: Vec<String>) {
+        let Ok((records, damaged)) = records::read_all(&self.env) else {
+            return;
+        };
+        for id in left {
+            if !damaged.contains(&id) && !records.iter().any(|r| r.id == id) {
+                self.remove_password(&id);
+            }
+        }
     }
 
     /// Forgets the mark of the new drive `id` ([`records::clear_unseen`]): its sheet was
@@ -3517,7 +3573,8 @@ impl Backups {
     /// undo failed or whose add's key couldn't be released is decided again every
     /// [`Setup::left_retry`] ([`Backups::decide_left`]). It runs for as long as the core
     /// serves, so a drive left later (a live undo whose record couldn't be removed,
-    /// [`Backups::undo_add`]) is retried too, within [`Setup::left_retry`] after it was left;
+    /// [`Backups::undo_add`]) is retried too, within [`Setup::left_retry`] after it was left, as
+    /// is the password a removed drive left ([`Backups::retry_passwords`]);
     /// it ends when `stop` (the core's drain) is cancelled. Whether a retry is due is read on
     /// the core's clock (QA-031), so a test moves it; each look first hits the fail point
     /// `backup.left_look`, so a test counts the looks.
@@ -3531,13 +3588,19 @@ impl Backups {
             // A test counts the looks here; an error changes nothing.
             let _ = self.fp.hit("backup.left_look");
             let now = self.clock.monotonic();
-            if self.left().is_empty() {
+            let passwords = self
+                .passwords_left
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if self.left().is_empty() && passwords.is_empty() {
                 since = now;
                 continue;
             }
             let due = now.saturating_sub(since) >= self.setup.left_retry;
             if due {
                 since = now;
+                self.retry_passwords(passwords);
             }
             self.decide_left(hub, due).await;
         }
@@ -4254,6 +4317,7 @@ impl Backups {
             }
         };
         drop(password);
+        self.listing_settled(&id);
         tracing::info!(destination = %id, added, "a backup drive was reconnected");
         self.changed(Some(&id), None, None).await;
         Ok(BackupReconnectResult {
@@ -4855,25 +4919,10 @@ impl Backups {
                 trace,
             ));
         }
-        if let Err(e) = self.shared.secrets.remove(&entry(&record.id)) {
-            tracing::warn!(destination = %record.id, error = %e.0, "a removed backup destination's password entry couldn't be removed");
-            let diagnostics = self.diagnostics();
-            diagnostics.report(
-                &codes::CORE_UPKEEP_FAILED,
-                Op::new("backup.remove_password", &record.id),
-                "The password of a backup drive you removed is still in Windows' Credential Manager, because it couldn't be removed.",
-                json!({"destination": record.id}),
-            );
-        } else {
-            self.diagnostics().settled(
-                &codes::CORE_UPKEEP_FAILED,
-                Op::new("backup.remove_password", &record.id),
-            );
-        }
-        self.diagnostics().settled(
-            &codes::CORE_UPKEEP_FAILED,
-            Op::new("backup.forget_destination", &record.id),
-        );
+        self.remove_password(&record.id);
+        // Nothing of an add of this drive is left to undo, nor its mark to record.
+        self.add_undone(&record.id);
+        self.mark_flagged(&record.id);
         // A mark a stopped core left for it goes too, its drive left as it is; one whose add's
         // key isn't released yet stays, flagged, for the start that releases it.
         match marked {
