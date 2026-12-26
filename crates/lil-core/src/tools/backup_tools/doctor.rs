@@ -46,9 +46,14 @@ impl DoctorLine {
 /// The ids of the drives' checks: this, then the destination's id.
 pub(crate) const DRIVE_CHECK: &str = "backup.drive.";
 
-/// A drive's check alone when its entry in `suite.toml` isn't valid.
-const DRIVE_ENTRY_DAMAGED: &str =
-    "this wasn't checked: the drive's entry in suite.toml isn't valid; skipped";
+/// `backup.drive.<id>` of a drive whose entry in `suite.toml` isn't valid.
+fn entry_damaged(id: &str) -> DoctorLine {
+    DoctorLine::new(
+        &format!("{DRIVE_CHECK}{id}"),
+        "skipped",
+        "a backup drive wasn't checked: its entry in suite.toml isn't valid; skipped",
+    )
+}
 
 /// `backup.destinations` with no destination. The list was read, which is all its finding tells of.
 fn no_drive_yet() -> DoctorLine {
@@ -83,20 +88,21 @@ impl Backups {
 
     /// `lil doctor`'s backup checks (Appendix L "`lil doctor`'s backup checks"): `backup.restic`,
     /// then `backup.destinations` when there is no destination, one
-    /// `backup.drive.<destination id>` per destination, and `backup.age`, the newest backup of
-    /// `workspace` (the doctor's) on any of them. A drive's repository is opened with
+    /// `backup.drive.<destination id>` per destination, the damaged entries last, and
+    /// `backup.age`, the newest backup of `workspace` (the doctor's) on any drive that could be
+    /// read. A drive's repository is opened with
     /// `snapshots` (its operation open, a stale lock unlocked once), except while a run or
     /// restore is out. No path is in any detail.
     pub(crate) async fn doctor_checks(&self, workspace: &str) -> Vec<DoctorLine> {
         let mut checks = vec![self.restic_check().await];
-        let shown = match records::read(&self.env) {
-            Ok(records) => self.visible(records),
+        let (shown, damaged) = match records::read_all(&self.env) {
+            Ok((records, damaged)) => (self.visible(records), damaged),
             Err(why) => {
                 checks.push(destinations_unread(&why));
                 return checks;
             }
         };
-        if shown.is_empty() {
+        if shown.is_empty() && damaged.is_empty() {
             checks.push(no_drive_yet());
         }
         let volumes = self.volumes().await;
@@ -109,6 +115,7 @@ impl Backups {
                     .await,
             );
         }
+        checks.extend(damaged.iter().map(|id| entry_damaged(id)));
         checks.push(self.age_check(workspace, history).await);
         checks
     }
@@ -132,7 +139,7 @@ impl Backups {
             }
         };
         if id == "backup.destinations" {
-            return match shown.is_empty() {
+            return match shown.is_empty() && damaged.is_empty() {
                 true => no_drive_yet(),
                 false => line("ok", "backups: the list of backup drives can be read"),
             };
@@ -146,8 +153,8 @@ impl Backups {
             return self.age_check(workspace, history).await;
         }
         let drive = id.strip_prefix(DRIVE_CHECK);
-        if damaged.iter().any(|d| drive == Some(d)) {
-            return line("skipped", DRIVE_ENTRY_DAMAGED);
+        if let Some(id) = damaged.iter().find(|d| drive == Some(d.as_str())) {
+            return entry_damaged(id);
         }
         let Some((record, checking)) = shown.into_iter().find(|(r, _)| drive == Some(&r.id)) else {
             return line("skipped", "this backup drive was removed; skipped");

@@ -196,7 +196,7 @@ fn unreadable(why: impl std::fmt::Display) -> StoreError {
     }
 }
 
-/// Why `suite.toml`'s backup drives can't be read ([`read`]).
+/// Why `suite.toml`'s backup drives can't be read ([`read_all`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unreadable {
     /// The file can't be read.
@@ -244,19 +244,12 @@ pub fn load_all(env: &Env) -> Result<(Vec<Record>, Vec<String>), StoreError> {
     })
 }
 
-/// As [`load`], with why the drives can't be read for `lil doctor`.
+/// The records of [`load`], with the ids of the drive destinations whose record isn't valid, which
+/// are left out.
 ///
 /// # Errors
-/// The file can't be read, or the part that lists the backup drives is damaged.
-pub fn read(env: &Env) -> Result<Vec<Record>, Unreadable> {
-    read_all(env).map(|(records, _)| records)
-}
-
-/// As [`read`], with the ids of the drive destinations whose record isn't valid, which are left
-/// out.
-///
-/// # Errors
-/// As [`read`].
+/// Why the drives can't be read, for `lil doctor`: the file can't be, or the part that lists them
+/// is damaged.
 pub fn read_all(env: &Env) -> Result<(Vec<Record>, Vec<String>), Unreadable> {
     let text = match env.read_suite_toml() {
         Ok(text) => text,
