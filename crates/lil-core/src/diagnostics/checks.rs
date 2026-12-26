@@ -21,7 +21,8 @@
 //!   ([`CheckSources::git_versions`]), so no test depends on the machine's Git. `torch_build` (IMG-116; [`torch_build_of`]) reads ComfyUI's PyTorch build
 //!   from `/system_stats` at each run and fails for a CUDA build below [`CUDA_FLOOR`] and for
 //!   a build without CUDA; it needs the engine.
-//! - **A run** ([`Diagnostics::run_check`]): one check at a time, each inside an `internal`
+//! - **A run** ([`Diagnostics::run_check`]): one check at a time (a drive's takes a turn of its
+//!   own, one drive at a time, as it can take minutes), each inside an `internal`
 //!   span (its 10 s budget, so an overrun publishes `slow_operation`). A `problem` opens or
 //!   adds to the finding of its code at `check:<id>`, and so does an `info` of a check whose
 //!   code doesn't need you ([`Severity::Info`]): an `info` never opens a finding that needs
@@ -39,8 +40,11 @@
 //! - **`workspace.doctor`'s results** (and so `lil doctor`'s): each check it reports that
 //!   passes verifies that check's open finding, through `tools`' [`DoctorResults`] slot. It
 //!   opens one only for a `problem` of a check that never runs by itself
-//!   ([`Runs::DoctorOnly`]): nothing else would. Only a pass in the default workspace counts:
-//!   the findings are about it.
+//!   ([`Runs::DoctorOnly`]): nothing else would. Only a pass in the default workspace counts,
+//!   as the findings are about it, but for the backup tool, the list of drives and the drives,
+//!   which belong to no workspace. Two results of the backup checks count as another state
+//!   than `lil doctor` prints: a drive whose record of its backups can't be read is `skipped`,
+//!   as `backup.age` tells it, and a list of drives that could be read is `ok`, empty or not.
 //! - **By themselves** ([`run_by_themselves`]): at the core's start and when an app says hello,
 //!   the [`Runs::Start`] checks; when the core has been quiet for [`IDLE_AFTER`] with an app
 //!   connected (the lifecycle's quiet signal), the [`Runs::Start`] and [`Runs::Idle`] ones. A
@@ -211,6 +215,12 @@ impl Check {
             Some(drive) => self.id == DRIVES && drive.len() > 1 && drive.starts_with('.'),
             None => false,
         }
+    }
+
+    /// Whether it is about one workspace: every check is, but the backup checks that aren't
+    /// `backup.age`, as the tool, the list of drives and the drives belong to none.
+    fn of_a_workspace(&self) -> bool {
+        !matches!(self.run, CheckRun::Backup) || self.id == "backup.age"
     }
 
     /// Check `id` with `runs` and `run`, its code `check.<id>`, its severity from the code's
@@ -395,8 +405,11 @@ pub(super) struct CheckBeat {
 pub(super) struct CheckBook {
     pub(super) set: std::sync::OnceLock<Checks>,
     pub(super) last: std::sync::Mutex<BTreeMap<String, LastRun>>,
-    /// One check runs at a time.
+    /// One check runs at a time, but for the drives'.
     pub(super) one: tokio::sync::Mutex<()>,
+    /// One drive's check ([`DRIVES`]) runs at a time: it can take minutes, so no other check
+    /// waits for it.
+    one_drive: tokio::sync::Mutex<()>,
     /// How many check runs ended and `workspace.doctor` reports came, in this core's run
     /// ([`SharedReads`]).
     runs: AtomicU64,
@@ -425,6 +438,7 @@ impl CheckBook {
             set: std::sync::OnceLock::new(),
             last: std::sync::Mutex::new(last),
             one: tokio::sync::Mutex::new(()),
+            one_drive: tokio::sync::Mutex::new(()),
             runs: AtomicU64::new(0),
             app_started: Arc::new(tokio::sync::Notify::new()),
         }
@@ -563,11 +577,16 @@ impl Diagnostics {
         Some(self.run_one(&check, id, &mut SharedReads::default()).await)
     }
 
-    /// Runs `check` as `id` (its own, or a drive's), one at a time, inside an `internal` span
+    /// Runs `check` as `id` (its own, or a drive's), one at a time (a drive's: one drive's at a
+    /// time), so no check runs twice at once, inside an `internal` span
     /// (module docs). The span ends when the run does, also when it is dropped mid-run (a drain
     /// stops the loop).
     async fn run_one(&self, check: &Check, id: &str, shared: &mut SharedReads) -> CheckRan {
-        let _one = lil_platform::timing::waited("another check", self.checks.one.lock()).await;
+        let turn = match check.id {
+            DRIVES => &self.checks.one_drive,
+            _ => &self.checks.one,
+        };
+        let _one = lil_platform::timing::waited("another check", turn.lock()).await;
         // Another run or a `workspace.doctor` report since this pass's last check read anew: a
         // result of before it could undo what it verified.
         let before = self.checks.runs.load(Ordering::SeqCst);
@@ -753,19 +772,22 @@ impl Diagnostics {
             .collect()
     }
 
-    /// `workspace.doctor` reported `checks` of the workspace `workspace_id` (module docs): when
-    /// that is the default one, each that passes verifies its check's open finding, as a run of
-    /// the check would, and a `problem` of a check that never runs by itself opens one. It
-    /// publishes no `check_ran`.
+    /// `workspace.doctor` reported `checks` of the workspace `workspace_id` (module docs): each
+    /// that passes verifies its check's open finding, as a run of the check would, and a
+    /// `problem` of a check that never runs by itself opens one; one about a workspace
+    /// ([`Check::of_a_workspace`]) only when that is the default one. It publishes no
+    /// `check_ran`.
     fn doctor_reported(&self, workspace_id: &str, checks: &[DoctorCheck]) {
-        if self.doctor().and_then(DoctorChecks::default_id).as_deref() != Some(workspace_id) {
-            return;
-        }
+        let default = self.doctor().and_then(DoctorChecks::default_id);
+        let of_default = default.as_deref() == Some(workspace_id);
         self.checks.runs.fetch_add(1, Ordering::SeqCst);
         for c in checks {
             let Some(check) = self.check_set().list.iter().find(|k| k.covers(&c.id)) else {
                 continue;
             };
+            if check.of_a_workspace() && !of_default {
+                continue;
+            }
             let state = CheckState::of(&c.state);
             if check.runs == Runs::DoctorOnly || passes(check, state) {
                 self.raise_or_pass(check, &c.id, state, &c.detail, None);

@@ -161,7 +161,7 @@ use crate::store::{Access, FailPoints, fsops};
 use crate::workspace::WorkspaceHub;
 
 mod doctor;
-pub(crate) use doctor::DRIVE_CHECK;
+pub(crate) use doctor::{DRIVE_CHECK, DoctorLine};
 
 /// The module every backup tool declares.
 pub const BACKUP_MODULE: &str = "backup";
