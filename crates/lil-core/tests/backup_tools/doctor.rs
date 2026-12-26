@@ -5,7 +5,7 @@
 use super::*;
 
 /// The finding of the drive check `id` (`backup.drive.<destination id>`), if there is one.
-fn drive_finding(fx: &Fx, id: &str) -> Option<Value> {
+pub(super) fn drive_finding(fx: &Fx, id: &str) -> Option<Value> {
     finding_at(&mut fx.cli(), id)
 }
 
@@ -18,7 +18,7 @@ fn finding_at(pipe: &mut RawPipe, id: &str) -> Option<Value> {
 }
 
 /// `diagnostics.check_run` of `id`: the whole answer.
-fn check_run(fx: &Fx, id: &str) -> Value {
+pub(super) fn check_run(fx: &Fx, id: &str) -> Value {
     check_run_over(&mut fx.cli(), id)
 }
 
@@ -517,7 +517,7 @@ fn a_backup_check_keeps_its_finding_in_step() {
 }
 
 /// The backup checks `diagnostics.checks` lists, each with when it runs by itself.
-fn listed(fx: &Fx) -> Vec<(String, String)> {
+pub(super) fn listed(fx: &Fx) -> Vec<(String, String)> {
     let checks = fx.cli().tool_ok("diagnostics.checks", json!({}), None);
     let mut backups = Vec::new();
     for c in checks["checks"].as_array().unwrap() {
@@ -610,79 +610,6 @@ fn a_removed_drives_finding_is_not_checked_any_more() {
         unknown["error"]["code"], "diagnostics.finding_unknown",
         "{unknown}"
     );
-    drop(app);
-    fx.stop();
-}
-
-/// What a drive's check says when its entry in `suite.toml` is damaged, alone and in `lil doctor`.
-const ENTRY_DAMAGED: &str =
-    "a backup drive wasn't checked: its entry in suite.toml isn't valid; skipped";
-
-/// `lil doctor` says of a drive whose entry in `suite.toml` is damaged that it wasn't checked, beside
-/// a good drive and alone, and never that there is no backup drive.
-#[test] // spec: OPS-103
-fn the_doctor_says_that_a_damaged_entry_wasnt_checked() {
-    let mut fx = Fx::new();
-    let mut app = fx.app();
-    let bad = add_drive(&mut app)["destination"]["id"].clone();
-    let (good, _) = approved(
-        &mut app,
-        "backup.destination_add",
-        json!({"kind": "drive", "volume_guid": GUID2}),
-    );
-    let good = good["structured"]["destination"]["id"].clone();
-    let (bad, good) = (bad.as_str().unwrap(), good.as_str().unwrap());
-    damage_entry(&fx, bad);
-    let damaged = line(&format!("backup.drive.{bad}"), "skipped", ENTRY_DAMAGED);
-    let after_restic = |fx: &Fx| -> Vec<(String, String)> {
-        let lines = backup_lines(fx).into_iter().skip(1);
-        lines.map(|(id, state, _)| (id, state)).collect()
-    };
-    let is = |id: &str, state: &str| (id.to_string(), state.to_string());
-    assert!(backup_lines(&fx).contains(&damaged));
-    assert_eq!(
-        after_restic(&fx),
-        [
-            is(&format!("backup.drive.{good}"), "ok"),
-            is(&damaged.0, "skipped"),
-            is("backup.age", "warning"),
-        ]
-    );
-
-    let (removed, _) = approved(&mut app, "backup.destination_remove", json!({"id": good}));
-    assert_eq!(removed["status"], "ok", "{removed}");
-    assert_eq!(
-        after_restic(&fx),
-        [is(&damaged.0, "skipped"), is("backup.age", "warning")]
-    );
-    let alone = check_run(&fx, "backup.destinations");
-    assert_eq!(alone["structured"]["check"]["state"], "ok", "{alone}");
-    drop(app);
-    fx.stop();
-}
-
-/// A drive whose entry in `suite.toml` is damaged is listed all the same: its finding counts as
-/// before, and its check says why it looked at nothing, never that the drive was removed.
-#[test] // spec: QA-113, QA-116, OPS-103
-fn a_drive_whose_entry_is_damaged_wasnt_removed() {
-    let mut fx = Fx::new();
-    let mut app = fx.app();
-    let dst = add_drive(&mut app)["destination"]["id"].clone();
-    let id = format!("backup.drive.{}", dst.as_str().unwrap());
-    fx.drive.script(&[row(&["snapshots"], &[], 12)]);
-    let found = check_run(&fx, &id)["structured"]["finding"]["id"].clone();
-
-    damage_entry(&fx, dst.as_str().unwrap());
-    let f = drive_finding(&fx, &id).expect("the drive's finding");
-    assert_ne!(f["not_checked"], true, "{f}");
-    assert!(listed(&fx).iter().any(|(listed, _)| *listed == id));
-    let ran = check_run(&fx, &id);
-    assert_eq!(
-        ran["structured"]["check"],
-        json!({"id": id, "state": "skipped", "detail": ENTRY_DAMAGED})
-    );
-    let f = drive_finding(&fx, &id).unwrap();
-    assert_eq!((&f["id"], &f["state"]), (&found, &json!("new")));
     drop(app);
     fx.stop();
 }

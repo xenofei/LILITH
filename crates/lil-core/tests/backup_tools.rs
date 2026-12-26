@@ -10,6 +10,8 @@
 //! durations are failure deadlines only (QA-031).
 
 mod common;
+#[path = "backup_tools/damaged_entry.rs"]
+mod damaged_entry;
 #[path = "backup_tools/doctor.rs"]
 mod doctor;
 #[path = "backup_tools/faults.rs"]
@@ -7838,7 +7840,7 @@ fn every_warning_status_line_is_appendix_ls() {
             spec.contains(&format!("\"{form}\"")),
             "{form}: not in Appendix L"
         );
-        let s = status(std::slice::from_ref(&k), None, NOW, false);
+        let s = status(std::slice::from_ref(&k), None, None, NOW, false);
         assert_eq!(
             (s.state, s.line.as_str()),
             (State::Warning, filled.as_str()),

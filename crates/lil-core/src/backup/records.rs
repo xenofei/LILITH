@@ -4,9 +4,11 @@
 //! **The record** ([`Record`]) is the table `[backup.destinations.<id>]` of `suite.toml`, where
 //! `<id>` is `dst_` and 8 random lowercase hex characters ([`new_id`]). The core writes it with
 //! targeted edits that keep every other key, comment and the order
-//! ([`crate::store::set_backup_destination`]). The local part reads only the kind `drive`: a
-//! table of another kind (`b2` is reserved for the off-site part), or one that lacks a field
-//! or holds one that isn't valid, is left untouched in the file and listed nowhere ([`load`]).
+//! ([`crate::store::set_backup_destination`]). The local part reads only the kind `drive`: any
+//! other table is left untouched in the file and listed nowhere ([`load`]). One of the kind `b2`
+//! is reserved for the off-site part; every other one, whose kind or another field is missing or
+//! isn't valid, is a drive's damaged entry, of which only the id is known ([`read_all`]) and what is
+//! recorded of its backups ([`newest_ok`]).
 //! No secret is ever in a record: the repository password is the secret store's entry named
 //! by the destination's id ([`super::secret::entry`]).
 //!
@@ -36,6 +38,9 @@ use crate::store::{FailPoints, StoreError};
 
 /// The kind of a drive destination.
 pub const KIND_DRIVE: &str = "drive";
+
+/// The kind reserved for the off-site part (Appendix L).
+const KIND_B2: &str = "b2";
 
 /// The longest label, in characters (Appendix L).
 pub const LABEL_MAX_CHARS: usize = 64;
@@ -244,8 +249,8 @@ pub fn load_all(env: &Env) -> Result<(Vec<Record>, Vec<String>), StoreError> {
     })
 }
 
-/// The records of [`load`], with the ids of the drive destinations whose record isn't valid, which
-/// are left out.
+/// The records of [`load`], with the ids of the drives' damaged entries, which are left out
+/// (module docs).
 ///
 /// # Errors
 /// Why the drives can't be read, for `lil doctor`: the file can't be, or the part that lists them
@@ -266,10 +271,8 @@ pub fn read_all(env: &Env) -> Result<(Vec<Record>, Vec<String>), Unreadable> {
     for (id, fields) in &tables {
         match Record::from_fields(id, fields) {
             Some(record) => records.push(record),
-            None if fields.iter().any(|(k, v)| k == "kind" && v == KIND_DRIVE) => {
-                left_out.push(id.clone());
-            }
-            None => {}
+            None if fields.iter().any(|(k, v)| k == "kind" && v == KIND_B2) => {}
+            None => left_out.push(id.clone()),
         }
     }
     Ok((records, left_out))
@@ -547,6 +550,29 @@ pub async fn workspace_ok(
     .await
 }
 
+/// When the newest backup of `workspace` (with none, of any) to one of the destinations `ids` was
+/// saved. For the drives' damaged entries ([`read_all`]), which the status line and `lil doctor`
+/// both count this way.
+///
+/// # Errors
+/// What is recorded of one of them can't be read, as any destination's.
+pub async fn newest_ok(
+    db: &StateDb,
+    ids: &[String],
+    workspace: Option<&str>,
+) -> Result<Option<i64>, StateError> {
+    let mut newest = None;
+    for id in ids {
+        let learned = learned(db, id).await?;
+        let ok = match workspace {
+            Some(workspace) => workspace_ok(db, id, workspace).await?,
+            None => learned.last_ok,
+        };
+        newest = newest.max(ok);
+    }
+    Ok(newest)
+}
+
 /// Records the repository's size.
 ///
 /// # Errors
@@ -818,7 +844,7 @@ mod tests {
             assert_eq!(Record::from_fields(&bad.id, &fields(&bad)), None, "row {i}");
         }
         let mut b2 = fields(&r);
-        b2[0].1 = "b2".into();
+        b2[0].1 = KIND_B2.into();
         assert_eq!(Record::from_fields(&r.id, &b2), None, "only drives");
         assert!(valid_label(&"é".repeat(64)));
     }

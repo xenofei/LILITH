@@ -89,10 +89,9 @@ impl Backups {
     /// `lil doctor`'s backup checks (Appendix L "`lil doctor`'s backup checks"): `backup.restic`,
     /// then `backup.destinations` when there is no destination, one
     /// `backup.drive.<destination id>` per destination, the damaged entries last, and
-    /// `backup.age`, the newest backup of `workspace` (the doctor's) on any drive that could be
-    /// read. A drive's repository is opened with
-    /// `snapshots` (its operation open, a stale lock unlocked once), except while a run or
-    /// restore is out. No path is in any detail.
+    /// `backup.age`, the newest backup of `workspace` (the doctor's) on any of them. A drive's
+    /// repository is opened with `snapshots` (its operation open, a stale lock unlocked once),
+    /// except while a run or restore is out. No path is in any detail.
     pub(crate) async fn doctor_checks(&self, workspace: &str) -> Vec<DoctorLine> {
         let mut checks = vec![self.restic_check().await];
         let (shown, damaged) = match records::read_all(&self.env) {
@@ -116,7 +115,7 @@ impl Backups {
             );
         }
         checks.extend(damaged.iter().map(|id| entry_damaged(id)));
-        checks.push(self.age_check(workspace, history).await);
+        checks.push(self.age_check(workspace, history, &damaged).await);
         checks
     }
 
@@ -150,7 +149,7 @@ impl Backups {
                 let read = self.learned_of(&record).await.is_some();
                 history.push((record.id, read));
             }
-            return self.age_check(workspace, history).await;
+            return self.age_check(workspace, history, &damaged).await;
         }
         let drive = id.strip_prefix(DRIVE_CHECK);
         if let Some(id) = damaged.iter().find(|d| drive == Some(d.as_str())) {
@@ -233,16 +232,30 @@ impl Backups {
     }
 
     /// `backup.age`: the newest backup of `workspace` on any of the drives of `history`, each
-    /// with whether what its runs learned could be read.
-    async fn age_check(&self, workspace: &str, history: Vec<(String, bool)>) -> DoctorLine {
-        let mut newest_ok = None;
+    /// with whether what its runs learned could be read, and of the `damaged` entries' drives.
+    async fn age_check(
+        &self,
+        workspace: &str,
+        history: Vec<(String, bool)>,
+        damaged: &[String],
+    ) -> DoctorLine {
+        let suite = self.states.suite();
         let mut unread = false;
+        let read = records::newest_ok(suite, damaged, Some(workspace)).await;
+        let mut newest_ok = read.unwrap_or_else(|e| {
+            tracing::warn!(
+                kind = e.kind(),
+                "the backups to a drive whose entry isn't valid can't be read"
+            );
+            unread = true;
+            None
+        });
         for (id, read) in history {
             if !read {
                 unread = true;
                 continue;
             }
-            match records::workspace_ok(self.states.suite(), &id, workspace).await {
+            match records::workspace_ok(suite, &id, workspace).await {
                 Ok(at) => newest_ok = newest_ok.max(at),
                 Err(e) => {
                     tracing::warn!(destination = %id, kind = e.kind(), "this workspace's backups to the drive can't be read");
