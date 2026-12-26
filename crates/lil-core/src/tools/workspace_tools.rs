@@ -860,6 +860,7 @@ async fn fill_restored(
             .map_err(|_| FillError::Io(std::io::ErrorKind::InvalidInput))?;
         fill_local_data(
             &path,
+            &id,
             &local,
             &lil_platform::volume::free_bytes,
             &fp,

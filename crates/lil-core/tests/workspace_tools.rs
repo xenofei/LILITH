@@ -2791,8 +2791,9 @@ fn filling_of(local: &Path) -> PathBuf {
     ))
 }
 
-/// A failed fill can't remove its temporary folder: once the next fill has, the finding is
-/// verified, with no further fill.
+/// A failed fill can't remove its temporary folder: another workspace's fill tells nothing of it,
+/// and once the workspace's own next fill has removed it, the finding is verified, with no further
+/// fill.
 #[test] // spec: QA-114, OPS-087
 fn a_failed_fills_temporary_folder_is_verified_gone_by_the_next_fill() {
     let env = TestEnv::new();
@@ -2827,13 +2828,20 @@ fn a_failed_fills_temporary_folder_is_verified_gone_by_the_next_fill() {
         .clone();
     pipe.tool_ok("diagnostics.mark_fixed", json!({"id": id}), Some(&key()));
 
+    let mut fill = |ws: &Path| {
+        let args = json!({"path": arg(ws)});
+        let out = pipe.tool("workspace.set_default", args, Some(&key()));
+        assert_eq!(out["status"], "ok", "{out}");
+        assert!(env.workspace_local_dir(ws).exists(), "it was filled");
+        let now = pipe.tool_ok("diagnostics.finding", json!({"id": id}), None);
+        now["finding"]["state"].clone()
+    };
+    let (other, _) = restored(&env, "another");
+    assert_eq!(fill(&other), "verifying");
+    assert!(filling_of(&local).exists(), "it is still there");
     *in_use.lock().unwrap() = None;
-    let args = json!({"path": arg(&ws)});
-    let out = pipe.tool("workspace.set_default", args, Some(&key()));
-    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(fill(&ws), "verified_fixed");
     assert!(!filling_of(&local).exists());
-    let now = pipe.tool_ok("diagnostics.finding", json!({"id": id}), None);
-    assert_eq!(now["finding"]["state"], "verified_fixed", "{now}");
 }
 
 /// A restored workspace whose local data fill fails part way leaves no local data folder and
