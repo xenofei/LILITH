@@ -523,9 +523,9 @@ impl From<String> for DestinationsError {
 
 /// The destination tables `[backup.destinations.<id>]` of `text` (Appendix L "Destination
 /// record"), in the file's order: each id with its string keys and their values, in the
-/// table's order. A key whose value isn't a string is left out, and so is an entry of
-/// `destinations` that isn't a table. No `backup` or no `destinations` table is no
-/// destination.
+/// table's order. A key whose value isn't a string is left out, and an entry of `destinations`
+/// that isn't a table (a plain value, or one in double brackets) has no fields. No `backup` or no
+/// `destinations` table is no destination.
 ///
 /// # Errors
 /// The text isn't TOML (with the line its parse error points at), or `backup` or
@@ -555,13 +555,14 @@ pub fn backup_destinations(text: &str) -> Result<Vec<DestinationTable>, Destinat
         .ok_or_else(|| format!("suite.toml: `{BACKUP}.{DESTINATIONS}` is not a table"))?;
     Ok(destinations
         .iter()
-        .filter_map(|(id, item)| {
-            let table = item.as_table_like()?;
+        .map(|(id, item)| {
+            let table = item.as_table_like();
             let fields = table
-                .iter()
+                .into_iter()
+                .flat_map(|t| t.iter())
                 .filter_map(|(k, v)| v.as_str().map(|s| (k.to_string(), s.to_string())))
                 .collect();
-            Some((id.to_string(), fields))
+            (id.to_string(), fields)
         })
         .collect())
 }
@@ -1013,22 +1014,26 @@ monthly_usd = 50\n";
     }
 
     /// No `backup` table is no destination; a `backup` that isn't a table is an error, and a
-    /// destination entry that isn't a table is left out.
+    /// destination entry that isn't a table, a plain value or one in double brackets, has no fields.
     #[test] // spec: CORE-007
     fn backup_destinations_read_what_is_there() {
         assert!(backup_destinations("x = 1\n").unwrap().is_empty());
         assert_eq!(backup_destinations("backup = 3\n").unwrap_err().line, None);
         assert!(set_backup_destination("backup = 3\n", DST_A, &[]).is_err());
         let read = backup_destinations(
-            "[backup.destinations]\nodd = 1\n[backup.destinations.dst_0a1b2c3d]\nkind = 'b2'\ninclude_models = true\n",
+            "[backup.destinations]\nodd = 1\n[backup.destinations.dst_0a1b2c3d]\nkind = 'b2'\ninclude_models = true\n[[backup.destinations.dst_0a1b2c3e]]\nkind = 'drive'\n",
         )
         .unwrap();
         assert_eq!(
             read,
-            [(
-                DST_A.to_string(),
-                vec![("kind".to_string(), "b2".to_string())]
-            )]
+            [
+                ("odd".to_string(), vec![]),
+                (
+                    DST_A.to_string(),
+                    vec![("kind".to_string(), "b2".to_string())]
+                ),
+                (DST_B.to_string(), vec![]),
+            ]
         );
     }
 }
