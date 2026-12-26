@@ -54,7 +54,15 @@ apps/lil-ui-kit/qml/notes/NoteBox.qml
 apps/lil-ui-kit/qml/notes/NoteMarkers.qml
 apps/lil-ui-kit/qml/notes/NoteStates.js
 apps/lil-ui-kit/qml/notes/NotesPanel.qml
+apps/lil-ui-kit/qml/panels/backups/AddDrive.qml
+apps/lil-ui-kit/qml/panels/backups/BackupWords.js
 apps/lil-ui-kit/qml/panels/backups/BackupsPanel.qml
+apps/lil-ui-kit/qml/panels/backups/ConfirmationWait.qml
+apps/lil-ui-kit/qml/panels/backups/DestinationCard.qml
+apps/lil-ui-kit/qml/panels/backups/ErrorDetails.qml
+apps/lil-ui-kit/qml/panels/backups/RecoverySheet.qml
+apps/lil-ui-kit/qml/panels/backups/RestoreView.qml
+apps/lil-ui-kit/qml/panels/backups/SlowWait.qml
 apps/lil-ui-kit/qml/panels/browser/AssetGrid.qml
 apps/lil-ui-kit/qml/panels/browser/AssetMenu.qml
 apps/lil-ui-kit/qml/panels/browser/AssetTile.qml
@@ -175,6 +183,7 @@ apps/lil-ui-kit/qml/shell/NoWorkspaceBanner.qml
 apps/lil-ui-kit/qml/shell/Panels.js
 apps/lil-ui-kit/qml/shell/PlaceholderPanel.qml
 apps/lil-ui-kit/qml/shell/ProjectSwitcher.qml
+apps/lil-ui-kit/qml/shell/QuitAsk.qml
 apps/lil-ui-kit/qml/shell/ScopeKeys.qml
 apps/lil-ui-kit/qml/shell/ShellWindow.qml
 apps/lil-ui-kit/qml/shell/StatusIndicator.qml
