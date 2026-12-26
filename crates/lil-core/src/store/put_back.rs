@@ -197,7 +197,7 @@ impl Store {
         orphan: &WsPath,
         listed: &[WsPath],
     ) -> Result<PutBack, String> {
-        crate::write_gate::writing(self.put_back_among(orphan, listed, None)).await
+        self.put_back_among(orphan, listed, None).await
     }
 
     /// [`Store::put_back_orphan`]; with `recovery`, matched against the runs it holds, and as
@@ -275,7 +275,9 @@ impl Store {
                 "git is working on the workspace, so it is left for the next open: {orphan}"
             ));
         }
-        self.move_back(orphan, matched).await
+        // Taken after the version lock, as a sign-off's seal takes it: a backup that pauses the
+        // writes would otherwise wait for a put-back that waits for that sign-off.
+        crate::write_gate::writing(self.move_back(orphan, matched)).await
     }
 
     /// Every file of `orphan` with its hash (module docs). With `wanted`, the hashes each run it
@@ -689,11 +691,6 @@ impl Store {
     /// # Errors
     /// Why it was refused, and then nothing moved; or the file call that stopped it.
     pub async fn undo_put_backs(&self, put_backs: &[PutBack]) -> Result<(), String> {
-        crate::write_gate::writing(self.undo_put_backs_held(put_backs)).await
-    }
-
-    /// [`Store::undo_put_backs`], inside the write gate.
-    async fn undo_put_backs_held(&self, put_backs: &[PutBack]) -> Result<(), String> {
         let refused = |why: String| format!("nothing was moved: {why}");
         self.writable_store()
             .map_err(|_| refused("the workspace is open read-only".to_string()))?;
@@ -718,12 +715,16 @@ impl Store {
         for p in put_backs {
             self.check_undo(p).await.map_err(refused)?;
         }
-        for p in put_backs.iter().rev() {
-            self.undo_moves(p).await.map_err(|e| {
-                format!("the undo stopped part-way, and running it again finishes it:\n{e}")
-            })?;
-        }
-        Ok(())
+        // After the version locks, as the put-back's moves.
+        crate::write_gate::writing(async {
+            for p in put_backs.iter().rev() {
+                self.undo_moves(p).await.map_err(|e| {
+                    format!("the undo stopped part-way, and running it again finishes it:\n{e}")
+                })?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// The moves of `put_back` taken back, after their checks (that of links is made again, as
