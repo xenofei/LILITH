@@ -702,6 +702,18 @@ fn a_record_that_cant_be_read_is_one_finding() {
     fx.stop();
 }
 
+/// Takes the default workspace out of `suite.toml`, as a hand edit would.
+fn no_default_workspace(fx: &Fx) {
+    let suite = fx.env.env.suite_toml();
+    let whole = std::fs::read_to_string(&suite).unwrap();
+    let lines = whole
+        .lines()
+        .filter(|l| !l.starts_with("default_workspace"));
+    let without: Vec<&str> = lines.collect();
+    assert_ne!(without.len(), whole.lines().count(), "{whole}");
+    write_file(&suite, without.join("\n").as_bytes());
+}
+
 /// With no default workspace the newest backup's check looks at nothing, so a drive's own finding
 /// tells that the record of its backups can't be read.
 #[test] // spec: QA-108, OPS-103
@@ -712,13 +724,7 @@ fn an_unreadable_record_is_a_finding_with_no_default_workspace() {
     let id = format!("backup.drive.{}", dst.as_str().unwrap());
     drop(app);
     fx.stop();
-    let suite = fx.env.env.suite_toml();
-    let whole = std::fs::read_to_string(&suite).unwrap();
-    let lines = whole
-        .lines()
-        .filter(|l| !l.starts_with("default_workspace"));
-    let without: Vec<&str> = lines.collect();
-    write_file(&suite, without.join("\n").as_bytes());
+    no_default_workspace(&fx);
     fx.fp.on(
         "backup.learned_read",
         Box::new(|| Err(std::io::Error::other("the test fails the read"))),
@@ -735,6 +741,45 @@ fn an_unreadable_record_is_a_finding_with_no_default_workspace() {
     assert_eq!(found["code"], "check.backup.drive", "{ran}");
     assert_eq!(found["state"], "new", "{ran}");
     drop(pipe);
+    fx.stop();
+}
+
+/// `workspace.doctor` never runs without a default workspace: a new session in a workspace is
+/// refused then, and so is a call of one that was open while its workspace was the default. So
+/// only a check run alone meets the case above.
+#[test] // spec: QA-003, OPS-103
+fn no_doctor_pass_runs_with_no_default_workspace() {
+    let mut fx = Fx::new();
+    let other = fx.env.make_workspace("w2");
+    let mut old = fx.cli();
+    fx.env.register_workspace(&other, true);
+    let mut last = fx.cli_in(&other);
+    // A call in it: the core reads which workspace is the default now.
+    last.tool_ok("backup.status", json!({}), None);
+    no_default_workspace(&fx);
+
+    let fix = json!({"fix": false});
+    for (whose, pipe) in [
+        ("an earlier default", &mut old),
+        ("the last one", &mut last),
+    ] {
+        let out = pipe.tool("workspace.doctor", fix.clone(), Some(&next_key()));
+        assert_eq!(
+            out["error"]["code"], "workspace.unsupported",
+            "{whose}: {out}"
+        );
+    }
+    for ws in [&fx.ws, &other] {
+        let id = fx.env.workspace_id(ws);
+        let hello = RawPipe::connect(&fx.env).hello(json!({"workspace": id}));
+        let code = &hello["result"]["error"]["code"];
+        assert_eq!(code, "workspace.unsupported", "{hello}");
+    }
+    let no_workspace = fx
+        .cli_at(None)
+        .tool("workspace.doctor", fix, Some(&next_key()));
+    assert_eq!(no_workspace["status"], "error", "{no_workspace}");
+    drop((old, last));
     fx.stop();
 }
 
