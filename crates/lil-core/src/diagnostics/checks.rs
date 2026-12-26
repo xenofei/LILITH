@@ -45,8 +45,8 @@
 //!   which belong to no workspace. Two results of the backup checks count as another state
 //!   than they print, for their finding only, here and in a run of the check: a drive whose
 //!   record of its backups can't be read is `skipped`, as `backup.age` tells it (with no default
-//!   workspace it can't, so it counts as the `problem` it is), and a list of drives that could be
-//!   read is `ok`, empty or not.
+//!   workspace, which only a run of the check can meet, it can't, so it counts as the `problem`
+//!   it is), and a list of drives that could be read is `ok`, empty or not.
 //! - **By themselves** ([`run_by_themselves`]): at the core's start and when an app says hello,
 //!   the [`Runs::Start`] checks; when the core has been quiet for [`IDLE_AFTER`] with an app
 //!   connected (the lifecycle's quiet signal), the [`Runs::Start`] and [`Runs::Idle`] ones. A
