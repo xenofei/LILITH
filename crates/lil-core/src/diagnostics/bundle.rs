@@ -120,7 +120,7 @@ use super::{
     Component, Diagnostics, MAX_MESSAGE_CHARS, MAX_RECENT, Place, STORE_PROCESS, cut_message,
     known, lock,
 };
-use crate::engines::comfyui::environment;
+use crate::engines::comfyui::{MODEL_EXTENSIONS, environment};
 use crate::events::panics::shared_location;
 use crate::events::{CORE_PROCESS, DiagnosticsSink, Op, PlaceComponent};
 use crate::jobs::{JobId, JobSummary};
@@ -1880,10 +1880,6 @@ fn registry_models(env: &Env) -> (HashSet<String>, Vec<(String, Option<String>)>
     (hub, names)
 }
 
-/// The model file extensions the backstop reads a name by ([`Numbering::text`]), longest first
-/// where one starts another.
-const MODEL_EXTENSIONS: &[&str] = &["safetensors", "ckpt", "pth", "pt", "bin", "gguf", "sft"];
-
 /// The suite's QML files, repo-relative, one a line: every `.qml`, `.js` and `.mjs` file the
 /// build ships in a Qt resource. Checked in, and checked against the build's own generated
 /// resource files at PR-ready (the CTest `suite_qml_list_matches_cmake`, label `deploy`, which
@@ -2414,10 +2410,11 @@ const MODEL_LEAD_INS: &[&str] = &[
     "unloaded",
 ];
 
-/// The end of the model extension ([`MODEL_EXTENSIONS`]) after the `.` at byte `dot` of
-/// `line`, when one is there and no letter or digit follows it.
+/// The end of the model extension ([`MODEL_EXTENSIONS`], as the inventory reads them) whose `.` is
+/// at byte `dot` of `line`, when one is there and no letter or digit follows it (so `.pt` never
+/// ends a `.pth` early).
 fn model_extension_end(line: &str, dot: usize) -> Option<usize> {
-    let rest = &line[dot + 1..];
+    let rest = &line[dot..];
     let ext = MODEL_EXTENSIONS.iter().find(|e| {
         rest.get(..e.len())
             .is_some_and(|r| r.eq_ignore_ascii_case(e))
@@ -2426,7 +2423,7 @@ fn model_extension_end(line: &str, dot: usize) -> Option<usize> {
                 .next()
                 .is_some_and(char::is_alphanumeric)
     })?;
-    Some(dot + 1 + ext.len())
+    Some(dot + ext.len())
 }
 
 /// Where the model name that ends at byte `dot` of `line` (its extension's dot) starts

@@ -35,10 +35,11 @@
 //! diagnostics checks read: how long no call has been in flight and no blocker has had work
 //! ([`IdleBlocker::has_work`]: a job, an outside ComfyUI job) while an app is connected. Only
 //! an app's connection counts ([`Lifecycle::app_opened`], a `ui:*` session; not an agent's or
-//! `lil`'s), and quiet is counted from the moment the first app connected at the earliest. The
-//! core has no backup of its own yet; one would count as a blocker with work. It only reads;
-//! the checks never start a call or add a blocker, so they never count as activity and the
-//! idle exit above is unchanged (ARCH-020).
+//! `lil`'s), and quiet is counted from the moment the first app connected at the earliest. A
+//! backup's run and a restore are jobs, so they count; the backup lock alone doesn't (a
+//! reconnect holds it while it opens a drive's backups). It only reads; the checks never start
+//! a call or add a blocker, so they never count as activity and the idle exit above is
+//! unchanged (ARCH-020).
 //!
 //! Then the [`ShutdownStep`]s run grouped by [`ShutdownPhase`], in the ARCH-021 order whatever
 //! the order they were registered in (registration order within a phase). The core then

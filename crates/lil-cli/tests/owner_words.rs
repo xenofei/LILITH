@@ -239,20 +239,34 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
 }
 
-/// Every file with one of the extensions right in each folder.
+#[test] // spec: OPS-103
+fn a_folders_files_are_read_at_every_depth() {
+    let read = whole_folders(&[("crates/lil-core/src/diagnostics", &["rs"])]);
+    let paths: Vec<&str> = read.iter().map(|s| s.path.as_str()).collect();
+    for path in ["store.rs", "detectors/mod.rs"] {
+        let path = format!("crates/lil-core/src/diagnostics/{path}");
+        assert!(paths.contains(&path.as_str()), "{path}: {paths:?}");
+    }
+}
+
+/// Every file with one of the extensions in each folder, at any depth.
 fn whole_folders(folders: &[(&str, &[&str])]) -> Vec<Source> {
     let mut out = Vec::new();
     for (dir, exts) in folders {
         let mut names: Vec<PathBuf> = std::fs::read_dir(repo().join(dir))
             .unwrap_or_else(|e| panic!("{dir}: {e}"))
             .map(|e| e.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|x| exts.iter().any(|e| x == *e)))
             .collect();
         names.sort();
         for name in names {
-            let rust = name.extension().is_some_and(|x| x == "rs");
-            let file = name.file_name().unwrap().to_string_lossy().into_owned();
-            out.push(whole(&format!("{dir}/{file}"), rust));
+            let path = format!("{dir}/{}", name.file_name().unwrap().to_string_lossy());
+            if name.is_dir() {
+                out.extend(whole_folders(&[(path.as_str(), *exts)]));
+            } else if let Some(ext) = name.extension()
+                && exts.iter().any(|e| ext == *e)
+            {
+                out.push(whole(&path, ext == "rs"));
+            }
         }
     }
     out
@@ -264,7 +278,6 @@ fn diagnostics_sources() -> Vec<Source> {
     let mut out = whole_folders(&[
         ("apps/lil-ui-kit/qml/panels/diagnostics", &["qml", "js"]),
         ("crates/lil-core/src/diagnostics", &["rs"]),
-        ("crates/lil-core/src/diagnostics/detectors", &["rs"]),
     ]);
     out.extend([
         whole("crates/lil-core/src/tools/doctor_tools.rs", true),
