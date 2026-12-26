@@ -707,8 +707,8 @@ fn a_drives_result_counts_whatever_the_default_workspace_is() {
     fx.stop();
 }
 
-/// The record of the backups can't be read: that is one fault, told by the newest backup's check
-/// alone. A drive's check couldn't look then, though `lil doctor` says so for each drive.
+/// The record of the backups can't be read: that is one fault, whose finding is the newest
+/// backup's check's alone, though `lil doctor` and each drive's own check say it of the drive.
 #[test] // spec: QA-105, QA-108, OPS-103
 fn a_record_that_cant_be_read_is_one_finding() {
     let mut fx = Fx::new();
@@ -727,8 +727,10 @@ fn a_record_that_cant_be_read_is_one_finding() {
     let detail = "backup drive BLUE: LILITH's record of its backups can't be read";
     assert_eq!(
         ran["structured"]["check"],
-        json!({"id": id, "state": "skipped", "detail": detail})
+        json!({"id": id, "state": "problem", "detail": detail}),
+        "as `lil doctor` prints it"
     );
+    assert_eq!(ran["structured"]["finding"], Value::Null, "{ran}");
     assert_eq!(drive_finding(&fx, &id), None);
     let ran = check_run(&fx, "backup.age");
     assert_eq!(ran["structured"]["check"]["state"], "problem", "{ran}");
@@ -737,8 +739,8 @@ fn a_record_that_cant_be_read_is_one_finding() {
 }
 
 /// The list of drives was damaged and is mended with no drive in it: it can be read, which is all
-/// its check tells of, so the finding is verified, by the check alone and by `lil doctor`, whose
-/// line still says to add a drive.
+/// its check tells of, so the finding is verified, by the check alone and by `lil doctor`, though
+/// both say to add a drive.
 #[test] // spec: QA-114, OPS-103
 fn a_mended_list_with_no_drive_is_a_pass() {
     let mut fx = Fx::new();
@@ -755,17 +757,22 @@ fn a_mended_list_with_no_drive_is_a_pass() {
         assert_eq!(ran["structured"]["check"]["state"], "problem", "{ran}");
         assert_ne!(state(&mut pipe), "verified_fixed");
         write_file(&suite, &whole);
+        let detail = "backups: no backup drive yet; add one in the Backups panel";
         if by_the_doctor {
             assert_eq!(
                 backup_lines(&fx)[1],
-                line(
-                    "backup.destinations",
-                    "warning",
-                    "backups: no backup drive yet; add one in the Backups panel"
-                )
+                line("backup.destinations", "warning", detail)
             );
         } else {
-            check_run_over(&mut pipe, "backup.destinations");
+            let ran = check_run_over(&mut pipe, "backup.destinations");
+            assert_eq!(
+                ran["structured"]["check"],
+                json!({"id": "backup.destinations", "state": "warning", "detail": detail})
+            );
+            assert_eq!(
+                ran["structured"]["finding"]["state"], "verified_fixed",
+                "{ran}"
+            );
         }
         assert_eq!(state(&mut pipe), "verified_fixed", "{by_the_doctor}");
     }
@@ -898,7 +905,7 @@ fn the_list_of_drives_and_the_newest_backup_are_checks_of_their_own() {
         assert_owner_words(id, check["detail"].as_str().unwrap());
         (check["state"].clone(), ran["structured"]["finding"].clone())
     };
-    assert_eq!(run("backup.destinations").0, "ok", "no drive");
+    assert_eq!(run("backup.destinations").0, "warning", "no drive");
     add_drive(&mut app);
     assert_eq!(run("backup.destinations").0, "ok");
     assert_eq!(run("backup.age").0, "warning", "no backup yet");
