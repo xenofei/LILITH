@@ -1053,6 +1053,8 @@ try {
     Enter-TestChannel
     Assert-InStretch
     $script:app = Start-Process -FilePath $image -WorkingDirectory $root -PassThru
+    # Held open, so its exit code can be read after it has ended.
+    [void]$script:app.Handle
     [void](Wait-For { Find-Window $script:app.Id '' } 40 'the lil-image window')
     [void](Wait-For { if ((Get-CorePid) -ne 0) { $true } } 30 'a core on the test channel')
     $script:main = Wait-For { Find-Main } 10 'the main window'
@@ -1246,6 +1248,7 @@ try {
             $wp = $null
             if ($script:main -and $script:main.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$wp)) { $wp.Close() }
             if (-not $script:app.WaitForExit(10000)) { Stop-Process -Id $script:app.Id -Force }
+            elseif ($wp) { Check ($script:app.ExitCode -eq 0) "cleanup: lil-image ended when its window was closed, with exit code $($script:app.ExitCode)" }
         } catch { Stop-Process -Id $script:app.Id -Force -ErrorAction SilentlyContinue }
         [void]$script:app.WaitForExit(5000)
         Check $script:app.HasExited 'cleanup: the lil-image this run started has exited'
