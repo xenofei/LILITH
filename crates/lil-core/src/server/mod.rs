@@ -125,7 +125,7 @@ use crate::resources::{Resources, register_resource_tools, spawn_personal_mainte
 use crate::rpc::RpcRouter;
 use crate::session::Session;
 use crate::state::{OnFatal, StateError, StateRegistry};
-use crate::store::Personal;
+use crate::store::{FailPoints, Personal};
 use crate::telemetry::{self, HwSources, PowerSettings, Telemetry, TickMode};
 use crate::tools::backup_tools::{BackupParts, Backups, RestoreJob, RunJob, register_backup_tools};
 use crate::tools::integrity_tools::{
@@ -407,6 +407,12 @@ impl crate::tools::AssetUse for ServerAssetUse {
 /// (the queued jobs run, the actors stop), and only then is the pipe closed. A new core can
 /// claim the pipe only after this one has stopped writing `state.db`, so its clean-up of
 /// stale `running` idempotency rows never races calls of this one.
+///
+/// Diagnostics' store closes last, once the pipe is. Right before the first database closes, the
+/// supervisor tells the reporting route ([`DiagnosticsSink::databases_closing`]): a step of the
+/// core's own that still runs then finds its database gone, which is the stop and no problem, so
+/// from then on the route takes `core.bug` alone. What the shutdown itself reports goes to
+/// Diagnostics directly.
 #[derive(Debug)]
 pub struct RunningCore {
     pipe: String,
@@ -542,6 +548,13 @@ impl RunningCore {
     /// spent, so call it from outside the core's runtime. `false` if the core has no window.
     pub fn simulate_session_end(&self, msg: SessionEndSim) -> bool {
         self.session_end.as_ref().is_some_and(|w| w.simulate(msg))
+    }
+
+    /// Tests only: whether the shutdown has ended, its last step included, so a test can do
+    /// something after it.
+    #[doc(hidden)]
+    pub fn has_stopped(&self) -> bool {
+        self.shutdown.is_finished()
     }
 
     /// Waits until the core has shut down. The report's `reason` says why (ruling P10) and
@@ -1613,8 +1626,10 @@ async fn start_serving_unboxed(
         helpers,
         telemetry: telemetry.clone(),
         diagnostics,
+        route: events.diagnostics_sink(),
         session_end: session_end.clone(),
         desktop_tasks: (autopause, keep_awake),
+        failpoints: cfg.failpoints.clone(),
     }));
     tracing::info!(pipe = %pipe, channel = %cfg.env.channel(), "core serving");
     Ok(RunningCore {
@@ -1717,9 +1732,12 @@ struct Supervised {
     telemetry: Arc<Telemetry>,
     /// Its store is closed once the pipe is.
     diagnostics: Arc<Diagnostics>,
+    /// The core's reporting route, told when the databases are about to close.
+    route: DiagnosticsSink,
     session_end: Option<Arc<SessionEndWatcher>>,
     /// Stopped once the pipe is closed; keep-awake releases its request then.
     desktop_tasks: (Arc<AutoPause>, Arc<KeepAwake>),
+    failpoints: Arc<FailPoints>,
 }
 
 /// Waits for a drain (or for the listener to fail, which is fatal), then shuts down in the
@@ -1734,8 +1752,10 @@ async fn supervise(s: Supervised) -> ShutdownReport {
         helpers,
         telemetry,
         diagnostics,
+        route,
         session_end,
         desktop_tasks,
+        failpoints,
     } = s;
     let drain = lifecycle.drain_token();
     let served_early = tokio::select! {
@@ -1781,6 +1801,9 @@ async fn supervise(s: Supervised) -> ShutdownReport {
         );
     }
 
+    // From here on a step the core runs by itself may find its database gone: that is the stop,
+    // no problem to report ([`RunningCore`]'s docs).
+    route.databases_closing();
     // The open workspaces close before the state databases (module docs). It is part of the
     // state step, so the report's steps stay as plan 2 named them.
     hub.close_all().await;
@@ -1808,6 +1831,8 @@ async fn supervise(s: Supervised) -> ShutdownReport {
         );
     }
     report.steps.push("state.close");
+    // A test may run code here, or hold the shutdown.
+    let _ = failpoints.hit("server.state_closed");
 
     stop.cancel();
     if served_early.is_none() {

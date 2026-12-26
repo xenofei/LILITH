@@ -6,16 +6,21 @@
 //! (QA-031).
 
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use lil_core::config::{ParentWatchFault, ParentWatchStep};
+use lil_core::confirm::ListState;
+use lil_core::diagnostics::Diagnostics;
+use lil_core::events::{CORE_PROCESS, Op, PlaceComponent};
 use lil_core::identity::TrustedDirs;
 use lil_core::lifecycle::{DrainReason, ShutdownPhase, ShutdownStep};
 use lil_core::state::StateError;
+use lil_core::store::FailPoints;
 use lil_core::{CoreConfig, CoreThread, start, start_in_thread};
 use lil_platform::session_end::SessionEndSim;
+use lil_protocol::codes;
 use lil_testkit::{CoreFixture, FakeClock, RawPipe, SeqIds, TestApp, TestEnv, ensure_built};
 use serde_json::{Value, json};
 
@@ -654,6 +659,66 @@ fn drain_closes_state_before_releasing_the_pipe() {
         RawPipe::try_connect(&env, Duration::from_millis(200)).is_none(),
         "the pipe is still served after the shutdown"
     );
+}
+
+/// The codes of `diagnostics`' findings.
+fn finding_codes(diagnostics: &Diagnostics) -> Vec<String> {
+    let listed = diagnostics.findings(None, None);
+    listed.findings.iter().map(|f| f.code.clone()).collect()
+}
+
+/// The state databases close before Diagnostics' store does. A step of the core's own that runs
+/// in between finds its database gone: that is the stop and no problem, now or at the next
+/// start. A fault in the core's own code is one at any time.
+#[test] // spec: ARCH-021, QA-106
+fn a_step_that_finds_the_databases_closed_leaves_no_finding() {
+    let env = TestEnv::new();
+    let failpoints = FailPoints::none();
+    let (closed, at_closed) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel::<()>();
+    let resumed = Mutex::new(resumed);
+    failpoints.on(
+        "server.state_closed",
+        Box::new(move || {
+            closed.send(()).unwrap();
+            let _ = resumed.lock().unwrap().recv_timeout(DEADLINE);
+            Ok(())
+        }),
+    );
+    let core = start_in_thread(CoreConfig {
+        clock: FakeClock::new(),
+        ids: Arc::new(SeqIds::new()),
+        test_parent_pid: None,
+        failpoints,
+        ..CoreConfig::for_env(env.env.clone()).expect("core config")
+    });
+    let diagnostics = core.core().diagnostics().expect("the core's diagnostics");
+    core.core().request_drain();
+    at_closed
+        .recv_timeout(DEADLINE)
+        .expect("the state databases close");
+
+    // What the last app's closed connection asks for, run now.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let pending = core.core().confirm().list(ListState::Pending, 1);
+    assert!(rt.block_on(pending).is_err(), "the database is gone");
+    rt.block_on(core.core().notifier().reconcile_confirmations());
+    core.core().events().diagnostics_sink().report(
+        &codes::CORE_BUG,
+        PlaceComponent::Process,
+        CORE_PROCESS,
+        Op::of("test.fault"),
+        "A fault as the core stops.",
+        Value::Null,
+    );
+    assert_eq!(finding_codes(&diagnostics), ["core.bug"]);
+    drop(diagnostics);
+    resume.send(()).unwrap();
+    core.wait_stopped(DEADLINE).expect("the core stops");
+
+    let next = self::core(&env);
+    let kept = next.core().diagnostics().expect("the core's diagnostics");
+    assert_eq!(finding_codes(&kept), ["core.bug"], "at the next start");
 }
 
 #[test] // spec: ARCH-020, ARCH-014
