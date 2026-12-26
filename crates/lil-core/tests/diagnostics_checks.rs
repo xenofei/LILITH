@@ -32,6 +32,7 @@ use lil_core::identity::TrustedDirs;
 use lil_core::lifecycle::{DrainReason, IDLE_EXIT_AFTER, Lifecycle};
 use lil_core::state::StateRegistry;
 use lil_core::store::FailPoints;
+use lil_core::telemetry::parse_ts;
 use lil_core::tools::{DoctorCheck, DoctorChecks, DoctorResults, Registry, register_doctor_tools};
 use lil_core::watch::WatchConfig;
 use lil_core::workspace::WorkspaceHub;
@@ -104,6 +105,17 @@ async fn wait_for(what: &str, done: impl Fn() -> bool) {
 
 fn runs(count: &AtomicUsize) -> usize {
     count.load(Ordering::SeqCst)
+}
+
+/// Whether a run of check `id` is recorded at `clock`'s time. The core takes a run's time when
+/// the run ends, so a test waits for this, not for the count of [`counted`], which goes up when
+/// it starts, before it moves the clock or stops the loop.
+fn recorded(d: &Diagnostics, clock: &FakeClock, id: &str) -> bool {
+    let now = clock.utc_now().duration_since(std::time::UNIX_EPOCH);
+    let now_ms = i64::try_from(now.unwrap().as_millis()).unwrap();
+    let checks = d.checks();
+    let last_run = checks.iter().find(|c| c.id == id).unwrap().last_run.clone();
+    last_run.and_then(|at| parse_ts(&at)) == Some(now_ms)
 }
 
 /// A check of `id` that counts its runs and returns the state the test sets.
@@ -205,10 +217,10 @@ async fn each_check_at_most_every_6_hours() {
             EVERY,
             stop.clone(),
         ));
-        wait_for("both checks once", || {
-            runs(&started) == 1 && runs(&idled) == 1
-        })
-        .await;
+        let both_ran = || {
+            recorded(&d, &clock, "git.core_longpaths") && recorded(&d, &clock, "workspace.orphans")
+        };
+        wait_for("both checks once", both_ran).await;
         clock.advance(CHECK_INTERVAL - Duration::from_secs(1));
         tokio::time::sleep(PAUSE).await;
         assert_eq!(
@@ -217,10 +229,8 @@ async fn each_check_at_most_every_6_hours() {
             "a second short of 6 h"
         );
         clock.advance(Duration::from_secs(1));
-        wait_for("both checks again at 6 h", || {
-            runs(&started) == 2 && runs(&idled) == 2
-        })
-        .await;
+        wait_for("both checks again at 6 h", both_ran).await;
+        assert_eq!((runs(&started), runs(&idled)), (2, 2), "at 6 h");
         stop.cancel();
         looping.await.unwrap();
         d.store().close();
@@ -283,7 +293,8 @@ async fn a_check_that_could_not_start_is_tried_again_in_a_minute() {
     assert_eq!(runs(&count), 0, "tried again at once");
     clock.advance(RETRY_SKIPPED);
     d.app_started();
-    wait_for("the check tried again", || runs(&count) == 1).await;
+    let ran = || recorded(&d, &clock, "torch_build");
+    wait_for("the check tried again", ran).await;
 
     // That run counted: not due again.
     clock.advance(RETRY_SKIPPED);
@@ -304,7 +315,8 @@ async fn a_check_that_ran_and_was_skipped_waits_its_interval() {
     let (check, count) = counted("sealed.readonly", Runs::Start, CheckState::Skipped);
     d.set_checks(vec![check], CheckSources::default());
     let (stop, looping) = loop_start_checks(&d);
-    wait_for("the check at start", || runs(&count) == 1).await;
+    let ran = || recorded(&d, &clock, "sealed.readonly");
+    wait_for("the check at start", ran).await;
     clock.advance(CHECK_INTERVAL - Duration::from_secs(1));
     d.app_started();
     tokio::time::sleep(PAUSE).await;
@@ -324,7 +336,8 @@ async fn a_last_run_later_than_now_is_due() {
     let (check, count, _state) = switched("git.core_longpaths", Runs::Start);
     d.set_checks(vec![check], CheckSources::default());
     let (stop, looping) = loop_start_checks(&d);
-    wait_for("the check at start", || runs(&count) == 1).await;
+    let ran = || recorded(&d, &clock, "git.core_longpaths");
+    wait_for("the check at start", ran).await;
     d.app_started();
     tokio::time::sleep(PAUSE).await;
     assert_eq!(runs(&count), 1, "ran just now");
