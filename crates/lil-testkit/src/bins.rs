@@ -16,6 +16,7 @@
 //! binaries are taken from that folder and nothing is ever built; when it is set and a binary is
 //! missing, or when `LIL_SANDBOX=1` and it isn't set, the test fails ([`locate`]).
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -142,12 +143,22 @@ pub fn locate_from(
 /// The nextest profiles whose setup script builds the binaries.
 const PROFILES_WITH_SETUP_SCRIPT: &[&str] = &["default", "spec"];
 
-/// The workspace root: two levels above this crate's manifest folder.
+/// The workspace root of this run ([`root_of`]).
 pub(crate) fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    root_of(
+        std::env::var_os("CARGO_MANIFEST_DIR").as_deref(),
+        env!("CARGO_MANIFEST_DIR"),
+    )
+}
+
+/// The workspace root: two levels above the folder of a crate, the running test's when cargo or
+/// nextest names it, else this crate's when it was built. Inside Windows Sandbox only the first
+/// exists: nextest names the folder the sources were moved to (`--workspace-remap`).
+fn root_of(running: Option<&OsStr>, compiled: &str) -> PathBuf {
+    Path::new(running.unwrap_or(OsStr::new(compiled)))
         .parent()
         .and_then(Path::parent)
-        .expect("lil-testkit lives at <workspace>/crates/lil-testkit")
+        .expect("each crate lives at <workspace>/crates/<name>")
         .to_path_buf()
 }
 
@@ -239,6 +250,15 @@ mod tests {
         assert!(needs_build(true, false), "flagged but missing");
         assert!(needs_build(false, true));
         assert!(needs_build(false, false));
+    }
+
+    /// The sources of a moved workspace are found where they are now, not where they were built.
+    #[test] // spec: QA-042
+    fn the_workspace_root_is_where_the_test_runs() {
+        let built = r"C:\built\crates\lil-testkit";
+        let moved = OsStr::new(r"C:\lil\work\src\crates\lil-qt");
+        assert_eq!(root_of(Some(moved), built), Path::new(r"C:\lil\work\src"));
+        assert_eq!(root_of(None, built), Path::new(r"C:\built"));
     }
 
     #[test] // spec: QA-056
