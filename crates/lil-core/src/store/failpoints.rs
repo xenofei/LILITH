@@ -218,6 +218,10 @@ pub const NAMES: &[&str] = &[
     // Before the watcher's whole-workspace rescan reconciles anything (plan DF, Task 10:
     // `watch.rescan_failed`'s failure mode).
     "watch.before_rescan",
+    // As the core stops, once its state databases have closed, before the pipe closes and
+    // Diagnostics' store after it (plan DF; a test holds the shutdown here; an error changes
+    // nothing).
+    "server.state_closed",
 ];
 
 /// The exit code of the `abort` action.

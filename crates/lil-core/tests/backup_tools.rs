@@ -9089,6 +9089,12 @@ fn reconnect_holds_the_backup_lock_and_a_draining_core_refuses_new_ones() {
     drop(cli);
     drop(other);
     drop(app);
+    // What the last app's closed connection asks for may run as late as this, once nothing of
+    // the core's is open: it reports no problem, which the core would drop.
+    let core = fx.core.as_ref().unwrap().core();
+    wait_until("the core has stopped", || core.has_stopped());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(core.notifier().reconcile_confirmations());
     fx.stop();
 }
 

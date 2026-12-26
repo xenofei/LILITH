@@ -29,7 +29,13 @@
 //!   Diagnostics when the route is installed, in the order they were made and with no
 //!   tracing span (the one they were made in has ended; their events carry the event span the
 //!   route is installed in, the core start's), so a problem met while the core starts is a
-//!   finding too. A report after Diagnostics has gone (the core stopping) is logged only.
+//!   finding too.
+//! - **As the core stops**, the server says when its databases are about to close
+//!   ([`DiagnosticsSink::databases_closing`]). What a step in the background meets after that is
+//!   the stop, no problem: its database is gone, and Diagnostics' own store closes last. So from
+//!   then on a report is logged only and a pass dropped, as after Diagnostics itself has gone,
+//!   except those of `core.bug`: a fault in the core's own code is one at any time. The shutdown
+//!   gives its own reports to the [`Reporter`] itself.
 //! - **A loop that fails on every pass** (a 1 s tick) reports only its first failure after a
 //!   success, through a [`FailureLatch`], so a lasting fault is one occurrence, not one a
 //!   second.
@@ -43,13 +49,14 @@
 //!   claimed finding is open there. An operation that runs once for good on its subject, and
 //!   whose one success settles it, passes with [`DiagnosticsSink::settled`] instead: that one
 //!   run counts as all the good runs its key needs. A pass made before the route is held in
-//!   order with the reports (one per run of passes of an operation at a place); one made after
-//!   Diagnostics has gone is dropped.
+//!   order with the reports (one per run of passes of an operation at a place); one made as
+//!   the core stops is dropped as its reports are.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use lil_protocol::codes::CORE_BUG;
 use lil_protocol::{CallerKind, CodeSpec};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -291,6 +298,15 @@ struct Route {
     /// overtake an older one.
     installing: bool,
     held: VecDeque<Held>,
+    /// The core's databases are closing ([`DiagnosticsSink::databases_closing`]).
+    closing: bool,
+}
+
+impl Route {
+    /// Whether `code` still goes on: as the databases close, `core.bug` alone (module docs).
+    fn takes(&self, code: &CodeSpec) -> bool {
+        !self.closing || code.code == CORE_BUG.code
+    }
 }
 
 /// The core's reporting route (module docs). Cheap to clone; every clone is the same route.
@@ -314,6 +330,12 @@ impl DiagnosticsSink {
         DiagnosticsSink::default()
     }
 
+    /// The core's databases are about to close, for good (module docs, "As the core stops"): from
+    /// now on only `core.bug` goes on. The server says it as it shuts down.
+    pub fn databases_closing(&self) {
+        self.lock().closing = true;
+    }
+
     fn lock(&self) -> MutexGuard<'_, Route> {
         self.route.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -329,7 +351,7 @@ impl DiagnosticsSink {
         message: &str,
         data: Value,
     ) {
-        match self.routed(|| {
+        match self.routed(code, || {
             Held::new(
                 code,
                 component,
@@ -359,7 +381,7 @@ impl DiagnosticsSink {
     /// nothing visible unless a finding there is open and claimed. Before the route is
     /// installed, a pass is held only when the newest held entry at its place and of its
     /// operation isn't a pass of the same code already, so a loop's passes never crowd out a
-    /// report; after Diagnostics has gone, a pass is dropped without a log line.
+    /// report; as the core stops, a pass is dropped without a log line.
     pub fn passed(
         &self,
         code: &'static CodeSpec,
@@ -388,9 +410,9 @@ impl DiagnosticsSink {
         }
     }
 
-    /// The installed reporter for a pass (`settle`: a settled one), or `None`: then, before
-    /// the route is installed, the pass is held when there is room and the newest held entry
-    /// of its code, place and operation isn't the same pass already.
+    /// The installed reporter for a pass (`settle`: a settled one), or `None`. Then, before the
+    /// route is installed, the pass is held when there is room and the newest held entry of its
+    /// code, place and operation isn't the same pass already.
     fn held_pass(
         &self,
         code: &'static CodeSpec,
@@ -400,6 +422,9 @@ impl DiagnosticsSink {
         settle: bool,
     ) -> Option<Arc<dyn Reporter>> {
         let mut route = self.lock();
+        if !route.takes(code) {
+            return None;
+        }
         if let Some(reporter) = &route.reporter {
             return reporter.upgrade();
         }
@@ -427,10 +452,13 @@ impl DiagnosticsSink {
         None
     }
 
-    /// The installed reporter, or `None` when there is none: then `held()` is held when there
-    /// is room and the route isn't installed yet.
-    fn routed(&self, held: impl FnOnce() -> Held) -> Option<Arc<dyn Reporter>> {
+    /// The installed reporter for a report of `code`, or `None` when there is none, or none any
+    /// more: then `held()` is held when there is room and the route isn't installed yet.
+    fn routed(&self, code: &CodeSpec, held: impl FnOnce() -> Held) -> Option<Arc<dyn Reporter>> {
         let mut route = self.lock();
+        if !route.takes(code) {
+            return None;
+        }
         match &route.reporter {
             Some(reporter) => reporter.upgrade(),
             None => {
@@ -645,6 +673,28 @@ mod tests {
             Value::Null,
         );
         assert!(sink.lock().held.is_empty(), "nothing is held once routed");
+    }
+
+    #[test] // spec: QA-106
+    fn once_the_databases_close_only_a_fault_of_the_core_goes_on() {
+        let sink = DiagnosticsSink::unrouted();
+        let heard = Arc::new(Heard::default());
+        let reporter: Arc<dyn Reporter> = heard.clone();
+        sink.install(&reporter);
+        let placed = sink.at(PlaceComponent::Process, CORE_PROCESS);
+        let all = |when: &str| {
+            for code in [&codes::CORE_UPKEEP_FAILED, &codes::CORE_BUG] {
+                placed.report(code, OP, when, Value::Null);
+                placed.passed(code, OP);
+                placed.settled(code, OP);
+            }
+            std::mem::take(&mut *heard.0.lock().unwrap())
+        };
+        assert_eq!(all("before").len(), 6);
+        sink.databases_closing();
+        let heard: Vec<_> = all("after").into_iter().map(|(c, _, m)| (c, m)).collect();
+        let bug = |m: &str| ("core.bug".to_string(), m.to_string());
+        assert_eq!(heard, [bug("after"), bug("passed"), bug("passed")]);
     }
 
     /// Reports again through the same route while its first held report is handed over, as

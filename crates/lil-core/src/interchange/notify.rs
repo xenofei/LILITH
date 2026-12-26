@@ -838,7 +838,9 @@ impl Notifier {
     }
 
     /// The confirmation toasts against the pending confirmations (module docs, "Reconcile").
-    async fn reconcile_confirmations(&self) {
+    /// Public for tests only, which run one at a moment they choose.
+    #[doc(hidden)]
+    pub async fn reconcile_confirmations(&self) {
         let Some(confirm) = self.confirm.get().and_then(Weak::upgrade) else {
             return;
         };
