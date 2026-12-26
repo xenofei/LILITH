@@ -5553,12 +5553,14 @@ fn unix_now(fx: &Fx) -> i64 {
     i64::try_from(since.unwrap().as_secs()).unwrap()
 }
 
-/// [`Jobs::held_jobs`] once `f` holds of it (yielding meanwhile, no timer).
+/// [`Jobs::held_jobs`] once `f` holds of it (yielding meanwhile, no timer). The deadline is on the
+/// real clock: a held job's row is written on another thread, which no number of yields waits for.
 async fn until_held(
     jobs: &Jobs,
     f: impl Fn(&BTreeMap<String, i64>) -> bool,
 ) -> BTreeMap<String, i64> {
-    for _ in 0..10_000 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
         let held: BTreeMap<String, i64> = jobs.held_jobs().into_iter().collect();
         if f(&held) {
             return held;
