@@ -4,16 +4,17 @@
 //!
 //! **`state`**, the first that applies: `running` while a run is out; `failed` when the newest
 //! run of any destination ended `failed`; `none` when no destination holds a backup of the
-//! workspace asked about yet (or there is none); `warning` when a line of [`warning`] applies;
-//! else `ok`.
+//! workspace asked about yet (or there is none), but `warning` when that isn't known
+//! ([`LastBackup::NotKnown`]); `warning` when a line of [`warning`] applies; else `ok`.
 //!
 //! **Whose backup** (Appendix L "The status line"): "Backed up <when>" and "Not backed up for
 //! <n> days" are of the newest backup of the workspace asked about, on any destination
 //! ([`Known::workspace_ok`]), so a workspace never backed up reads `none` while another is
 //! backed up. Each destination's own `last_ok`, and the drive-level lines (a failed check, a
 //! drive not seen), stay whatever workspace its runs backed up. A listed drive whose entry in
-//! `suite.toml` isn't valid counts with its newest backup only: it is no destination of the answer,
-//! and no other line is of it.
+//! `suite.toml` isn't valid counts with its last backup only ([`LastBackup`]): it is no destination
+//! of the answer. Two more lines are of it: that the last backup isn't known, and that no backup can
+//! run while no other drive is listed.
 //!
 //! **A failed check** is read from what runs learned ([`Learned::check_failed`] and its
 //! message), not only from the newest run's `failed_step`: a later run whose second pass, or
@@ -32,7 +33,7 @@
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use super::records::{KIND_DRIVE, Learned, Record, RunOutcome, Step};
+use super::records::{KIND_DRIVE, LastBackup, Learned, Record, RunOutcome, Step};
 use super::restic::End;
 use super::run::{Phase, end_line, partial_message, plain};
 
@@ -156,18 +157,17 @@ pub fn when(secs: i64) -> String {
 }
 
 /// The status answer for `known` (in `suite.toml`'s order) at `now` (Unix seconds), with the
-/// run `running` that is out, if one is; `damaged_ok`: when the newest backup to a drive whose
-/// entry isn't valid was saved ([`super::records::newest_ok`]); `paths`: the caller may see paths
-/// (module docs).
+/// run `running` that is out, if one is; `damaged`: the last backup to the drives whose entry isn't
+/// valid ([`super::records::last_backup`]); `paths`: the caller may see paths (module docs).
 pub fn status(
     known: &[Known],
-    damaged_ok: Option<i64>,
+    damaged: LastBackup,
     running: Option<&Running>,
     now: i64,
     paths: bool,
 ) -> Status {
-    let newest_ok = known.iter().map(|k| k.workspace_ok).max().flatten();
-    let newest_ok = newest_ok.max(damaged_ok);
+    let known_ok = known.iter().filter_map(|k| k.workspace_ok);
+    let last = known_ok.map(LastBackup::At).fold(damaged, Ord::max);
     let (state, line) = if let Some(r) = running {
         let line = match r.percent {
             Some(n) => format!("Backing up… {n}%"),
@@ -179,16 +179,23 @@ pub fn status(
             State::Failed,
             "Last backup failed: open the Backups panel to see why".to_string(),
         )
-    } else if let Some(newest_ok) = newest_ok {
-        match warning(known, newest_ok, now) {
-            Some(line) => (State::Warning, line),
-            None => (State::Ok, format!("Backed up {}", when(now - newest_ok))),
-        }
     } else {
-        (
-            State::None,
-            "No backups yet: your work exists only on this disk".to_string(),
-        )
+        match last {
+            LastBackup::None => (
+                State::None,
+                "No backups yet: your work exists only on this disk".to_string(),
+            ),
+            LastBackup::NotKnown => (
+                State::Warning,
+                "LILITH can't tell when you last backed up: a backup drive's entry in suite.toml \
+                 isn't valid"
+                    .to_string(),
+            ),
+            LastBackup::At(newest_ok) => match warning(known, newest_ok, now) {
+                Some(line) => (State::Warning, line),
+                None => (State::Ok, format!("Backed up {}", when(now - newest_ok))),
+            },
+        }
     };
     Status {
         state,
@@ -253,6 +260,14 @@ fn warning(known: &[Known], newest_ok: i64, now: i64) -> Option<String> {
         return Some(format!(
             "Not backed up for {} days",
             (now - newest_ok) / 86_400
+        ));
+    }
+    // The backup is on a drive whose entry isn't valid, as no other is listed.
+    if known.is_empty() {
+        return Some(format!(
+            "Backed up {}, but no backup can run now: a backup drive's entry in suite.toml isn't \
+             valid",
+            when(now - newest_ok)
         ));
     }
     if let Some(k) = known
@@ -375,7 +390,7 @@ mod tests {
     }
 
     fn line(known: &[Known]) -> (State, String) {
-        let s = status(known, None, None, NOW, true);
+        let s = status(known, LastBackup::None, None, NOW, true);
         (s.state, s.line)
     }
 
@@ -423,7 +438,13 @@ mod tests {
     fn the_line_is_of_the_workspace_asked_about() {
         let mut other = backed_up("dst_aaaaaaaa", "Blue", 60);
         other.workspace_ok = None;
-        let s = status(std::slice::from_ref(&other), None, None, NOW, false);
+        let s = status(
+            std::slice::from_ref(&other),
+            LastBackup::None,
+            None,
+            NOW,
+            false,
+        );
         assert_eq!(
             (s.state, s.line.as_str()),
             (
@@ -457,7 +478,13 @@ mod tests {
             phase: Phase::SecondPass,
             percent: Some(42),
         };
-        let s = status(std::slice::from_ref(&failed), None, Some(&r), NOW, false);
+        let s = status(
+            std::slice::from_ref(&failed),
+            LastBackup::NotKnown,
+            Some(&r),
+            NOW,
+            false,
+        );
         assert_eq!(
             (s.state, s.line.as_str()),
             (State::Running, "Backing up… 42%")
@@ -467,7 +494,7 @@ mod tests {
             json!({"destination": "dst_aaaaaaaa", "phase": "second pass", "percent": 42})
         );
         r.percent = None;
-        let s = status(&[failed], None, Some(&r), NOW, false);
+        let s = status(&[failed], LastBackup::None, Some(&r), NOW, false);
         assert_eq!(s.line, "Backing up…");
     }
 
@@ -480,13 +507,14 @@ mod tests {
             code: Some("backup.tool".into()),
             ..run(RunOutcome::Failed)
         });
-        assert_eq!(
-            line(&[ok, failed]),
-            (
-                State::Failed,
-                "Last backup failed: open the Backups panel to see why".to_string()
-            )
+        let first = (
+            State::Failed,
+            "Last backup failed: open the Backups panel to see why".to_string(),
         );
+        assert_eq!(line(&[ok, failed.clone()]), first);
+        failed.workspace_ok = None;
+        let s = status(&[failed], LastBackup::NotKnown, None, NOW, true);
+        assert_eq!((s.state, s.line), first);
     }
 
     /// Seven days without a backup, and a drive that holds backups not seen for seven days, are
@@ -667,8 +695,14 @@ mod tests {
             files_unread: (0..100).map(|i| format!("<workspace>/f{i}.png")).collect(),
             ..run(RunOutcome::Partial)
         });
-        let with =
-            serde_json::to_value(status(std::slice::from_ref(&k), None, None, NOW, true)).unwrap();
+        let with = serde_json::to_value(status(
+            std::slice::from_ref(&k),
+            LastBackup::None,
+            None,
+            NOW,
+            true,
+        ))
+        .unwrap();
         let d = &with["destinations"][0];
         assert_eq!(d["kind"], "drive");
         assert_eq!(d["seen"], true);
@@ -682,7 +716,8 @@ mod tests {
         assert_eq!(d["last_run"]["files_unread"].as_array().unwrap().len(), 100);
         assert_eq!(d["last_run"]["files_unread_cut"], true);
         assert_eq!(with["running"], json!(null));
-        let without = serde_json::to_value(status(&[k], None, None, NOW, false)).unwrap();
+        let without =
+            serde_json::to_value(status(&[k], LastBackup::None, None, NOW, false)).unwrap();
         let run = without["destinations"][0]["last_run"].as_object().unwrap();
         assert!(!run.contains_key("files_unread") && !run.contains_key("files_unread_cut"));
         assert_eq!(run["partial_count"], 150);
@@ -699,14 +734,21 @@ mod tests {
             detail: Some("Fatal: it broke".into()),
             ..run(RunOutcome::Failed)
         });
-        let with =
-            serde_json::to_value(status(std::slice::from_ref(&k), None, None, NOW, true)).unwrap();
+        let with = serde_json::to_value(status(
+            std::slice::from_ref(&k),
+            LastBackup::None,
+            None,
+            NOW,
+            true,
+        ))
+        .unwrap();
         assert_eq!(
             with["destinations"][0]["last_run"]["detail"],
             "Fatal: it broke"
         );
         assert!(!with["line"].as_str().unwrap().contains("broke"));
-        let without = serde_json::to_value(status(&[k], None, None, NOW, false)).unwrap();
+        let without =
+            serde_json::to_value(status(&[k], LastBackup::None, None, NOW, false)).unwrap();
         let run = without["destinations"][0]["last_run"].as_object().unwrap();
         assert!(!run.contains_key("detail"), "{run:?}");
         assert_eq!(run["message"], "The backup tool stopped with an error.");

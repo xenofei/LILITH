@@ -6,6 +6,25 @@ use super::*;
 
 const NO_BACKUPS: &str = "No backups yet: your work exists only on this disk";
 
+/// What is told when the damaged entry's id is damaged too, and no other drive has a backup.
+const NOT_KNOWN: [&str; 4] = [
+    "warning",
+    "LILITH can't tell when you last backed up: a backup drive's entry in suite.toml isn't valid",
+    "warning",
+    "last backup: not known, because a backup drive's entry in suite.toml isn't valid",
+];
+
+/// What is told of a backup saved `when`, less than 7 days ago, while every drive's entry is
+/// damaged.
+fn none_can_run(when: &str) -> [String; 4] {
+    let why = "but no backup can run now: a backup drive's entry in suite.toml isn't valid";
+    let (line, age) = (
+        format!("Backed up {when}, {why}"),
+        format!("last backup: {when}"),
+    );
+    ["warning".into(), line, "ok".into(), age]
+}
+
 /// A drive's `kind` as its entry holds it.
 const KIND: &str = "kind = \"drive\"";
 
@@ -114,7 +133,7 @@ fn a_drive_whose_entry_is_damaged_wasnt_removed() {
 }
 
 /// The only drive's entry is damaged after a backup: the backup's age is told all the same, in a
-/// session with no workspace too, though the drive is listed nowhere and no backup runs to it. Once
+/// session with no workspace too, and, till it is 7 days old, that no backup can run. Once
 /// its entry is gone, the drive was removed, and what is still recorded of it doesn't count.
 #[test] // spec: APP-134, OPS-084, OPS-103
 fn the_backups_of_a_drive_with_a_damaged_entry_count() {
@@ -131,30 +150,26 @@ fn the_backups_of_a_drive_with_a_damaged_entry_count() {
     damage_entry(&fx, dst.as_str().unwrap());
 
     fx.clock.advance(Duration::from_secs(3 * 3_600));
-    assert_eq!(
-        told(&fx, &mut app),
-        [
-            "ok",
-            "Backed up 3 hours ago",
-            "ok",
-            "last backup: 3 hours ago"
-        ]
-    );
+    let now = none_can_run("3 hours ago");
+    assert_eq!(told(&fx, &mut app), now);
     assert_eq!(status(&mut app)["destinations"], json!([]));
     let mut suite = fx.app_at(None);
-    assert_eq!(status(&mut suite)["line"], "Backed up 3 hours ago");
+    assert_eq!(status(&mut suite)["line"], now[1]);
     let refused = app.tool("backup.run", json!({}), Some(&next_key()));
     let code = &refused["error"]["code"];
     assert_eq!(code, "backup.no_destination", "{refused}");
 
-    fx.clock.advance(8 * DAY);
+    fx.clock
+        .advance(7 * DAY - Duration::from_secs(3 * 3_600 + 1));
+    assert_eq!(told(&fx, &mut app), none_can_run("6 days ago"));
+    fx.clock.advance(Duration::from_secs(1));
     assert_eq!(
         told(&fx, &mut app),
         [
             "warning",
-            "Not backed up for 8 days",
+            "Not backed up for 7 days",
             "warning",
-            "last backup: 8 days ago; back up now"
+            "last backup: 7 days ago; back up now"
         ]
     );
 
@@ -199,15 +214,7 @@ fn the_newest_backup_is_told_beside_a_damaged_entry() {
 
     write_file(&fx.env.env.suite_toml(), only_first.as_bytes());
     damage_entry(&fx, first);
-    assert_eq!(
-        told(&fx, &mut app),
-        [
-            "ok",
-            "Backed up 4 hours ago",
-            "ok",
-            "last backup: 4 hours ago"
-        ]
-    );
+    assert_eq!(told(&fx, &mut app), none_can_run("4 hours ago"));
     drop(app);
     fx.stop();
 }
@@ -233,8 +240,8 @@ fn an_entry_whose_kind_is_damaged_is_a_drives() {
         let none_yet = lines.iter().any(|l| l.0 == "backup.destinations");
         assert_eq!(none_yet, !is_a_drives, "{kind}: {lines:?}");
         let expected = match is_a_drives {
-            true => ["ok", "Backed up just now", "ok", "last backup: just now"],
-            false => ["none", NO_BACKUPS, "warning", "last backup: none yet"],
+            true => none_can_run("just now"),
+            false => ["none", NO_BACKUPS, "warning", "last backup: none yet"].map(String::from),
         };
         assert_eq!(told(&fx, &mut app), expected, "{kind}");
     }
@@ -263,11 +270,7 @@ fn an_entry_that_is_no_table_is_a_drives() {
         let lines = backup_lines(&fx);
         let damaged = line(&format!("backup.drive.{dst}"), "skipped", ENTRY_DAMAGED);
         assert!(lines.contains(&damaged), "{entry}: {lines:?}");
-        assert_eq!(
-            told(&fx, &mut app),
-            ["ok", "Backed up just now", "ok", "last backup: just now"],
-            "{entry}"
-        );
+        assert_eq!(told(&fx, &mut app), none_can_run("just now"), "{entry}");
     }
     let found = app.tool("diagnostics.findings", json!({}), None);
     let findings = found["structured"]["findings"].as_array().unwrap();
@@ -275,6 +278,47 @@ fn an_entry_that_is_no_table_is_a_drives() {
     let place = unusable.map(|f| f["place"].clone());
     assert_eq!(place, Some(json!("file:suite.toml")), "{found}");
     drop(app);
+    fx.stop();
+}
+
+/// A damaged entry whose id isn't a destination's: what is recorded of the drive can't be found,
+/// so with no other backup known it is told that the last one isn't, whatever the entry looks like
+/// and with a good drive that has none. A known backup is told as ever, on a good drive or of
+/// another damaged entry.
+#[test] // spec: APP-134, OPS-084, OPS-103
+fn a_damaged_id_leaves_the_last_backup_not_known() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let without = suite_toml(&fx);
+    let first = add_drive(&mut app)["destination"]["id"].clone();
+    let first = first.as_str().unwrap();
+    let only_first = suite_toml(&fx);
+    let second = add_second(&mut app);
+    back_up_to(&mut app, first);
+    let both = suite_toml(&fx);
+    let bad_id =
+        |toml: &str| toml.replace(&format!("destinations.{first}]"), "destinations.dst_X]");
+    for entry in [
+        bad_id(&only_first),
+        format!("{without}\n[[backup.destinations.dst_X]]\nkind = \"drive\"\n"),
+        format!("{without}\n[backup.destinations]\ndst_X = 1\n"),
+        bad_id(&both),
+    ] {
+        write_file(&fx.env.env.suite_toml(), entry.as_bytes());
+        assert_eq!(told(&fx, &mut app), NOT_KNOWN, "{entry}");
+    }
+    let mut suite = fx.app_at(None);
+    assert_eq!(status(&mut suite)["line"], NOT_KNOWN[1]);
+    let age = format!("`{}: {}`", NOT_KNOWN[2], NOT_KNOWN[3]);
+    assert!(appendix_l().contains(&age), "{age}: not in Appendix L");
+    assert_owner_words("backup.age", NOT_KNOWN[3]);
+
+    back_up_to(&mut app, &second);
+    let known = ["ok", "Backed up just now", "ok", "last backup: just now"];
+    assert_eq!(told(&fx, &mut app), known);
+    damage_entry(&fx, &second);
+    assert_eq!(told(&fx, &mut app), none_can_run("just now"));
+    drop((app, suite));
     fx.stop();
 }
 

@@ -142,7 +142,7 @@ use super::registry::{
     CallCtx, CallEnd, ConfirmPolicy, FinishedCall, Registry, ToolMeta, facts_fn, typed_tool,
 };
 use crate::backup::drive::{self, BACKUPS_FOLDER, Found, MARKER_FILE, Marker, Protected, WhyNot};
-use crate::backup::records::{self, DEFAULT_LABEL, KIND_DRIVE, Record, RunOutcome};
+use crate::backup::records::{self, DEFAULT_LABEL, KIND_DRIVE, LastBackup, Record, RunOutcome};
 use crate::backup::restic::{self, End, Message, RepoAddr, Restic};
 use crate::backup::run::{self, Cancelled, Phase, RunCtx, RunResult, Setup, TAG_MANUAL};
 use crate::backup::secret::{self, Secret, entry};
@@ -1333,12 +1333,12 @@ impl Backups {
 
     /// Each destination with what runs learned, the newest backup of `workspace` to it (with
     /// none, of any workspace), and whether its drive is here now; a drive found here is
-    /// recorded as seen. And the newest such backup to a drive whose entry isn't valid.
+    /// recorded as seen. And the last such backup to the drives whose entry isn't valid.
     async fn known(
         &self,
         workspace: Option<&str>,
         trace_id: &str,
-    ) -> Result<(Vec<Known>, Option<i64>), ErrorBody> {
+    ) -> Result<(Vec<Known>, LastBackup), ErrorBody> {
         let (records, damaged) = self.all_listed(trace_id)?;
         let records = self.visible(records);
         let volumes = self.volumes().await;
@@ -1381,10 +1381,10 @@ impl Backups {
                 workspace_ok,
             });
         }
-        let damaged_ok = records::newest_ok(db, &damaged, workspace)
+        let damaged = records::last_backup(db, &damaged, workspace)
             .await
             .map_err(|e| state_error(&e, trace_id))?;
-        Ok((known, damaged_ok))
+        Ok((known, damaged))
     }
 
     /// The status of `workspace`'s backups (with none, of any workspace's: module docs of
@@ -1395,11 +1395,11 @@ impl Backups {
         paths: bool,
         trace_id: &str,
     ) -> Result<Status, ErrorBody> {
-        let (known, damaged_ok) = self.known(workspace, trace_id).await?;
+        let (known, damaged) = self.known(workspace, trace_id).await?;
         let running = self.slot().as_ref().map(|s| s.running.clone());
         Ok(status::status(
             &known,
-            damaged_ok,
+            damaged,
             running.as_ref(),
             self.now(),
             paths,
@@ -1528,8 +1528,8 @@ impl Backups {
         running: Option<&Running>,
     ) {
         match self.known(None, "").await {
-            Ok((known, damaged_ok)) => {
-                let s = status::status(&known, damaged_ok, running, self.now(), false);
+            Ok((known, damaged)) => {
+                let s = status::status(&known, damaged, running, self.now(), false);
                 self.events.publish(
                     TOPIC,
                     json!({
