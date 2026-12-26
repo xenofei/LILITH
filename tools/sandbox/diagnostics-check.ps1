@@ -1247,9 +1247,14 @@ try {
         try {
             $wp = $null
             if ($script:main -and $script:main.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$wp)) { $wp.Close() }
-            if (-not $script:app.WaitForExit(10000)) { Stop-Process -Id $script:app.Id -Force }
-            elseif ($wp) { Check ($script:app.ExitCode -eq 0) "cleanup: lil-image ended when its window was closed, with exit code $($script:app.ExitCode)" }
-        } catch { Stop-Process -Id $script:app.Id -Force -ErrorAction SilentlyContinue }
+            if (-not $script:app.WaitForExit(10000)) {
+                Stop-Process -Id $script:app.Id -Force
+                if ($wp) { Fail 'cleanup: lil-image didn''t end within 10 s of closing its window, and was stopped' }
+            } elseif ($wp) { Check ($script:app.ExitCode -eq 0) "cleanup: lil-image ended when its window was closed, with exit code $($script:app.ExitCode)" }
+        } catch {
+            Stop-Process -Id $script:app.Id -Force -ErrorAction SilentlyContinue
+            Not-Checked "cleanup: lil-image's exit code: its window couldn't be closed ($_)"
+        }
         [void]$script:app.WaitForExit(5000)
         Check $script:app.HasExited 'cleanup: the lil-image this run started has exited'
     }
