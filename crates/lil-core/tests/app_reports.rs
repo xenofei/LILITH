@@ -249,18 +249,11 @@ fn a_count_held_back_as_the_second_passes_is_recorded_once() {
             .map(|r| r["data"]["limited"].as_u64().unwrap_or(0))
             .sum()
     };
-    let places: Vec<String> = ('A'..='E').map(|c| format!("qml:Race{c}.qml")).collect();
-    for place in &places {
-        for _ in 0..4 {
-            report(&mut app, place);
-        }
-        // The second passes; a report comes at once, while the flush may run.
-        clock.advance(Duration::from_secs(1));
-        report(&mut app, place);
-        // Recorded by the report or by the flush, whichever took it.
+    // Waits until a count held back at `place` is recorded, by a report or by the flush.
+    let recorded = |app: &mut TestApp, place: &str| {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let detail = finding_at(&mut app, place);
+            let detail = finding_at(app, place);
             if limited(&detail) > 0 {
                 break;
             }
@@ -270,8 +263,27 @@ fn a_count_held_back_as_the_second_passes_is_recorded_once() {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+    };
+    let places: Vec<String> = ('A'..='E').map(|c| format!("qml:Race{c}.qml")).collect();
+    for place in &places {
+        for _ in 0..4 {
+            report(&mut app, place);
+        }
+        // The second passes; a report comes at once, while the flush may run.
+        clock.advance(Duration::from_secs(1));
+        report(&mut app, place);
+        recorded(&mut app, place);
     }
-    // Once each, also after the flushes of the later rounds.
+    // A count left behind goes with the first flush after its place's next second. One flush
+    // takes every place's counts, in no fixed order, and sends them before the next flush's: so
+    // once a second marker's count is recorded, one left behind is too.
+    for marker in ["qml:MarkerA.qml", "qml:MarkerB.qml"] {
+        report(&mut app, marker);
+        report(&mut app, marker);
+        clock.advance(Duration::from_secs(1));
+        recorded(&mut app, marker);
+    }
+    // Once each.
     for place in &places {
         let detail = finding_at(&mut app, place);
         assert_eq!(limited(&detail), 3, "{detail}");
