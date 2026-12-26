@@ -5,7 +5,7 @@
 //! `<id>` is `dst_` and 8 random lowercase hex characters ([`new_id`]). The core writes it with
 //! targeted edits that keep every other key, comment and the order
 //! ([`crate::store::set_backup_destination`]). The local part reads only the kind `drive`: any
-//! other table is left untouched in the file and listed nowhere ([`load`]). One of the kind `b2`
+//! other entry is left untouched in the file and listed nowhere ([`load`]). One of the kind `b2`
 //! is reserved for the off-site part; every other one, whose kind or another field is missing or
 //! isn't valid, is a drive's damaged entry, of which only the id is known ([`read_all`]) and what is
 //! recorded of its backups ([`newest_ok`]).

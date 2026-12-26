@@ -56,13 +56,8 @@ fn the_doctor_says_that_a_damaged_entry_wasnt_checked() {
     let mut fx = Fx::new();
     let mut app = fx.app();
     let bad = add_drive(&mut app)["destination"]["id"].clone();
-    let (good, _) = approved(
-        &mut app,
-        "backup.destination_add",
-        json!({"kind": "drive", "volume_guid": GUID2}),
-    );
-    let good = good["structured"]["destination"]["id"].clone();
-    let (bad, good) = (bad.as_str().unwrap(), good.as_str().unwrap());
+    let bad = bad.as_str().unwrap();
+    let good = add_second(&mut app);
     damage_entry(&fx, bad);
     let damaged = line(&format!("backup.drive.{bad}"), "skipped", ENTRY_DAMAGED);
     let after_restic = |fx: &Fx| -> Vec<(String, String)> {
@@ -243,6 +238,42 @@ fn an_entry_whose_kind_is_damaged_is_a_drives() {
         };
         assert_eq!(told(&fx, &mut app), expected, "{kind}");
     }
+    drop(app);
+    fx.stop();
+}
+
+/// An entry that is no table, in double brackets or a plain value, is a drive's damaged entry as
+/// well, and Diagnostics tells of it.
+#[test] // spec: QA-106, APP-134, OPS-103
+fn an_entry_that_is_no_table_is_a_drives() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let without = suite_toml(&fx);
+    let dst = add_drive(&mut app)["destination"]["id"].clone();
+    let dst = dst.as_str().unwrap();
+    assert_eq!(run_backup(&mut app)["status"], "succeeded");
+    let whole = suite_toml(&fx);
+    let table = format!("[backup.destinations.{dst}]");
+    assert_eq!(whole.matches(&table).count(), 1, "{whole}");
+    for entry in [
+        whole.replace(&table, &format!("[{table}]")),
+        format!("{without}\n[backup.destinations]\n{dst} = 1\n"),
+    ] {
+        write_file(&fx.env.env.suite_toml(), entry.as_bytes());
+        let lines = backup_lines(&fx);
+        let damaged = line(&format!("backup.drive.{dst}"), "skipped", ENTRY_DAMAGED);
+        assert!(lines.contains(&damaged), "{entry}: {lines:?}");
+        assert_eq!(
+            told(&fx, &mut app),
+            ["ok", "Backed up just now", "ok", "last backup: just now"],
+            "{entry}"
+        );
+    }
+    let found = app.tool("diagnostics.findings", json!({}), None);
+    let findings = found["structured"]["findings"].as_array().unwrap();
+    let unusable = findings.iter().find(|f| f["code"] == "store.file_unusable");
+    let place = unusable.map(|f| f["place"].clone());
+    assert_eq!(place, Some(json!("file:suite.toml")), "{found}");
     drop(app);
     fx.stop();
 }
