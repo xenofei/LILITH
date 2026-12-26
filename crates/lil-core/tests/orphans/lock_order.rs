@@ -1,6 +1,7 @@
 //! A put-back and its undo next to a sign-off of the same asset and a backup (ARCH-084,
 //! CORE-026): the three take the asset's version lock and the write gate in one order, so none
-//! waits for another that waits for it. The write gate is one per process, so these tests rely
+//! waits for another that waits for it; and what a put-back or an undo looked at before the pause
+//! isn't trusted after it. The write gate is one per process, so these tests rely
 //! on nextest running each test in its own.
 
 use std::future::Future;
@@ -123,4 +124,29 @@ async fn an_undo_that_waits_for_a_signoff_holds_up_no_backup() {
     beside_a_signoff_and_a_backup(&ws, undo).await;
     assert!(at(&ws.root, &format!("{MOVED}/{}", FILES[0])).is_file());
     assert!(!at(&ws.root, RUN).exists());
+}
+
+/// A backup pauses the writes, the undo waits for it, and another program changes a file meanwhile:
+/// the undo looks at the files after the pause, so the changed one is left as it is, and nothing
+/// moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-084, CORE-038
+async fn a_file_changed_while_the_undo_waits_for_a_backup_is_left_as_it_is() {
+    let ws = workspace("undo-changed");
+    move_dir(&ws.root, RUN, MOVED);
+    let listed = ws.store.orphans().await.unwrap();
+    let done = ws.store.put_back_orphan(&p(MOVED), &listed).await.unwrap();
+
+    let paused = gate().pause(DRAIN_WITHIN).await.unwrap();
+    let store = ws.store.clone();
+    let undo = tokio::spawn(async move { store.undo_put_back(&done).await });
+    until("the undo waits for the backup", || gate().waiting() == 1).await;
+    let changed = at(&ws.root, &format!("{RUN}/{}", FILES[0]));
+    write_file(&changed, b"another program's");
+    let before = files_of(&ws.root);
+    drop(paused);
+
+    let undone = tokio::time::timeout(DEADLINE, undo).await.unwrap();
+    let why = undone.unwrap().unwrap_err();
+    assert!(why.contains("so it is left as it is"), "{why}");
+    assert_eq!(files_of(&ws.root), before, "nothing moved");
 }

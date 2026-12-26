@@ -265,19 +265,23 @@ impl Store {
         let (_, project, asset_id) =
             asset_of(&matched.asset).ok_or_else(|| format!("not an asset: {}", matched.asset))?;
         let _sealing = self.version_lock(&project, &asset_id).lock_owned().await;
-        if recovery.is_none() {
-            self.git_gate()
-                .wait_clear(GIT_WAIT)
-                .await
-                .map_err(|e| e.to_string())?;
-        } else if self.git_gate().is_busy() {
-            return Err(format!(
-                "git is working on the workspace, so it is left for the next open: {orphan}"
-            ));
-        }
-        // Taken after the version lock, as a sign-off's seal takes it: a backup that pauses the
-        // writes would otherwise wait for a put-back that waits for that sign-off.
-        crate::write_gate::writing(self.move_back(orphan, matched)).await
+        // Taken right after the version lock, as a sign-off's seal takes it: a backup that pauses
+        // the writes would otherwise wait for a put-back that waits for that sign-off. Git is
+        // waited for inside, as it may start while a pause lasts.
+        crate::write_gate::writing(async {
+            if recovery.is_none() {
+                self.git_gate()
+                    .wait_clear(GIT_WAIT)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            } else if self.git_gate().is_busy() {
+                return Err(format!(
+                    "git is working on the workspace, so it is left for the next open: {orphan}"
+                ));
+            }
+            self.move_back(orphan, matched).await
+        })
+        .await
     }
 
     /// Every file of `orphan` with its hash (module docs). With `wanted`, the hashes each run it
@@ -708,15 +712,16 @@ impl Store {
         for (_, project, asset_id) in &assets {
             held.push(self.version_lock(project, asset_id).lock_owned().await);
         }
-        self.git_gate()
-            .wait_clear(GIT_WAIT)
-            .await
-            .map_err(|e| refused(e.to_string()))?;
-        for p in put_backs {
-            self.check_undo(p).await.map_err(refused)?;
-        }
-        // After the version locks, as the put-back's moves.
+        // After the version locks, as in a put-back; and the checks inside, so what they saw is
+        // still so when the files move.
         crate::write_gate::writing(async {
+            self.git_gate()
+                .wait_clear(GIT_WAIT)
+                .await
+                .map_err(|e| refused(e.to_string()))?;
+            for p in put_backs {
+                self.check_undo(p).await.map_err(refused)?;
+            }
             for p in put_backs.iter().rev() {
                 self.undo_moves(p).await.map_err(|e| {
                     format!("the undo stopped part-way, and running it again finishes it:\n{e}")
