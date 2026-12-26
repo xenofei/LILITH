@@ -9322,6 +9322,26 @@ fn reconnect_methods_refuse_an_mcp_session() {
 // lil doctor's backup checks (workspace.doctor).
 // ---------------------------------------------------------------------------------------------
 
+/// Damages the entry of the drive `id` in `suite.toml`, as a hand edit would: its `volume_guid`
+/// goes, and every other line stays.
+fn damage_entry(fx: &Fx, id: &str) {
+    let suite = fx.env.env.suite_toml();
+    let whole = std::fs::read_to_string(&suite).unwrap();
+    let mut its = false;
+    let mut kept = String::new();
+    for l in whole.lines() {
+        if l.starts_with('[') {
+            its = l.contains(id);
+        }
+        if !(its && l.starts_with("volume_guid")) {
+            kept.push_str(l);
+            kept.push('\n');
+        }
+    }
+    assert_ne!(kept.lines().count(), whole.lines().count(), "{whole}");
+    write_file(&suite, kept.as_bytes());
+}
+
 /// `workspace.doctor`'s backup lines, `(id, state, detail)`; no detail names anything internal
 /// (OPS-103).
 fn backup_lines(fx: &Fx) -> Vec<(String, String, String)> {

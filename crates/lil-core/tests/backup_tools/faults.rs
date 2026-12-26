@@ -322,3 +322,55 @@ fn a_removed_drives_password_that_stayed_is_removed_by_the_retry() {
     drop((app, pipe));
     fx.stop();
 }
+
+/// The password of a removed drive stays, and you put its entry back in `suite.toml` by hand, whole
+/// or damaged: the password is rightly there, so the retry lets go of it and verifies the finding,
+/// and it stays when the entry is missing for a moment later.
+#[test] // spec: QA-114, OPS-051
+fn a_password_is_kept_once_its_drive_is_listed_again() {
+    for damaged in [false, true] {
+        let mut fx = quick_retry();
+        let mut app = fx.app();
+        let dst = add_drive(&mut app)["destination"]["id"].clone();
+        let dst = dst.as_str().unwrap();
+        let suite = fx.env.env.suite_toml();
+        let listed = std::fs::read(&suite).unwrap();
+        fx.store.refuse_remove.store(true, Ordering::SeqCst);
+        let (removed, _) = approved(&mut app, "backup.destination_remove", json!({"id": dst}));
+        assert_eq!(removed["status"], "ok", "{removed}");
+        fx.store.refuse_remove.store(false, Ordering::SeqCst);
+        let mut pipe = fx.cli();
+        let id = mark_fixed(&mut pipe);
+        let looks = Arc::new(AtomicUsize::new(0));
+        {
+            let looks = looks.clone();
+            fx.fp.on(
+                "backup.left_look",
+                Box::new(move || {
+                    looks.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+            );
+        }
+        // A retry is due at the next look, and has ended by the one after it.
+        let one_retry = || {
+            let before = looks.load(Ordering::SeqCst);
+            fx.retry_due();
+            wait_until("a retry", || looks.load(Ordering::SeqCst) >= before + 3);
+        };
+
+        let unlisted = std::fs::read(&suite).unwrap();
+        write_file(&suite, &listed);
+        if damaged {
+            damage_entry(&fx, dst);
+        }
+        one_retry();
+        write_file(&suite, &unlisted);
+        one_retry();
+        let password = fx.store.get(&entry(dst)).unwrap();
+        assert!(password.is_some(), "damaged: {damaged}");
+        assert_eq!(state_of(&mut pipe, &id), "verified_fixed", "{damaged}");
+        drop((app, pipe));
+        fx.stop();
+    }
+}

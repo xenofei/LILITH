@@ -625,15 +625,7 @@ fn a_drive_whose_entry_is_damaged_wasnt_removed() {
     fx.drive.script(&[row(&["snapshots"], &[], 12)]);
     let found = check_run(&fx, &id)["structured"]["finding"]["id"].clone();
 
-    let suite = fx.env.env.suite_toml();
-    let whole = std::fs::read_to_string(&suite).unwrap();
-    let mut without = String::new();
-    for l in whole.lines().filter(|l| !l.starts_with("volume_guid")) {
-        without.push_str(l);
-        without.push('\n');
-    }
-    assert_ne!(without.len(), whole.len(), "{whole}");
-    write_file(&suite, without.as_bytes());
+    damage_entry(&fx, dst.as_str().unwrap());
     let f = drive_finding(&fx, &id).expect("the drive's finding");
     assert_ne!(f["not_checked"], true, "{f}");
     assert!(listed(&fx).iter().any(|(listed, _)| *listed == id));
