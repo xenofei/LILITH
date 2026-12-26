@@ -129,6 +129,57 @@ fn a_fault_in_any_task_that_holds_a_new_drive_is_reported() {
     }
 }
 
+/// The call number `nth` (from 0) of the fail point `fault` panics in a task of the core's own
+/// that nobody waits for, and the one before it fails: the panic is a `core.bug` that says where it
+/// happened.
+fn a_fault_nobody_waits_for_is_reported(fault: &'static str, nth: usize) {
+    let mut fx = Fx::new();
+    fx.stop();
+    fx.away_poll = Some(Duration::from_millis(50));
+    fx.left_retry = Some(Duration::from_millis(50));
+    let calls = AtomicUsize::new(0);
+    fx.fp.on(
+        fault,
+        Box::new(move || {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            assert!(call != nth, "a fault at {fault}");
+            match call + 1 == nth {
+                true => Err(std::io::Error::other("the test fails the call")),
+                false => Ok(()),
+            }
+        }),
+    );
+    fx.start();
+    let mut pipe = fx.cli();
+    let mut bugs = Vec::new();
+    wait_until("the fault is reported", || {
+        bugs = findings(&mut pipe, "core.bug");
+        !bugs.is_empty()
+    });
+    assert_eq!(bugs.len(), 1, "{bugs:?}");
+    let data = &bugs[0]["occurrences"][0]["data"];
+    assert_eq!(data["panic"], format!("a fault at {fault}"), "{bugs:?}");
+    drop(pipe);
+    fx.stop();
+}
+
+#[test] // spec: QA-106, QA-113, OPS-050
+fn a_fault_in_the_left_drives_retry_is_reported() {
+    a_fault_nobody_waits_for_is_reported("backup.left_look", 0);
+}
+
+/// The marks are read as the core starts, then as the workspace opens, which fails: the keys'
+/// retry reads them next.
+#[test] // spec: QA-106, QA-113, OPS-050
+fn a_fault_in_the_keys_retry_is_reported() {
+    a_fault_nobody_waits_for_is_reported("backup.unseen_read", 2);
+}
+
+#[test] // spec: QA-106, QA-113, OPS-109
+fn a_fault_in_the_integrity_pass_looks_is_reported() {
+    a_fault_nobody_waits_for_is_reported("integrity.look", 0);
+}
+
 /// Opens `path` as another program that lets others read it, not remove it.
 #[allow(clippy::disallowed_methods)] // the stand-in for a program outside the suite
 fn open_unremovable(path: &Path) -> std::io::Result<std::fs::File> {

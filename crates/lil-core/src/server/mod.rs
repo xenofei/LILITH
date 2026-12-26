@@ -90,6 +90,7 @@ use lil_platform::session_end::{PowerEvent, SessionEnd, SessionEndSim, SessionEn
 use lil_platform::{Env, process};
 use lil_protocol::{CallerKind, SpanKind, SpanStatus, codes};
 use serde_json::{Value, json};
+use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -109,7 +110,7 @@ use crate::docs::{Holds, TestHolds, register_doc_tools, register_test_hold};
 use crate::engines::tools::{EnginesSlot, register_engine_test_tools, register_engine_tools};
 use crate::engines::{ComfyConfig, EngineClass, EngineState, Engines};
 use crate::events::{
-    CORE_PROCESS, DiagnosticsSink, Dropped, EventBus, Op, PlaceComponent, Reporter,
+    CORE_PROCESS, DiagnosticsSink, Dropped, EventBus, Op, PlaceComponent, Reporter, spawn_watched,
 };
 use crate::inbox::{EngineOutput, Inbox, InboxOptions, STABLE_WAIT, register_inbox_tools};
 use crate::interchange::thumbs::{ThumbOptions, ThumbService, register_thumbs_tools};
@@ -1460,13 +1461,17 @@ async fn start_serving_unboxed(
     ));
     {
         let (backups, hub, until) = (backups.clone(), hub.clone(), lifecycle.drain_token());
-        tokio::spawn(async move { backups.retry_keys(&hub, &until).await });
+        let (rt, sink) = (Handle::current(), events.diagnostics_sink());
+        spawn_watched(&rt, sink, "backup.retry_keys", async move {
+            backups.retry_keys(&hub, &until).await;
+        });
     }
     {
         // The left drives' retry runs for as long as the core serves: a live undo may leave one
         // too.
         let (backups, hub, until) = (backups.clone(), hub.clone(), lifecycle.drain_token());
-        tokio::spawn(async move {
+        let (rt, sink) = (Handle::current(), events.diagnostics_sink());
+        spawn_watched(&rt, sink, "backup.retry_left", async move {
             backups.undo_unseen(unseen).await;
             backups.retry_left(&hub, &until).await;
         });

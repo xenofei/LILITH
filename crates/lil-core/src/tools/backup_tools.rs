@@ -1442,7 +1442,9 @@ impl Backups {
         let queue = self.changes.get_or_init(|| {
             let (queue, mut queued) = tokio::sync::mpsc::unbounded_channel::<Change>();
             let me = self.me.clone();
-            tokio::spawn(async move {
+            let rt = tokio::runtime::Handle::current();
+            let sink = self.events.diagnostics_sink();
+            spawn_watched(&rt, sink, "backup.send_changes", async move {
                 while let Some(c) = queued.recv().await {
                     let Some(backups) = me.upgrade() else {
                         break;
