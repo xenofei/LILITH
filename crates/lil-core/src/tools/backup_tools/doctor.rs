@@ -114,11 +114,11 @@ impl Backups {
     }
 
     /// The backup check `id` alone (`diagnostics.check_run`, or by itself), which opens no other
-    /// drive; `age_of` is the workspace whose newest backup `backup.age` is about, and `None` for
-    /// every other check. `backup.destinations`, which `workspace.doctor` leaves out while there is
+    /// drive; `default` is the default workspace, whose newest backup `backup.age` is about.
+    /// `backup.destinations`, which `workspace.doctor` leaves out while there is
     /// a drive, is `ok` then, saying so; the check of a drive that isn't listed, or whose entry
     /// isn't valid, looks at nothing, so it is `skipped`.
-    pub(crate) async fn doctor_check(&self, id: &str, age_of: Option<&str>) -> DoctorLine {
+    pub(crate) async fn doctor_check(&self, id: &str, default: Option<&str>) -> DoctorLine {
         if id == "backup.restic" {
             return self.restic_check().await;
         }
@@ -137,7 +137,7 @@ impl Backups {
                 false => line("ok", "backups: the list of backup drives can be read"),
             };
         }
-        if let Some(workspace) = age_of {
+        if let ("backup.age", Some(workspace)) = (id, default) {
             let mut history = Vec::new();
             for (record, _) in shown {
                 let read = self.learned_of(&record).await.is_some();
@@ -154,8 +154,17 @@ impl Backups {
         };
         let learned = self.learned_of(&record).await;
         let volumes = self.volumes().await;
-        self.drive_line(&record, checking, learned.as_ref(), &volumes)
-            .await
+        let line = self
+            .drive_line(&record, checking, learned.as_ref(), &volumes)
+            .await;
+        if learned.is_none() && default.is_none() {
+            // `backup.age` is about no workspace then, so its finding can't tell it.
+            return DoctorLine {
+                taken_as: line.state,
+                ..line
+            };
+        }
+        line
     }
 
     /// `backup.restic`: the tool against its pin.
@@ -185,7 +194,8 @@ impl Backups {
     }
 
     /// `backup.drive.<destination id>`, with what its runs `learned`. `None`: that can't be read,
-    /// for any drive, so `backup.age`'s finding alone tells it and the drive's stays as it is.
+    /// for any drive, so `backup.age`'s finding alone tells it and the drive's stays as it is
+    /// ([`Backups::doctor_check`] has the one exception).
     async fn drive_line(
         &self,
         record: &Record,
