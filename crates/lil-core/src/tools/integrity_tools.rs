@@ -43,6 +43,7 @@ use lil_protocol::{CallerKind, EffectClass, ErrorBody};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
 use super::backup_tools::{BACKUP_MODULE, TOPIC, is_owner, state_error};
@@ -53,7 +54,7 @@ use crate::backup::integrity::{
     Activity, Database, Files, Kind, Pass, Report, SUITE_DB_PATH, SUITE_SCOPE, Start, Status, Stop,
     Target, Timing, WORKSPACE_DB_PATH,
 };
-use crate::events::{CORE_PROCESS, EventBus, Op, PlaceComponent, PlacedSink};
+use crate::events::{CORE_PROCESS, EventBus, Op, PlaceComponent, PlacedSink, spawn_watched};
 use crate::jobs::{
     JobCtx, JobDone, JobFailure, JobFuture, JobHandler, JobSpec, JobSummary, Jobs, Lane, Priority,
     cancelled_error,
@@ -319,11 +320,15 @@ impl Integrity {
             .set_opened_hook(Arc::new(move |open: &OpenWorkspace| {
                 if let Some(me) = weak.upgrade() {
                     let scope = open.ws.id.clone();
-                    tokio::spawn(async move { me.know(&scope, WORKSPACE_DB_PATH).await });
+                    let (rt, sink) = (Handle::current(), me.events.diagnostics_sink());
+                    spawn_watched(&rt, sink, "integrity.know_opened", async move {
+                        me.know(&scope, WORKSPACE_DB_PATH).await;
+                    });
                 }
             }));
         let me = self.clone();
-        tokio::spawn(async move {
+        let (rt, sink) = (Handle::current(), self.events.diagnostics_sink());
+        spawn_watched(&rt, sink, "integrity.idle_looks", async move {
             me.know(SUITE_SCOPE, SUITE_DB_PATH).await;
             for open in me.hub.opened() {
                 me.know(&open.ws.id, WORKSPACE_DB_PATH).await;
