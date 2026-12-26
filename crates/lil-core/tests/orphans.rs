@@ -30,6 +30,9 @@ use lil_testkit::{
 };
 use serde_json::{Value, json};
 
+#[path = "orphans/lock_order.rs"]
+mod lock_order;
+
 const ASSET: &str = "projects/sketchbook/assets/chr_paper_crane";
 const RUN: &str = "projects/sketchbook/assets/chr_paper_crane/candidates/r_20261003_1400";
 const MOVED: &str = "projects/sketchbook/assets/chr_paper_crane/candidates/r_20261003_1400_moved";
