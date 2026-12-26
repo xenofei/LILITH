@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use lil_protocol::app::DIAGNOSTICS_CAPABILITY;
 use lil_protocol::{Outcome, ToolOutput};
 use tokio::time::{sleep, timeout};
 
@@ -18,9 +19,6 @@ pub const PING_WITHIN: Duration = Duration::from_secs(3);
 pub const PINGS_MISSED: u32 = 2;
 /// How often a waiting call says that it still waits.
 pub const STILL_EVERY: Duration = Duration::from_secs(15);
-
-/// The capability of a core that answers `core/ping`.
-const DIAGNOSTICS_CAPABILITY: &str = "diagnostics.v1";
 
 /// The times a call waits by; a test shortens them.
 #[derive(Debug, Clone, Copy)]
