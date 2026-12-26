@@ -1260,6 +1260,12 @@ impl Backups {
     /// Every destination in `suite.toml`, hidden ones too: for the checks of a drive's and an
     /// id's identity.
     fn all_records(&self, trace_id: &str) -> Result<Vec<Record>, ErrorBody> {
+        self.all_listed(trace_id).map(|(records, _)| records)
+    }
+
+    /// [`Self::all_records`], with the ids of the drives whose entry there isn't valid
+    /// ([`records::read_all`]).
+    fn all_listed(&self, trace_id: &str) -> Result<(Vec<Record>, Vec<String>), ErrorBody> {
         let (records, left_out) = records::load_all(&self.env).map_err(|e| e.to_error(trace_id))?;
         let path = self.env.suite_toml_to_read();
         let diagnostics = self.diagnostics().file(&path.to_string_lossy());
@@ -1276,10 +1282,10 @@ impl Backups {
                 &codes::STORE_FILE_UNUSABLE,
                 op,
                 "A backup drive's entry in suite.toml isn't valid, so the drive isn't listed.",
-                json!({"destinations": left_out}),
+                json!({"destinations": &left_out}),
             );
         }
-        Ok(records)
+        Ok((records, left_out))
     }
 
     fn hidden(&self) -> Vec<String> {
@@ -1327,13 +1333,14 @@ impl Backups {
 
     /// Each destination with what runs learned, the newest backup of `workspace` to it (with
     /// none, of any workspace), and whether its drive is here now; a drive found here is
-    /// recorded as seen.
+    /// recorded as seen. And the newest such backup to a drive whose entry isn't valid.
     async fn known(
         &self,
         workspace: Option<&str>,
         trace_id: &str,
-    ) -> Result<Vec<Known>, ErrorBody> {
-        let records = self.shown(trace_id)?;
+    ) -> Result<(Vec<Known>, Option<i64>), ErrorBody> {
+        let (records, damaged) = self.all_listed(trace_id)?;
+        let records = self.visible(records);
         let volumes = self.volumes().await;
         let db = self.states.suite();
         let now = self.now();
@@ -1374,7 +1381,10 @@ impl Backups {
                 workspace_ok,
             });
         }
-        Ok(known)
+        let damaged_ok = records::newest_ok(db, &damaged, workspace)
+            .await
+            .map_err(|e| state_error(&e, trace_id))?;
+        Ok((known, damaged_ok))
     }
 
     /// The status of `workspace`'s backups (with none, of any workspace's: module docs of
@@ -1385,9 +1395,15 @@ impl Backups {
         paths: bool,
         trace_id: &str,
     ) -> Result<Status, ErrorBody> {
-        let known = self.known(workspace, trace_id).await?;
+        let (known, damaged_ok) = self.known(workspace, trace_id).await?;
         let running = self.slot().as_ref().map(|s| s.running.clone());
-        Ok(status::status(&known, running.as_ref(), self.now(), paths))
+        Ok(status::status(
+            &known,
+            damaged_ok,
+            running.as_ref(),
+            self.now(),
+            paths,
+        ))
     }
 
     /// `backup_changed` on `backups`, with the status as an agent with no workspace gets it
@@ -1512,8 +1528,8 @@ impl Backups {
         running: Option<&Running>,
     ) {
         match self.known(None, "").await {
-            Ok(known) => {
-                let s = status::status(&known, running, self.now(), false);
+            Ok((known, damaged_ok)) => {
+                let s = status::status(&known, damaged_ok, running, self.now(), false);
                 self.events.publish(
                     TOPIC,
                     json!({

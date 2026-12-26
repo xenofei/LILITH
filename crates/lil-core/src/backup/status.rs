@@ -11,7 +11,9 @@
 //! <n> days" are of the newest backup of the workspace asked about, on any destination
 //! ([`Known::workspace_ok`]), so a workspace never backed up reads `none` while another is
 //! backed up. Each destination's own `last_ok`, and the drive-level lines (a failed check, a
-//! drive not seen), stay whatever workspace its runs backed up.
+//! drive not seen), stay whatever workspace its runs backed up. A listed drive whose entry in
+//! `suite.toml` isn't valid counts with its newest backup only: it is no destination of the answer,
+//! and no other line is of it.
 //!
 //! **A failed check** is read from what runs learned ([`Learned::check_failed`] and its
 //! message), not only from the newest run's `failed_step`: a later run whose second pass, or
@@ -154,9 +156,18 @@ pub fn when(secs: i64) -> String {
 }
 
 /// The status answer for `known` (in `suite.toml`'s order) at `now` (Unix seconds), with the
-/// run `running` that is out, if one is; `paths`: the caller may see paths (module docs).
-pub fn status(known: &[Known], running: Option<&Running>, now: i64, paths: bool) -> Status {
-    let newest_ok = known.iter().filter_map(|k| k.workspace_ok).max();
+/// run `running` that is out, if one is; `damaged_ok`: when the newest backup to a drive whose
+/// entry isn't valid was saved ([`super::records::newest_ok`]); `paths`: the caller may see paths
+/// (module docs).
+pub fn status(
+    known: &[Known],
+    damaged_ok: Option<i64>,
+    running: Option<&Running>,
+    now: i64,
+    paths: bool,
+) -> Status {
+    let newest_ok = known.iter().map(|k| k.workspace_ok).max().flatten();
+    let newest_ok = newest_ok.max(damaged_ok);
     let (state, line) = if let Some(r) = running {
         let line = match r.percent {
             Some(n) => format!("Backing up… {n}%"),
@@ -364,7 +375,7 @@ mod tests {
     }
 
     fn line(known: &[Known]) -> (State, String) {
-        let s = status(known, None, NOW, true);
+        let s = status(known, None, None, NOW, true);
         (s.state, s.line)
     }
 
@@ -412,7 +423,7 @@ mod tests {
     fn the_line_is_of_the_workspace_asked_about() {
         let mut other = backed_up("dst_aaaaaaaa", "Blue", 60);
         other.workspace_ok = None;
-        let s = status(std::slice::from_ref(&other), None, NOW, false);
+        let s = status(std::slice::from_ref(&other), None, None, NOW, false);
         assert_eq!(
             (s.state, s.line.as_str()),
             (
@@ -446,7 +457,7 @@ mod tests {
             phase: Phase::SecondPass,
             percent: Some(42),
         };
-        let s = status(std::slice::from_ref(&failed), Some(&r), NOW, false);
+        let s = status(std::slice::from_ref(&failed), None, Some(&r), NOW, false);
         assert_eq!(
             (s.state, s.line.as_str()),
             (State::Running, "Backing up… 42%")
@@ -456,7 +467,7 @@ mod tests {
             json!({"destination": "dst_aaaaaaaa", "phase": "second pass", "percent": 42})
         );
         r.percent = None;
-        let s = status(&[failed], Some(&r), NOW, false);
+        let s = status(&[failed], None, Some(&r), NOW, false);
         assert_eq!(s.line, "Backing up…");
     }
 
@@ -656,7 +667,8 @@ mod tests {
             files_unread: (0..100).map(|i| format!("<workspace>/f{i}.png")).collect(),
             ..run(RunOutcome::Partial)
         });
-        let with = serde_json::to_value(status(std::slice::from_ref(&k), None, NOW, true)).unwrap();
+        let with =
+            serde_json::to_value(status(std::slice::from_ref(&k), None, None, NOW, true)).unwrap();
         let d = &with["destinations"][0];
         assert_eq!(d["kind"], "drive");
         assert_eq!(d["seen"], true);
@@ -670,7 +682,7 @@ mod tests {
         assert_eq!(d["last_run"]["files_unread"].as_array().unwrap().len(), 100);
         assert_eq!(d["last_run"]["files_unread_cut"], true);
         assert_eq!(with["running"], json!(null));
-        let without = serde_json::to_value(status(&[k], None, NOW, false)).unwrap();
+        let without = serde_json::to_value(status(&[k], None, None, NOW, false)).unwrap();
         let run = without["destinations"][0]["last_run"].as_object().unwrap();
         assert!(!run.contains_key("files_unread") && !run.contains_key("files_unread_cut"));
         assert_eq!(run["partial_count"], 150);
@@ -687,13 +699,14 @@ mod tests {
             detail: Some("Fatal: it broke".into()),
             ..run(RunOutcome::Failed)
         });
-        let with = serde_json::to_value(status(std::slice::from_ref(&k), None, NOW, true)).unwrap();
+        let with =
+            serde_json::to_value(status(std::slice::from_ref(&k), None, None, NOW, true)).unwrap();
         assert_eq!(
             with["destinations"][0]["last_run"]["detail"],
             "Fatal: it broke"
         );
         assert!(!with["line"].as_str().unwrap().contains("broke"));
-        let without = serde_json::to_value(status(&[k], None, NOW, false)).unwrap();
+        let without = serde_json::to_value(status(&[k], None, None, NOW, false)).unwrap();
         let run = without["destinations"][0]["last_run"].as_object().unwrap();
         assert!(!run.contains_key("detail"), "{run:?}");
         assert_eq!(run["message"], "The backup tool stopped with an error.");
