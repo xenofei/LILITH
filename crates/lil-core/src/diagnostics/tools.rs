@@ -156,7 +156,8 @@ const CHECK_RUN_DESCRIPTION: &str = "Runs one diagnostics check by its id now an
     workspace as workspace.doctor with fix false does, and a backup drive's check opens that \
     drive's backups, which can take minutes. A problem opens the check's finding at \
     check:<id>, as does an info of a check whose code doesn't need you; a pass verifies the \
-    check's open finding. The finding it opened or verified is returned with it.";
+    check's open finding. The finding it opened or verified is returned with it; a problem \
+    another check's finding tells already comes with none.";
 
 const FIX_DESCRIPTION: &str = "Runs one of a finding's fixes (its code's fixes that its place \
     allows, the first being the default button; a late heartbeat at an app's place has none): \

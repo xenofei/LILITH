@@ -421,13 +421,16 @@ impl DoctorChecks {
     }
 
     /// Runs the backup check `id` alone (module docs): the drives are looked at, not the
-    /// workspace's folder. The default workspace's id comes with `backup.age`'s result, which is
+    /// workspace's folder. The default workspace's id comes with `backup.age`'s line, which is
     /// about it.
     ///
     /// # Errors
     /// The check couldn't start, `skipped`: the core serves no backups, or `backup.age` has no
     /// default workspace.
-    pub async fn backup(&self, id: &str) -> Result<(Option<String>, DoctorCheck), DoctorCheck> {
+    pub(crate) async fn backup(
+        &self,
+        id: &str,
+    ) -> Result<(Option<String>, DoctorLine), DoctorCheck> {
         let cant_start = |why| Err(DoctorCheck::new(id, SKIPPED, why));
         let Some(backups) = self.doctor.backups.get() else {
             return cant_start("this core serves no backups; skipped");
@@ -441,10 +444,7 @@ impl DoctorChecks {
             None
         };
         let line = backups.doctor_check(id, about.as_deref()).await;
-        Ok((
-            about,
-            DoctorCheck::new(&line.id, line.taken_as, line.detail),
-        ))
+        Ok((about, line))
     }
 
     /// The ids of the drives' checks now (`backup.drive.<destination id>`); `None` when they can't

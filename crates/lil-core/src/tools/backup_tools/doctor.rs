@@ -24,9 +24,9 @@ fn doctor_words(message: &str) -> String {
 /// One backup check's result.
 pub(crate) struct DoctorLine {
     pub(crate) id: String,
-    /// The state `lil doctor` prints (`workspace.doctor`'s).
+    /// The state it prints, in `lil doctor` and alone.
     pub(crate) state: &'static str,
-    /// The state Diagnostics takes it for (Appendix M "Diagnostics checks"): `state`, but for
+    /// The state its finding takes it for (Appendix M "Diagnostics checks"): `state`, but for
     /// what another check tells of ([`Backups::drive_line`]) or its finding doesn't.
     pub(crate) taken_as: &'static str,
     pub(crate) detail: String,
@@ -46,12 +46,18 @@ impl DoctorLine {
 /// The ids of the drives' checks: this, then the destination's id.
 pub(crate) const DRIVE_CHECK: &str = "backup.drive.";
 
-/// `backup.destinations` with no destination.
-const NO_DRIVE_YET: &str = "backups: no backup drive yet; add one in the Backups panel";
-
 /// A drive's check alone when its entry in `suite.toml` isn't valid.
 const DRIVE_ENTRY_DAMAGED: &str =
     "this wasn't checked: the drive's entry in suite.toml isn't valid; skipped";
+
+/// `backup.destinations` with no destination. The list was read, which is all its finding tells of.
+fn no_drive_yet() -> DoctorLine {
+    let detail = "backups: no backup drive yet; add one in the Backups panel";
+    DoctorLine {
+        taken_as: "ok",
+        ..DoctorLine::new("backup.destinations", "warning", detail)
+    }
+}
 
 /// `backup.destinations` when the list of them can't be read.
 fn destinations_unread(why: &records::Unreadable) -> DoctorLine {
@@ -91,11 +97,7 @@ impl Backups {
             }
         };
         if shown.is_empty() {
-            // The list was read, which is all this check's finding tells of.
-            checks.push(DoctorLine {
-                taken_as: "ok",
-                ..DoctorLine::new("backup.destinations", "warning", NO_DRIVE_YET)
-            });
+            checks.push(no_drive_yet());
         }
         let volumes = self.volumes().await;
         let mut history = Vec::new();
@@ -114,8 +116,8 @@ impl Backups {
     /// The backup check `id` alone (`diagnostics.check_run`, or by itself), which opens no other
     /// drive; `age_of` is the workspace whose newest backup `backup.age` is about, and `None` for
     /// every other check. `backup.destinations`, which `workspace.doctor` leaves out while there is
-    /// a drive, is `ok` whenever the list can be read, saying so; the check of a drive that isn't
-    /// listed, or whose entry isn't valid, looks at nothing, so it is `skipped`.
+    /// a drive, is `ok` then, saying so; the check of a drive that isn't listed, or whose entry
+    /// isn't valid, looks at nothing, so it is `skipped`.
     pub(crate) async fn doctor_check(&self, id: &str, age_of: Option<&str>) -> DoctorLine {
         if id == "backup.restic" {
             return self.restic_check().await;
@@ -130,7 +132,10 @@ impl Backups {
             }
         };
         if id == "backup.destinations" {
-            return line("ok", "backups: the list of backup drives can be read");
+            return match shown.is_empty() {
+                true => no_drive_yet(),
+                false => line("ok", "backups: the list of backup drives can be read"),
+            };
         }
         if let Some(workspace) = age_of {
             let mut history = Vec::new();
@@ -180,8 +185,7 @@ impl Backups {
     }
 
     /// `backup.drive.<destination id>`, with what its runs `learned`. `None`: that can't be read,
-    /// for any drive; Diagnostics hears it from `backup.age` alone, and a drive's check couldn't
-    /// look.
+    /// for any drive, so `backup.age`'s finding alone tells it and the drive's stays as it is.
     async fn drive_line(
         &self,
         record: &Record,

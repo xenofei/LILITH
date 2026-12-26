@@ -43,8 +43,9 @@
 //!   ([`Runs::DoctorOnly`]): nothing else would. Only a pass in the default workspace counts,
 //!   as the findings are about it, but for the backup tool, the list of drives and the drives,
 //!   which belong to no workspace. Two results of the backup checks count as another state
-//!   than `lil doctor` prints: a drive whose record of its backups can't be read is `skipped`,
-//!   as `backup.age` tells it, and a list of drives that could be read is `ok`, empty or not.
+//!   than they print, for their finding only, here and in a run of the check: a drive whose
+//!   record of its backups can't be read is `skipped`, as `backup.age` tells it, and a list of
+//!   drives that could be read is `ok`, empty or not.
 //! - **By themselves** ([`run_by_themselves`]): at the core's start and when an app says hello,
 //!   the [`Runs::Start`] checks; when the core has been quiet for [`IDLE_AFTER`] with an app
 //!   connected (the lifecycle's quiet signal), the [`Runs::Start`] and [`Runs::Idle`] ones. A
@@ -615,6 +616,8 @@ impl Diagnostics {
         let sources = &self.check_set().sources;
         let mut started = true;
         let mut workspace = None;
+        // What the finding takes it for, when that isn't the state (a backup check's).
+        let mut taken_as = None;
         let (state, detail) = if check.needs_engine && !(sources.engine_ready)() {
             started = false;
             (
@@ -636,19 +639,17 @@ impl Diagnostics {
                     ),
                 },
                 CheckRun::Backup => match &sources.doctor {
-                    Some(doctor) => {
-                        let ran = match doctor.backup(id).await {
-                            Ok((about, ran)) => {
-                                workspace = about;
-                                ran
-                            }
-                            Err(skipped) => {
-                                started = false;
-                                skipped
-                            }
-                        };
-                        (CheckState::of(&ran.state), ran.detail)
-                    }
+                    Some(doctor) => match doctor.backup(id).await {
+                        Ok((about, line)) => {
+                            workspace = about;
+                            taken_as = Some(CheckState::of(line.taken_as));
+                            (CheckState::of(line.state), line.detail)
+                        }
+                        Err(skipped) => {
+                            started = false;
+                            (CheckState::of(&skipped.state), skipped.detail)
+                        }
+                    },
                     None => (
                         CheckState::Skipped,
                         "this core runs no backup checks; skipped".to_string(),
@@ -675,7 +676,8 @@ impl Diagnostics {
                 },
             }
         };
-        let finding = self.raise_or_pass(check, id, state, &detail, workspace.as_deref());
+        let taken_as = taken_as.unwrap_or(state);
+        let finding = self.raise_or_pass(check, id, taken_as, &detail, workspace.as_deref());
         // A `skipped` run doesn't count towards the interval (module docs): no heartbeat.
         let at_ms = ms(self.clock.utc_now());
         let counted = state != CheckState::Skipped;
