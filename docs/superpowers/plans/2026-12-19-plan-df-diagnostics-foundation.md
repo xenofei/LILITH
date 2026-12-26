@@ -120,11 +120,13 @@ Read on `main` at Task 1, which stops if any "Now" value differs from what its f
 
 ## Names that are contracts (the appendix's source)
 
+These are the names as planned. The spec's Appendix M holds them as built, with what the tasks added (the tool `diagnostics.bundle_destination`, the `finding_keys` table and more fields of the environment record among them), and governs where the two differ.
+
 - **`diagnostics.db`** in the local folder (§1.6); `user_version` 1; the tables of PDF-R6.
 - **A finding** (`diagnostics.findings` row): `{ id: "F-xxxxxx", code, place, state: "new" | "ongoing" | "came_back" | "snoozed" | "verifying" | "verified_fixed" | "dismissed", needs_you, first_at, last_at, occurrences, snoozed_until?, claim?: { by: "button" | "you" | "build", fix?, build?, at }, came_back_after?: { fix?, build? }, caused_by?: "F-…", causes: ["F-…"], known_issue?: "KI-<n>", explanation: code }`. "Verifying" and "verified fixed" are the fix lifecycle's (QA-114); the first four are QA-113's.
 - **An occurrence:** `{ finding, at, seq, message, data, env_record, span }`.
 - **The `failure` event** (`diagnostics` topic): `{ kind: "failure", code, place, finding, message }`, published once per occurrence; `finding_changed` `{ finding, state, was }` once per change of state.
-- **The environment record** (QA-110): `{ suite: { version, commit }, apps: [{ name, version, commit }], windows_build, driver, comfyui: { version, nodes: [{ name, version }] }, torch: { version, cuda }, git, git_lfs, models: [{ id, sha256 }], settings: { "<key>": "<sha256 of value>" } }`, stored once per distinct hash; a run (`runs` row: `{ kind: "core_start" | "job:<kind>", key, started, ended, env_hash, ok, findings }`) points to it.
+- **The environment record** (QA-110): `{ suite: { version, commit }, apps: [{ name, version, commit }], windows_build, driver, comfyui: { version, nodes: [{ name, version }] }, torch: { version, cuda }, git, git_lfs, models: [{ id, sha256 }], settings: { "<key>": "<keyed hash of value>" } }`, stored once per distinct hash; a run (`runs` row: `{ kind: "core_start" | "job:<kind>", key, started, ended, env_hash, ok, findings }`) points to it.
 - **"What changed":** the field-by-field difference between the record of a finding's first occurrence and that of the newest earlier run of the same kind that ended without that finding; a setting appears by its key, never its value.
 - **`diagnostics.health`** (QA-117): `{ dropped: { "<reason>": n }, unknown_kinds: n, store_write_failures: n, store_bytes, store_cap: 100000000, pinned_bytes, pinned_cap: 50000000, heartbeats: [{ id, last_run, interval_s, late: bool }], clock_jumps: n, store: "ok" | "memory_only" }`.
 - **The status line** (QA-116): "All checks pass", "1 thing needs you" or "<n> things need you", "Diagnostics itself has a problem".
@@ -144,6 +146,8 @@ Read on `main` at Task 1, which stops if any "Now" value differs from what its f
 ## Diagnostics this plan adds
 
 The events, codes, detectors and checks of the Number registry; the six detectors of QA-109 (`frozen_interface`, `disk_filling`, `job_held`, `engine_exited`, `telemetry_memory_only`, `log_capped`) and `git_lock` (raises `git.lock_stale`, ARCH-083); the checks `git_floor` and `torch_build`, and the existing workspace checks as named checks.
+
+Codes the tasks added to the registry's: `diagnostics.bundle_incomplete`, `core.upkeep_failed`, `core.record_failed`, `store.file_unusable`, `store.seal_failed`, `cap.reservations_held`, `desktop.keep_awake_failed`, `app.core_call_failed`, `app.launch_failed`, `app.state_unusable`, `app.upkeep_failed` and `app.worker_failed`; and, for plan 6c's backup checks, `check.backup.restic`, `check.backup.destinations`, `check.backup.drive` and `check.backup.age`.
 
 ---
 
