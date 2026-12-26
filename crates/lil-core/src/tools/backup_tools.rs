@@ -3247,8 +3247,8 @@ impl Backups {
     }
 
     /// Tries the entries [`Backups::remove_password`] left again. One whose drive `suite.toml`
-    /// lists (put back there by hand) is needed again, so it stays; none goes while that can't
-    /// be read.
+    /// lists (put back there by hand, valid or not) is rightly there, so it is left no more, and
+    /// what was reported of it is over; none goes while that can't be read.
     fn retry_passwords(&self, left: Vec<String>) {
         let Ok((records, damaged)) = records::read_all(&self.env) else {
             return;
@@ -3256,7 +3256,16 @@ impl Backups {
         for id in left {
             if !damaged.contains(&id) && !records.iter().any(|r| r.id == id) {
                 self.remove_password(&id);
+                continue;
             }
+            self.passwords_left
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|l| *l != id);
+            self.diagnostics().settled(
+                &codes::CORE_UPKEEP_FAILED,
+                Op::new("backup.remove_password", &id),
+            );
         }
     }
 
