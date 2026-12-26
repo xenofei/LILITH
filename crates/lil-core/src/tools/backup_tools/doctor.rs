@@ -30,6 +30,10 @@ pub(crate) const DRIVE_CHECK: &str = "backup.drive.";
 /// `backup.destinations` with no destination.
 const NO_DRIVE_YET: &str = "backups: no backup drive yet; add one in the Backups panel";
 
+/// A drive's check alone when its entry in `suite.toml` isn't valid.
+const DRIVE_ENTRY_DAMAGED: &str =
+    "this wasn't checked: the drive's entry in suite.toml isn't valid; skipped";
+
 /// `backup.destinations` when the list of them can't be read.
 fn destinations_unread(why: &records::Unreadable) -> DoctorLine {
     let detail = format!("backups: {}", why.words());
@@ -44,12 +48,12 @@ const DOCTOR_WRONG_PASSWORD: &str =
 const DOCTOR_HISTORY_UNREAD: &str = "LILITH's record of its backups can't be read";
 
 impl Backups {
-    /// The backup drives the checks look at, by destination id (`backup.drive.<id>`), or `None`
-    /// when the list of them can't be read.
+    /// The backup drives `suite.toml` lists, by destination id (`backup.drive.<id>`), one whose
+    /// entry there isn't valid too, or `None` when the list of them can't be read.
     pub(crate) fn doctor_drives(&self) -> Option<Vec<String>> {
-        let records = records::read(&self.env).ok()?;
-        let shown = self.visible(records);
-        Some(shown.into_iter().map(|(r, _)| r.id).collect())
+        let (records, damaged) = records::read_all(&self.env).ok()?;
+        let shown = self.visible(records).into_iter().map(|(r, _)| r.id);
+        Some(shown.chain(damaged).collect())
     }
 
     /// `lil doctor`'s backup checks (Appendix L "`lil doctor`'s backup checks"), as
@@ -91,15 +95,15 @@ impl Backups {
     /// The backup check `id` alone (`diagnostics.check_run`, or by itself), which opens no other
     /// drive; `age_of` is the workspace whose newest backup `backup.age` is about, and `None` for
     /// every other check. `backup.destinations`, which `workspace.doctor` leaves out while there is
-    /// a drive, is `ok` then, saying so; the check of a drive that isn't listed looks at nothing,
-    /// so it is `skipped`.
+    /// a drive, is `ok` then, saying so; the check of a drive that isn't listed, or whose entry
+    /// isn't valid, looks at nothing, so it is `skipped`.
     pub(crate) async fn doctor_check(&self, id: &str, age_of: Option<&str>) -> DoctorLine {
         if id == "backup.restic" {
             return self.restic_check().await;
         }
         let line = |state, detail: &str| (id.to_string(), state, detail.to_string());
-        let shown = match records::read(&self.env) {
-            Ok(records) => self.visible(records),
+        let (shown, damaged) = match records::read_all(&self.env) {
+            Ok((records, damaged)) => (self.visible(records), damaged),
             Err(why) if id == "backup.destinations" => return destinations_unread(&why),
             Err(why) => {
                 let why = why.words();
@@ -121,6 +125,9 @@ impl Backups {
             return self.age_check(workspace, history).await;
         }
         let drive = id.strip_prefix(DRIVE_CHECK);
+        if damaged.iter().any(|d| drive == Some(d)) {
+            return line("skipped", DRIVE_ENTRY_DAMAGED);
+        }
         let Some((record, checking)) = shown.into_iter().find(|(r, _)| drive == Some(&r.id)) else {
             return line("skipped", "this backup drive was removed; skipped");
         };

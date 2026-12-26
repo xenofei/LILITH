@@ -614,6 +614,42 @@ fn a_removed_drives_finding_is_not_checked_any_more() {
     fx.stop();
 }
 
+/// A drive whose entry in `suite.toml` is damaged is listed all the same: its finding counts as
+/// before, and its check says why it looked at nothing, never that the drive was removed.
+#[test] // spec: QA-113, QA-116, OPS-103
+fn a_drive_whose_entry_is_damaged_wasnt_removed() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let dst = add_drive(&mut app)["destination"]["id"].clone();
+    let id = format!("backup.drive.{}", dst.as_str().unwrap());
+    fx.drive.script(&[row(&["snapshots"], &[], 12)]);
+    let found = check_run(&fx, &id)["structured"]["finding"]["id"].clone();
+
+    let suite = fx.env.env.suite_toml();
+    let whole = std::fs::read_to_string(&suite).unwrap();
+    let mut without = String::new();
+    for l in whole.lines().filter(|l| !l.starts_with("volume_guid")) {
+        without.push_str(l);
+        without.push('\n');
+    }
+    assert_ne!(without.len(), whole.len(), "{whole}");
+    write_file(&suite, without.as_bytes());
+    let f = drive_finding(&fx, &id).expect("the drive's finding");
+    assert_ne!(f["not_checked"], true, "{f}");
+    assert!(listed(&fx).iter().any(|(listed, _)| *listed == id));
+    let ran = check_run(&fx, &id);
+    let detail = "this wasn't checked: the drive's entry in suite.toml isn't valid; skipped";
+    assert_owner_words(&id, detail);
+    assert_eq!(
+        ran["structured"]["check"],
+        json!({"id": id, "state": "skipped", "detail": detail})
+    );
+    let f = drive_finding(&fx, &id).unwrap();
+    assert_eq!((&f["id"], &f["state"]), (&found, &json!("new")));
+    drop(app);
+    fx.stop();
+}
+
 /// Diagnostics' health has one line for every drive's check, with the newest run of any of them,
 /// whichever drive's it was.
 #[test] // spec: QA-117, QA-108
