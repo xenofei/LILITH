@@ -1,6 +1,6 @@
-//! The backup checks of Diagnostics (OPS-103, QA-108): each one alone (`diagnostics.check_run`), by
-//! itself and as `workspace.doctor` reports it, and what that does to its finding. What the lines
-//! themselves say is tested with the tools, in `backup_tools.rs`.
+//! `lil doctor`'s backup checks (OPS-103, QA-108): what the lines of `workspace.doctor` say, and the
+//! same checks in Diagnostics: each one alone (`diagnostics.check_run`), by itself and as
+//! `workspace.doctor` reports it, and what that does to its finding.
 
 use super::*;
 
@@ -29,6 +29,401 @@ fn check_run_over(pipe: &mut RawPipe, id: &str) -> Value {
         json!({"id": id}),
         Some(&next_key()),
     )
+}
+
+/// A drive whose backups open, then not connected, then whose password doesn't open them; the
+/// newest backup none yet, just now, then 8 days ago. No line names a path.
+#[test] // spec: OPS-103
+fn the_doctor_checks_each_drive_and_the_newest_backup() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let id = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let drive = format!("backup.drive.{id}");
+    let tool = line(
+        "backup.restic",
+        "ok",
+        "backup tool: restic 0.20.0, matching its pin",
+    );
+    assert_eq!(
+        backup_lines(&fx),
+        [
+            tool.clone(),
+            line(
+                &drive,
+                "ok",
+                "backup drive BLUE: connected, and its backups open"
+            ),
+            line("backup.age", "warning", "last backup: none yet"),
+        ]
+    );
+
+    assert_eq!(run_backup(&mut app)["status"], "succeeded");
+    assert_eq!(
+        backup_lines(&fx)[2],
+        line("backup.age", "ok", "last backup: just now")
+    );
+
+    fx.drive.mounted.store(false, Ordering::SeqCst);
+    fx.clock.advance(8 * DAY);
+    let lines = backup_lines(&fx);
+    assert_eq!(
+        lines,
+        [
+            tool.clone(),
+            line(&drive, "warning", "backup drive BLUE: not connected"),
+            line(
+                "backup.age",
+                "warning",
+                "last backup: 8 days ago; back up now"
+            ),
+        ]
+    );
+
+    fx.drive.mounted.store(true, Ordering::SeqCst);
+    fx.drive.script(&[row(&["snapshots"], &[], 12)]);
+    assert_eq!(
+        backup_lines(&fx)[1],
+        line(
+            &drive,
+            "problem",
+            "backup drive BLUE: the password on this PC doesn't open its backups; run lil \
+             backup reconnect"
+        )
+    );
+    let root = fx.drive.root.display().to_string();
+    assert!(
+        backup_lines(&fx).iter().all(|l| !l.2.contains(&root)),
+        "a line names a path"
+    );
+    drop(app);
+    fx.stop();
+}
+
+/// A failed check is the drive's problem, in the check's own words, and stays so after a later
+/// run whose second pass failed, while that run's step is `second pass`.
+#[test] // spec: OPS-103, OPS-081
+fn the_doctor_reports_a_failed_check_after_a_failed_second_pass_too() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let id = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let damaged = restic_failure("Fatal: repository contains errors");
+    fx.drive
+        .script(&[row(&["check"], std::slice::from_ref(&damaged), 1)]);
+    run_backup(&mut app);
+    let (_, state, detail) = drive_line(&fx, &id);
+    assert_eq!(state, "problem", "{detail}");
+    // The check's plain line, never restic's text.
+    assert_eq!(
+        detail,
+        "backup drive BLUE: its last check found a problem: Some backup data on BLUE is \
+         damaged; back up again to check it again"
+    );
+
+    fx.drive.script(&[
+        row(
+            &["backup", "--parent"],
+            &[restic_failure("Fatal: the second pass broke")],
+            1,
+        ),
+        row(&["check"], &[damaged], 1),
+    ]);
+    run_backup(&mut app);
+    let learned = {
+        let db = StateDb::open_read_only(
+            &fx.env.env.local_dir().join("state.db"),
+            StateScope::Suite,
+            Arc::new(|what: &str| panic!("fatal: {what}")),
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let learned = rt
+            .block_on(lil_core::backup::records::learned(&db, &id))
+            .unwrap();
+        db.close();
+        learned
+    };
+    assert_eq!(
+        learned.last_run.unwrap().failed_step,
+        Some(lil_core::backup::records::Step::SecondPass)
+    );
+    assert!(learned.check_failed);
+    let (_, state, again) = drive_line(&fx, &id);
+    assert_eq!(
+        (state.as_str(), again.as_str()),
+        ("problem", detail.as_str())
+    );
+    drop(app);
+    fx.stop();
+}
+
+/// Backups restic can't read for another reason than the password or for a lock that stays
+/// (in at most [`lil_protocol::backup::PROBE_CALLS`] restic calls), a missing entry, and a
+/// drive whose marker isn't the one added each have their line.
+#[test] // spec: OPS-103, OPS-051
+fn the_doctor_reports_unreadable_backups_a_missing_entry_and_an_imposter() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let id = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let drive = format!("backup.drive.{id}");
+    fx.drive
+        .script(&[row(&["snapshots"], &[restic_failure("Fatal: it broke")], 1)]);
+    assert_eq!(
+        drive_line(&fx, &id),
+        line(
+            &drive,
+            "problem",
+            "backup drive BLUE: its backups can't be read: The backup tool couldn't finish its \
+             work on BLUE"
+        )
+    );
+
+    // A lock that stays: `snapshots`, `unlock`, then `snapshots` once more, each within its
+    // limit, and no more calls, so `lil doctor`'s minutes per drive hold.
+    fx.drive.script(&[row(&["snapshots"], &[], 11)]);
+    let calls = || restic_calls(&fx.drive, "snapshots") + restic_calls(&fx.drive, "unlock");
+    let before = calls();
+    assert_eq!(drive_line(&fx, &id).1, "problem");
+    assert_eq!(
+        u64::try_from(calls() - before).unwrap(),
+        lil_protocol::backup::PROBE_CALLS
+    );
+    fx.drive.script(&[]);
+
+    let password = fx.store.get(&entry(&id)).unwrap().unwrap();
+    fx.store.remove(&entry(&id)).unwrap();
+    assert_eq!(
+        drive_line(&fx, &id),
+        line(
+            &drive,
+            "problem",
+            "backup drive BLUE: the password on this PC doesn't open its backups; run lil \
+             backup reconnect"
+        )
+    );
+    fx.store.set(&entry(&id), &password).unwrap();
+
+    write_file(
+        &fx.drive
+            .root
+            .join(BACKUPS_FOLDER)
+            .join(REPO_ID)
+            .join(MARKER_FILE),
+        json!({"id": "dst_77770000", "repo_id": REPO_ID, "created": "2026-12-01T10:00:00Z"})
+            .to_string()
+            .as_bytes(),
+    );
+    assert_eq!(
+        drive_line(&fx, &id),
+        line(
+            &drive,
+            "problem",
+            "backup drive BLUE: the drive that holds its backups isn't the one that was added, \
+             so nothing is written to it"
+        )
+    );
+    drop(app);
+    fx.stop();
+}
+
+/// Old backups a run couldn't remove are a warning; while a run is out the drive's backups
+/// aren't opened and its line is ok.
+#[test] // spec: OPS-103, OPS-081
+fn the_doctor_warns_of_old_backups_and_leaves_a_running_drive_unopened() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let id = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fx.drive.script(&[row(
+        &["forget"],
+        &[restic_failure("Fatal: forget broke")],
+        1,
+    )]);
+    run_backup(&mut app);
+    let (_, state, detail) = drive_line(&fx, &id);
+    assert_eq!(state, "warning", "{detail}");
+    // The plain line, never restic's text.
+    assert_eq!(
+        detail,
+        "backup drive BLUE: old backups couldn't be removed: The backup tool couldn't finish its \
+         work on BLUE"
+    );
+
+    let release = fx.env.root().join("release-backup");
+    let mut held = row(&["backup"], &[summary(FIRST, 100)], 0);
+    held["wait_for"] = json!(release.display().to_string());
+    held["times"] = json!(1);
+    fx.drive.script(&[held]);
+    let backups = restic_calls(&fx.drive, "backup");
+    let submitted = app.tool("backup.run", json!({}), Some(&next_key()));
+    assert_eq!(submitted["status"], "ok", "{submitted}");
+    let job = submitted["structured"]["job"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_until("the run's restic runs", || {
+        restic_calls(&fx.drive, "backup") > backups
+    });
+    let snapshots = restic_calls(&fx.drive, "snapshots");
+    assert_eq!(
+        drive_line(&fx, &id),
+        line(
+            &format!("backup.drive.{id}"),
+            "skipped",
+            "backup drive BLUE: connected; its backups aren't opened while a backup or a \
+             restore runs"
+        )
+    );
+    assert_eq!(restic_calls(&fx.drive, "snapshots"), snapshots);
+    write_file(&release, b"");
+    let waited = app.tool("job.wait", json!({"job_id": job, "timeout_s": 60}), None);
+    assert_eq!(
+        waited["structured"]["job"]["status"], "succeeded",
+        "{waited}"
+    );
+    drop(app);
+    fx.stop();
+}
+
+/// A drive a stopped core left that is still checked is a warning, its backups unopened.
+#[test] // spec: OPS-103, OPS-050
+fn the_doctor_warns_of_a_drive_still_checked() {
+    let mut fx = Fx::new();
+    let (id, _) = leave_unseen(&mut fx);
+    fx.drive.mounted.store(false, Ordering::SeqCst);
+    fx.start();
+    let mut app = fx.app();
+    assert_eq!(checking(&mut app), std::slice::from_ref(&id));
+    wait_until("the pass finds the drive away", || {
+        add_refused(&mut app, GUID2) == AWAY_BLUE
+    });
+    assert_eq!(
+        drive_line(&fx, &id),
+        line(
+            &format!("backup.drive.{id}"),
+            "warning",
+            "backup drive BLUE: LILITH is checking this drive's backups"
+        )
+    );
+    drop(app);
+    fx.stop();
+}
+
+/// Destinations that can't be read are one problem line with nothing after it, naming the line
+/// a TOML parse error points at; what a drive's runs learned that can't be read is the drive's
+/// problem and the age's, never "none yet".
+#[test] // spec: OPS-103
+fn the_doctor_reports_records_it_cant_read() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let id = add_drive(&mut app)["destination"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tool = line(
+        "backup.restic",
+        "ok",
+        "backup tool: restic 0.20.0, matching its pin",
+    );
+    let unread = Arc::new(AtomicBool::new(true));
+    {
+        let unread = unread.clone();
+        fx.fp.on(
+            "backup.learned_read",
+            Box::new(move || {
+                if unread.load(Ordering::SeqCst) {
+                    Err(std::io::Error::other("the test fails the read"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+    assert_eq!(
+        backup_lines(&fx),
+        [
+            tool.clone(),
+            line(
+                &format!("backup.drive.{id}"),
+                "problem",
+                "backup drive BLUE: LILITH's record of its backups can't be read"
+            ),
+            line(
+                "backup.age",
+                "problem",
+                "last backup: LILITH's record of its backups can't be read"
+            ),
+        ]
+    );
+    unread.store(false, Ordering::SeqCst);
+
+    fx.env.suite_toml_set("[backup]\ndestinations = 5\n");
+    assert_eq!(
+        backup_lines(&fx),
+        [
+            tool.clone(),
+            line(
+                "backup.destinations",
+                "problem",
+                "backups: the list of backup drives in suite.toml is damaged"
+            ),
+        ]
+    );
+    // Text that isn't TOML is written as text (`suite_toml_set` merges only TOML), the
+    // workspace registry before it kept: a table header that never closes, two lines on.
+    // The connection is made first: a core can't take a new one while the registry in
+    // suite.toml can't be read.
+    let mut cli = fx.cli();
+    let file = fx.env.env.suite_toml();
+    let kept = std::fs::read_to_string(&file).unwrap();
+    let kept = kept.trim_end();
+    let broken = kept.lines().count() + 2;
+    write_file(
+        &file,
+        format!("{kept}\n\n[backup.destinations.dst_0a1b2c3d\nkind = 'drive'\n").as_bytes(),
+    );
+    let out = cli.tool_ok("workspace.doctor", json!({"fix": false}), Some(&next_key()));
+    let damaged: Vec<_> = out["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["id"].as_str().unwrap().starts_with("backup."))
+        .map(|c| {
+            assert_owner_words(c["id"].as_str().unwrap(), c["detail"].as_str().unwrap());
+            line(
+                c["id"].as_str().unwrap(),
+                c["state"].as_str().unwrap(),
+                c["detail"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        damaged,
+        [
+            tool,
+            line(
+                "backup.destinations",
+                "problem",
+                &format!(
+                    "backups: the list of backup drives in suite.toml is damaged near line {broken}"
+                ),
+            ),
+        ]
+    );
+    drop(app);
+    fx.stop();
 }
 
 /// A drive check's problem opens its finding, from `lil doctor` and from the check run alone;

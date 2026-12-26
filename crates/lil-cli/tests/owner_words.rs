@@ -74,7 +74,7 @@
 //!   `every_backup_tool_line_is_plain_and_appendix_ls`. As runs, checks and `lil doctor` give
 //!   them: `core/backup_run.rs`
 //!   `a_failed_step_after_the_backup_is_a_warning_and_a_failed_check_is_due_again` and
-//!   `a_failed_second_pass_keeps_the_first`; `core/backup_tools.rs`
+//!   `a_failed_second_pass_keeps_the_first`; `core/backup_tools/doctor.rs`
 //!   `the_doctor_reports_unreadable_backups_a_missing_entry_and_an_imposter` and
 //!   `the_doctor_reports_a_failed_check_after_a_failed_second_pass_too`. restic's own text, the
 //!   error's `detail`, isn't owner words and is out of scope; the "Details" heading over it is
@@ -113,7 +113,7 @@
 //!   a sheet's shape, a wrong password, no backups on a connected drive, `cli/backup_cli.rs`
 //!   `reconnects_refusals_name_nothing_internal`.
 //! - **`lil doctor`'s backup lines**: every state of a drive and of the newest backup in
-//!   `core/backup_tools.rs`'s `the_doctor_*` tests, through `backup_lines` (opens, not
+//!   `core/backup_tools/doctor.rs`'s `the_doctor_*` tests, through `backup_lines` (opens, not
 //!   connected, a password that doesn't open it, unreadable, another drive than the one added,
 //!   its last check's problem, old backups not removed, unopened while a run or a reconnect is
 //!   out, still checked, records unreadable; none yet, just now, days ago); no drive yet and
@@ -162,7 +162,7 @@
 //! - **`job.retry` of a restore** (`job.not_retryable`): `core/backup_restore.rs`
 //!   `a_restore_queued_at_a_restart_ends_interrupted`, through `refusal`.
 //! - **`suite.toml`'s backup drives that can't be read**, as `lil doctor`'s line (damaged,
-//!   with and without the line the parse error points at): `core/backup_tools.rs`
+//!   with and without the line the parse error points at): `core/backup_tools/doctor.rs`
 //!   `the_doctor_reports_records_it_cant_read`.
 //! - **A backup run's message**: every run `core/backup_run.rs` waits for, through `words`
 //!   (busy, a stale lock, a partial backup, the checks before restic, a failed step or second
