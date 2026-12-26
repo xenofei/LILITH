@@ -738,6 +738,42 @@ fn a_record_that_cant_be_read_is_one_finding() {
     fx.stop();
 }
 
+/// With no default workspace the newest backup's check looks at nothing, so a drive's own finding
+/// tells that the record of its backups can't be read.
+#[test] // spec: QA-108, OPS-103
+fn an_unreadable_record_is_a_finding_with_no_default_workspace() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let dst = add_drive(&mut app)["destination"]["id"].clone();
+    let id = format!("backup.drive.{}", dst.as_str().unwrap());
+    drop(app);
+    fx.stop();
+    let suite = fx.env.env.suite_toml();
+    let whole = std::fs::read_to_string(&suite).unwrap();
+    let lines = whole
+        .lines()
+        .filter(|l| !l.starts_with("default_workspace"));
+    let without: Vec<&str> = lines.collect();
+    write_file(&suite, without.join("\n").as_bytes());
+    fx.fp.on(
+        "backup.learned_read",
+        Box::new(|| Err(std::io::Error::other("the test fails the read"))),
+    );
+    fx.start();
+
+    let mut pipe = fx.cli_at(None);
+    let age = check_run_over(&mut pipe, "backup.age");
+    let detail = &age["structured"]["check"]["detail"];
+    assert_eq!(detail, "no default workspace; skipped", "{age}");
+    let ran = check_run_over(&mut pipe, &id);
+    assert_eq!(ran["structured"]["check"]["state"], "problem", "{ran}");
+    let found = &ran["structured"]["finding"];
+    assert_eq!(found["code"], "check.backup.drive", "{ran}");
+    assert_eq!(found["state"], "new", "{ran}");
+    drop(pipe);
+    fx.stop();
+}
+
 /// The list of drives was damaged and is mended with no drive in it: it can be read, which is all
 /// its check tells of, so the finding is verified, by the check alone and by `lil doctor`, though
 /// both say to add a drive.

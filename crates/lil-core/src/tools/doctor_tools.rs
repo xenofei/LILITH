@@ -435,16 +435,13 @@ impl DoctorChecks {
         let Some(backups) = self.doctor.backups.get() else {
             return cant_start("this core serves no backups; skipped");
         };
-        let about = if id == "backup.age" {
-            let Some(workspace) = self.hub.default_id() else {
-                return cant_start("no default workspace; skipped");
-            };
-            Some(workspace)
-        } else {
-            None
-        };
-        let line = backups.doctor_check(id, about.as_deref()).await;
-        Ok((about, line))
+        let default = self.hub.default_id();
+        let is_age = id == "backup.age";
+        if is_age && default.is_none() {
+            return cant_start("no default workspace; skipped");
+        }
+        let line = backups.doctor_check(id, default.as_deref()).await;
+        Ok((default.filter(|_| is_age), line))
     }
 
     /// The ids of the drives' checks now (`backup.drive.<destination id>`); `None` when they can't
