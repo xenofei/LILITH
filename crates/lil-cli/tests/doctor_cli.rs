@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 /// pre-commit hook's (ARCH-086), then the notification setup's.
 const YES: &str = "y\ny\ny\ny\ny\ny\n";
 
-use lil_testkit::{LilOutput, TestEnv, sha256_file};
+use lil_testkit::{LilOutput, TestEnv, Unlistable, sha256_file};
 
 /// The non-empty stdout lines.
 fn printed(out: &LilOutput) -> Vec<&str> {
@@ -237,17 +237,9 @@ fn doctor_reports_a_workspace_folder_it_cannot_list() {
     let env = TestEnv::new();
     let ws = env.make_workspace("shut");
     env.register_workspace(&ws, true);
-    let icacls = |args: [&str; 2]| {
-        let done = std::process::Command::new("icacls")
-            .arg(&ws)
-            .args(args)
-            .output()
-            .expect("icacls");
-        assert!(done.status.success(), "{done:?}");
-    };
-    icacls(["/deny", "*S-1-1-0:(RD)"]);
+    let locked = Unlistable::new(&ws);
     let out = env.lil(&["doctor"]);
-    icacls(["/remove:d", "*S-1-1-0"]);
+    drop(locked);
 
     assert_eq!(out.code, 1, "{out:?}");
     let shown = ws.display().to_string();

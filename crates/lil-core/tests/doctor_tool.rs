@@ -20,7 +20,7 @@ use lil_core::{CoreConfig, CoreThread, start_in_thread};
 use lil_platform::fs::{FileIdentity, PLACEHOLDER_ATTRIBUTES, Probe, SystemProbe, VolumeInfo};
 use lil_platform::process::{ProcessInfo, ProcessInspector, SystemInspector};
 use lil_testkit::files::{sha256_bytes, sha256_file, write_file};
-use lil_testkit::{RawPipe, TestEnv};
+use lil_testkit::{RawPipe, TestEnv, Unlistable};
 use serde_json::{Value, json};
 
 /// The checks, in the order the tool reports them (`legacy.sealed_refs` follows
@@ -668,37 +668,6 @@ fn a_check_that_could_not_look_is_skipped_and_says_at_what() {
     let (state, detail) = check(&checks, "workspace.needs_repair");
     assert_eq!(state, "problem", "{detail}");
     assert!(detail.contains(&manifest), "{detail}");
-}
-
-/// Keeps `dir` from being listed until dropped, as a folder of another account's is.
-struct Unlistable(PathBuf);
-
-impl Unlistable {
-    fn new(dir: &Path) -> Unlistable {
-        icacls(dir, &["/deny", "*S-1-1-0:(RD)"]);
-        let made = Unlistable(dir.to_path_buf());
-        assert!(
-            std::fs::read_dir(dir).is_err(),
-            "{} is listed",
-            dir.display()
-        );
-        made
-    }
-}
-
-impl Drop for Unlistable {
-    fn drop(&mut self) {
-        icacls(&self.0, &["/remove:d", "*S-1-1-0"]);
-    }
-}
-
-fn icacls(dir: &Path, args: &[&str]) {
-    let out = std::process::Command::new("icacls")
-        .arg(dir)
-        .args(args)
-        .output()
-        .expect("icacls");
-    assert!(out.status.success(), "icacls {}: {out:?}", dir.display());
 }
 
 /// A folder that can't be listed: no check that walks it passes, and one that found something
