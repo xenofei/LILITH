@@ -650,6 +650,159 @@ fn a_drive_whose_entry_is_damaged_wasnt_removed() {
     fx.stop();
 }
 
+/// Another workspace is made the default while `lil doctor` opens a drive's backups: what it finds
+/// of the drive counts all the same, as a drive belongs to no workspace, and the newest backup's
+/// result doesn't, as that is the workspace's.
+#[test] // spec: QA-108, OPS-103
+fn a_drives_result_counts_whatever_the_default_workspace_is() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let dst = add_drive(&mut app)["destination"]["id"].clone();
+    let id = format!("backup.drive.{}", dst.as_str().unwrap());
+    assert_eq!(run_backup(&mut app)["status"], "succeeded");
+    let unread = Arc::new(AtomicBool::new(true));
+    {
+        let unread = unread.clone();
+        fx.fp.on(
+            "backup.learned_read",
+            Box::new(move || match unread.load(Ordering::SeqCst) {
+                true => Err(std::io::Error::other("the test fails the read")),
+                false => Ok(()),
+            }),
+        );
+    }
+    let age = check_run(&fx, "backup.age");
+    assert_eq!(age["structured"]["check"]["state"], "problem", "{age}");
+    unread.store(false, Ordering::SeqCst);
+
+    let release = fx.env.root().join("release-snapshots");
+    let mut held = row(&["snapshots"], &[], 12);
+    held["wait_for"] = json!(release.display().to_string());
+    fx.drive.script(&[held]);
+    let snapshots = restic_calls(&fx.drive, "snapshots");
+    let mut pipe = fx.cli();
+    let doctor = std::thread::spawn(move || {
+        pipe.tool_ok("workspace.doctor", json!({"fix": false}), Some(&next_key()))
+    });
+    wait_until("the drive's backups are being opened", || {
+        restic_calls(&fx.drive, "snapshots") > snapshots
+    });
+    let other = fx.env.make_workspace("w2");
+    fx.env.register_workspace(&other, true);
+    // A call in it: the core reads which workspace is the default now.
+    let mut app2 = fx.app_in(&other);
+    status(&mut app2);
+    write_file(&release, b"");
+    let out = doctor.join().unwrap();
+    let checks = out["checks"].as_array().unwrap();
+    let newest = checks.iter().find(|c| c["id"] == "backup.age").unwrap();
+    assert_eq!(newest["state"], "ok", "{out}");
+
+    let mut pipe = fx.cli_in(&other);
+    let found = finding_at(&mut pipe, &id).expect("the drive's finding");
+    assert_eq!(found["state"], "new", "{found}");
+    let found = finding_at(&mut pipe, "backup.age").unwrap();
+    assert_eq!(found["state"], "new", "{found}");
+    drop((app, app2, pipe));
+    fx.stop();
+}
+
+/// The record of the backups can't be read: that is one fault, told by the newest backup's check
+/// alone. A drive's check couldn't look then, though `lil doctor` says so for each drive.
+#[test] // spec: QA-105, QA-108, OPS-103
+fn a_record_that_cant_be_read_is_one_finding() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let dst = add_drive(&mut app)["destination"]["id"].clone();
+    let id = format!("backup.drive.{}", dst.as_str().unwrap());
+    fx.fp.on(
+        "backup.learned_read",
+        Box::new(|| Err(std::io::Error::other("the test fails the read"))),
+    );
+    assert_eq!(drive_line(&fx, dst.as_str().unwrap()).1, "problem");
+    assert_eq!(drive_finding(&fx, &id), None);
+    let age = drive_finding(&fx, "backup.age").map(|f| f["state"].clone());
+    assert_eq!(age, None, "a check that runs by itself opens its own");
+    let ran = check_run(&fx, &id);
+    let detail = "backup drive BLUE: LILITH's record of its backups can't be read";
+    assert_eq!(
+        ran["structured"]["check"],
+        json!({"id": id, "state": "skipped", "detail": detail})
+    );
+    assert_eq!(drive_finding(&fx, &id), None);
+    let ran = check_run(&fx, "backup.age");
+    assert_eq!(ran["structured"]["check"]["state"], "problem", "{ran}");
+    drop(app);
+    fx.stop();
+}
+
+/// The list of drives was damaged and is mended with no drive in it: it can be read, which is all
+/// its check tells of, so the finding is verified, by the check alone and by `lil doctor`, whose
+/// line still says to add a drive.
+#[test] // spec: QA-114, OPS-103
+fn a_mended_list_with_no_drive_is_a_pass() {
+    let mut fx = Fx::new();
+    // Open before the list is damaged, after which no new session finds its workspace.
+    let mut pipe = fx.cli();
+    wait_id_recorded(&fx);
+    let suite = fx.env.env.suite_toml();
+    let whole = std::fs::read(&suite).unwrap();
+    let state =
+        |pipe: &mut RawPipe| finding_at(pipe, "backup.destinations").unwrap()["state"].clone();
+    for by_the_doctor in [false, true] {
+        write_file(&suite, b"backup = [broken");
+        let ran = check_run_over(&mut pipe, "backup.destinations");
+        assert_eq!(ran["structured"]["check"]["state"], "problem", "{ran}");
+        assert_ne!(state(&mut pipe), "verified_fixed");
+        write_file(&suite, &whole);
+        if by_the_doctor {
+            assert_eq!(
+                backup_lines(&fx)[1],
+                line(
+                    "backup.destinations",
+                    "warning",
+                    "backups: no backup drive yet; add one in the Backups panel"
+                )
+            );
+        } else {
+            check_run_over(&mut pipe, "backup.destinations");
+        }
+        assert_eq!(state(&mut pipe), "verified_fixed", "{by_the_doctor}");
+    }
+    drop(pipe);
+    fx.stop();
+}
+
+/// Opening a drive's backups can take minutes: the other checks don't wait for it.
+#[test] // spec: QA-108
+fn a_drives_check_holds_up_no_other_check() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let dst = add_drive(&mut app)["destination"]["id"].clone();
+    let id = format!("backup.drive.{}", dst.as_str().unwrap());
+    let release = fx.env.root().join("release-snapshots");
+    let mut held = row(&["snapshots"], &[], 0);
+    held["wait_for"] = json!(release.display().to_string());
+    fx.drive.script(&[held]);
+    let snapshots = restic_calls(&fx.drive, "snapshots");
+    let mut pipe = fx.cli();
+    let opening = std::thread::spawn(move || check_run_over(&mut pipe, &id));
+    wait_until("the drive's backups are being opened", || {
+        restic_calls(&fx.drive, "snapshots") > snapshots
+    });
+    let mut other = fx.cli();
+    let tool = std::thread::spawn(move || check_run_over(&mut other, "backup.restic")).join();
+    let opened_yet = opening.is_finished();
+    write_file(&release, b"");
+    let tool = tool.expect("the other check answers while the drive's runs");
+    assert_eq!(tool["structured"]["check"]["state"], "ok", "{tool}");
+    assert!(!opened_yet, "the drive's check was still out");
+    let drive = opening.join().unwrap();
+    assert_eq!(drive["structured"]["check"]["state"], "ok", "{drive}");
+    drop(app);
+    fx.stop();
+}
+
 /// Diagnostics' health has one line for every drive's check, with the newest run of any of them,
 /// whichever drive's it was.
 #[test] // spec: QA-117, QA-108
@@ -745,7 +898,7 @@ fn the_list_of_drives_and_the_newest_backup_are_checks_of_their_own() {
         assert_owner_words(id, check["detail"].as_str().unwrap());
         (check["state"].clone(), ran["structured"]["finding"].clone())
     };
-    assert_eq!(run("backup.destinations").0, "warning", "no drive");
+    assert_eq!(run("backup.destinations").0, "ok", "no drive");
     add_drive(&mut app);
     assert_eq!(run("backup.destinations").0, "ok");
     assert_eq!(run("backup.age").0, "warning", "no backup yet");

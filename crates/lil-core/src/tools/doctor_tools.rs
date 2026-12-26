@@ -134,7 +134,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::backup_tools::{Backups, DRIVE_CHECK};
+use super::backup_tools::{Backups, DRIVE_CHECK, DoctorLine};
 use super::registry::{CallCtx, Registry, typed_tool};
 use super::workspace_tools::{
     GITATTRIBUTES_ENTRY, GITIGNORE_ENTRIES, HookState, LFS_BEGIN, LFS_CLASSES, LFS_END, LfsBlock,
@@ -440,8 +440,11 @@ impl DoctorChecks {
         } else {
             None
         };
-        let (id, state, detail) = backups.doctor_check(id, about.as_deref()).await;
-        Ok((about, DoctorCheck::new(&id, state, detail)))
+        let line = backups.doctor_check(id, about.as_deref()).await;
+        Ok((
+            about,
+            DoctorCheck::new(&line.id, line.taken_as, line.detail),
+        ))
     }
 
     /// The ids of the drives' checks now (`backup.drive.<destination id>`); `None` when they can't
@@ -782,10 +785,10 @@ async fn run(
     if !args.offers.is_empty() {
         refuse_offers(ctx)?;
     }
-    let checks = timed_pass(
+    let (mut checks, backups) = timed_pass(
         "workspace.doctor",
         Box::pin(async {
-            let mut checks = match folder_gone(&open).await {
+            let checks = match folder_gone(&open).await {
                 Some(why) => CHECK_IDS
                     .iter()
                     .map(|id| DoctorCheck::new(id, SKIPPED, why.as_str()))
@@ -793,21 +796,25 @@ async fn run(
                 None => every_check(d, &open, &pass).await,
             };
             // Last, and also without the workspace's folder: they look at the drives.
-            checks.extend(step("backup.restic", backup_checks(d, &open)).await);
-            checks
+            let backups = step("backup.restic", backup_checks(d, &open)).await;
+            (checks, backups)
         }),
     )
     .await;
     if let Some(results) = d.results.get() {
-        let ran = |id: &str| checks.iter().any(|c| c.id == id);
+        let mut told = checks.clone();
+        for line in &backups {
+            told.push(DoctorCheck::new(&line.id, line.taken_as, &*line.detail));
+        }
+        let ran = |id: &str| backups.iter().any(|line| line.id == id);
         // Left out when there is a drive: the list was read, which is this check's pass.
         if ran("backup.age") && !ran("backup.destinations") {
-            let listed = DoctorCheck::new("backup.destinations", OK, "");
-            results.reported(&open.ws.id, &[checks.as_slice(), &[listed]].concat());
-        } else {
-            results.reported(&open.ws.id, &checks);
+            told.push(DoctorCheck::new("backup.destinations", OK, ""));
         }
+        results.reported(&open.ws.id, &told);
     }
+    let printed = |line: DoctorLine| DoctorCheck::new(&line.id, line.state, line.detail);
+    checks.extend(backups.into_iter().map(printed));
     let count = |state: &str| checks.iter().filter(|c| c.state == state).count();
     let summary = format!(
         "{} ok, {} fixed, {} problem(s), {} skipped",
@@ -858,15 +865,11 @@ async fn every_check(d: &Doctor, open: &OpenWorkspace, pass: &Pass) -> Vec<Docto
 
 /// The backup checks ([`Backups::doctor_checks`]), last in a pass (module docs); none in a core
 /// that serves no backups.
-async fn backup_checks(d: &Doctor, open: &OpenWorkspace) -> Vec<DoctorCheck> {
-    let Some(backups) = d.backups.get() else {
-        return Vec::new();
-    };
-    let checks = backups.doctor_checks(&open.ws.id).await;
-    checks
-        .into_iter()
-        .map(|(id, state, detail)| DoctorCheck::new(&id, state, detail))
-        .collect()
+async fn backup_checks(d: &Doctor, open: &OpenWorkspace) -> Vec<DoctorLine> {
+    match d.backups.get() {
+        Some(backups) => backups.doctor_checks(&open.ws.id).await,
+        None => Vec::new(),
+    }
 }
 
 /// Runs the pass's check `id` and logs how long it took ([`timing`]).
