@@ -64,6 +64,8 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The whole history: the bug-fix check below reads the PR's own commits.
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Rust toolchain from rust-toolchain.toml
@@ -100,6 +102,16 @@ jobs:
         run: cargo run --locked -p lil-cli -- dev spec-tests
 
       # ---- PR-ready additions ----
+      # A bug fix brings a regression test and a detector, or the reason it has none. `lil dev merge`
+      # and `lil dev merge-flow` run the same check.
+      - name: Bug fixes have a regression test and a detector
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags --quiet origin "+refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
+          cargo run --locked -p lil-cli -- dev fix-check --range "refs/remotes/origin/$BASE_REF..$HEAD_SHA"
+
       - name: cargo-audit
         run: cargo audit
 
