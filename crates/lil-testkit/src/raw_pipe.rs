@@ -141,9 +141,10 @@ impl RawPipe {
 
     pub(crate) fn try_send_line(&mut self, line: &str) -> io::Result<()> {
         let RawPipe { rt, writer, .. } = self;
+        // In one write: a core that hangs up on what `line` says may do so before a second one.
+        let line = format!("{line}\n");
         rt.block_on(async {
             writer.write_all(line.as_bytes()).await?;
-            writer.write_all(b"\n").await?;
             writer.flush().await
         })
     }
