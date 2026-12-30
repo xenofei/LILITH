@@ -78,7 +78,7 @@ tools: {}                         # local install locations (not secrets)
 
 `id` is the workspace id: 16 lowercase hex characters, which the suite writes when it creates the workspace, or the first time it opens or registers an existing one without it (spec QA-038). It names the workspace in `lil://<id>/…` refs and keys its local data folder, so a moved workspace keeps both. A missing or malformed `id` stands for the hash of the folder's path. A copy of a registered workspace, registered beside it, is given its own `id`.
 
-`defaults.models` keys are task names from the routing matrix (Appendix A7) or module IDs; values are `registry/models.yaml` IDs. An empty map means "use the routing matrix".
+`defaults.models` keys are task names from the routing matrix (Appendix A7) or module IDs; values are `registry/models.yaml` IDs. An empty map means "use the routing matrix". The value of `image_generate` is the id of a model profile (spec IMG-102).
 
 ## I3. Project layout
 
@@ -243,6 +243,7 @@ Keys that are left out inherit the workspace `defaults`; a project can override 
 - Run status: `open` (still in play), `selected` (a file from it was signed off) or `rejected`. A run with no `status` is read as open.
 - Runs are never edited after sign-off, apart from their status and `trashed_utc`, which the suite sets when it moves a rejected run's folder to trash (plan 2b clarification: spec Appendix E).
 - From plan 6a (design review 2026-12, spec CORE-023), a run's heavy parts, its `recipe`, `qa` and `usage`, go in one tracked file per run beside the manifest, `runs/<run_id>.json`, and the manifest keeps `run_id`, `status`, `signed_off` and `files[]` with their marks. A manifest that still holds them inline is read as before.
+- (plan FP, 2026-12-30) A run the suite generates holds its recipe inline in the manifest until then. Its keys, and those of its `files[]`, are in spec Appendix H ("Picture recipes", "Picture jobs"). An asset it creates for such a run is named `img_<yyyymmdd>_<hhmm>_<xxxx>`: the moment in UTC and four random hex digits.
 
 **Takes** (plan 4b clarification: spec Appendix H)
 - A take is one output of a run: its primary file plus optional companions. A file's `take` (1-based) groups it, and `primary: true` marks one file per take.

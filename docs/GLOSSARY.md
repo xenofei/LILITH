@@ -69,8 +69,10 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | Proposal run | One generation for a document, kept under the document's `proposals/<run_id>/`, separate from candidate runs. | candidate run | CORE-043 |
 | Region detail pass | Redrawing small detected regions of a picture, such as faces and hands, each in its own frame, pasted back exactly. | detailer, face fix, ADetailer | IMG-186 |
 | Refine pass | A second, low-denoise image-to-image pass over an upscaled generation, recorded as part of the same recipe. | hires fix, upscale (an upscale alone redraws nothing) | IMG-187 |
+| Draft (picture) | A picture made with a model profile's quick settings, which you can finish. | sketch, rough | IMG-189, IMG-187 |
+| Finish | The slower, larger second pass over one draft you pick, recorded as a new round of the same asset. | upscale (an upscale alone redraws nothing) | IMG-187, IMG-189 |
 | Staging bar | The Image studio's bar where a document's proposals wait for you to accept, keep as a hidden layer or discard. | staging (alone: `.lilith\staging\` is another thing), inbox, tray | IMG-086 |
-| Library resource | A typed reusable resource (swatch, palette, preset, model profile, workflow) in the workspace or personal scope. | library item, asset | APP-078, APP-079, APP-080 |
+| Library resource | A typed reusable resource (swatch, palette, preset, model profile, workflow) in the workspace or personal scope; model profiles also come shipped with the suite. | library item, asset | APP-078, APP-079, APP-080 |
 | Library item | A promoted asset in `library/<kind>/`, referenced with `lib:` links (Later). | library resource | Appendix E, workspace format I7 |
 | Inbox | Where new ComfyUI outputs wait, untrusted, until you keep or dismiss them. | downloads, staging (`.lilith\staging\` is another thing) | CORE-179 |
 | Organising marks | Tags, a 0–5 rating and a colour label on an asset, and a pick or reject flag and rating on a take. | metadata (alone), stars | CORE-152 |
@@ -198,6 +200,8 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | Engine A launch profile | The fixed flags, system prompt file and permission rules one kind of Claude Code run starts with (TETHER, director, ORACLE's `chat`, interview). | launch profile (alone) | AI-050, AI-221 |
 | ComfyUI launch profile | The recorded flags an owned ComfyUI starts with (`--reserve-vram`, previews and others). | launch profile (alone) | ARCH-126 |
 | Model profile | Data on top of a model adapter: model files by hash, defaults, capabilities, required nodes and the prompt dialect; a Library resource. | preset, model card | IMG-099, AI-035 |
+| Shipped profile | A model profile that the suite brings: the lowest layer, which a workspace's or a personal profile with the same id replaces. | built-in profile, default profile (the default is a setting) | IMG-100 |
+| Extra model folder | A folder outside ComfyUI's own `models` folder that ComfyUI's extra paths file names. | external folder, shared folder | CORE-130 |
 | Target profile | The model profile a brief is compiled for. | model profile (when the compile target is meant) | AI-174, AI-177 |
 | Provider profile | A provider's declared endpoints, auth style, capability and quirk flags and usage-field mapping. | profile (alone), account | AI-007 |
 | Hardware profile | The machine's measured hardware, compared with the workspace's `hardware` settings on core start. | profile (alone) | CORE-067 |
