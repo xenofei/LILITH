@@ -41,6 +41,9 @@
 //! 5. **Private ids** (plan DF, owner rulings; [`private_ids`]): the ids of the plans' private
 //!    ledgers and reviews, which mean nothing to a reader of the public repository; public
 //!    names of the same shape are kept by one named list (`LOOK_ALIKES`).
+//!    - `--tree` looks for them in every tracked path and on every line of every tracked text
+//!      file. The test `no_tracked_file_holds_a_private_label` reads this repository's work
+//!      folder in the same way whenever the tests run.
 //!    - `--range` looks for them in the range's net diff (`git diff <base>...<head>`, from the
 //!      merge base: the lines and the new file names the range adds as a whole, so an id a
 //!      later commit of the range removed again is not one) and in every commit message of
@@ -64,10 +67,8 @@
 //!    - In a file line, an id in double quotes is a code value and kept; a message gets no
 //!      such pass, and an id split at its hyphen across two message lines is found.
 //!
-//!    Nothing else looks for them. **New commits only, for now:** main still holds old ids
-//!    from earlier plans; a later task (the first of the next plan after DF and 6c merge)
-//!    cleans them and switches this check to the whole tree. A single revision (`--range
-//!    <rev>`) gets no private-id check.
+//!    Nothing else looks for them. A single revision (`--range <rev>`) gets no private-id
+//!    check.
 //!
 //!    **Known limits.** These get through, by choice:
 //!    - an id with no hyphen (a letter and one or two digits, `X7`), since that matches too
@@ -166,7 +167,8 @@ use std::process::{Command, Stdio};
 mod private_ids;
 
 use private_ids::{
-    ids_in, is_ancestor, message_id_findings, origin_main, push_id_findings, range_id_findings,
+    ids_in, is_ancestor, message_id_findings, origin_main, path_id_findings, push_id_findings,
+    range_id_findings, text_ids,
 };
 
 /// The refusal when no denylist can be found.
@@ -1926,6 +1928,7 @@ fn scan_tree(repo: &Path, rev: &str, deny: &Denylist) -> Result<Vec<Finding>> {
         };
         let path = normalize_path(path);
         path_findings(&path, "", deny, &mut out);
+        path_id_findings(&path, "", deny, &mut out);
         // Submodule entries (`commit`) have no blob here; their path is all there is.
         if kind == "blob" {
             let paths = path_of.entry(sha.to_string()).or_default();
@@ -1939,12 +1942,19 @@ fn scan_tree(repo: &Path, rev: &str, deny: &Denylist) -> Result<Vec<Finding>> {
     let mut content = Vec::new();
     each_object(repo, &blobs, |sha, bytes| {
         let hits = blob_findings(bytes, deny);
+        let ids = text_ids(bytes);
         for path in &path_of[sha] {
             let shown = redact(path, deny);
             for hit in &hits {
                 content.push(Finding {
                     place: hit.place(&shown, ""),
                     what: hit.what.clone(),
+                });
+            }
+            for t in &ids {
+                content.push(Finding {
+                    place: format!("{shown}:{}{}", t.line_no, t.reading),
+                    what: What::PrivateId(t.id.clone()),
                 });
             }
             if is_recorded_fixture(path) {

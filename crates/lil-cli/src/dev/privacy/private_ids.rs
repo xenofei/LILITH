@@ -1,5 +1,5 @@
-//! The private ids (item 5 of [`super`]'s docs): what counts as one, and where a range of commits
-//! or a push holds them.
+//! The private ids (item 5 of [`super`]'s docs): what counts as one, and where a tree, a range of
+//! commits or a push holds them.
 
 use super::{
     Added, Denylist, Finding, RawEntry, UTF16_READINGS, What, commit_ids, decode_utf16,
@@ -584,46 +584,75 @@ fn blob_lines(bytes: &[u8]) -> HashSet<String> {
         .collect()
 }
 
+/// One private id in a text file ([`text_ids`]).
+pub(super) struct TextId {
+    pub(super) line_no: usize,
+    /// The reading of a whole blob that shows it ([`readings`]); empty for UTF-8.
+    pub(super) reading: String,
+    /// The whole line.
+    line: String,
+    pub(super) id: String,
+}
+
+/// The private ids on every line of a blob that is text ([`is_text`]); any other gives none, since
+/// its random bytes spell ids by chance. A whole blob is read in each of its readings, and an id
+/// that one of them shows isn't reported again from the next (they overlap).
+pub(super) fn text_ids(bytes: &[u8]) -> Vec<TextId> {
+    let mut out: Vec<TextId> = Vec::new();
+    if !is_text(bytes) {
+        return out;
+    }
+    let texts = if read_whole(bytes) {
+        readings(bytes)
+    } else {
+        vec![(String::new(), String::from_utf8_lossy(bytes).into_owned())]
+    };
+    for (reading, text) in texts {
+        let earlier: HashSet<String> = out.iter().map(|t| t.id.clone()).collect();
+        for (n, line) in text.split('\n').enumerate() {
+            for id in private_ids(line) {
+                if !earlier.contains(&id) {
+                    out.push(TextId {
+                        line_no: n + 1,
+                        reading: reading.clone(),
+                        line: line.to_string(),
+                        id,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The private ids on added lines ([`patches`]' or a net diff's `added`), and in every whole
-/// blob of `entries` that is text ([`is_text`]: one with a UTF-16 byte-order mark), read in each
-/// of its readings, as the other rules read them; a whole blob's patch lines add nothing more, so
-/// a file that isn't text gives none: its random bytes spell ids by chance.
+/// blob of `entries` that is text ([`text_ids`]: one with a UTF-16 byte-order mark), each id once;
+/// a whole blob's patch lines add nothing more, so a file that isn't text gives none.
 fn id_lines(repo: &Path, entries: &[RawEntry], added: &[Added]) -> Result<Vec<IdLine>> {
     let mut blobs: Vec<String> = entries.iter().filter_map(|e| e.blob.clone()).collect();
     blobs.sort();
     blobs.dedup();
-    let mut whole: HashMap<String, Vec<(usize, String, String, String)>> = HashMap::new();
+    let mut whole: HashMap<String, Vec<TextId>> = HashMap::new();
     each_object(repo, &blobs, |sha, bytes| {
         if !read_whole(bytes) {
             return;
         }
-        let mut hits: Vec<(usize, String, String, String)> = Vec::new();
-        if !is_text(bytes) {
-            whole.insert(sha.to_string(), hits);
-            return;
-        }
-        for (label, text) in readings(bytes) {
-            for (n, line) in text.split('\n').enumerate() {
-                for id in private_ids(line) {
-                    if !hits.iter().any(|h| h.3 == id) {
-                        hits.push((n + 1, label.clone(), line.to_string(), id));
-                    }
-                }
-            }
-        }
+        let mut hits = text_ids(bytes);
+        let mut seen = HashSet::new();
+        hits.retain(|t| seen.insert(t.id.clone()));
         whole.insert(sha.to_string(), hits);
     })?;
     let mut out = Vec::new();
     for e in entries {
         if let Some(hits) = e.blob.as_ref().and_then(|b| whole.get(b)) {
-            for (n, label, text, id) in hits {
+            for t in hits {
                 out.push(IdLine {
                     commit: e.commit.clone(),
                     path: e.path.clone(),
-                    line_no: *n,
-                    text: text.clone(),
-                    whole: Some(label.clone()),
-                    ids: vec![id.clone()],
+                    line_no: t.line_no,
+                    text: t.line.clone(),
+                    whole: Some(t.reading.clone()),
+                    ids: vec![t.id.clone()],
                 });
             }
         }
@@ -647,8 +676,18 @@ fn id_lines(repo: &Path, entries: &[RawEntry], added: &[Added]) -> Result<Vec<Id
     Ok(out)
 }
 
-/// The private ids in the names of the files `entries` add or rename (a name is published as
-/// much as a line), each as a finding placed like the other rules' file-name findings.
+/// The private ids in one file name (a name is published as much as a line), each as a finding
+/// placed like the other rules' file-name findings.
+pub(super) fn path_id_findings(path: &str, suffix: &str, deny: &Denylist, out: &mut Vec<Finding>) {
+    for id in ids_in(path, false) {
+        out.push(Finding {
+            place: format!("{} (file name{suffix})", redact(path, deny)),
+            what: What::PrivateId(id),
+        });
+    }
+}
+
+/// The private ids in the names of the files `entries` add or rename.
 fn name_id_findings(
     entries: &[RawEntry],
     suffix: &dyn Fn(&str) -> String,
@@ -656,12 +695,7 @@ fn name_id_findings(
 ) -> Vec<Finding> {
     let mut out = Vec::new();
     for e in entries.iter().filter(|e| e.named) {
-        for id in ids_in(&e.path, false) {
-            out.push(Finding {
-                place: format!("{} (file name{})", redact(&e.path, deny), suffix(&e.commit)),
-                what: What::PrivateId(id),
-            });
-        }
+        path_id_findings(&e.path, &suffix(&e.commit), deny, &mut out);
     }
     out
 }
@@ -695,7 +729,7 @@ fn commit_id_findings(repo: &Path, ids: &[String], out: &mut Vec<Finding>) -> Re
 /// `--range <base>..<head>`'s private ids ([`private_ids`]): in every commit message of the
 /// range, and on the lines and file names its net diff adds (`git diff <base>...<head>`, from
 /// their merge base; with none, from the empty tree), so an id the range added and removed
-/// again is not one. The module's item 5 says why only the range.
+/// again is not one.
 pub(super) fn range_id_findings(
     repo: &Path,
     base: &str,
@@ -1494,6 +1528,43 @@ mod tests {
     }
 
     #[test] // plan RF: private ids
+    fn the_tree_holds_a_private_id_in_a_text_file_or_a_file_name() {
+        let r = Repo::new();
+        let label = cat(&["T9", "7-made-up-rule"]);
+        let finding = cat(&["M", "-97"]);
+        r.write(
+            "notes.md",
+            format!("# Notes\nper {label}\n\nas {finding} says, and {label}\n").as_bytes(),
+        );
+        r.write("wide.md", &utf16le(&format!("one\nper {label}\n"), true));
+        r.write(&format!("{finding}-table.bin"), b"\0");
+        // A quoted label is a code value in a file, as in the range.
+        r.write("code.rs", format!("let id = \"{label}\";\n").as_bytes());
+        // Bytes that spell a label by chance: a file with a zero byte is not text.
+        r.write("chance.bin", format!("\0\nper {label}\n").as_bytes());
+        r.commit("Add");
+        let mut found: Vec<(String, String)> = scan(&r.dir, &Mode::Tree("HEAD".into()), &none())
+            .unwrap()
+            .into_iter()
+            .map(|f| match f.what {
+                What::PrivateId(id) => (f.place, id),
+                other => panic!("{}: {other}", f.place),
+            })
+            .collect();
+        found.sort();
+        let at = |place: &str, id: &str| (place.to_string(), id.to_string());
+        let mut expected = [
+            at(&format!("{finding}-table.bin (file name)"), &finding),
+            at("notes.md:2", &label),
+            at("notes.md:4", &finding),
+            at("notes.md:4", &label),
+            at("wide.md:2 (UTF-16LE)", &label),
+        ];
+        expected.sort();
+        assert_eq!(found, expected);
+    }
+
+    #[test] // plan RF: private ids
     fn text_has_no_zero_byte_or_starts_with_a_utf16_mark() {
         for text in [
             b"".to_vec(),
@@ -1906,20 +1977,41 @@ mod tests {
         assert!(scan_push(&r.dir, &push, &none()).unwrap().is_empty());
     }
 
+    /// No tracked file of this repository, as it lies in the work folder, holds a private label,
+    /// and no file name does. It needs no denylist, so every run of the tests checks it.
+    #[test] // plan RF: private ids
+    fn no_tracked_file_holds_a_private_label() {
+        let root = workspace_root();
+        let listed = git(&root, &["ls-files", "-z"]).unwrap();
+        let mut read = 0;
+        let mut found = Vec::new();
+        for path in String::from_utf8_lossy(&listed).split_terminator('\0') {
+            for id in ids_in(path, false) {
+                found.push(format!("{path} (file name): {id}"));
+            }
+            let bytes = match std::fs::read(root.join(path)) {
+                Ok(bytes) => bytes,
+                // Deleted from the work folder but not from the index: it has only its name.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => panic!("{path}: {e}"),
+            };
+            read += 1;
+            for t in text_ids(&bytes) {
+                found.push(format!("{path}:{}{}: {}", t.line_no, t.reading, t.id));
+            }
+        }
+        assert!(read > 1000, "only {read} files read");
+        assert!(
+            found.is_empty(),
+            "{} private labels in tracked files; say what each means in plain words:\n{}",
+            found.len(),
+            found.join("\n")
+        );
+    }
+
     /// The spec and every plan doc hold no public id that the check takes for a private one.
-    /// The only hits are main's old ids from earlier plans, counted per file (never written
-    /// here); the later cleanup task removes them and empties this list.
     #[test] // plan DF: private ids
     fn the_spec_and_plan_docs_hold_no_public_id_the_check_flags() {
-        let old: &[(&str, usize)] = &[
-            ("2026-10-12-lilith-design.md", 5),
-            ("2026-10-12-roadmap.md", 3),
-            ("2026-10-16-plan-2b-core-platform-i-b.md", 6),
-            ("2026-10-18-plan-3-core-platform-ii.md", 8),
-            ("2026-10-21-plan-4a-shell-and-plumbing.md", 10),
-            ("2026-11-04-plan-4b-core.md", 20),
-            ("2026-12-04-plan-4c-panels.md", 11),
-        ];
         let root = workspace_root();
         let mut docs = 0;
         let mut found = Vec::new();
@@ -1930,11 +2022,6 @@ mod tests {
                     continue;
                 }
                 docs += 1;
-                let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                let kept = old
-                    .iter()
-                    .find(|(file, _)| *file == name)
-                    .map_or(0, |(_, n)| *n);
                 let text = std::fs::read_to_string(&path).unwrap();
                 let mut ids: Vec<String> = Vec::new();
                 for line in text.lines() {
@@ -1944,12 +2031,8 @@ mod tests {
                         }
                     }
                 }
-                if ids.len() != kept {
-                    found.push(format!(
-                        "{}: {} ids, {kept} expected",
-                        path.display(),
-                        ids.len()
-                    ));
+                if !ids.is_empty() {
+                    found.push(format!("{}: {ids:?}", path.display()));
                 }
             }
         }
