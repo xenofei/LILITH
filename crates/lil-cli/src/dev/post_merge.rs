@@ -1077,9 +1077,9 @@ mod tests {
         assert_eq!(explain_flags(&[]), "Nothing to flag.");
     }
 
-    /// Review round 1, M-1 (QA-035 as amended, owner decision 2026-10-26): a merged PR that
-    /// changed nothing protected is flagged too when the App hadn't approved its final head, an
-    /// approval of an older head or by anyone else included.
+    /// QA-035 as amended (owner decision 2026-10-26): a merged PR that changed nothing protected
+    /// is flagged too when the App hadn't approved its final head, an approval of an older head
+    /// or by anyone else included.
     #[test] // spec: QA-035
     fn post_merge_flags_an_ordinary_merge_without_the_approval() {
         let (_tmp, dir, before) = repo();
@@ -1243,8 +1243,8 @@ mod tests {
         );
     }
 
-    /// I2: an "evil merge" whose merge commit carries a protected change of its own is flagged
-    /// even though the PR's head is approved.
+    /// An "evil merge" whose merge commit carries a protected change of its own is flagged even
+    /// though the PR's head is approved.
     #[test]
     fn post_merge_flags_a_merge_that_carries_extra_protected_changes() {
         let (_tmp, dir, before) = repo();
@@ -1276,7 +1276,7 @@ mod tests {
         assert!(text.contains("isn't a plain merge"), "{text}");
     }
 
-    /// I2: a merge commit with three parents is never a plain PR merge.
+    /// A merge commit with three parents is never a plain PR merge.
     #[test]
     fn post_merge_flags_an_octopus_merge() {
         let (_tmp, dir, before) = repo();

@@ -300,7 +300,7 @@ fn doctor_reports_pass_env_entries_the_scrub_refuses() {
 
 #[test] // spec: ARCH-063
 fn doctor_names_pass_env_entries_that_are_not_strings() {
-    // M3: an entry that isn't a string, and a pass_env that isn't a list, are named too.
+    // An entry that isn't a string, and a pass_env that isn't a list, are named too.
     for (toml, entry, why) in [
         (
             "[engines.comfyui]\npass_env = ['HF_TOKEN', 1]\n",
@@ -399,7 +399,7 @@ fn named(db: &Path, prefix: &str) -> Vec<PathBuf> {
     found
 }
 
-#[test] // spec: CORE-004 (ruling Q26, M1)
+#[test] // spec: CORE-004
 fn doctor_sets_leftover_side_files_aside_only_after_yes() {
     let env = TestEnv::with_label("Ünïcödé space");
     let db = env.env.suite_state_db();
@@ -441,7 +441,7 @@ fn doctor_sets_leftover_side_files_aside_only_after_yes() {
     assert_eq!(std::fs::read(&aside[0]).unwrap(), b"an old write-ahead log");
 }
 
-#[test] // spec: CORE-004 (ruling Q26, M3)
+#[test] // spec: CORE-004
 fn doctor_offers_nothing_while_a_core_runs() {
     let env = TestEnv::with_label("Ünïcödé space");
     // Ready: the core has opened the live database before the journal is put beside it.
@@ -469,7 +469,7 @@ fn doctor_offers_nothing_while_a_core_runs() {
     assert!(named(&db, "state.db.damaged-").is_empty());
 }
 
-#[test] // spec: CORE-004 (ruling Q26, M4)
+#[test] // spec: CORE-004
 fn hot_journal_recovery_then_set_aside_when_still_unusable() {
     let env = TestEnv::with_label("Ünïcödé space");
     let db = env.env.suite_state_db();

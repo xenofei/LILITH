@@ -9,7 +9,7 @@ use crate::manifest::BOM;
 /// sets `default_workspace` to it. Returns the new text; when nothing changes it is `text`
 /// itself, byte for byte.
 ///
-/// - Paths are compared through `key` (ruling Q6): lil-core passes
+/// - Paths are compared through `key`: lil-core passes
 ///   `|p| lil_platform::paths::folder_key(Path::new(p))`, so `C:\Work` and `c:\work\` are the
 ///   same workspace. On a match the existing spelling is kept (also for the default), and a
 ///   differently spelled register is a no-op.
@@ -159,11 +159,11 @@ pub fn record_id(
     })
 }
 
-/// Moves the registration of `from` to `to` (ruling R4, a moved workspace): the
-/// `[[workspaces]]` entry of `from` (compared through `key`) gets `path = '<to>'`, keeping its
-/// other keys and decor, and a `default_workspace` of `from` becomes `to`, so a moved default
-/// stays the default. Returns the new text; when nothing changes it is `text` itself, byte for
-/// byte. A leading UTF-8 byte-order mark is kept.
+/// Moves the registration of `from` to `to` (a moved workspace): the `[[workspaces]]` entry of
+/// `from` (compared through `key`) gets `path = '<to>'`, keeping its other keys and decor, and a
+/// `default_workspace` of `from` becomes `to`, so a moved default stays the default. Returns the
+/// new text; when nothing changes it is `text` itself, byte for byte. A leading UTF-8 byte-order
+/// mark is kept.
 ///
 /// # Errors
 /// The text isn't TOML, `default_workspace` isn't a string, or `workspaces` or an entry isn't

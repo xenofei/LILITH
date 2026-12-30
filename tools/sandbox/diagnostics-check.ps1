@@ -15,7 +15,7 @@
            ComboBox window under
            FileTypeControlHost (UI Automation shows that host with nothing under it on this Windows
            build) shows *.zip; if no text can be read there, the filter counts as NOT CHECKED,
-           neither a pass nor a failure, and tst_diagnostics is what checks it. The file name box
+           neither a pass nor a failure, and tst_diagnostics_bundle is what checks it. The file name box
            (id 1001 under FileNameControlHost; the address bar has another 1001) reads empty, which
            counts only once a probe typed into it reads back the same way, and a box that can't be
            found or read fails, with its shape (no names or values) in the output and in -DiagDir.
@@ -1068,7 +1068,7 @@ try {
     # The filter: only the app's own text can be there, and it is printed only when it is that.
     $filter = Read-FileTypeBox $dlg
     if ($filter -eq '') {
-        Not-Checked '(a) the ZIP filter: not read on this Windows build; the filter is checked in tst_diagnostics'
+        Not-Checked '(a) the ZIP filter: not read on this Windows build; the filter is checked in tst_diagnostics_bundle'
     } elseif ($filter -match '\*\.zip') {
         Pass "(a) the ComboBox under the file type box's host shows $filter"
     } else {

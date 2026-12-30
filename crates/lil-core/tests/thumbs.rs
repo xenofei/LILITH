@@ -46,7 +46,7 @@ const WORK: &str = "projects/sketchbook/assets/chr_paper_crane/work";
 const SEALED: &str = "projects/sketchbook/assets/chr_paper_crane/v1.0.0/crane_b.png";
 
 // ---------------------------------------------------------------------------------------------
-// The allocation probe (ruling 5): the largest single allocation the probing thread makes.
+// The allocation probe: the largest single allocation the probing thread makes.
 // ---------------------------------------------------------------------------------------------
 
 struct Probing;
@@ -980,10 +980,10 @@ async fn non_images_get_the_icon_state() {
     r.shutdown().await;
 }
 
-/// Ruling 5: the size and the header are checked before any decoder exists, so a header
-/// claiming 60,000 × 60,000 px is refused while the largest allocation the render makes stays
-/// tiny. The probe is a counting global allocator on the rendering thread; the control shows
-/// it sees a real decode's buffers.
+/// The size and the header are checked before any decoder exists, so a header claiming 60,000 ×
+/// 60,000 px is refused while the largest allocation the render makes stays tiny. The probe is a
+/// counting global allocator on the rendering thread; the control shows it sees a real decode's
+/// buffers.
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038
 async fn bomb_header_is_refused_before_allocating() {
     const SMALL: usize = 64 * 1024;
@@ -1005,8 +1005,8 @@ async fn bomb_header_is_refused_before_allocating() {
             "{what}: refused only after allocating {largest} bytes"
         );
     }
-    // Audit fix round 1, L-1: a WebP canvas of 1 x 1 whose frame claims 16,383² is refused by
-    // its frame's header too, before a decoder sizes its planes.
+    // A WebP canvas of 1 x 1 whose frame claims 16,383² is refused by its frame's header too,
+    // before a decoder sizes its planes.
     let frame_bomb = webp_frame_bomb();
     assert_eq!(frame_bomb.len(), 112);
     let (result, largest) = largest_allocation(|| ImageRenderer.render(&frame_bomb, 256));
@@ -1021,9 +1021,8 @@ async fn bomb_header_is_refused_before_allocating() {
         largest < SMALL,
         "webp frame: refused only after allocating {largest} bytes"
     );
-    // Audit fix round 2, N-2: an animated WebP whose first (top-level) frame is a small decoy
-    // and whose ANMF frame claims 16,383² is refused too: every frame header the walk sees is
-    // checked against the canvas.
+    // An animated WebP whose first (top-level) frame is a small decoy and whose ANMF frame claims
+    // 16,383² is refused too: every frame header the walk sees is checked against the canvas.
     let decoy = webp_animated_decoy();
     let (result, largest) = largest_allocation(|| ImageRenderer.render(&decoy, 256));
     assert!(
@@ -1037,8 +1036,8 @@ async fn bomb_header_is_refused_before_allocating() {
         largest < SMALL,
         "webp decoy: refused only after allocating {largest} bytes"
     );
-    // Audit fix round 3, P-1: a frame behind more chunks than the walk looks at is refused too
-    // (a used-up budget doesn't fit), still and animated. The allocation is checked first.
+    // A frame behind more chunks than the walk looks at is refused too (a used-up budget doesn't
+    // fit), still and animated. The allocation is checked first.
     for animated in [false, true] {
         let padded = webp_padded(animated);
         let (result, largest) = largest_allocation(|| ImageRenderer.render(&padded, 256));
@@ -1113,8 +1112,8 @@ async fn truncated_and_empty_files_give_the_icon() {
     r.shutdown().await;
 }
 
-/// Ruling 4 (PF-24, PF-27): a JPEG cut inside its scan gets the icon even though its EXIF
-/// thumbnail's `FF D9` is there; one with an EXIF thumbnail and valid trailing bytes is ready.
+/// PF-24: a JPEG cut inside its scan gets the icon even though its EXIF thumbnail's `FF D9` is
+/// there; one with an EXIF thumbnail and valid trailing bytes is ready.
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038
 async fn a_jpeg_cut_in_its_scan_is_the_icon_and_one_with_an_exif_thumbnail_is_ready() {
     let main = jpeg(200, 100);
@@ -1359,9 +1358,9 @@ async fn a_mismatch_event_names_the_hash_that_was_expected() {
     r.shutdown().await;
 }
 
-/// Review L-2: for a path the index doesn't hold, the waiters are given the hash step 1 read;
-/// the file changes between step 1 and the decode, so the event names that hash as expected.
-/// (`.git` is a folder the index never enters.)
+/// For a path the index doesn't hold, the waiters are given the hash step 1 read; the file changes
+/// between step 1 and the decode, so the event names that hash as expected. (`.git` is a folder
+/// the index never enters.)
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038
 async fn a_mismatch_after_step_1_names_the_hash_step_1_read() {
     let new = picture_seeded(48, 48, 36);
@@ -1485,8 +1484,8 @@ async fn a_malformed_expected_hash_is_hashed_on_demand() {
     r.shutdown().await;
 }
 
-/// Fix round 1, I1: each item is answered with its own path, never with the path of an item
-/// whose render it shares; two paths with the same bytes in one request.
+/// Each item is answered with its own path, never with the path of an item whose render it shares;
+/// two paths with the same bytes in one request.
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038, CORE-168
 async fn duplicate_bytes_in_one_request_answer_each_item_with_its_own_path() {
     let r = Rig::new(ThumbOptions {
@@ -1513,9 +1512,8 @@ async fn duplicate_bytes_in_one_request_answer_each_item_with_its_own_path() {
     r.shutdown().await;
 }
 
-/// Fix round 1, I1: `a` was changed (its caller still expects `x`); `b` really holds `x`. Asked
-/// together, `a` answers `pending` with its new hash and `b` is `ready` under `x`, each under
-/// its own path.
+/// `a` was changed (its caller still expects `x`); `b` really holds `x`. Asked together, `a`
+/// answers `pending` with its new hash and `b` is `ready` under `x`, each under its own path.
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038
 async fn a_stale_hash_equal_to_another_files_bytes_does_not_leak_between_items() {
     let r = Rig::new(ThumbOptions {
@@ -1543,9 +1541,8 @@ async fn a_stale_hash_equal_to_another_files_bytes_does_not_leak_between_items()
     r.shutdown().await;
 }
 
-/// Fix round 1, I1 and ruling 2: the default workspace switches while a render of the same
-/// path in the old one runs; the new workspace's item is answered from its own bytes and
-/// cache.
+/// The default workspace switches while a render of the same path in the old one runs; the new
+/// workspace's item is answered from its own bytes and cache.
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038, ARCH-097
 async fn a_default_switch_during_a_render_answers_from_the_new_workspace() {
     let r = Rig::new(ThumbOptions {
@@ -1577,9 +1574,8 @@ async fn a_default_switch_during_a_render_answers_from_the_new_workspace() {
     r.shutdown().await;
 }
 
-/// Fix round 1, I2: a file the index doesn't hold is hashed before its decode waits, so its
-/// `pending` answer carries the hash its `thumbs` event names. (`.git` is a folder the index
-/// never enters.)
+/// A file the index doesn't hold is hashed before its decode waits, so its `pending` answer
+/// carries the hash its `thumbs` event names. (`.git` is a folder the index never enters.)
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038
 async fn an_unindexed_pending_item_carries_the_hash_its_event_names() {
     let r = Rig::new(ThumbOptions {
@@ -1610,10 +1606,10 @@ async fn an_unindexed_pending_item_carries_the_hash_its_event_names() {
     r.shutdown().await;
 }
 
-/// Fix round 1, I3: the size guard comes before any buffer. A file over 256 MiB is only
-/// hashed, in fixed chunks; one of exactly 256 MiB is read into one buffer of its size plus
-/// one byte, never a doubled one. The probe watches every thread while `ensure` runs. The
-/// files are made with `set_len` (no data written) and go with the test's folder.
+/// The size guard comes before any buffer. A file over 256 MiB is only hashed, in fixed chunks;
+/// one of exactly 256 MiB is read into one buffer of its size plus one byte, never a doubled one.
+/// The probe watches every thread while `ensure` runs. The files are made with `set_len` (no data
+/// written) and go with the test's folder.
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038
 #[allow(clippy::disallowed_methods)] // makes the large files
 async fn the_size_guard_comes_before_any_buffer() {
@@ -1648,10 +1644,9 @@ async fn the_size_guard_comes_before_any_buffer() {
     r.shutdown().await;
 }
 
-/// Fix round 1, M1: decodes that passed their deadline still hold their memory until their
-/// thread ends, so new decodes wait while running plus abandoned ones reach twice the
-/// permits. Audit fix round 1, M-1: they wait only up to their own deadline, then answer
-/// `icon`; once capacity returns, the next ask renders.
+/// Decodes that passed their deadline still hold their memory until their thread ends, so new
+/// decodes wait while running plus abandoned ones reach twice the permits. They wait only up to
+/// their own deadline, then answer `icon`; once capacity returns, the next ask renders.
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038
 async fn abandoned_decodes_are_capped_at_twice_the_permits() {
     let hang = Arc::new(HangAll::default());
@@ -1708,8 +1703,8 @@ async fn abandoned_decodes_are_capped_at_twice_the_permits() {
     r.shutdown().await;
 }
 
-/// Fix round 1, M2: a cache name that isn't a plain file (a junction planted there) is a miss:
-/// never served, never written through; the write is refused and the item gets the icon.
+/// A cache name that isn't a plain file (a junction planted there) is a miss: never served, never
+/// written through; the write is refused and the item gets the icon.
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038, ARCH-112
 #[allow(clippy::disallowed_methods)] // makes the junction and its target
 async fn a_junction_at_a_cache_entry_is_a_miss() {
@@ -1743,8 +1738,8 @@ async fn a_junction_at_a_cache_entry_is_a_miss() {
     r.shutdown().await;
 }
 
-/// Fix round 1, M3: a cache hit counts as a touch, so an entry written 8 days ago and used
-/// today survives clean-up even when nothing live holds its hash.
+/// A cache hit counts as a touch, so an entry written 8 days ago and used today survives clean-up
+/// even when nothing live holds its hash.
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038
 async fn a_cache_hit_counts_as_a_touch() {
     let r = Rig::new(fast());
@@ -1764,9 +1759,9 @@ async fn a_cache_hit_counts_as_a_touch() {
     r.shutdown().await;
 }
 
-/// Fix round 1, M4: with no default workspace at start, clean-up's first pass runs once one
-/// becomes the default and its index has finished its first reconcile; the next pass waits 24 h
-/// on the core's clock (the fake one here), not on tokio's.
+/// With no default workspace at start, clean-up's first pass runs once one becomes the default and
+/// its index has finished its first reconcile; the next pass waits 24 h on the core's clock (the
+/// fake one here), not on tokio's.
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038
 async fn clean_up_runs_after_the_default_appears_and_daily_on_the_core_clock() {
     let r = Rig::with(fast(), false);
@@ -1861,10 +1856,10 @@ impl Drop for ReleaseProbe {
     }
 }
 
-/// Fix round 2, N1 part 1: without a known hash, only what can become a thumbnail is hashed. An
-/// icon-only kind (a big video) and an image over 256 MiB answer `icon` at once with
-/// `sha256: null`, never `pending` on a hash. (`.git` is a folder the index never enters; the
-/// large files are made with `set_len` and removed at the end.)
+/// Without a known hash, only what can become a thumbnail is hashed. An icon-only kind (a big
+/// video) and an image over 256 MiB answer `icon` at once with `sha256: null`, never `pending` on
+/// a hash. (`.git` is a folder the index never enters; the large files are made with `set_len` and
+/// removed at the end.)
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038
 #[allow(clippy::disallowed_methods)] // makes and removes the large files
 async fn unindexed_icon_kinds_and_oversized_images_answer_icon_without_hashing() {
@@ -1900,9 +1895,9 @@ async fn unindexed_icon_kinds_and_oversized_images_answer_icon_without_hashing()
     r.shutdown().await;
 }
 
-/// Fix round 2, N1 part 3: hashing has the decode deadline too. A hash whose read stalls
-/// answers `icon` with `sha256: null` after the deadline, and the request is free; the next
-/// request is answered meanwhile.
+/// Hashing has the decode deadline too. A hash whose read stalls answers `icon` with
+/// `sha256: null` after the deadline, and the request is free; the next request is answered
+/// meanwhile.
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038
 async fn a_hung_hash_answers_icon_after_its_deadline_and_frees_the_request() {
     let probe = Arc::new(TestProbe::default());
@@ -1940,8 +1935,8 @@ async fn a_hung_hash_answers_icon_after_its_deadline_and_frees_the_request() {
     r.shutdown().await;
 }
 
-/// Audit fix round 1, M-1: reads that never end fill every hash slot (2 x 1 permit here);
-/// a later request still answers within its own deadline instead of waiting for a slot.
+/// Reads that never end fill every hash slot (2 x 1 permit here); a later request still answers
+/// within its own deadline instead of waiting for a slot.
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038
 async fn stuck_reads_filling_every_slot_never_hold_a_later_request() {
     let probe = Arc::new(TestProbe::default());
@@ -1977,8 +1972,8 @@ async fn stuck_reads_filling_every_slot_never_hold_a_later_request() {
     r.shutdown().await;
 }
 
-/// Audit fix round 1, M-2: an indexed image over 256 MiB answers `icon` at once with the index's
-/// hash, by its metadata: it is never opened to read, however often it is asked for.
+/// An indexed image over 256 MiB answers `icon` at once with the index's hash, by its metadata: it
+/// is never opened to read, however often it is asked for.
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038
 #[allow(clippy::disallowed_methods)] // makes and removes the large file
 async fn an_indexed_image_over_256_mib_is_never_opened() {
@@ -2019,8 +2014,8 @@ async fn an_indexed_image_over_256_mib_is_never_opened() {
     r.shutdown().await;
 }
 
-/// Audit fix round 1, M-3: an item answered `pending` with its hash whose file then can't be
-/// read (deleted while its open waited) is announced under that hash, so the app can match it.
+/// An item answered `pending` with its hash whose file then can't be read (deleted while its open
+/// waited) is announced under that hash, so the app can match it.
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038
 #[allow(clippy::disallowed_methods)] // deletes the file as an outside program would
 async fn a_pending_items_unreadable_file_is_announced_under_its_hash() {
@@ -2055,9 +2050,8 @@ async fn a_pending_items_unreadable_file_is_announced_under_its_hash() {
     r.shutdown().await;
 }
 
-/// Audit fix round 1, M-4: a render abandoned at its deadline stops at its next check (here
-/// its slow wait), so dropping the runtime, as the core's `main` does at shutdown, doesn't wait
-/// for it.
+/// A render abandoned at its deadline stops at its next check (here its slow wait), so dropping
+/// the runtime, as the core's `main` does at shutdown, doesn't wait for it.
 #[test] // spec: APP-038, ARCH-021
 fn shutdown_does_not_wait_for_an_abandoned_render() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -2100,8 +2094,8 @@ fn shutdown_does_not_wait_for_an_abandoned_render() {
     }
 }
 
-/// Audit fix round 1, L-4: the first clean-up pass waits for the first reconcile without
-/// holding the workspace open (a switch could not close it meanwhile).
+/// The first clean-up pass waits for the first reconcile without holding the workspace open (a
+/// switch could not close it meanwhile).
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038
 async fn the_first_clean_up_pass_does_not_hold_the_workspace_open() {
     let probe = Arc::new(TestProbe::default());
@@ -2149,15 +2143,16 @@ impl Renderer for Slow80 {
     }
 }
 
-/// Audit fix round 2, N-1: an item waits for a slot as long as slots keep coming back. With
-/// one permit, a 300 ms deadline and 80 ms renders, ten valid images asked at once queue for
-/// about 800 ms in all, yet every one comes back `ready`: no slot is held by a stuck thread.
+/// Ten valid images asked at once queue for one permit, with 80 ms renders, and every one comes
+/// back `ready`: no slot is held by a stuck thread. That an item waits as long as slots keep
+/// coming back, also past its deadline, is shown on a paused clock by the slots' own test in
+/// `service.rs`; the deadline here is one no healthy machine reaches.
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038
 async fn slots_held_by_healthy_renders_never_turn_an_item_into_an_icon() {
     let r = Rig::new(ThumbOptions {
         renderers: with_renderer(Arc::new(Slow80)),
         permits: 1,
-        deadline: Duration::from_millis(300),
+        deadline: DEADLINE,
         ..fast()
     });
     let files: Vec<(WsPath, String)> = (0..10u8)
@@ -2185,7 +2180,8 @@ async fn a_hung_decode_answers_icon_after_its_deadline_and_frees_its_permit() {
     let r = Rig::new(ThumbOptions {
         renderers: with_renderer(gated.clone()),
         permits: 1,
-        deadline: Duration::from_millis(300),
+        // The healthy item has to be done within it too, on a busy machine as well.
+        deadline: Duration::from_secs(2),
         ..fast()
     });
     let hung = picture(40, 40);
@@ -2660,7 +2656,7 @@ fn writes_go_only_under_the_thumbs_folder() {
         ),
         "a dot-dot path",
     );
-    // A hard link planted in thumbs\ to a file outside: never touched (fix round 2, N2).
+    // A hard link planted in thumbs\ to a file outside: never touched.
     let victim = outside.join("victim.bin");
     write_file(&victim, b"outside");
     let victim_time = std::fs::metadata(&victim).unwrap().modified().unwrap();
@@ -2694,8 +2690,8 @@ fn writes_go_only_under_the_thumbs_folder() {
         "the outside file's time is untouched"
     );
     std::fs::remove_file(local.join(r"thumbs\ab\h.png")).unwrap();
-    // Audit fix round 1, L-2: clean-up never removes (or clears the read-only flag through) a
-    // cache name that is a hard link: a sealed file outside stays read-only and unchanged.
+    // Clean-up never removes (or clears the read-only flag through) a cache name that is a hard
+    // link: a sealed file outside stays read-only and unchanged.
     let sealed = outside.join("sealed.bin");
     write_file(&sealed, b"sealed bytes");
     let mut perms = std::fs::metadata(&sealed).unwrap().permissions();
@@ -2789,8 +2785,8 @@ fn has_renderer_agrees_with_the_registry() {
     }
 }
 
-/// Ruling 2 (pre-flight A67): the service resolves the default workspace on every call, so
-/// after a switch the thumbnail comes from the new default workspace's cache.
+/// The service resolves the default workspace on every call, so after a switch the thumbnail comes
+/// from the new default workspace's cache.
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038, ARCH-097
 async fn the_default_workspace_is_resolved_per_call() {
     let r = Rig::new(fast());
@@ -3138,9 +3134,9 @@ fn the_original_chunk_changes_no_pixel() {
     }
 }
 
-/// Ruling R8 (R2-2): an open workspace keeps its thumbnails in the local folder of the id it
-/// was opened with, so an `id` edited by hand meanwhile doesn't split the cache; after the next
-/// open the cache follows the new id.
+/// An open workspace keeps its thumbnails in the local folder of the id it was opened
+/// with, so an `id` edited by hand meanwhile doesn't split the cache; after the next open the
+/// cache follows the new id.
 #[tokio::test(flavor = "multi_thread")] // spec: QA-038, APP-038
 async fn the_thumb_cache_follows_the_id_the_workspace_was_opened_with() {
     let r = Rig::new(fast());

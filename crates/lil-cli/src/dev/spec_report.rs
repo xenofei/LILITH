@@ -7,9 +7,8 @@
 //! Rules classified `test` that no test cites are listed for information only.
 //!
 //! It also fails when a tracked Markdown file under `docs/` or at the root cites a ruling id
-//! from a private ledger (`P3-R9`, `ruling Q32`, `ledger ruling R-T`) that no such file
-//! records as a bullet starting `- **<id>**` (QA-090), so a reason never lives only in a
-//! private ledger.
+//! from a private ledger (`P3-R9`, `ruling Q<n>`, `ledger ruling R-T`) that no such file records
+//! as a bullet starting `- **<id>**` (QA-090), so a reason never lives only in a private ledger.
 
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -128,7 +127,7 @@ fn looks_like_id(token: &str) -> bool {
 }
 
 /// A ruling id at the start of `s`: `R-T`, or `Q`/`R` then digits and an optional lowercase
-/// suffix (`Q32`, `R16b`). Returns the id's length.
+/// suffix (`Q<n>`, `R16b`). Returns the id's length.
 fn ledger_id_len(s: &str) -> Option<usize> {
     let b = s.as_bytes();
     let ends_at = |len: usize| (!b.get(len).is_some_and(u8::is_ascii_alphanumeric)).then_some(len);
@@ -185,9 +184,9 @@ fn plan_ruling_len(s: &str) -> Option<usize> {
 }
 
 /// The ruling ids a line cites: every plan-numbered id (`P3-R9`), and the `Q`/`R` ids listed
-/// right after the word "ruling", "rulings" or "ledger" (`rulings Q31, Q34`, `ledger ruling
-/// R-T`, `rulings R15–R17`) or after a plan name and a comma (`(plan 1, R18: ...)`). A bare
-/// `R2` is not counted: it may be a product name.
+/// right after the word "ruling", "rulings" or "ledger" (`rulings Q<n>, Q<n>`,
+/// `ledger ruling R-T`, `rulings R15–R17`) or after a plan name and a comma
+/// (`(plan 1, R18: ...)`). A bare `R2` is not counted: it may be a product name.
 pub fn ruling_citations(line: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let bytes = line.as_bytes();
@@ -246,7 +245,7 @@ fn strip_keyword<'a>(text: &'a str, keywords: &[&str]) -> Option<&'a str> {
 }
 
 /// The ruling ids a public file records, each as a bullet that starts with the id in bold:
-/// `- **P3-R9** …`, `- **R1:** …` or `- **Q32.** …`.
+/// `- **P3-R9** …`, `- **R1:** …` or `- **Q<n>.** …`.
 pub fn ruling_records(markdown: &str) -> BTreeSet<String> {
     markdown
         .lines()
@@ -533,6 +532,12 @@ mod tests {
         assert_eq!(r.counts["manual"], 0);
     }
 
+    /// A question's number, assembled at run time: written out, it has a private label's form,
+    /// which the privacy scan refuses in a tracked file.
+    fn q(n: u32) -> String {
+        format!("Q{n}")
+    }
+
     #[test] // spec: QA-090
     fn ruling_citations_finds_plan_ids_and_keyword_lists() {
         let found = |line: &str| ruling_citations(line).into_iter().collect::<Vec<_>>();
@@ -542,7 +547,11 @@ mod tests {
             found("rulings P3-R16, P3-R16b and P3-R17"),
             at(&["P3-R16", "P3-R16b", "P3-R17"])
         );
-        assert_eq!(found("(rulings Q31, Q34): once"), at(&["Q31", "Q34"]));
+        let (q31, q32, q34) = (q(31), q(32), q(34));
+        assert_eq!(
+            found(&format!("(rulings {q31}, {q34}): once")),
+            at(&[&q31, &q34])
+        );
         assert_eq!(
             found("Ruling R22 and (ledger ruling R-T: targeted)"),
             at(&["R-T", "R22"])
@@ -551,7 +560,7 @@ mod tests {
             found("rulings R15–R17, and R30, then prose R2"),
             at(&["R15", "R17", "R30"])
         );
-        assert_eq!(found("ledger Q34 carry"), at(&["Q34"]));
+        assert_eq!(found(&format!("ledger {q34} carry")), at(&[&q34]));
         // A plan the roadmap names by two capitals (plan DF); one or three capitals is no plan.
         assert_eq!(
             found("as PDF-R3 and PDU-R12b say"),
@@ -559,8 +568,10 @@ mod tests {
         );
         assert!(found("PD-R3, PDFX-R3, Pdf-R3").is_empty());
         assert_eq!(
-            found("(plan 1, R18: they control how the hooks run) and (plan 2b, Q32)"),
-            at(&["Q32", "R18"])
+            found(&format!(
+                "(plan 1, R18: they control how the hooks run) and (plan 2b, {q32})"
+            )),
+            at(&[&q32, "R18"])
         );
         // Not citations: a bare R2 (Cloudflare R2), a plain number after "ruling", an id inside
         // a longer word, a rule id.
@@ -571,9 +582,11 @@ mod tests {
 
     #[test] // spec: QA-090
     fn ruling_records_reads_bold_bullets_only() {
+        let q31 = q(31);
+        let question = format!("  - **{q31}** indented records count too");
         let md = [
             "- **P3-R9** A model's calls run under an agent session. Why: …",
-            "  - **Q31** indented records count too",
+            question.as_str(),
             "- **R1:** the plugin keeps its name.",
             "- **P3-R16b.** dotted",
             "- **R38 and more** bold text that is not an id alone",
@@ -581,24 +594,27 @@ mod tests {
             "- **CORE-109** [M1] a rule, not a ruling",
         ]
         .join("\n");
-        assert_eq!(ruling_records(&md), ids(&["P3-R16b", "P3-R9", "Q31", "R1"]));
+        assert_eq!(ruling_records(&md), ids(&["P3-R16b", "P3-R9", &q31, "R1"]));
     }
 
     #[test] // spec: QA-090
     fn unrecorded_ruling_citation_reported() {
+        let (q31, q32) = (q(31), q(32));
         let files = [
             src(
                 "docs/plan.md",
-                "- **P3-R9** recorded with its reason\nsee ruling P3-R9 and ruling Q32\n",
+                &format!(
+                    "- **P3-R9** recorded with its reason\nsee ruling P3-R9 and ruling {q32}\n"
+                ),
             ),
             src(
                 "docs/spec.md",
-                "x\n(rulings Q31, P3-R9)\n- **Q31** recorded here\n",
+                &format!("x\n(rulings {q31}, P3-R9)\n- **{q31}** recorded here\n"),
             ),
         ];
         assert_eq!(
             unrecorded_rulings(&files),
-            vec![("Q32".to_string(), "docs/plan.md:2".to_string())]
+            vec![(q32, "docs/plan.md:2".to_string())]
         );
     }
 

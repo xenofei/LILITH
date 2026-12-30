@@ -6,15 +6,15 @@
 // start), `hoverMs` over the target, the button up. Coordinates are the window's (logical); the
 // driver maps them to the screen through the window's HWND.
 //
-// Safety (task review I2 to I4, audit L1 to L3): just before the press the left button must be up,
-// the cursor within 2 px of `from`, the root window under `from` and under `to` the spike's own,
-// and that window visible and not minimised; otherwise nothing is pressed and `finished` says
-// "refused: ...". During the move and every hold, a cursor more than 8 px from the last injected
-// point (a person moved the mouse) or the stop flag ends with "aborted: ...". Every end that is not
-// the planned drop takes the cancel path, in this order: QDrag::cancel() on the GUI thread (queued
-// from other threads), Escape if the spike's window has the foreground, then the button-up. The
-// planned drop itself re-checks, just before the button-up, that the cursor is in place and the
-// root window under the drop point is still the spike's own; if not, it takes the cancel path.
+// Safety: just before the press the left button must be up, the cursor within 2 px of `from`, the
+// root window under `from` and under `to` the spike's own, and that window visible and not
+// minimised; otherwise nothing is pressed and `finished` says "refused: ...". During the move and
+// every hold, a cursor more than 8 px from the last injected point (a person moved the mouse) or
+// the stop flag ends with "aborted: ...". Every end that is not the planned drop takes the cancel
+// path, in this order: QDrag::cancel() on the GUI thread (queued from other threads), Escape if the
+// spike's window has the foreground, then the button-up. The planned drop itself re-checks, just
+// before the button-up, that the cursor is in place and the root window under the drop point is
+// still the spike's own; if not, it takes the cancel path.
 // What gates the input: a button-up only for this driver's own press (`s_pressed`); Escape only when
 // `s_hwnd` (set by drive()) has the foreground; SetCursorPos only to restore a position that drive()
 // saved; moves and the press only on the drive thread. On the offscreen platform drive() refuses

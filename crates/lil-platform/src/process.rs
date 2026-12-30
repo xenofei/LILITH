@@ -256,7 +256,7 @@ fn scan_processes(
 pub use crate::sid::TokenTrust;
 
 /// A pipe peer as ARCH-027 judges it, every part read through the one handle opened first, so
-/// a pid reused between two reads can't mix two processes (Task 19 review M-19).
+/// a pid reused between two reads can't mix two processes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerInfo {
     pub process: ProcessInfo,
@@ -540,7 +540,7 @@ impl RawSpawner for SystemSpawner {
 /// Starts an app detached and without focus, as `lil-mcp` starts a stopped app for an agent
 /// (ARCH-015, Appendix G "`lil-mcp` launches"): the spawn of [`spawn_detached`], with
 /// `STARTF_USESHOWWINDOW` and `SW_SHOWNOACTIVATE`, so the app's first window shows without
-/// taking the foreground. Returns the pid; the process handle is closed.
+/// taking the foreground.
 ///
 /// It is for GUI programs (the apps). A console program that needs a console gets none here
 /// (`DETACHED_PROCESS`) and quits without doing its work: checked on Windows 11 with this
@@ -548,7 +548,7 @@ impl RawSpawner for SystemSpawner {
 /// "exit 7"` (or `-File <script>`, WinForms or not) exits 0 without running a line. That is
 /// why the hands-off pop-up of `lil dev desktop-tests --host`, a PowerShell script, never
 /// showed through it (Task 30). Start such a program with `CREATE_NO_WINDOW` instead.
-pub fn spawn_no_activate(exe: &Path, args: &[String]) -> io::Result<u32> {
+pub fn spawn_no_activate(exe: &Path, args: &[String]) -> io::Result<ProcessHandle> {
     let req = SpawnRequest {
         exe: exe.to_path_buf(),
         args: args.iter().map(OsString::from).collect(),
@@ -562,7 +562,7 @@ pub fn spawn_no_activate(exe: &Path, args: &[String]) -> io::Result<u32> {
 /// [`spawn_no_activate`] with the command line `"<exe>" <arg> …` of
 /// [`verbatim_command_line`], for a program that reads its raw command line by a grammar of its
 /// own, as the apps do (P4a-R3): the Windows quoting rules would double a quoted argument's
-/// trailing backslash, which such a program keeps.
+/// trailing backslash, which such a program keeps. Returns the pid; the process handle is closed.
 ///
 /// # Errors
 /// As [`spawn_no_activate`], and when an argument holds a `"` or a NUL.
@@ -575,18 +575,17 @@ pub fn spawn_no_activate_verbatim(exe: &Path, args: &[String]) -> io::Result<u32
     };
     let mut line: Vec<u16> = verbatim_command_line(exe, args)?.encode_utf16().collect();
     line.push(0);
-    spawn_no_activate_line(&req, &line)
+    Ok(spawn_no_activate_line(&req, &line)?.pid())
 }
 
-fn spawn_no_activate_line(req: &SpawnRequest, line: &[u16]) -> io::Result<u32> {
+fn spawn_no_activate_line(req: &SpawnRequest, line: &[u16]) -> io::Result<ProcessHandle> {
     let show = NO_ACTIVATE_SHOW;
-    let handle = match create_process_line(req, line.to_vec(), DETACHED_FLAGS | BREAKAWAY, show) {
+    match create_process_line(req, line.to_vec(), DETACHED_FLAGS | BREAKAWAY, show) {
         Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32) => {
             create_process_line(req, line.to_vec(), DETACHED_FLAGS, show)
         }
         other => other,
-    }?;
-    Ok(handle.pid())
+    }
 }
 
 /// `"<exe>" <arg> …`: the exe quoted, and each argument as it is, quoted only when it is empty
@@ -1427,8 +1426,8 @@ pub fn terminate_self(code: u32) -> ! {
 mod tests {
     use super::*;
 
-    /// Ruling I2 of the Task 11 review: `spawn_no_activate` asks for the first window to be
-    /// shown without activation (APP-065); a plain spawn sets no show command.
+    /// `spawn_no_activate` asks for the first window to be shown without activation (APP-065); a
+    /// plain spawn sets no show command.
     #[test] // spec: APP-065
     fn spawn_no_activate_shows_without_activating() {
         let startup = startup_info(NO_ACTIVATE_SHOW);

@@ -367,7 +367,7 @@ TestCase {
         const second = "The second pass was cancelled; the backup from the first pass is kept."
         const destinations = [
             backedUp("dst_00000001", "Blue drive"),
-            Shapes.backupDestination("dst_00000002", "Green drive", {seen: false, last_ok: old, last_seen: isoAgo(8 * day),
+            Shapes.backupDestination("dst_00000002", "Green drive", {seen: false, away: true, last_ok: old, last_seen: isoAgo(30 * day),
                                                                      size_bytes: 1024}),
             Shapes.backupDestination("dst_00000003", "Red drive", {
                 last_run: Shapes.backupLastRun(isoAgo(hour), "failed", {code: "backup.destination_missing",
@@ -392,14 +392,14 @@ TestCase {
         compare(cardLines(card(0)), [last, "Size: 1.5 GiB", "Protection: a drive at this PC"])
         const days = Math.floor((Date.now() - Date.parse(old)) / day)
         compare(cardLines(card(1)), ["Last backup: " + backupName(old) + " (" + days + " days ago)", "Size: 1 KiB",
-                                     "Protection: a drive at this PC", "Not connected", "Backup drive not seen for 7 days"])
+                                     "Protection: a drive at this PC", "Not connected", "Backup drive not seen for 30 days"])
         verify(backupName(old).indexOf(" 2025, ") > 0, "another year's backup names its year")
         compare(cardLines(card(2)), ["No backups yet", "Size: unknown", "Protection: a drive at this PC",
                                      "Last backup failed: The backup drive isn't connected."])
         compare(cardLines(card(3)), [last, "Size: 1.5 GiB", "Protection: a drive at this PC",
                                      "The last check of Grey drive found a problem: The backup tool failed: pack 3 is damaged",
-                                     "The backups on this drive may be damaged. Back up again; if the check fails again, "
-                                     + "add another backup drive."])
+                                     "The backups on this drive may be damaged. LILITH won't remove old backups from it "
+                                     + "until a check passes. Add another backup drive and back up to it."])
         compare(cardLines(card(4)).slice(3), ["Old backups on White drive couldn't be removed: The backup tool failed: the "
                                               + "lock is held"])
         compare(cardLines(card(5)).slice(3), ["Backed up 2 hours ago, but the second pass didn't finish: " + second])
@@ -418,6 +418,67 @@ TestCase {
             verify(!card(i).filesButton.visible, "only a partial backup lists files")
         for (let i = 0; i < 7; ++i)
             compare(card(i).removeButton.text, "Remove…")
+    }
+
+    // A failed check keeps its lines until a check passes, also when a later backup failed for
+    // another reason (`check_problem`).
+    function test_a_failed_check_stays_on_the_card() { // spec: OPS-080, APP-133
+        const failed = Shapes.backupLastRun(isoAgo(hour), "failed", {code: "backup.same_disk", message: "Another reason."})
+        const core = makeCore()
+        const panel = loaded(core, [
+            backedUp(blue, "Blue drive", {last_run: failed, check_problem: "Some backup data on Blue drive is damaged."}),
+            backedUp("dst_00000002", "Red drive", {last_run: failed})]).panel
+        tryCompare(panel.cardRepeater, "count", 2)
+        const card = i => panel.cardRepeater.itemAt(i)
+        compare(cardLines(card(0)).slice(3), ["Last backup failed: Another reason.",
+                                              "The last check of Blue drive found a problem: Some backup data on Blue drive is damaged.",
+                                              "The backups on this drive may be damaged. LILITH won't remove old backups from it "
+                                              + "until a check passes. Add another backup drive and back up to it."])
+        compare(cardLines(card(1)).slice(3), ["Last backup failed: Another reason."])
+    }
+
+    // A drive that is plugged in without its backups isn't called unplugged; a core that doesn't
+    // say so yet gets the words of one that isn't connected.
+    function test_a_connected_drive_without_its_backups_says_so() { // spec: OPS-051, APP-133
+        const gone = over => Shapes.backupDestination(blue, "Blue drive", Object.assign({seen: false}, over))
+        const weeks = {last_ok: isoAgo(40 * day), last_seen: isoAgo(40 * day)}
+        for (const [destination, line] of [
+                 [gone({backups_missing: true}), "Connected, but its backups weren't found"],
+                 // However long ago it was seen with them.
+                 [gone(Object.assign({backups_missing: true}, weeks)), "Connected, but its backups weren't found"],
+                 [gone({backups_missing: undefined}), "Not connected"],
+                 [gone({away: true}), "Not connected"]]) {
+            // A new core numbers its calls from the start again.
+            answered = {}
+            const panel = loaded(makeCore(), [destination]).panel
+            tryCompare(panel.cardRepeater, "count", 1)
+            compare(cardLines(panel.cardRepeater.itemAt(0)).slice(3), [line])
+        }
+    }
+
+    // A drive away for a while warns after 7 days, or after 30 while another drive's last backup is
+    // under 7 days old (two drives used in turn). One at fault, not merely away, has 7 days always.
+    function test_a_drive_used_in_turn_may_be_away_for_30_days() { // spec: OPS-085, APP-133
+        const gone = (days, away) => backedUp("dst_00000001", "Blue drive", {seen: false, away: away,
+                                                                             last_ok: isoAgo(days * day),
+                                                                             last_seen: isoAgo(days * day)})
+        const away = days => gone(days, true)
+        const atFault = days => gone(days, false)
+        const other = days => backedUp("dst_00000002", "Red drive", {last_ok: isoAgo(days * day)})
+        const never = Shapes.backupDestination("dst_00000003", "Green drive")
+        for (const [destinations, line] of [
+                 [[away(8)], "Backup drive not seen for 7 days"],
+                 [[away(8), never], "Backup drive not seen for 7 days"],
+                 [[away(8), other(8)], "Backup drive not seen for 7 days"],
+                 [[away(8), other(6)], "Not connected"],
+                 [[away(31), other(6)], "Backup drive not seen for 30 days"],
+                 [[atFault(8), other(6)], "Backup drive not seen for 7 days"]]) {
+            // A new core numbers its calls from the start again.
+            answered = {}
+            const panel = loaded(makeCore(), destinations).panel
+            tryCompare(panel.cardRepeater, "count", destinations.length)
+            compare(cardLines(panel.cardRepeater.itemAt(0)).pop(), line)
+        }
     }
 
     function test_remove_asks_its_confirmation() { // spec: OPS-084, CORE-109
@@ -600,7 +661,9 @@ TestCase {
         + "\nThis password opens every backup LILITH made on this PC. Without it no backup can be restored, and "
         + "nobody can recover it for you, LILITH included.\nKeep this sheet away from this PC: print it, or save it "
         + "somewhere that is neither this PC nor the backup drive.\nTo use your backups on another PC, or after "
-        + "reinstalling: install LILITH, connect the backup drive, run lil backup reconnect and type this password."
+        + "reinstalling: install LILITH, connect the backup drive, run lil backup reconnect and type this password.\n"
+        + "Without LILITH: these are restic backups (restic.net, free). Type the password in capitals without spaces.\n"
+        + "README.txt in LILITH-Backups on the drive explains the rest."
 
     function test_the_sheet_cant_be_closed_unconfirmed() { // spec: OPS-050, OPS-084
         const core = makeCore()
@@ -1094,8 +1157,8 @@ TestCase {
         core.emit("job:" + job, "event", Shapes.jobProgress(42, 100))
         tryCompare(panel.runningLine, "text", "Backing up: Backing up files 42%")
         step("second pass", 7, "Backing up: Catching files that changed 7%")
-        step("retention", null, "Backing up: Removing old backups")
         step("check", null, "Backing up: Checking the backups")
+        step("retention", null, "Backing up: Removing old backups")
         verify(!panel.backUpButton.enabled)
         // The end.
         core.emit("backups", "event", Shapes.backupChanged("ok", "Backed up just now", blue, null, job))

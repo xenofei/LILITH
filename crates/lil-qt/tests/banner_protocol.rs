@@ -1,4 +1,4 @@
-//! The connection banner words an incompatible core by direction (PROTO-4), and QML has no way to
+//! The connection banner words an incompatible core by direction, and QML has no way to
 //! read the app's own protocol major yet, so the banner holds it as `appMajor`. This pins that
 //! constant to the real one: a protocol major bump fails here until the banner follows.
 

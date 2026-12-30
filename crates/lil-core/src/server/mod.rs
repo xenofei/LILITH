@@ -153,8 +153,8 @@ use crate::workspace::WorkspaceHub;
 ///   something under it: a relative path of a hold the workspace's sessions can see (its own and
 ///   loose ones), taken under the workspace, or an absolute path of any hold. It counts when its
 ///   plain form or its final form ([`final_form`]: trailing dots and spaces, 8.3 names and
-///   junctions, review M-1) lies under the folder ([`hold_uses_folder`], re-review N-1), and
-///   when the root or the path can't be resolved (fail closed).
+///   junctions) lies under the folder ([`hold_uses_folder`]), and when the root or the path can't
+///   be resolved (fail closed).
 ///
 /// Names compare without regard to case, as Windows paths do. A `state.db` that can't be read
 /// is an error, so the trash is refused (fail closed).
@@ -236,7 +236,7 @@ fn holds_a_colon(path: &str) -> bool {
 
 /// `path` as Windows reaches it ([`lexical`], then the deepest part that exists replaced by
 /// its final path through `canonicalize`), so 8.3 short names and junctions resolve to the
-/// folder they name (review M-1). `Ok(None)` when no part of it exists.
+/// folder they name. `Ok(None)` when no part of it exists.
 ///
 /// # Errors
 /// A part that exists can't be resolved (any error but "not found"): the caller fails closed.
@@ -295,10 +295,10 @@ fn workspace_relative(root: &std::path::Path, held: &std::path::Path) -> Option<
 
 /// Whether the hold path `hold` uses the asset folder `folder` (workspace-relative, lower case)
 /// of the workspace at `root`: its plain form ([`lexical`]) or its final form ([`final_form`])
-/// is the folder or lies under it (re-review N-1: a junction inside the folder that leads out of
-/// the workspace still counts by its plain path). Fails closed: `true` when the workspace root,
-/// or a part of the hold path that exists, can't be resolved, and `true` with nothing looked up
-/// for a hold path that [`holds_a_colon`] (whichever folder is asked about).
+/// is the folder or lies under it (a junction inside the folder that leads out of the workspace
+/// still counts by its plain path). Fails closed: `true` when the workspace root, or a part of
+/// the hold path that exists, can't be resolved, and `true` with nothing looked up for a hold
+/// path that [`holds_a_colon`] (whichever folder is asked about).
 fn hold_uses_folder(
     root: &std::path::Path,
     folder: &str,
@@ -371,7 +371,7 @@ impl crate::tools::AssetUse for ServerAssetUse {
             }
             let folder = format!("projects/{project}/assets/{asset_id}").to_lowercase();
             // A relative path is a hold of this workspace (or a loose one); an absolute path
-            // counts from any workspace's hold (review M-1): it names the folder it reaches.
+            // counts from any workspace's hold: it names the folder it reaches.
             let own: Vec<String> = self
                 .holds
                 .list_for(Some(&workspace.ws.id))
@@ -558,9 +558,8 @@ impl RunningCore {
         self.shutdown.is_finished()
     }
 
-    /// Waits until the core has shut down. The report's `reason` says why (ruling P10) and
-    /// its `exit_code` is the process exit code; its `steps` end with `state.close` and
-    /// `pipe.close`.
+    /// Waits until the core has shut down. The report's `reason` says why and its `exit_code` is
+    /// the process exit code; its `steps` end with `state.close` and `pipe.close`.
     pub async fn wait(self) -> ShutdownReport {
         let sink = self.events.diagnostics_sink();
         match self.shutdown.await {
@@ -822,6 +821,7 @@ async fn start_serving_unboxed(
             engines: Some(engine_slot.clone()),
             probe: Some(cfg.probe.clone()),
             workspaces: Some(Arc::new(move || looked_at.upgrade()?.looked_at())),
+            failpoints: Some(cfg.failpoints.clone()),
         },
         diagnostics_store,
     );
@@ -1225,7 +1225,7 @@ async fn start_serving_unboxed(
     // it runs the completions of jobs that never started.
     jobs.add_completion(meter.clone());
     jobs.add_completion(caps.clone());
-    // A job's final failure is a recent error (Checkpoint A ruling).
+    // A job's final failure is a recent error.
     jobs.add_completion(diagnostics.clone());
     // The detectors (QA-109): the volumes of the default workspace, the local data and the
     // model folder; the jobs a pause or a restart holds; the open workspaces' git locks and
@@ -1877,10 +1877,10 @@ async fn supervise(s: Supervised) -> ShutdownReport {
 }
 
 /// `suite.toml` for a reader of `section` at start: `None` for no file, and for a file that
-/// can't be read or doesn't parse, which is logged (QA1 M11: a malformed file never turns a
-/// setting off silently; the engine supervisor logs its own `[engines.comfyui]` the same way).
-/// The owned engine's output folder for the inbox (P4b-R32): none until the engines exist,
-/// for an attached engine or none, and while the owned one isn't ready.
+/// can't be read or doesn't parse, which is logged (a malformed file never turns a setting off
+/// silently; the engine supervisor logs its own `[engines.comfyui]` the same way). The owned
+/// engine's output folder for the inbox (P4b-R32): none until the engines exist, for an attached
+/// engine or none, and while the owned one isn't ready.
 struct EnginesOutput(EnginesSlot);
 
 impl EngineOutput for EnginesOutput {
@@ -2469,7 +2469,7 @@ mod tests {
             &none
         ));
         // A junction inside the folder that leads outside the workspace: the final path is
-        // elsewhere, the plain path is inside (re-review N-1).
+        // elsewhere, the plain path is inside.
         let ext = format!(r"{ROOT}\projects\sketchbook\assets\chr_paper_crane\work\ext");
         let out = fake(&[], &[], Some((&ext, r"D:\docs")));
         assert!(hold_uses_folder(

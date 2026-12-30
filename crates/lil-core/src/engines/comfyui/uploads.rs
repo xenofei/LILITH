@@ -10,10 +10,11 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use lil_platform::Clock;
+use lil_schema::hex;
 use rusqlite::{OptionalExtension as _, params};
 use sha2::{Digest as _, Sha256};
 
-use super::client::{ComfyClient, ComfyError, hex};
+use super::client::{ComfyClient, ComfyError};
 use crate::state::{StateDb, StateError};
 use crate::store::fsops;
 
@@ -139,7 +140,7 @@ impl Uploads {
     }
 
     /// At the core's start, before any job runs: the references an earlier core took and never
-    /// gave back (it stopped first) are dropped, and the 24 h start now (review M3).
+    /// gave back (it stopped first) are dropped, and the 24 h start now.
     pub async fn reset(&self) {
         let now = self.now();
         let done = self

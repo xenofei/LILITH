@@ -163,7 +163,7 @@ fn hook_patterns_table() {
         ("$x = \"rm\"; & $x f", PWSH),
         ("echo 'unclosed", BOTH),
         ("echo $(rm x", BOTH),
-        // I1: comments, typographic quotes, here-strings, ANSI-C quoting.
+        // Comments, typographic quotes, here-strings, ANSI-C quoting.
         ("<#c#> Remove-Item -Recurse X", PWSH),
         ("<#x#> echo y | lil doctor", PWSH),
         ("<#x#> pip install evil", PWSH),
@@ -172,7 +172,7 @@ fn hook_patterns_table() {
         ("$s = @'\nit's\n'@; Remove-Item X", PWSH),
         ("$s = @\"\nx\n\"@; Remove-Item X", PWSH),
         ("echo $'a\\'b'; rm -rf X", BASH),
-        // I2: assignments, hashtables and script blocks.
+        // Assignments, hashtables and script blocks.
         ("$x=Remove-Item X", PWSH),
         ("$x= Remove-Item X", PWSH),
         ("$x = Remove-Item X", PWSH),
@@ -184,7 +184,7 @@ fn hook_patterns_table() {
         ("1|%{Remove-Item X}", PWSH),
         ("gci | ForEach-Object{Remove-Item $_}", PWSH),
         ("Invoke-Command -ScriptBlock{Remove-Item X}", PWSH),
-        // I3: cmd, stdin and eval.
+        // cmd, stdin and eval.
         ("cmd /c\"del x\"", BOTH),
         ("cmd /cdel x", BOTH),
         ("cmd /r del x", BOTH),
@@ -199,7 +199,7 @@ fn hook_patterns_table() {
         ("echo x | powershell -NoProfile -", BOTH),
         ("cat x.js | node", BOTH),
         ("eval rm -rf x", BASH),
-        // I4: a flag before the install subcommand.
+        // A flag before the install subcommand.
         (
             "pip --index-url https://example.invalid/simple install evil",
             BOTH,
@@ -208,7 +208,7 @@ fn hook_patterns_table() {
         ("npm --prefix d install evil", BOTH),
         ("pnpm -C d add evil", BOTH),
         ("cargo +nightly install x", BOTH),
-        // M7: more script runs, deletes and installs.
+        // More script runs, deletes and installs.
         ("Start-Process notepad", PWSH),
         ("saps x.exe", PWSH),
         ("start x.bat", PWSH),
@@ -236,7 +236,7 @@ fn hook_patterns_table() {
         (". ./x.sh", BASH),
         // Documented limit: `bash -c` is asked about, its script isn't read.
         ("bash -c \"ls\"", BOTH),
-        // Extras fix round 1, I1 (ruling P3-R28 extended): the reviewer's fixed-probe cases.
+        // Commands hidden in an expansion, an alias or a call (ruling P3-R28 extended).
         // Bash: a command substitution hidden in a ${…} expansion.
         ("echo ${x:-$(rm -rf y)}", BASH),
         ("echo ${x:-`rm -rf y`}", BASH),
@@ -267,7 +267,7 @@ fn hook_patterns_table() {
         ),
         ("(Get-Command python).Invoke()", PWSH),
         ("(Get-Item $env:APPDATA\\LILITH\\suite.toml).Delete()", PWSH),
-        // Final review I1 (ruling P3-R32): the reviewer's probe lines.
+        // Forms that delete or run a script without looking like it (ruling P3-R32).
         // Bash: brace expansion.
         ("{rm,-rf,foo}", BASH),
         ("{rm,-rf,'fo o'}", BASH),
@@ -432,10 +432,10 @@ fn suite_toml_guard() {
     let stable = r"D:\data\Roaming\LILITH\suite.toml";
     let dev = r"D:\data\Roaming\LILITH-dev\suite.toml";
     let test = "C:/t/roaming/LILITH-test-0a1b2c3d/suite.toml";
-    // The legacy folder the suite still reads is guarded the same way (M2).
+    // The legacy folder the suite still reads is guarded the same way.
     let legacy = r"D:\data\Roaming\Worldwright\suite.toml";
     let legacy_dev = r"D:\data\Roaming\Worldwright-dev\suite.toml";
-    // I5: the forms Windows reads as the same file (`.`, `..`, trailing dots and spaces, an
+    // The forms Windows reads as the same file (`.`, `..`, trailing dots and spaces, an
     // alternate data stream, 8.3 short names, case).
     let variants = [
         r"D:\data\Roaming\LILITH\.\suite.toml",
@@ -498,7 +498,7 @@ fn suite_toml_guard() {
         ("sed -i.bak 's/a/b/' \"$APPDATA/LILITH/suite.toml\"", BASH),
         ("rm \"$APPDATA/LILITH/suite.toml\"", BASH),
         ("Remove-Item $env:APPDATA\\LILITH\\suite.toml", PWSH),
-        // I5: path variants and write-like verbs.
+        // Path variants and write-like verbs.
         ("Set-Content $env:APPDATA\\LILITH\\suit*.toml x", PWSH),
         ("sed -i 's/a/b/' \"$APPDATA/LILITH/suit?.toml\"", BASH),
         ("sc $env:APPDATA\\LILITH\\suite.toml x", PWSH),
@@ -514,10 +514,10 @@ fn suite_toml_guard() {
         ("truncate -s 0 \"$APPDATA/LILITH/suite.toml\"", BASH),
         ("ln -sf x \"$APPDATA/LILITH/suite.toml\"", BASH),
         ("Set-Content -Path:$env:APPDATA\\LILITH\\suite.toml x", PWSH),
-        // The legacy folder is guarded too (M2).
+        // The legacy folder is guarded too.
         ("Set-Content $env:APPDATA\\Worldwright\\suite.toml x", PWSH),
         ("echo x > \"$APPDATA/Worldwright-dev/suite.toml\"", BASH),
-        // Final review I2 (ruling P3-R32): brace and negated-bracket globs.
+        // Brace and negated-bracket globs (ruling P3-R32).
         ("echo x | tee /c/x/Roaming/LILITH/suite.{toml,zz}", BASH),
         ("echo x | tee /c/x/Roaming/{LILITH,zz}/suite.toml", BASH),
         ("cp evil /c/x/Roaming/[!x]ILITH/suite.toml", BASH),
@@ -542,7 +542,7 @@ fn suite_toml_guard() {
     check(pass, false);
 }
 
-#[test] // spec: ARCH-056, CORE-008; ruling P3-R32 (final review M1)
+#[test] // spec: ARCH-056, CORE-008; ruling P3-R32
 fn suite_toml_wildcards_are_matched_in_linear_time() {
     // A run of `*` used to take exponential time (47 s at 18). 64 must finish well within 1 s.
     let stars = "*".repeat(64);
@@ -862,7 +862,7 @@ fn session_start_and_post_tool_use_use_no_start() {
     assert_eq!(status.code, 3, "a hook started a core: {status:?}");
 }
 
-#[test] // spec: ARCH-106; ruling P3-R28 (I6)
+#[test] // spec: ARCH-106; ruling P3-R28
 fn the_hook_fails_closed_when_it_cant_tell_whether_a_core_runs() {
     let env = TestEnv::new();
     let input = json!({"session_id": "s", "hook_event_name": "PreToolUse",

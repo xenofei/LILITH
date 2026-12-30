@@ -11,20 +11,20 @@
 //! - **One folder** with the UUID that disagrees, by the place its manifest names (compared
 //!   without regard to case: on Windows a name that differs only by case is the same folder):
 //!   the folder itself, `invalid`; another **live** folder, `copy` with `other` that folder (it
-//!   is no move: CORE-154's "while its old folder is gone"; ruling T8 I1); a place where the
-//!   index still knows a gone asset (its manifest `missing`) with another creation UUID,
-//!   `invalid`: that is another asset's place, and a redirect must never send one asset's refs
-//!   to another (T8 round 2); another live disagreeing folder of another asset (another
-//!   creation UUID, or none: a legacy manifest), in a group or alone, whose manifest names the
-//!   same place ([`claim`]; one that no longer parses by what the index kept, A-R2L1), `invalid`: two assets can't both have moved from one place (rulings T8 A-H1,
-//!   A-RM1); else, a valid `<project>/<asset_id>`, `moved`, `from` that place and `to` the
-//!   folder; else `invalid`. So `moved` always means no live folder is at `from`
-//!   and the index knows no other asset there. Residuals (parked for the plan's final review):
-//!   an original trashed through the suite leaves no row, so it isn't seen here; and the rule
-//!   reads the index, so the same disk can be judged two ways. Warm, a gone row at `from`
-//!   with another UUID (or none: a legacy asset) makes the folder `invalid`; after a cold
-//!   rebuild no gone row exists and the same folder reads `moved`. A legacy gone row has no
-//!   UUID, so it is never dropped as a move's old place and stays `missing` (ruling T8 R2).
+//!   is no move: CORE-154's "while its old folder is gone"); a place where the index still knows a
+//!   gone asset (its manifest `missing`) with another creation UUID, `invalid`: that is another
+//!   asset's place, and a redirect must never send one asset's refs to another; another live
+//!   disagreeing folder of another asset (another creation UUID, or none: a legacy manifest), in a
+//!   group or alone, whose manifest names the same place ([`claim`]; one that no longer parses by
+//!   what the index kept), `invalid`: two assets can't both have moved from one place; else, a
+//!   valid `<project>/<asset_id>`, `moved`, `from` that place and `to` the folder; else `invalid`.
+//!   So `moved` always means no live folder is at `from` and the index knows no other asset there.
+//!   Residuals (parked for the plan's final review): an original trashed through the suite leaves
+//!   no row, so it isn't seen here; and the rule reads the index, so the same disk can be judged
+//!   two ways. Warm, a gone row at `from` with another UUID (or none: a legacy asset) makes the
+//!   folder `invalid`; after a cold rebuild no gone row exists and the same folder reads `moved`.
+//!   A legacy gone row has no UUID, so it is never dropped as a move's old place and stays
+//!   `missing`.
 //! - **Several folders** with one UUID: every one needs repair. Agreeing ones are
 //!   `duplicate_uuid`; a disagreeing one is `copy` with `other` the original when exactly one
 //!   agrees, else `duplicate_uuid` too (neither is clearly the original: you choose).
@@ -144,10 +144,10 @@ pub fn needs_repair_alone(row: &AssetRow) -> bool {
 }
 
 /// The place a live folder claims to have moved from, and the creation UUID it claims it as
-/// (`None`: none), when that place isn't its folder (rulings T8 A-RM1, A-R2L1): a manifest
-/// that parses, by its own `project`/`asset_id` and UUID; one that no longer parses, by the
-/// place and UUID the index kept from its last parse (`None` when it kept none), so breaking a
-/// claimant's manifest never makes another folder's move acceptable.
+/// (`None`: none), when that place isn't its folder: a manifest that parses, by its own
+/// `project`/`asset_id` and UUID; one that no longer parses, by the place and UUID the index kept
+/// from its last parse (`None` when it kept none), so breaking a claimant's manifest never makes
+/// another folder's move acceptable.
 pub fn claim(row: &AssetRow) -> Option<((String, String), Option<String>)> {
     if row.manifest_parses {
         return (!agrees(row)).then(|| (place(row).expect("it parses"), uuid_key(row)));
@@ -208,7 +208,7 @@ pub fn detect_known(rows: &[AssetRow], gone: &[AssetRow]) -> HashMap<(String, St
     }
     // The places every live disagreeing folder whose manifest parses names (in a group or
     // alone), by the place without regard to case: the creation UUIDs claiming each (`None`
-    // for a legacy folder), ruling T8 A-RM1.
+    // for a legacy folder).
     let mut claims: HashMap<(String, String), HashSet<Option<String>>> = HashMap::new();
     for row in rows {
         if let Some((p, uuid)) = claim(row) {
@@ -435,7 +435,7 @@ mod tests {
         assert_eq!(detect(&[r])[&key("s/a")], RepairKind::Invalid);
         // Two lone folders with different UUIDs naming one place (any case): neither is moved.
         // Another asset naming the same place from a duplicate pair, or a legacy folder (no
-        // UUID): no move either (T8 A-RM1).
+        // UUID): no move either.
         let got = detect(&[
             row("s/b", ("s", "a"), Some("u1")),
             row("s/c", ("s", "a"), Some("u2")),

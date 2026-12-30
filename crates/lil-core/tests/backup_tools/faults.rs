@@ -1,7 +1,7 @@
 //! What Diagnostics is told of a step of an add, a reconnect or a remove that fails (QA-106,
 //! QA-114): a fault in any task the new drive passes through on its way to being settled, and
 //! what stays behind, whose finding is verified once it is gone or is no trouble any more. What
-//! becomes of the drive itself is tested in `backup_tools.rs`.
+//! becomes of the drive itself is tested in the files beside this one.
 
 use super::*;
 

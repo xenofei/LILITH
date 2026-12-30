@@ -15,10 +15,10 @@
 //! 3. a name seen twice is `ref.redirect_broken` with `reason: "cycle"` and the names visited
 //!    as `chain` (the repeated name last), unless the trash holds a name of the loop: then
 //!    the loop is where an asset went into the trash, and the answer is `asset.trashed` with
-//!    the newest such entry (ruling T8 A-L1, carried to Task 11: a `trash.restore {to}` round
-//!    trip, A → B and back B → A, then a trash, makes such a loop, and no name of it needs
-//!    repair). A chain that needs a 65th redirect is broken the same way as a loop without a
-//!    trash entry: the limit exists to stop loops, and Appendix D's `reason` is closed;
+//!    the newest such entry (a `trash.restore {to}` round trip, A → B and back B → A, then a
+//!    trash, makes such a loop, and no name of it needs repair). A chain that needs a 65th
+//!    redirect is broken the same way as a loop without a trash entry: the limit exists to stop
+//!    loops, and Appendix D's `reason` is closed;
 //! 4. a name that ends with no live folder and no redirect: the trash is listed (only now,
 //!    once per resolver), and the newest entry whose original path is that asset's folder is
 //!    `asset.trashed` with its `entry_id`; else, after at least one redirect,
@@ -719,7 +719,7 @@ impl<'a> Resolver<'a> {
 
     /// `Some(content hash)` of `name`'s version `version` (`Some(None)` when it isn't known),
     /// `None` when there is no such version: a sealed folder the manifest records nowhere is
-    /// none (review L-2).
+    /// none.
     async fn content_hash(
         &self,
         name: &Name,

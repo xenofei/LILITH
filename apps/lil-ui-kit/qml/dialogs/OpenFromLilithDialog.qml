@@ -27,6 +27,7 @@ import QtQuick.Templates as T
 import QtQml.Models
 import Lilith.Core
 import Lilith.UiKit
+import "../core/Paths.js" as Paths
 import "../core/StatusWords.js" as StatusWords
 
 T.Popup {
@@ -101,22 +102,12 @@ T.Popup {
 
     // The file picked in the native dialog (a URL): its local path, then closed.
     function chooseLoose(url) {
-        const path = localPath(url)
+        const path = Paths.localPath(url)
         if (path === "")
             return
         _choosing = true
         close()
         chosen(path)
-    }
-
-    // `file:///D:/x` → `D:/x`, `file://server/share/x` → `//server/share/x`.
-    function localPath(url) {
-        const s = String(url || "")
-        if (s.startsWith("file:///"))
-            return decodeURIComponent(s.slice(8))
-        if (s.startsWith("file://"))
-            return "//" + decodeURIComponent(s.slice(7))
-        return s
     }
 
     function _readRows() {

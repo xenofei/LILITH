@@ -24,13 +24,24 @@
 //! command isn't the registered one), the result text says so instead, "Did not start …": the
 //! refusal is part of the call's answer, not a background failure. A launch command for a
 //! program that isn't a suite app beside the core is not `lil-mcp`'s to start, and adds nothing.
+//!
+//! The app outlives the session, which Claude Code closes by ending `lil-mcp` with everything
+//! below it: `lil-mcp` runs itself as the launcher of [`lil_platform::launch`], which starts the
+//! app ([`run_as_launcher`]) and ends (ARCH-019). All the checks above come before that.
+//!
 //! The core already posted the `agent_activity` toast for the call (APP-065), so `lil-mcp`
-//! posts none. The result's structured content is the core's, unchanged.
+//! posts none. The result's JSON is the core's, unchanged.
 
+use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use lil_platform::launch::{LAUNCH_ARG, run_launcher, spawn_orphan};
 use lil_platform::paths::folder_key;
-use lil_platform::process::{ProcessInspector as _, SystemInspector, spawn_no_activate};
+use lil_platform::process::{
+    ProcessInspector as _, SpawnRequest, SystemInspector, spawn_no_activate,
+};
 use lil_protocol::{Outcome, ToolOutput};
 
 use crate::core_link::Linked;
@@ -40,6 +51,9 @@ const LAUNCHING_TOOLS: [&str; 2] = ["open_in", "ui.show"];
 
 /// The flag that shows the app's window without activating it (Appendix G "Apps").
 const NO_ACTIVATE: &str = "--no-activate";
+
+/// How long a start may take: a virus scanner can hold up an app's first start.
+const START_WITHIN: Duration = Duration::from_secs(60);
 
 /// The intents a launch URL is opened with (APP-066).
 const INTENTS: [&str; 3] = ["open", "edit", "use_as_input"];
@@ -149,7 +163,7 @@ fn launch(
     scheme: &str,
 ) -> Result<String, Refusal> {
     let launch = core_dir(pid, trusted).and_then(|dir| checked(&dir, exe, args, scheme))?;
-    match spawn_no_activate(&launch.exe, &launch.args) {
+    match launcher(&launch).and_then(|req| start(&req)) {
         Ok(pid) => {
             tracing::info!(app = %launch.app, pid, "started a suite app without focus for an agent");
             Ok(launch.app)
@@ -162,6 +176,45 @@ fn launch(
             })
         }
     }
+}
+
+/// This program as the launcher that starts `launch` ([`run_as_launcher`]).
+fn launcher(launch: &Launch) -> io::Result<SpawnRequest> {
+    let mut args = vec![
+        OsString::from(LAUNCH_ARG),
+        launch.exe.clone().into_os_string(),
+    ];
+    args.extend(launch.args.iter().map(OsString::from));
+    Ok(SpawnRequest {
+        exe: std::env::current_exe()?,
+        args,
+        extra_env: Vec::new(),
+        remove_env: Vec::new(),
+    })
+}
+
+/// Runs `launcher`; the pid of the app it started.
+fn start(launcher: &SpawnRequest) -> io::Result<u32> {
+    let app = spawn_orphan(launcher, START_WITHIN)?;
+    // An app that hands over to a running one ends with 0. Anything else is a launcher that never
+    // ran, whose own handle this is, or an app that failed at once.
+    match app.exit_code()? {
+        None | Some(0) => Ok(app.pid()),
+        Some(code) => Err(io::Error::other(format!(
+            "it ended at once with exit code {code}"
+        ))),
+    }
+}
+
+/// `lil-mcp --launch <exe> <arguments>`, `args` being what follows `--launch`: starts `exe`
+/// detached and without focus, for the `lil-mcp` that has checked it ([`launch`]).
+pub fn run_as_launcher(mut args: impl Iterator<Item = OsString>) {
+    let Some(exe) = args.next().map(PathBuf::from) else {
+        eprintln!("lil-mcp: {LAUNCH_ARG} needs a program to start");
+        std::process::exit(2);
+    };
+    let args: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+    run_launcher(|| spawn_no_activate(&exe, &args));
 }
 
 /// The `launch_command` of a result with `running: false`.
@@ -333,8 +386,8 @@ mod tests {
         );
     }
 
-    /// Ruling I1: only the registration's own `args`, `--intent <intent>` and one `open/` URL
-    /// of this channel are ever launched; a launch command with anything else starts nothing.
+    /// Only the registration's own `args`, `--intent <intent>` and one `open/` URL of this channel
+    /// are ever launched; a launch command with anything else starts nothing.
     #[test] // spec: ARCH-015, APP-065
     fn a_launch_command_beyond_the_registration_starts_nothing() {
         let env = lil_testkit::TestEnv::new();
@@ -377,6 +430,21 @@ mod tests {
             let args = s(&["--intent", intent, "lil-test-x:open/YQ-_9"]);
             assert!(checked(&dir, &exe, &args, scheme).is_ok(), "{intent}");
         }
+    }
+
+    /// A launcher that never ran, or an app that failed at once, is no start.
+    #[test] // spec: ARCH-015, ARCH-019
+    fn a_start_that_fails_at_once_is_not_called_a_start() {
+        let cmd = |line: &str| SpawnRequest {
+            exe: PathBuf::from(std::env::var_os("ComSpec").expect("%ComSpec% is set")),
+            args: ["/d", "/c", line].map(OsString::from).to_vec(),
+            extra_env: Vec::new(),
+            remove_env: Vec::new(),
+        };
+        let failed = start(&cmd("exit 7")).unwrap_err();
+        assert_eq!(failed.to_string(), "it ended at once with exit code 7");
+        let missing = start(&cmd("echo error 2")).unwrap_err();
+        assert_eq!(missing.raw_os_error(), Some(2));
     }
 
     /// Each refusal of a launch is part of the call's answer: the line the result text gains

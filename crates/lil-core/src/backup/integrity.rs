@@ -1,5 +1,5 @@
 //! The idle-time integrity pass (OPS-109; Appendix L "The integrity pass"): it re-hashes the
-//! files of every sealed version against their manifests and runs `PRAGMA quick_check` on the
+//! files of every sealed version against their manifests and runs `PRAGMA integrity_check` on the
 //! state databases, in small resumable steps, and reports what doesn't match. It reads; it never
 //! changes, moves or repairs anything.
 //!
@@ -16,7 +16,7 @@
 //! file's hash state ([`Partial`]: the SHA-256 state, the offset, and what tells an empty, all-zero
 //! or LFS-pointer file) with the cursor: the next step goes on from that offset when the file is
 //! still the same one (its file id, size and last write), and reads it from the start when it
-//! changed. A database is checked whole by `quick_check`: it waits for a step of its own when it
+//! changed. A database is checked whole by `integrity_check`: it waits for a step of its own when it
 //! doesn't fit what is left of one. Its reads run on a blocking thread, through the core's
 //! [`Probe`], and a database is checked through a read-only connection of its own, so no call
 //! ever waits for a step. `stop` is asked before each file and each block of [`BLOCK`] bytes, and
@@ -26,17 +26,26 @@
 //! **What a check finds** ([`Kind`]): a sealed file that isn't there is `missing`; one whose
 //! SHA-256 (an LFS pointer's `oid`) isn't its manifest's is `damaged` when it is empty or all
 //! zeros (the part of CORE-034's mark the file itself tells) and `changed` otherwise; a database
-//! whose `quick_check` fails, or that can't be read as a database, is `database`. A file that is
+//! whose `integrity_check` fails, or that can't be read as a database, is `database`. A file that is
 //! online-only in a synced folder (a cloud placeholder, [`FileIdentity::is_cloud_placeholder`])
 //! is never opened, so never downloaded: it is counted as skipped, and its finding, if it has
 //! one, stays; an online-only manifest is counted apart (`skipped_manifests`), and its files'
 //! findings stay. A file, manifest or database that can't be read now (locked, denied, not
-//! parsed) is no finding either way: a finding it has stays.
+//! parsed) is no finding either way: a finding it has stays. A file is `missing` only while its
+//! manifest is still there: when the drive or the asset's folder went away after the manifest was
+//! read, neither is found, and the file counts as one that can't be read now.
+//!
+//! **A second look.** A manifest that can't be read can be one that is just being replaced, so its
+//! files aren't left for the next cycle: once the cycle has checked everything else, it goes through
+//! such manifests once more ([`Again`]), without waiting for any. One that still can't be read is
+//! left, so the cycle always ends.
 //!
 //! **Findings** are raised once: a later cycle that finds one again keeps it as it is (its
 //! `found_at` too), a check that finds the file or database matching again drops it, and a
 //! cycle's end drops the ones it didn't find again (their version is gone). [`Pass::step`]
-//! returns the new ones, for the caller's one `integrity_mismatch` event each.
+//! returns the new ones, for the caller's one `integrity_mismatch` event each; and every
+//! mismatch it saw, known or new ([`Mismatch`]), and whether its cycle ended with no finding left
+//! (`clean`), for Diagnostics, which hears of what is still wrong in every cycle.
 //!
 //! **When steps run** is the caller's: [`Activity`] tells how long the core has been idle for
 //! the pass (no job, backup or counted call), and whether a call has started since a step began.
@@ -44,7 +53,7 @@
 //! No path is ever in a log line here: paths go only into the findings, which the tools give to
 //! `ui:*` and `cli` callers alone (Appendix L "Paths").
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -53,6 +62,7 @@ use std::time::Duration;
 
 use lil_platform::Clock;
 use lil_platform::fs::{FileIdentity, Probe};
+use lil_schema::hex;
 use rusqlite::{OptionalExtension as _, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -207,7 +217,7 @@ pub struct Status {
 pub struct DatabaseCheck {
     /// `suite state` or `workspace state`.
     pub role: String,
-    /// When its `quick_check` last ran to its end, RFC 3339 in UTC; `null` before the first.
+    /// When its `integrity_check` last ran to its end, RFC 3339 in UTC; `null` before the first.
     pub last_checked: Option<String>,
     /// It hasn't been checked whole for more than [`Timing::db_overdue`] (since the pass first
     /// knew it, when it never was).
@@ -299,6 +309,16 @@ pub enum Start {
     Begin,
 }
 
+/// A sealed file or a database that a step saw not matching its record, known before or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mismatch {
+    pub kind: Kind,
+    /// The sealed version's ref, `None` for a database.
+    pub r#ref: Option<String>,
+    /// Its finding's path.
+    pub path: String,
+}
+
 /// What one step did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
@@ -309,6 +329,10 @@ pub struct Report {
     pub checked_bytes: u64,
     /// The new findings, for one event each.
     pub found: Vec<Kind>,
+    /// Every mismatch it saw, the known ones too.
+    pub mismatched: Vec<Mismatch>,
+    /// The cycle ended in this step and left the scope no finding, a kept one included.
+    pub clean: bool,
     /// The online-only files it skipped.
     pub skipped: u64,
     /// The online-only manifests it skipped.
@@ -404,6 +428,18 @@ struct Look {
     seen: Seen,
 }
 
+/// The manifests a cycle couldn't read and looks at once more at its end (module docs). Kept in
+/// memory only: after a restart of the core they wait for the next cycle.
+#[derive(Debug, Clone, Default)]
+struct Again {
+    /// The cycle they are of ([`Cycle::cycle`]).
+    cycle: i64,
+    /// In path order.
+    manifests: Vec<String>,
+    /// Everything else is checked: the cursor is among these now.
+    begun: bool,
+}
+
 /// What a step's walk did, for its one transaction.
 #[derive(Debug, Default)]
 struct Walked {
@@ -413,6 +449,7 @@ struct Walked {
     cursor: Option<(String, String)>,
     /// The file the step stopped in partway, if it did.
     partial: Option<Partial>,
+    again: Again,
     databases_done: u32,
     /// The files whose check ended.
     files: u64,
@@ -434,6 +471,8 @@ pub struct Pass {
     probe: Arc<dyn Probe>,
     fp: Arc<FailPoints>,
     clock: Arc<dyn Clock>,
+    /// By scope.
+    again: Arc<Mutex<HashMap<String, Again>>>,
 }
 
 impl std::fmt::Debug for Pass {
@@ -458,6 +497,7 @@ impl Pass {
             probe,
             fp,
             clock,
+            again: Arc::default(),
         }
     }
 
@@ -588,32 +628,56 @@ impl Pass {
                 ..Report::default()
             });
         }
-        let walked = {
+        let again = {
+            let kept = self.again.lock().unwrap_or_else(PoisonError::into_inner);
+            let kept = kept.get(&target.scope).filter(|a| a.cycle == cycle.cycle);
+            kept.cloned().unwrap_or(Again {
+                cycle: cycle.cycle,
+                ..Again::default()
+            })
+        };
+        let mut walked = {
             let (target, from) = (target.clone(), cycle.clone());
             let (probe, fp) = (self.probe.clone(), self.fp.clone());
             tokio::task::spawn_blocking(move || {
-                walk(&target, &from, partial, timing, &*probe, &fp, &*stop)
+                walk(&target, &from, partial, again, timing, &*probe, &fp, &*stop)
             })
             .await
             .map_err(|e| StateError::Io(format!("an integrity step's thread failed: {e}")))?
         };
         let now = self.now_secs();
         let scope = target.scope.clone();
+        let mismatched = walked.looks.iter().filter_map(|look| match look.seen {
+            Seen::Mismatch(kind) => Some(Mismatch {
+                kind,
+                r#ref: look.r#ref.clone(),
+                path: look.path.clone(),
+            }),
+            Seen::Matches | Seen::Kept => None,
+        });
         let report = Report {
             idle: false,
             checked_files: walked.files,
             checked_bytes: walked.bytes,
             found: Vec::new(),
+            mismatched: mismatched.collect(),
+            clean: false,
             skipped: walked.skipped,
             skipped_manifests: walked.skipped_manifests,
             cycle_done: walked.done,
             stopped: walked.stopped,
         };
         let databases: Vec<String> = target.databases.iter().map(|d| d.path.clone()).collect();
-        let found = self
+        let again = std::mem::take(&mut walked.again);
+        let (found, clean) = self
             .db
             .call(move |conn| save(conn, &scope, &cycle, &walked, &databases, now))
             .await?;
+        // Only now, as the cursor: a step that couldn't be saved is done again.
+        self.again
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(target.scope.clone(), again);
         tracing::debug!(
             files = report.checked_files,
             bytes = report.checked_bytes,
@@ -628,7 +692,11 @@ impl Pass {
             // A test learns here that a cycle's end was saved.
             let _ = self.fp.hit("integrity.cycle_done");
         }
-        Ok(Report { found, ..report })
+        Ok(Report {
+            found,
+            clean,
+            ..report
+        })
     }
 
     /// `integrity.status`'s answer for `scope` (its cycle) and the findings of `scopes`, read
@@ -810,7 +878,8 @@ fn read_partial(conn: &rusqlite::Connection, scope: &str) -> Result<Option<Parti
 
 /// Saves what a step of `scope` walked, in one transaction: each path's finding made, kept or
 /// dropped, the file read partway, the cycle's cursor and counts, and at the cycle's end the
-/// findings it didn't find again dropped. Returns the new findings' kinds.
+/// findings it didn't find again dropped. Returns the new findings' kinds, and whether the cycle
+/// ended and left the scope no finding.
 fn save(
     conn: &mut rusqlite::Connection,
     scope: &str,
@@ -818,7 +887,7 @@ fn save(
     walked: &Walked,
     databases: &[String],
     now: i64,
-) -> Result<Vec<Kind>, StateError> {
+) -> Result<(Vec<Kind>, bool), StateError> {
     let tx = conn.transaction().map_err(|e| sql(&e))?;
     let mut found = Vec::new();
     // The paths that have a finding: only those are dropped or kept.
@@ -972,6 +1041,14 @@ fn save(
         .map_err(|e| sql(&e))?;
     }
     let done = walked.done;
+    let clean = done
+        && !tx
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM integrity_findings WHERE scope = ?1)",
+                params![scope],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|e| sql(&e))?;
     tx.execute(
         "INSERT INTO integrity_cycles (scope, cycle, running, cursor_manifest, cursor_file,
                  databases_done, skipped, last_skipped, percent, last_full_utc,
@@ -1002,16 +1079,21 @@ fn save(
     )
     .map_err(|e| sql(&e))?;
     tx.commit().map_err(|e| sql(&e))?;
-    Ok(found)
+    Ok((found, clean))
 }
 
 /// The step's reads (module docs), on a blocking thread: from `from`'s cursor (and the file
 /// `partial` stopped in) until the step's bytes or files run out, the cycle's files and databases
-/// are all checked, or `stop` says so.
+/// and then the manifests of `again` are all checked, or `stop` says so.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the target, where to go on from and the step's limits"
+)]
 fn walk(
     target: &Target,
     from: &Cycle,
     partial: Option<Partial>,
+    again: Again,
     timing: Timing,
     probe: &dyn Probe,
     fp: &FailPoints,
@@ -1021,7 +1103,9 @@ fn walk(
     let mut w = Walked {
         cursor: from.cursor.clone(),
         partial,
+        again,
         databases_done: from.databases_done,
+        percent: from.percent,
         ..Walked::default()
     };
     let mut manifests: Vec<String> = target
@@ -1037,100 +1121,21 @@ fn walk(
             .checked_div(units)
             .map_or(0, |p| u8::try_from(p).unwrap_or(100))
     };
-    if let Some(files) = &target.files
-        && from.databases_done == 0
-    {
-        for (i, manifest) in manifests.iter().enumerate() {
-            let after = match &w.cursor {
-                // A manifest whose files weren't listed (online-only, or unreadable) is done.
-                Some((m, f)) if m == manifest && f.is_empty() => continue,
-                Some((m, f)) if m == manifest => Some(f.clone()),
-                Some((m, _)) if m > manifest => continue,
-                _ => None,
-            };
-            w.percent = share(i);
-            if w.visited >= timing.step_files || w.bytes >= budget {
-                return w;
-            }
-            if stop() {
-                w.stopped = true;
-                return w;
-            }
-            let Some(folder) = asset_folder(manifest) else {
-                continue;
-            };
-            let hashes = match sealed_files(probe, &files.root, manifest) {
-                Listed::Files(hashes) => hashes,
-                Listed::Online => {
-                    w.visited += 1;
-                    w.skipped_manifests += 1;
-                    w.kept_under.push(folder.to_string());
-                    w.cursor = Some((manifest.clone(), String::new()));
-                    continue;
-                }
-                Listed::Unread => {
-                    w.visited += 1;
-                    w.kept_under.push(folder.to_string());
-                    w.cursor = Some((manifest.clone(), String::new()));
-                    continue;
-                }
-            };
-            for (inner, want) in hashes {
-                if after.as_ref().is_some_and(|a| inner <= *a) {
-                    continue;
-                }
-                let path = joined(folder, &inner);
-                let Ok(rel) = relative(&path) else {
-                    continue;
-                };
-                if w.visited >= timing.step_files || w.bytes >= budget {
-                    return w;
-                }
-                if stop() {
-                    w.stopped = true;
-                    return w;
-                }
-                // The file a step stopped in is the first after the cursor; any other drops it.
-                let resume = w.partial.take().filter(|p| p.path == path);
-                let abs = files.root.join(rel);
-                let limit = budget - w.bytes;
-                w.visited += 1;
-                let seen = match check_file(probe, &abs, &path, &want, resume, limit, fp, stop) {
-                    Checked::Paused {
-                        partial,
-                        bytes,
-                        stopped,
-                    } => {
-                        w.bytes += bytes;
-                        w.partial = partial.map(|p| *p);
-                        w.stopped = stopped;
-                        return w;
-                    }
-                    Checked::Unread => Seen::Kept,
-                    Checked::Skipped => {
-                        w.skipped += 1;
-                        Seen::Kept
-                    }
-                    Checked::Missing => {
-                        w.files += 1;
-                        Seen::Mismatch(Kind::Missing)
-                    }
-                    Checked::Read { bytes, seen } => {
-                        w.files += 1;
-                        w.bytes += bytes;
-                        seen
-                    }
-                };
-                w.looks.push(Look {
-                    r#ref: sealed_ref(&files.workspace_id, manifest, &inner),
-                    path,
-                    seen,
-                });
-                w.cursor = Some((manifest.clone(), inner));
-            }
+    let limits = Limits {
+        timing,
+        probe,
+        fp,
+        stop,
+    };
+    if !w.again.begun {
+        if let Some(files) = &target.files
+            && from.databases_done == 0
+            && !walk_files(&mut w, files, &manifests, &share, &limits)
+        {
+            return w;
         }
+        w.partial = None;
     }
-    w.partial = None;
     let files_units = manifests.len();
     while (w.databases_done as usize) < target.databases.len() {
         let db = &target.databases[w.databases_done as usize];
@@ -1144,7 +1149,7 @@ fn walk(
             w.stopped = true;
             return w;
         }
-        let seen = match quick_check(&db.file, fp, stop) {
+        let seen = match check_database(&db.file, fp, stop) {
             DbCheck::Stopped { .. } => {
                 w.stopped = true;
                 return w;
@@ -1161,9 +1166,147 @@ fn walk(
         w.bytes += size;
         w.databases_done += 1;
     }
+    if let Some(files) = &target.files
+        && !w.again.manifests.is_empty()
+    {
+        if !w.again.begun {
+            w.again.begun = true;
+            w.cursor = None;
+        }
+        let again = w.again.manifests.clone();
+        if !walk_files(&mut w, files, &again, &share, &limits) {
+            return w;
+        }
+    }
     w.done = true;
     w.percent = 100;
     w
+}
+
+/// What a step reads through, and what ends it.
+struct Limits<'a> {
+    timing: Timing,
+    probe: &'a dyn Probe,
+    fp: &'a FailPoints,
+    stop: &'a (dyn Fn() -> bool + Send + Sync),
+}
+
+/// Checks the sealed files of `manifests` (in path order) from `w`'s cursor on. Whether it got
+/// through them all: else the step ends here.
+fn walk_files(
+    w: &mut Walked,
+    files: &Files,
+    manifests: &[String],
+    share: &dyn Fn(usize) -> u8,
+    limits: &Limits<'_>,
+) -> bool {
+    let budget = limits.timing.step_bytes.max(1);
+    for (i, manifest) in manifests.iter().enumerate() {
+        let after = match &w.cursor {
+            // A manifest whose files weren't listed (online-only, or unreadable) is done.
+            Some((m, f)) if m == manifest && f.is_empty() => continue,
+            Some((m, f)) if m == manifest => Some(f.clone()),
+            Some((m, _)) if m > manifest => continue,
+            _ => None,
+        };
+        if !w.again.begun {
+            w.percent = share(i);
+        }
+        if w.visited >= limits.timing.step_files || w.bytes >= budget {
+            return false;
+        }
+        if (limits.stop)() {
+            w.stopped = true;
+            return false;
+        }
+        let Some(folder) = asset_folder(manifest) else {
+            continue;
+        };
+        let hashes = match sealed_files(limits.probe, &files.root, manifest) {
+            Listed::Files(hashes) => hashes,
+            Listed::Online => {
+                w.visited += 1;
+                w.skipped_manifests += 1;
+                w.kept_under.push(folder.to_string());
+                w.cursor = Some((manifest.clone(), String::new()));
+                continue;
+            }
+            Listed::Unread => {
+                if !w.again.begun {
+                    w.again.manifests.push(manifest.clone());
+                }
+                w.visited += 1;
+                w.kept_under.push(folder.to_string());
+                w.cursor = Some((manifest.clone(), String::new()));
+                continue;
+            }
+        };
+        for (inner, want) in hashes {
+            if after.as_ref().is_some_and(|a| inner <= *a) {
+                continue;
+            }
+            let path = joined(folder, &inner);
+            let Ok(rel) = relative(&path) else {
+                continue;
+            };
+            if w.visited >= limits.timing.step_files || w.bytes >= budget {
+                return false;
+            }
+            if (limits.stop)() {
+                w.stopped = true;
+                return false;
+            }
+            // The file a step stopped in is the first after the cursor; any other drops it.
+            let resume = w.partial.take().filter(|p| p.path == path);
+            let abs = files.root.join(rel);
+            let limit = budget - w.bytes;
+            w.visited += 1;
+            let seen = match check_file(
+                limits.probe,
+                &abs,
+                &path,
+                &want,
+                resume,
+                limit,
+                limits.fp,
+                limits.stop,
+            ) {
+                Checked::Paused {
+                    partial,
+                    bytes,
+                    stopped,
+                } => {
+                    w.bytes += bytes;
+                    w.partial = partial.map(|p| *p);
+                    w.stopped = stopped;
+                    return false;
+                }
+                Checked::Unread => Seen::Kept,
+                // The drive or the asset's folder went away: nothing says the file is gone.
+                Checked::Missing if !is_there(limits.probe, &files.root, manifest) => Seen::Kept,
+                Checked::Skipped => {
+                    w.skipped += 1;
+                    Seen::Kept
+                }
+                Checked::Missing => {
+                    w.files += 1;
+                    Seen::Mismatch(Kind::Missing)
+                }
+                Checked::Read { bytes, seen } => {
+                    w.files += 1;
+                    w.bytes += bytes;
+                    seen
+                }
+            };
+            w.looks.push(Look {
+                r#ref: sealed_ref(&files.workspace_id, manifest, &inner),
+                path,
+                seen,
+            });
+            w.cursor = Some((manifest.clone(), inner));
+        }
+    }
+    true
 }
 
 /// What a manifest lists.
@@ -1199,6 +1342,11 @@ fn sealed_files(probe: &dyn Probe, root: &Path, manifest: &str) -> Listed {
         Ok((parsed, _)) => Listed::Files(parsed.view().hashes.into_iter().collect()),
         Err(_) => Listed::Unread,
     }
+}
+
+/// Whether the manifest at `manifest` (workspace-relative) can still be found.
+fn is_there(probe: &dyn Probe, root: &Path, manifest: &str) -> bool {
+    relative(manifest).is_ok_and(|rel| probe.identity(&root.join(rel)).is_ok())
 }
 
 /// The ref of the sealed version `inner` (a path in the asset folder) is in: its version folder
@@ -1363,11 +1511,7 @@ fn hold(fp: &FailPoints, name: &str) {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// What `PRAGMA quick_check` found.
+/// What [`check_database`] found.
 #[derive(Debug, PartialEq, Eq)]
 enum DbCheck {
     Ok,
@@ -1382,11 +1526,16 @@ enum DbCheck {
     },
 }
 
-/// `PRAGMA quick_check` on `file` through a read-only connection of its own, interrupted once
-/// `stop` says so. The watcher starts before the query, and once `stop` is true it interrupts
+/// SQLite's full check, `PRAGMA integrity_check`, on `file` through a read-only connection of its
+/// own, interrupted once `stop` says so. Unlike `quick_check`, it compares each index with its
+/// table. The watcher starts before the query, and once `stop` is true it interrupts
 /// again every millisecond until the query ends: SQLite forgets an interrupt that comes before
 /// a statement starts.
-fn quick_check(file: &Path, fp: &FailPoints, stop: &(dyn Fn() -> bool + Send + Sync)) -> DbCheck {
+fn check_database(
+    file: &Path,
+    fp: &FailPoints,
+    stop: &(dyn Fn() -> bool + Send + Sync),
+) -> DbCheck {
     use rusqlite::OpenFlags;
     if !file.is_file() {
         return DbCheck::Unread;
@@ -1424,7 +1573,7 @@ fn quick_check(file: &Path, fp: &FailPoints, stop: &(dyn Fn() -> bool + Send + S
             }
         });
         watching.wait();
-        let result = conn.prepare("PRAGMA quick_check").and_then(|mut stmt| {
+        let result = conn.prepare("PRAGMA integrity_check").and_then(|mut stmt| {
             stmt.query_map([], |r| r.get::<_, String>(0))
                 .and_then(|rows| rows.collect::<rusqlite::Result<Vec<String>>>())
         });
@@ -1524,6 +1673,8 @@ impl Activity {
 
     /// How long nothing has held the pass off; `None` while something does now (a call in
     /// flight, a job, a backup), which also starts the idle time again for the counted ones.
+    /// [`crate::lifecycle::Lifecycle::quiet_for`] is another measure: it needs a connected app,
+    /// and every call starts it again.
     pub fn idle_for(&self) -> Option<Duration> {
         if self.counted_in_flight.load(Ordering::SeqCst) > 0 || self.busy() {
             self.touch();
@@ -1539,24 +1690,40 @@ impl Activity {
 
 #[cfg(test)]
 mod tests {
+    mod second_look;
+
     use std::sync::atomic::AtomicBool;
 
     use lil_platform::fs::{FileIdentity, SystemProbe, VolumeInfo};
+    use lil_testkit::damaged_index::{db_check, leave_a_job_out_of_its_index};
     use serde_json::json;
 
     use super::*;
 
     /// A probe that says the files named are online-only and panics when one is opened, and
-    /// fails to open those `unreadable` names.
+    /// fails to open those `unreadable` names. The folder `goes_away` can't be reached any more
+    /// once a file in it was `opened`.
     #[derive(Debug, Default)]
     struct Cloud {
         placeholders: Vec<PathBuf>,
         unreadable: Mutex<Vec<PathBuf>>,
         opened: Mutex<Vec<PathBuf>>,
+        goes_away: Mutex<Option<PathBuf>>,
     }
 
     impl Probe for Cloud {
         fn identity(&self, path: &Path) -> io::Result<FileIdentity> {
+            if let Some(folder) = &*self.goes_away.lock().unwrap()
+                && path.starts_with(folder)
+                && self
+                    .opened
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.starts_with(folder))
+            {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
             let mut id = SystemProbe.identity(path)?;
             if self.placeholders.iter().any(|p| p == path) {
                 id.attributes |= lil_platform::fs::PLACEHOLDER_ATTRIBUTES;
@@ -1730,6 +1897,35 @@ mod tests {
         assert!(!matches!(ok, Ok(ref s) if s == "ok"), "{ok:?}");
     }
 
+    /// An index that misses a row is damage only SQLite's full check sees: `quick_check` says
+    /// `ok`, and the pass finds the database all the same.
+    #[tokio::test] // spec: OPS-109
+    async fn a_database_whose_index_misses_a_row_is_found() {
+        let fx = fx();
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let fatal: crate::state::OnFatal = Arc::new(|_: &str| {});
+        drop(StateDb::open(&db, crate::state::StateScope::Workspace, fatal).unwrap());
+        leave_a_job_out_of_its_index(&db);
+        assert_eq!(db_check(&db, "quick_check"), "ok");
+        assert_eq!(
+            db_check(&db, "integrity_check"),
+            "row 1 missing from index jobs_idem"
+        );
+        let t = Target {
+            scope: "0123456789abcdef".into(),
+            files: None,
+            databases: vec![Database {
+                path: WORKSPACE_DB_PATH.into(),
+                file: db,
+            }],
+        };
+        let pass = fx.pass(Arc::new(SystemProbe));
+        let report = run_cycle(&pass, &t, Start::Begin).await;
+        assert_eq!(report.found, [Kind::Database], "{report:?}");
+        fx.states.close();
+    }
+
     async fn run_cycle(pass: &Pass, target: &Target, start: Start) -> Report {
         let mut total = Report::default();
         let mut start = start;
@@ -1741,6 +1937,8 @@ mod tests {
             start = Start::Continue;
             total.checked_files += r.checked_files;
             total.found.extend(r.found);
+            total.mismatched.extend(r.mismatched);
+            total.clean = r.clean;
             total.skipped += r.skipped;
             total.skipped_manifests += r.skipped_manifests;
             if r.cycle_done || r.idle {
@@ -2195,6 +2393,64 @@ mod tests {
         fx.states.close();
     }
 
+    /// The files of an asset whose folder goes away after its manifest was read aren't missing:
+    /// none is found, a finding one has stays as it is, so the cycle isn't clean, and the cycle
+    /// goes on with the next asset and ends, however the steps fall. (A file gone beside its
+    /// manifest is `missing`: [`each_mismatch_is_found_once_and_nothing_is_repaired`].)
+    #[tokio::test] // spec: OPS-109
+    async fn a_folder_that_goes_away_during_a_check_has_no_missing_files() {
+        let fx = fx();
+        let ws = workspace(&[
+            ("a", "v1.0.0/x.png", b"before"),
+            ("a", "v1.0.0/y.png", b"fine"),
+            ("b", "v1.0.0/z.png", b"fine too"),
+        ]);
+        let folder = ws.root.join("projects").join("p").join("assets").join("a");
+        let changed = folder.join("v1.0.0").join("x.png");
+        put(&changed, b"after");
+        let t = target(&ws, Vec::new());
+        let probe = Arc::new(Cloud::default());
+        let pass = fx.pass(probe.clone());
+        assert_eq!(
+            run_cycle(&pass, &t, Start::Begin).await.found,
+            [Kind::Changed]
+        );
+        *probe.goes_away.lock().unwrap() = Some(folder);
+        for step_files in [Timing::default().step_files, 1] {
+            probe.opened.lock().unwrap().clear();
+            let timing = Timing {
+                step_files,
+                ..Timing::default()
+            };
+            let (mut start, mut checked, mut steps) = (Start::Begin, 0, 0);
+            let last = loop {
+                let r = pass.step(&t, start, timing, never()).await.unwrap();
+                start = Start::Continue;
+                checked += r.checked_files;
+                steps += 1;
+                assert!(r.found.is_empty() && r.mismatched.is_empty(), "{r:?}");
+                assert!(steps < 10, "the cycle doesn't end: {r:?}");
+                if r.cycle_done {
+                    break r;
+                }
+            };
+            assert!(!last.clean, "x.png's finding stays: {last:?}");
+            assert_eq!(checked, 1, "only the other asset's file was checked");
+            let status = pass
+                .status(&t.scope, std::slice::from_ref(&t.scope), true, DB_OVERDUE)
+                .await
+                .unwrap();
+            let kinds: Vec<Kind> = status.findings.iter().map(|f| f.kind).collect();
+            assert_eq!(kinds, [Kind::Changed]);
+        }
+        *probe.goes_away.lock().unwrap() = None;
+        put(&changed, b"before");
+        let r = run_cycle(&pass, &t, Start::Begin).await;
+        assert!(r.clean, "{r:?}");
+        assert_eq!(r.checked_files, 3, "{r:?}");
+        fx.states.close();
+    }
+
     /// An online-only manifest is counted once in its cycle, however the steps fall around it,
     /// and counts toward a step's files.
     #[tokio::test] // spec: OPS-109
@@ -2402,10 +2658,10 @@ mod tests {
         fx.states.close();
     }
 
-    /// A `stop` that is true while `quick_check` runs interrupts it: the query ends with
+    /// A `stop` that is true while a database is checked interrupts it: the query ends with
     /// SQLite's interrupted result, not by finishing, and the check says it was stopped.
     #[test] // spec: OPS-109
-    fn a_stop_during_quick_check_interrupts_it() {
+    fn a_stop_during_a_database_check_interrupts_it() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("small.db");
         rusqlite::Connection::open(&file)
@@ -2418,9 +2674,9 @@ mod tests {
             )
             .unwrap();
         let fp = FailPoints::none();
-        assert_eq!(quick_check(&file, &fp, &|| false), DbCheck::Ok);
+        assert_eq!(check_database(&file, &fp, &|| false), DbCheck::Ok);
         assert_eq!(
-            quick_check(&file, &fp, &|| true),
+            check_database(&file, &fp, &|| true),
             DbCheck::Stopped { interrupted: true }
         );
     }

@@ -9,7 +9,7 @@ target_link_libraries(lil-image PRIVATE
     lil-ui-kitplugin
     lil-qt-shim-qmlplugin
     lil_qt_qml)
-# No QML debugging in shipped builds (Checkpoint A I-3); main.cpp fails to build if it is on.
+# No QML debugging in shipped builds; main.cpp fails to build if it is on.
 set_target_properties(lil-image PROPERTIES QT_ENABLE_QML_DEBUG OFF)
 
 # apps\image.toml beside the core (the core reads <its folder>\apps\*.toml).

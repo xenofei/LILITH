@@ -64,9 +64,9 @@ fn one_file_a_day_and_14_kept() {
     assert_eq!(text, "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n");
 }
 
-/// Checkpoint A store M2: with the clock behind 14 newer dated files (a CMOS reset, a clock
-/// that ran ahead set right), the pruning never removes the day's own file: its lines stay on
-/// disk, and the oldest of the newer files goes instead.
+/// With the clock behind 14 newer dated files (a CMOS reset, a clock that ran ahead set right),
+/// the pruning never removes the day's own file: its lines stay on disk, and the oldest of the
+/// newer files goes instead.
 #[test] // spec: ARCH-117
 fn the_days_own_file_survives_a_clock_behind_newer_files() {
     let dir = tempfile::tempdir().unwrap();

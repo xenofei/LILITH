@@ -35,6 +35,8 @@ pub const NAMES: &[&str] = &[
     "jobs.after_withdraw",
     // Plan 4b (Task 21c).
     "workspace.after_create",
+    // Plan RF: in `workspace.set_default`, before it waits for another switch to end.
+    "workspace.before_switch",
     // Plan 4b, Task 11: after `asset.trash` moved the asset folder, before the index hears.
     "store.after_asset_trash",
     // Plan 6c: in the dispatcher, before a tool's `finished` hook, and at the line cap (an
@@ -96,7 +98,7 @@ pub const NAMES: &[&str] = &[
     "restore.before_fill_rename",
     // Plan 6c: in an integrity step, after a file's first block is read (it waits while it errs).
     "integrity.mid_hash",
-    // Plan 6c: in an integrity step, as a database's `quick_check` starts (it waits while it errs).
+    // Plan 6c: in an integrity step, as a database's check starts (it waits while it errs).
     "integrity.mid_check",
     // Plan 6c: an idle look that found nothing holding the pass off; a cycle's end saved.
     "integrity.idle_look",
@@ -173,7 +175,7 @@ mod tests {
             "store.between_renames=abort,watch.start=unsupported,store.write_temp=disk_full"
         );
         // Every name and action of the closed lists is accepted.
-        assert_eq!((NAMES.len(), ACTIONS.len()), (73, 5));
+        assert_eq!((NAMES.len(), ACTIONS.len()), (74, 5));
         for name in NAMES {
             for action in ACTIONS {
                 assert_eq!(spec(&[(name, action)]), format!("{name}={action}"));

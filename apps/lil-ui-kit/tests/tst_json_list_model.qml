@@ -1,8 +1,7 @@
 // JsonListModel (APP-025): pages a list tool through cursor / next_cursor, upserts a row by its
 // id from the topic's events (a nested row of the event kind it accepts, or the event's data
 // itself), reloads on a snapshot or resync_required, holding the topic's events until the reload
-// is in and applying them through the rows' updated guard, and asks a failed page again (review
-// C-1, I-1).
+// is in and applying them through the rows' updated guard, and asks a failed page again.
 import QtQuick
 import QtQml.Models
 import QtTest
@@ -248,8 +247,8 @@ TestCase {
         reloadsOn("resync_required")
     }
 
-    // Review N-1: past 1,024 events during a load, they are dropped, the page asked for and the
-    // backoff go on as they are, and the model loads once more when the page lands.
+    // Past 1,024 events during a load, they are dropped, the page asked for and the backoff go on
+    // as they are, and the model loads once more when the page lands.
     function test_an_overflow_during_a_load_keeps_the_page_and_the_backoff() {
         const core = createTemporaryObject(fakeComponent, tc)
         const model = createTemporaryObject(jobsComponent, tc, {core: core})
@@ -287,8 +286,7 @@ TestCase {
         compare(core.cancelled.length, 0)
     }
 
-    // Review C-1: a failed page is asked again, after 1 s, then longer; a page that comes in
-    // clears the error.
+    // A failed page is asked again, after 1 s, then longer; a page that comes in clears the error.
     function test_a_failed_page_is_asked_again() {
         const core = createTemporaryObject(fakeComponent, tc)
         const model = createTemporaryObject(jobsComponent, tc, {core: core})
@@ -324,8 +322,8 @@ TestCase {
         verify(!model.error)
     }
 
-    // Review C-1: a model whose page failed while the session was away loads once the
-    // connection is ready, at once; once loaded, `ready` reloads nothing.
+    // A model whose page failed while the session was away loads once the connection is ready, at
+    // once; once loaded, `ready` reloads nothing.
     function test_a_model_that_failed_while_away_loads_once_ready() {
         const core = createTemporaryObject(fakeComponent, tc, {connection: "reconnecting"})
         const model = createTemporaryObject(jobsComponent, tc, {core: core})
@@ -345,9 +343,9 @@ TestCase {
         compare(core.calls.length, 2, "a loaded model doesn't reload on ready (ARCH-100)")
     }
 
-    // Review C-1, M-3: bound to the Core singleton itself (no session in the test runner, so
-    // every call fails core.unreachable), the model reports its error and keeps asking. This
-    // also runs the link's QString path and Core's typed signals.
+    // Bound to the Core singleton itself (no session in the test runner, so every call fails
+    // core.unreachable), the model reports its error and keeps asking. This also runs the link's
+    // QString path and Core's typed signals.
     function test_a_model_on_core_itself_reports_its_error_and_retries() {
         const model = createTemporaryObject(jobsComponent, tc, {core: Core})
         const errors = spy(model, "errorChanged")

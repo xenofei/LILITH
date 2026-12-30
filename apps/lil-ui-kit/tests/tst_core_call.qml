@@ -158,9 +158,9 @@ TestCase {
         verify(!core.cancel("rq_unknown"), "an unknown id is false")
     }
 
-    // Review I-2, with the ruling on APP-029: no handler runs after the owner is destroyed. A
-    // plain call is cancelled; one waiting on its confirmation is detached: the user's approval
-    // still resends it once, with its retry token, and its result reaches no callback.
+    // With the ruling on APP-029: no handler runs after the owner is destroyed. A plain call is
+    // cancelled; one waiting on its confirmation is detached: the user's approval still resends it
+    // once, with its retry token, and its result reaches no callback.
     function test_a_destroyed_owner_drops_its_calls() {
         const core = fake()
         const owner = ownerComponent.createObject(tc)
@@ -213,7 +213,7 @@ TestCase {
             return false
         }
         verify(refused(undefined), "a call without an owner is refused")
-        // Re-review R-M3: an owner that isn't a QML object can't hold its watch.
+        // An owner that isn't a QML object can't hold its watch.
         verify(refused({}), "a plain JS object is no owner")
         compare(core.calls.length, 0, "and nothing was sent")
         let threw = false
@@ -225,7 +225,7 @@ TestCase {
         verify(threw && core.subscribed.length === 0, "nor a subscription's owner")
     }
 
-    // Re-review R-M3: a call whose core object went first ends quietly.
+    // A call whose core object went first ends quietly.
     function test_a_call_outlives_its_core_quietly() {
         const core = fakeComponent.createObject(tc)
         const owner = ownerComponent.createObject(tc)
@@ -244,8 +244,8 @@ TestCase {
         wait(0)
     }
 
-    // Re-review R-M2: a subscription belongs to its owner. Two panels follow one topic; the one
-    // destroyed releases only its own subscription, and an ended one never ends another's.
+    // A subscription belongs to its owner. Two panels follow one topic; the one destroyed releases
+    // only its own subscription, and an ended one never ends another's.
     function test_subscriptions_end_with_their_owner() {
         const core = fake()
         const a = ownerComponent.createObject(tc)
@@ -278,7 +278,7 @@ TestCase {
         compare(core.subscriberCount("jobs"), 0, "b's destruction doesn't unsubscribe twice")
     }
 
-    // Review M-1: an app call's pending confirmation ends it (Core never retries it).
+    // An app call's pending confirmation ends it (Core never retries it).
     function test_an_app_call_ends_at_its_pending_confirmation() {
         const core = fake()
         const got = recorder()
@@ -331,8 +331,8 @@ TestCase {
         compare(failedSpy.signalArguments[0][0], bad)
         compare(JSON.parse(failedSpy.signalArguments[0][1]).code, "params.invalid")
 
-        // endSession, by the name main.cpp invokes it through the meta-object (DG-07): the session
-        // ends, and a later call fails core.unreachable. Last, as nothing after it has a session.
+        // endSession, by the name main.cpp invokes it through the meta-object: the session ends,
+        // and a later call fails core.unreachable. Last, as nothing after it has a session.
         compare(typeof Core.endSession, "function")
         Core.endSession()
         failedSpy.clear()

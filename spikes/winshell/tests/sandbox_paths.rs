@@ -56,7 +56,7 @@ fn task0_repo_env_and_deploy_dir_find_the_deploy_and_the_app_exe() {
     assert_eq!(v["qt_exe"], "app_shell_spike.exe");
 
     // Pasted as -Task0Repo "C:\x\" from Windows PowerShell 5.1 or cmd, the value arrives with a
-    // trailing backslash and a literal quote (review M12).
+    // trailing backslash and a literal quote.
     let pasted = format!("{r}\\\"");
     let v = preflight(&["-Task0Repo", &pasted], None);
     assert_eq!(v["deploy"]["exists"], true, "{v}");

@@ -378,7 +378,7 @@ impl Manifest {
     }
 
     /// Appends `value` to the list `list_key`. A missing key gets a one-item list at the end, a
-    /// `null` value becomes a one-item list in place (ruling Q5). Any other value is
+    /// `null` value becomes a one-item list in place. Any other value is
     /// [`EditError::NotAList`], and nothing changes.
     pub fn push(&mut self, list_key: &str, value: Value) -> Result<(), EditError> {
         match self.map.get_mut(list_key) {
@@ -1503,7 +1503,7 @@ mod tests {
         // Wrong types are warnings and defaults, never errors.
         let mut odd = m2.clone();
         odd.set("status", json!("sideways"));
-        // Ruling Q7: a leading zero is a bad version, read as a warning.
+        // A leading zero is a bad version, read as a warning.
         odd.set("version", json!("01.0.0"));
         odd.set("approved_version", json!(3));
         odd.set("locks", json!("not a list"));

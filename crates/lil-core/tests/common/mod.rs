@@ -5,6 +5,8 @@
     reason = "each test binary uses some of these; the calls return the wire ErrorBody"
 )]
 
+pub mod diagnostics;
+
 use std::sync::Arc;
 
 use lil_core::events::EventBus;
@@ -91,4 +93,17 @@ pub async fn call(
         return Err(ErrorBody::new(&codes::PARAMS_INVALID, why, "t_test"));
     }
     tool.run(ctx, args).await.map(|out| out.structured)
+}
+
+/// A process id that has certainly exited: a short child (this test binary, running no test)
+/// that was waited for. The returned handle keeps the id from being reused.
+pub fn exited_pid() -> (u32, std::process::Child) {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "no_such_test_runs_here", "--quiet"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("start the test binary");
+    child.wait().expect("wait for it");
+    (child.id(), child)
 }

@@ -341,7 +341,7 @@ pub fn touch_workspace_local_file(
 /// delete of a local cache file, with the checks of [`write_workspace_local_file`] restricted
 /// to that one folder, as [`remove_suite_cache_file`] is to its own. A name with more than one
 /// link (a hard link planted there, perhaps to a sealed file) is refused: the removal would
-/// clear the read-only flag the names share (audit fix round 1, L-2).
+/// clear the read-only flag the names share.
 ///
 /// # Errors
 /// `PermissionDenied` for a path outside `<local dir>\thumbs\` (or reached through a link), a
@@ -645,7 +645,7 @@ pub fn read_tail(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
 /// After `ReplaceFileW` of `path` with `backup` gave `replaced`: the backup (the old file) is
 /// removed only once the new file is in place. When the replace failed halfway (the old file
 /// already at the backup name, nothing at `path`), `restore` moves it back; if that fails too,
-/// the backup is kept, the only copy of the old file (review N3).
+/// the backup is kept, the only copy of the old file.
 fn settle_replace(
     path: &Path,
     backup: &Path,
@@ -691,8 +691,7 @@ fn odd_file_name(name: &str) -> Option<&'static str> {
         .unwrap_or("")
         .trim_end()
         .to_ascii_uppercase();
-    // `COM0`–`COM9` and `LPT0`–`LPT9`, and the superscript `COM¹`–`COM³` and `LPT¹`–`LPT³`
-    // (review N2).
+    // `COM0`–`COM9` and `LPT0`–`LPT9`, and the superscript `COM¹`–`COM³` and `LPT¹`–`LPT³`.
     let numbered = |prefix: &str| {
         stem.strip_prefix(prefix).is_some_and(|n| {
             let mut digits = n.chars();
@@ -709,7 +708,7 @@ fn odd_file_name(name: &str) -> Option<&'static str> {
 }
 
 /// Whether `name` is one of [`write_suite_cache_file`]'s temp or backup names:
-/// `.<name>.<pid>-<n>.tmp` or `.bak`, with `<pid>` and `<n>` decimal (review N4).
+/// `.<name>.<pid>-<n>.tmp` or `.bak`, with `<pid>` and `<n>` decimal.
 fn own_leftover(name: &str) -> bool {
     let Some(rest) = name
         .strip_prefix('.')
@@ -730,10 +729,9 @@ fn own_leftover(name: &str) -> bool {
 /// Removes [`write_suite_cache_file`]'s temp files ([`own_leftover`], `.tmp`) older than a day
 /// from `dir`: what a crash between writing and moving left. A backup (`.bak`) is never
 /// removed: one is left only when a failed replace couldn't put the old file back, and its
-/// mtime is the old file's, so its age says nothing (Checkpoint A store M1).
+/// mtime is the old file's, so its age says nothing.
 #[allow(clippy::disallowed_methods)]
 fn sweep_leftovers(dir: &Path) {
-    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -743,15 +741,49 @@ fn sweep_leftovers(dir: &Path) {
         if !own_leftover(&name) || !name.ends_with(".tmp") {
             continue;
         }
-        let old = entry
-            .metadata()
-            .ok()
-            .filter(std::fs::Metadata::is_file)
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > DAY);
-        if old {
+        if is_day_old_file(&entry) {
             let _ = remove_file(&entry.path());
+        }
+    }
+}
+
+/// Whether `entry` is a plain file (no folder, no link) last written more than a day ago; a
+/// time in the future isn't.
+fn is_day_old_file(entry: &std::fs::DirEntry) -> bool {
+    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    entry
+        .metadata()
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age > DAY)
+}
+
+/// Removes from `dir`, a folder you picked for a diagnostics bundle, what a save cut short left
+/// there: only plain files with exactly the name of a zip's temp file
+/// (`.<name>.zip.lil-tmp-<pid>-<n>`), whose writer has ended ([`super::writer`]) and whose last
+/// write is more than a day ago. The day is for a folder other PCs write to, whose process ids say
+/// nothing here.
+///
+/// In a workspace it removes nothing: a temp file there can hold the only copy of finished work,
+/// and recovery, which compares it first, decides about it at the next open. A folder that can't
+/// be read, or a file that can't be removed, is left as it is.
+pub fn sweep_dead_temps(dir: &Path) {
+    // Resolved, so that a link or a mapped drive into a workspace is seen as in it.
+    let Ok(dir) = std::fs::canonicalize(long_path(dir)) else {
+        return;
+    };
+    let in_workspace = |d: &Path| lil_platform::names::workspace_file_in(d).is_some();
+    if dir.ancestors().any(in_workspace) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if super::write::is_dead_zip_temp(&entry.path()) && is_day_old_file(&entry) {
+            let _ = super::write::remove_temp(&entry.path());
         }
     }
 }
@@ -1046,7 +1078,13 @@ pub fn lock_exclusive(path: &Path) -> std::io::Result<Option<LockedFile>> {
 /// (`try_lock_append`, ARCH-081). `None` at once when another holder has the lock: the caller
 /// polls under its retry budget. With the lock held the file is read, a torn last line is
 /// closed with `\n`, `make_line` gets the text as it then is (so the seq comes from what is
-/// really there), and the line goes out in one `write_all`. Returns the line.
+/// really there), and the line goes out in one `write_all`, then is flushed before the lock is
+/// released: it is on the disk before the caller removes the row that protects it. Windows
+/// flushes a handle with append access alone. Returns the line.
+///
+/// # Errors
+/// The open's, the read's, the write's or the flush's error; after a flush that failed the line
+/// may be in the log.
 #[allow(clippy::disallowed_methods)]
 pub fn append_locked(
     path: &Path,
@@ -1072,6 +1110,7 @@ pub fn append_locked(
     let line = make_line(&text);
     out.push_str(&line);
     (&file).write_all(out.as_bytes())?;
+    lil_platform::fs::flush(&file)?;
     drop(lock);
     Ok(Some(line))
 }
@@ -1146,8 +1185,8 @@ pub fn append_line_locked(path: &Path, line: &str) -> std::io::Result<bool> {
 mod tests {
     use super::*;
 
-    /// Review M-5: the cache writer's retry, deterministically: a sharing violation (32, 33
-    /// or 1224) is tried again until the call works; any other error ends it at once.
+    /// The cache writer's retry, deterministically: a sharing violation (32, 33 or 1224) is tried
+    /// again until the call works; any other error ends it at once.
     #[test] // spec: APP-021, ARCH-074
     fn a_sharing_violation_is_retried_and_nothing_else_is() {
         let mut errors = vec![32, 33, 1224].into_iter();
@@ -1169,8 +1208,8 @@ mod tests {
         assert_eq!(calls, 1, "access denied is no sharing violation");
     }
 
-    /// Review N3: the old file at the backup name is removed only once the new file is in
-    /// place; a failed replace puts it back, and when that fails too it is kept.
+    /// The old file at the backup name is removed only once the new file is in place; a failed
+    /// replace puts it back, and when that fails too it is kept.
     #[test] // spec: APP-021, ARCH-119
     #[allow(clippy::disallowed_methods)] // plants the old file at its backup name
     fn a_failed_restore_keeps_the_old_file() {
@@ -1188,7 +1227,7 @@ mod tests {
         assert_eq!(std::fs::read(&backup).unwrap(), b"old");
         assert!(!path.exists());
         // A rename keeps the old file's mtime, so the backup can look days old: the sweep of
-        // the next write keeps it all the same (Checkpoint A store M1).
+        // the next write keeps it all the same.
         let two_days_ago =
             std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60);
         std::fs::File::options()

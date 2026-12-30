@@ -8,7 +8,7 @@
 //! the suite's and the workspace's state database actors are parked, so their queued jobs wait
 //! too, and only the small mutable set is copied:
 //!
-//! - each `state.db` by `VACUUM INTO` on its parked connection, then `PRAGMA quick_check` on
+//! - each `state.db` by `VACUUM INTO` on its parked connection, then `PRAGMA integrity_check` on
 //!   the copy (kind `sqlite`); the actors are let go as soon as both copies are made, so
 //!   their jobs wait only for those;
 //! - from the workspace, its manifests (`projects/<p>/assets/<a>/*.manifest.json`), logs

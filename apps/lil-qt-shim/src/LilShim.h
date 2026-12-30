@@ -1,6 +1,6 @@
 #pragma once
 // LilShim, the QML singleton of module Lilith.Shim: the shim calls QML may make. The module is
-// static, linked into lil-image.exe and the test executable (Ruling Q8).
+// static, linked into lil-image.exe and the test executable.
 
 #include "NotePicker.h"
 

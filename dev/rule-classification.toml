@@ -297,7 +297,7 @@ APP-164 = "manual"
 # Plan 4a (Task 2): keep-awake, which Task 9's desktop-state tests cite.
 ARCH-127 = "test"
 
-# Plan 4a (final review, SPEC-2): every rule a Rust test cites that no earlier section classifies.
+# Plan 4a: every rule a Rust test cites that no earlier section classifies.
 # The rules only QML tests cite stay unclassified until spec-report reads QML and script citations
 # (a later plan): AI-222, APP-004, APP-008, APP-012, APP-116, APP-118, APP-119, APP-121 to APP-124,
 # APP-128, APP-132 to APP-137, ARCH-010, ARCH-116 and CORE-166.

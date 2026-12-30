@@ -1,5 +1,5 @@
 //! `lil doctor` and the default workspace, against the real `lil` and `lil-core` (CORE-004,
-//! CORE-038; owner decision 5; plan-2b Minor 7, the rename's RN10 carry, owner question 1):
+//! CORE-038; owner decision 5; the rename's RN10 carry, owner question 1):
 //! - the workspace's `state.db` in its local folder: damaged, or `-wal`/`-shm`/`-journal` files
 //!   left without it, is set aside only after `y`, never with `--non-interactive`;
 //! - a plugin-era workspace (`worldwright.yaml`, `.worldwright\state.json`, `ww://` refs) is
@@ -588,7 +588,7 @@ fn doctor_runs_the_git_floor_check() {
     let line = printed(&one);
     assert_eq!(
         line,
-        ["ok: Git 2.47.1.windows.1 and Git LFS 3.8.0 meet the floor (Git 2.38, Git LFS 3.8)"],
+        ["ok: Git 2.56.1.windows.1 and Git LFS 3.8.1 meet the floor (Git 2.56.1, Git LFS 3.8.1)"],
         "{one:?}"
     );
     let out = env.lil(&["--non-interactive", "doctor"]);
@@ -618,11 +618,11 @@ fn doctor_shows_git_lfs_below_the_floor_as_a_problem() {
     let stop = env.lil(&["core", "stop"]);
     assert_eq!(stop.code, 0, "{stop:?}");
 
-    // Git LFS below 3.8: the one problem left is `git_floor`'s, and `lil doctor` exits 1.
+    // Git LFS below 3.8.1: the one problem left is `git_floor`'s, and `lil doctor` exits 1.
     let out = env.lil_in_with(
         env.root(),
         &["doctor"],
-        &[(ENV_TEST_GIT_VERSIONS, "2.47.1.windows.1|3.6.1".into())],
+        &[(ENV_TEST_GIT_VERSIONS, "2.56.1.windows.1|3.6.1".into())],
         Some(YES),
     );
     assert_eq!(out.code, 1, "{out:?}");
@@ -633,7 +633,7 @@ fn doctor_shows_git_lfs_below_the_floor_as_a_problem() {
     assert_eq!(
         problems,
         [
-            "problem: Git LFS 3.6.1 is older than 3.8. The check installs nothing: update Git for \
+            "problem: Git LFS 3.6.1 is older than 3.8.1. The check installs nothing: update Git for \
              Windows, which includes Git LFS"
         ],
         "{out:?}"

@@ -72,7 +72,7 @@ Set-StrictMode -Version Latest
 
 # -Only: `pwsh -File` hands "S1.2p,S1.3,..." over as one string (a comma is an array only in
 # PowerShell's own parser), so the names are split on commas and trimmed here, and an unknown
-# name stops the script before anything at all runs (rerun review C1).
+# name stops the script before anything at all runs.
 $KnownChecks = @('S1.1', 'S1.2', 'S1.2p', 'S1.3', 'S1.4', 'S1.5', 'S1.6', 'S1.7', 'S1.8')
 $Only = @($Only | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } |
     ForEach-Object { $n = $_; $k = @($KnownChecks | Where-Object { $_ -eq $n }); if ($k.Count -gt 0) { $k[0] } else { $n } })
@@ -144,8 +144,7 @@ function Save-Report {
     $Report | ConvertTo-Json -Depth 12 | Set-Content -Encoding utf8 (Join-Path $Results 'checks.json')
 }
 
-# A check's results so far, saved while it runs: an error later in the check keeps them
-# (rerun review M5).
+# A check's results so far, saved while it runs: an error later in the check keeps them.
 function Save-Partial([string]$Id, $Details) {
     $Report.checks[$Id] = [ordered]@{ verdict = 'IN PROGRESS'; details = $Details }
     Save-Report
@@ -165,7 +164,7 @@ function Tool {
 }
 
 # A field of a recorded result, or $null when the result or the field is absent: strict mode
-# would otherwise end the run on a field an errored command didn't write (fix round 1, M10).
+# would otherwise end the run on a field an errored command didn't write.
 function P($Obj, [string]$Name) {
     if ($null -eq $Obj) { return $null }
     if ($Obj -is [System.Collections.IDictionary]) { return $Obj[$Name] }
@@ -174,7 +173,7 @@ function P($Obj, [string]$Name) {
 }
 
 # winshell-hello's one JSON line; a missing exe or unreadable output becomes a result with
-# status "unknown" or "error" instead of a throw (I1, M9).
+# status "unknown" or "error" instead of a throw.
 function HelloCmd {
     if (-not (Test-Path -LiteralPath $Hello)) {
         return [pscustomobject]@{ status = 'unknown'; error = 'winshell-hello.exe is not built' }
@@ -203,8 +202,8 @@ function Start-Core([string]$Name, [string[]]$CoreArgs) {
     $r = Tool spawn '--' $Core @CoreArgs --out $out   # a quoted '--': a bare one is PowerShell's
     if (-not $r.PSObject.Properties['pid']) { throw "spawn failed: $($r | ConvertTo-Json -Compress)" }
     # Pinned at once by its pid and creation time (an open handle: its pid can't be reused under
-    # it; fix round 3, N2-C1; fix round 4, m1). A core that has already exited can't be pinned,
-    # and is then waited for by its result file only.
+    # it). A core that has already exited can't be pinned, and is then waited for by its result
+    # file only.
     $created = Get-SpawnCreated $r
     $pinned = $(if ($created -ne 0) { Get-PinnedProcess ([int]$r.pid) '' ([datetime]::MinValue) $created } else { $null })
     [pscustomobject]@{ Name = $Name; Pid = [int]$r.pid; Out = $out; Process = $pinned }
@@ -230,7 +229,7 @@ function Wait-Core($C, [int]$TimeoutSec = 60) {
         return Get-Content -Raw $C.Out | ConvertFrom-Json
     }
     # Unpinned, the result file is all there is: only a complete one counts (a power core's holds
-    # its "exit" event), and a read caught mid-write is retried (fix round 4, m9).
+    # its "exit" event), and a read caught mid-write is retried.
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     while ($true) {
         $doc = Read-CoreFinal $C.Out
@@ -358,7 +357,7 @@ function Post-Watched([string]$Name, [string[]]$ToastArgs, [string]$Needle, [dou
 # Whether a toast popped, from a watch. A popup seen decides. "Not seen" decides only when UIA
 # has found a toast in this run, the watch had at least 4 clean readings, and -Trust holds (S1.5
 # passes whether its control toast was seen just before); otherwise the owner is asked, and that
-# is recorded (automation review M6).
+# is recorded.
 function Resolve-Popped($Watch, [string]$Question, [bool]$Trust = $true) {
     $apps = @(P $Watch.Record 'appearances' | Where-Object { $null -ne $_ })
     if ($apps.Count -gt 0) { return [ordered]@{ value = $true; method = 'uia'; appearances = $apps.Count; watch = $Watch.Record } }
@@ -390,7 +389,7 @@ function Invoke-UiaCalibration {
 }
 
 # Whether the Hello prompt came in front by itself during a call (S1.8 b, e), from the foreground
-# samples taken while it ran (automation review I4):
+# samples taken while it ran:
 # - samples with no foreground window (hwnd 0 or pid 0, as during an activation change) are
 #   ignored: the next sample decides;
 # - the prompt is the first window of another process than the one in front before the call
@@ -410,7 +409,7 @@ function Get-PromptInFront($Before, $Seen) {
             $_['pid'] -ne $Before['pid'] -and $_['hwnd'] -ne $Before['hwnd'] -and $_['process'] -ne 'explorer' })
     if ($cands.Count -eq 0) { return [ordered]@{ value = $false; how = 'not in front'; prompt = $null } }
     $first = @($cands | Sort-Object { [double]$_['first_s'] })[0]
-    # Only the known Hello UI host counts as the prompt (review m3); another window is asked about.
+    # Only the known Hello UI host counts as the prompt; another window is asked about.
     if ($first['process'] -notin $script:HelloHosts) { return [ordered]@{ value = $null; how = "another window ($($first['process']))"; prompt = $first } }
     if ($first['input_since_start'] -eq $true) { return [ordered]@{ value = $false; how = 'owner-assisted'; prompt = $first } }
     [ordered]@{ value = $true; how = 'in front'; prompt = $first }
@@ -444,7 +443,7 @@ function HelloWatched([string[]]$HelloArgs, [string]$Question) {
     $empty = 0
     $sw = [Diagnostics.Stopwatch]::StartNew()
     # If anything in the loop throws, this call's own winshell-hello is ended, so its prompt can't
-    # outlive the check and create the key after the cleanup (fix round 4, N3-C1).
+    # outlive the check and create the key after the cleanup.
     $finished = $false
     try {
         while (-not $p.HasExited) {
@@ -476,7 +475,7 @@ function HelloWatched([string[]]$HelloArgs, [string]$Question) {
 }
 
 # The Run box (Win+R) with $Url typed into it by UIA ValuePattern, then Enter: no clipboard. Only
-# a new explorer window of class #32770 counts as the Run box (automation review M3).
+# a new explorer window of class #32770 counts as the Run box.
 function Invoke-RunBox([string]$Url) {
     if (-not (Initialize-SpikeUi)) { return [ordered]@{ method = 'none'; ok = $false; why = "UI Automation not available: $($script:Uia.error)" } }
     $before = Get-UiaSnapshot
@@ -540,7 +539,7 @@ function Write-Shortcut([switch]$WithToastClsid) {
     $extra = @()
     if ($WithToastClsid) {
         # Whether ...\Classes\CLSID existed before: the cleanup removes it only if the script
-        # created it and it is empty (rerun review M8).
+        # created it and it is empty.
         if ($null -eq $script:ClsidParentExisted) { $script:ClsidParentExisted = [bool](Test-Path $ClsidParent) }
         New-Item -Path "$ClsidKey\LocalServer32" -Value "`"$App`"" -Force | Out-Null
         $extra = @('--toast-clsid')
@@ -567,7 +566,7 @@ function Register-Scheme {
 # ---------------------------------------------------------------- cleanup
 
 # Whether HKCU\Software\Classes\AppUserModelId existed before S1.2 created its child; $null
-# while unknown (then it is never removed) (fix round 1, M8).
+# while unknown (then it is never removed).
 $script:AumidParentExisted = $null
 # The name the event log is kept under in raw\ (a later -Append stage keeps its own).
 $script:EventsKeepName = 'events.jsonl'
@@ -575,7 +574,7 @@ $script:ClsidParentExisted = $null
 $AumidParent = 'HKCU:\Software\Classes\AppUserModelId'
 
 # The credential counts as gone only when OpenAsync says NotFound, or Hello isn't supported
-# at all; any other answer (an error, no output) is "unknown", which fails the cleanup (I1).
+# at all; any other answer (an error, no output) is "unknown", which fails the cleanup.
 function Get-CredentialState {
     $cred = HelloCmd exists
     $status = P $cred 'status'
@@ -606,7 +605,7 @@ function Get-CleanupState {
     }
 }
 
-# Every step runs even when an earlier one fails; failures are recorded (I1).
+# Every step runs even when an earlier one fails; failures are recorded.
 function Invoke-Cleanup([switch]$Final) {
     $errors = [ordered]@{}
     $assocRemoved = @()
@@ -785,7 +784,7 @@ function Check-S12p {
     }
     } finally { Stop-HandsOff $handsOff }
     # Its two toasts would otherwise wait in the notification centre while S1.3 asks for clicks
-    # there (rerun review M2).
+    # there.
     $cleared = $true
     try { [void](Tool history-clear) } catch { $cleared = $false }
     Set-Check 'S1.2p' 'RECORDED' ([ordered]@{
@@ -802,19 +801,19 @@ function Check-S12p {
 #   'synthetic' a synthesized click only (S1.4's recorded set)
 #   'owner'     the owner clicks (S1.4's bar: the foreground right a real click gives)
 # $Target is 'body' (the toast's text) or 'button' (its "Open" action). A post that gets no
-# launch is posted again, up to 3 posts; a refusal goes to the owner's click (fix round 3).
+# launch is posted again, up to 3 posts; a refusal goes to the owner's click.
 
 # Windows' own toast chrome, as name patterns: the dismiss or close button, "..." or "More
 # options", settings, and names that name the app ("Notification from LILITH Spike"). They are
 # known in a toast's scope, so their presence doesn't make the scope foreign, but they are never
 # pressed: S1.3 accepts only "Open", and S1.5's dismissal only the toast's own dismiss button.
-# Shared by S1.3 and S1.5 (fix round 4, m6, m7); tests/strict-results.ps1 uses this list.
+# Shared by S1.3 and S1.5; tests/strict-results.ps1 uses this list.
 $script:ToastChrome = @('(?i)^(dismiss|close)\b', '(?i)^(more|more options|see more|options|\.\.\.|…)$', '(?i)settings', '(?i)\bLILITH Spike\b')
 
-# Why a found toast's automated click must go to the owner instead (fix round 3, N2-I2), or $null
-# when the click was made (and only the launch failed to come, which is reposted). Every
-# refusal falls back: the owner using the PC, the scope refusing the button, or every way
-# refusing (scope, point, DPI). Pure; tested.
+# Why a found toast's automated click must go to the owner instead, or $null when the click was
+# made (and only the launch failed to come, which is reposted). Every refusal falls back: the
+# owner using the PC, the scope refusing the button, or every way refusing (scope, point, DPI).
+# Pure; tested.
 function Get-ClickFallback($Attempt) {
     $clicks = @(P $Attempt 'clicks' | Where-Object { $null -ne $_ })
     if (@($clicks | Where-Object { (P $_ 'owner_active') -eq $true }).Count -gt 0) { return 'the owner was using the PC during the synthesized click' }
@@ -853,8 +852,8 @@ function Click-Trial([string]$Name, [string]$Tag, [string]$Body, [switch]$WithBu
                     else { $mode = 'owner'; $attempt.fallback = 'UIA has not found a toast in this run: the owner clicks' }
                 } else {
                     $el = $w.Hit.Element
-                    # This toast's own names (review N-I3), plus Windows' own toast chrome, which is
-                    # known but never pressed (fix round 3, N2-I2): only "Open" is ever accepted.
+                    # This toast's own names, plus Windows' own toast chrome, which is known but
+                    # never pressed: only "Open" is ever accepted.
                     $allowed = @('LILITH spike', 'LILITH Spike', 'Open')
                     $chrome = $script:ToastChrome
                     if ($Target -eq 'button') {
@@ -898,7 +897,7 @@ function Click-Trial([string]$Name, [string]$Tag, [string]$Body, [switch]$WithBu
 }
 
 # S1.3's verdict: FAIL when a click that arrived was not exact; INCOMPLETE when every click
-# that arrived was exact but some trial never got one (rerun review M4); else PASS.
+# that arrived was exact but some trial never got one; else PASS.
 function Get-S13Verdict($Trials) {
     $all = @($Trials)
     $clicked = @($all | Where-Object { $_.got_click })
@@ -972,7 +971,7 @@ function Ensure-BlockerFront($Blocker, $Check) {
     Say "Click once on the title bar of the window 'winshell blocker' (not on 'winshell-app'), then wait." 'Yellow'
     $deadline = (Get-Date).AddSeconds(60)
     while ((Get-Date) -lt $deadline) {
-        # One failed poll is just retried: it must not end S1.4 (rerun review M5).
+        # One failed poll is just retried: it must not end S1.4.
         $fg = $null
         try { $fg = Tool foreground } catch { }
         if ((P $fg 'fg_pid') -eq $Blocker.Id) { return [ordered]@{ how = 'owner clicked it'; ok = $true; foreground = $fg; synthetic_tried = $synthetic } }
@@ -983,7 +982,7 @@ function Ensure-BlockerFront($Blocker, $Check) {
 
 # A click counts as soon as the second launch (B) starts, whatever happens next: the trial is
 # then valid, and passes only on A's own check after the hand-off. A B that starts while A
-# never logs an activation is a FAIL of the recipe, so the FAIL path can run (rerun review I2).
+# never logs an activation is a FAIL of the recipe, so the FAIL path can run.
 function Trial-WithA([int]$I, [string]$Recipe, [string]$Click = 'owner') {
     $t = Click-Trial -Name "s14-a-$Recipe-$Click-$I" -Tag "s14-a-$I" -Body "Click this toast's body (S1.4 with A, $I of 5)" `
         -Target 'body' -Click $Click `
@@ -1055,10 +1054,10 @@ function Trial-NoA([int]$I) {
     }
 }
 
-# S1.4's verdict from its trials (rerun review M1). FAIL is decided by a valid failure: of a
-# no-A trial, or of the with-A trials once the fallback recipe also failed a valid trial.
-# PASS needs 5 passes without A and 5 passes with A (basic, or else fallback). Anything else
-# is INCOMPLETE: invalid trials that could still change the verdict.
+# S1.4's verdict from its trials. FAIL is decided by a valid failure: of a no-A trial, or of the
+# with-A trials once the fallback recipe also failed a valid trial. PASS needs 5 passes without A
+# and 5 passes with A (basic, or else fallback). Anything else is INCOMPLETE: invalid trials that
+# could still change the verdict.
 function Get-S14Verdict($WithA, $Fallback, $NoA) {
     $basic = @($WithA); $fb = @($Fallback); $none = @($NoA)
     $validFail = { param($set) @(@($set) | Where-Object { $_.valid -and -not $_.pass }).Count -gt 0 }
@@ -1092,8 +1091,8 @@ function Check-S14 {
     })
 }
 
-# S1.5's "doesn't pop again" from UIA's popup count (automation review C1). Zero popups seen
-# never decides: UIA didn't see the progress toast, so the owner is asked, and that is recorded.
+# S1.5's "doesn't pop again" from UIA's popup count. Zero popups seen never decides: UIA didn't
+# see the progress toast, so the owner is asked, and that is recorded.
 # S1.5's verdict (owner run 3: fully automatic, from the toasts' own events and History; no owner
 # watching, no notification-centre navigation). $ControlPop proves the pop signal fired this run:
 # when the control toast raised no banner event, the sender events never arrive on this PC, so the
@@ -1288,9 +1287,9 @@ function Get-SandboxRunning {
     @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^WindowsSandbox' } | ForEach-Object { $_.Name } | Sort-Object -Unique)
 }
 
-# Why a finished stay-awake wait proves nothing about the spike's request, or $null when it does
-# (review N-I2). $Pre is the reading just before the request; $Held the readings while it was
-# held; $After the readings after it was released. Pure; tested.
+# Why a finished stay-awake wait proves nothing about the spike's request, or $null when it does.
+# $Pre is the reading just before the request; $Held the readings while it was held; $After the
+# readings after it was released. Pure; tested.
 # - something held ES_SYSTEM_REQUIRED before the request: another requester;
 # - a reading while held did not show it: the execution state does not reflect the spike's own
 #   request, so the "before" and "after" readings prove nothing either (the self-check);
@@ -1305,7 +1304,7 @@ function Get-StayNotDecisive($Pre, $Held, $After) {
     $null
 }
 
-# The no-input wait while the request is held (automation review I5, M11; fix round 2 N-I2):
+# The no-input wait while the request is held:
 # - it refuses to start while a Windows Sandbox runs, or while something else already holds the
 #   PC awake (ES_SYSTEM_REQUIRED before the request is set; run-all's unattended block checks
 #   that with the owner before Enter, and this rechecks every 30 s for 10 minutes): either
@@ -1371,8 +1370,8 @@ function Power-StayAwake([string]$Api, $Timeout) {
         $doc = Stop-Power $c
     }
     $elapsed = ((Get-Date) - $t0).TotalSeconds
-    # Only the span from the request being set to its being cleared is judged (fix round 3,
-    # N2-I1): anything after the release is recorded as information.
+    # Only the span from the request being set to its being cleared is judged: anything after the
+    # release is recorded as information.
     $span = Get-HoldSpan @(P $doc 'events') ([DateTimeOffset]$t0).ToUnixTimeMilliseconds()
     $allSleep = @(P $doc 'events' | Where-Object { ($_.kind -eq 'power_broadcast' -and $_.pbt -eq 'PBT_APMSUSPEND') -or $_.kind -eq 'clock_jump' })
     $slept = @($allSleep | Where-Object { [long]$_.t_ms -le $span.cleared_ms })
@@ -1385,9 +1384,9 @@ function Power-StayAwake([string]$Api, $Timeout) {
     foreach ($a in $after) { [void]$evidence.Add([ordered]@{ phase = 'after'; reading = $a }) }
     # The PC is past its idle timeout now, and nothing holds it until the next stage starts its
     # keep-awake (the cleanup, the stage switch, run-sandbox's start: 15 to 25 s). One reset of the
-    # idle timer gives that a whole "Sleep after" of grace (fix round 4, N3-I2). It is made after
-    # the evidence reads and outside the judged span, and holds nothing: ES_SYSTEM_REQUIRED without
-    # ES_CONTINUOUS. No request is held through S1.7 itself.
+    # idle timer gives that a whole "Sleep after" of grace. It is made after the evidence reads
+    # and outside the judged span, and holds nothing: ES_SYSTEM_REQUIRED without ES_CONTINUOUS. No
+    # request is held through S1.7 itself.
     $idleReset = [ordered]@{ at = $null; previous_state = $null; call = 'SetThreadExecutionState(ES_SYSTEM_REQUIRED), once, not continuous' }
     if (Initialize-SpikeUi) {
         $prevState = [SpikeUi.Win]::ResetIdleOnce()
@@ -1395,7 +1394,7 @@ function Power-StayAwake([string]$Api, $Timeout) {
         $idleReset.previous_state = $(if ($prevState -eq 0) { 'failed' } else { '0x{0:x}' -f $prevState })
     }
     # An independent witness: the System log's Kernel-Power sleep, resume and Modern Standby
-    # entries in the hold's span (42 sleep, 107 resume, 506/507 standby enter/exit) (M6).
+    # entries in the hold's span (42 sleep, 107 resume, 506/507 standby enter/exit).
     $kernel = @()
     try {
         $kernel = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; Id = 42, 107, 506, 507
@@ -1427,7 +1426,7 @@ function Power-StayAwake([string]$Api, $Timeout) {
 # Whether one power API passed its checks: listed while held, gone after the clear, and the
 # stay-awake wait passed or was skipped. Every field is read through P: Power-StayAwake's
 # result has `result` only when skipped or invalid and `pass` only when run, and strict mode
-# throws on a missing dictionary key (rerun review I1; tests/strict-results.ps1).
+# throws on a missing dictionary key (tests/strict-results.ps1).
 # -ListingOptional: no listing is needed (SetThreadExecutionState, whose listing would need the
 # elevated step the owner direction of 2026-10-23 dropped), but a listing that is there counts.
 function Test-PowerApiOk($Listing, $Stay, [switch]$ListingOptional) {
@@ -1478,10 +1477,11 @@ function Invoke-SleepWake {
     }
 }
 
-# S1.7's verdict from Windows' own reports only (owner run 3, q5: no real sleep). PASS when the
-# core's PowerSetRequest set and cleared returned ok and the system execution state showed
+# S1.7's verdict from Windows' own reports only (owner run 3: no real sleep). PASS when the core's
+# PowerSetRequest set and cleared returned ok and the system execution state showed
 # ES_SYSTEM_REQUIRED while held and not after (the self-check via CallNtPowerInformation). The
-# owner's earlier elevated `powercfg /requests` listing, when on record, corroborates. Pure; tested.
+# owner's earlier elevated `powercfg /requests` listing, when on record, corroborates. Pure;
+# tested.
 function Get-S17Verdict2([bool]$ApiSet, [bool]$ApiCleared, [bool]$SelfCheck, $Listing) {
     $listed = (P $Listing 'listed_while_held') -eq $true -and (P $Listing 'gone_after_clear') -eq $true
     if (-not $ApiSet) { return 'FAIL (PowerSetRequest did not report success)' }
@@ -1492,8 +1492,8 @@ function Get-S17Verdict2([bool]$ApiSet, [bool]$ApiCleared, [bool]$SelfCheck, $Li
     'INCOMPLETE (the execution state did not confirm the held request)'
 }
 
-# S1.7 (owner run 3, q5): checked through Windows' own reports, with no real sleep. The detached
-# core holds PowerSetRequest(PowerRequestSystemRequired); the system execution state is read
+# S1.7 (owner run 3): checked through Windows' own reports, with no real sleep. The detached core
+# holds PowerSetRequest(PowerRequestSystemRequired); the system execution state is read
 # (CallNtPowerInformation, read only) before, while held, and after the clear. The request shows
 # as ES_SYSTEM_REQUIRED while held and not after. The owner's elevated powercfg /requests listing
 # from an earlier run corroborates (not repeated). The sleep broadcasts are not exercised here;
@@ -1525,7 +1525,7 @@ function Check-S17 {
     $selfCheck = $setWhileHeld -and $clearedAfter
 
     # The sleep-and-wake broadcast record from the owner's earlier run, informational (no real
-    # sleep in this run, q5).
+    # sleep in this run).
     $priorS17 = Find-PriorCheckDetails 'S1.7'
     $sleepWakePrior = P $priorS17 'sleep_wake'
 
@@ -1544,7 +1544,7 @@ function Check-S17 {
     })
 }
 
-# The S1.8 Hello prompt placement probe (owner run 3, q3): winshell-app opens a blocker window of
+# The S1.8 Hello prompt placement probe (owner run 3): winshell-app opens a blocker window of
 # $BlockerArgs' kind (normal, --topmost, or --fullscreen) and takes the front; then winshell-hello
 # owns a consent prompt through a window it foregrounds and records the prompt's z-order and
 # foreground against the blocker, then cancels it (no gesture). Returns a record with {ok}.
@@ -1588,8 +1588,8 @@ function Check-S18 {
     $signOk = (P $prior 'c_identical') -eq $true -and (P $prior 'c_count') -eq 10
     $deleteOk = (P (P $prior 'f_delete') 'deleted') -eq $true -and (P (P $prior 'f_after') 'status') -eq 'NotFound'
 
-    # Placement, verified automatically now (q3): the prompt must come in front of any app,
-    # fullscreen included. Each scenario cancels the prompt, so no gesture is needed.
+    # Placement, verified automatically now: the prompt must come in front of any app, fullscreen
+    # included. Each scenario cancels the prompt, so no gesture is needed.
     $placements = @()
     if (P $a 'supported') {
         foreach ($scn in @([ordered]@{ n = 'normal'; a = @() }, [ordered]@{ n = 'topmost'; a = @('--topmost') }, [ordered]@{ n = 'fullscreen'; a = @('--fullscreen') })) {
@@ -1644,8 +1644,8 @@ function Invoke-Check([string]$Id, [scriptblock]$Body) {
     }
 }
 
-# -Simulate (fix round 4): the fakes replace every Windows call and redirect the paths; the
-# main part below then runs as it does for the owner.
+# -Simulate: the fakes replace every Windows call and redirect the paths; the main part below then
+# runs as it does for the owner.
 if ($Simulate) { . (Join-Path $PSScriptRoot 'tests\sim-fakes.ps1') -SimFor 'run-spike' }
 
 if ($LibraryOnly) { return }
@@ -1664,7 +1664,7 @@ if ($CleanupOnly) {
 
 # A rerun never overwrites an earlier run's results: they move to results\run-<UTC time>\.
 # raw\ moves first, then checks.json; if either move fails the script stops here, before
-# anything is registered, so the next run never writes into the old raw\ (rerun review M7).
+# anything is registered, so the next run never writes into the old raw\.
 $prevChecks = Join-Path $Results 'checks.json'
 $stageStarted = (Get-Date).ToUniversalTime().ToString('o')
 if ($Append -and (Test-Path $prevChecks)) {
@@ -1746,7 +1746,7 @@ try {
 }
 finally {
     Step 'Cleanup'
-    # The stage's pop-up records first, then the pop-ups are told to close (fix round 4, N3-I1).
+    # The stage's pop-up records first, then the pop-ups are told to close.
     $stage.hands_off = @($script:HandsOffLog)
     Stop-AllPopups
     $Report.cleanup = Invoke-Cleanup -Final

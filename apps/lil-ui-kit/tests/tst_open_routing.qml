@@ -966,7 +966,7 @@ TestCase {
         tryVerify(() => browser(shell).grid.activeFocus, 2000, "the keyboard is in the browser's grid")
     }
 
-    // ---- the keyboard and the selection where the user works (audit M1, M2) -----------------
+    // ---- the keyboard and the selection where the user works --------------------------------
 
     readonly property string lamp: "lil://" + wsId + "/sketchbook/prop_signal_lamp"
 
@@ -1239,7 +1239,7 @@ TestCase {
         verify(clean(find(note, "openNoteTarget").Accessible.name))
     }
 
-    // ---- the focus rule across the app's windows, and text entries (audit re-check R1 to R3) ----
+    // ---- the focus rule across the app's windows, and text entries ------------------------------
 
     Component {
         id: otherWindow
@@ -1336,7 +1336,7 @@ TestCase {
         const shell = makeShell()
         tryVerify(() => fake.subscriberCount("open_requests:image") === 1, 2000)
         const b = showBrowser(shell)
-        // A1: accepted with Home holding the keyboard; answered while another window is active,
+        // Accepted with Home holding the keyboard; answered while another window is active,
         // where the shell's focus item reads none. The last one is still Home's: the focus stayed.
         const holder = focusHome(shell)
         launch(shell, {kind: "ref", target: sealed})
@@ -1348,7 +1348,7 @@ TestCase {
         shell.requestActivate()
         tryVerify(() => shell.active, 3000)
         tryVerify(() => b.grid.activeFocus, 2000, "the grid has the keyboard once the window is active again")
-        // A2: the grid holds the keyboard on the lamp; an agent's event while another window is
+        // The grid holds the keyboard on the lamp; an agent's event while another window is
         // active keeps the selection.
         b.grid.selectRow(b.assets.rowOf(lamp), "only")
         tryVerify(() => b.grid.currentRef === lamp && b.grid.activeFocus, 2000)
@@ -1382,7 +1382,7 @@ TestCase {
         compare(noteOf(shell).keptText, "Your selection was kept.")
     }
 
-    // ---- the queue, the case of a ref, the log line (audit L1, L3, L4) ------------------------
+    // ---- the queue, the case of a ref, the log line -------------------------------------------
 
     function test_an_event_behind_an_unreachable_answer_waits_for_the_core() { // spec: APP-019, APP-065
         const shell = makeShell()

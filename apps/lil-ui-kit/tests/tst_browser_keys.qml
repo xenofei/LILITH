@@ -579,7 +579,7 @@ TestCase {
         compare(line(panel), "“Fire set” wasn't changed: The disk is busy.")
     }
 
-    // A save's answer that comes after the workspace changed isn't held in the new list. [R14]
+    // A save's answer that comes after the workspace changed isn't held in the new list.
     function test_an_answer_for_another_workspace_isnt_held() { // spec: CORE-155
         const core = makeCore()
         const all = plain(1)
@@ -650,7 +650,7 @@ TestCase {
         compare(callsOf(core, "asset.mark").length, 8, "no queued mark sent")
     }
 
-    // M-3: calls answered that nothing was sent (`notConnected`) count with the dropped ones, never
+    // Calls answered that nothing was sent (`notConnected`) count with the dropped ones, never
     // as refusals: one sentence, one reason.
     function test_calls_answered_not_sent_count_as_not_applied() { // spec: APP-143, APP-028
         const core = makeCore()
@@ -1171,7 +1171,7 @@ TestCase {
         tryCompare(selectionSpy, "count", 1, 2000, "one write")
     }
 
-    // A waiting asset whose row is removed without a re-read (trashed) lets its batch write. [R4]
+    // A waiting asset whose row is removed without a re-read (trashed) lets its batch write.
     function test_a_removed_row_settles_its_wait() { // spec: APP-145
         const core = makeCore()
         const all = plain(2)
@@ -1193,7 +1193,7 @@ TestCase {
     }
 
     // A batch whose calls out were all answered when a drop takes the rest ends at the drop: its
-    // line, and its write. [R10]
+    // line, and its write.
     function test_a_batch_ends_at_the_drop() { // spec: APP-143, APP-145
         const core = makeCore()
         const all = [Shapes.assetSummary("p", "a0000"), Shapes.assetSummary("p", "a0001", {rating: 5}),
@@ -1217,7 +1217,7 @@ TestCase {
         tryCompare(selectionSpy, "count", 1, 2000, "and writes")
     }
 
-    // A batch's line is said once: a later settle of the same batch doesn't bring it back. [R22]
+    // A batch's line is said once: a later settle of the same batch doesn't bring it back.
     function test_a_batch_line_is_said_once() { // spec: APP-143
         const core = makeCore()
         const all = plain(2)
@@ -1239,7 +1239,7 @@ TestCase {
         compare(line(panel), noTake, "the older line doesn't come back")
     }
 
-    // An asset that left the list before its answer (a filter change) doesn't wait. [R26]
+    // An asset that left the list before its answer (a filter change) doesn't wait.
     function test_an_asset_gone_from_the_list_doesnt_wait() { // spec: APP-145
         const core = makeCore()
         const all = [Shapes.assetSummary("p", "a0000"), Shapes.assetSummary("p", "d0001", {status: "deprecated"})]
@@ -1386,7 +1386,7 @@ TestCase {
 
     // One call per asset, both ways: a trash waits while the asset's mark is out, and a mark while
     // its trash is out; each goes after the other's answer. (A mark still queued, not out, can be
-    // passed by a trash: a known limit.) [R8]
+    // passed by a trash: a known limit.)
     function test_a_trash_waits_for_a_mark_out_and_a_mark_for_a_trash_out() { // spec: APP-143, CORE-157
         const core = makeCore()
         const all = plain(2)

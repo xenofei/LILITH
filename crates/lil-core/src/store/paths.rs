@@ -145,10 +145,10 @@ pub fn is_instruction_name(component: &str) -> bool {
 /// [`is_instruction_name`], or one of the store's own temp, backup or conflict-copy names
 /// standing for one (`.CLAUDE.md.lil-bak-1-1`, `CLAUDE.md.lil-conflict-<utc>`, the legacy
 /// `.ww-` forms, a backup of such a backup), read by recovery's own parser (`write::stood_for`):
-/// recovery would restore such a backup as the instruction file (CORE-040; P4b-R29, audit
-/// H-1). Each name, the component and every target on the way, is compared as Win32 opens it
-/// ([`win32_name`], as the workspace-folder check does), so `.CLAUDE.md .lil-bak-1-1` is one
-/// too (audit H-2). A store-shaped name of any other file isn't one.
+/// recovery would restore such a backup as the instruction file (CORE-040; P4b-R29). Each name,
+/// the component and every target on the way, is compared as Win32 opens it ([`win32_name`], as
+/// the workspace-folder check does), so `.CLAUDE.md .lil-bak-1-1` is one too. A store-shaped
+/// name of any other file isn't one.
 pub fn names_instruction(component: &str) -> bool {
     let mut name = component.to_string();
     loop {
@@ -432,8 +432,7 @@ mod tests {
         assert_eq!(lock_entry_path("PROMPT~1./"), "PROMPT~1");
         assert_eq!(lock_entry_path("held_folder /x.txt."), "held_folder/x.txt");
         assert_eq!(lock_entry_path("prompts/crane.txt"), "prompts/crane.txt");
-        // `\` is a separator, and empty and `.` components name nothing (final review A,
-        // Task 21 M-4).
+        // `\` is a separator, and empty and `.` components name nothing.
         assert_eq!(lock_entry_path(r"prompts\crane.txt"), "prompts/crane.txt");
         assert_eq!(
             lock_entry_path("./prompts/./crane.txt"),
@@ -626,8 +625,8 @@ mod tests {
     }
 
     /// The store's own temp, backup and conflict-copy names stand for their target, as recovery
-    /// reads them (audit H-1): one for an instruction name is one, in any case and nested;
-    /// one for any other name, or a name that only looks like one, isn't.
+    /// reads them: one for an instruction name is one, in any case and nested; one for any other
+    /// name, or a name that only looks like one, isn't.
     #[test] // spec: CORE-040
     fn store_names_for_instruction_files_are_instruction_names() {
         for name in [
@@ -640,7 +639,7 @@ mod tests {
             "AGENTS.md.ww-conflict-20270101T000000Z-2",
             "..CLAUDE.md.lil-bak-1-1.lil-bak-2-2",
             ".CLAUDE.md.lil-conflict-x.lil-bak-1-1",
-            // Win32 opens a target with trailing dots and spaces without them (audit H-2).
+            // Win32 opens a target with trailing dots and spaces without them.
             ".CLAUDE.md .lil-bak-1-1",
             ".AGENTS.md..lil-bak-1-2",
             "..mcp.json. .lil-bak-1-3",

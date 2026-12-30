@@ -21,6 +21,8 @@
 //!   OPS-076).
 //! - [`retention`]: what follows a run in the drive's repository: retention, prune and the
 //!   monthly check (OPS-080, OPS-081).
+//! - [`readme`]: the README a run leaves beside the repositories, for a restore without LILITH
+//!   (OPS-050).
 //! - [`status`]: the state every status line is built from (`backup.status`, APP-134).
 //! - [`adding`]: what a `backup.destination_add` that failed part way removes from the drive.
 //! - [`restore`]: a `backup.restore`: what it takes from a backup, the checks before restic runs,
@@ -47,6 +49,7 @@ pub mod drive;
 pub mod exclude;
 pub mod integrity;
 pub mod pin;
+pub mod readme;
 pub mod records;
 pub mod restic;
 pub mod restore;

@@ -12,7 +12,7 @@
      and asks the owner for a new value in its PR body.
   2. Starts the deployed lil-image.exe with spike 02's stripped environment (every PATH folder of
      Qt, Visual Studio, MSVC or the Windows Kits removed, the developer-environment variables
-     unset) plus a hostile one: a value for every prefix lil-image clears (Checkpoint A I-3), as
+     unset) plus a hostile one: a value for every prefix lil-image clears, as
      QT_QPA_PLATFORM=offscreen, QT_PLUGIN_PATH, QT_OPENGL=software, QT_OPENGL_DLL,
      QML_IMPORT_PATH, QML2_IMPORT_PATH, QSG_RHI_BACKEND=opengl, QV4_*, QTWEBENGINEPROCESS_PATH,
      QTWEBENGINE_DISABLE_SANDBOX, the Vulkan loader's layer and driver variables (pointing at a

@@ -58,7 +58,7 @@ const ROOT_PREFIX: &str = "lil-try-";
 /// only `LIL_CHANNEL`, `LIL_TEST_ROOT` and `LIL_TEST_IDLE_SECS` ([`TRY_IDLE_SECS`]) added. The
 /// note's text never reaches it, and this app's environment reaches it without the variables the
 /// runner takes out of what it starts (`lil_notes::claude::removed_vars`) and without any other
-/// `LIL_*` variable of this app's (M-9).
+/// `LIL_*` variable of this app's.
 pub fn request(exe: &Path, channel: &str, root: &Path) -> SpawnRequest {
     request_from(
         exe,
@@ -126,7 +126,7 @@ pub type Start<'a> = &'a dyn Fn(&SpawnRequest) -> io::Result<Box<dyn Running>>;
 /// The builds "Try this build" started, by channel.
 pub struct Tries {
     started: Mutex<Vec<Started>>,
-    /// A unit test's own folder, which every tried root must be in (L-12); `None` otherwise.
+    /// A unit test's own folder, which every tried root must be in; `None` otherwise.
     under: Option<PathBuf>,
 }
 
@@ -179,8 +179,8 @@ impl Tries {
                     .into(),
             );
         }
-        // L-12: under test, nothing outside the test's own folder (the real temporary folder,
-        // where the owner's tried builds are) is swept or made.
+        // Under test, nothing outside the test's own folder (the real temporary folder, where the
+        // owner's tried builds are) is swept or made.
         if !self.may_use(temp) {
             return Err(
                 "Under test, a tried build's root must be in the test's own temporary folder."
@@ -209,8 +209,8 @@ impl Tries {
     }
 
     /// [`Tries::try_build`] on a thread of its own, so the folder removal, the sweep and the
-    /// start stay off the GUI thread (L-14); `done` gets how it went, on that thread. Err when
-    /// the thread can't be made.
+    /// start stay off the GUI thread; `done` gets how it went, on that thread. Err when the
+    /// thread can't be made.
     pub fn try_later<S, D>(
         &'static self,
         exe: PathBuf,

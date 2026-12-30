@@ -13,7 +13,7 @@ publish.workspace = true
 [dependencies]
 rmcp.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "io-std", "sync"] }
+tokio = { workspace = true, features = ["rt", "macros", "io-std", "sync", "time"] }
 toml.workspace = true
 tracing.workspace = true
 lil-client = { path = "../lil-client" }

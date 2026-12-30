@@ -952,7 +952,7 @@ TestCase {
         keyRelease(Qt.Key_Space)
     }
 
-    // ---- fix round 1 --------------------------------------------------------------------------
+    // ---- tooltips, the stack, ranges, the search and the sizes --------------------------------
 
     function test_the_tooltip_has_a_size_and_three_lines() { // spec: APP-147, APP-156
         const core = makeCore()
@@ -1465,7 +1465,7 @@ TestCase {
         verify(told > 0, "and told")
     }
 
-    // ---- showAsset pages forward to an asset not fetched yet (M4) ----------------------------
+    // ---- showAsset pages forward to an asset not fetched yet ---------------------------------
     // The view itself asks one page after the first (so 400 rows are held after loadPanel); the
     // searches go further than that.
 
@@ -1638,7 +1638,7 @@ TestCase {
         verify(!panel.grid.isSelected(far))
     }
 
-    // ---- what ends a showAsset search, and what doesn't (fix round 3) ------------------------
+    // ---- what ends a showAsset search, and what doesn't --------------------------------------
 
     // showAsset(`r`) on a panel whose source lists more than it holds: the search asks a page.
     function searchFor(core, panel, r) {
@@ -1884,7 +1884,7 @@ TestCase {
         verify(tip.x >= 0 && tip.x + tip.width <= g.width + 0.5, "inside the grid: " + tip.x + " + " + tip.width + " of " + g.width)
     }
 
-    // ---- fix round 4 ---------------------------------------------------------------------------
+    // ---- a waiting showAsset, and an asset that leaves the list --------------------------------
 
     function test_a_waiting_show_asset_takes_the_keyboard_at_the_call_only() { // spec: APP-145, APP-138
         const core = makeCore()
@@ -1947,9 +1947,9 @@ TestCase {
         verify(seen.indexOf(target) < 0, "Selection.active never named it: " + JSON.stringify(seen))
     }
 
-    // Branch audit L-1: a showAsset of workspace 1's asset, searching or waiting for the list,
-    // ends when the session switches to workspace 2, whose list holds an asset with the same
-    // project and asset id: nothing is selected, and the old ref finds no row.
+    // A showAsset of workspace 1's asset, searching or waiting for the list, ends when the session
+    // switches to workspace 2, whose list holds an asset with the same project and asset id:
+    // nothing is selected, and the old ref finds no row.
     function test_a_show_asset_ends_at_a_switch_to_another_workspace_data() {
         return [{tag: "searching", n: 1000, loaded: true}, {tag: "waiting for the list", n: 10, loaded: false}]
     }

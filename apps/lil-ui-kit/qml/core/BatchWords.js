@@ -1,10 +1,10 @@
-// One way to word a batch that wasn't sent or may not have been applied (branch audit L-2), in the
-// browser, Review, the Inspector and the Inbox: "N <noun> weren't <verb>: <reason>." and, when the
-// outcome isn't known, "N <noun> may not have been <verb>: <reason>.", each with the singular for
-// one. The reason comes from here, chosen by what is known: the panel's own drop (the workspace
-// changed, or the core isn't connected), or a `core.unreachable` answer's `data.reason`
-// (crates/lil-qt/src/requests.rs, client_error), never its message. An answer without that data
-// may not have been applied, and the reason is the bridge's message.
+// One way to word a batch that wasn't sent or may not have been applied, in the browser, Review,
+// the Inspector and the Inbox: "N <noun> weren't <verb>: <reason>." and, when the outcome isn't
+// known, "N <noun> may not have been <verb>: <reason>.", each with the singular for one. The reason
+// comes from here, chosen by what is known: the panel's own drop (the workspace changed, or the
+// core isn't connected), or a `core.unreachable` answer's `data.reason`
+// (crates/lil-qt/src/requests.rs, client_error), never its message. An answer without that data may
+// not have been applied, and the reason is the bridge's message.
 .pragma library
 
 const reasons = {

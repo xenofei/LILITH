@@ -124,7 +124,7 @@ pub const OTHER_MODEL_PATH_FLAGS: [&str; 3] = [
 ];
 
 /// The shortest abbreviation of each of [`OTHER_MODEL_PATH_FLAGS`] that the check takes:
-/// ComfyUI's argparse accepts any unambiguous prefix (re-review N4).
+/// ComfyUI's argparse accepts any unambiguous prefix.
 const OTHER_MODEL_PATH_STEMS: [&str; 3] = ["--extra-model", "--models", "--base"];
 
 /// Whether the command line `args` holds one of [`OTHER_MODEL_PATH_FLAGS`], whole or
@@ -313,7 +313,7 @@ mod tests {
             "--port",
             "8188"
         ])));
-        // Abbreviated, as argparse accepts (re-review N4).
+        // Abbreviated, as argparse accepts.
         for abbreviated in ["--base-dir", "--models-dir=m", "--extra-model", "--base"] {
             assert!(
                 names_other_model_paths(&args(&[abbreviated])),

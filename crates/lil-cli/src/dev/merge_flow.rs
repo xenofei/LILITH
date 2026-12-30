@@ -8,7 +8,7 @@
 //! is green ([`Wait::BeforeAuth`], owner decision 2026-10-27: CI takes longer than a wait with the
 //! key unlocked should last), and reads the PR again. A failure, a moved head, a PR that is no
 //! longer open, Ctrl+C during the wait or the wait running out asks nothing; from the end of the
-//! wait until you have authenticated, Ctrl+C ends lil at once, as it did before (review I-1).
+//! wait until you have authenticated, Ctrl+C ends lil at once, as it did before.
 //! Only then does it show
 //! you what it read the second time with the agent's summary and the independent audit (a review
 //! written by an agent that didn't make the change), and ask for your authentication: Windows
@@ -231,9 +231,9 @@ pub trait MergeFlowSteps {
     /// your authentication.
     fn interrupted(&self) -> bool;
     /// The batch's waits before your authentication are over, whether the last one passed or
-    /// stopped (a dropped PR): from here until you have authenticated, Ctrl+C ends lil at once
-    /// (review I-1). The single flow doesn't call it: a wait that passed has already released
-    /// Ctrl+C, and one that stopped ends the flow.
+    /// stopped (a dropped PR): from here until you have authenticated, Ctrl+C ends lil at once.
+    /// The single flow doesn't call it: a wait that passed has already released Ctrl+C, and one
+    /// that stopped ends the flow.
     fn waits_before_auth_over(&self);
 }
 
@@ -252,8 +252,8 @@ pub enum Wait {
     Guard { rerun: bool },
 }
 
-/// How a failed check reads while a newer run of its workflow is in progress on the same commit
-/// (ci-time review I-1): pending, never failed or passed.
+/// How a failed check reads while a newer run of its workflow is in progress on the same commit:
+/// pending, never failed or passed.
 pub const PENDING_NEWER_RUN: &str = "pending (a newer run is in progress)";
 
 /// The first required check other than [`GUARD_CHECK`] that already finished as anything but
@@ -316,12 +316,12 @@ pub fn moved_while_waiting(pr: u64, from: &str, to: &str, with_summary: bool) ->
     )
 }
 
-/// How many lines of the agent's summary are shown (re-review m3): a long one mustn't bury the
-/// independent audit below it.
+/// How many lines of the agent's summary are shown: a long one mustn't bury the independent
+/// audit below it.
 pub const SUMMARY_LINES: usize = 60;
 
-/// How many characters of the agent's summary are shown (re-review 2 n1): the window wraps long
-/// lines, so one long line could bury the audit too.
+/// How many characters of the agent's summary are shown: the window wraps long lines, so one
+/// long line could bury the audit too.
 pub const SUMMARY_CHARS: usize = 4_000;
 
 /// The part of `text` that is shown: at most `max_lines` lines and `max_chars` characters (the
@@ -396,8 +396,8 @@ fn flow(
     auth: &dyn Authenticator,
 ) -> Result<String> {
     let first = steps.facts()?;
-    // An approval is a standing grant for that commit (review round 1, I-3): it is posted only
-    // when the merge can follow, so a failed check stops the flow before you are asked.
+    // An approval is a standing grant for that commit: it is posted only when the merge can
+    // follow, so a failed check stops the flow before you are asked.
     refuse_failed(&first)?;
     // Owner decision 2026-10-27: CI takes longer than the wait with the key unlocked should
     // last, so the flow waits for it first, with nothing unlocked and nothing asked.
@@ -423,7 +423,7 @@ fn flow(
             break again;
         }
         // A check went back to pending or unreported since the wait (a green run re-run, say):
-        // wait again, within what is left of the same budget (review M-5).
+        // wait again, within what is left of the same budget.
         seen = again;
     };
     let mut shown = render_facts(&facts);
@@ -444,8 +444,8 @@ fn flow(
             "\nSummary of the change: (none: `lil dev merge` was run on its own; `lil dev merge-flow` adds the agent's summary)\n",
         ),
     }
-    // Review I-1: a Ctrl+C that came after the wait's last look still stops the flow before you
-    // are asked (from the end of that wait, Ctrl+C ends lil at once).
+    // A Ctrl+C that came after the wait's last look still stops the flow before you are asked
+    // (from the end of that wait, Ctrl+C ends lil at once).
     if steps.interrupted() {
         bail!(
             "stopped by Ctrl+C before your authentication; nothing was asked, approved or merged"
@@ -464,8 +464,8 @@ fn flow(
     outcome
 }
 
-/// How far [`approve_and_merge`] got with the approval, for a batch that a panic stopped
-/// (review m-3): what its report can say about the approval.
+/// How far [`approve_and_merge`] got with the approval, for a batch that a panic stopped: what
+/// its report can say about the approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Approval {
     /// Not posted: nothing to withdraw.
@@ -487,13 +487,13 @@ fn approve_and_merge(
     gate: &Authenticated,
     approval: &Cell<Approval>,
 ) -> Result<String> {
-    // The approval comes at the last moment (review round 2, I-2): every other required check
-    // must be green first, so a failure or the wait running out here posts nothing.
+    // The approval comes at the last moment: every other required check must be green first, so
+    // a failure or the wait running out here posts nothing.
     steps.wait_for_checks(facts, Wait::Others)?;
     // Every merge, protected files or not (owner decision 2026-10-26): the protected-test check
     // passes only once the App approved this exact head. From here on, any exit that doesn't
-    // merge withdraws the approval again, a panic included (review round 2, M-1); otherwise that
-    // commit could be merged later, by anyone who can call the merge API, without you.
+    // merge withdraws the approval again, a panic included; otherwise that commit could be
+    // merged later, by anyone who can call the merge API, without you.
     approval.set(Approval::MayStand);
     let posted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let guard_rerun = steps.post_approval(pem, facts)?;
@@ -667,16 +667,16 @@ pub enum Outcome {
 }
 
 /// What a batch did: each PR's outcome, in the order given, and the panic that stopped it, if
-/// one did. The caller tells the outcomes first, then goes on with the panic (review m-3: the
-/// report is escaped as every other line of the flow is).
+/// one did. The caller tells the outcomes first, then goes on with the panic (the report is
+/// escaped as every other line of the flow is).
 pub struct BatchEnd {
     pub outcomes: Vec<(u64, Outcome)>,
     pub panic: Option<Box<dyn std::any::Any + Send>>,
 }
 
 /// The files that decide which files are protected and how a merge is guarded. A PR that
-/// changes one is the last PR of its batch (review m-2): once it merges, a later PR's protected
-/// changes may be more than you were shown.
+/// changes one is the last PR of its batch: once it merges, a later PR's protected changes may
+/// be more than you were shown.
 pub const GUARD_SETTINGS: [&str; 2] = ["dev/protected-paths.txt", "dev/merge-guard.toml"];
 
 /// lil's line about one PR of a batch.
@@ -746,8 +746,8 @@ fn batch_text(prs: &[BatchPr], last: &[Option<Facts>], outcome: &[Option<Outcome
         if kept.len() == 1 { "" } else { "s" },
         order.join(", ")
     );
-    // Audit L-4: which PRs change protected files, from the same lines their facts show, before
-    // any PR's section. Never cut.
+    // Which PRs change protected files, from the same lines their facts show, before any PR's
+    // section. Never cut.
     for &i in &kept {
         let protected = last[i]
             .as_ref()
@@ -804,7 +804,7 @@ pub fn merge_batch(prs: &[BatchPr], auth: &dyn Authenticator) -> BatchEnd {
         "stopped by Ctrl+C before your authentication; nothing was asked, approved or merged";
     let dropped = |e: anyhow::Error| Some(Outcome::Dropped(format!("{e:#}")));
 
-    // The first read. A check that already failed leaves that PR out (review round 1, I-3).
+    // The first read. A check that already failed leaves that PR out.
     let mut first: Vec<Option<Facts>> = vec![None; n];
     for (i, p) in prs.iter().enumerate() {
         match p.steps.facts().and_then(|f| refuse_failed(&f).map(|()| f)) {
@@ -816,7 +816,7 @@ pub fn merge_batch(prs: &[BatchPr], auth: &dyn Authenticator) -> BatchEnd {
 
     // The wait for CI, with nothing unlocked and nothing asked (owner decision 2026-10-27),
     // PR by PR within one budget, then every PR still in the batch read again. A PR whose
-    // second read isn't green waits again, within what is left (review M-5).
+    // second read isn't green waits again, within what is left.
     let mut wait_from = first.clone();
     let mut last: Vec<Option<Facts>> = vec![None; n];
     loop {
@@ -870,10 +870,10 @@ pub fn merge_batch(prs: &[BatchPr], auth: &dyn Authenticator) -> BatchEnd {
     }
 
     // A PR that changes a file an earlier PR of the batch changes is left out: its CI ran on a
-    // main without that earlier PR. Both paths of a rename count (review I-1). Every PR after
-    // one that changes [`GUARD_SETTINGS`] is left out too (review m-2). A PR left out claims no
-    // files. Paths are compared in lower case (`str::to_lowercase`, Unicode's, which covers
-    // ASCII): paths that differ only in letter case are one file on Windows (audit L-1).
+    // main without that earlier PR. Both paths of a rename count. Every PR after one that
+    // changes [`GUARD_SETTINGS`] is left out too. A PR left out claims no files. Paths are
+    // compared in lower case (`str::to_lowercase`, Unicode's, which covers ASCII): paths that
+    // differ only in letter case are one file on Windows.
     let mut changed: Vec<(String, &str, u64)> = Vec::new();
     let mut settings: Option<(&str, u64)> = None;
     for (i, p) in prs.iter().enumerate() {
@@ -926,13 +926,12 @@ pub fn merge_batch(prs: &[BatchPr], auth: &dyn Authenticator) -> BatchEnd {
         return report(outcome, "");
     }
 
-    // Review I-1: a Ctrl+C that came after the last look still stops the batch before you are
-    // asked.
+    // A Ctrl+C that came after the last look still stops the batch before you are asked.
     if interrupted() {
         return report(outcome, ctrl_c);
     }
     let shown = batch_text(prs, &last, &outcome);
-    // Review m-1: the passphrase prompt names only the PRs left, as the window does.
+    // The passphrase prompt names only the PRs left, as the window does.
     let names: Vec<String> = kept.iter().map(|&i| format!("#{}", prs[i].pr)).collect();
     let what = match names.as_slice() {
         [one] => format!("merge PR {one}"),
@@ -974,7 +973,7 @@ pub fn merge_batch(prs: &[BatchPr], auth: &dyn Authenticator) -> BatchEnd {
                 break;
             }
             Err(panic) => {
-                // Review m-3: when the withdrawal itself didn't finish, say so, and what to do.
+                // When the withdrawal itself didn't finish, say so, and what to do.
                 let why = match approval.get() {
                     Approval::NotPosted => "lil stopped on an internal error before this PR's approval was posted; nothing was approved or merged for it".to_string(),
                     Approval::Told => "lil stopped on an internal error after this PR's approval was posted; the line above says what holds of it".to_string(),

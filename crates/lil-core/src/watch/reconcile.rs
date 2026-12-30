@@ -23,8 +23,8 @@
 //! - A [`Recorded`] whose `sha256` is empty (a pre-2b run file recorded without a hash, and no
 //!   generated hash) has nothing to compare a change with, so a `Changed` file is `Reindex`,
 //!   unless it is an [`Recorded::outside_addition`]: a file added to a sealed version folder
-//!   from outside (ruling Q32), which is a `HumanEdit` with an empty `previous_sha256` (then,
-//!   like any human edit, once per content).
+//!   from outside (ruling P2b-R32), which is a `HumanEdit` with an empty `previous_sha256`
+//!   (then, like any human edit, once per content).
 //! - An LFS pointer whose `oid` is the latest human edit's hash is `NotFetched`: that human
 //!   edit is what the pointer stands for, so it is recorded already and never pushed twice.
 
@@ -54,7 +54,7 @@ pub struct Recorded {
     pub last_human_edit: Option<String>,
     /// A file in a sealed `v<semver>/` (one with a `manifest.snapshot.json`) that the
     /// manifest's `hashes` doesn't list and the core never wrote: an outside addition to an
-    /// immutable version (ruling Q32). `sha256` is empty.
+    /// immutable version (ruling P2b-R32). `sha256` is empty.
     pub outside_addition: bool,
 }
 
@@ -437,7 +437,7 @@ mod tests {
             decide(&changed(SEALED, NEW), Some(&no_manifest), false),
             human(SEALED, NEW, OLD)
         );
-        // Ruling Q32: a file added to a sealed version from outside is a human edit with an
+        // Ruling P2b-R32: a file added to a sealed version from outside is a human edit with an
         // empty previous hash, recorded once; its removal is no `missing`.
         let added = Recorded {
             sha256: String::new(),

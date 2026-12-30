@@ -27,10 +27,11 @@
 //!    changed, missing or needs-repair path;
 //! 4. marks its fences handled ([`Watcher::fence`]).
 //!
-//! **The suite's own moves are never `missing`.** A removal under an asset whose version lock
-//! is held (a sign-off between `seal` and its Record stage) waits on its own task for the lock,
-//! then reconciles that asset folder against the manifest the sign-off wrote. A fence waits for
-//! those tasks too.
+//! **The suite's own moves are never `missing`.** A file the store is replacing is parked by the
+//! index until its name is taken again. A removal under an asset whose version lock is held (a
+//! sign-off between `seal` and its Record stage) waits on its own task for the lock, then
+//! reconciles that asset folder against the manifest the sign-off wrote. A fence waits for those
+//! tasks too.
 //!
 //! **Git** (ARCH-083). `index.lock` appearing (or any event of it) or `HEAD` changing sets the
 //! store's git flag and publishes `{kind:"git_paused"}`. Where `.git` is a `gitdir:` file (a
@@ -46,18 +47,19 @@
 //! **Actions.** `HumanEdit` pushes `{path, sha256, previous_sha256, date, actor?}` to the
 //! manifest's `human_edits` (asset-relative path, bare hex, UTC date of the detection; `actor`
 //! when the change was reported with one, below) and publishes `asset:` `{kind:"human_edit"}`;
-//! `NeedsRepair` and `Missing` set the file's state and publish `{kind:"needs_repair"}` and
-//! `{kind:"missing", path}`. Every decision runs under one lock, and
+//! `NeedsRepair` sets the file's state and publishes `{kind:"needs_repair"}`; `Missing`
+//! publishes `{kind:"missing", path}` unless the row the scan called `missing` no longer is.
+//! Every decision runs under one lock, and
 //! a hash equal to the latest human edit is recorded already, so an edit is pushed once
 //! however often it is seen (a batch, `lil notify`, an overflow rescan, the verification after a
 //! cold rebuild).
 //!
 //! **Who made a change** (CORE-034; P4b-R16). Only a report names one: [`Watcher::notify`]
 //! takes the reporter's actor (`watch.notify` computes it; the watcher never maps a caller).
-//! - A report attributes only the files it names exactly (by path key; audit fix round 1, M1).
-//!   A folder it names is reconciled with its whole subtree, but the changes found there get
-//!   no actor, as the watcher's own decisions don't: they stay human edits. So naming a
-//!   folder never makes your pending edits an agent's, nor an agent's yours.
+//! - A report attributes only the files it names exactly (by path key). A folder it names is
+//!   reconciled with its whole subtree, but the changes found there get no actor, as the
+//!   watcher's own decisions don't: they stay human edits. So naming a folder never makes your
+//!   pending edits an agent's, nor an agent's yours.
 //! - The human edits recorded by the decisions of the files given get that `actor`. That holds
 //!   for a decision made later too: the actor goes with a file deferred to the post-git
 //!   rescan, with a file waiting for a held version lock, and with a read of the file the index
@@ -71,26 +73,27 @@
 //!   - the reporters of deferred and parked files, and the claim records below, live in memory
 //!     only: a core restart during a git pause, a held version lock or a parked read drops
 //!     them, and those changes are then recorded with no actor.
-//! - A **claim** (fix round 1, I2): the watcher's own batch usually records an agent's write
-//!   before the agent's report comes, with no actor. The report's actor is filled into that
-//!   entry only when all of these hold: the actor is an agent's (`claude_code`, `tether`,
-//!   `director`); the entry has no actor; its hash is the file's current one; and the watcher
-//!   recorded it at most [`CLAIM_WINDOW`] before the report (the core's clock, kept in
-//!   memory). The window counts to the report, also when the report waits for git or a
-//!   version lock and the claim runs after it. Otherwise it stays a human edit, which only
-//!   your relabel changes (OD-10). The first claim wins.
+//! - A **claim**: the watcher's own batch usually records an agent's write before the agent's
+//!   report comes, with no actor. The report's actor is filled into that entry only when all of
+//!   these hold: the actor is an agent's (`claude_code`, `tether`, `director`); the entry has no
+//!   actor; its hash is the file's current one; and the watcher recorded it at most
+//!   [`CLAIM_WINDOW`] before the report (the core's clock, kept in memory). The window counts to
+//!   the report, also when the report waits for git or a version lock and the claim runs after
+//!   it. Otherwise it stays a human edit, which only your relabel changes (OD-10). The first
+//!   claim wins.
 //! - An entry that has an actor keeps it: an agent edit is never later made a human one. What
 //!   the watcher sees by itself and the verification record no actor.
 //!
 //! **Instruction files** (CORE-040). Each reconcile's changed, removed and missing paths with a
 //! component Claude Code loads ([`is_instruction_name`]; never in a `.git` folder) publish
 //! `{kind: "instruction_file", path, change}` on `workspace`: `change` is `created`,
-//! `modified`, `renamed` (the batch's first event of the path) or `deleted`, and `modified` for
-//! a change no event named (a rescan's). The suite's own write isn't one: the index's update
-//! from the store's write keeps it out of the changed paths, and a write the index hasn't seen
-//! (one the reconcile meets before that update, or whose update was lost, as at a crash) is
-//! told by the hash the store accepts as its own ([`Store::accepts_as_own`]); either way it
-//! publishes nothing.
+//! `modified`, `renamed` (the batch's first event of the path) or `deleted`; `created` too for a
+//! file found through its new folder, and `modified` for a change no event named (a rescan's).
+//! A parked file keeps its word until it is announced or no longer parked. The suite's own write
+//! isn't one: the index's update from the store's write keeps it out of the changed paths, and a
+//! write the index hasn't seen (one the reconcile meets before that update, or whose update was
+//! lost, as at a crash) is told by the hash the store accepts as its own
+//! ([`Store::accepts_as_own`]); either way it publishes nothing.
 
 pub mod git;
 pub mod reconcile;
@@ -261,8 +264,9 @@ struct Shared {
     unavailable: AtomicBool,
     /// Wakes the loop when git starts outside a batch (`lil notify`, the verification).
     wake: Notify,
-    /// The first event of each instruction-named path since its last announcement, by path
-    /// key: `created`, `modified` or `renamed` (module docs, "Instruction files").
+    /// The first event of each instruction-named path since its last announcement, and
+    /// `created` for every other new path (it may be a folder), by path key: `created`,
+    /// `modified`, `renamed` or `deleted` (module docs, "Instruction files").
     instruction_changes: Mutex<HashMap<String, &'static str>>,
     /// The parked paths' re-check runs after each batch and on the index's ticks: only its
     /// first failure after a success is reported.
@@ -542,8 +546,8 @@ impl Watcher {
 
     /// The background tick's re-check of the index's parked paths due at `now` (the index
     /// clock's time, [`Index::retry_parked_due`]), decided as after a batch: a hold that ends is
-    /// caught without another file event (audit M-1). Nothing while git works: the post-git
-    /// rescan reads everything.
+    /// caught without another file event. Nothing while git works: the post-git rescan reads
+    /// everything.
     pub async fn retry_parked_due(&self, now: Duration) {
         let s = &self.shared;
         let _apply = s.apply.lock().await;
@@ -854,7 +858,8 @@ impl Shared {
                 Class::GitLock | Class::GitHead => self.git_activity(),
                 Class::Ignored => {}
                 Class::Path => {
-                    if instruction_path(&path) {
+                    // A folder's own word stands for the files found through it.
+                    if instruction_path(&path) || change == "created" {
                         lock(&self.instruction_changes)
                             .entry(path_key(path.as_str()))
                             .or_insert(change);
@@ -891,8 +896,19 @@ impl Shared {
         }
         if !busy {
             // What no report named (the store's own writes, which the index already has) is
-            // forgotten; while git works, the post-git rescan still needs it.
-            lock(&self.instruction_changes).clear();
+            // forgotten, except the word of a file that is only parked; while git works, the
+            // post-git rescan still needs all of it.
+            let parked: HashMap<String, &'static str> = self
+                .index
+                .parked_keys()
+                .into_iter()
+                .filter_map(|key| {
+                    let path = WsPath::from_disk(key.clone());
+                    let word = instruction_path(&path).then(|| self.change_word(&path))?;
+                    word.map(|word| (key, word))
+                })
+                .collect();
+            *lock(&self.instruction_changes) = parked;
         }
         self.fences.send_modify(|s| s.seen.extend(fences));
 
@@ -1016,8 +1032,7 @@ impl Shared {
                 let decided = self.decide_report(&report, &[]).await;
                 self.apply_all(decided).await;
                 // A read the index no longer parks was decided (and took its reporter), or
-                // given up by this re-check (audit L1): its reporter goes, so it never labels a
-                // later edit.
+                // given up by this re-check: its reporter goes, so it never labels a later edit.
                 let still = self.index.parked_keys();
                 lock(&self.parked_actors).retain(|key, _| still.contains(key));
             }
@@ -1053,7 +1068,7 @@ impl Shared {
     }
 
     /// The reporter of a path a report defers: `actor`, with the claim window measured now,
-    /// at the report (N1).
+    /// at the report.
     fn reporter(&self, path: &WsPath, actor: &Actor) -> Reporter {
         Reporter {
             actor: actor.clone(),
@@ -1218,10 +1233,22 @@ impl Shared {
         }
     }
 
+    /// The word for the change of `path`: its own first event's, else `created` when it was
+    /// found through a folder that is new.
+    fn change_word(&self, path: &WsPath) -> Option<&'static str> {
+        let words = lock(&self.instruction_changes);
+        let key = path_key(path.as_str());
+        let mut folders = std::iter::successors(key.rsplit_once('/'), |(d, _)| d.rsplit_once('/'));
+        words.get(&key).copied().or_else(|| {
+            folders
+                .any(|(folder, _)| words.get(folder) == Some(&"created"))
+                .then_some("created")
+        })
+    }
+
     /// Publishes `instruction_file` for each changed, removed or missing path of `report` with
     /// an instruction-named component, unless the store wrote it (module docs, "Instruction
-    /// files"). The batch's first event of the path names the change; removed and missing are
-    /// `deleted`.
+    /// files"). [`Shared::change_word`] names the change; removed and missing are `deleted`.
     async fn announce_instruction_files(&self, report: &ReconcileReport) {
         let gone = report.removed.iter().chain(&report.missing);
         let mut announced: Vec<(WsPath, &'static str)> = gone
@@ -1247,7 +1274,8 @@ impl Shared {
             announced.push((path.clone(), "modified"));
         }
         for (path, default) in announced {
-            let seen = lock(&self.instruction_changes).remove(&path_key(path.as_str()));
+            let seen = self.change_word(&path);
+            lock(&self.instruction_changes).remove(&path_key(path.as_str()));
             let change = match (default, seen) {
                 ("modified", Some(seen)) if seen != "deleted" => seen,
                 _ => default,
@@ -1368,7 +1396,7 @@ impl Shared {
                 let (mut pending, generated) =
                     self.store.own_hashes(path).await.unwrap_or_default();
                 if entry.is_none() && generated.is_none() && pending.is_empty() {
-                    // Ruling Q32: nothing records a file in a sealed version, so it was added
+                    // Ruling P2b-R32: nothing records a file in a sealed version, so it was added
                     // from outside.
                     if kind == FileKind::Sealed && self.in_sealed_version(path).await {
                         let manifest = self.manifest_path(path).await;
@@ -1519,18 +1547,24 @@ impl Shared {
                     self.defer_asset(project, asset, path.clone(), reporter);
                     return;
                 }
-                let noted = self.index.set_state(&path, FileState::Missing).await;
-                if noted.is_ok() {
-                    self.index.passed(Op::of("index.note_missing"));
-                }
-                if let Err(e) = noted {
-                    tracing::warn!(path = %path, error = %e, "a missing file couldn't be recorded");
-                    let diagnostics = self.store.diagnostics();
-                    diagnostics.report(
-                        &codes::INDEX_UNAVAILABLE, Op::of("index.note_missing"),
-                        &format!("The index couldn't note that a file is missing, so lists may not show it yet ({e}): {path}"),
-                        json!({"path": path.as_str()}),
-                    );
+                // The scan has written the state. A store write may have settled the row since:
+                // then the file is there, and nothing is set back or announced.
+                match self.index.still_missing(&path).await {
+                    Ok(missing) => {
+                        self.index.passed(Op::of("index.note_missing"));
+                        if !missing {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(path = %path, error = %e, "the row of a missing file couldn't be read again");
+                        let diagnostics = self.store.diagnostics();
+                        diagnostics.report(
+                            &codes::INDEX_UNAVAILABLE, Op::of("index.note_missing"),
+                            &format!("The index couldn't be asked whether a file is still missing, so lists may lag ({e}): {path}"),
+                            json!({"path": path.as_str()}),
+                        );
+                    }
                 }
                 tracing::info!(path = %path, "a file the suite expects disappeared outside it");
                 self.publish_asset(
@@ -1666,7 +1700,7 @@ impl Shared {
                 if actor.is_none() && pushed.load(Ordering::SeqCst) {
                     let now = self.store.clock().monotonic();
                     let mut unclaimed = lock(&self.unclaimed);
-                    // Pruned on every insert too (audit L4): it never grows past the window.
+                    // Pruned on every insert too: it never grows past the window.
                     unclaimed.retain(|_, (_, at)| now.saturating_sub(*at) <= CLAIM_WINDOW);
                     unclaimed.insert(path_key(path.as_str()), (sha256.to_string(), now));
                 }
@@ -1830,8 +1864,8 @@ impl Shared {
     }
 
     /// The reads a deferred reconcile parked keep the reporter of their path (or of a folder
-    /// above it) until their next decision (N2), and leave `decided`: a parked read is decided
-    /// by its re-check, not from the row it left as it was.
+    /// above it) until their next decision, and leave `decided`: a parked read is decided by its
+    /// re-check, not from the row it left as it was.
     fn keep_parked_reporters(
         &self,
         report: &ReconcileReport,

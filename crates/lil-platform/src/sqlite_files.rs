@@ -1,6 +1,6 @@
 //! A SQLite database's files, looked at and set aside from outside (CORE-004, owner decision 5):
 //! the one home of these helpers for `lil doctor` (`lil-client`) and the core's state databases
-//! (`lil-core`), so a fix to one is a fix to both (plan-2b Minor 6).
+//! (`lil-core`), so a fix to one is a fix to both.
 //!
 //! - [`beside`] names a side file: `state.db` → `state.db-wal`.
 //! - [`has_hot_journal`] and [`orphan_sidecars`] read metadata and at most 8 bytes.

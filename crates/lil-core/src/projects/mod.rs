@@ -263,9 +263,9 @@ pub(crate) async fn needs_repair_beside_the_index(
 /// `project.status`'s `moved` and `duplicates` (Appendix H "Moved and copied folders"), from
 /// the index's `repair` column, workspace-wide: a folder moved from or into another project
 /// counts in both, and a project is matched without regard to case (a folder moved into
-/// `projects/Harbor/` counts under `harbor`; ruling T8 M1). A group of duplicates is the
-/// folders sharing a creation UUID, joined with the folder a `copy` names as its `other` (a
-/// copy with a UUID of its own beside its live original; ruling T8 I1).
+/// `projects/Harbor/` counts under `harbor`). A group of duplicates is the folders sharing a
+/// creation UUID, joined with the folder a `copy` names as its `other` (a copy with a UUID of
+/// its own beside its live original).
 async fn moves_and_copies(
     ws: &OpenWorkspace,
     project: &str,

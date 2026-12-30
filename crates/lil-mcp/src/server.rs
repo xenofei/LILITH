@@ -19,10 +19,10 @@ use lil_protocol::lowering::{
 use lil_protocol::{EffectClass, ErrorBody, Outcome, ToolDescriptor, ToolOutput};
 use rmcp::ErrorData as McpError;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    InitializeResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
-    ResourceContents, ServerCapabilities, ServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestParams, CompleteResult,
+    ContentBlock, Implementation, InitializeResult, ListPromptsResult, ListResourcesResult,
+    ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+    ReadResourceResult, Resource, ResourceContents, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
 use rmcp::{RoleServer, ServerHandler};
@@ -154,16 +154,14 @@ fn mcp_tool(d: &ToolDescriptor) -> Result<Tool, McpError> {
         .map_err(|e| McpError::internal_error(format!("tool {}: {e}", d.name), None))
 }
 
-/// A lowered result as an MCP `CallToolResult`: the text blocks, and `structuredContent`.
+/// A lowered result as an MCP `CallToolResult`: the text blocks alone (ARCH-039).
 fn call_result(lowered: McpResult) -> CallToolResult {
     let content = lowered.text.into_iter().map(ContentBlock::text).collect();
-    let mut result = if lowered.is_error {
+    if lowered.is_error {
         CallToolResult::error(content)
     } else {
         CallToolResult::success(content)
-    };
-    result.structured_content = lowered.structured;
-    result
+    }
 }
 
 /// An error result `lil-mcp` makes itself.
@@ -261,7 +259,7 @@ impl ServerHandler for LilServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
         // On an incompatible or unreachable core only `lil_status` is exposed (ARCH-014,
-        // AI-108; review M3).
+        // AI-108).
         if !matches!(self.link.link().await, Link::Connected(_)) {
             return Ok(ListResourcesResult::with_all_items(Vec::new()));
         }
@@ -296,6 +294,25 @@ impl ServerHandler for LilServer {
             meta: None,
         };
         Ok(ReadResourceResult::new(vec![contents]).into())
+    }
+
+    /// None. Without this `rmcp` answers a client that asks although the capability isn't
+    /// declared with "method not found".
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        Ok(ListPromptsResult::default())
+    }
+
+    /// None, as [`Self::list_prompts`].
+    async fn complete(
+        &self,
+        _request: CompleteRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CompleteResult, McpError> {
+        Ok(CompleteResult::default())
     }
 }
 

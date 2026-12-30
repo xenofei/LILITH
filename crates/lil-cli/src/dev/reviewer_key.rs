@@ -37,7 +37,7 @@ pub enum KeyError {
     /// Windows Hello couldn't unlock the key: a failed call, or a Hello file it doesn't open.
     Unavailable,
     /// You chose "Deny" in the LILITH window, closed it, or chose nothing in time: a refusal,
-    /// never a reason to ask for the passphrase instead (Task 28 fix round 2).
+    /// never a reason to ask for the passphrase instead.
     Denied,
 }
 
@@ -287,4 +287,27 @@ pub fn decrypt_key(blob: &[u8], passphrase: &str) -> Result<Vec<u8>> {
         .read_to_end(&mut pem)
         .map_err(|_| KeyError::Damaged)?;
     Ok(std::mem::take(&mut *pem))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `old-reviewer-key.toml` holds: no App's key, and a passphrase made for this file only.
+    const PEM: &[u8] =
+        b"-----BEGIN PRIVATE KEY-----\nno App's key, for one test only\n-----END PRIVATE KEY-----\n";
+    const PASS: &str = "for-this-test-only-66475d845aca8316";
+
+    /// A new version of the age library must open the key files that older ones wrote: the real
+    /// key is in such a file, and without it no merge can be approved.
+    #[test] // spec: QA-020
+    fn a_key_file_of_the_old_library_opens() {
+        let text = include_str!("../../tests/fixtures/old-reviewer-key.toml");
+        let key = ReviewerKeyFile::from_toml(text).unwrap();
+        assert_eq!((key.app_id, key.installation_id), (123, 456));
+        assert_eq!(header_work_factor(&key.encrypted_pem), Some(WORK_FACTOR));
+        assert_eq!(decrypt_key(&key.encrypted_pem, PASS).unwrap(), PEM);
+        let wrong = decrypt_key(&key.encrypted_pem, "another passphrase").unwrap_err();
+        assert_eq!(wrong.downcast_ref(), Some(&KeyError::WrongPassphrase));
+    }
 }

@@ -56,6 +56,11 @@ place = "workspace:{workspace}"
 fixture = "sealed_file_changed"
 
 [[mode]]
+code = "integrity.mismatch"
+place = "workspace:{workspace}"
+fixture = "sealed_file_changed_and_checked"
+
+[[mode]]
 code = "cap.reservations_held"
 place = "process:lil-core"
 fail_point = "caps.before_repair=io"

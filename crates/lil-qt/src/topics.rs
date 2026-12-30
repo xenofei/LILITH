@@ -1,5 +1,5 @@
-//! QML's topic subscriptions (APP-028; review I-1, re-review R-M1): a count per topic, and
-//! whether the session holds the topic.
+//! QML's topic subscriptions (APP-028): a count per topic, and whether the session holds the
+//! topic.
 //!
 //! - The session subscribes a topic for its first QML subscriber and unsubscribes it after the
 //!   last ([`Topics::subscribe`], [`Topics::unsubscribe`] say when).
@@ -152,8 +152,8 @@ mod tests {
         assert_eq!(t.count("jobs"), 0);
     }
 
-    /// Re-review R-M1: a failed subscribe is sent again by the next subscriber, or on the next
-    /// connection; a failure of an older subscribe changes nothing.
+    /// A failed subscribe is sent again by the next subscriber, or on the next connection; a
+    /// failure of an older subscribe changes nothing.
     #[test] // spec: APP-028
     fn a_failed_subscribe_is_sent_again() {
         let mut t = Topics::new();

@@ -838,9 +838,8 @@ TestCase {
         verify(findChild(late, "zoomNoPreviewText").visible)
     }
 
-    // Second audit N-1: a ready PNG that can't be loaded (the cache's clean-up removed it) is
-    // forgotten and asked for again, once, as ThumbImage does; a second failure for the same path is
-    // the icon.
+    // A ready PNG that can't be loaded (the cache's clean-up removed it) is forgotten and asked for
+    // again, once, as ThumbImage does; a second failure for the same path is the icon.
     function test_a_gone_cached_file_is_asked_for_again_once() { // spec: APP-038
         const core = fakeCore()
         const p = "projects/p/x.png"
@@ -866,8 +865,8 @@ TestCase {
         tryVerify(() => openRequests(core).some(c => c.args.items[0].path === p2), 5000, "asked again")
         compare(answer(core, p2, 1024, png.r1024), 1)
         tryCompare(healed, "pictureState", "ready", 5000)
-        // Healed, a later loss of the same path is asked again once more (the review's L-1): its
-        // file rewritten, the re-render gone too.
+        // Healed, a later loss of the same path is asked again once more: its file rewritten, the
+        // re-render gone too.
         const asked2 = () => requests(core).filter(c => c.args.items[0].path === p2).length
         const before = asked2()
         Thumbs.forget(p2)
@@ -1387,7 +1386,7 @@ TestCase {
         compare(speed.Accessible.description, "The wheel zooms, a drag pans.")
     }
 
-    // ---- a quick run of paths (the audit's M-2) --------------------------------------------------
+    // ---- a quick run of paths --------------------------------------------------------------------
 
     function test_a_quick_run_of_paths_asks_for_the_first_and_the_last() { // spec: APP-038, P4c-R14
         const core = fakeCore()
@@ -1455,7 +1454,7 @@ TestCase {
         verify(!view._askAfterRest, "a path after an empty one asks at once")
     }
 
-    // ---- the audit's M-3, L-1, L-2, L-6, L-7 -----------------------------------------------------
+    // ---- a known original, a follower and its leader, a view shown again -------------------------
 
     function test_a_known_original_zoomed_past_full_asks_nothing_more() { // spec: APP-038, P4c-R14
         const core = fakeCore()

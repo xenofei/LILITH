@@ -37,40 +37,44 @@
 //!   holds a destination already**, and **an id no destination has**, to `backup.run`,
 //!   `backup.list`, `backup.destination_remove` and `backup.restore`: the same test.
 //! - **An add of a drive whose last add is being undone, and a retry of that add with its key**
-//!   (`backup.busy`): `core/backup_tools.rs`
+//!   (`backup.busy`): `core/backup_tools/add.rs`
 //!   `an_add_being_undone_is_never_replayed_and_its_drive_waits`. A retry with its key of an add
 //!   whose answer isn't settled yet (`backup.busy`), and of an undone add whose key couldn't be
 //!   released (`state.unavailable`): `a_retry_while_an_adds_answer_is_unsettled_is_refused` and
 //!   `an_undone_adds_key_that_cant_be_released_stays_refused`; with no record to give its
-//!   label, "Nothing was added. Add the backup drive again.":
+//!   label, "Nothing was added. Add the backup drive again.": `core/backup_tools/left.rs`
 //!   `a_held_key_with_no_record_is_refused_in_words_naming_no_drive`. A retry with its key of an add
 //!   in a workspace whose open couldn't release that key (`state.unavailable`), and of any
 //!   stored add in a workspace opened while the new drives' marks couldn't be read
-//!   (`state.unavailable`): `a_pending_key_that_cant_be_released_is_refused_till_a_retry_releases_it`
+//!   (`state.unavailable`): `core/backup_tools/replay.rs`
+//!   `a_pending_key_that_cant_be_released_is_refused_till_a_retry_releases_it`
 //!   and `while_the_marks_are_unreadable_an_adds_replay_is_refused`. A retry with its key of
 //!   an add whose destination has no record now, undone or removed since
 //!   (`state.unavailable`): `an_undone_adds_replay_after_a_re_add_is_refused_by_content`.
 //! - **Every job plan 6c runs**: its kind's words ("Backup", "Restore from backup", "Integrity
 //!   check") and each phase's (a run's and a restore's keys, through `lil_protocol::words`, the
 //!   map the Jobs panel and `lil` share), and the words of each error it can end with:
-//!   `core/backup_tools.rs` `every_6c_job_kind_phase_and_error_has_owner_words`; as the Jobs
-//!   panel shows them, `tst_jobs_panel.qml`
+//!   `core/backup_tools/owner_words.rs` `every_6c_job_kind_phase_and_error_has_owner_words`; as
+//!   the Jobs panel shows them, `tst_jobs_panel.qml`
 //!   `test_backup_restore_and_integrity_jobs_read_as_words`. The six warning lines of the
 //!   status: `every_warning_status_line_is_appendix_ls`. An undo whose record stays (a live one,
 //!   or a start's) gets "LILITH couldn't finish undoing the add of <label>. …" till the retry
-//!   finishes it: `a_live_undo_whose_record_stays_is_finished_by_the_retry` and
+//!   finishes it: `core/backup_tools/left.rs`
+//!   `a_live_undo_whose_record_stays_is_finished_by_the_retry` and
 //!   `an_unseen_add_whose_record_stays_is_never_used`. An add of a drive whose earlier undone
 //!   add's entry or folders can't be removed first gets "LILITH is still finishing undoing an
 //!   earlier add of a backup drive. …": `an_unseen_add_whose_entry_stays_is_finished_by_the_retry`.
 //!   A left drive while the list of backup drives can't be read gets "LILITH couldn't read its
 //!   list of backup drives. …": `a_left_drive_whose_list_cant_be_read_names_no_drive`. The builders of
-//!   6c's messages, against Appendix D: `every_6c_message_builder_has_appendix_ds_words`.
-//!   Marks a start couldn't read refuse an
-//!   add till the next start: `marks_a_start_couldnt_read_refuse_an_add_till_the_next_start`.
+//!   6c's messages, against Appendix D: `core/backup_tools/owner_words.rs`
+//!   `every_6c_message_builder_has_appendix_ds_words`. Marks a start couldn't read refuse an
+//!   add till the next start: `core/backup_tools/keys_and_marks.rs`
+//!   `marks_a_start_couldnt_read_refuse_an_add_till_the_next_start`.
 //! - **Every `backup.tool` main line**: one plain line for each way a restic call ends
 //!   (`restic::End`, through `run::end_line`), " Details below." after it when restic said why,
 //!   and LILITH's own lines (no backup saved, no repository named, a folder a restore has no
-//!   place for), read from every `backup.tool` site of 6c's sources: `core/backup_tools.rs`
+//!   place for), read from every `backup.tool` site of 6c's sources:
+//!   `core/backup_tools/owner_words.rs`
 //!   `every_backup_tool_line_is_plain_and_appendix_ls`. As runs, checks and `lil doctor` give
 //!   them: `core/backup_run.rs`
 //!   `a_failed_step_after_the_backup_is_a_warning_and_a_failed_check_is_due_again` and
@@ -82,12 +86,12 @@
 //!   `tst_backups.qml` `test_a_backup_tools_detail_is_collapsed_under_its_line`), and lil's
 //!   "Details: " line is `lil backup`'s (`an_errors_detail_follows_on_a_details_line`). A
 //!   caller that gets no detail gets the plain line without " Details below.":
-//!   `core/backup_tools.rs` `an_mcp_callers_status_has_the_plain_line_and_no_detail`, and in
-//!   jobs (`job.wait`, `jobs.list`, job events)
+//!   `core/backup_tools/agents.rs` `an_mcp_callers_status_has_the_plain_line_and_no_detail`, and
+//!   in jobs (`job.wait`, `jobs.list`, job events)
 //!   `an_mcp_callers_jobs_have_the_plain_line_and_no_detail`.
 //! - **Every `backups` event's owner text**: `backup_changed`'s status `line` and
 //!   `integrity_mismatch`'s `message` ("A sealed file or a database no longer matches its
-//!   record. Restore it from a backup."): `core/backup_tools.rs`
+//!   record. Restore it from a backup."): `core/backup_tools/owner_words.rs`
 //!   `every_owner_visible_backups_event_carries_its_words`.
 //! - **Restoring from a backup whose record of where its local data goes is damaged**: an item
 //!   naming a folder LILITH doesn't know, one naming no folder, a path that leads out of its
@@ -106,29 +110,30 @@
 //!   unreadable and linked as `lil doctor`'s line, `core/doctor_tool.rs`
 //!   `doctor_checks_restic_against_its_pin`, through `check`.
 //! - **The reconnect refusals**, through `backup/reconnectable` and `backup/reconnect`
-//!   (`core/backup_tools.rs`, the `reconnect_*` tests, through `reconnect` and `reconnectable`):
-//!   a wrong password, another password than the others', a drive still checked, the marks
-//!   unread or a run out, a password without a sheet's shape, an entry or record that can't be
-//!   saved, an agent's session. Through `lil backup reconnect`: no terminal, a password without
-//!   a sheet's shape, a wrong password, no backups on a connected drive, `cli/backup_cli.rs`
+//!   (`core/backup_tools/reconnect.rs`, the `reconnect_*` tests, through `reconnect` and
+//!   `reconnectable`): a wrong password, another password than the others', a drive still
+//!   checked, the marks unread or a run out, a password without a sheet's shape, an entry or record
+//!   that can't be saved, an agent's session. Through `lil backup reconnect`: no terminal, a
+//!   password without a sheet's shape, a wrong password, no backups on a connected drive,
+//!   `cli/backup_cli.rs`
 //!   `reconnects_refusals_name_nothing_internal`.
 //! - **`lil doctor`'s backup lines**: every state of a drive and of the newest backup in
 //!   `core/backup_tools/doctor.rs`'s `the_doctor_*` tests, through `backup_lines` (opens, not
-//!   connected, a password that doesn't open it, unreadable, another drive than the one added,
-//!   its last check's problem, old backups not removed, unopened while a run or a reconnect is
-//!   out, still checked, records unreadable; none yet, just now, days ago); no drive yet and
+//!   connected, connected without its backups, a password that doesn't open it, unreadable,
+//!   another drive than the one added, its last check's problem, old backups not removed,
+//!   unopened while a run or a reconnect is out, still checked, records unreadable; none yet, just now, days ago); no drive yet and
 //!   none yet in `core/doctor_tool.rs`. As `lil` prints them: opens, a password that doesn't open
 //!   it, unreadable, not connected, the tool's and the newest backup's lines,
 //!   `cli/backup_cli.rs` `lil_doctors_backup_lines_name_nothing_internal`; the line it says
 //!   before them, `lil_doctor_says_the_backup_checks_may_take_a_while_before_they_run`.
 //! - **`backup/sheet_shown`'s refusals**: another session's, an id no add has, late while the
-//!   add is undone and once it is, `core/backup_tools.rs`
+//!   add is undone and once it is, `core/backup_tools/sheet.rs`
 //!   `an_acknowledgement_from_another_session_is_refused`,
 //!   `an_acknowledgement_while_the_add_is_undone_is_refused` and
 //!   `a_late_acknowledgement_is_refused_and_the_add_undone`. What the panel shows when it is
 //!   refused: `tst_backups.qml` `test_a_refused_acknowledgement_replaces_the_sheet`. When the
 //!   acknowledgement gets no answer and `backup/add_state` then reads `stood` or `undone`:
-//!   `core/backup_tools.rs`
+//!   `core/backup_tools/sheet.rs`
 //!   `an_acknowledgement_whose_answer_is_lost_stands_and_one_lost_before_it_counts_is_undone`;
 //!   the panel's words, in `tst_backups.qml`'s `test_an_unanswered_acknowledgement_*`. The
 //!   panel's lines under the sheet while it asks (slow, a drive away, a drive it can't read):
@@ -136,11 +141,11 @@
 //!   `test_the_cores_reason_shows_under_the_sheet`; under the panel's status once the sheet is
 //!   closed, and the lost words in its banner:
 //!   `test_a_sheet_closed_while_undecided_leaves_the_line_in_the_panel`.
-//! - **`lil`'s add, refused** (only the app adds a drive): `core/backup_tools.rs`
+//! - **`lil`'s add, refused** (only the app adds a drive): `core/backup_tools/add.rs`
 //!   `lil_cant_add_a_drive_the_panel_does_and_a_remove_keeps_the_backups`, and as `lil call`
 //!   prints it, `cli/backup_cli.rs` `lil_call_cant_add_a_backup_drive`.
 //! - **The refusals while a drive a stopped core left is checked** (away, unreadable, held), as
-//!   the retries leave them: `core/backup_tools.rs`
+//!   the retries leave them: `core/backup_tools/left.rs`
 //!   `a_left_add_is_decided_once_its_drive_is_back_with_no_restart`,
 //!   `a_left_add_whose_undo_failed_is_decided_again_by_the_retry` and
 //!   `a_left_add_whose_key_was_held_is_decided_once_the_key_is_released`, through `add_refused`;
@@ -148,11 +153,11 @@
 //!   `a_connected_drive_is_never_told_to_be_connected` and
 //!   `a_refusal_for_a_left_drive_reads_no_volume`.
 //! - **`backup/add_state`'s refusals** (an id that isn't one, a session without `backups.v1`):
-//!   `core/backup_tools.rs` `add_state_of_an_id_never_added_is_undone`.
+//!   `core/backup_tools/sheet.rs` `add_state_of_an_id_never_added_is_undone`.
 //! - **The refusals while an add waits for its sheet** (`backup.busy`): an add of another drive
-//!   at its ask, `backup/reconnectable` and `backup/reconnect`, `core/backup_tools.rs`
+//!   at its ask, `backup/reconnectable` and `backup/reconnect`, `core/backup_tools/sheet.rs`
 //!   `while_an_add_waits_for_its_sheet_others_are_refused_and_a_remove_goes_ahead`; an add
-//!   approved, `two_adds_at_once_make_one_password`.
+//!   approved, `core/backup_tools/add.rs` `two_adds_at_once_make_one_password`.
 //! - **`backup/password`'s refusals** (the guard's, and an id that isn't one):
 //!   `core/backup_password.rs` `the_guard_comes_before_the_destination_is_looked_up`.
 //! - **The integrity lines**: the give-way line, `core/integrity.rs`
@@ -167,12 +172,15 @@
 //! - **A backup run's message**: every run `core/backup_run.rs` waits for, through `words`
 //!   (busy, a stale lock, a partial backup, the checks before restic, a failed step or second
 //!   pass, an unknown id, a tag that isn't `manual`, a workspace this core doesn't hold).
+//! - **The README on a backup drive**: its words against Appendix L in the core's
+//!   `backup/readme.rs`; the report when it can't be written in `core/backup_run/readme.rs`.
 //! - **What `lil backup run`, `list` and `restore` print**, on stdout and stderr, through
 //!   `printed_words` in `cli/backup_cli.rs`: no core, no destination, each drive's phases and
 //!   outcome, a partial backup's files, a failed drive, an unknown id, the human status, a
 //!   drive's backups, a drive not connected, a restore's result and a folder that isn't empty.
-//! - Besides, every refusal `core/backup_tools.rs` reads through `code`, `add_refused` and
-//!   `checking_words`, and every ended job's error and line `core/backup_restore.rs` waits for.
+//! - Besides, every refusal `core/backup_tools.rs` and its parts read through `code`,
+//!   `add_refused` and `checking_words`, and every ended job's error and line
+//!   `core/backup_restore.rs` waits for.
 //!
 //! Not reached, and why:
 //!
@@ -212,6 +220,20 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     (
         "the session doesn't share backups.v1",
         "a reason only written to the log (`why` in tracing::warn!); the caller gets other words",
+    ),
+    (
+        "Without LILITH: these are restic backups (restic.net, free). Type the password in \
+         capitals without spaces.",
+        "restic's web address, on the recovery sheet",
+    ),
+    (
+        "to get your work back. restic is free: https://restic.net. These were made with restic \
+         <version>.",
+        "restic's web address, in the README on a backup drive",
+    ),
+    (
+        "  - In \"items\", copy each \"staged\" file from backup-stage to its \"restores_to\" place.",
+        "the README on a backup drive explains the names inside stage-map.json",
     ),
 ];
 
@@ -278,6 +300,7 @@ fn diagnostics_sources() -> Vec<Source> {
     let mut out = whole_folders(&[
         ("apps/lil-ui-kit/qml/panels/diagnostics", &["qml", "js"]),
         ("crates/lil-core/src/diagnostics", &["rs"]),
+        ("crates/lil-core/src/tools/doctor_tools", &["rs"]),
     ]);
     out.extend([
         whole("crates/lil-core/src/tools/doctor_tools.rs", true),

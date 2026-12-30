@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 use crate::bins::ensure_built;
 use crate::env::TestEnv;
+use crate::tree_kill::tree_kill;
 
 /// The capabilities `lil-test-app` offers in its hello: protocol 1.1's set (Global
 /// Constraints, Protocol 1.1). A core shares the ones it has.
@@ -376,6 +377,20 @@ impl McpStdio {
     /// The fake `claude`'s process id: the server's parent.
     pub fn claude_pid(&self) -> u32 {
         self.rpc.io.child.id()
+    }
+
+    /// Ends `claude` and everything it started, as Claude Code ends a session's tools
+    /// ([`tree_kill`]).
+    ///
+    /// # Panics
+    /// As [`tree_kill`].
+    pub fn tree_kill(&mut self) {
+        tree_kill(&mut self.rpc.io.child);
+    }
+
+    /// Closes the server's stdin, as a session that ends does.
+    pub fn close_stdin(&mut self) {
+        drop(self.rpc.io.stdin.take());
     }
 
     /// What `claude` and the server wrote to stderr so far.

@@ -1,8 +1,8 @@
 # Lilith.UiKit: every QML file of the apps but the web view (module Lilith.Web). A static module
 # (backing library and plugin), linked into lil-image.exe and the test executable, so nothing of
-# it is deployed (Ruling Q8). Its files are every .qml and .js file under qml/, found again at each
-# build (CONFIGURE_DEPENDS), so a new file needs no change here (P4c-R33); a singleton still needs
-# its line below.
+# it is deployed. Its files are every .qml and .js file under qml/, found again at each build
+# (CONFIGURE_DEPENDS), so a new file needs no change here (P4c-R33); a singleton still needs its
+# line below.
 set_source_files_properties(qml/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 set_source_files_properties(qml/dialogs/OpenPrompts.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 file(GLOB_RECURSE lil_ui_kit_qml_files CONFIGURE_DEPENDS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}

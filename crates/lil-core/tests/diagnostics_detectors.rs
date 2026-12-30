@@ -13,13 +13,16 @@
 //!
 //! Durations are failure deadlines (QA-031).
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
+use common::diagnostics::{session_without_workspace as session, written_ago};
 use lil_core::diagnostics::detectors::{
     APP_DETECTORS, DETECTOR_INTERVAL, DISK_LOW_BYTES, RATE_WINDOW, VOLUME_READ_TIMEOUT, VolumeRead,
     WorkspaceGit, registry,
@@ -148,14 +151,6 @@ fn core_on(env: &TestEnv, clock: Arc<FakeClock>, edit: impl FnOnce(&mut CoreConf
 /// The core's diagnostics.
 fn diagnostics_of(core: &CoreThread) -> Arc<Diagnostics> {
     core.core().diagnostics().expect("the core's diagnostics")
-}
-
-/// A connection with no workspace.
-fn session(env: &TestEnv) -> RawPipe {
-    let mut pipe = RawPipe::connect(env);
-    let hello = pipe.hello(json!({"workspace": "none"}));
-    assert_eq!(hello["result"]["status"], "ok", "{hello}");
-    pipe
 }
 
 /// Runs detector `id` until `done` holds of the core's diagnostics.
@@ -956,17 +951,6 @@ fn fake_lock(env: &TestEnv, ago: Duration) -> (PathBuf, Arc<GitGate>) {
     write_file(&lock, b"DIRC");
     written_ago(&lock, ago);
     (lock, Arc::new(GitGate::new(&root)))
-}
-
-/// Sets `path`'s last write to `ago` before now.
-#[allow(clippy::disallowed_methods)] // it only sets a test file's time
-fn written_ago(path: &Path, ago: Duration) {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .unwrap()
-        .set_modified(SystemTime::now() - ago)
-        .unwrap();
 }
 
 /// Holds `path` open, as git does while it works.

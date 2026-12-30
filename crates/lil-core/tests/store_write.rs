@@ -7,6 +7,11 @@
 //! sleeps (QA-031). Fixture files are made with `lil_testkit::files::write_file`; the one
 //! outside rename (standing in for what a real error 1177 leaves) carries its own allowance.
 
+#[path = "store_write/restored_backups.rs"]
+mod restored_backups;
+#[path = "store_write/reused_ids.rs"]
+mod reused_ids;
+
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -15,8 +20,8 @@ use std::time::Duration;
 
 use lil_core::state::{PRUNE_DONE_SQL, StateDb, StateScope};
 use lil_core::store::{
-    CommitOp, Expect, FailPoints, ManifestEdit, OutputMove, Phase, SealRequest, Step, Store,
-    StoreError, Writer, WsPath, armed, fsops, lfs_pointer_oid, next_step,
+    ChangeSink, CommitOp, Expect, FailPoints, ManifestEdit, OutputMove, Phase, SealRequest, Step,
+    Store, StoreError, StoreEvent, Writer, WsPath, armed, fsops, lfs_pointer_oid, next_step,
 };
 use lil_platform::fs::{
     FileIdentity, PLACEHOLDER_ATTRIBUTES, Probe, RetryClass, Share, SystemProbe, VolumeInfo,
@@ -154,7 +159,7 @@ fn conflict_without_backup(result: Result<impl std::fmt::Debug, StoreError>, rel
     }
 }
 
-/// The conflict of a cloud-only placeholder (ruling Q11).
+/// The conflict of a cloud-only placeholder.
 fn cloud_only_conflict(result: Result<impl std::fmt::Debug, StoreError>, rel: &str) {
     let Err(e) = result else {
         panic!("expected a cloud-only conflict, got {result:?}");
@@ -532,7 +537,7 @@ async fn expect_generated_without_a_row_is_conflict_or_new() {
 /// The real probe, except that one path reports the cloud placeholder attributes; every data
 /// open is counted.
 ///
-/// Paths are compared as `folder_key` compares them, not by spelling (as in `assets.rs`).
+/// Paths are compared as `folder_key` compares them, not by spelling (as in `assets/import.rs`).
 #[derive(Debug)]
 struct CloudProbe {
     placeholder: PathBuf,
@@ -1317,7 +1322,7 @@ async fn invalid_manifest_is_needs_repair_and_untouched() {
     );
     assert_eq!(ws.read(rel), b"{ not json");
 
-    // A push onto a value that isn't a list (ruling Q5) is needs-repair too, and not written.
+    // A push onto a value that isn't a list is needs-repair too, and not written.
     let text = b"{\n  \"asset_id\": \"a\",\n  \"human_edits\": \"oops\"\n}\n";
     write_file(&ws.file(rel), text);
     let result = store
@@ -1339,8 +1344,7 @@ async fn invalid_manifest_is_needs_repair_and_untouched() {
 }
 
 /// An edit of a manifest that isn't there (a folder just trashed), which leaves it empty,
-/// writes nothing and makes no folder; a first write of a new manifest still writes it (final
-/// review A M-2).
+/// writes nothing and makes no folder; a first write of a new manifest still writes it.
 #[tokio::test(start_paused = true)] // spec: ARCH-074, CORE-047
 async fn an_edit_that_leaves_a_missing_manifest_empty_writes_nothing() {
     let ws = workspace();
@@ -1454,6 +1458,147 @@ async fn stale_temps_of_dead_processes_are_removed_by_recover() {
     want.sort();
     assert_eq!(ws.names("notes"), want);
     assert_eq!(ws.read("notes/a.txt"), b"kept");
+}
+
+/// The paths of every change the store told the index of.
+#[derive(Default)]
+struct Told(Mutex<Vec<String>>);
+
+impl ChangeSink for Told {
+    fn applied<'a>(
+        &'a self,
+        events: &'a [StoreEvent],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        let paths = events.iter().map(|e| e.path.as_str().to_string());
+        self.0.lock().unwrap().extend(paths);
+        Box::pin(std::future::ready(()))
+    }
+}
+
+/// What a power cut that loses the last rename of a finished write leaves: the content of
+/// `rel` is back under the temp name of the process `dead`, and `rel` holds `before`. Returns
+/// the temp file's path.
+#[allow(clippy::disallowed_methods)]
+fn lose_the_rename(ws: &Ws, rel: &str, dead: u32, before: Option<&[u8]>) -> String {
+    let (dir, name) = rel.rsplit_once('/').unwrap();
+    let temp = format!("{dir}/.{name}.lil-tmp-{dead}-1");
+    std::fs::rename(ws.file(rel), ws.file(&temp)).unwrap();
+    if let Some(before) = before {
+        write_file(&ws.file(rel), before);
+    }
+    temp
+}
+
+/// A new file whose rename was lost after its row was cleared is only in the temp file:
+/// recovery puts it back and tells the index. One at a name the store writes for nobody but
+/// you is set aside instead, as a backup of it is, and never deleted.
+#[tokio::test(start_paused = true)] // spec: ARCH-074, QA-011, CORE-040
+async fn a_lost_rename_of_a_new_file_is_finished_by_recovery() {
+    let ws = workspace();
+    let store = ws.plain();
+    let (dead, _child) = exited_pid();
+    put(&store, "notes/a.txt", "the only copy", Expect::New).await;
+    let temp = lose_the_rename(&ws, "notes/a.txt", dead, None);
+    let rules = p("notes/CLAUDE.md");
+    store
+        .write(&rules, b"# rules".to_vec(), Expect::New, Writer::Owner)
+        .await
+        .expect("your own write");
+    lose_the_rename(&ws, "notes/CLAUDE.md", dead, None);
+
+    let told = Arc::new(Told::default());
+    store.set_sink(told.clone());
+    let report = store.recover().await.expect("recover");
+    assert!(ws.file("notes/a.txt").exists(), "the file is lost");
+    assert_eq!(ws.read("notes/a.txt"), b"the only copy");
+    assert_eq!(report.temps_restored, [p(&temp)]);
+    assert!(report.temps_removed.is_empty(), "{report:?}");
+    let [kept] = &report.conflicts_kept[..] else {
+        panic!("one file is set aside: {report:?}");
+    };
+    assert!(
+        kept.as_str().starts_with("notes/CLAUDE.md.lil-conflict-"),
+        "{kept}"
+    );
+    assert_eq!(ws.read(kept.as_str()), b"# rules");
+    assert_eq!(ws.names("notes").len(), 2, "{:?}", ws.names("notes"));
+    let mut paths = told.0.lock().unwrap().clone();
+    paths.sort();
+    assert_eq!(paths, [kept.as_str(), "notes/a.txt"]);
+}
+
+/// A replace whose rename was lost after its row was cleared: the target holds the version
+/// before, or what somebody saved since. It stays, and the new content becomes a visible
+/// conflict copy. A temp file is removed only when the target holds the same content.
+#[tokio::test(start_paused = true)] // spec: ARCH-074, QA-011
+async fn a_lost_replace_keeps_the_new_content_as_a_conflict_copy() {
+    let (dead, _child) = exited_pid();
+    for (target, copies) in [("v1", 1), ("saved outside", 1), ("v2", 0)] {
+        let ws = workspace();
+        let store = ws.plain();
+        put(&store, "notes/a.txt", "v1", Expect::New).await;
+        put(&store, "notes/a.txt", "v2", Expect::Generated).await;
+        let temp = lose_the_rename(&ws, "notes/a.txt", dead, Some(target.as_bytes()));
+
+        let report = store.recover().await.expect("recover");
+        assert_eq!(ws.read("notes/a.txt"), target.as_bytes(), "{target}");
+        let conflicts = ws.conflicts("notes");
+        assert_eq!(conflicts.len(), copies, "{target}: {report:?}");
+        for copy in &conflicts {
+            assert_eq!(ws.read(&format!("notes/{copy}")), b"v2", "{target}");
+        }
+        assert_eq!(report.conflicts_kept.len(), copies, "{target}: {report:?}");
+        let removed: Vec<WsPath> = (copies == 0).then(|| p(&temp)).into_iter().collect();
+        assert_eq!(report.temps_removed, removed, "{target}");
+        assert!(ws.leftovers("notes").is_empty(), "{target}: {report:?}");
+    }
+}
+
+/// The lost rename of a finished write under a later write that was stopped before its swap:
+/// that write's row says nothing about the earlier content, which is kept as a conflict copy
+/// unless the target holds it. It is never put back, since the row's own rules run on that
+/// target; the row is resolved, and the later write's own temp file removed.
+#[tokio::test(start_paused = true)] // spec: ARCH-074, QA-011
+async fn a_lost_rename_under_a_later_write_keeps_the_only_copy() {
+    use lil_core::state::Pending;
+    let (dead, _child) = exited_pid();
+    for (target, copies) in [(None, 1), (Some("v1"), 1), (Some("v2"), 0)] {
+        let ws = workspace();
+        let store = ws.plain();
+        put(&store, "notes/a.txt", "v1", Expect::New).await;
+        put(&store, "notes/a.txt", "v2", Expect::Generated).await;
+        let earlier = lose_the_rename(&ws, "notes/a.txt", dead, target.map(str::as_bytes));
+        let later = format!("notes/.a.txt.lil-tmp-{dead}-3");
+        write_file(&ws.file(&later), b"v3");
+        ws.state
+            .set_pending(&Pending {
+                path: "notes/a.txt".to_string(),
+                old_sha256: Some(sha(b"v2")),
+                new_sha256: sha(b"v3"),
+                started_utc: 1,
+            })
+            .await
+            .unwrap();
+
+        let report = store.recover().await.expect("recover");
+        let conflicts = ws.conflicts("notes");
+        assert_eq!(conflicts.len(), copies, "{target:?}: {report:?}");
+        for copy in &conflicts {
+            assert_eq!(ws.read(&format!("notes/{copy}")), b"v2", "{target:?}");
+        }
+        match target {
+            Some(text) => assert_eq!(ws.read("notes/a.txt"), text.as_bytes()),
+            None => assert!(!ws.file("notes/a.txt").exists(), "{report:?}"),
+        }
+        assert_eq!(report.pending_resolved, [p("notes/a.txt")], "{target:?}");
+        assert_eq!(ws.state.pending("notes/a.txt").await.unwrap(), None);
+        let mut removed = vec![p(&later)];
+        if copies == 0 {
+            removed.insert(0, p(&earlier));
+        }
+        assert_eq!(report.temps_removed, removed, "{target:?}");
+        assert!(ws.leftovers("notes").is_empty(), "{target:?}: {report:?}");
+    }
 }
 
 /// What a core from before the rename left in its own folder stays there (R4): recovery and
@@ -1700,7 +1845,7 @@ fn idempotency_prune_uses_its_index() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Review fixes (Task 6 fix round 1).
+// Swaps that stop midway, short names, and other spellings of a path.
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)] // spec: ARCH-074
@@ -2030,7 +2175,7 @@ async fn unchecked_backup_is_named_and_left_for_recovery() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Review fixes (Task 6 fix round 2, ruling Q14).
+// Links, junctions, read-only targets and spellings by case at a write's target.
 // ---------------------------------------------------------------------------------------------
 
 /// A file symbolic link at `link` to `target`, or `None` where this account may not create one
@@ -2454,9 +2599,8 @@ async fn recovery_never_deletes_a_backup_that_changed_after_its_hash() {
 
 #[tokio::test(start_paused = true)] // spec: ARCH-002, CORE-040
 async fn a_linked_folder_above_the_target_is_refused_for_every_write() {
-    // Minor 3 of the plan-2b review: plain writes, edits and manifest edits check every
-    // folder on the way, as imports and sign-offs do, so a junction under the workspace never
-    // lets a write land outside it.
+    // Plain writes, edits and manifest edits check every folder on the way, as imports and
+    // sign-offs do, so a junction under the workspace never lets a write land outside it.
     let ws = workspace();
     let outside = ws.root.parent().unwrap().join("outside-target");
     write_file(&outside.join("progress.md"), b"# Progress\n\n## Done\n");
@@ -2590,9 +2734,9 @@ async fn writes_resolve_short_alias_lock_entries() {
         .unwrap();
 }
 
-/// Task 21 fix 1 (M-1): a `locks` entry whose component ends in a dot or a space locks what
-/// Win32 opens by that name (the name without them), as a file entry and as a folder entry
-/// above a new file. An unlocked sibling is written as before.
+/// A `locks` entry whose component ends in a dot or a space locks what Win32 opens by that name
+/// (the name without them), as a file entry and as a folder entry above a new file. An unlocked
+/// sibling is written as before.
 #[tokio::test(start_paused = true)] // spec: CORE-035
 async fn a_lock_with_a_trailing_dot_or_space_still_locks() {
     use serde_json::json;
@@ -2648,8 +2792,8 @@ async fn a_lock_with_a_trailing_dot_or_space_still_locks() {
     assert_eq!(ws.read(&sibling), b"other");
 }
 
-/// Final review A (Task 21 M-4): a `locks` entry written with `\` or with `.` components locks
-/// the file it names; one with a `..` component stays skipped.
+/// A `locks` entry written with `\` or with `.` components locks the file it names; one with a
+/// `..` component stays skipped.
 #[tokio::test(start_paused = true)] // spec: CORE-035
 async fn a_lock_with_backslashes_or_dot_components_still_locks() {
     use serde_json::json;
@@ -3010,7 +3154,7 @@ async fn claude_notes_txt_and_agents_md_bak_are_allowed() {
 async fn an_unscoped_core_write_of_claude_md_is_refused() {
     // `Writer::Other`, the writer the core's own writes pass, is refused at a manifest edit, a
     // text edit and a commit's manifest: the store has no scope that lets it through. (Job
-    // completions are covered in `tests/jobs.rs`.)
+    // completions are covered in `tests/jobs/tools.rs`.)
     let ws = workspace();
     let store = ws.plain();
     let got = store
@@ -3281,7 +3425,7 @@ async fn doctor_still_writes_its_settings_file() {
 
 /// The real probe, except that the long form of a path maps the made-up 8.3 short names
 /// `INSTR~1.MD` to `CLAUDE.md` and `INSTR~1` to `.claude` in any component, as Windows would
-/// for the short names of an existing `CLAUDE.md` and `.claude` (I-3).
+/// for the short names of an existing `CLAUDE.md` and `.claude`.
 #[derive(Debug)]
 struct InstructionShortProbe;
 
@@ -3311,13 +3455,13 @@ impl Probe for InstructionShortProbe {
     }
 }
 
-/// The store with [`InstructionShortProbe`] over `ws` (I-3).
+/// The store with [`InstructionShortProbe`] over `ws`.
 fn short_store(ws: &Ws) -> Arc<Store> {
     ws.store_with_probe(FailPoints::none(), Arc::new(InstructionShortProbe))
 }
 
-// Each writer's long-form check (I-3): a short name whose long form is an instruction name is
-// refused for `Writer::Other`, naming the path as given, though the name itself passes.
+// Each writer's long-form check: a short name whose long form is an instruction name is refused
+// for `Writer::Other`, naming the path as given, though the name itself passes.
 
 #[tokio::test(start_paused = true)] // spec: CORE-040
 async fn write_refuses_a_short_name_of_an_instruction_folder() {
@@ -3424,8 +3568,8 @@ async fn stage_copy_refuses_a_short_name_of_an_instruction_file() {
     assert!(!handle.dir.join("INSTR~1.MD").exists());
 }
 
-// The store's own working names (audit H-1): a temp, backup or conflict-copy name whose target
-// is an instruction name counts as one, and recovery never restores a backup onto one.
+// The store's own working names: a temp, backup or conflict-copy name whose target is an
+// instruction name counts as one, and recovery never restores a backup onto one.
 
 /// Store-shaped names standing for an instruction name: the backup recovery restores, the
 /// legacy backup, a temp, a conflict copy, and a backup of a backup.
@@ -3526,8 +3670,8 @@ async fn recover_sets_aside_a_loose_backup_under_a_short_name_of_an_instruction_
     );
 }
 
-/// Backup names whose target ends in a space or a dot, which Win32 opens without them (audit
-/// H-2): `CLAUDE.md `, `AGENTS.md.`, `.mcp.json. `, and a backup of such a backup.
+/// Backup names whose target ends in a space or a dot, which Win32 opens without them:
+/// `CLAUDE.md `, `AGENTS.md.`, `.mcp.json. `, and a backup of such a backup.
 const TRAILING_SHAPED: [(&str, &str); 4] = [
     (".CLAUDE.md .lil-bak-1-1", "CLAUDE.md "),
     (".AGENTS.md..lil-bak-1-2", "AGENTS.md."),
@@ -3552,9 +3696,9 @@ async fn agent_writes_of_store_names_for_trailing_spellings_are_refused() {
     }
 }
 
-/// Recovery restores a loose backup only onto a target the store would write (audit H-2):
-/// one whose target ends in a space or a dot is set aside, never restored or deleted, whether
-/// it names an instruction file or `kite.png `; an ordinary one is restored.
+/// Recovery restores a loose backup only onto a target the store would write: one whose target
+/// ends in a space or a dot is set aside, never restored or deleted, whether it names an
+/// instruction file or `kite.png `; an ordinary one is restored.
 #[tokio::test(start_paused = true)] // spec: CORE-040, CORE-038
 async fn recover_sets_aside_a_loose_backup_whose_target_the_store_would_not_write() {
     let ws = workspace();
@@ -3603,7 +3747,7 @@ async fn recover_sets_aside_a_loose_backup_whose_target_the_store_would_not_writ
 }
 
 // ---------------------------------------------------------------------------------------------
-// suite.toml (plan 2b carry, final review 91).
+// suite.toml.
 // ---------------------------------------------------------------------------------------------
 
 /// The first `suite.toml` is created with `move_new`, and the fail point `store.replace` comes

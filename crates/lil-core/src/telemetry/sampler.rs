@@ -41,9 +41,8 @@
 //!   figure is unknown: nothing raises, and a raised alert is held, clearing only after 30 s
 //!   unknown, so a passing failed read doesn't make it flap. The 30 s calm of the temperature
 //!   and throttle alerts count only steps with a live GPU reading: a step without one starts
-//!   them again (audit L4). Its timers belong
-//!   to one start of one job. Times are the step's
-//!   (`StepIn::now`): the monotonic clock, or the nominal seconds of manual mode.
+//!   them again. Its timers belong to one start of one job. Times are the step's (`StepIn::now`):
+//!   the monotonic clock, or the nominal seconds of manual mode.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
@@ -895,7 +894,7 @@ impl Sampler {
         events.extend(self.update_spill(
             spill.filter(|_| adapter.is_some()),
             // Unreadable adapter counters make the figure unknown, as a failed per-process
-            // read does (audit L1); an ended job still clears at once.
+            // read does; an ended job still clears at once.
             hold.map(|h| match h {
                 SpillHold::Measured if adapter.is_none() => SpillHold::Unknown,
                 h => h,
@@ -1101,7 +1100,7 @@ impl Sampler {
     /// returns the events.
     fn update_alerts(&mut self, gpu: Option<&GpuSample>, now: Duration, now_ms: i64) -> Vec<Value> {
         let Some(gpu) = gpu else {
-            // No reading: the time isn't known to be calm, so the 30 s start again (audit L4).
+            // No reading: the time isn't known to be calm, so the 30 s start again.
             for id in LT04_ALERTS {
                 if let Some(h) = self.hysteresis.get_mut(id) {
                     h.calm_since = None;

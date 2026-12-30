@@ -235,10 +235,10 @@ pub fn transition(
     }
 }
 
-/// The status an asset with an open run is in for a sign-off or a sign-off request (ruling
-/// Q23): `approved`, `exported` and `released` take `CandidateRun` first, as for an asset with
-/// no approved version (the open run, kept at an earlier sign-off, is new work); every other
-/// status, `stale` included, is as it is.
+/// The status an asset with an open run is in for a sign-off or a sign-off request: `approved`,
+/// `exported` and `released` take `CandidateRun` first, as for an asset with no approved version
+/// (the open run, kept at an earlier sign-off, is new work); every other status, `stale`
+/// included, is as it is.
 ///
 /// # Errors
 /// The status machine's refusal.
@@ -273,14 +273,14 @@ pub fn reopened(
 ///
 /// - `Signoff` and `RequestSignoff` on an `approved`, `exported` or `released` asset with an
 ///   open run take [`reopened`]'s `CandidateRun` first; that inner step isn't logged, so the
-///   entry goes from the stored status to the final one (ruling PF-5).
-/// - `Block(note)` logs `{code: "blocked", note}`; a separate `reason` with it is refused
-///   (ruling PF-22). Any other event logs `reason` as given (`{code: "input_changed", ref}`
-///   when the core sets `stale`).
+///   entry goes from the stored status to the final one.
+/// - `Block(note)` logs `{code: "blocked", note}`; a separate `reason` with it is refused. Any
+///   other event logs `reason` as given (`{code: "input_changed", ref}` when the core sets
+///   `stale`).
 /// - `Deprecate` of an asset that is already `deprecated`, and `CandidateRun` on an asset
 ///   already `candidate` or with an `approved_version` (CORE-023), aren't status changes:
 ///   nothing is written and no entry is logged.
-///   Sign-off events always log their entry, `approved → approved` included (ruling PF-5).
+///   Sign-off events always log their entry, `approved → approved` included.
 ///
 /// # Errors
 /// The status machine's refusal, or a `reason` given with `Block`; the manifest is unchanged.
@@ -902,7 +902,7 @@ mod tests {
         );
     }
 
-    #[test] // spec: CORE-048, CORE-156 (ruling PF-22)
+    #[test] // spec: CORE-048, CORE-156
     fn change_status_refuses_block_without_a_reason() {
         let mut m = approved_manifest();
         let text = m.to_text();
@@ -945,7 +945,7 @@ mod tests {
             assert_eq!(m.to_text(), text, "{status}");
             assert!(m.status_log().is_empty(), "{status}");
         }
-        // A sign-off of the open run still reopens it (ruling Q23).
+        // A sign-off of the open run still reopens it.
         let mut m = approved_manifest();
         m.push(
             "candidate_runs",
@@ -974,8 +974,8 @@ mod tests {
         m.remove("status");
         let e = change(&mut m, &E::CandidateRun, None);
         assert_eq!((e.from, e.to), (None, Candidate));
-        // The skip is the run's only: a sign-off from `approved` to `approved` (an open run,
-        // ruling Q23) still logs.
+        // The skip is the run's only: a sign-off from `approved` to `approved` (an open run)
+        // still logs.
         m.set("status", json!("approved"));
         m.push(
             "candidate_runs",
@@ -986,7 +986,7 @@ mod tests {
         assert_eq!((e.from, e.to), (Some(Approved), Approved));
     }
 
-    #[test] // spec: CORE-053, CORE-048 (ruling Q23)
+    #[test] // spec: CORE-053, CORE-048
     fn reopened_takes_candidate_run_only_after_approval() {
         assert_eq!(reopened(Exported, None, None), Ok(Candidate));
         assert_eq!(reopened(InReview, None, None), Ok(InReview));
@@ -996,7 +996,7 @@ mod tests {
         assert_eq!(reopened(Stale, Some(Approved), None), Ok(Stale));
     }
 
-    #[test] // spec: CORE-156, CORE-053 (rulings Q23, PF-5)
+    #[test] // spec: CORE-156, CORE-053
     fn change_status_logs_one_entry_for_a_reopened_signoff() {
         use serde_json::json;
         let mut m = approved_manifest();

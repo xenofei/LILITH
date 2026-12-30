@@ -610,7 +610,7 @@ async fn a_full_drive_no_folder_is_on_isnt_checked_any_more() {
 }
 
 /// QA-116: the core's count and the panel's are of the same findings: this list, as the core
-/// gives it, is the one `tst_diagnostics.qml` hands the panel, which must count as many.
+/// gives it, is the one `tst_diagnostics_findings.qml` hands the panel, which must count as many.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-116
 async fn the_core_and_the_panel_count_the_same_list() {
     const COUNTED: &str = include_str!("fixtures/findings_counted.json");

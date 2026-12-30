@@ -3,9 +3,9 @@
 //! never by an internal name such as `comfy.prompt`.
 //!
 //! The test reads the core's sources, as plan 6c's `every_6c_job_kind_phase_and_error_has_owner_words`
-//! (`crates/lil-core/tests/backup_tools.rs` there) does: every job kind the suite runs, from each
-//! job handler's `fn kind`, each `JobSpec`'s `kind` and each `<NAME>_KIND` string constant (test
-//! modules aside), must have words, and words that name nothing internal. That part is
+//! (`crates/lil-core/tests/backup_tools/owner_words.rs`) does: every job kind the suite runs, from
+//! each job handler's `fn kind`, each `JobSpec`'s `kind` and each `<NAME>_KIND` string constant
+//! (test modules aside), must have words, and words that name nothing internal. That part is
 //! suite-wide, so a kind any plan adds is checked here too. Then the diagnostics foundation's own
 //! parts (the `diagnostics` module and the files it added beside it: the event heartbeats,
 //! reports and spans, the orphan put-back and its tools) run no job at all: its checks, fixes,

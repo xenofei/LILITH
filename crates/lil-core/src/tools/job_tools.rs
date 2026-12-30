@@ -32,7 +32,8 @@
 //!
 //! `job.wait`'s summary text for a job whose judged nodes were all served from ComfyUI's cache
 //! (the suite's save steps always run again) is
-//! "Reused from cache: ComfyUI ran nothing again except saving." (CORE-117; plan 4a OD-1).
+//! "Reused from cache: ComfyUI ran nothing again except saving." (CORE-117; owner decision
+//! 2026-11-01).
 
 use std::time::Duration;
 
@@ -417,8 +418,8 @@ mod tests {
         .expect("a summary")
     }
 
-    /// Checkpoint A M6: `job.wait` on a held job says what it waits for, so an agent stops
-    /// polling a job only you can release.
+    /// `job.wait` on a held job says what it waits for, so an agent stops polling a job only you
+    /// can release.
     #[test] // spec: AI-113, CORE-160
     fn a_held_jobs_wait_says_who_it_waits_for() {
         assert_eq!(

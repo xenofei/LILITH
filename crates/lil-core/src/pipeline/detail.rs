@@ -17,11 +17,11 @@
 //! - `AssetDetail` adds `versions` (from `Store::versions`, with `legacy`, each ref carrying
 //!   its content hash, computed from the manifest's `hashes` without opening a sealed file;
 //!   a legacy version holding a cloud-only file has a ref without `#sha256` and
-//!   `cloud_only: true`, ruling Q32), `next_versions` (bumps of `approved_version`, or `1.0.0` when there is
-//!   none), `proposed_bump` (`patch` when the open run's `target_version` is the patch bump,
-//!   else `minor`), the manifest's own `candidate_runs`, `human_edits`, `external`,
-//!   `status_log` and `trust` (as written), `notes` (the region notes, each with `counted` and
-//!   the untrusted tag, CORE-180), the index's file states (paths relative to the
+//!   `cloud_only: true`, ruling P2b-R32), `next_versions` (bumps of `approved_version`, or
+//!   `1.0.0` when there is none), `proposed_bump` (`patch` when the open run's `target_version`
+//!   is the patch bump, else `minor`), the manifest's own `candidate_runs`, `human_edits`,
+//!   `external`, `status_log` and `trust` (as written), `notes` (the region notes, each with
+//!   `counted` and the untrusted tag, CORE-180), the index's file states (paths relative to the
 //!   asset folder), `uses` (the manifest's and its open runs' inputs, `{ref, role, resolved}`;
 //!   APP-148) and `used_by` (depth 1, from the index's edges to the asset and to every name
 //!   that resolves to it through `registry/redirects.yaml`: `{ref: "<project>/<asset_id>",
@@ -156,7 +156,7 @@ pub struct VersionEntry {
     /// No snapshot and no run signed off as this version (CORE-033).
     pub legacy: bool,
     /// A legacy version holds a cloud-only file, which is never downloaded, so its content
-    /// hash isn't known (ruling Q32). Present only when `true`.
+    /// hash isn't known (ruling P2b-R32). Present only when `true`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cloud_only: bool,
 }
@@ -267,8 +267,8 @@ pub fn asset_summary(ws_id: &str, row: &AssetRow) -> AssetSummary {
 /// redirect), one the index hasn't caught up with, or one that a redirects file that can't be
 /// read leaves unresolved, or a resolution that fails (a trash that can't be listed). A name
 /// that isn't an asset's (a project that isn't a slug, an asset id that isn't one, such as a
-/// sub-folder's path or an upper-case id) is `asset.unknown` without asking the resolver
-/// (audit L-1). Only this miss path loads the resolver. The trace id is empty.
+/// sub-folder's path or an upper-case id) is `asset.unknown` without asking the resolver. Only
+/// this miss path loads the resolver. The trace id is empty.
 pub(crate) async fn not_indexed(
     store: &Store,
     index: &Index,

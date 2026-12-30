@@ -431,8 +431,8 @@ TestCase {
         compare(thumb.thumbState, "ready")
     }
 
-    // Branch audit N-1: a ready thumbnail whose cached PNG has gone (the cache's clean-up removed
-    // it) is forgotten and asked for again, once; a second failure for the same path shows the icon.
+    // A ready thumbnail whose cached PNG has gone (the cache's clean-up removed it) is forgotten
+    // and asked for again, once; a second failure for the same path shows the icon.
     function test_a_gone_cached_file_is_asked_for_again_once() { // spec: APP-038
         const core = fakeCore()
         const goneFile = pngFile.replace(/crane_b\.png$/, "crane_gone.png")
@@ -450,7 +450,7 @@ TestCase {
         wait(200)
         compare(requests(core).length, 2, "not asked a third time")
 
-        // Healed, a later loss of the same path is asked again once more (the review's L-1).
+        // Healed, a later loss of the same path is asked again once more.
         const again = "projects/sketchbook/assets/chr_paper_crane/v1.0.0/crane_c.png"
         const asks = () => requests(core).filter(c => c.args.items.some(i => i.path === again)).length
         const healed = createTemporaryObject(thumbComponent, win.contentItem, {path: again, tier: 256, scalePct: 100})

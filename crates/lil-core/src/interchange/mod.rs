@@ -25,8 +25,8 @@
 //!   app (APP-065), so an agent's request shows the content without activating the window;
 //! - it isn't: nothing is published, and `launch_command` is the registered `exe` with
 //!   [`launch_args`]: its registered `args`, `--intent <intent>` and
-//!   `<scheme>:open/<base64url of the target>` under the channel's activation scheme (APP-020,
-//!   the plan-3 carry N6), for the requester to run.
+//!   `<scheme>:open/<base64url of the target>` under the channel's activation scheme (APP-020),
+//!   for the requester to run.
 //!
 //! The target is passed on base64url-encoded in one argument, so no character of it can split
 //! the command line. It was checked, never executed or parsed beyond its type and format.
@@ -88,9 +88,9 @@ struct AppConn {
     pid: u32,
 }
 
-/// The arguments of a `launch_command` (APP-063, the plan-3 carry N6): the registered `args`,
-/// then `--intent <intent>`, then `<scheme>:open/<base64url of the target's UTF-8, without
-/// padding>`, the URL the app's `lil:` handler reads back (Appendix G "`lil:` URLs").
+/// The arguments of a `launch_command` (APP-063): the registered `args`, then
+/// `--intent <intent>`, then `<scheme>:open/<base64url of the target's UTF-8, without padding>`,
+/// the URL the app's `lil:` handler reads back (Appendix G "`lil:` URLs").
 pub fn launch_args(
     reg: &AppRegistration,
     target: &Target,

@@ -183,7 +183,9 @@ TestCase {
                  + "and nobody can recover it for you, LILITH included.\nKeep this sheet away from this PC: print it, "
                  + "or save it somewhere that is neither this PC nor the backup drive.\nTo use your backups on another "
                  + "PC, or after reinstalling: install LILITH, connect the backup drive, run lil backup reconnect and "
-                 + "type this password."}))
+                 + "type this password.\nWithout LILITH: these are restic backups (restic.net, free)."
+                 + " Type the password in capitals without spaces.\n"
+                 + "README.txt in LILITH-Backups on the drive explains the rest."}))
         tryCompare(host.panel, "view", "sheet")
         save(host, "recovery-sheet")
     }

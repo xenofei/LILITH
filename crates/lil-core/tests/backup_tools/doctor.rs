@@ -2,6 +2,7 @@
 //! same checks in Diagnostics: each one alone (`diagnostics.check_run`), by itself and as
 //! `workspace.doctor` reports it, and what that does to its finding.
 
+use super::two_drives::renamed;
 use super::*;
 
 /// The finding of the drive check `id` (`backup.drive.<destination id>`), if there is one.
@@ -165,8 +166,9 @@ fn the_doctor_reports_a_failed_check_after_a_failed_second_pass_too() {
 }
 
 /// Backups restic can't read for another reason than the password or for a lock that stays
-/// (in at most [`lil_protocol::backup::PROBE_CALLS`] restic calls), a missing entry, and a
-/// drive whose marker isn't the one added each have their line.
+/// (in at most [`lil_protocol::backup::PROBE_CALLS`] restic calls), a missing entry, a connected
+/// drive without its backups (restic finds none, its marker is another's, its folder is gone), one
+/// whose backups restic doesn't find though files of them are there, and a copy of the drive on another volume each have their line.
 #[test] // spec: OPS-103, OPS-051
 fn the_doctor_reports_unreadable_backups_a_missing_entry_and_an_imposter() {
     let mut fx = Fx::new();
@@ -213,16 +215,49 @@ fn the_doctor_reports_unreadable_backups_a_missing_entry_and_an_imposter() {
     );
     fx.store.set(&entry(&id), &password).unwrap();
 
+    let without_backups = line(
+        &drive,
+        "problem",
+        "backup drive BLUE: connected, but its backups weren't found",
+    );
+    fx.drive.script(&[row(&["snapshots"], &[], 10)]);
+    assert_eq!(drive_line(&fx, &id), without_backups);
+    let repo = fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID);
+    let backup = repo.join("snapshots").join("1111aaaa");
+    write_file(&backup, b"a backup");
+    assert_eq!(
+        drive_line(&fx, &id),
+        line(
+            &drive,
+            "problem",
+            "backup drive BLUE: connected, but its backups can't be opened: a file they need is \
+             missing"
+        )
+    );
+    fx.drive.script(&[]);
+
+    let marker = fx
+        .drive
+        .root
+        .join(BACKUPS_FOLDER)
+        .join(REPO_ID)
+        .join(MARKER_FILE);
+    let own = std::fs::read(&marker).unwrap();
     write_file(
-        &fx.drive
-            .root
-            .join(BACKUPS_FOLDER)
-            .join(REPO_ID)
-            .join(MARKER_FILE),
+        &marker,
         json!({"id": "dst_77770000", "repo_id": REPO_ID, "created": "2026-12-01T10:00:00Z"})
             .to_string()
             .as_bytes(),
     );
+    assert_eq!(drive_line(&fx, &id), without_backups);
+    let folder = fx.drive.root.join(BACKUPS_FOLDER);
+    let aside = fx.drive.root.join("aside");
+    renamed(&folder, &aside);
+    assert_eq!(drive_line(&fx, &id), without_backups);
+    renamed(&aside, &folder);
+
+    write_file(&marker, &own);
+    fx.drive.swapped.store(true, Ordering::SeqCst);
     assert_eq!(
         drive_line(&fx, &id),
         line(

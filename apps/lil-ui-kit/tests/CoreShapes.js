@@ -620,8 +620,8 @@ function legacyVersion(project, id, version) {
             legacy: true}
 }
 
-// The same for a legacy version holding a cloud-only file (ruling Q32): `cloud_only: true`, and its
-// ref has no `#sha256`.
+// The same for a legacy version holding a cloud-only file (ruling P2b-R32): `cloud_only: true`, and
+// its ref has no `#sha256`.
 function cloudOnlyVersion(project, id, version) {
     return {version: version, ref: "lil://0123456789abcdef/" + project + "/" + id + "@" + version, legacy: true,
             cloud_only: true}
@@ -882,8 +882,8 @@ codes["tool.unknown"] = ["user_fixable", "after_resolve"]
 // `monthly_cost` null, `protection` "this PC"; `last_run` null until a run, `last_seen`/`last_ok`
 // RFC 3339 UTC or null; `checking` true only for a new drive LILITH is still checking.
 function backupDestination(id, label, over) {
-    return Object.assign({id: id, kind: "drive", label: label, seen: true, last_seen: null, last_ok: null,
-                          last_run: null, size_bytes: null, pending_copies: 0, monthly_cost: null,
+    return Object.assign({id: id, kind: "drive", label: label, seen: true, away: false, backups_missing: false, check_problem: null,
+                          last_seen: null, last_ok: null, last_run: null, size_bytes: null, pending_copies: 0, monthly_cost: null,
                           protection: "this PC", checking: false}, over || {})
 }
 
@@ -995,7 +995,7 @@ function jobWaited(job, done) {
     return tool({job: job, done: done})
 }
 
-// A restore job's result (backup_tools.rs Restored), as a `ui:*` caller reads it.
+// A restore job's result (backup_tools/restore.rs Restored), as a `ui:*` caller reads it.
 function backupRestored(folder, over) {
     return Object.assign({folder: folder, outcome: "ok", files: 3, bytes: 2048, verified: 2, mismatched: [],
                           overlay: false}, over || {})

@@ -768,6 +768,18 @@ fn switches_at_once_are_told_in_order_and_the_last_one_stays_open() {
     };
     let shown = |ws: &Path| canonical(ws).display().to_string();
     let new = env.root().join("new");
+    // How many `workspace.set_default` calls have come to where they wait for another switch.
+    let waiting = Arc::new(AtomicU64::new(0));
+    {
+        let waiting = waiting.clone();
+        fp.on(
+            "workspace.before_switch",
+            Box::new(move || {
+                waiting.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+    }
 
     for (first, first_args) in [
         ("workspace.set_default", json!({"path": arg(&b)})),
@@ -802,6 +814,8 @@ fn switches_at_once_are_told_in_order_and_the_last_one_stays_open() {
             assert!(Instant::now() < until, "{first}: its registration starts");
             std::thread::sleep(Duration::from_millis(5));
         }
+        // The first is past that point, or never comes to it: the next there is the second.
+        let before = waiting.load(Ordering::SeqCst);
         let mut two = none(&env);
         send_call(
             &mut two,
@@ -810,8 +824,13 @@ fn switches_at_once_are_told_in_order_and_the_last_one_stays_open() {
             json!({"path": arg(&a)}),
             &key(),
         );
-        // Time for the second to get as far as it can.
-        std::thread::sleep(Duration::from_millis(500));
+        // From there the second goes straight into the wait, or reads the default if nothing holds
+        // it: far less than the first still has to do before `suite.toml` names another one.
+        let until = Instant::now() + DEADLINE;
+        while waiting.load(Ordering::SeqCst) == before {
+            assert!(Instant::now() < until, "{first}: the second call comes");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         go.store(1, Ordering::SeqCst);
         for (pipe, id) in [(&mut one, 1), (&mut two, 2)] {
             let answer = response_for(pipe, id);
@@ -960,7 +979,7 @@ async fn suite_toml_keeps_comments_and_unknown_keys_and_is_hash_checked() {
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 
-    // Registering it again, spelled differently, changes nothing (ruling Q6).
+    // Registering it again, spelled differently, changes nothing.
     let upper = PathBuf::from(canonical(&ws).display().to_string().to_uppercase());
     let again = register_workspace(&env.env, &upper, true, &FailPoints::none())
         .await
@@ -1019,7 +1038,7 @@ fn beside(suite: &Path, part: &str) -> Vec<String> {
 /// Two outside saves race one write: X lands after the hash check and before the replace
 /// (so the backup holds X and is put back), and Y lands after the replace and before the
 /// put-back (so the put-back's second backup holds Y, not this core's bytes). X ends up under
-/// the name, and Y is kept beside it as a conflict copy, never deleted (Task 6's C1 rule).
+/// the name, and Y is kept beside it as a conflict copy, never deleted.
 #[tokio::test] // spec: CORE-007, ARCH-074
 async fn suite_toml_put_back_keeps_a_second_outside_save() {
     let env = TestEnv::new();
@@ -1166,7 +1185,7 @@ fn workspaces_list_marks_the_default_and_the_served_one() {
                                "missing": true}]})
     );
 
-    // Review M5: a file at a registered path is the wrong type, not missing.
+    // A file at a registered path is the wrong type, not missing.
     let third = TestEnv::new();
     let file = third.root().join("ws-file");
     write_file(&file, b"not a folder");
@@ -1180,7 +1199,7 @@ fn workspaces_list_marks_the_default_and_the_served_one() {
                                "default": false, "served": false, "missing": false,
                                "problem": "not_a_folder"}]})
     );
-    // Review M4: a suite.toml that isn't valid is an error, not an empty list.
+    // A suite.toml that isn't valid is an error, not an empty list.
     write_file(
         &third.env.suite_toml(),
         b"[[workspaces]
@@ -1245,7 +1264,7 @@ fn create_writes_the_workspace_id_into_lilith_yaml_and_suite_toml() {
     );
 }
 
-/// Ruling R4: a workspace moved on its volume keeps its id, its single registration (the
+/// A workspace moved on its volume keeps its id, its single registration (the
 /// default stays the default), its local folder and its sessions; a second move is
 /// recognised through the id recorded in `suite.toml`. Every edit of `suite.toml` keeps its
 /// comments and other tables byte for byte.
@@ -1326,7 +1345,7 @@ fn fsops_dir(dir: &Path) {
     lil_core::store::fsops::ensure_dir(dir).unwrap();
 }
 
-/// Ruling R4 with an entry from before ids were recorded: its id is the hash of its
+/// An entry from before ids were recorded: its id is the hash of its
 /// registered path, so a workspace whose `lilith.yaml` carries that id is still recognised.
 #[test] // spec: QA-038, CORE-007
 fn a_moved_workspace_whose_entry_has_no_id_is_still_recognised() {
@@ -1353,7 +1372,7 @@ fn a_moved_workspace_whose_entry_has_no_id_is_still_recognised() {
     session(&env, &new);
 }
 
-/// Ruling R5: a copy of a registered workspace whose folder still exists is given its own id
+/// A copy of a registered workspace whose folder still exists is given its own id
 /// (written to its lilith.yaml), with a warning; the original is untouched. Two registered
 /// folders that claim one id anyway are refused, naming both.
 #[test] // spec: QA-038, CORE-007
@@ -1720,7 +1739,7 @@ fn manifest_with_free_text(id: &str, scheme: &str) -> String {
 }
 
 /// Only `inputs[].ref` and `pinned_inputs[].ref` are rewritten: free text that is exactly a
-/// legacy ref stays byte for byte (the adversarial review's probe).
+/// legacy ref stays byte for byte.
 #[test] // spec: CORE-148 (owner question 1)
 fn probe_free_text_equal_to_a_ref_is_left_alone() {
     use lil_schema::LEGACY_SCHEME;
@@ -2507,7 +2526,7 @@ fn the_hook_passes_a_submodule_added_or_bumped() {
 }
 
 /// A type change (`T`: a link replaced by a large blob under the same name) is judged like an
-/// added file (final review B, Task 17b M-1).
+/// added file.
 #[test] // spec: ARCH-086
 fn the_hook_refuses_a_large_blob_that_replaces_a_link() {
     let env = TestEnv::new();
@@ -2675,13 +2694,13 @@ fn the_hook_judges_hundreds_of_staged_files_at_once() {
     assert!(stderr.contains("  new\nline.bin (51 MiB): "), "{stderr}");
 }
 
-/// Ruling R2-3: a session holds its workspace while the folder would move. Windows refuses
-/// the move while a core serves the folder (the open holds `.lilith\core.lock` in it, even once
-/// the session has gone), so the folder is never gone under a live cell: the session keeps
-/// working on its folder, and a copy registered meanwhile is its own workspace (R5), never
-/// written through the held session. Once the core has stopped, the move goes through and the
-/// next core, once the moved folder is registered (R4), opens a fresh cell on the new path,
-/// with the same id; nothing is written at the old path.
+/// A session holds its workspace while the folder would move. Windows refuses the move while a
+/// core serves the folder (the open holds `.lilith\core.lock` in it, even once the session has
+/// gone), so the folder is never gone under a live cell: the session keeps working on its folder,
+/// and a copy registered meanwhile is its own workspace, never written through the held
+/// session. Once the core has stopped, the move goes through and the next core, once the moved
+/// folder is registered, opens a fresh cell on the new path, with the same id; nothing is
+/// written at the old path.
 #[test] // spec: QA-038, CORE-005
 fn a_held_workspace_cant_move_and_the_next_core_serves_the_moved_folder() {
     let env = TestEnv::new();
@@ -2733,7 +2752,7 @@ fn a_held_workspace_cant_move_and_the_next_core_serves_the_moved_folder() {
     // The core stopped: the move goes through, and the next core serves the new folder.
     move_outside(&first, &moved);
     let _core = core(&env);
-    // Registered at its new path (R4): the one entry is moved, and it stays the default.
+    // Registered at its new path: the one entry is moved, and it stays the default.
     let out = none(&env).tool_ok(
         "workspace.set_default",
         json!({"path": arg(&moved)}),

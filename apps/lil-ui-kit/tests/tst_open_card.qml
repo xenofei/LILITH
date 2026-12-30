@@ -363,8 +363,8 @@ TestCase {
         compare(fakeShim.activations.length, 1)
         compare(fakeShim.activations[0].takeFocus, false, "APP-065: the window only flashes")
         // A person's request (from an app or lil) may bring it forward. An event waits behind the
-        // request out (Task 20, fix round 1): the first is answered (`ref.resolve`'s answer for a
-        // file outside the workspace, CoreShapes.resolvedOutside), then the next goes.
+        // request out: the first is answered (`ref.resolve`'s answer for a file outside the
+        // workspace, CoreShapes.resolvedOutside), then the next goes.
         for (const c of fake.calls.slice(from).filter(c => c.name === "ref.resolve" && fake.cancelled.indexOf(c.id) < 0))
             fake.respond(c.id, {status: "ok", structured: {kind: "outside", read_only: false, redirected_from: []},
                                 artifacts: [], summary_text: ""})

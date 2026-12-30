@@ -20,8 +20,8 @@ const IDEMPOTENCY_PRUNE_V2: &str =
 
 /// Migration 3 of a workspace database: the store's last generated hash per file (ARCH-078)
 /// and its pending replaces (write step 5, ARCH-074). Rows are keyed on the case-folded path
-/// (`store::paths::path_key`, the folding of the store's path locks; ruling Q14), so every
-/// spelling of one file finds them; `path` keeps the spelling last written.
+/// (`store::paths::path_key`, the folding of the store's path locks), so every spelling of one file
+/// finds them; `path` keeps the spelling last written.
 const GENERATED_V3: &str = "CREATE TABLE generated (
     key TEXT PRIMARY KEY,
     path TEXT NOT NULL,
@@ -300,8 +300,8 @@ CREATE TABLE engine_captures (
 );";
 
 /// Suite migration 11: the restart-hold toast once per held batch (owner decision 2026-10-26,
-/// Checkpoint A walkthrough; Appendix G "Restart hold"). Each row is a job counted in a
-/// posted restart-hold toast and when (Unix milliseconds); the newest 4,096 are kept.
+/// Appendix G "Restart hold"). Each row is a job counted in a posted restart-hold toast and when
+/// (Unix milliseconds); the newest 4,096 are kept.
 const RESTART_HOLD_TOASTS: &str = "CREATE TABLE restart_hold_toasts (
     job_id TEXT PRIMARY KEY,
     toasted_ms INTEGER NOT NULL

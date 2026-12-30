@@ -55,10 +55,10 @@
 //!   (CORE-089), on the `caps` topic as `{kind: "alert", cap, threshold_pct, spent_pct, spent,
 //!   currency, period}` (`spent_pct`: the settled total as a whole percentage of the cap,
 //!   rounded down, `null` for a cap of 0; `spent`: that total in the display currency
-//!   `currency`; Checkpoint A walkthrough and its review); a change
-//!   is `{kind: "changed", caps: CapsView}` and invalid caps `{kind: "invalid", caps: [names]}`
-//!   (empty once a hand edit made them valid again; caps are read at each use); a cap set that
-//!   `suite.toml` lost or loosened is `{kind: "changed_outside"}`.
+//!   `currency`); a change is `{kind: "changed", caps: CapsView}` and invalid caps
+//!   `{kind: "invalid", caps: [names]}` (empty once a hand edit made them valid again; caps are
+//!   read at each use); a cap set that `suite.toml` lost or loosened is
+//!   `{kind: "changed_outside"}`.
 //! - **Who changes them** ([`Caps::set`]): only a verified `ui:*` session with `caps.v1`
 //!   (`app/caps.set` or a cap confirmation's `raise`). No tool writes them (CORE-008).
 //! - **The caps last set** (CORE-008). [`Caps::set`] writes `suite.toml` and then keeps the
@@ -693,7 +693,7 @@ impl Caps {
             changed
         };
         // A set that cleared is published too (empty), so a gauge stops showing "invalid"
-        // (Appendix G, Checkpoint A M4).
+        // (Appendix G).
         if changed {
             self.events
                 .publish(TOPIC, json!({"kind": "invalid", "caps": s.invalid}));
@@ -729,8 +729,7 @@ impl Caps {
         lil_schema::time::date(self.local_secs(self.clock.utc_now()))
     }
 
-    /// `caps.invalid` for a negative estimate (M1): it would credit the caps, so it fails
-    /// closed.
+    /// `caps.invalid` for a negative estimate: it would credit the caps, so it fails closed.
     fn negative(c: &Counted<'_>) -> ErrorBody {
         ErrorBody::new(
             &codes::CAPS_INVALID,

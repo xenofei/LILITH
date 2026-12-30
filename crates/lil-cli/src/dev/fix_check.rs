@@ -22,7 +22,7 @@
 //!   adds or changes ([`names_a_changed_test`]): the name (its last `::` segment, for a Rust test
 //!   path) appears, not as part of a longer word, on an added line that holds code
 //!   ([`code_lines`]: with its comments taken out, not blank and not only attributes) of
-//!   `git diff -M <base>...<head>` (renames detected, so a moved file's unchanged lines aren't
+//!   `git diff -M -l0 <base>...<head>` (renames detected, so a moved file's unchanged lines aren't
 //!   added) in a test file. A test file is one with a `tests` directory in its path, a file named
 //!   `tests.rs` (a `#[cfg(test)] mod tests;` module file), a `tst_*.qml`, or a file other than
 //!   `.rs` whose name before its last dot ends in `_test` or starts with `test_`
@@ -37,7 +37,11 @@
 //!   text, so a block comment's inner lines are comment: an added line at the head, a removed
 //!   line in its old blob; a file with no text at the head contributes no test. A `.qml` or
 //!   `.js` file's added lines are judged in its text too (its comments are Rust's), and in a
-//!   `.py` file a line that starts with `#` is a comment;
+//!   `.py` file a line that starts with `#` is a comment.
+//!   A Rust test, or a `test_<name>` of a `tst_*.qml`, in a changed file counts only when no
+//!   test of that name had the same body before the range, whatever file it stood in
+//!   ([`super::test_compare`]): one that only moved to another file is no test this range adds
+//!   or changes;
 //! - at least one line `Detector: <id>` or `No-detector: <reason>`; each detector id is one of
 //!   [`DETECTORS`], and each reason is non-empty.
 //!
@@ -45,6 +49,7 @@
 //! check never takes a git lock (plan DF's Global Constraints).
 
 use super::guard::escape_controls;
+use super::test_compare::{TestFn, Tests, changed_tests};
 use anyhow::{Context, Result, bail};
 use lil_protocol::commit_trailers::is_finding_id;
 pub use lil_protocol::commit_trailers::message_trailers;
@@ -236,7 +241,7 @@ fn has_name(line: &str, name: &str) -> bool {
 
 /// What a character of Rust source is part of ([`lex`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Lexed {
+pub(super) enum Lexed {
     Code,
     /// A string or character literal, its quotes included.
     Literal,
@@ -248,7 +253,7 @@ enum Lexed {
 /// raw `r"…"` / `r#"…"#` with any number of `#`, and the byte forms of both) or a character
 /// literal (`'{'`, `'\''`, `'\u{7b}'`, not a lifetime such as `'a`) is a literal; a `//` comment
 /// or a `/* … */` comment (nested) is a comment; the rest is code.
-fn lex(text: &str) -> Vec<(char, Lexed)> {
+pub(super) fn lex(text: &str) -> Vec<(char, Lexed)> {
     let c: Vec<char> = text.chars().collect();
     let mut kinds = vec![Lexed::Code; c.len()];
     let at = |i: usize| c.get(i).copied();
@@ -482,22 +487,33 @@ fn judged_in_text(path: &str) -> bool {
     [".rs", ".qml", ".js"].iter().any(|e| path.ends_with(e))
 }
 
-/// Whether `name` (its last `::` segment) appears on an added test line of `files` that holds
+/// Whether `name` (its last `::` segment) is a test the range adds or changes. One that is among
+/// `tests` ([`changed_tests`], before and after) at the head is when no test of that name had the
+/// same body before. Any other name is when it appears on an added test line of `files` that holds
 /// code, or an added or removed line of a `.rs` file that holds code falls inside a test
 /// function of that name at the head ([`test_spans`]). A `.rs` file's lines are judged in its
 /// text ([`code_lines`]): an added line in the head's, a removed line in its old blob's, and so
 /// are a `.qml` or `.js` file's added lines ([`judged_in_text`]); other lines, or a file with no
 /// text there, line by line ([`is_code_line`]; in a `.py` file, not a `#` line). `text_of` gives a git
 /// object's text (`<head>:<path>` or a blob id), `None` when git has no such object.
-pub fn names_a_changed_test(
+pub(super) fn names_a_changed_test(
     name: &str,
     files: &[AddedFile],
+    tests: &(Tests, Tests),
     head: &str,
     text_of: &mut dyn FnMut(&str) -> Result<Option<String>>,
 ) -> Result<bool> {
     let name = name.rsplit("::").next().unwrap_or("").trim();
     if name.is_empty() {
         return Ok(false);
+    }
+    let (old, new) = tests;
+    let mut at_head = new.found.iter().filter(|t| t.name == name).peekable();
+    if at_head.peek().is_some() {
+        return Ok(at_head.any(|t| {
+            let same = |o: &TestFn| o.name == t.name && o.body == t.body;
+            !old.found.iter().any(same)
+        }));
     }
     let judged = |code: &[bool], n: usize, text: &str| {
         n.checked_sub(1)
@@ -626,7 +642,7 @@ fn git_command(repo: &Path, args: &[&str]) -> Command {
     cmd
 }
 
-fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub(super) fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let out = git_command(repo, args)
         .output()
         .context("could not run git")?;
@@ -715,9 +731,9 @@ pub fn check(repo: &Path, base: &str, head: &str) -> Result<Vec<Failure>> {
     let base = resolve(repo, base)?;
     let head = resolve(repo, head)?;
     let commits = commits(repo, &base, &head)?;
-    // The diff, and the texts of each file it changes that is judged in its text (at the head,
-    // and its old blob when lines were removed), read once.
-    let mut read: Option<(Vec<AddedFile>, Texts)> = None;
+    // The diff, the texts of each file it changes that is judged in its text (at the head, and
+    // its old blob when lines were removed), and the changed files' tests, read once.
+    let mut read: Option<(Vec<AddedFile>, Texts, (Tests, Tests))> = None;
     judge(&commits, &mut |name| {
         if read.is_none() {
             let out = git(
@@ -728,6 +744,7 @@ pub fn check(repo: &Path, base: &str, head: &str) -> Result<Vec<Failure>> {
                     "--no-ext-diff",
                     "--no-textconv",
                     "-M",
+                    "-l0",
                     "--full-index",
                     "--unified=0",
                     "--src-prefix=a/",
@@ -745,12 +762,12 @@ pub fn check(repo: &Path, base: &str, head: &str) -> Result<Vec<Failure>> {
                 }
             }
             let texts = texts_at(repo, &objects)?;
-            read = Some((files, texts));
+            read = Some((files, texts, changed_tests(repo, &base, &head)?));
         }
-        let Some((files, texts)) = read.as_ref() else {
+        let Some((files, texts, tests)) = read.as_ref() else {
             bail!("the range's diff wasn't read");
         };
-        names_a_changed_test(name, files, &head, &mut |object| {
+        names_a_changed_test(name, files, tests, &head, &mut |object| {
             texts
                 .get(object)
                 .cloned()
@@ -760,11 +777,11 @@ pub fn check(repo: &Path, base: &str, head: &str) -> Result<Vec<Failure>> {
 }
 
 /// Git objects' texts by name ([`texts_at`]).
-type Texts = HashMap<String, Option<String>>;
+pub(super) type Texts = HashMap<String, Option<String>>;
 
 /// The text of each of `objects` (`<rev>:<path>` or a blob id), read by one
 /// `git cat-file --batch`: `None` for one git answers `missing` (no such file there).
-fn texts_at(repo: &Path, objects: &[String]) -> Result<Texts> {
+pub(super) fn texts_at(repo: &Path, objects: &[String]) -> Result<Texts> {
     let mut texts = HashMap::new();
     if objects.is_empty() {
         return Ok(texts);
@@ -863,7 +880,7 @@ pub fn run(range: &str) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn trailers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -1058,7 +1075,9 @@ deleted file mode 100644\n\
             asked.push(object.to_string());
             Ok(Some(src.clone()))
         };
-        let mut names = |n: &str| names_a_changed_test(n, &files, "h", &mut text_of).unwrap();
+        let none = Default::default();
+        let mut names =
+            |n: &str| names_a_changed_test(n, &files, &none, "h", &mut text_of).unwrap();
         // In tests/: a test file by its path.
         assert!(names("queue_resumes"));
         // A Rust test path: its last segment.
@@ -1342,13 +1361,13 @@ fn after() {}
 
     // ---- a real repository ------------------------------------------------------------------
 
-    struct Repo {
+    pub(in crate::dev) struct Repo {
         _tmp: tempfile::TempDir,
-        dir: std::path::PathBuf,
+        pub(in crate::dev) dir: std::path::PathBuf,
     }
 
     impl Repo {
-        fn new() -> Repo {
+        pub(in crate::dev) fn new() -> Repo {
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path().join("repo");
             std::fs::create_dir_all(&dir).unwrap();
@@ -1381,13 +1400,13 @@ fn after() {}
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         }
 
-        fn write(&self, rel: &str, text: &str) {
+        pub(in crate::dev) fn write(&self, rel: &str, text: &str) {
             let p = self.dir.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, text).unwrap();
         }
 
-        fn commit(&self, message: &str) -> String {
+        pub(in crate::dev) fn commit(&self, message: &str) -> String {
             self.git(&["add", "-A"]);
             self.git(&["commit", "-q", "--allow-empty", "-m", message]);
             self.git(&["rev-parse", "HEAD"])
@@ -1748,6 +1767,48 @@ fn after() {}
         let texts = texts_at(&r.dir, &objects).unwrap();
         assert_eq!(texts["HEAD:nope.rs"], None);
         assert_eq!(texts["HEAD:tests/stall.rs"].as_deref(), Some(SUITE));
+    }
+
+    /// A test that only moved to another file, split off with others or re-wrapped, is no test
+    /// this range adds or changes; one that moved and changed is, in Rust and in QML.
+    #[test] // spec: QA-122
+    fn a_test_that_only_moved_names_no_changed_test() {
+        let rust = |body: &str| format!("#[test]\nfn stall() {{\n    {body}\n}}\n");
+        let qml = |body: &str| {
+            format!("TestCase {{\n    function test_stall() {{\n        {body}\n    }}\n}}\n")
+        };
+        for (name, from, to, old, moved, changed) in [
+            (
+                "stall",
+                "tests/a.rs",
+                "tests/a/part.rs",
+                rust("assert_eq!(1, 1);"),
+                rust("// It moved.\n    assert_eq!(\n        1,\n        1,\n    );"),
+                rust("assert_eq!(1, 2);"),
+            ),
+            (
+                "test_stall",
+                "qml/tst_a.qml",
+                "qml/tst_b.qml",
+                qml("compare(1, 1)"),
+                qml("// It moved.\n        compare(1, 1)"),
+                qml("compare(1, 2)"),
+            ),
+        ] {
+            let r = Repo::new();
+            let rest = "// What stays.\n".repeat(20);
+            r.write(from, &format!("{rest}{old}"));
+            let base = r.commit("Add the tests");
+            let fix = format!("Fix the stall\n\nRegression-test: {name}\nNo-detector: x");
+            r.write(from, &rest);
+            r.write(to, &moved);
+            let head = r.commit(&fix);
+            let found = check(&r.dir, &base, &head).unwrap();
+            assert_eq!(found.len(), 1, "{to}: {found:?}");
+            r.write(to, &changed);
+            let head = r.commit("Change the test");
+            assert_eq!(check(&r.dir, &base, &head).unwrap(), vec![], "{to}");
+        }
     }
 
     /// Renames are detected: a test file moved unchanged adds no test lines.

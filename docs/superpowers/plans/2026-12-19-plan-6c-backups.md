@@ -2,7 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-> Written from the owner's decisions of 2026-12-12 and brought up to date with the spec on 2026-12-19. It waits for the owner's review ("Needs the owner", item 1). Paths marked "(read at dispatch)" are fixed by the task's fact gatherer before its implementer starts, as in plan 4c.
+> Written from the owner's decisions of 2026-12-12 and brought up to date with the spec on 2026-12-19. Paths marked "(read at dispatch)" are fixed by the task's fact gatherer before its implementer starts, as in plan 4c.
+
+> Changed later by plan RF (`2026-12-30-plan-rf-review-fixes.md`): retention also keeps every backup of the last 7 days (`--keep-within 7d`), and the staged copies and the integrity pass check databases in full (`integrity_check`, not `quick_check`). Where this document says otherwise, plan RF and the spec hold.
 
 **Goal:** Encrypted, deduplicated backups, started by the owner in the app, of the workspace, the suite settings and the local data to a second drive, with restore into a side folder, the Backups panel's real state, an idle-time integrity pass, and an optional off-site copy (Backblaze B2 trialled first).
 
@@ -313,8 +315,9 @@ Numbered 19 so the task numbers the owner reviewed stay; it belongs to Part B. *
 
 ## Needs the owner (collected)
 
-1. **Review this plan.** (P6c-R2 and P6c-R11 are confirmed by the owner's decisions of 2026-12-12.)
-2. **The one-line CI step** that fetches restic (a workflow file only the owner commits). The download itself is approved.
-3. **Pending, delayed until the owner says:** the off-site trial (Task 16): create the account, the bucket and the two keys; run the script. Part C waits for it.
-4. **Taste:** the recovery sheet, the panel's wording.
-5. **Pending, when the owner is ready:** the first real backup to the second drive and one restore.
+(P6c-R2 and P6c-R11 are confirmed by the owner's decisions of 2026-12-12.)
+
+1. **The one-line CI step** that fetches restic (a workflow file only the owner commits). The download itself is approved.
+2. **Pending, delayed until the owner says:** the off-site trial (Task 16): create the account, the bucket and the two keys; run the script. Part C waits for it.
+3. **Taste:** the recovery sheet, the panel's wording.
+4. **Pending, when the owner is ready:** the first real backup to the second drive and one restore.

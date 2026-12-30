@@ -547,13 +547,13 @@ fn recorded_launches(file: &std::path::Path) -> Vec<serde_json::Value> {
 }
 
 /// A `lil-…:` link started by Windows itself reaches the app as exactly one argument, whole
-/// (APP-020; P4a-R39; final review SPEC-4). Every other launch test hands the argument to the
-/// exe directly, so a registered command that quoted `%1` wrongly, or a `DefaultIcon` or
-/// `URL Protocol` value written wrongly, would pass them all while a toast's Open and Deny did
-/// nothing. This registers the channel's scheme for a copy of `lil-fake-image` as
-/// `lil-image.exe`, under a desktop test channel on the shell's classes root (so the Sandbox
-/// runner only), starts each link with `ShellExecuteW`, as a click on a toast does, and reads
-/// what the exe recorded. The exe is the fake, so no window opens; the registration is real.
+/// (APP-020; P4a-R39). Every other launch test hands the argument to the exe directly, so a
+/// registered command that quoted `%1` wrongly, or a `DefaultIcon` or `URL Protocol` value written
+/// wrongly, would pass them all while a toast's Open and Deny did nothing. This registers the
+/// channel's scheme for a copy of `lil-fake-image` as `lil-image.exe`, under a desktop test channel
+/// on the shell's classes root (so the Sandbox runner only), starts each link with `ShellExecuteW`,
+/// as a click on a toast does, and reads what the exe recorded. The exe is the fake, so no window
+/// opens; the registration is real.
 #[test] // spec: APP-020, APP-048, P4a-R39, QA-042
 #[ignore = "desktop"]
 fn desktop_a_link_started_by_windows_reaches_the_app_as_one_argument() {

@@ -15,7 +15,7 @@ var outOfDate = "Out of date"
 var outOfDateWhy = "Made from an older version of something that has changed since"
 
 // Why an asset AssetDetail reads as gone can't be shown, by its `goneReason`, in the same words in
-// the Inspector and Review (branch audit L-2): "trashed", "moved", or anything else (unknown).
+// the Inspector and Review: "trashed", "moved", or anything else (unknown).
 function gone(reason) {
     return reason === "trashed" ? "This asset is in the trash."
          : reason === "moved" ? "This asset was renamed or moved; select it again in the Asset browser."

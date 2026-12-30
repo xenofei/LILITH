@@ -950,7 +950,7 @@ fn uuid_of(r: &AssetRow) -> Option<String> {
 /// The place a live folder claims to have moved from, with the creation UUID it claims it as:
 /// a parsed manifest that disagrees with its folder, by its place and UUID; a manifest that no
 /// longer parses, by the place and UUID the index keeps for it (`None` when it kept none), when
-/// that place isn't its folder (T8 A-R2L1).
+/// that place isn't its folder.
 fn claim_of(r: &AssetRow) -> Option<((String, String), Option<String>)> {
     if r.manifest_parses {
         return (!agrees(r)).then(|| (place_of(r).expect("it parses"), uuid_of(r)));
@@ -988,12 +988,12 @@ fn split(name: &str) -> (String, String) {
     (p.to_string(), a.to_string())
 }
 
-/// Appendix H and the T8 rulings, each stated as a property of the result (not as the
+/// Appendix H and the decisions made since, each stated as a property of the result (not as the
 /// algorithm that computes it):
 /// - `moved {from, to}`: `to` is the folder, its manifest disagrees and names `from`, a valid
 ///   name; no live folder is at `from` (case-insensitively), no other folder holds its UUID,
 ///   and the index knows no gone asset at `from` with another creation UUID (a redirect never
-///   sends one asset's refs to another; T8 round 2);
+///   sends one asset's refs to another);
 /// - `copy {other}`: its manifest disagrees and `other` is another live folder, either the one
 ///   agreeing member of its UUID group, or (alone with its UUID) the live folder its manifest
 ///   names;
@@ -1002,7 +1002,7 @@ fn split(name: &str) -> (String, String) {
 /// - legacy or unparsed: never `moved`, `copy` or `duplicate_uuid`;
 /// - no two `moved` folders with different creation UUIDs share a `from` (case-insensitively),
 ///   and no other live folder claims a `moved` folder's `from` with another UUID or none, a
-///   folder whose manifest no longer parses claiming by what the index keeps (T8 A-R2L1);
+///   folder whose manifest no longer parses claiming by what the index keeps;
 /// - and every folder that is healthy by CORE-047 and alone with its UUID needs nothing, every
 ///   folder sharing its UUID needs a repair, and a lone disagreeing folder whose manifest names
 ///   another valid place with no live folder is `moved` when the index knows no other asset
@@ -1047,7 +1047,7 @@ fn check_kinds(rows: &[AssetRow], gone: &[AssetRow], got: &HashMap<(String, Stri
                     "moved, but the index knows another asset at {from:?}: {r:?} {gone:?}"
                 );
                 // No other live folder of another asset (another UUID, or none) has a manifest
-                // naming `from` (T8 A-RM1).
+                // naming `from`.
                 assert!(
                     !rows.iter().any(|o| key_of(o) != here
                         && claim_of(o)
@@ -1104,7 +1104,7 @@ fn check_kinds(rows: &[AssetRow], gone: &[AssetRow], got: &HashMap<(String, Stri
             && !live(&p)
         {
             // Another folder of another asset (another UUID, or none), in a group or alone,
-            // whose manifest also names that place: no move (T8 A-RM1).
+            // whose manifest also names that place: no move.
             let other_claimant = rows.iter().any(|o| {
                 key_of(o) != here
                     && claim_of(o).is_some_and(|(q, u)| same_name(&q, &p) && u != uuid_of(r))
@@ -1122,7 +1122,7 @@ fn check_kinds(rows: &[AssetRow], gone: &[AssetRow], got: &HashMap<(String, Stri
         }
     }
     // No two `moved` folders with different creation UUIDs share a `from` (case-insensitively):
-    // accepting both would send one asset's refs to the other (T8 A-H1, A-L4).
+    // accepting both would send one asset's refs to the other.
     let moves: Vec<(String, Option<String>, &AssetRow)> = rows
         .iter()
         .filter_map(|r| match got.get(&key_of(r)) {

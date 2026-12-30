@@ -32,9 +32,9 @@
 //!
 //! Only an error before the commit's manifest edit is the call's error. Once the manifest
 //! records the operation, everything after it (the jobs line, `progress.md`, the index, the
-//! events and the dependents) is best-effort (ruling Q31): a failure is logged and returned in
-//! [`RecordOutcome::warnings`], which the Record stage puts in the result as `warnings`, and steps 2
-//! and 3 always run.
+//! events and the dependents) is best-effort (ruling P2b-R31): a failure is logged and returned
+//! in [`RecordOutcome::warnings`], which the Record stage puts in the result as `warnings`, and
+//! steps 2 and 3 always run.
 //!
 //! **Recording a candidate run** (CORE-025, ARCH-060; Appendix H "Style input" and "Trust"),
 //! whatever made it (an import, a collect, a generation's Record step): before the commit,

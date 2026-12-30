@@ -196,81 +196,9 @@ pub fn phase_word(phase: &str) -> Option<&'static str> {
 }
 
 /// An RFC 3339 time (`YYYY-MM-DDTHH:MM:SS`, an optional fraction, then `Z` or `±HH:MM`) as
-/// Unix milliseconds; `None` when it doesn't read. It takes exactly what the core's `since` takes
-/// (`Jobs::list`): a real calendar date, seconds to 59, upper-case `T` and `Z`.
-pub fn parse_utc_ms(s: &str) -> Option<i64> {
-    let b = s.as_bytes();
-    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' {
-        return None;
-    }
-    if b[13] != b':' || b[16] != b':' {
-        return None;
-    }
-    let num = |from: usize, to: usize| -> Option<i64> {
-        let part = s.get(from..to)?;
-        part.bytes()
-            .all(|c| c.is_ascii_digit())
-            .then(|| part.parse().ok())?
-    };
-    let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
-    let (h, mi, sec) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
-    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-    let days_in = match mo {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return None,
-    };
-    if !(1..=days_in).contains(&d) || h > 23 || mi > 59 || sec > 59 {
-        return None;
-    }
-    let mut rest = &s[19..];
-    let mut ms = 0_i64;
-    if let Some(frac) = rest.strip_prefix('.') {
-        let digits = frac.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 {
-            return None;
-        }
-        let shown: String = frac[..digits]
-            .chars()
-            .chain("000".chars())
-            .take(3)
-            .collect();
-        ms = shown.parse().ok()?;
-        rest = &frac[digits..];
-    }
-    let offset_min = match rest {
-        "Z" => 0,
-        _ => {
-            let sign = match rest.as_bytes().first()? {
-                b'+' => 1,
-                b'-' => -1,
-                _ => return None,
-            };
-            let o = rest.get(1..)?;
-            let digit = |i: usize| o.as_bytes().get(i).is_some_and(u8::is_ascii_digit);
-            if o.len() != 5 || o.as_bytes()[2] != b':' || ![0, 1, 3, 4].into_iter().all(digit) {
-                return None;
-            }
-            let (oh, om): (i64, i64) = (o[..2].parse().ok()?, o[3..].parse().ok()?);
-            if oh > 23 || om > 59 {
-                return None;
-            }
-            sign * (oh * 60 + om)
-        }
-    };
-    // Days since 1970-01-01 (Hinnant's days_from_civil).
-    let y = if mo <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (mo + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    let secs = days * 86_400 + h * 3600 + mi * 60 + sec - offset_min * 60;
-    Some(secs * 1000 + ms)
-}
+/// Unix milliseconds; `None` when it doesn't read. It is the reading the core's `since` has
+/// (`Jobs::list`).
+pub use lil_schema::time::parse_rfc3339_ms as parse_utc_ms;
 
 /// Whole seconds, minutes, or hours and minutes.
 fn duration(s: f64) -> String {
@@ -632,15 +560,15 @@ mod tests {
 
     #[test] // spec: APP-111
     fn parse_utc_ms_takes_only_what_the_core_takes() {
-        // `jobs.list`'s `since` refuses each of these (Jobs::list, telemetry::parse_ts), so a kept
-        // time like one must never be sent, and a shown time like one reads as none.
+        // `jobs.list`'s `since` refuses each of these (Jobs::list), so a kept time like one
+        // must never be sent, and a shown time like one reads as none.
         for bad in [
             "2026-02-31T00:00:00Z",
             "2026-02-29T00:00:00Z",
             "2026-04-31T00:00:00Z",
             "2026-00-10T00:00:00Z",
             "2026-10-00T00:00:00Z",
-            "2026-10-30T12:00:60Z",
+            "2026-10-30T12:00:61Z",
             "2026-10-30T24:00:00Z",
             "2026-10-30T12:60:00Z",
             "2026-10-30t12:00:00Z",
@@ -657,6 +585,11 @@ mod tests {
         assert_eq!(
             parse_utc_ms("2028-02-29T23:59:59.5-01:30"),
             Some(1_835_481_599_500 + 90 * 60_000)
+        );
+        // Second 60 (a leap second) reads as 59, in the core and here.
+        assert_eq!(
+            parse_utc_ms("2026-10-30T12:00:60Z"),
+            parse_utc_ms("2026-10-30T12:00:59Z")
         );
     }
 

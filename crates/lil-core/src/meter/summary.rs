@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 
 use lil_schema::SuiteToml;
 use lil_schema::money::{Currency, Money, Rate};
+use lil_schema::time::is_date;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -117,17 +118,6 @@ fn decimal(v: &toml::Value) -> Option<Money> {
         toml::Value::Integer(n) => n.checked_mul(1_000_000).map(Money::from_micros),
         _ => None,
     }
-}
-
-/// `YYYY-MM-DD`.
-fn is_date(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 10
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b.iter()
-            .enumerate()
-            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
 }
 
 impl MoneySettings {

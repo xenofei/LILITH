@@ -966,7 +966,7 @@ pub(crate) static ROW_READS: std::sync::Mutex<Vec<(usize, bool, usize)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// [`list`], each row without its arguments (`args` and the origin's `arguments` are
-/// `null`): enough for its summary (`jobs.list`; review fix M-2).
+/// `null`): enough for its summary (`jobs.list`).
 ///
 /// # Errors
 /// As [`list`].
@@ -1017,7 +1017,7 @@ async fn list_columns(
                 if let Some(sel) = &f.status {
                     // Any of its statuses or substatuses (Appendix H "Jobs"); a name it doesn't
                     // take selects nothing (`Jobs::list` refuses one first).
-                    // The placeholders follow `values`, as `bind`'s do (fix round 1, M3).
+                    // The placeholders follow `values`, as `bind`'s do.
                     let (statuses, substatuses) = sel.columns().unwrap_or_default();
                     values.push(json_list(&statuses));
                     let statuses_at = values.len();

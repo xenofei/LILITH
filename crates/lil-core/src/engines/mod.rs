@@ -437,9 +437,9 @@ impl Engines {
                     let Some(engines) = weak.upgrade() else {
                         return;
                     };
-                    // One inventory at a time (review M5): an engine that came back while one
-                    // waits or runs gets its own once that one has ended (it inventories the
-                    // epoch it starts in).
+                    // One inventory at a time: an engine that came back while one waits or runs
+                    // gets its own once that one has ended (it inventories the epoch it starts
+                    // in).
                     let waiting = match &open {
                         Some(id) => !engines.job_ended(id).await,
                         None => false,

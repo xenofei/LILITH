@@ -491,7 +491,7 @@ ScopeKeys {
         return {filters: Object.assign({}, filters), sort: toolbar.sorts[sortIndex].sort, tile_px: tilePx}
     }
 
-    // A source never seen: its defaults (a saved search's own `deprecated`, M-1, among them).
+    // A source never seen: its defaults (a saved search's own `deprecated` among them).
     function _defaultState(key) {
         const seed = _seedOf(key)
         return {filters: key === "inbox" ? {state: "new"} : seed !== "" ? {deprecated: seed} : {},
@@ -512,7 +512,7 @@ ScopeKeys {
         return d === "show" || d === "only" ? d : ""
     }
 
-    // M-1, L-7: the source shown has no kept state and its collection wasn't listed when it was
+    // The source shown has no kept state and its collection wasn't listed when it was
     // restored: its rule's `deprecated` is put on when the list lands, beside any filter changed
     // meanwhile, unless a `deprecated` was chosen meanwhile.
     function _lateSeed() {
@@ -553,10 +553,10 @@ ScopeKeys {
     }
 
     // The filter `key`'s value `v` on the source `source`, in the shape assets.query takes it
-    // (`QueryArgs`, asset_read_tools.rs; L-1, L-5), or undefined: `status` and `type` a text or a
-    // list of texts; `tags`, `label` and `flag` a list of texts (one text becomes a list of one);
+    // (`QueryArgs`, asset_read_tools.rs), or undefined: `status` and `type` a text or a list of
+    // texts; `tags`, `label` and `flag` a list of texts (one text becomes a list of one);
     // `rating_min` a whole number 0 to 5; `deprecated` show, hide or only; `notes` open, any or
-    // none; `text` a text; any other key none. The Inbox takes only `state`, a text (L-6).
+    // none; `text` a text; any other key none. The Inbox takes only `state`, a text.
     function _filterValue(key, v, source) {
         const texts = x => Array.isArray(x) && x.every(t => typeof t === "string")
         if (source === "inbox")
@@ -2032,7 +2032,7 @@ ScopeKeys {
         anchors.right: parent.right
         tilePx: root.tilePx
         sortIndex: root.sortIndex
-        // The Inbox lists its new items as the core gives them: no search, no sort (L-4).
+        // The Inbox lists its new items as the core gives them: no search, no sort.
         searchOff: root.source === "inbox" ? "The Inbox can't be searched." : ""
         inboxKeys: root.source === "inbox"
         sortOff: root.source === "inbox" ? "The Inbox can't be sorted." : ""

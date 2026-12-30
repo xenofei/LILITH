@@ -2,7 +2,7 @@
 #   cmake -DDEPLOY_DIR=... -DBIN_DIR=... -DSOURCE_DIR=... -DWINDEPLOYQT=... -DKDDW_DLL=...
 #         -DSHIM_DLL=... -DWEB_DLL=... -DKDDW_QML_DIR=... -DVC_INSTALL_DIR=... -P deploy.cmake
 #
-# The order is spike 10's (§7; Ruling Q8):
+# The order is spike 10's (§7):
 #   1. our files: the four programs, apps\image.toml, qt.conf, the shim DLL, the KDDockWidgets
 #      DLL (windeployqt doesn't copy it), the dynamic Lilith.Web module as Lilith\Web\, and
 #      licenses\Inter-OFL.txt, the licence of the fonts the shim DLL carries;
@@ -20,9 +20,9 @@
 #      dialogs' +<Style> files stay: their qmldir names them;
 #   3. the whole Microsoft.VC14*.CRT folder of the newest <VCINSTALLDIR>\Redist\MSVC\14.* whose
 #      version is at least 14.44, the toolset that built our binaries (tools/dev-shell.ps1):
-#      Microsoft's rule is only that the app-local runtime is never older than that toolset (M-3
-#      ruling). deps_walk checks every runtime DLL has one version, at least 14.44. Without such a
-#      redist the deploy fails.
+#      Microsoft's rule is only that the app-local runtime is never older than that toolset.
+#      deps_walk checks every runtime DLL has one version, at least 14.44. Without such a redist
+#      the deploy fails.
 foreach(var DEPLOY_DIR BIN_DIR SOURCE_DIR WINDEPLOYQT KDDW_DLL SHIM_DLL WEB_DLL KDDW_QML_DIR VC_INSTALL_DIR)
     if(NOT ${var})
         message(FATAL_ERROR "deploy.cmake: ${var} isn't set")

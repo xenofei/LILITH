@@ -46,7 +46,7 @@ lil_qml_test(tst_preview tst_preview.qml)
 # builds no test targets, so cargo builds and runs them, with QMAKE naming the Qt pair's qmake
 # for cxx-qt-build (about 4 minutes the first time). Label qml, so the qml presets run it. One
 # test at a time: each starts a core and a Qt event loop, and the progress test measures arrival
-# times, which parallel tests would load (review M-7).
+# times, which parallel tests would load.
 add_test(NAME lil_qt_e2e
     COMMAND cargo test --locked -p lil_qt --features qt --test e2e -- --test-threads=1
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
@@ -56,7 +56,7 @@ set_tests_properties(lil_qt_e2e PROPERTIES
     ENVIRONMENT "QMAKE=$<TARGET_FILE:Qt6::qmake>"
     ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${LIL_QT_BIN_DIR}")
 
-# lil_qt's own unit tests behind the qt feature (crates/lil-qt/src/qt/runtime.rs's mod tests: the
+# lil_qt's own unit tests behind the qt feature (crates/lil-qt/src/qt/runtime/tests.rs: the
 # GUI fold and its outcomes, the refused-hello cause, the core build id). The default-feature build
 # the other tiers run doesn't compile that module, so this is where they run. Label qml, so the qml
 # presets run it. One test at a time, as lil_qt_e2e.
@@ -264,11 +264,11 @@ foreach(bench bench_gui_stalls bench_event_to_ui)
         ENVIRONMENT "QT_FORCE_STDERR_LOGGING=1;QT_QPA_FONTDIR=${LIL_WINDOWS_FONTS};QT_QPA_PLATFORM=offscreen:configfile=offscreen-screen.json;${LIL_BUDGET_ENV}"
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${LIL_QT_BIN_DIR}")
 endforeach()
-# Task 29 (ledger TC-01): the shell's workspace paths against a real test-channel core, Task 20's C1
-# and I3 through the UI. Cargo runs the launcher (crates/lil-qt/tests/qml_real_core.rs), which runs
-# this runner as lil-image.exe beside the core; label qml, so the qml presets run it. Plan 6c: the
-# same launcher runs tst_real_core_backups.qml, the Backups panel's recovery sheet acknowledged to
-# a real core, on a channel of its own.
+# Task 29: the shell's workspace paths against a real test-channel core, through the UI. Cargo runs
+# the launcher (crates/lil-qt/tests/qml_real_core.rs), which runs this runner as lil-image.exe
+# beside the core; label qml, so the qml presets run it. Plan 6c: the same launcher runs
+# tst_real_core_backups.qml, the Backups panel's recovery sheet acknowledged to a real core, on a
+# channel of its own.
 add_test(NAME tst_real_core
     COMMAND cargo test --locked -p lil_qt --test qml_real_core -- --ignored --nocapture
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

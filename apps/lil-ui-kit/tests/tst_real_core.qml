@@ -1,14 +1,14 @@
-// The shell against a real test-channel core (ledger TC-01: Task 20's review findings C1 and I3), through
-// the UI's own paths, never FakeCore. crates/lil-qt/tests/qml_real_core.rs runs it: this runner as
-// lil-image.exe beside a test channel's lil-core.exe, with LIL_QML_REAL_CORE set, so the Core singleton
-// connects as lil-image's does (serve_core: `ui:image`, suite.toml's default workspace, a core started
-// when none runs). Two workspaces are registered (LIL_QML_WS_A, the default at the start, and
-// LIL_QML_WS_B); LIL_QML_LIL is the test channel's `lil`.
+// The shell against a real test-channel core, through the UI's own paths, never FakeCore.
+// crates/lil-qt/tests/qml_real_core.rs runs it: this runner as lil-image.exe beside a test
+// channel's lil-core.exe, with LIL_QML_REAL_CORE set, so the Core singleton connects as lil-image's
+// does (serve_core: `ui:image`, suite.toml's default workspace, a core started when none runs). Two
+// workspaces are registered (LIL_QML_WS_A, the default at the start, and LIL_QML_WS_B); LIL_QML_LIL
+// is the test channel's `lil`.
 //
-// - C1: "Make this the default" on the other workspace's row moves the app with it: the core then
+// - "Make this the default" on the other workspace's row moves the app with it: the core then
 //   refuses the old session's every call, so only the new hello (`Core.setWorkspace` with the answer's
 //   id) gets the app on, and the switcher's list reads again.
-// - I3: `lil workspace use` elsewhere, then a lost connection (`lil core stop`; the session starts a
+// - `lil workspace use` elsewhere, then a lost connection (`lil core stop`; the session starts a
 //   new core): the hello names the old workspace and is refused. The banner says so in the core's words
 //   and offers "Use the default workspace", which gets the app back.
 // - The Asset browser's grid (plan 4c Task 14, APP-147, P4c-R15): in a project of its own, made

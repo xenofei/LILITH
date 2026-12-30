@@ -5,18 +5,20 @@
 //! what it had), a closed store's sink, no event taken and lost at close, recent errors that
 //! outlast a restart, and Review Focus 1's burst of 200,000 events.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use common::diagnostics::{session_without_workspace as session, set_readonly, store_path};
 use lil_core::diagnostics::store::{
     EnvRecordRow, ErrorRow, EventRow, FindingRow, FixRunRow, KeyRow, MAX_QUEUED_EVENTS,
     OccurrenceRow, PINNED_CAP, PRUNE_EVERY, Row, RunRow, STORE_CAP, TABLES, USER_VERSION,
     migration_copy, ms,
 };
 use lil_core::diagnostics::{
-    Component, DIAGNOSTICS_TOPIC, Detail, Diagnostics, DiagnosticsSources, Place, STORE_FILE,
-    State, Store,
+    Component, DIAGNOSTICS_TOPIC, Detail, Diagnostics, DiagnosticsSources, Place, State, Store,
 };
 use lil_core::events::EventBus;
 use lil_platform::{Clock, SystemClock};
@@ -32,10 +34,6 @@ const MB: usize = 1_000_000;
 
 fn at(ms: i64) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(u64::try_from(ms).unwrap())
-}
-
-fn store_path(env: &TestEnv) -> PathBuf {
-    env.env.local_dir().join(STORE_FILE)
 }
 
 fn open(env: &TestEnv) -> Store {
@@ -543,22 +541,6 @@ fn migration_copies_the_file_first() {
     let fresh = TestEnv::new();
     drop(open(&fresh));
     assert!(!migration_copy(&store_path(&fresh), 0).exists());
-}
-
-/// Sets or clears the read-only attribute of `path`.
-#[allow(clippy::disallowed_methods)]
-fn set_readonly(path: &Path, readonly: bool) {
-    let mut perms = std::fs::metadata(path).unwrap().permissions();
-    perms.set_readonly(readonly);
-    std::fs::set_permissions(path, perms).unwrap();
-}
-
-/// A `cli` session of `env`'s core.
-fn session(env: &TestEnv) -> RawPipe {
-    let mut pipe = RawPipe::connect(env);
-    let hello = pipe.hello(json!({ "workspace": "none" }));
-    assert_eq!(hello["result"]["status"], "ok", "hello: {hello}");
-    pipe
 }
 
 /// `diagnostics.recent`'s groups, by code: `(count, last_tool)`.

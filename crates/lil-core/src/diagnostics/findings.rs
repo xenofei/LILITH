@@ -117,10 +117,11 @@ pub const MAX_KEYS: usize = 256;
 /// The codes at a workspace that only an open workspace, or a check of the default one, looks at
 /// again (module docs, "Not checked any more"). The others at a workspace's place are one-off
 /// events, or a fault of the core's own code wherever it runs.
-const AT_A_WORKSPACE: [&CodeSpec; 8] = [
+const AT_A_WORKSPACE: [&CodeSpec; 9] = [
     &codes::GIT_LOCK_STALE,
     &codes::INBOX_WATCH_FAILED,
     &codes::INDEX_UNAVAILABLE,
+    &codes::INTEGRITY_MISMATCH,
     &codes::MANIFEST_NEEDS_REPAIR,
     &codes::STORE_ORPHAN,
     &codes::WATCH_LOST,

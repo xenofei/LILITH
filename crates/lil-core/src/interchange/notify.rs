@@ -18,11 +18,11 @@
 //!     QA-115, Appendix M "Notifications"): Diagnostics chooses which findings and when, and
 //!     the rules below hold for them as for every toast.
 //!   - No toast is ever a progress toast or updated in place (P4a-R36).
-//! - **As posted** (Checkpoint A walkthrough): every toast's title and body are redacted as a
-//!   diagnostics bundle's entries are (BUG-1), and while the handlers aren't this channel's, a
-//!   toast with a target is posted without it, its body ending [`OPEN_LILITH`] (ODD-6). A
-//!   confirmation's toast posted so holds no live token, and the next reconcile that finds the
-//!   handlers `ok` posts it again with its buttons and a fresh token.
+//! - **As posted**: every toast's title and body are redacted as a diagnostics bundle's entries
+//!   are, and while the handlers aren't this channel's, a toast with a target is posted without
+//!   it, its body ending [`OPEN_LILITH`]. A confirmation's toast posted so holds no live token,
+//!   and the next reconcile that finds the handlers `ok` posts it again with its buttons and a
+//!   fresh token.
 //! - **When.** A toast is posted only when its category is on, the channel's toasts can post
 //!   (`ready` or `not_yet_shown`) with the shortcut `ok`, and no connected `ui:*` app owns the
 //!   foreground window (P4a-R7); otherwise nothing is posted or queued. While the fullscreen
@@ -106,7 +106,7 @@ const ENDED_IN_FRONT_KEPT: usize = 4096;
 /// The longest `lil:` URL argument (Appendix G "`lil:` URLs"): a longer `open` launch is left out.
 const MAX_URL_CHARS: usize = 8192;
 /// How a toast's body ends when its target was left out because the handlers aren't this
-/// channel's (Checkpoint A walkthrough, ODD-6).
+/// channel's.
 pub const OPEN_LILITH: &str = " · Open LILITH to see it";
 /// How many times a toast's text is normalised and redacted at most before it settles.
 const SETTLE_ROUNDS: usize = 4;
@@ -425,7 +425,7 @@ impl Notifier {
     /// Holds (`true`) or lets go the handling of `jobs` events: `true` when done. Only the bus
     /// overflow test uses it (events queue up meanwhile, as when the notifier falls behind),
     /// so it works only on a test channel, as the `test.*` tools exist only there; elsewhere
-    /// it is refused (`false`) and changes nothing (Checkpoint A ruling).
+    /// it is refused (`false`) and changes nothing.
     #[doc(hidden)]
     #[must_use]
     pub fn pause_job_events(&self, on: bool) -> bool {
@@ -745,7 +745,7 @@ impl Notifier {
         let deny_url = lil_parse::deny_url(&self.scheme, &view.id, &token);
         let body = if view.covers.contains(&Cover::Confirm) {
             let mut body = format!("{} wants to run {}", who(&view.caller_kind), view.tool);
-            // It names the cap too (Checkpoint A walkthrough, ODD-5).
+            // It names the cap too.
             if view.covers.contains(&Cover::Cap) {
                 body.push_str(&format!(", over your {} cap", cap_name(view.cap.as_ref())));
             }
@@ -781,7 +781,7 @@ impl Notifier {
             confirm.forget_toast_token(&view.id, &token);
             tracing::info!(confirmation = %view.id, outcome = ?outcome, "no confirmation toast");
             // An earlier run's toast of it is still there with a dead Deny: it goes. A bare
-            // toast of this run stays, as it was (CA-walk review M-3).
+            // toast of this run stays, as it was.
             if !reconciling || bare {
                 return;
             }
@@ -905,7 +905,7 @@ impl Notifier {
     /// A cap alert: "Spending at <spent> % of your <cap> cap (<period>)" / "Alert at <pct> %",
     /// with no launch target: one per threshold crossed, each with the spend as it was
     /// (owner decision 2026-10-26). A cap of 0 has no percentage: "Spent <amount> <currency>
-    /// against your 0 <currency> <cap> cap (<period>)" (CA-walk review M-2).
+    /// against your 0 <currency> <cap> cap (<period>)".
     async fn cap_alert(&self, cap: &str, pct: u64, spent: &Spent<'_>, period: &str) {
         let title = match spent.pct {
             Some(p) => format!("Spending at {p} % of your {cap} cap ({period})"),
@@ -1085,8 +1085,8 @@ fn as_posted(env: &Env, handlers: &HandlersWire, mut text: ToastText) -> ToastTe
     text
 }
 
-/// `s` as a toast shows it, at most `max` `char`s, redacted in three steps (CA-walk review
-/// I-1 and re-review I-A, M-A, M-B; Appendix G "Toast XML"):
+/// `s` as a toast shows it, at most `max` `char`s, redacted in three steps (Appendix G "Toast
+/// XML"):
 /// 1. as it came, so a terminal sequence still bounds a key (or goes from inside one) and a
 ///    key the cut would run through is redacted whole;
 /// 2. without its default-ignorable characters ([`lil_parse::without_default_ignorables`]),
@@ -1362,9 +1362,8 @@ mod tests {
 
     use super::*;
 
-    /// Checkpoint A ruling (conformance M-7): the overflow test's lever holds the `jobs`
-    /// events only on a test channel, as the `test.*` tools exist only there; on stable and
-    /// dev it is refused and changes nothing.
+    /// The overflow test's lever holds the `jobs` events only on a test channel, as the `test.*`
+    /// tools exist only there; on stable and dev it is refused and changes nothing.
     #[test] // spec: QA-040, APP-146
     fn the_job_events_lever_works_only_on_test_channels() {
         use lil_platform::Channel;

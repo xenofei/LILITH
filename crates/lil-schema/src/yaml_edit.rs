@@ -1697,8 +1697,8 @@ tools: {}
             "redirects:   # none yet\n  - from: a/x\n    to: a/y\n    moved_utc: 2026-11-05T10:00:00Z\n    by: cli\nname: x\n"
         );
         // A flow list and a null: a flow mapping.
-        // An empty flow list becomes a block list below the key (Task 9 fix round 1, C-1),
-        // its comment kept; a list with items stays a flow list.
+        // An empty flow list becomes a block list below the key, its comment kept; a list with
+        // items stays a flow list.
         let out = apply("redirects: []  # c\n", &[redirect("a/x", "a/y", true)]).unwrap();
         assert_eq!(
             out,
@@ -1837,7 +1837,7 @@ collections:   # entries
             "# top\ncollections: []   # entries\n  # first\n\n  # second\n# end\n"
         );
         // An append to the emptied list writes a block list again, so the item can be set and
-        // removed in place (Task 9 fix round 1, C-1).
+        // removed in place.
         let id = |v: &str| vec![("id".to_string(), YamlValue::Str(v.into()))];
         let append = |v: &str| YamlEdit::AppendMappingToList {
             path: vec!["collections".into()],
@@ -1891,9 +1891,9 @@ collections:   # entries
         }
     }
 
-    /// Task 9 audit L-3: an item's cut runs to the next item (or the list's end), less the
-    /// trailing blank lines and comments at or below the list's indent, so a block scalar's line
-    /// that looks like a comment goes with its item, for a removal and a rewrite alike.
+    /// An item's cut runs to the next item (or the list's end), less the trailing blank lines and
+    /// comments at or below the list's indent, so a block scalar's line that looks like a comment
+    /// goes with its item, for a removal and a rewrite alike.
     #[test] // spec: ARCH-076, CORE-155
     fn a_block_scalars_comment_like_line_goes_with_its_item() {
         let text = "collections:\n  - id: a\n    note: |\n      one\n      # two\n  - id: b\n";
@@ -1913,8 +1913,8 @@ collections:   # entries
         );
     }
 
-    /// Task 9 audit L-2: a null is written `~` and a float as its text, both reading back as
-    /// they were; a float text that doesn't read back as that float is refused.
+    /// A null is written `~` and a float as its text, both reading back as they were; a float
+    /// text that doesn't read back as that float is refused.
     #[test] // spec: ARCH-076, CORE-155
     fn nulls_and_floats_are_written_and_read_back() {
         let out = apply(

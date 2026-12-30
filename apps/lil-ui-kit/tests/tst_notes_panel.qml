@@ -551,8 +551,8 @@ TestCase {
         putState(t, id, "proposed")
         select(host.panel, id)
 
-        // H-1: no build of this note in the runner's folder: no button, and one plain line.
-        // L-13: the runner has built nothing yet (no build.json): never "another note's".
+        // No build of this note in the runner's folder: no button, and one plain line.
+        // The runner has built nothing yet (no build.json): never "another note's".
         const notHeld = findChild(host.panel, "buildNotHeld")
         verify(!host.panel.tryButton.visible, "no build of this note to try")
         verify(notHeld.visible)
@@ -588,7 +588,7 @@ TestCase {
         const spy = createTemporaryQmlObject("import QtTest; SignalSpy { signalName: \"tried\" }", tc)
         spy.target = t.notes
         mouseClick(host.panel.tryButton)
-        // L-14: the roots and the start are made off the GUI thread; the panel hears how it went.
+        // The roots and the start are made off the GUI thread; the panel hears how it went.
         spy.wait(5000)
         compare(spy.signalArguments[0][0], true, t.notes.error)
         compare(host.panel.message, "", t.notes.error)
@@ -604,7 +604,7 @@ TestCase {
         // This app's core is asked nothing: no drain, no stop.
         compare(t.core.calls.length, calls, JSON.stringify(t.core.calls.slice(calls)))
         verify(host.panel.visible, "the panel and the app stay")
-        // L-12: the root is in the runner's own temporary folder, never the real one.
+        // The root is in the runner's own temporary folder, never the real one.
         const parent = tried.root.replace(/\\/g, "/").replace(/\/[^/]*$/, "").toLowerCase()
         verify(parent !== TestFiles.env("TEMP").replace(/\\/g, "/").toLowerCase(), tried.root)
 
@@ -706,8 +706,8 @@ TestCase {
         wait(100)
     }
 
-    // L-11: a new pick while the box holds unsaved text saves that draft first, as closing
-    // does; when it can't, the box keeps the text and says so, and no new draft is made.
+    // A new pick while the box holds unsaved text saves that draft first, as closing does; when it
+    // can't, the box keeps the text and says so, and no new draft is made.
     function test_a_new_pick_saves_the_draft_first() { // spec: QA-092
         const shell = makeShell()
         const box = shell.noteBox

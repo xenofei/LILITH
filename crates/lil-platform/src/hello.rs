@@ -4,37 +4,36 @@
 //! ([`KeyCredentialManager`]) signs a fixed 32-byte challenge, and the key-encryption key is
 //! SHA-256 over [`KEK_DOMAIN`] followed by the raw signature ([`kek_from_signature`], P4a-R23).
 //! Spike 11 (S1.8) found 10 of 10 signatures over one challenge byte-identical, across two
-//! processes. The DPAPI route is not built (Task 28 fix round 1: a DPAPI-protected key is
-//! readable without a prompt by every program running as you). The DPAPI calls and the consent
-//! check below stay only because the route probe (`examples/hello-probe.rs`) still measures
-//! them.
+//! processes. The DPAPI route is not built (a DPAPI-protected key is readable without a prompt
+//! by every program running as you). The DPAPI calls and the consent check below stay only
+//! because the route probe (`examples/hello-probe.rs`) still measures them.
 //!
-//! **In front first (QA-088, Task 28 Phase B ruling).** [`kek_enroll`] and [`kek_derive`] open
-//! an [`OwnerWindow`] that shows what you are confirming and try to bring it to the front. When
-//! Windows keeps another window in front (on the owner's PC the foreground lock timeout is at
-//! its maximum, and the probe saw the raise fail), the window's taskbar button flashes and it
-//! waits, within [`HELLO_WAIT`], for you to bring it forward ([`front_or_wait`], [`ask_then`]);
-//! it never falls back to the passphrase for that. The Windows Hello prompt raised after that
-//! comes to the front by itself (the probe: 7 of 7 steps, within 302 ms, over fullscreen too).
-//! Every prompt is cancelled after [`HELLO_WAIT`] ([`wait_bounded`]). With an accept label ("Merge",
+//! **In front first (QA-088).** [`kek_enroll`] and [`kek_derive`] open an [`OwnerWindow`] that
+//! shows what you are confirming and try to bring it to the front. When Windows keeps another
+//! window in front (on the owner's PC the foreground lock timeout is at its maximum, and the
+//! probe saw the raise fail), the window's taskbar button flashes and it waits, within
+//! [`HELLO_WAIT`], for you to bring it forward ([`front_or_wait`], [`ask_then`]); it never falls
+//! back to the passphrase for that. The Windows Hello prompt raised after that comes to the
+//! front by itself (the probe: 7 of 7 steps, within 302 ms, over fullscreen too). Every prompt
+//! is cancelled after [`HELLO_WAIT`] ([`wait_bounded`]). With an accept label ("Merge",
 //! "Approve"), [`kek_derive`]'s window has that button and "Deny", and Windows Hello is raised
 //! only after the accept click ([`ask_then`]); "Deny", closing the window or no choice within
-//! [`HELLO_WAIT`] refuses with `PermissionDenied` (Task 28 fix round 2: Windows Hello Face can
-//! complete a prompt with no deliberate act). Only a real pointer click accepts
-//! ([`choice_from_command`]): the accept button is subclassed and armed only by a `WM_LBUTTONUP`
-//! inside it from a real mouse, touch, pen or touchpad, on its own thread ([`arms_accept`]:
-//! `GetCurrentInputMessageSource` is `IMO_HARDWARE` with a pointer device, `InSendMessage` is
-//! false), after a real press on it that, for a mouse or touchpad, followed a real hover of
-//! [`HOVER_BEFORE_PRESS`] ([`PressTracker`]: real pointer moves that put the cursor on it, judged
-//! with every other gate in [`ClickGate`], Task 28c); and only a `BN_CLICKED` from that button's own
-//! window counts, so a posted or sent `WM_COMMAND`, `BM_CLICK`, UI Automation's Invoke,
-//! `SendInput` and any key (Space, Enter) are ignored. The buttons work only once the window
-//! has been in front for [`BUTTONS_LIVE_AFTER`] of real time ([`LiveClock`]), and stop when it
-//! loses the front, or it or the accept button moves or is resized. The text and the labels
-//! refuse changes from other programs ([`text_change`]). "Deny" accepts any source: refusing is
-//! always safe. A click on the accept button that a gate refuses is never silent (Task 28b): a
-//! status line beside the buttons says which gate ([`Refusal::message`]) and the window stays
-//! open; while the buttons are grey it says what they wait for ([`StatusLine`]).
+//! [`HELLO_WAIT`] refuses with `PermissionDenied` (Windows Hello Face can complete a prompt with
+//! no deliberate act). Only a real pointer click accepts ([`choice_from_command`]): the accept
+//! button is subclassed and armed only by a `WM_LBUTTONUP` inside it from a real mouse, touch,
+//! pen or touchpad, on its own thread ([`arms_accept`]: `GetCurrentInputMessageSource` is
+//! `IMO_HARDWARE` with a pointer device, `InSendMessage` is false), after a real press on it
+//! that, for a mouse or touchpad, followed a real hover of [`HOVER_BEFORE_PRESS`]
+//! ([`PressTracker`]: real pointer moves that put the cursor on it, judged with every other gate
+//! in [`ClickGate`], Task 28c); and only a `BN_CLICKED` from that button's own window counts, so
+//! a posted or sent `WM_COMMAND`, `BM_CLICK`, UI Automation's Invoke, `SendInput` and any key
+//! (Space, Enter) are ignored. The buttons work only once the window has been in front for
+//! [`BUTTONS_LIVE_AFTER`] of real time ([`LiveClock`]), and stop when it loses the front, or it
+//! or the accept button moves or is resized. The text and the labels refuse changes from other
+//! programs ([`text_change`]). "Deny" accepts any source: refusing is always safe. A click on
+//! the accept button that a gate refuses is never silent (Task 28b): a status line beside the
+//! buttons says which gate ([`Refusal::message`]) and the window stays open; while the buttons
+//! are grey it says what they wait for ([`StatusLine`]).
 //!
 //! **Placement (P4a-R38).** The owner's rule is that the prompt comes to the front of every
 //! application, a fullscreen one included. Spike 11 showed that an unowned create prompt and a
@@ -493,11 +492,11 @@ pub fn kek_derive_for_window(
     Ok(kek_from_signature(&signature))
 }
 
-/// QA-088 (Task 28 Phase B ruling): Windows Hello is raised only once its window is in front.
-/// When Windows kept another window in front, the window's taskbar button flashes
-/// ([`OwnerWindow::bring_to_front`]) and `brought_forward` waits, within [`HELLO_WAIT`], for you
-/// to bring it forward; it never falls back to the passphrase. Not brought forward in time is a
-/// `TimedOut` error. Pure over its closure.
+/// QA-088: Windows Hello is raised only once its window is in front. When Windows kept another
+/// window in front, the window's taskbar button flashes ([`OwnerWindow::bring_to_front`]) and
+/// `brought_forward` waits, within [`HELLO_WAIT`], for you to bring it forward; it never falls
+/// back to the passphrase. Not brought forward in time is a `TimedOut` error. Pure over its
+/// closure.
 pub fn front_or_wait(raise: Raise, brought_forward: impl FnOnce() -> bool) -> io::Result<()> {
     match raise {
         Raise::AlreadyInFront | Raise::SetForeground | Raise::AttachedInput => Ok(()),
@@ -527,9 +526,9 @@ pub fn wait_until(ready: &dyn Fn() -> bool, timeout: Duration, pause: &dyn Fn(Du
     }
 }
 
-/// What you chose in an [`OwnerWindow`] that asks (Task 28 fix round 2): Windows Hello Face can
-/// complete a prompt with no deliberate act, so a merge's or an approval's prompt is raised
-/// only after you clicked its accept button.
+/// What you chose in an [`OwnerWindow`] that asks: Windows Hello Face can complete a prompt with
+/// no deliberate act, so a merge's or an approval's prompt is raised only after you clicked its
+/// accept button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
     /// The accept button ("Merge", "Approve").
@@ -625,10 +624,9 @@ impl PromptWindow for OwnerWindow {
     }
 }
 
-/// [`in_front`]'s order, over any window (re-review m6): try to raise it (it flashes when
-/// Windows refuses); when `asking`, wait for the choice ([`ask_then`]), otherwise for the window
-/// to be in front ([`front_or_wait`]); run `call` with its handle only then. All within
-/// [`HELLO_WAIT`].
+/// [`in_front`]'s order, over any window: try to raise it (it flashes when Windows refuses);
+/// when `asking`, wait for the choice ([`ask_then`]), otherwise for the window to be in front
+/// ([`front_or_wait`]); run `call` with its handle only then. All within [`HELLO_WAIT`].
 fn run_in<W: PromptWindow, T>(
     window: &W,
     asking: bool,
@@ -652,8 +650,8 @@ pub fn kek_enroll(credential: &str, shown: &str) -> io::Result<()> {
 /// merge, the summary and the audit, P4a-R38). With `accept` ("Merge", "Approve"), Windows
 /// Hello is asked only after you clicked it; "Deny", closing the window or no choice within
 /// [`HELLO_WAIT`] refuses (`PermissionDenied`). `ready` runs right before Windows Hello is
-/// raised, after the click (Phase B review m2: the caller's face check, not up to 120 s
-/// earlier); its error stops the call and is returned as it is.
+/// raised, after the click (the caller's face check, not up to 120 s earlier); its error stops
+/// the call and is returned as it is.
 pub fn kek_derive(
     credential: &str,
     challenge: &[u8; 32],
@@ -729,10 +727,10 @@ pub struct FaceReading {
 
 /// The verdict (pure). Any enrollment on a face camera: on. A face camera that failed: unknown.
 /// A present biometric device that WinBio doesn't list to this program could be a face camera
-/// it hides (Enhanced Sign-in Security does), so unknown (Phase B review m1); a device WinBio
-/// lists as a fingerprint reader is accounted for and doesn't count (m3). Any read that failed:
-/// unknown. Otherwise off. A face camera that is unplugged when this runs isn't present, so it
-/// reads off: the check runs again right before each Windows Hello prompt (m2).
+/// it hides (Enhanced Sign-in Security does), so unknown; a device WinBio lists as a fingerprint
+/// reader is accounted for and doesn't count. Any read that failed: unknown. Otherwise off. A
+/// face camera that is unplugged when this runs isn't present, so it reads off: the check runs
+/// again right before each Windows Hello prompt.
 pub fn face_sign_in_from(reading: FaceReading) -> FaceSignIn {
     let units = match reading.face_units {
         Ok(units) => units,
@@ -782,8 +780,8 @@ const WINBIO_FLAG_DEFAULT: u32 = 0;
 /// `WINBIO_ID_TYPE_SID` (winbio_types.h).
 const WINBIO_ID_TYPE_SID: u32 = 3;
 
-/// How long the face check may take (Phase B review m5): its WinBio calls are synchronous calls
-/// to the biometric service, which can be busy or starting.
+/// How long the face check may take: its WinBio calls are synchronous calls to the biometric
+/// service, which can be busy or starting.
 pub const FACE_CHECK_LIMIT: Duration = Duration::from_secs(5);
 
 /// Whether Windows Hello face recognition is enrolled for this user, read-only:
@@ -1186,7 +1184,7 @@ impl OwnerWindow {
             let front_thread = GetWindowThreadProcessId(front, None);
             // The calling thread's input is attached, as the route probe measures it. If the probe
             // reports `not_in_front`, the first change to try is attaching the window's own
-            // thread (`GetWindowThreadProcessId(hwnd)`) instead (Task 28 review, M7).
+            // thread (`GetWindowThreadProcessId(hwnd)`) instead.
             let mine = GetCurrentThreadId();
             if front_thread != 0 && front_thread != mine {
                 let attached = AttachThreadInput(mine, front_thread, true).as_bool();
@@ -1234,7 +1232,7 @@ impl Drop for OwnerWindow {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The buttons: only a real click accepts (re-review N1, m1).
+// The buttons: only a real click accepts.
 // ---------------------------------------------------------------------------------------------
 
 /// Where the input message being handled came from (`GetCurrentInputMessageSource`'s
@@ -1245,8 +1243,8 @@ impl Drop for OwnerWindow {
 /// reports unavailable until `SendMessage` returns. So nothing here relies on a posted message
 /// reporting [`InputOrigin::Unavailable`]: [`arms_accept`] needs `IMO_HARDWARE` *and* a pointer
 /// device, and anything else, a failed query included, refuses. Whether a posted release
-/// handled while the real cursor rests over the window could inherit the last hardware
-/// source is Phase B Step 4's check (re-review 2 n5).
+/// handled while the real cursor rests over the window could inherit the last hardware source
+/// isn't verified yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputOrigin {
     /// A real device (`IMO_HARDWARE`).
@@ -1295,11 +1293,10 @@ pub struct ButtonInput {
 
 /// Whether a message arms the accept button for the click it is about to report (pure): only a
 /// `WM_LBUTTONUP` inside the button, from real hardware (`IMO_HARDWARE`) that is a mouse, touch,
-/// pen or touchpad, handled on the button's own thread, after a real press on the button
-/// (re-review 2 N4; the touchpad by the fix round 4 ruling; the press by re-review 3 m1). No
-/// key arms it: a program can move the focus to the button without hardware input, and the
-/// owner's next Space must not merge. "Deny" takes any input (its subclass only guards its
-/// label); closing the window refuses too.
+/// pen or touchpad, handled on the button's own thread, after a real press on the button. No key
+/// arms it: a program can move the focus to the button without hardware input, and the owner's
+/// next Space must not merge. "Deny" takes any input (its subclass only guards its label);
+/// closing the window refuses too.
 pub fn arms_accept(input: ButtonInput) -> bool {
     input.msg == WM_LBUTTONUP
         && input.over_button
@@ -1430,9 +1427,9 @@ pub fn grey_click_refusal(brought_forward: bool) -> Refusal {
     }
 }
 
-/// How long the window must be in front before its buttons work (re-review m1): a click meant
-/// for whatever was in front a moment ago doesn't count. Moving or resizing the window starts
-/// it again (re-review 2 n2), so a program can't slide Merge under the cursor.
+/// How long the window must be in front before its buttons work: a click meant for whatever was
+/// in front a moment ago doesn't count. Moving or resizing the window starts it again, so a
+/// program can't slide Merge under the cursor.
 pub const BUTTONS_LIVE_AFTER: Duration = Duration::from_secs(1);
 
 /// How often the live timer checks that the window is in front.
@@ -1440,9 +1437,9 @@ pub const LIVE_TICK: Duration = Duration::from_millis(250);
 
 /// The window's time in front, in real time (pure: the caller passes `now`). The timer ticks
 /// for the window's whole life until a choice is made, so the buttons go live whenever the
-/// window gets to the front, however late (re-review 2 n3). A tick only samples: any program
-/// can post `WM_TIMER`, so the number of ticks never counts, only the time since the first tick
-/// that saw the window in front (re-review 3 I1).
+/// window gets to the front, however late. A tick only samples: any program can post `WM_TIMER`,
+/// so the number of ticks never counts, only the time since the first tick that saw the window
+/// in front.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LiveClock {
     /// When a tick first saw the window in front, since the last restart.
@@ -1539,20 +1536,19 @@ impl StatusLine {
 }
 
 /// How long the cursor must rest on the accept button, by real pointer moves, before a mouse
-/// or touchpad press on it counts (re-review 3 m3): a program that warps the cursor onto Merge
-/// (`SetCursorPos`) doesn't make the owner's next click a click on Merge. 150 ms (plan 4a
-/// ruling 2026-10-25, down from 300 ms, which refused brisk deliberate clicks): a warp's move
-/// isn't a hardware one and starts the rest again, and a still hand sends no moves, so the
-/// length only narrows a warp made while the hand is still moving. Real moves over the button
-/// while it is grey count too ([`grey_rest_move`]). With raw input (Task 28d) the hand's raw
-/// motion beyond [`RAW_JITTER_COUNTS`] ends the rest too, so the 150 ms run from its last real
-/// move.
+/// or touchpad press on it counts: a program that warps the cursor onto Merge (`SetCursorPos`)
+/// doesn't make the owner's next click a click on Merge. 150 ms (plan 4a ruling 2026-10-25, down
+/// from 300 ms, which refused brisk deliberate clicks): a warp's move isn't a hardware one and
+/// starts the rest again, and a still hand sends no moves, so the length only narrows a warp
+/// made while the hand is still moving. Real moves over the button while it is grey count too
+/// ([`grey_rest_move`]). With raw input (Task 28d) the hand's raw motion beyond
+/// [`RAW_JITTER_COUNTS`] ends the rest too, so the 150 ms run from its last real move.
 pub const HOVER_BEFORE_PRESS: Duration = Duration::from_millis(150);
 
 /// The accept button's press state (pure: the caller passes what it judged and `now`). Only a
-/// real press on the button lets its release arm it (re-review 3 m1): a posted
-/// `WM_LBUTTONDOWN` gives the button its pushed state and the capture, so a hardware release
-/// over it would otherwise click after a press made somewhere else.
+/// real press on the button lets its release arm it: a posted `WM_LBUTTONDOWN` gives the button
+/// its pushed state and the capture, so a hardware release over it would otherwise click after a
+/// press made somewhere else.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PressTracker {
     /// When real pointer moves first had the cursor on the button, since it last left.
@@ -1652,10 +1648,10 @@ pub fn is_real_pointer(origin: InputOrigin, device: InputDevice, sent: bool) -> 
 /// there before the buttons turn on isn't refused; any other move (elsewhere, or not real, a
 /// `SetCursorPos` warp's included) starts the rest again ([`PressTracker::on_move`]; with raw
 /// input, Windows' own move at the same place keeps it: [`ClickGate`]). It also
-/// needs `moved` ([`cursor_moved`], Task 28b review m1): the window or the button sliding under
-/// a still cursor makes Windows send a move, and that move never counts, whatever origin it
-/// reports. Since Task 28c the live button's own moves are judged by the same rule, with `moved`
-/// against the last move the window saw ([`ClickGate`]).
+/// needs `moved` ([`cursor_moved`]): the window or the button sliding under a still cursor makes
+/// Windows send a move, and that move never counts, whatever origin it reports. Since Task 28c
+/// the live button's own moves are judged by the same rule, with `moved` against the last move
+/// the window saw ([`ClickGate`]).
 pub fn grey_rest_move(
     over_grey_accept: bool,
     moved: bool,
@@ -1667,15 +1663,14 @@ pub fn grey_rest_move(
 }
 
 /// Whether the cursor's screen position `now` differs from where it was at the last restart of
-/// the delay (Task 28b review m1; pure). A position that couldn't be read at the restart counts
-/// as not moved.
+/// the delay (pure). A position that couldn't be read at the restart counts as not moved.
 pub fn cursor_moved(at_restart: Option<(i32, i32)>, now: (i32, i32)) -> bool {
     at_restart.is_some_and(|then| then != now)
 }
 
 /// A pointer message as the click gate judges it: where it came from, and where the cursor
 /// really is (`GetCursorPos` when the message is handled, never the message's own point, which
-/// a program that posts or sends it chooses: Task 28c review I1). `None` when it can't be read.
+/// a program that posts or sends it chooses). `None` when it can't be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PointerMsg {
     pub origin: InputOrigin,
@@ -1687,7 +1682,7 @@ pub struct PointerMsg {
     /// Windows made it. Only compared, never recorded. For a real move (whose point Windows
     /// set, since posted and sent moves are never real) it must match `at`: otherwise
     /// something moved the cursor while the move was being handled, and the move is judged as
-    /// an own move at a new place, so a mismatch can only refuse (Task 28d review m1).
+    /// an own move at a new place, so a mismatch can only refuse.
     pub message_at: Option<(i32, i32)>,
 }
 
@@ -1697,7 +1692,7 @@ impl PointerMsg {
     }
 
     /// An input message Windows itself queued (hardware, injected or its own), not one another
-    /// program posted or sent: only those say where the cursor is (review I1).
+    /// program posted or sent: only those say where the cursor is.
     fn is_input(self) -> bool {
         !self.sent && self.origin != InputOrigin::Unavailable
     }
@@ -1714,28 +1709,27 @@ impl PointerMsg {
 /// from the last move's, or from where the cursor was at the last restart of the delay. Any
 /// other move there (with raw input, see below), and a move elsewhere, ends the rest. A real
 /// move whose message Windows made at another place than where the cursor is when it is
-/// handled is judged as an own move at a new place: a warp landed meanwhile (Task 28d review
-/// m1). A hardware-reported move at the same
-/// position ends nothing and counts for nothing (Task 28c): Windows makes such moves itself
-/// under a still cursor (the window coming to the top, a capture released, and by themselves
-/// whenever a window anywhere changes), and what it reports for them is undocumented, so they
-/// never start a rest. That keeps a slide, and a warp followed by Windows' own move, from
-/// counting even if that move reports hardware, as far as this window knows where the cursor
-/// was (below): after a leave, or with no leave armed, it can't know, so the position is then
-/// unknown.
+/// handled is judged as an own move at a new place: a warp landed meanwhile. A hardware-reported
+/// move at the same position ends nothing and counts for nothing (Task 28c): Windows makes such
+/// moves itself under a still cursor (the window coming to the top, a capture released, and by
+/// themselves whenever a window anywhere changes), and what it reports for them is undocumented,
+/// so they never start a rest. That keeps a slide, and a warp followed by Windows' own move,
+/// from counting even if that move reports hardware, as far as this window knows where the
+/// cursor was (below): after a leave, or with no leave armed, it can't know, so the position is
+/// then unknown.
 ///
 /// **Measured on Windows build 26300, 2026-10-25: warps, Windows' own moves and the merged case
-/// report `IMO_SYSTEM`; warps make no raw input** (the pointer-source probe, Task 28c Phase B).
-/// A resting mouse made no raw input either, and a real hand makes `WM_INPUT` with a device
+/// report `IMO_SYSTEM`; warps make no raw input** (the pointer-source probe, Task 28c). A
+/// resting mouse made no raw input either, and a real hand makes `WM_INPUT` with a device
 /// handle. Turning Merge on under the pointer sends no move of its own.
 ///
 /// **Raw input** (Task 28d). The window registers for raw mouse input, and for raw HID input
-/// from digitizers (touchpad, pen, touch screen: round 3), all with `RIDEV_INPUTSINK`, so it
-/// knows when the hand moves the mouse or touches a digitizer:
+/// from digitizers (touchpad, pen, touch screen), all with `RIDEV_INPUTSINK`, so it knows when
+/// the hand moves the mouse or touches a digitizer:
 /// - raw motion is added up since the last real move (every packet's `|dx| + |dy|`, from a
 ///   device or with a null `hDevice`; a new absolute position counts as beyond the bound).
 ///   Beyond [`RAW_JITTER_COUNTS`] the hand moved: the rest ends, and the next real move starts
-///   it again. Up to it is a hand settling on the mouse, or a press jolting it (round 1);
+///   it again. Up to it is a hand settling on the mouse, or a press jolting it;
 /// - an input move that isn't hardware, at the position last recorded and with no more than
 ///   that jitter since the last real move, is Windows' own move under a still hand: it keeps
 ///   the rest (it never starts one);
@@ -1743,47 +1737,46 @@ impl PointerMsg {
 ///   device raw motion since the previous such move or restart, so the device that made the
 ///   rest is known to make raw input. It is judged afresh at each such move, never kept for
 ///   the window: a rest made by a device that sends no raw input (some touchpads, a pen) gets
-///   Task 28c's rule (round 1, review I1). "The last real move" here and below means the last
-///   one that put the cursor somewhere new: a real move at the same place changes nothing;
+///   Task 28c's rule. "The last real move" here and below means the last one that put the cursor
+///   somewhere new: a real move at the same place changes nothing;
 /// - any digitizer report since the last real move counts like motion beyond the bound for
-///   the keep, and one before that move means a digitizer may have made it, so the keep is off
-///   (round 3, re-review I1). A report doesn't end the rest itself, since a finger resting on a
-///   touchpad keeps reporting. But if the keep saved the rest and a report has come since the
-///   rest's last real move, in whatever order, the next press finds the rest gone (round 4).
-///   So a touchpad, pen or touch screen that reports as a digitizer gets a rule never looser
-///   than Task 28c's (exactly it when the device makes no mouse raw input; one that also does
-///   gets the mouse's bound too, which is stricter);
+///   the keep, and one before that move means a digitizer may have made it, so the keep is off.
+///   A report doesn't end the rest itself, since a finger resting on a touchpad keeps reporting.
+///   But if the keep saved the rest and a report has come since the rest's last real move, in
+///   whatever order, the next press finds the rest gone. So a touchpad, pen or touch screen that
+///   reports as a digitizer gets a rule never looser than Task 28c's (exactly it when the device
+///   makes no mouse raw input; one that also does gets the mouse's bound too, which is
+///   stricter);
 /// - an own move anywhere else still ends the rest, and so does one after the hand moved:
 ///   "moved away for real, then warped back to the very same pixel", which arrives as one own
 ///   move at the old place when Windows merges the moves or this window never saw them, stays
 ///   refused.
 ///
-/// **Which devices the keep trusts** (round 3): only a mouse whose raw input (from a device,
-/// `hDevice` not null) came with the rest's last real move, with no digitizer report since the
-/// real move before it and none since, the mouse's and the digitizers' registrations both in
-/// place and still this window's, and the window never in a remote session since it opened
-/// (`SM_REMOTESESSION`, `SM_REMOTECONTROL`, and this process's session being the one attached
-/// to the console: [`session_is_remote`], read at open and before each move). Anything else
-/// gets Task 28c's rule.
+/// **Which devices the keep trusts**: only a mouse whose raw input (from a device, `hDevice` not
+/// null) came with the rest's last real move, with no digitizer report since the real move
+/// before it and none since, the mouse's and the digitizers' registrations both in place and
+/// still this window's, and the window never in a remote session since it opened
+/// (`SM_REMOTESESSION`, `SM_REMOTECONTROL`, and this process's session being the one attached to
+/// the console: [`session_is_remote`], read at open and before each move). Anything else gets
+/// Task 28c's rule.
 ///
 /// Without raw input (the mouse's registration failed, or another registration in this process
 /// took the mouse's or the digitizers', checked before each move is judged) every move that
 /// isn't hardware ends the rest, even at the same position, as in Task 28c. If only the
 /// digitizers' registration fails, the keep is off for the window.
 ///
-/// **Known limits** (Task 28d rounds 1 and 4). A still click after a click on grey Merge, or
-/// after Merge turns on under the pointer, still needs a small move first: the press on the
-/// window (re-review N2) and the window's leave (review I2) forget where the cursor was, so
-/// there is nothing to compare Windows' own move with. The status line says to move. The
-/// asking window is the only raw-input user in the lil process while it is open (during the
-/// merge flow it is): raw input goes to one window per device class in a process, so
-/// registering takes the mouse and digitizer classes from any other window of the process,
-/// and closing removes them rather than giving them back ([`register_raw`]). A legacy touchpad
-/// driven as a mouse, with no digitizer collection, gets the mouse's rule, keep included: its
-/// motion makes mouse raw input. A device that moves the pointer with no raw input at all
-/// isn't seen (below).
+/// **Known limits** (Task 28d). A still click after a click on grey Merge, or after Merge turns
+/// on under the pointer, still needs a small move first: the press on the window and the
+/// window's leave forget where the cursor was, so there is nothing to compare Windows' own move
+/// with. The status line says to move. The asking window is the only raw-input user in the lil
+/// process while it is open (during the merge flow it is): raw input goes to one window per
+/// device class in a process, so registering takes the mouse and digitizer classes from any
+/// other window of the process, and closing removes them rather than giving them back
+/// ([`register_raw`]). A legacy touchpad driven as a mouse, with no digitizer collection, gets
+/// the mouse's rule, keep included: its motion makes mouse raw input. A device that moves the
+/// pointer with no raw input at all isn't seen (below).
 ///
-/// **Documented residuals** (Task 28d rounds 1 to 3, not measured):
+/// **Documented residuals** (Task 28d, not measured):
 /// - that a `WM_INPUT` always comes before a later `WM_LBUTTONDOWN` of the same hand, and what
 ///   a real click's own raw packet carries (the probe allowed no clicks);
 /// - that a mouse's raw input comes before its own move, as in the two recorded motions (raw
@@ -1795,89 +1788,85 @@ impl PointerMsg {
 ///   program floods this thread's posted queue;
 /// - whether a move's own point and `GetCursorPos` always agree under DPI virtualization on a
 ///   scaled display (no DPI awareness is declared; the probe saw 110 of 110 agree here). The
-///   first disagreement in a window is logged in one line (re-review M2);
+///   first disagreement in a window is logged in one line;
 /// - when the hand's last move arrives while the window is still handling the move before it,
 ///   that move reads the last one's place and is judged warped, and the last move then finds
 ///   the cursor where it was recorded, so no rest starts and the still click needs a nudge.
-///   The window is microseconds wide, more often with a 1000 Hz mouse (re-review M1);
+///   The window is microseconds wide, more often with a 1000 Hz mouse;
 /// - which pointer devices report as digitizers: one that moves the cursor while making
-///   neither mouse nor digitizer raw input would be invisible to the keep (round 3; a legacy
-///   touchpad driven as a mouse makes mouse raw input; a precision touchpad is unmeasured).
+///   neither mouse nor digitizer raw input would be invisible to the keep (a legacy touchpad
+///   driven as a mouse makes mouse raw input; a precision touchpad is unmeasured).
 ///
 /// The PIN at the Windows Hello prompt is still the real gate.
 ///
-/// **Open under Hardware** (re-review N1, a documented residual, not seen on build 26300): a
-/// warp that Windows merges with one of its own moves arrives as a single move at a new place;
-/// if that reported hardware it would count, and no `GetCursorPos` rule can tell it from the
-/// hand. Raw input could close it by also requiring device raw motion before a real move
-/// counts (with the per-rest confirmation above); that isn't done, because build 26300 never
-/// reports Hardware here. The test
-/// `replay_a_warp_merged_with_windows_own_move_is_open_under_hardware` pins it in case a later
-/// build changes what Windows reports. Every unlock still needs the owner's PIN at the Windows
-/// Hello prompt.
+/// **Open under Hardware** (a documented residual, not seen on build 26300): a warp that Windows
+/// merges with one of its own moves arrives as a single move at a new place; if that reported
+/// hardware it would count, and no `GetCursorPos` rule can tell it from the hand. Raw input
+/// could close it by also requiring device raw motion before a real move counts (with the
+/// per-rest confirmation above); that isn't done, because build 26300 never reports Hardware
+/// here. The test `replay_a_warp_merged_with_windows_own_move_is_open_under_hardware` pins it in
+/// case a later build changes what Windows reports. Every unlock still needs the owner's PIN at
+/// the Windows Hello prompt.
 ///
-/// **Where the cursor was** (Task 28c review I1, I2). The position is `GetCursorPos`, recorded
-/// only from input messages, never from a posted or sent move. After a `WM_MOUSELEAVE`, and
-/// while `TME_LEAVE` isn't armed on the window or the button that got the move, it is unknown:
-/// the cursor may have moved where this window never saw it, so the first move back only
-/// records it. The procedures arm `TME_LEAVE` on every move they get.
+/// **Where the cursor was** (Task 28c). The position is `GetCursorPos`, recorded only from input
+/// messages, never from a posted or sent move. After a `WM_MOUSELEAVE`, and while `TME_LEAVE`
+/// isn't armed on the window or the button that got the move, it is unknown: the cursor may have
+/// moved where this window never saw it, so the first move back only records it. The procedures
+/// arm `TME_LEAVE` on every move they get.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ClickGate {
     live: LiveClock,
     press: PressTracker,
-    /// The cursor's screen position at the last move this window saw, or at the last restart
-    /// (Task 28b review m1). `None` when it couldn't be read: then no move counts until one
-    /// whose position is known.
+    /// The cursor's screen position at the last move this window saw, or at the last restart.
+    /// `None` when it couldn't be read: then no move counts until one whose position is known.
     last_at: Option<(i32, i32)>,
     /// `WM_MOUSEACTIVATE` for a left press came; each live tick clears it.
     click_activated: bool,
     /// The accept button's own procedure is handling a real release inside it (Task 28c).
     own_release: bool,
-    /// `TME_LEAVE` is armed on the window, and on the accept button (review I2).
+    /// `TME_LEAVE` is armed on the window, and on the accept button.
     window_tracked: bool,
     button_tracked: bool,
     /// Raw mouse input is registered for the window, and still is (Task 28d).
     raw: bool,
     /// The raw motion since the last real move or restart, in counts: every packet's
-    /// `|dx| + |dy|` (Task 28d round 1).
+    /// `|dx| + |dy|` (Task 28d).
     raw_counts: u32,
     /// Some of that motion came from a device (`hDevice` not null).
     device_raw: bool,
     /// The last real move that put the cursor somewhere new came with device raw motion, and no
     /// digitizer report, since the previous such move or restart: the mouse made the rest, so
-    /// the same-place keep may apply (Task 28d round 1, set afresh at each such move: review
-    /// I1; round 3).
+    /// the same-place keep may apply (Task 28d, set afresh at each such move).
     raw_confirmed: bool,
     /// The last absolute raw position (a tablet, a remote session), to tell motion.
     last_absolute: Option<(i32, i32)>,
     /// Raw input from digitizers (touchpad, pen, touch screen) is registered for the window
-    /// too (Task 28d round 3): without it the same-place keep is off.
+    /// too (Task 28d): without it the same-place keep is off.
     digitizers: bool,
-    /// The window is in a remote session: the same-place keep is off (round 3).
+    /// The window is in a remote session: the same-place keep is off.
     remote: bool,
-    /// A digitizer report came since the last real move that put the cursor somewhere new
-    /// (round 3).
+    /// A digitizer report came since the last real move that put the cursor somewhere new.
     digitizer_report: bool,
     /// A real move's own point and the cursor's disagreed in this window, and that is yet to be
-    /// logged (`Some(true)`), or was (`Some(false)`) (round 3, re-review M2).
+    /// logged (`Some(true)`), or was (`Some(false)`).
     point_mismatch: Option<bool>,
     /// The same-place keep saved the rest since its last real move: an own move Task 28c's rule
-    /// would have ended it on (round 4).
+    /// would have ended it on.
     kept_since_real: bool,
 }
 
-/// How much raw mouse motion since the last real move is still a still hand (Task 28d round
-/// 1), in counts: every packet's `|dx| + |dy|`, added up. Up to this, a same-place own move
-/// keeps the rest and a press counts; more is the hand moving, and the rest ends. The pointer
-/// probe on the owner's PC (build 26300) saw both real hand motions end with raw motion that
-/// moved no pixel and had no move after it: a hand settling on the mouse, (1, 0) once, and
-/// (0, -2) then (-1, 0) 160 ms later, so any bound must allow at least 3. A press can jolt the
-/// mouse the same way. A drift of 4 counts moves the cursor a few pixels at most at usual
-/// pointer speeds, so it can't carry a click from somewhere else, and every unlock still needs
-/// the owner's PIN at the Windows Hello prompt.
+/// How much raw mouse motion since the last real move is still a still hand (Task 28d), in
+/// counts: every packet's `|dx| + |dy|`, added up. Up to this, a same-place own move keeps the
+/// rest and a press counts; more is the hand moving, and the rest ends. The pointer probe on the
+/// owner's PC (build 26300) saw both real hand motions end with raw motion that moved no pixel
+/// and had no move after it: a hand settling on the mouse, (1, 0) once, and (0, -2) then (-1, 0)
+/// 160 ms later, so any bound must allow at least 3. A press can jolt the mouse the same way. A
+/// drift of 4 counts moves the cursor a few pixels at most at usual pointer speeds, so it can't
+/// carry a click from somewhere else, and every unlock still needs the owner's PIN at the
+/// Windows Hello prompt.
 pub const RAW_JITTER_COUNTS: u32 = 4;
 
-/// What the asking window's process reads about its session (Task 28d rounds 3 to 4).
+/// What the asking window's process reads about its session (Task 28d).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionFacts {
     /// `GetSystemMetrics(SM_REMOTESESSION)`.
@@ -1890,10 +1879,10 @@ pub struct SessionFacts {
     pub console_session: Option<u32>,
 }
 
-/// Whether the same-place keep is off for the session (pure; rounds 3 to 4): a remote session
-/// or a shadowed console, or this process not in the session attached to the physical console
-/// (which covers a RemoteFX session that `SM_REMOTESESSION` reads as local). Anything that
-/// can't be read counts as remote.
+/// Whether the same-place keep is off for the session (pure): a remote session or a shadowed
+/// console, or this process not in the session attached to the physical console (which covers a
+/// RemoteFX session that `SM_REMOTESESSION` reads as local). Anything that can't be read counts
+/// as remote.
 pub fn session_is_remote(f: SessionFacts) -> bool {
     f.remote_session
         || f.remote_control
@@ -1941,30 +1930,30 @@ impl ClickGate {
         }
     }
 
-    /// Whether raw input from digitizers was registered for the window (Task 28d round 3).
-    /// Without it the same-place keep is off: the mouse's registration alone never turns it on.
+    /// Whether raw input from digitizers was registered for the window (Task 28d). Without it
+    /// the same-place keep is off: the mouse's registration alone never turns it on.
     pub fn digitizers_registered(&mut self, ok: bool) {
         self.digitizers = ok;
     }
 
     /// Whether the window's session is remote ([`session_is_remote`], read at open and before
-    /// each move: rounds 3 to 4): then the same-place keep is off, and stays off for the
-    /// window once it has been remote.
+    /// each move): then the same-place keep is off, and stays off for the window once it has
+    /// been remote.
     pub fn remote_session(&mut self, remote: bool) {
         self.remote |= remote;
     }
 
-    /// A digitizer `WM_INPUT` (a touchpad, pen or touch screen report, round 3): like motion
-    /// beyond [`RAW_JITTER_COUNTS`] for the keep, which then doesn't apply until a real move
-    /// that came with none. It doesn't end the rest itself: a finger resting on a touchpad
-    /// keeps reporting. A rest the keep saved is checked at the press ([`Self::button_press`]),
-    /// so the touchpad gets a rule never looser than Task 28c's.
+    /// A digitizer `WM_INPUT` (a touchpad, pen or touch screen report): like motion beyond
+    /// [`RAW_JITTER_COUNTS`] for the keep, which then doesn't apply until a real move that came
+    /// with none. It doesn't end the rest itself: a finger resting on a touchpad keeps
+    /// reporting. A rest the keep saved is checked at the press ([`Self::button_press`]), so the
+    /// touchpad gets a rule never looser than Task 28c's.
     pub fn raw_digitizer(&mut self) {
         self.digitizer_report = true;
     }
 
     /// Whether a real move's own point and the cursor's have just disagreed for the first
-    /// time in this window, so one line should say so (round 3, re-review M2).
+    /// time in this window, so one line should say so.
     pub fn take_point_mismatch_log(&mut self) -> bool {
         if self.point_mismatch == Some(true) {
             self.point_mismatch = Some(false);
@@ -2064,9 +2053,9 @@ impl ClickGate {
             && self.raw_counts <= RAW_JITTER_COUNTS
             && m.at.is_some()
             && m.at == self.last_at;
-        // Review m1: a real move whose message Windows made at another place than where the
-        // cursor is now: a warp landed while it was being handled. Judged as an own move at
-        // a new place, it ends the rest and counts for nothing.
+        // A real move whose message Windows made at another place than where the cursor is now:
+        // a warp landed while it was being handled. Judged as an own move at a new place, it
+        // ends the rest and counts for nothing.
         let real = m.real() && m.message_at == m.at;
         if m.real() && !real && self.point_mismatch.is_none() {
             self.point_mismatch = Some(true);
@@ -2079,11 +2068,11 @@ impl ClickGate {
         // A real move that put the cursor somewhere new (or somewhere this window didn't know):
         // the raw motion since the last such move starts again with it, and whether device
         // motion came before it says whether the device that made this rest makes raw input,
-        // judged afresh at each such move (Task 28d round 1, review I1). Windows' own moves,
-        // and a real move at the same place, don't start it again: the bound is on the drift
-        // since the hand last put the cursor somewhere.
+        // judged afresh at each such move (Task 28d). Windows' own moves, and a real move at the
+        // same place, don't start it again: the bound is on the drift since the hand last put
+        // the cursor somewhere.
         // A digitizer report since the move before means a touchpad, pen or touch screen may
-        // have made this one (round 3), so the rest isn't known to be the mouse's.
+        // have made this one, so the rest isn't known to be the mouse's.
         if m.is_input() && real && m.at != before {
             self.raw_confirmed = self.device_raw && !self.digitizer_report;
             self.raw_counts = 0;
@@ -2098,7 +2087,7 @@ impl ClickGate {
         if counts || !(on_accept && (real || still)) {
             self.press.on_move(counts, now);
         } else if !real {
-            // The keep saved the rest, where Task 28c's rule would have ended it (round 4).
+            // The keep saved the rest, where Task 28c's rule would have ended it.
             self.kept_since_real = true;
         }
         counts
@@ -2120,7 +2109,7 @@ impl ClickGate {
 
     /// `WM_MOUSELEAVE` to the window; `on_accept` when the cursor is now on the accept button
     /// (it turned on under the pointer), where the rest goes on. Either way where the cursor is
-    /// is unknown until the next move (review I2).
+    /// is unknown until the next move.
     pub fn window_leave(&mut self, on_accept: bool) {
         self.window_tracked = false;
         self.last_at = None;
@@ -2131,9 +2120,9 @@ impl ClickGate {
 
     /// A `WM_LBUTTONDOWN` to the window itself: a press on the grey accept button is refused,
     /// as the click that brought the window to the front or as one before the buttons were live.
-    /// Any press here forgets where the cursor is (re-review N2): while the button is down,
-    /// another thread can take the capture and move the cursor where this window never sees it.
-    /// The rest is untouched, and the next move just records the place.
+    /// Any press here forgets where the cursor is: while the button is down, another thread can
+    /// take the capture and move the cursor where this window never sees it. The rest is
+    /// untouched, and the next move just records the place.
     pub fn window_press(&mut self, over_grey_accept: bool) -> Option<Refusal> {
         self.window_tracked = false;
         self.last_at = None;
@@ -2155,7 +2144,7 @@ impl ClickGate {
     }
 
     /// `WM_MOUSELEAVE` to the accept button: the rest ends, and where the cursor is is unknown
-    /// until the next move (review I2).
+    /// until the next move.
     pub fn button_leave(&mut self) {
         self.button_tracked = false;
         self.last_at = None;
@@ -2165,7 +2154,7 @@ impl ClickGate {
     /// A `WM_LBUTTONDOWN` or `WM_LBUTTONDBLCLK` to the accept button. If the keep saved this
     /// rest and a digitizer report has come since the rest's last real move, in whatever order
     /// it arrived, the keep is off for this click: the rest is gone, as Task 28c's rule would
-    /// have it (round 4, re-review 2 M1).
+    /// have it.
     pub fn button_press(&mut self, inside: bool, m: PointerMsg, now: Instant) {
         if self.kept_since_real && self.digitizer_report {
             self.press.on_move(false, now);
@@ -2198,8 +2187,8 @@ impl ClickGate {
     /// `WM_CAPTURECHANGED` to the accept button. Within its own release after a real release
     /// inside it (the button gives the capture back), the press is gone and the rest stays, so
     /// clicking again without moving can count (Task 28c); any other loss of the capture drops
-    /// both, and forgets where the cursor is (re-review N2): the capture may have gone to
-    /// another thread, and the cursor with it, unseen.
+    /// both, and forgets where the cursor is: the capture may have gone to another thread, and
+    /// the cursor with it, unseen.
     pub fn capture_changed(&mut self) {
         if self.own_release {
             self.press.drop_press();
@@ -2216,10 +2205,10 @@ impl ClickGate {
     }
 }
 
-/// Whether a message to the read-only text or a button would change what it shows (re-review 3
-/// m2, m4). The text and the labels are set when the window is made and never after, so these
-/// are refused from anyone: `ES_READONLY` blocks only typing, and another program can still
-/// send `WM_SETTEXT` or `EM_REPLACESEL`, or post `EM_SETREADONLY` and `WM_PASTE`. Pure.
+/// Whether a message to the read-only text or a button would change what it shows. The text and
+/// the labels are set when the window is made and never after, so these are refused from anyone:
+/// `ES_READONLY` blocks only typing, and another program can still send `WM_SETTEXT` or
+/// `EM_REPLACESEL`, or post `EM_SETREADONLY` and `WM_PASTE`. Pure.
 pub fn text_change(msg: u32) -> bool {
     matches!(msg, WM_SETTEXT | EM_REPLACESEL | EM_SETREADONLY | WM_PASTE)
 }
@@ -2241,8 +2230,8 @@ const TIMER_LIVE: usize = 1;
 static ARMED: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 // Each asking window has its own thread ([`window_thread`]), so its state is kept in that
-// thread's locals: process-local, out of reach of other programs (re-review 2 n4: a window's
-// `GWLP_USERDATA` can be written from another process).
+// thread's locals: process-local, out of reach of other programs (a window's `GWLP_USERDATA` can
+// be written from another process).
 thread_local! {
     /// The BUTTON class's original window procedure, kept when the buttons are subclassed.
     static BUTTON_PROC: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
@@ -2262,13 +2251,13 @@ thread_local! {
     static ACCEPT_LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// The STATIC class's original window procedure, kept when the status line is subclassed.
     static STATUS_PROC: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
-    /// The digitizers' raw input was registered for the asking window (Task 28d round 3).
+    /// The digitizers' raw input was registered for the asking window (Task 28d).
     static DIGITIZERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// lil itself is setting the status line's text (the subclass refuses everyone else).
     static OWN_STATUS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The asking window's last known place and size, to tell a move or resize.
     static PLACE: std::cell::Cell<(i32, i32, i32, i32)> = const { std::cell::Cell::new((0, 0, 0, 0)) };
-    /// The accept button's last known place and size in the window (re-review 3 m2).
+    /// The accept button's last known place and size in the window.
     static ACCEPT_PLACE: std::cell::Cell<(i32, i32, i32, i32)> = const {
         std::cell::Cell::new((0, 0, 0, 0))
     };
@@ -2285,8 +2274,8 @@ fn with_gate<T>(f: impl FnOnce(&mut ClickGate) -> T) -> T {
 }
 
 /// The pointer message to `hwnd` this thread is handling: its source, where the cursor really
-/// is (`GetCursorPos`, never the message's `lParam`: review I1), and the message's own point
-/// in screen coordinates, only to compare with it (Task 28d review m1).
+/// is (`GetCursorPos`, never the message's `lParam`), and the message's own point in screen
+/// coordinates, only to compare with it.
 fn pointer_msg(hwnd: HWND, lp: LPARAM) -> PointerMsg {
     let (origin, device) = current_input_source();
     PointerMsg {
@@ -2311,8 +2300,8 @@ fn message_screen_point(hwnd: HWND, lp: LPARAM) -> Option<(i32, i32)> {
 }
 
 /// The raw input the asking window registers (Task 28d): the mouse (usage page 0x01, usage
-/// 0x02), and the digitizers (round 3): touchpad (0x0D, 0x05), pen (0x0D, 0x02) and touch
-/// screen (0x0D, 0x04).
+/// 0x02), and the digitizers: touchpad (0x0D, 0x05), pen (0x0D, 0x02) and touch screen (0x0D,
+/// 0x04).
 const RAW_MOUSE: [(u16, u16); 1] = [(0x01, 0x02)];
 const RAW_DIGITIZERS: [(u16, u16); 3] = [(0x0D, 0x05), (0x0D, 0x02), (0x0D, 0x04)];
 
@@ -2324,7 +2313,7 @@ const RAW_DIGITIZERS: [(u16, u16); 3] = [(0x0D, 0x05), (0x0D, 0x02), (0x0D, 0x04
 /// this takes these classes from any other window of the lil process, and the asking window's
 /// `WM_DESTROY` removes them without giving them back. That is fine only while the asking
 /// window is the process's sole raw-input user, as it is during the merge flow. Don't add a
-/// second raw-input window to the same process without revisiting this (re-review 2 M3).
+/// second raw-input window to the same process without revisiting this.
 fn register_raw(window: Option<HWND>, usages: &[(u16, u16)]) -> bool {
     let devices: Vec<RAWINPUTDEVICE> = usages
         .iter()
@@ -2375,7 +2364,7 @@ fn raw_is_for(window: HWND, usages: &[(u16, u16)]) -> bool {
 /// Before a move to `window` (or its accept button) is judged: when raw input is on but the
 /// mouse's, or the digitizers' it registered, is no longer this window's, Task 28c's rule from
 /// now on, and one line says so (Task 28d). A session that has turned remote turns the
-/// same-place keep off (round 3b).
+/// same-place keep off.
 fn check_raw_mouse(window: HWND) {
     let remote = session_is_remote(session_facts());
     with_gate(|g| g.remote_session(remote));
@@ -2405,7 +2394,7 @@ fn session_facts() -> SessionFacts {
 }
 
 /// The one line said when only the digitizers' raw input couldn't be registered: the mouse's is
-/// on, and the same-place keep is off (round 4).
+/// on, and the same-place keep is off.
 fn log_digitizers_off() {
     let label = ACCEPT_LABEL.with(|l| l.borrow().clone());
     log_refusal(format!(
@@ -2423,7 +2412,7 @@ fn log_raw_input_off() {
 }
 
 /// After a move is judged: the one line said, once per window, when a real move's own point and
-/// the cursor's disagreed (Task 28d re-review M2).
+/// the cursor's disagreed.
 fn log_point_mismatch() {
     if with_gate(ClickGate::take_point_mismatch_log) {
         log_refusal(
@@ -2435,7 +2424,7 @@ fn log_point_mismatch() {
 /// A `WM_INPUT` as the click gate takes it (Task 28d).
 enum RawEvent {
     Mouse(RawMouse),
-    /// A touchpad, pen or touch screen report (round 3); its contents aren't read.
+    /// A touchpad, pen or touch screen report; its contents aren't read.
     Digitizer,
 }
 
@@ -2613,7 +2602,7 @@ fn original_proc(slot: &'static std::thread::LocalKey<std::cell::Cell<isize>>) -
 /// The accept button's subclass: a real pointer release over it, after a real press on it,
 /// arms it ([`arms_accept`], [`PressTracker`]), for exactly the one call of its own procedure
 /// that reports the click. Its label can't be changed, and moving or resizing it restarts the
-/// delay (re-review 3 m2).
+/// delay.
 extern "system" fn accept_button_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let Some(original) = original_proc(&BUTTON_PROC) else {
         // SAFETY: the default procedure for this window's message.
@@ -2634,7 +2623,7 @@ extern "system" fn accept_button_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 with_gate(|g| g.button_move(point_inside(hwnd, lp), m, now));
                 log_point_mismatch();
                 // Armed on every move, so leaving always ends the rest and forgets where the
-                // cursor was (review I2).
+                // cursor was.
                 let armed = track_leave(hwnd);
                 with_gate(|g| g.button_tracking(armed));
             }
@@ -2680,7 +2669,7 @@ extern "system" fn accept_button_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     }
 }
 
-/// "Deny"'s subclass: only its label is guarded (re-review 3 m2), so the two can't be swapped.
+/// "Deny"'s subclass: only its label is guarded, so the two can't be swapped.
 extern "system" fn deny_button_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // SAFETY: this button's own messages, passed on to its class's procedure.
     unsafe {
@@ -2692,7 +2681,7 @@ extern "system" fn deny_button_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     }
 }
 
-/// The read-only text's subclass: what it shows can't be changed (re-review 3 m4).
+/// The read-only text's subclass: what it shows can't be changed.
 extern "system" fn shown_text_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // SAFETY: this control's own messages, passed on to its class's procedure.
     unsafe {
@@ -2825,7 +2814,7 @@ fn set_buttons_enabled(window: HWND, enabled: bool) {
 /// The asking window lost the front, moved or was resized: the buttons stop working until it
 /// has been in front for [`BUTTONS_LIVE_AFTER`] again.
 fn restart_live(window: HWND) {
-    // Only a move away from here counts towards the rest (review m1).
+    // Only a move away from here counts towards the rest.
     let cursor = cursor_screen();
     with_gate(|g| g.restart(cursor));
     set_buttons_enabled(window, false);
@@ -2871,8 +2860,7 @@ fn window_thread(
                 return;
             }
         };
-        // Within the monitor's work area, centred, so the buttons are on screen at any scaling
-        // (re-review m2).
+        // Within the monitor's work area, centred, so the buttons are on screen at any scaling.
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -3001,8 +2989,8 @@ fn window_thread(
             }
             // Raw mouse input tells a still hand from a moving one (Task 28d). Without it,
             // Task 28c's rule: every move that isn't hardware ends the rest.
-            // The same-place keep also needs the digitizers' raw input (round 3), and is off in
-            // a remote session.
+            // The same-place keep also needs the digitizers' raw input, and is off in a remote
+            // session.
             let raw = register_raw(Some(hwnd), &RAW_MOUSE);
             let digitizers = raw && register_raw(Some(hwnd), &RAW_DIGITIZERS);
             DIGITIZERS.with(|d| d.set(digitizers));
@@ -3017,7 +3005,7 @@ fn window_thread(
             } else if !digitizers {
                 log_digitizers_off();
             }
-            // The live timer runs until a choice is made (re-review 2 n3).
+            // The live timer runs until a choice is made.
             SetTimer(Some(hwnd), TIMER_LIVE, LIVE_TICK.as_millis() as u32, None);
         }
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -3083,10 +3071,10 @@ extern "system" fn owner_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 // (plan 4a ruling 2026-10-25). A move here anywhere else, or one that isn't
                 // real, starts it again.
                 // Only a cursor that moved since the last move or restart counts, so the window
-                // or the button sliding under a still cursor never does (review m1, Task 28c).
-                // Where the cursor is comes from GetCursorPos, and only from input messages
-                // (review I1); TME_LEAVE is armed on every move (review I2). With raw input
-                // still this window's, an own move at the same place keeps the rest (Task 28d).
+                // or the button sliding under a still cursor never does (Task 28c). Where the
+                // cursor is comes from GetCursorPos, and only from input messages; TME_LEAVE is
+                // armed on every move. With raw input still this window's, an own move at the
+                // same place keeps the rest (Task 28d).
                 check_raw_mouse(hwnd);
                 let m = pointer_msg(hwnd, lp);
                 let over = over_accept(hwnd, message_point(lp), true);
@@ -3106,7 +3094,7 @@ extern "system" fn owner_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     && over_accept(hwnd, (cursor.x, cursor.y), false);
                 with_gate(|g| g.window_leave(on_button));
                 match GetDlgItem(Some(hwnd), ID_ACCEPT as i32) {
-                    // Track the button's own leave, so leaving it drops the rest (review m2).
+                    // Track the button's own leave, so leaving it drops the rest.
                     Ok(accept) if on_button => {
                         let _ = track_leave(accept);
                     }
@@ -3123,8 +3111,8 @@ extern "system" fn owner_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_WINDOWPOSCHANGED => {
-                // Moved or resized (re-review 2 n2): the delay starts again, so a program
-                // can't keep Merge under the cursor.
+                // Moved or resized: the delay starts again, so a program can't keep Merge under
+                // the cursor.
                 let mut rect = windows::Win32::Foundation::RECT::default();
                 if GetWindowRect(hwnd, &mut rect).is_ok() {
                     let place = (rect.left, rect.top, rect.right, rect.bottom);
@@ -3205,8 +3193,8 @@ mod tests {
         assert_eq!(size_of::<WindowId>(), 8);
     }
 
-    /// Phase B ruling: a window Windows keeps behind flashes and is waited for; Windows Hello
-    /// is used only once it is in front.
+    /// A window Windows keeps behind flashes and is waited for; Windows Hello is used only once
+    /// it is in front.
     #[test] // spec: QA-088
     fn windows_hello_is_used_only_when_its_window_is_in_front() {
         for ok in [
@@ -3273,8 +3261,8 @@ mod tests {
         assert_eq!(HELLO_WAIT, Duration::from_secs(120));
     }
 
-    /// Fix round 2: Windows Hello is raised only after "Merge" / "Approve"; "Deny", closing the
-    /// window or no choice in time refuses.
+    /// Windows Hello is raised only after "Merge" / "Approve"; "Deny", closing the window or no
+    /// choice in time refuses.
     #[test] // spec: QA-088, QA-036
     fn windows_hello_is_raised_only_after_the_accept_click() {
         use std::cell::Cell;
@@ -3347,7 +3335,7 @@ mod tests {
         }
     }
 
-    /// Re-review N1 and re-review 2 N4: only a real pointer click on the accept button accepts.
+    /// Only a real pointer click on the accept button accepts.
     #[test] // spec: QA-088, QA-036
     fn only_a_real_click_on_the_accept_button_accepts() {
         assert_eq!(choice_from_command(real_click()), Some(Choice::Accepted));
@@ -3393,9 +3381,9 @@ mod tests {
             };
             assert!(!arms_accept(input), "{device:?}");
         }
-        // N4: a real keyboard Space (or Enter, or any key) never arms Merge, whichever control
-        // has the focus: its key-down, key-up and character messages don't arm, even if the
-        // device were misreported as a mouse.
+        // A real keyboard Space (or Enter, or any key) never arms Merge, whichever control has
+        // the focus: its key-down, key-up and character messages don't arm, even if the device
+        // were misreported as a mouse.
         for msg in [WM_KEYUP, WM_KEYDOWN, WM_CHAR] {
             for device in [InputDevice::Keyboard, InputDevice::Mouse] {
                 let input = ButtonInput {
@@ -3449,7 +3437,7 @@ mod tests {
             ..real_click()
         };
         assert_eq!(choice_from_command(elsewhere), None);
-        // Before the window was in front long enough (m1): no.
+        // Before the window was in front long enough: no.
         let early = ButtonCommand {
             enabled: false,
             ..real_click()
@@ -3470,16 +3458,15 @@ mod tests {
         }
     }
 
-    /// Re-review m1, re-review 2 n2 and n3, re-review 3 I1: the buttons go live only after the
-    /// window has been in front for [`BUTTONS_LIVE_AFTER`] of real time, however many timer
-    /// messages arrive; losing the front, a move or a resize starts the delay again; and the
-    /// timer keeps checking until they are live.
+    /// The buttons go live only after the window has been in front for [`BUTTONS_LIVE_AFTER`] of
+    /// real time, however many timer messages arrive; losing the front, a move or a resize
+    /// starts the delay again; and the timer keeps checking until they are live.
     #[test] // spec: QA-088, QA-036
     fn the_buttons_go_live_after_a_second_in_front_and_a_move_restarts_the_delay() {
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
 
-        // I1: 100 ticks inside the first second (posted WM_TIMERs) never make it live.
+        // 100 ticks inside the first second (posted WM_TIMERs) never make it live.
         let mut clock = LiveClock::default();
         for i in 0..100 {
             assert!(!clock.tick(true, at(i * 9)), "tick {i}");
@@ -3488,8 +3475,8 @@ mod tests {
         assert!(!clock.tick(true, at(999)));
         assert!(clock.tick(true, at(1_000)));
 
-        // n3: not in front for a long time (the raise hadn't won yet), then in front: the timer
-        // kept checking, so the buttons still go live, a full second after it got there.
+        // Not in front for a long time (the raise hadn't won yet), then in front: the timer kept
+        // checking, so the buttons still go live, a full second after it got there.
         let mut clock = LiveClock::default();
         for i in 0..100 {
             assert!(!clock.tick(false, at(i * 250)));
@@ -3504,7 +3491,7 @@ mod tests {
         assert!(!clock.tick(true, at(32_199)));
         assert!(clock.tick(true, at(32_200)));
 
-        // n2: moved or resized (or deactivated) while live: not live, and a restart can't be
+        // Moved or resized (or deactivated) while live: not live, and a restart can't be
         // skipped: the first tick after it starts a new second, however late it comes.
         clock.restart();
         assert!(!clock.is_live(at(40_000)));
@@ -3517,9 +3504,9 @@ mod tests {
         assert!(!clock.is_live(at(39_000)));
     }
 
-    /// Re-review 3 m1 and m3: a release arms only after a hardware press on the button, and a
-    /// mouse or touchpad press counts only after the cursor rested on the button by hardware
-    /// moves for [`HOVER_BEFORE_PRESS`].
+    /// A release arms only after a hardware press on the button, and a mouse or touchpad press
+    /// counts only after the cursor rested on the button by hardware moves for
+    /// [`HOVER_BEFORE_PRESS`].
     #[test] // spec: QA-088, QA-036
     fn a_release_arms_only_after_a_real_press_on_a_hovered_button() {
         let t0 = Instant::now();
@@ -3535,7 +3522,7 @@ mod tests {
         // A release consumes the press: a second release doesn't arm.
         assert_eq!(p.on_release(), Err(Refusal::NoRealPress));
 
-        // m1: no press at all (another program posted WM_LBUTTONDOWN, or the press was made
+        // No press at all (another program posted WM_LBUTTONDOWN, or the press was made
         // elsewhere): the release doesn't arm.
         let mut p = PressTracker::default();
         p.on_move(true, at(0));
@@ -3546,8 +3533,8 @@ mod tests {
             ..real_release()
         }));
 
-        // m3: the cursor arrived without a real move (SetCursorPos), or a moment ago: a mouse
-        // or touchpad press doesn't count.
+        // The cursor arrived without a real move (SetCursorPos), or a moment ago: a mouse or
+        // touchpad press doesn't count.
         for device in [InputDevice::Mouse, InputDevice::Touchpad] {
             let mut p = PressTracker::default();
             p.on_press(true, device, at(hover * 2));
@@ -3761,10 +3748,10 @@ mod tests {
         assert_eq!(p.on_release(), Err(Refusal::NoMove));
     }
 
-    /// Task 28b review m1: a move over the grey button counts towards the rest only when the
-    /// cursor's screen position changed since the last restart. The window or the button sliding
-    /// under a still cursor (which restarts the delay and makes Windows send a move) never counts,
-    /// whatever origin that move reports.
+    /// A move over the grey button counts towards the rest only when the cursor's screen
+    /// position changed since the last restart. The window or the button sliding under a still
+    /// cursor (which restarts the delay and makes Windows send a move) never counts, whatever
+    /// origin that move reports.
     #[test] // spec: QA-088
     fn a_slide_under_a_still_cursor_never_counts_towards_the_rest() {
         // Where the cursor was at the restart, and where it is now.
@@ -4066,7 +4053,7 @@ mod tests {
         cursor: (i32, i32),
         /// `TME_LEAVE` is armed on the window, or on Merge: the procedures arm it on every
         /// move they get (and the window's leave arms it on Merge when it carries the rest),
-        /// and Windows posts a leave only while it is armed (review m1).
+        /// and Windows posts a leave only while it is armed.
         window_armed: bool,
         button_armed: bool,
         /// Raw mouse input is registered (Task 28d): the hand's moves and clicks make it;
@@ -4077,10 +4064,10 @@ mod tests {
         hand_raw: Option<bool>,
         /// The device the owner's hand moves the pointer with (a mouse by default).
         hand_device: InputDevice,
-        /// The hand's raw input comes after each of its moves, not before (review m4).
+        /// The hand's raw input comes after each of its moves, not before.
         raw_after_move: bool,
         /// The hand moves the pointer with a digitizer (a precision touchpad, a pen), which
-        /// sends a HID report before each move (round 3).
+        /// sends a HID report before each move.
         hand_digitizer: bool,
         clicks: Vec<Click>,
         trace: Vec<String>,
@@ -4178,7 +4165,7 @@ mod tests {
         }
 
         /// Another program posts (`sent: false`) or sends a `WM_MOUSEMOVE` to whatever is under
-        /// the cursor, claiming the cursor is at `claim` (review I1).
+        /// the cursor, claiming the cursor is at `claim`.
         fn forged_move(&mut self, claim: (i32, i32), sent: bool) {
             self.deliver_msg(PointerMsg {
                 origin: if sent {
@@ -4210,7 +4197,7 @@ mod tests {
         }
 
         /// The cursor goes to `p` by moves this window never gets: over another program's
-        /// window lying on top of it, or merged by Windows into one (review I2).
+        /// window lying on top of it, or merged by Windows into one.
         fn unseen_to(&mut self, p: (i32, i32)) {
             let from = self.under(self.cursor);
             self.leave(from, Under::Outside);
@@ -4290,14 +4277,14 @@ mod tests {
         }
 
         /// A digitizer's HID report, if the hand moves the pointer with one and raw input is
-        /// registered (round 3).
+        /// registered.
         fn digitizer_from_hand(&mut self) {
             if self.raw && self.hand_digitizer {
                 self.gate.raw_digitizer();
             }
         }
 
-        /// One stray packet from the mouse on the desk: a count, no pixel (re-review I1, B).
+        /// One stray packet from the mouse on the desk: a count, no pixel.
         fn stray_mouse_packet(&mut self) {
             if self.raw {
                 let now = self.now();
@@ -4331,7 +4318,7 @@ mod tests {
 
         /// The hand's last move, made by Windows at `a`; while this window handles it, another
         /// program warps the cursor to `y`, so `GetCursorPos` reads `y`; then the warp's own
-        /// move comes (review m1).
+        /// move comes.
         fn last_move_warped(&mut self, a: (i32, i32), y: (i32, i32)) {
             self.wait(10);
             self.raw_from_device((a.0 - self.cursor.0, a.1 - self.cursor.1));
@@ -4370,7 +4357,7 @@ mod tests {
         /// Another program warps the cursor to `p` and at once makes Windows send one of its own
         /// moves (it shows or hides a window of its own, or changes the z-order), before this
         /// window's thread pumps its queue: Windows merges the two into one move at `p`, which
-        /// reports what Windows' own moves report (Task 28c re-review N1).
+        /// reports what Windows' own moves report.
         fn merged_warp(&mut self, p: (i32, i32)) {
             let origin = match self.fakes {
                 // No own move: only the warp's.
@@ -4479,7 +4466,7 @@ mod tests {
     /// so the line says to move and the click after that merges. With raw input (Task 28d) a
     /// still click after a click on live Merge counts (`kept_with_raw`): the place is known
     /// and the hand didn't move. After a click on grey Merge, or Merge turning on under the
-    /// pointer, the place is unknown (Task 28c re-review N2, review I2), so it still doesn't.
+    /// pointer, the place is unknown (Task 28c), so it still doesn't.
     fn assert_second_or_after_a_nudge(r: &Replay, first: &'static str, kept_with_raw: bool) {
         assert_eq!(r.clicks[0], refused(first), "{:?}", r.fakes);
         match r.fakes {
@@ -4763,8 +4750,8 @@ mod tests {
         g.button_press(true, real(1), at(400));
         assert_eq!(g.button_release(true, real(1)).1, Some(Refusal::NoMove));
 
-        // Review I1: a posted or sent move never records where the cursor is, whatever it
-        // claims; a real move then at the cursor's true place still doesn't count.
+        // A posted or sent move never records where the cursor is, whatever it claims; a real
+        // move then at the cursor's true place still doesn't count.
         for forged in [
             PointerMsg {
                 origin: InputOrigin::Unavailable,
@@ -4781,8 +4768,8 @@ mod tests {
             assert!(!g.button_move(true, forged, at(0)));
             assert!(!g.button_move(true, real(1), at(10)), "{forged:?}");
         }
-        // Review I2: after a leave, or while the leave isn't armed, the first move back only
-        // records where the cursor is; the next one at a new place counts.
+        // After a leave, or while the leave isn't armed, the first move back only records where
+        // the cursor is; the next one at a new place counts.
         for forget in 0..2 {
             let mut g = ClickGate::new();
             g.restart(Some((0, 0)));
@@ -4816,9 +4803,9 @@ mod tests {
         }
     }
 
-    /// Review I1: a posted or sent move, whatever point it claims, never sets where the gate
-    /// thinks the cursor is. Otherwise, after a warp or a slide, Windows' own move under the
-    /// still cursor would look like a move somewhere new and count towards the rest.
+    /// A posted or sent move, whatever point it claims, never sets where the gate thinks the
+    /// cursor is. Otherwise, after a warp or a slide, Windows' own move under the still cursor
+    /// would look like a move somewhere new and count towards the rest.
     #[test] // spec: QA-088, QA-036
     fn replay_posted_or_sent_moves_cant_plant_a_cursor_position() {
         for (fakes, raw) in WITH_AND_WITHOUT_RAW {
@@ -4858,10 +4845,10 @@ mod tests {
         }
     }
 
-    /// Review I2: the cursor reaches Merge by moves this window never gets (over another
-    /// program's window lying on top of it, which then goes). Windows' own move when Merge is
-    /// uncovered under the still hand must not count as a move somewhere new: after a leave
-    /// the position is unknown, and the first move back only records it.
+    /// The cursor reaches Merge by moves this window never gets (over another program's window
+    /// lying on top of it, which then goes). Windows' own move when Merge is uncovered under the
+    /// still hand must not count as a move somewhere new: after a leave the position is unknown,
+    /// and the first move back only records it.
     #[test] // spec: QA-088, QA-036
     fn replay_moves_this_window_never_saw_dont_count() {
         for (fakes, raw) in WITH_AND_WITHOUT_RAW {
@@ -4898,22 +4885,22 @@ mod tests {
         }
     }
 
-    /// Task 28c re-review N1, **pinned as open** (ruled a documented residual 2026-10-25): a warp
-    /// merged with Windows' own move into one move. While Merge is grey, the cursor is on the
-    /// window's own row; another program warps it onto grey Merge and at once triggers one of
-    /// Windows' own moves, so the window gets a single move at the new place. If Windows' own
-    /// moves report `IMO_HARDWARE`, that move is a real move somewhere new, the rest starts,
-    /// and a still owner click once Merge is live merges. No `GetCursorPos` rule can tell it
-    /// from the hand. **Measured on Windows build 26300, 2026-10-25: warps, Windows' own moves
-    /// and the merged case report `IMO_SYSTEM`; warps make no raw input** (the pointer-source
-    /// probe), so on that build this is the System row, refused. The Hardware row is still open:
-    /// it could be closed by also requiring device raw motion before a real move counts (with
-    /// the per-rest confirmation of Task 28d review I1), since the hand's moves come with raw
-    /// input and a warp makes none. That isn't done, because build 26300 never reports Hardware
-    /// here; it stays on the backlog. Kept as a pin, because what Windows reports here is
-    /// undocumented and a later build could change it. The Merge gate is defence in depth:
-    /// every unlock still needs the owner's PIN at the Windows Hello prompt. When it is closed,
-    /// the Hardware row becomes all `no_move`.
+    /// **Pinned as open** (Task 28c; ruled a documented residual 2026-10-25): a warp merged with
+    /// Windows' own move into one move. While Merge is grey, the cursor is on the window's own
+    /// row; another program warps it onto grey Merge and at once triggers one of Windows' own
+    /// moves, so the window gets a single move at the new place. If Windows' own moves report
+    /// `IMO_HARDWARE`, that move is a real move somewhere new, the rest starts, and a still
+    /// owner click once Merge is live merges. No `GetCursorPos` rule can tell it from the hand.
+    /// **Measured on Windows build 26300, 2026-10-25: warps, Windows' own moves and the merged
+    /// case report `IMO_SYSTEM`; warps make no raw input** (the pointer-source probe), so on
+    /// that build this is the System row, refused. The Hardware row is still open: it could be
+    /// closed by also requiring device raw motion before a real move counts (with the per-rest
+    /// confirmation of Task 28d), since the hand's moves come with raw input and a warp makes
+    /// none. That isn't done, because build 26300 never reports Hardware here; it stays on the
+    /// backlog. Kept as a pin, because what Windows reports here is undocumented and a later
+    /// build could change it. The Merge gate is defence in depth: every unlock still needs the
+    /// owner's PIN at the Windows Hello prompt. When it is closed, the Hardware row becomes all
+    /// `no_move`.
     #[test] // spec: QA-088, QA-036
     fn replay_a_warp_merged_with_windows_own_move_is_open_under_hardware() {
         for (fakes, raw) in WITH_AND_WITHOUT_RAW {
@@ -5112,11 +5099,10 @@ mod tests {
         }
     }
 
-    /// Task 28d round 1: how much raw motion is the hand moving. Every packet's `|dx| + |dy|`
-    /// is added up since the last real move, from a device or with a null `hDevice`; up to
+    /// Task 28d: how much raw motion is the hand moving. Every packet's `|dx| + |dy|` is added
+    /// up since the last real move, from a device or with a null `hDevice`; up to
     /// [`RAW_JITTER_COUNTS`] is a hand settling on the mouse and keeps the rest, more ends it.
-    /// An absolute position other than the last one (the first one included) is the hand
-    /// moving.
+    /// An absolute position other than the last one (the first one included) is the hand moving.
     #[test] // spec: QA-088
     fn raw_motion_ends_the_rest_only_beyond_the_jitter_bound() {
         let t0 = Instant::now();
@@ -5222,9 +5208,9 @@ mod tests {
         assert!(!g.button_release(true, real(1)).0);
     }
 
-    /// Task 28d rounds 1 and 2: the same-place keep is on only while the real move that made
-    /// the rest came with device raw motion since the real move before it. With raw motion
-    /// from a null `hDevice` only, or none, Task 28c's rule.
+    /// Task 28d: the same-place keep is on only while the real move that made the rest came with
+    /// device raw motion since the real move before it. With raw motion from a null `hDevice`
+    /// only, or none, Task 28c's rule.
     #[test] // spec: QA-088, QA-036
     fn the_same_place_keep_needs_device_raw_with_real_moves() {
         let t0 = Instant::now();
@@ -5282,10 +5268,10 @@ mod tests {
         assert!(!g.button_release(true, real(1)).0, "raw before a restart");
     }
 
-    /// Task 28d round 1: the hand settling on the mouse, as the probe recorded it on the
-    /// owner's PC (raw motion that moved no pixel, with no move after it), keeps the rest: a
-    /// still click among Windows' own moves counts. Settling to the bound
-    /// ([`RAW_JITTER_COUNTS`]) still does; one count more is the hand moving.
+    /// Task 28d: the hand settling on the mouse, as the probe recorded it on the owner's PC (raw
+    /// motion that moved no pixel, with no move after it), keeps the rest: a still click among
+    /// Windows' own moves counts. Settling to the bound ([`RAW_JITTER_COUNTS`]) still does; one
+    /// count more is the hand moving.
     #[test] // spec: QA-088
     fn replay_the_recorded_settling_keeps_the_rest() {
         // Recorded on the owner's PC, so any bound must allow them.
@@ -5333,8 +5319,8 @@ mod tests {
         }
     }
 
-    /// Task 28d round 1: a press that jolts the mouse by a count just before it is still a
-    /// click on Merge.
+    /// Task 28d: a press that jolts the mouse by a count just before it is still a click on
+    /// Merge.
     #[test] // spec: QA-088
     fn replay_a_press_with_a_one_count_jolt_counts() {
         for (fakes, raw) in WITH_AND_WITHOUT_RAW {
@@ -5348,9 +5334,9 @@ mod tests {
         }
     }
 
-    /// Task 28d round 1: a mouse that makes no raw input, or only raw input with a null
-    /// `hDevice` (injected, or a remote session), never turns the same-place keep on: Windows'
-    /// own moves end the rest, as in Task 28c, and the warp-back case stays refused.
+    /// Task 28d: a mouse that makes no raw input, or only raw input with a null `hDevice`
+    /// (injected, or a remote session), never turns the same-place keep on: Windows' own moves
+    /// end the rest, as in Task 28c, and the warp-back case stays refused.
     #[test] // spec: QA-088, QA-036
     fn replay_without_device_raw_input_with_real_moves_task_28c_holds() {
         for fakes in ALL_FAKES {
@@ -5380,8 +5366,8 @@ mod tests {
         }
     }
 
-    /// Task 28d review I1: the same-place keep is judged per rest, not kept for the window. The
-    /// mouse moves (its raw input confirms the keep), then a device that makes no raw input (a
+    /// Task 28d: the same-place keep is judged per rest, not kept for the window. The mouse
+    /// moves (its raw input confirms the keep), then a device that makes no raw input (a
     /// touchpad) moves the pointer on Merge and rests there; the finger then moves away where
     /// this window sees nothing of it, and a warp puts the cursor back, onto where the touchpad
     /// left it or where the mouse did. No still click counts.
@@ -5411,10 +5397,10 @@ mod tests {
         }
     }
 
-    /// Task 28d review m1: a warp that lands while this window handles the hand's last real
-    /// move. That move's message was made where the hand put the cursor, but `GetCursorPos`
-    /// then reads the warp's place, so the move is judged as an own move at a new place: the
-    /// rest ends, and the warp's own move after it doesn't keep anything (as in Task 28c).
+    /// Task 28d: a warp that lands while this window handles the hand's last real move. That
+    /// move's message was made where the hand put the cursor, but `GetCursorPos` then reads the
+    /// warp's place, so the move is judged as an own move at a new place: the rest ends, and the
+    /// warp's own move after it doesn't keep anything (as in Task 28c).
     #[test] // spec: QA-088, QA-036
     fn replay_a_warp_while_the_hands_last_move_is_handled_never_merges() {
         for (fakes, raw) in WITH_AND_WITHOUT_RAW {
@@ -5436,10 +5422,10 @@ mod tests {
         }
     }
 
-    /// Task 28d review m4: the design relies on a mouse's raw input coming before its own move,
-    /// as recorded on the owner's PC. If it came after, the last packet's counts would land
-    /// after the reset and end the rest with no real move left, so the still click is refused:
-    /// the safe side, and no better than Task 28c for that mouse. Pinned so the dependency shows.
+    /// Task 28d: the design relies on a mouse's raw input coming before its own move, as
+    /// recorded on the owner's PC. If it came after, the last packet's counts would land after
+    /// the reset and end the rest with no real move left, so the still click is refused: the
+    /// safe side, and no better than Task 28c for that mouse. Pinned so the dependency shows.
     #[test] // spec: QA-088, QA-036
     fn replay_the_hands_raw_after_its_move_is_refused() {
         for fakes in ALL_FAKES {
@@ -5478,10 +5464,10 @@ mod tests {
         r.hand_digitizer = true;
     }
 
-    /// Task 28d re-review I1, sequence A: the mouse makes the rest; the owner moves the pointer
-    /// away with the touchpad, where this window sees no move of it, and a warp puts it back.
-    /// The touchpad's digitizer reports since the rest's last real move turn the keep off, so
-    /// no still click counts.
+    /// Task 28d, sequence A: the mouse makes the rest; the owner moves the pointer away with the
+    /// touchpad, where this window sees no move of it, and a warp puts it back. The touchpad's
+    /// digitizer reports since the rest's last real move turn the keep off, so no still click
+    /// counts.
     #[test] // spec: QA-088, QA-036
     fn replay_a_mouse_rest_then_a_touchpad_moves_away_and_a_warp_puts_it_back_never_merges() {
         for fakes in ALL_FAKES {
@@ -5503,10 +5489,10 @@ mod tests {
         }
     }
 
-    /// Task 28d re-review I1, sequence B: the touchpad makes the rest, and one stray packet
-    /// from the mouse on the desk lands between its last two moves. The touchpad's report
-    /// before its last move means the rest isn't the mouse's, so the keep stays off; the
-    /// finger moves away unseen and a warp puts the cursor back: no still click counts.
+    /// Task 28d, sequence B: the touchpad makes the rest, and one stray packet from the mouse on
+    /// the desk lands between its last two moves. The touchpad's report before its last move
+    /// means the rest isn't the mouse's, so the keep stays off; the finger moves away unseen and
+    /// a warp puts the cursor back: no still click counts.
     #[test] // spec: QA-088, QA-036
     fn replay_a_touchpad_rest_with_a_stray_mouse_packet_isnt_kept() {
         let spot = (MERGE.0 + 5, MERGE.1 + 1);
@@ -5552,9 +5538,9 @@ mod tests {
         }
     }
 
-    /// Task 28d round 3: with a touchpad that sends digitizer reports, the gate is exactly
-    /// Task 28c's, never stricter: the same sequences give the same clicks as with raw input
-    /// off. A deliberate click with no own move in between still counts.
+    /// Task 28d: with a touchpad that sends digitizer reports, the gate is exactly Task 28c's,
+    /// never stricter: the same sequences give the same clicks as with raw input off. A
+    /// deliberate click with no own move in between still counts.
     #[test] // spec: QA-088
     fn replay_a_touchpad_gets_task_28c_exactly() {
         let sequences: [fn(&mut Replay); 3] = [
@@ -5585,10 +5571,9 @@ mod tests {
         }
     }
 
-    /// Task 28d round 4 (re-review 2 M1): sequence A with the touchpad's report handled after
-    /// the warp's own move. The keep saved the rest at that move, but the report since the
-    /// rest's last real move turns it off for the click, so the click is refused, whatever the
-    /// order.
+    /// Task 28d: sequence A with the touchpad's report handled after the warp's own move. The
+    /// keep saved the rest at that move, but the report since the rest's last real move turns it
+    /// off for the click, so the click is refused, whatever the order.
     #[test] // spec: QA-088, QA-036
     fn replay_a_touchpad_report_after_the_warps_own_move_still_refuses_the_click() {
         for fakes in ALL_FAKES {
@@ -5611,9 +5596,8 @@ mod tests {
         }
     }
 
-    /// Task 28d round 4 (re-review 2 M2): a finger resting on the touchpad after its last move
-    /// keeps reporting, and that doesn't end the rest: the deliberate click counts, as with
-    /// raw input off.
+    /// Task 28d: a finger resting on the touchpad after its last move keeps reporting, and that
+    /// doesn't end the rest: the deliberate click counts, as with raw input off.
     #[test] // spec: QA-088
     fn replay_a_finger_resting_on_the_touchpad_doesnt_end_the_rest() {
         for (fakes, raw) in WITH_AND_WITHOUT_RAW {
@@ -5631,9 +5615,9 @@ mod tests {
         }
     }
 
-    /// Task 28d round 4 (re-review 2 M2): the keep comes back after a real move of the mouse.
-    /// The owner touched the touchpad, then made the rest with the mouse; Windows' own moves
-    /// then keep it, and the still click counts.
+    /// Task 28d: the keep comes back after a real move of the mouse. The owner touched the
+    /// touchpad, then made the rest with the mouse; Windows' own moves then keep it, and the
+    /// still click counts.
     #[test] // spec: QA-088
     fn replay_the_keep_comes_back_after_the_mouse_makes_the_rest() {
         for fakes in ALL_FAKES {
@@ -5656,9 +5640,9 @@ mod tests {
         }
     }
 
-    /// Task 28d round 4 (re-review 2 M4): the keep is off for a remote session, a shadowed
-    /// console, or a process that isn't in the session attached to the console (a RemoteFX
-    /// session reads local to `SM_REMOTESESSION`); anything unreadable counts as remote.
+    /// Task 28d: the keep is off for a remote session, a shadowed console, or a process that
+    /// isn't in the session attached to the console (a RemoteFX session reads local to
+    /// `SM_REMOTESESSION`); anything unreadable counts as remote.
     #[test] // spec: QA-088
     fn the_session_is_remote_unless_this_process_is_on_the_console() {
         let local = SessionFacts {
@@ -5709,9 +5693,9 @@ mod tests {
         }
     }
 
-    /// Task 28d round 4 (re-review 2 M4): the window opens on the console session; mid-window
-    /// the console is attached to another session (this one is now remote, though
-    /// `SM_REMOTESESSION` reads local). The keep goes off, and the still click is refused.
+    /// Task 28d: the window opens on the console session; mid-window the console is attached to
+    /// another session (this one is now remote, though `SM_REMOTESESSION` reads local). The keep
+    /// goes off, and the still click is refused.
     #[test] // spec: QA-088, QA-036
     fn replay_a_session_off_the_console_turns_the_keep_off() {
         let on_console = SessionFacts {
@@ -5749,9 +5733,9 @@ mod tests {
         }
     }
 
-    /// Task 28d round 3b: the session turns remote while the window is open (checked before
-    /// each move). The keep goes off at once, and stays off for the window even if the session
-    /// reads local again.
+    /// Task 28d: the session turns remote while the window is open (checked before each move).
+    /// The keep goes off at once, and stays off for the window even if the session reads local
+    /// again.
     #[test] // spec: QA-088, QA-036
     fn replay_the_session_turning_remote_mid_window_turns_the_keep_off() {
         for fakes in ALL_FAKES {
@@ -5778,9 +5762,9 @@ mod tests {
         }
     }
 
-    /// Task 28d round 3: in a remote session, or when digitizer raw input can't be registered,
-    /// the same-place keep is off for the window: Task 28c's rule, even with the mouse's raw
-    /// input coming.
+    /// Task 28d: in a remote session, or when digitizer raw input can't be registered, the
+    /// same-place keep is off for the window: Task 28c's rule, even with the mouse's raw input
+    /// coming.
     #[test] // spec: QA-088, QA-036
     fn replay_in_a_remote_session_or_without_digitizer_raw_input_task_28c_holds() {
         for fakes in ALL_FAKES {
@@ -5809,10 +5793,9 @@ mod tests {
         }
     }
 
-    /// Task 28d re-review M3: a real move whose own point disagrees with the cursor's is
-    /// judged as an own move at a new place even when the cursor reads exactly the place last
-    /// recorded (a warp back to it while the hand made a move within the jitter bound): the
-    /// rest ends.
+    /// Task 28d: a real move whose own point disagrees with the cursor's is judged as an own
+    /// move at a new place even when the cursor reads exactly the place last recorded (a warp
+    /// back to it while the hand made a move within the jitter bound): the rest ends.
     #[test] // spec: QA-088, QA-036
     fn replay_a_mismatched_real_move_at_the_recorded_place_ends_the_rest() {
         for (fakes, raw) in WITH_AND_WITHOUT_RAW {
@@ -5827,8 +5810,8 @@ mod tests {
         }
     }
 
-    /// Task 28d re-review M2: the first real move whose own point and the cursor's disagree
-    /// is logged once per window, and only that.
+    /// Task 28d: the first real move whose own point and the cursor's disagree is logged once
+    /// per window, and only that.
     #[test] // spec: QA-088
     fn a_point_mismatch_is_logged_once_per_window() {
         let t0 = Instant::now();
@@ -5852,10 +5835,10 @@ mod tests {
         assert!(!g.take_point_mismatch_log(), "not again in this window");
     }
 
-    /// Task 28c re-review N2: a press on the window itself, or the accept button losing the
-    /// capture to anything but its own real release, forgets where the cursor is: another
-    /// thread holding the capture could have moved it unseen. A press doesn't move the cursor,
-    /// so the next move just records it, and the rest itself is untouched.
+    /// Task 28c: a press on the window itself, or the accept button losing the capture to
+    /// anything but its own real release, forgets where the cursor is: another thread holding
+    /// the capture could have moved it unseen. A press doesn't move the cursor, so the next move
+    /// just records it, and the rest itself is untouched.
     #[test] // spec: QA-088, QA-036
     fn a_press_or_a_lost_capture_forgets_where_the_cursor_was() {
         let t0 = Instant::now();
@@ -5984,7 +5967,7 @@ mod tests {
         }
     }
 
-    /// Re-review 3 m2 and m4: other programs can't relabel the buttons or rewrite the text.
+    /// Other programs can't relabel the buttons or rewrite the text.
     #[test] // spec: QA-088, QA-036
     fn the_shown_text_and_the_labels_refuse_changes() {
         for msg in [WM_SETTEXT, EM_REPLACESEL, EM_SETREADONLY, WM_PASTE] {
@@ -6013,8 +5996,8 @@ mod tests {
             face_sign_in_from(reading(vec![], &[], &[])),
             FaceSignIn::Off
         );
-        // m1: a present device WinBio doesn't list (hidden, as Enhanced Sign-in Security
-        // does) could be a face camera: can't tell, also when another face camera is listed.
+        // A present device WinBio doesn't list (hidden, as Enhanced Sign-in Security does) could
+        // be a face camera: can't tell, also when another face camera is listed.
         assert!(matches!(
             face_sign_in_from(reading(vec![], &[], &["SWD\\HIDDEN"])),
             FaceSignIn::Unknown(_)
@@ -6027,7 +6010,7 @@ mod tests {
             )),
             FaceSignIn::Unknown(_)
         ));
-        // m3: a fingerprint reader WinBio lists is accounted for: off (ids compare
+        // A fingerprint reader WinBio lists is accounted for: off (ids compare
         // case-insensitively).
         assert_eq!(
             face_sign_in_from(reading(vec![], &["usb\\fp"], &["USB\\FP"])),
@@ -6085,7 +6068,7 @@ mod tests {
         );
     }
 
-    /// m5: a face check that doesn't finish within its limit gives up (the caller then reads
+    /// A face check that doesn't finish within its limit gives up (the caller then reads
     /// unknown); one that does gives its answer.
     #[test] // spec: QA-088
     fn a_face_check_that_hangs_gives_up_at_the_limit() {
@@ -6140,8 +6123,8 @@ mod tests {
         }
     }
 
-    /// Re-review m6: `in_front`'s glue keeps the order, over a fake window. Phase B ruling: a
-    /// window Windows keeps behind is waited for (it flashes), never a passphrase fallback.
+    /// `in_front`'s glue keeps the order, over a fake window. A window Windows keeps behind is
+    /// waited for (it flashes), never a passphrase fallback.
     #[test] // spec: QA-088
     fn the_window_is_raised_then_asked_and_only_then_windows_hello_runs() {
         let window = |raise, choice| FakeWindow {

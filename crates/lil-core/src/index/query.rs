@@ -46,7 +46,7 @@
 
 use std::cmp::Ordering;
 
-use lil_schema::{Flag, Label, fold_tag};
+use lil_schema::{Flag, Label, fold_tag, hex};
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, Transaction, params_from_iter};
 use serde_json::{Value, json};
@@ -377,14 +377,6 @@ pub fn query_hash(q: &AssetQuery) -> String {
         json!({"field": q.sort.0.as_str(), "dir": q.sort.1.as_str()}),
     );
     lil_protocol::args_hash(&Value::Object(filters))[..16].to_string()
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {

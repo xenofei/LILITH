@@ -18,6 +18,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use lil_protocol::{ErrorBody, codes};
+use lil_schema::hex;
 use reqwest::Url;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -529,8 +530,8 @@ impl ComfyClient {
             .map_err(unreachable)?;
         let mut response = checked(response).await?;
         let io = |e: std::io::Error| ComfyError::Io(format!("{e}: {}", dest.display()));
-        // The file calls run on blocking threads, never a runtime worker (QA1 M4); the bytes
-        // are written in batches of up to WRITE_BATCH. A file dropped unfinished is removed.
+        // The file calls run on blocking threads, never a runtime worker; the bytes are written
+        // in batches of up to WRITE_BATCH. A file dropped unfinished is removed.
         let path = dest.to_path_buf();
         let mut out = off_runtime(move || fsops::create_streamed(&path))
             .await
@@ -797,8 +798,8 @@ pub fn cap_depth(text: &str, max: usize) -> String {
 /// How many bytes of a `/view` download [`ComfyClient::view_to`] writes per blocking call.
 const WRITE_BATCH: usize = 1024 * 1024;
 
-/// `f` on tokio's blocking threads (QA1 M4): file calls never stall a runtime worker. A
-/// blocking task that panicked is an error.
+/// `f` on tokio's blocking threads: file calls never stall a runtime worker. A blocking task that
+/// panicked is an error.
 pub(crate) async fn off_runtime<T, F>(f: F) -> std::io::Result<T>
 where
     T: Send + 'static,
@@ -865,17 +866,6 @@ fn unreachable(e: reqwest::Error) -> ComfyError {
     } else {
         ComfyError::Unreachable(e.to_string())
     }
-}
-
-/// Lowercase hex.
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
-            let _ = write!(s, "{b:02x}");
-            s
-        })
 }
 
 /// `response` when its status is a success; otherwise [`ComfyError::Http`] with (the start of)

@@ -212,7 +212,7 @@ fn relative_files(dir: &Path) -> Vec<String> {
 /// The content hash of the sealed version folder `dir` (`v<version>\`), by the Appendix E
 /// rule: the SHA-256 of a text with one line `<sha256 hex>  <relative path>\n` per file,
 /// except `source/**`, `manifest.snapshot.json` and OS metadata files (`Thumbs.db`,
-/// `desktop.ini`, `.DS_Store`; ruling Q32), sorted by `/`-separated relative path in byte
+/// `desktop.ini`, `.DS_Store`; ruling P2b-R32), sorted by `/`-separated relative path in byte
 /// order. Written independently of `lil-schema`'s (QA-018).
 ///
 /// # Panics
@@ -222,7 +222,7 @@ pub fn version_content_hash_of(dir: &Path) -> String {
         .into_iter()
         .filter(|rel| !rel.starts_with("source/") && rel != "manifest.snapshot.json")
         // OS metadata files (Explorer's `Thumbs.db` and `desktop.ini`, macOS's `.DS_Store`)
-        // are never part of a version's content hash (ruling Q32).
+        // are never part of a version's content hash (ruling P2b-R32).
         .filter(|rel| {
             let name = rel.rsplit('/').next().unwrap_or(rel);
             !["thumbs.db", "desktop.ini", ".ds_store"]
@@ -365,7 +365,7 @@ mod tests {
         assert_eq!(
             version_content_hash_of(&v),
             want,
-            "OS metadata files are ignored (ruling Q32)"
+            "OS metadata files are ignored (ruling P2b-R32)"
         );
 
         write("a.png", b"changed");

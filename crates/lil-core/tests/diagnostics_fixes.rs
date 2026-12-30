@@ -10,11 +10,14 @@
 //! temporary folder, never a real repository's. Wall-clock durations are failure deadlines only
 //! (QA-031).
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
+use common::diagnostics::{set_readonly, store_path, wait_for, written_ago};
 use futures_util::future::BoxFuture;
 use lil_core::confirm::{Confirm, ListState, McpConfirmation, NoNotificationPath, UiPresence};
 use lil_core::desktop::DesktopSettingsStore;
@@ -25,7 +28,7 @@ use lil_core::diagnostics::store::ms;
 use lil_core::diagnostics::{
     Check, CheckSources, CheckState, Component, CoreRestart, DIAGNOSTICS_TOPIC, DetectorSources,
     Diagnostics, DiagnosticsSources, Finding, FixAnswer, FixResult, FixWork, Fixes, GOOD_RUNS,
-    NotBuilt, Place, Ran, Refused, STORE_FILE, State, Store, finding_id, fixes_at,
+    NotBuilt, Place, Ran, Refused, State, Store, finding_id, fixes_at,
 };
 use lil_core::events::{CORE_PROCESS, EventBus, Op, Reporter, panics};
 use lil_core::index::{Index, Scope};
@@ -168,10 +171,6 @@ struct Fx {
     _states: Arc<StateRegistry>,
     /// Last: everything above keeps files in it.
     env: TestEnv,
-}
-
-fn store_path(env: &TestEnv) -> PathBuf {
-    env.env.local_dir().join(STORE_FILE)
 }
 
 /// Diagnostics over `env`'s store, its bus's events kept there too.
@@ -340,15 +339,6 @@ fn kept_events(d: &Diagnostics, env: &TestEnv, kind: &str) -> Vec<Value> {
             line["params"]["data"].clone()
         })
         .collect()
-}
-
-/// Waits until `done`, failing past a deadline (never a measurement, QA-031).
-async fn wait_for(what: &str, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !done() {
-        assert!(Instant::now() < deadline, "never: {what}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
 }
 
 fn orphan_place() -> Place {
@@ -2203,17 +2193,6 @@ fn fake_lock(env: &TestEnv) -> (PathBuf, Arc<GitGate>) {
     (git, Arc::new(GitGate::new(&root)))
 }
 
-/// Sets `path`'s last write to `ago` before now.
-#[allow(clippy::disallowed_methods)] // it only sets a test file's time
-fn written_ago(path: &Path, ago: Duration) {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .unwrap()
-        .set_modified(SystemTime::now() - ago)
-        .unwrap();
-}
-
 /// Gives `fx` the detectors over `gate`'s lock at workspace [`WS`], git running as `git` says
 /// ([`NO_GIT`], [`GIT_RUNS`], [`GIT_STARTS`], [`GIT_UNKNOWN`]); runs `git_lock` once and gives
 /// the stale lock's finding.
@@ -2647,15 +2626,4 @@ fn the_fix_tools_run_through_a_core() {
         );
     }
     set_readonly(&path, false);
-}
-
-/// Makes `path` read-only, or writable again.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "a test makes the store read-only"
-)]
-fn set_readonly(path: &Path, readonly: bool) {
-    let mut perms = std::fs::metadata(path).unwrap().permissions();
-    perms.set_readonly(readonly);
-    std::fs::set_permissions(path, perms).unwrap();
 }

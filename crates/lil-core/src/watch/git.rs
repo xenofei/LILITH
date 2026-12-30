@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use crate::store::WsPath;
 
 /// The report that gave a deferred path: its actor, and the hash of the recorded human edit
-/// it may claim, when the claim window was measured at the report (fix round 2, N1).
+/// it may claim, when the claim window was measured at the report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Reporter {
     pub(crate) actor: Actor,

@@ -2,10 +2,9 @@
 //! (QA-088, P4a-R23, P4a-R38; plan 4a Task 28), and the authentication every approval and every
 //! merge asks for (QA-036).
 //!
-//! **The one route: the KEK** (Task 28 fix round 1: the DPAPI route is not built, because a
-//! DPAPI-protected key is readable without a prompt by every program running as you, agents
-//! included). The files, beside the passphrase file `app-key.age`, which always stays as the
-//! fallback:
+//! **The one route: the KEK** (the DPAPI route is not built, because a DPAPI-protected key is
+//! readable without a prompt by every program running as you, agents included). The files,
+//! beside the passphrase file `app-key.age`, which always stays as the fallback:
 //!
 //! - `app-key.hello.toml`: `route = "kek"`, `credential = "LILITH-reviewer-kek"`,
 //!   `challenge = "<64 lowercase hex>"` ([`HelloFile`]). Written last, so it marks a finished
@@ -22,29 +21,28 @@
 //! while face recognition isn't enrolled for Windows Hello on this account
 //! ([`face_blocks_hello`]), so the prompt always needs a deliberate PIN or fingerprint. While it
 //! is on, or can't be told, the passphrase is used and you are told why; `enroll` refuses, and
-//! `status` shows it. Found on, LILITH also removes its own enrolment ([`face_gate`]; Phase B
-//! review I1): with face sign-in on, any program running as you could open it with your face.
-//! The check runs when the enrolment is read and again right before each prompt that signs with
-//! the key; enrolment's create prompt is followed by such a re-checked sign.
+//! `status` shows it. Found on, LILITH also removes its own enrolment ([`face_gate`]): with face
+//! sign-in on, any program running as you could open it with your face. The check runs when the
+//! enrolment is read and again right before each prompt that signs with the key; enrolment's
+//! create prompt is followed by such a re-checked sign.
 //!
-//! **In front first (QA-088, Phase B ruling).** The window that owns the Windows Hello prompt
-//! shows what you are confirming (for a merge, the summary and the audit, P4a-R38; for a batch
-//! of merges, each PR's in turn, in its scrolling text, owner decision 2026-11-29). When
-//! Windows keeps it behind, it flashes in the taskbar and waits, within
-//! `lil_platform::hello::HELLO_WAIT`, for you to bring it forward; it doesn't fall back to the
-//! passphrase for that. Not brought forward in time is a refusal for a merge or an approval
-//! ([`KeyError::Denied`]). A prompt that isn't answered in time, or that fails, makes Windows
-//! Hello unavailable, and the passphrase is asked for, or, with no terminal ([`NoTerminal`]),
-//! nothing is unlocked.
+//! **In front first (QA-088).** The window that owns the Windows Hello prompt shows what you are
+//! confirming (for a merge, the summary and the audit, P4a-R38; for a batch of merges, each PR's
+//! in turn, in its scrolling text, owner decision 2026-11-29). When Windows keeps it behind, it
+//! flashes in the taskbar and waits, within `lil_platform::hello::HELLO_WAIT`, for you to bring
+//! it forward; it doesn't fall back to the passphrase for that. Not brought forward in time is a
+//! refusal for a merge or an approval ([`KeyError::Denied`]). A prompt that isn't answered in
+//! time, or that fails, makes Windows Hello unavailable, and the passphrase is asked for, or,
+//! with no terminal ([`NoTerminal`]), nothing is unlocked.
 //!
-//! **Merge or Deny first** (Task 28 fix round 2). Windows Hello Face can complete a prompt with
-//! no deliberate act, so for an approval or a merge that window has two buttons, "Merge" (or
-//! "Approve") and "Deny", and Windows Hello is raised only after you clicked the first. "Deny",
-//! closing the window or no choice within `HELLO_WAIT` refuses ([`KeyError::Denied`]): nothing is
-//! approved or merged, and the passphrase is not asked instead. At a terminal without Windows
-//! Hello the same summary and audit are printed, then the passphrase is asked. Only a real
-//! hardware click on "Merge" or "Approve" counts (`lil_platform::hello::choice_from_command`):
-//! another program running as you can't press it.
+//! **Merge or Deny first.** Windows Hello Face can complete a prompt with no deliberate act, so
+//! for an approval or a merge that window has two buttons, "Merge" (or "Approve") and "Deny",
+//! and Windows Hello is raised only after you clicked the first. "Deny", closing the window or
+//! no choice within `HELLO_WAIT` refuses ([`KeyError::Denied`]): nothing is approved or merged,
+//! and the passphrase is not asked instead. At a terminal without Windows Hello the same summary
+//! and audit are printed, then the passphrase is asked. Only a real hardware click on "Merge" or
+//! "Approve" counts (`lil_platform::hello::choice_from_command`): another program running as you
+//! can't press it.
 //!
 //! **The order** ([`unlock_reviewer_key`]): Windows Hello first when enrolled; when it is
 //! cancelled or fails, or its files are damaged, the passphrase. Nothing that uses the key runs
@@ -229,8 +227,8 @@ fn remove_if_there(path: &Path) -> Result<bool> {
 }
 
 /// Removes the Windows Hello files beside `key_path` (not the credential): `reviewer-setup`
-/// calls this when it writes a new key, since an enrolment holds the old key (Task 28 review,
-/// M3). Returns what was removed.
+/// calls this when it writes a new key, since an enrolment holds the old key. Returns what was
+/// removed.
 pub fn discard_enrolment_beside(key_path: &Path) -> Result<Vec<PathBuf>> {
     let mut removed = Vec::new();
     for path in [hello_file_beside(key_path), hello_age_beside(key_path)] {
@@ -263,12 +261,12 @@ pub fn face_blocks_hello(face: &FaceSignIn) -> Option<String> {
     }
 }
 
-/// The face rule applied to an enrolment in `profile` (owner decision 2026-10-24; Phase B
-/// review I1, plan 4a ruling): `Ok(())` while `face` is off. On: a face could complete the
-/// credential's prompt for any program running as you, so LILITH removes its own Windows Hello
-/// enrolment ([`remove`]: the two files, then the key credential, which never prompts; the
-/// passphrase file stays), and the error says so and how to enrol again. Unknown: the enrolment
-/// stays, and the error is the warning. Either error means: use the passphrase.
+/// The face rule applied to an enrolment in `profile` (owner decision 2026-10-24): `Ok(())`
+/// while `face` is off. On: a face could complete the credential's prompt for any program
+/// running as you, so LILITH removes its own Windows Hello enrolment ([`remove`]: the two files,
+/// then the key credential, which never prompts; the passphrase file stays), and the error says
+/// so and how to enrol again. Unknown: the enrolment stays, and the error is the warning. Either
+/// error means: use the passphrase.
 pub fn face_gate(
     profile: &Path,
     platform: &dyn HelloPlatform,
@@ -311,9 +309,8 @@ pub trait HelloPlatform {
     /// With `accept` ("Merge", "Approve"), the window has that button and "Deny", and Windows
     /// Hello is raised only after the accept click; "Deny", closing the window or no choice in
     /// time (the window never brought forward included) is a `PermissionDenied` error, which
-    /// refuses outright (Task 28 fix round 2, Phase B ruling). `ready` runs right before
-    /// Windows Hello is raised, after the click; its error stops the call (Phase B review m2:
-    /// the face check runs again there).
+    /// refuses outright. `ready` runs right before Windows Hello is raised, after the click; its
+    /// error stops the call (the face check runs again there).
     fn kek_derive(
         &self,
         credential: &str,
@@ -329,8 +326,8 @@ pub trait HelloPlatform {
 
 /// The real Windows Hello (`lil_platform::hello`): every prompt is owned by a window this
 /// process opens and tries to bring to the front, never the console. When Windows keeps it
-/// behind, it flashes in the taskbar and waits for you to bring it forward (QA-088, Phase B
-/// ruling); a prompt is cancelled after `HELLO_WAIT`.
+/// behind, it flashes in the taskbar and waits for you to bring it forward (QA-088); a prompt is
+/// cancelled after `HELLO_WAIT`.
 pub struct WindowsHello;
 
 impl HelloPlatform for WindowsHello {
@@ -477,7 +474,7 @@ fn hello_error(say: &dyn Fn(&str), e: &io::Error) -> KeyError {
 impl HelloUnlocker<'_> {
     /// Unlocks with the owner window showing `shown`.
     pub fn unlock_showing(&self, shown: &str) -> Result<Zeroizing<Vec<u8>>, KeyError> {
-        // The face rule again, right before Windows Hello is raised (Phase B review m2).
+        // The face rule again, right before Windows Hello is raised.
         let face_off = || {
             face_gate(&self.profile, self.platform, &self.platform.face_sign_in())
                 .map_err(io::Error::other)
@@ -618,7 +615,7 @@ pub trait Authenticator {
     fn authenticate(&self, summary: &str, audit: &str) -> Result<Zeroizing<Vec<u8>>, KeyError>;
     /// The same for a batch of merges (owner decision 2026-11-29): `shown` is already put
     /// together, each PR's facts, summary and audit in turn, the agents' lines quoted, and
-    /// `what` names the PRs left ("merge PRs #1, #3"), for the passphrase prompt (review m-1).
+    /// `what` names the PRs left ("merge PRs #1, #3"), for the passphrase prompt.
     fn authenticate_batch(&self, what: &str, shown: &str) -> Result<Zeroizing<Vec<u8>>, KeyError>;
 }
 
@@ -652,7 +649,7 @@ impl<'a> KeyAuthenticator<'a> {
 }
 
 /// The mark in front of every line someone else wrote (an agent's summary, the audit), so it
-/// can't pass for lil's own lines (Task 28 review, M9).
+/// can't pass for lil's own lines.
 pub const QUOTE: &str = "  | ";
 
 /// `text`'s lines, each behind [`QUOTE`].
@@ -766,7 +763,7 @@ pub fn enroll(
         platform
             .kek_enroll(CREDENTIAL, shown)
             .map_err(|e| anyhow!("Windows Hello didn't create the key: {e}"))?;
-        // The face rule again, right before the sign prompt (Phase B review m2).
+        // The face rule again, right before the sign prompt.
         let face_off = || match face_blocks_hello(&platform.face_sign_in()) {
             None => Ok(()),
             Some(why) => Err(io::Error::other(why)),
@@ -825,7 +822,7 @@ pub fn status(profile: &Path, platform: &dyn HelloPlatform) -> Vec<String> {
                 hello_age_path_in(profile).display()
             ));
             // Windows Hello normally keeps its keys in the TPM when there is one, but can fall
-            // back to software; this isn't checked per key (Task 28 review, M1).
+            // back to software; this isn't checked per key.
             out.push(if platform.hardware_held() {
                 "Key storage: hardware-held: probably (a TPM 2.0 is present, and Windows Hello normally keeps its key in it; not checked for this key).".into()
             } else {
@@ -858,9 +855,8 @@ pub fn status(profile: &Path, platform: &dyn HelloPlatform) -> Vec<String> {
 /// Removes the Windows Hello files, then the key credential; `app-key.age` stays. A damaged
 /// enrolment is removed too. The files go first, so a credential that can't be removed (Windows
 /// Hello switched off) never keeps them; that failure is then the error. The credential is
-/// removed even when the files are already gone (Phase B re-review N1: a removal that failed
-/// half-way leaves only the credential); its failure is reported only when files were there.
-/// Returns what was removed.
+/// removed even when the files are already gone (a removal that failed half-way leaves only the
+/// credential); its failure is reported only when files were there. Returns what was removed.
 pub fn remove(profile: &Path, platform: &dyn HelloPlatform) -> Result<Vec<String>> {
     let enrolled_somehow =
         hello_file_path_in(profile).exists() || hello_age_path_in(profile).exists();

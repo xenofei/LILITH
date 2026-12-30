@@ -17,9 +17,9 @@
 //!    default is reported, not refused. Without a default workspace step 3 is skipped, and so
 //!    it is when its folder can't be found or can't be listed, which is a `problem:`.
 //!
-//!    Step 2b: the default workspace's `state.db` in its local folder ([`workspace_state_db`];
-//!    plan-2b Minor 7), checked and set aside exactly as in step 1. While a problem remains the
-//!    core can't open the workspace, so step 3 is skipped.
+//!    Step 2b: the default workspace's `state.db` in its local folder ([`workspace_state_db`]),
+//!    checked and set aside exactly as in step 1. While a problem remains the core can't open
+//!    the workspace, so step 3 is skipped.
 //! 3. `workspace.doctor {fix: true}` over a connection whose hello names the default workspace.
 //!    When `git.core_autocrlf` is a problem, `lil` asks, and only a `y` sets it to `false` in the
 //!    repository's own config ([`set_repo_autocrlf_false`]); never with `--non-interactive`.
@@ -39,8 +39,8 @@
 //!    on a stale lock `unlock` and `snapshots` once more): when `suite.toml` lists a backup drive
 //!    ([`lists_backup_drives`], which touches no drive), [`backup_checks_line`] goes to stderr
 //!    before every call, an offer's included, so a wait there is explained.
-//!    Beside `workspace.doctor`'s checks, the diagnostics check `git_floor` (OPS-006: Git 2.38
-//!    and Git LFS 3.8 or later) runs over the same connection as `--check git_floor` runs it,
+//!    Beside `workspace.doctor`'s checks, the diagnostics check `git_floor` (OPS-006: Git 2.56.1
+//!    and Git LFS 3.8.1 or later) runs over the same connection as `--check git_floor` runs it,
 //!    printing `<state>: <detail>`; it only reports.
 //! 4. Claude Code (AI-114, AI-117, ARCH-104, ARCH-108): `claude.exe` on `PATH` (on a test channel
 //!    only the test kit's, in this executable's folder); the plugin `worldwright@lilith` at

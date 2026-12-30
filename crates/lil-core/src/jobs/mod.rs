@@ -621,8 +621,8 @@ pub struct JobSummary {
 }
 
 /// The summary text of a job whose every judged node the engine served from its cache (CORE-117;
-/// plan 4a OD-1): the nodes whose `filename_prefix` the suite sets always run again, so the words
-/// don't claim that nothing did. (The constant keeps the name of the old words.)
+/// owner decision 2026-11-01): the nodes whose `filename_prefix` the suite sets always run again,
+/// so the words don't claim that nothing did. (The constant keeps the name of the old words.)
 pub const NOTHING_CHANGED: &str = "Reused from cache: ComfyUI ran nothing again except saving.";
 
 /// One entry of a job's `status_seq`.
@@ -969,13 +969,13 @@ impl JobCtx {
         self.jobs.lane_paused(self.id.as_str())
     }
 
-    /// NF-24 (CORE-160; Appendix H "Jobs"): `prompt_id`, the prompt of the job this one
-    /// re-runs, which the attempt waits out before it posts its own, is withdrawn the way a
-    /// pause withdraws a pending prompt, through the engine's [`Withdraw`], but only while a
-    /// reason of the job's lane covers it and the job has no external side effects (else
-    /// `NotPending`, nothing asked). `Withdrawn`: the job's row is `queue_paused` with the id
-    /// in `withdrawn_id`, the attempt is told to end (the handler returns any error), and the
-    /// job waits again; its next attempt asks about the old prompt before it posts (CORE-120).
+    /// CORE-160 (Appendix H "Jobs"): `prompt_id`, the prompt of the job this one re-runs, which the
+    /// attempt waits out before it posts its own, is withdrawn the way a pause withdraws a pending
+    /// prompt, through the engine's [`Withdraw`], but only while a reason of the job's lane covers
+    /// it and the job has no external side effects (else `NotPending`, nothing asked). `Withdrawn`:
+    /// the job's row is `queue_paused` with the id in `withdrawn_id`, the attempt is told to end
+    /// (the handler returns any error), and the job waits again; its next attempt asks about the
+    /// old prompt before it posts (CORE-120).
     pub async fn withdraw_waited_out(&self, prompt_id: &str) -> WithdrawOutcome {
         self.jobs
             .withdraw_waited_out(self.id.as_str(), prompt_id)
@@ -1326,7 +1326,7 @@ impl<'de> Deserialize<'de> for StatusSel {
             One(String),
             Many(Vec<String>),
         }
-        // Named for the caller, not after this type (fix round 1, M5).
+        // Named for the caller, not after this type.
         let raw = Raw::deserialize(d).map_err(|_| {
             serde::de::Error::custom(
                 "status must be a status name, a list of status names, or \"finished\"",
@@ -1374,7 +1374,7 @@ impl<'de> Deserialize<'de> for OriginSel {
             One(Surface),
             Many(Vec<Surface>),
         }
-        // Named for the caller, not after this type (fix round 1, M5).
+        // Named for the caller, not after this type.
         let raw = Raw::deserialize(d).map_err(|_| {
             serde::de::Error::custom("origin must be a surface name or a list of surface names")
         })?;

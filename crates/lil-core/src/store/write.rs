@@ -46,7 +46,7 @@ use lil_protocol::codes::{
 };
 use lil_protocol::{Detail, ErrorBody, codes};
 use lil_schema::paths::check_component;
-use lil_schema::{EditError, Manifest, YamlEdit, YamlEditError, sha256_hex};
+use lil_schema::{EditError, Manifest, YamlEdit, YamlEditError, hex, sha256_hex};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -54,6 +54,7 @@ use super::failpoints::FailPoints;
 use super::fsops;
 use super::git_gate::{GIT_WAIT, GitGate};
 use super::paths::{Writer, WsPath, instruction_on_disk, long_rel, reserved_on_disk, writable};
+use super::writer::{Running, write_runs, writer_runs};
 use crate::events::{Op, PlacedSink};
 use crate::write_gate;
 
@@ -93,11 +94,10 @@ pub struct Written {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreError {
     /// The target changed outside the suite, or (`cloud_only`) is a cloud-only placeholder,
-    /// which is never read (ruling Q11). `backup` names the backup that holds the outside
-    /// version when a put-back couldn't finish; the next `recover()` puts it back. `kept` names
-    /// the visible `<name>.lil-conflict-<utc>` copies of outside versions the call set aside
-    /// (a newer save the put-back met at the target, or the backup beside an outside file that
-    /// took the freed name).
+    /// which is never read. `backup` names the backup that holds the outside version when a
+    /// put-back couldn't finish; the next `recover()` puts it back. `kept` names the visible
+    /// `<name>.lil-conflict-<utc>` copies of outside versions the call set aside (a newer save the
+    /// put-back met at the target, or the backup beside an outside file that took the freed name).
     HashConflict {
         path: WsPath,
         backup: Option<WsPath>,
@@ -127,7 +127,7 @@ pub enum StoreError {
     NeedsRepair(WsPath),
     /// A manifest that doesn't parse in an asset folder a trash would move from: the locks it
     /// may hold can't be read, so nothing under its folder is moved (`manifest.needs_repair`,
-    /// its own message; re-review N-3).
+    /// its own message).
     LocksUnreadable(WsPath),
     YamlUnsupported(String),
     VersionExists(String),
@@ -161,8 +161,8 @@ impl StoreError {
         self.to_error("").code
     }
 
-    /// A refused manifest edit (`Manifest::push` on a value that isn't a list, ruling Q5): the
-    /// manifest needs repair and is not written.
+    /// A refused manifest edit (`Manifest::push` on a value that isn't a list): the manifest needs
+    /// repair and is not written.
     pub fn manifest_edit(rel: &WsPath, e: &EditError) -> StoreError {
         tracing::warn!(path = %rel, why = %e, "manifest edit refused");
         StoreError::NeedsRepair(rel.clone())
@@ -515,6 +515,9 @@ pub fn lfs_pointer_oid(bytes: &[u8]) -> Option<String> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
     pub temps_removed: Vec<WsPath>,
+    /// Temp files moved onto their missing targets: each held the only copy of a finished write,
+    /// whose rename a power cut lost. One kept as a conflict copy is in `conflicts_kept`.
+    pub temps_restored: Vec<WsPath>,
     pub backups_restored: Vec<WsPath>,
     pub backups_removed: Vec<WsPath>,
     /// `<name>.lil-conflict-<utc>` copies made (the core's bytes set aside beside an outside
@@ -644,14 +647,6 @@ impl Backoff {
 pub(super) struct FileHash {
     pub(super) sha256: String,
     lfs_oid: Option<String>,
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes.iter().fold(String::with_capacity(64), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
 }
 
 /// Hashes an open file in 64 KiB pieces, keeping the start for the LFS check.
@@ -823,9 +818,11 @@ const REMOVE_TEMP: &str = "write.remove_temp";
 /// recovery's resolution of the row (`recover.resolve_row`) settles it.
 const CLEAR_PENDING: &str = "write.clear_pending";
 
-/// The names beside one target for one write.
-#[derive(Debug, Clone)]
+/// The names beside one target for one write, kept for as long as the write runs.
+#[derive(Debug)]
 struct Names {
+    /// Holds the names for [`swap_in_progress`].
+    _running: Running,
     dir: PathBuf,
     name: String,
     temp_name: String,
@@ -849,6 +846,7 @@ impl Names {
             let n = NEXT_N.fetch_add(2, Ordering::Relaxed);
             let temp_name = format!(".{name}{TMP_MARKER}{pid}-{n}");
             let names = Names {
+                _running: Running::start(n),
                 dir: dir.to_path_buf(),
                 name: name.to_string(),
                 temp: dir.join(&temp_name),
@@ -865,9 +863,24 @@ impl Names {
     }
 }
 
+/// A temp name (`.<name>.lil-tmp-<pid>-<n>`) that nothing in `dir` has, for a file that is written
+/// new outside the store's own writes: a diagnostics bundle saved where you picked. A dead
+/// process's leftover under a pid Windows gave this one again is skipped. The write counts as
+/// running for as long as the [`Running`] is kept.
+pub(crate) fn free_temp_name(dir: &Path, name: &str) -> io::Result<(Running, String)> {
+    let pid = std::process::id();
+    (0..100)
+        .map(|_| {
+            let n = NEXT_N.fetch_add(2, Ordering::Relaxed);
+            (Running::start(n), format!(".{name}{TMP_MARKER}{pid}-{n}"))
+        })
+        .find(|(_, temp)| !exists(&dir.join(temp)))
+        .ok_or_else(|| io::Error::other("no free temporary name beside the target"))
+}
+
 /// Which leftover a dot-file beside a target is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LeftoverKind {
+pub(super) enum LeftoverKind {
     Temp,
     Backup,
 }
@@ -901,7 +914,7 @@ fn parse_leftover(file_name: &str) -> Option<(LeftoverKind, String, u32, u64)> {
 /// `.<target>.lil-bak-<pid>-<n>`, the legacy `.ww-` forms), or of a conflict copy
 /// (`<target>.lil-conflict-<utc>[-<k>]`, legacy too). `None` for any other name. The
 /// instruction-name check reads names through it ([`super::paths::names_instruction`];
-/// CORE-040, audit H-1).
+/// CORE-040).
 pub(super) fn stood_for(name: &str) -> Option<String> {
     if let Some((_, target, ..)) = parse_leftover(name) {
         return Some(target);
@@ -1031,16 +1044,41 @@ fn backups_of(dir: &Path, name: &str) -> io::Result<Vec<PathBuf>> {
     Ok(found.into_iter().map(|(_, _, p)| p).collect())
 }
 
-/// Whether process `pid` still runs. A process that can't be opened for another reason than
-/// "not found" counts as running, so its temp files are kept.
-fn pid_alive(pid: u32) -> bool {
-    if pid == std::process::id() {
-        return true;
-    }
-    match lil_platform::process::open(pid) {
-        Ok(process) => !matches!(process.exit_code(), Ok(Some(_))),
-        Err(e) => e.kind() != io::ErrorKind::NotFound,
-    }
+/// Whether the name of `path` is exactly a zip's temp name as this version writes it
+/// (`.<name>.zip.lil-tmp-<pid>-<n>`: no legacy marker, no leading zero), and its writer has ended
+/// ([`writer_runs`]).
+pub(super) fn is_dead_zip_temp(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    parse_leftover(name).is_some_and(|(kind, target, pid, n)| {
+        target.to_ascii_lowercase().ends_with(".zip")
+            && name == format!(".{target}{TMP_MARKER}{pid}-{n}")
+            && !writer_runs(path, kind, pid, n)
+    })
+}
+
+/// Whether the store is replacing `dir\name` now, so that the name may be free for a moment
+/// though nothing was removed (ARCH-079): a temp or backup file of a write that still runs
+/// stands beside it.
+///
+/// What a write of this process left when it ended doesn't count: it stands until recovery
+/// resolves it, or for good when recovery can't, and the file may have been deleted since. A
+/// dead process's leftovers don't count either. Another running process may be the core that
+/// serves the workspace while this one only reads it, and whether its write still runs can't be
+/// told, so its files count, unless it started after they were written ([`write_runs`]): the caller
+/// must not wait for them without end.
+pub(crate) fn swap_in_progress(dir: &Path, name: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(lil_platform::fs::long_path(dir)) else {
+        return false;
+    };
+    let wanted = super::paths::path_key(name);
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        parse_leftover(&name.to_string_lossy()).is_some_and(|(kind, target, pid, n)| {
+            super::paths::path_key(&target) == wanted && write_runs(&dir.join(&name), kind, pid, n)
+        })
+    })
 }
 
 pub(super) type PathLock = tokio::sync::Mutex<()>;
@@ -1415,8 +1453,7 @@ impl Store {
 
     /// [`Store::fs_retry`] for a move of `from`, which may be a folder: a folder move also
     /// retries error 5, which a handle open anywhere in its subtree causes whatever its share
-    /// mode (the index, Defender, Search, Explorer; ruling Q19). A file move retries what
-    /// `fs_retry` retries.
+    /// mode (the index, Defender, Search, Explorer). A file move retries what `fs_retry` retries.
     pub(super) async fn fs_retry_move<T, F>(
         &self,
         point: Option<&'static str>,
@@ -1720,10 +1757,10 @@ impl Store {
         }
     }
 
-    /// What is at `rel`, with its data (ruling Q12): a missing target with a pending row is
-    /// a swap that stopped part-way, so the row is resolved under the path lock and the path
-    /// read again. It is never "not found" while a backup holds the content: if the row can't
-    /// be resolved the read fails with `store.io` naming the backup.
+    /// What is at `rel`, with its data: a missing target with a pending row is a swap that stopped
+    /// part-way, so the row is resolved under the path lock and the path read again. It is never
+    /// "not found" while a backup holds the content: if the row can't be resolved the read fails
+    /// with `store.io` naming the backup.
     async fn see_data(&self, rel: &WsPath) -> Result<Seen<Vec<u8>>, StoreError> {
         let seen = self.see_bytes(rel).await?;
         if !matches!(seen, Seen::Missing) {
@@ -2954,7 +2991,8 @@ impl Store {
     // -----------------------------------------------------------------------------------------
 
     /// Run by a read-write core at workspace open (Appendix E recovery rules):
-    /// - temp files of processes that no longer run are removed;
+    /// - temp files whose writer no longer runs ([`writer_runs`]) are removed, except one that
+    ///   holds the only copy of a finished write ([`Store::rescue_temp`]);
     /// - each pending row is resolved (its backups by the five rules), then the row cleared;
     /// - a backup left without a row is restored when its target is missing; otherwise it is
     ///   removed when it equals the target or the generated hash, and else moved aside to a
@@ -3013,22 +3051,33 @@ impl Store {
         }
 
         for temp in leftovers.iter().filter(|l| l.kind == LeftoverKind::Temp) {
-            let pid = temp.pid;
-            if blocking(move || Ok(pid_alive(pid))).await.unwrap_or(true) {
+            let (path, kind, pid, n) = (temp.path.clone(), temp.kind, temp.pid, temp.n);
+            let runs = blocking(move || Ok(writer_runs(&path, kind, pid, n))).await;
+            if runs.unwrap_or(true) {
                 continue;
             }
             let rel = self.rel_of(&temp.path);
-            // Once removed, a temp file is gone for good: its one removal settles it, and the
+            // Once removed or moved, a temp file is gone for good: that settles it, and the
             // failed write's removal of it too.
             let op = Op::new("recover.remove_temp", rel.as_str());
-            match self.remove(&temp.path).await {
-                Ok(()) => {
+            let settled = match self.rescue_temp(temp, &mut report).await {
+                Ok(true) => Ok(true),
+                Ok(false) => match self.remove(&temp.path).await {
+                    Ok(()) => Ok(false),
+                    Err(e) => Err(e.to_string()),
+                },
+                Err(e) => Err(e.to_string()),
+            };
+            match settled {
+                Ok(rescued) => {
                     self.diagnostics.settled(&codes::CORE_UPKEEP_FAILED, op);
                     self.diagnostics.settled(
                         &codes::CORE_UPKEEP_FAILED,
                         Op::new(REMOVE_TEMP, rel.as_str()),
                     );
-                    report.temps_removed.push(rel);
+                    if !rescued {
+                        report.temps_removed.push(rel);
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(path = %rel, error = %e, "a stale temp file stays");
@@ -3036,7 +3085,7 @@ impl Store {
                     diagnostics.report(
                         &codes::CORE_UPKEEP_FAILED,
                         op,
-                        &format!("A stale temporary file couldn't be removed; the next open tries again: {e}"),
+                        &format!("A stale temporary file couldn't be put back or removed; the next open tries again: {e}"),
                         json!({"path": rel.as_str()}),
                     );
                 }
@@ -3128,9 +3177,15 @@ impl Store {
 
         // The conflict copies were reported as they were made (`move_aside`).
         let mut events: Vec<StoreEvent> = Vec::new();
-        for path in &report.backups_restored {
+        for backup in &report.backups_restored {
+            // The file it is again: the backup's own name is gone.
+            let backup = backup.abs(&self.root);
+            let name = backup.file_name().unwrap_or_default().to_string_lossy();
+            let Some((_, target, ..)) = parse_leftover(&name) else {
+                continue;
+            };
             events.push(StoreEvent {
-                path: path.clone(),
+                path: self.rel_of(&backup.with_file_name(target)),
                 kind: ChangeKind::Written,
                 sha256: None,
                 identity: None,
@@ -3181,6 +3236,80 @@ impl Store {
         Ok(report)
     }
 
+    /// Keeps a dead process's temp file that holds the content of a finished write, whose rename
+    /// a power cut lost after the pending row was cleared: its hash is the generated one, and the
+    /// target doesn't hold the same content. A missing target gets it back; a target that holds
+    /// anything else, or can't be compared (a placeholder, a link, a folder), stays, and the
+    /// content becomes a visible conflict copy. So does one whose target the store wouldn't write
+    /// ([`Store::resolve_loose_backup`] has the same checks), and one whose missing target has a
+    /// pending row: the row is a later write's, and its own rules run on that target afterwards.
+    /// Links and the legacy workspace data folder never get here: the walk leaves them out.
+    ///
+    /// Returns whether the temp file was moved; `false` means that it can be removed.
+    ///
+    /// # Errors
+    /// The row, the temp file or the target can't be read, or the move failed: the temp file is
+    /// where it was and must stay.
+    async fn rescue_temp(
+        &self,
+        temp: &Leftover,
+        report: &mut RecoveryReport,
+    ) -> Result<bool, StoreError> {
+        let dir = temp.path.parent().unwrap_or(&self.root);
+        let target = dir.join(&temp.target);
+        let rel = self.rel_of(&target);
+        let io = |e: io::Error| StoreError::io(&rel, &e);
+        let _held = self.lock_path(&rel).await;
+        let (pending, generated) = self.own_hashes(&rel).await?;
+        let Some(generated) = generated else {
+            return Ok(false);
+        };
+        match self.see_hash(&temp.path).await.map_err(io)? {
+            Seen::Found(h) if h.sha256 == generated => {}
+            Seen::Placeholder => return Err(StoreError::cloud_only(&self.rel_of(&temp.path))),
+            _ => return Ok(false),
+        }
+        if check_component(&temp.target).is_ok() {
+            match self.see_hash(&target).await.map_err(io)? {
+                Seen::Found(h) if h.sha256 == generated => return Ok(false),
+                Seen::Missing
+                    if pending.is_empty()
+                        && self.writable_on_disk(&rel, Writer::Other).await.is_ok() =>
+                {
+                    let (from, to) = (temp.path.clone(), target.clone());
+                    match self
+                        .fs_retry(None, move || fsops::move_new(&from, &to))
+                        .await
+                    {
+                        Ok(()) => {
+                            tracing::info!(path = %rel, "a finished write whose rename was lost is put back");
+                            report.temps_restored.push(self.rel_of(&temp.path));
+                            self.emit(vec![StoreEvent {
+                                path: rel.clone(),
+                                kind: ChangeKind::Written,
+                                sha256: None,
+                                identity: None,
+                            }])
+                            .await;
+                            return Ok(true);
+                        }
+                        // A file that appeared since the look is never replaced.
+                        Err(e) if classify(&e) == RetryClass::TargetExists => {}
+                        Err(e) => return Err(io(e)),
+                    }
+                }
+                _ => {}
+            }
+        }
+        let kept = self
+            .move_aside(&temp.path, dir, &temp.target)
+            .await
+            .map_err(io)?;
+        tracing::info!(path = %rel, kept = %kept, "a finished write whose rename was lost is kept as a conflict copy");
+        report.conflicts_kept.push(kept);
+        Ok(true)
+    }
+
     /// The five rules for one pending row; the row is cleared at the end. Boxed for the same
     /// reason as [`Store::write_quiet`].
     fn resolve_row<'a>(
@@ -3207,7 +3336,7 @@ impl Store {
                 .map_err(|e| StoreError::io(&rel, &e))?
         };
         // A row whose target the store wouldn't write (it never journals one): nothing is
-        // restored onto it; its backups are set aside and the row cleared (audit H-2).
+        // restored onto it; its backups are set aside and the row cleared.
         if let Err(problem) = check_component(&name) {
             tracing::info!(path = %rel, why = %problem, "a pending row's target is no name the store writes; its backups are set aside");
             for backup in backups {
@@ -3348,7 +3477,7 @@ impl Store {
         // wouldn't write (`check_component`: Win32 would open `CLAUDE.md ` as `CLAUDE.md`),
         // and, when the target is missing, a path it wouldn't write for anyone but you
         // (`writable` on it and its long form: an instruction name, a sealed folder) is set
-        // aside, never restored or removed (CORE-040; P4b-R29, audit H-1, H-2).
+        // aside, never restored or removed (CORE-040; P4b-R29).
         let refused = match check_component(name) {
             Err(problem) => Some(problem.to_string()),
             Ok(()) if self.path_exists(target).await => None,

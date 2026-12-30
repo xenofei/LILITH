@@ -7,7 +7,7 @@
 //!   idempotency key.
 //! - `_meta` is the object at the descriptor's per-connection `annotations["_meta"]`, plus
 //!   `anthropic/alwaysLoad` on [`ALWAYS_LOAD`] ([`mcp_meta`]).
-//! - A result is JSON text plus file paths ([`lower_outcome`]); `structuredContent` is an extra.
+//! - A result is JSON text plus file paths ([`lower_outcome`]), with no `structuredContent`.
 
 use std::path::{Path, PathBuf};
 
@@ -94,12 +94,11 @@ pub fn mcp_meta(d: &ToolDescriptor) -> Map<String, Value> {
     meta
 }
 
-/// A lowered result: `isError`, the text blocks in order, and the `structuredContent` extra.
+/// A lowered result: `isError`, and the text blocks in order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct McpResult {
     pub is_error: bool,
     pub text: Vec<String>,
-    pub structured: Option<Value>,
 }
 
 /// What the lowering needs from the connection: the registered (dotted) tool names, the
@@ -136,7 +135,6 @@ pub fn pending_sentence(retry_token: &str) -> String {
 ///   JSON.
 ///
 /// Registered tool names in `summary_text` and in `fix.agent_hint.tool` are written lowered.
-/// `structured` is the same JSON as the text, for `structuredContent`.
 pub fn lower_outcome(o: &Outcome<ToolOutput>, ctx: &LowerCtx) -> McpResult {
     match o {
         Outcome::Ok(out) => {
@@ -155,7 +153,6 @@ pub fn lower_outcome(o: &Outcome<ToolOutput>, ctx: &LowerCtx) -> McpResult {
             McpResult {
                 is_error: false,
                 text,
-                structured: Some(json),
             }
         }
         Outcome::PendingConfirmation(p) => {
@@ -163,7 +160,6 @@ pub fn lower_outcome(o: &Outcome<ToolOutput>, ctx: &LowerCtx) -> McpResult {
             McpResult {
                 is_error: false,
                 text: vec![json.to_string(), pending_sentence(&p.retry_token)],
-                structured: Some(json),
             }
         }
         Outcome::Error { error } => {
@@ -178,7 +174,6 @@ pub fn lower_outcome(o: &Outcome<ToolOutput>, ctx: &LowerCtx) -> McpResult {
             McpResult {
                 is_error: true,
                 text,
-                structured: Some(json),
             }
         }
     }
@@ -212,8 +207,7 @@ fn artifact_paths(out: &ToolOutput) -> Vec<&str> {
     paths
 }
 
-/// The line for an artifact `path` (review M2), or `None` when the path could point
-/// anywhere else:
+/// The line for an artifact `path`, or `None` when the path could point anywhere else:
 /// - a clean relative path (segments split on `/` or `\`, none empty, `.` or `..`, and no `:`)
 ///   is `<workspace>\<path with backslashes>`, or as given without a workspace;
 /// - an absolute drive path (`X:\…`) with clean segments inside one of `roots` is as given;

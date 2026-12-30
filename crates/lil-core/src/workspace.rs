@@ -139,7 +139,7 @@ pub(crate) fn volume_warnings(probe: &dyn Probe, path: &Path) -> Vec<String> {
 /// - `workspace.unsupported`: the id of another registered workspace; the message names the
 ///   default workspace and how to switch;
 /// - `workspace.unknown`: any other id, including a registered workspace whose folder is gone,
-///   and an id two registered folders claim (ruling R5): the message names both, and the core
+///   and an id two registered folders claim: the message names both, and the core
 ///   never guesses.
 ///
 /// # Panics
@@ -1185,7 +1185,7 @@ impl WorkspaceHub {
         }
     }
 
-    /// Step 4a of [`WorkspaceHub::open`]: the workspace id (QA-038, rulings R1 and R3). A
+    /// Step 4a of [`WorkspaceHub::open`]: the workspace id (QA-038). A
     /// failure is logged and never fails the open: the id stays what it was read as.
     async fn record_id(&self, ws: &WorkspaceRef, store: &Store, access: Access) {
         use lil_platform::names::WORKSPACE_FILE;
@@ -1546,11 +1546,11 @@ pub fn spawn_index_ticks(
             }
             // Parked paths (a read a store write's re-read or a rescan couldn't take) are
             // re-checked when due, 1, 2, 4, 8 and 16 s apart, so a hold that ends is caught
-            // without another file event or a watcher (audit M-1); through the watcher when
-            // there is one, which decides what the re-check found, as after a batch. Nothing
-            // runs while no parked path is due.
-            // Both report `core.upkeep_failed` here, each with its own operation, so the
-            // verification's successes never verify a re-check's finding (QA-114).
+            // without another file event or a watcher; through the watcher when there is one,
+            // which decides what the re-check found, as after a batch. Nothing runs while no
+            // parked path is due. Both report `core.upkeep_failed` here, each with its own
+            // operation, so the verification's successes never verify a re-check's finding
+            // (QA-114).
             let now = index.now();
             if index.parked_due(now) {
                 match watch.as_ref().and_then(std::sync::Weak::upgrade) {

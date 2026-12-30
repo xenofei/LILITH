@@ -1,11 +1,5 @@
-# cargo-audit policy. Vulnerabilities fail the PR-ready tier (QA-071), except the exceptions below,
-# which mirror deny.toml's [[advisories.ignore]] entries.
+# cargo-audit policy. Vulnerabilities fail the PR-ready tier (QA-071), with no exception today. One
+# that is ever recorded stands here and in deny.toml's [[advisories.ignore]] entries.
 
 [advisories]
-# Owner decision 2026-10-24: crypto-bigint 0.5.5 timing leaks, transitive via age 0.12.1 -> p256.
-# lil-cli uses only age's scrypt passphrase recipient and identity (crates/lil-cli/src/dev/reviewer_key.rs),
-# never p256 arithmetic on secrets. Revisit when age moves to crypto-bigint 0.7.6 or later.
-# Owner decision 2026-11-29: curve25519-dalek 4.1.3 AVX-512 backend bug, transitive via age 0.12.1 ->
-# x25519-dalek 2.0.1. Not affected: 4.1.3 uses that backend only on nightly, and x25519 is unaffected.
-# Revisit when age moves to curve25519-dalek 5.1.
-ignore = ["RUSTSEC-2026-0387", "RUSTSEC-2026-0620"]
+ignore = []

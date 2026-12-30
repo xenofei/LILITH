@@ -7,8 +7,8 @@
 //! checks: `git_floor` (OPS-006) on versions as Git for Windows and git-lfs print them, and that
 //! it never installs; `torch_build` (IMG-116) on `/system_stats` answers.
 //!
-//! Durations are failure deadlines, and the short pauses that show something did *not* happen
-//! (QA-031).
+//! Durations are failure deadlines; that something did *not* happen shows once the loop has
+//! looked often enough since ([`passes_behind`]), however long that takes (QA-031).
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use common::diagnostics::{set_readonly, wait_for};
 use lil_core::diagnostics::checks::{
     CHECK_IDS, CHECK_INTERVAL, CheckFuture, IDLE_AFTER, Quiet, RETRY_SKIPPED, TorchBuildFuture,
     code_of, fixed_git_floor, git_floor_of, registry, run_by_themselves, torch_build_of,
@@ -52,8 +53,9 @@ mod common;
 const DEADLINE: Duration = Duration::from_secs(60);
 /// The loop's look in the in-process tests.
 const EVERY: Duration = Duration::from_millis(10);
-/// Long enough for the loop to look many times: what hasn't run by then doesn't.
-const PAUSE: Duration = Duration::from_millis(300);
+/// How many reads of the quiet signal have a whole pass of the loop behind them, whatever it was
+/// doing when they began ([`passes_behind`]).
+const PASS_READS: usize = 20;
 
 /// A check of `id` that counts its runs and returns `state`.
 fn counted(id: &'static str, runs: Runs, state: CheckState) -> (Check, Arc<AtomicUsize>) {
@@ -88,23 +90,30 @@ async fn diagnostics(
     (d, rx)
 }
 
-/// A quiet signal the test sets.
-fn quiet_signal() -> (Quiet, Arc<Mutex<Option<Duration>>>) {
+/// A quiet signal the test sets, and how often it was read.
+fn quiet_signal() -> (Quiet, Arc<Mutex<Option<Duration>>>, Arc<AtomicUsize>) {
     let quiet = Arc::new(Mutex::new(None));
-    let read = quiet.clone();
-    (Arc::new(move || *read.lock().unwrap()), quiet)
-}
-
-async fn wait_for(what: &str, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + DEADLINE;
-    while !done() {
-        assert!(Instant::now() < deadline, "never: {what}");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (read, count) = (quiet.clone(), reads.clone());
+    let signal = move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        *read.lock().unwrap()
+    };
+    (Arc::new(signal), quiet, reads)
 }
 
 fn runs(count: &AtomicUsize) -> usize {
     count.load(Ordering::SeqCst)
+}
+
+/// Waits until the loop has read its quiet signal [`PASS_READS`] more times, so what hasn't run
+/// by then isn't due. The loop reads it at each look, before each due check when idle, and once
+/// after a check ran; a pass at an app's start reads it only that last way. With the 3 checks a
+/// test here has at most, the pass that was on, the one after an app's start and a whole one
+/// after them take fewer. A loop that is slow makes this wait longer; one that ended fails it.
+async fn passes_behind(reads: &AtomicUsize) {
+    let enough = runs(reads) + PASS_READS;
+    wait_for("the loop looked again", || runs(reads) >= enough).await;
 }
 
 /// Whether a run of check `id` is recorded at `clock`'s time. The core takes a run's time when
@@ -136,16 +145,24 @@ fn switched(id: &'static str, runs: Runs) -> (Check, Arc<AtomicUsize>, Arc<Mutex
 }
 
 /// Starts `d`'s checks by themselves with no quiet (only the start checks, at start and at an
-/// app's start); stop them with the returned token.
-fn loop_start_checks(d: &Arc<Diagnostics>) -> (CancellationToken, tokio::task::JoinHandle<()>) {
+/// app's start); stop them with the returned token. Last, the reads of its quiet signal
+/// ([`passes_behind`]).
+fn loop_start_checks(
+    d: &Arc<Diagnostics>,
+) -> (
+    CancellationToken,
+    tokio::task::JoinHandle<()>,
+    Arc<AtomicUsize>,
+) {
+    let (quiet, _never_quiet, reads) = quiet_signal();
     let stop = CancellationToken::new();
     let looping = tokio::spawn(run_by_themselves(
         Arc::downgrade(d),
-        Arc::new(|| None),
+        quiet,
         EVERY,
         stop.clone(),
     ));
-    (stop, looping)
+    (stop, looping, reads)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: QA-108
@@ -157,7 +174,7 @@ async fn checks_run_at_start_and_when_idle() {
     let (idle, idled) = counted("workspace.orphans", Runs::Idle, CheckState::Ok);
     let (asked, asked_runs) = counted("git.repository", Runs::DoctorOnly, CheckState::Ok);
     d.set_checks(vec![start, idle, asked], CheckSources::default());
-    let (quiet, set_quiet) = quiet_signal();
+    let (quiet, set_quiet, reads) = quiet_signal();
     let stop = CancellationToken::new();
     let looping = tokio::spawn(run_by_themselves(
         Arc::downgrade(&d),
@@ -168,18 +185,18 @@ async fn checks_run_at_start_and_when_idle() {
 
     // At start: the start checks only.
     wait_for("the start check at start", || runs(&started) == 1).await;
-    tokio::time::sleep(PAUSE).await;
+    passes_behind(&reads).await;
     assert_eq!((runs(&idled), runs(&asked_runs)), (0, 0), "not idle yet");
 
     // Quiet, but for less than 5 minutes: still nothing more.
     *set_quiet.lock().unwrap() = Some(Duration::from_secs(4 * 60 + 59));
-    tokio::time::sleep(PAUSE).await;
+    passes_behind(&reads).await;
     assert_eq!(runs(&idled), 0, "quiet for less than 5 minutes");
 
     // Idle: the idle checks; the start check isn't due again, a doctor-only one never runs.
     *set_quiet.lock().unwrap() = Some(Duration::from_secs(5 * 60));
     wait_for("the idle check when idle", || runs(&idled) == 1).await;
-    tokio::time::sleep(PAUSE).await;
+    passes_behind(&reads).await;
     assert_eq!((runs(&started), runs(&asked_runs)), (1, 0));
 
     // An app's start, 6 hours on: the start checks again, not the idle ones.
@@ -187,7 +204,7 @@ async fn checks_run_at_start_and_when_idle() {
     clock.advance(CHECK_INTERVAL);
     d.app_started();
     wait_for("the start check at an app's start", || runs(&started) == 2).await;
-    tokio::time::sleep(PAUSE).await;
+    passes_behind(&reads).await;
     assert_eq!((runs(&idled), runs(&asked_runs)), (1, 0));
 
     // On request, any check runs, whenever.
@@ -203,7 +220,7 @@ async fn each_check_at_most_every_6_hours() {
     assert_eq!(CHECK_INTERVAL, Duration::from_secs(6 * 60 * 60));
     let env = TestEnv::new();
     let clock = FakeClock::new();
-    let (quiet, set_quiet) = quiet_signal();
+    let (quiet, set_quiet, reads) = quiet_signal();
     *set_quiet.lock().unwrap() = Some(Duration::from_secs(60 * 60));
     {
         let (d, _events) = diagnostics(&env, &clock).await;
@@ -222,7 +239,7 @@ async fn each_check_at_most_every_6_hours() {
         };
         wait_for("both checks once", both_ran).await;
         clock.advance(CHECK_INTERVAL - Duration::from_secs(1));
-        tokio::time::sleep(PAUSE).await;
+        passes_behind(&reads).await;
         assert_eq!(
             (runs(&started), runs(&idled)),
             (1, 1),
@@ -255,7 +272,7 @@ async fn each_check_at_most_every_6_hours() {
         EVERY,
         stop.clone(),
     ));
-    tokio::time::sleep(PAUSE).await;
+    passes_behind(&reads).await;
     assert_eq!(
         (runs(&started), runs(&idled)),
         (0, 0),
@@ -281,14 +298,14 @@ async fn a_check_that_could_not_start_is_tried_again_in_a_minute() {
         ..CheckSources::default()
     };
     d.set_checks(vec![check], sources);
-    let (stop, looping) = loop_start_checks(&d);
+    let (stop, looping, reads) = loop_start_checks(&d);
     let skipped = || d.checks()[0].state == Some(CheckState::Skipped);
     wait_for("the check skipped", skipped).await;
 
     ready.store(true, Ordering::SeqCst);
     for _ in 0..3 {
         d.app_started();
-        tokio::time::sleep(PAUSE / 3).await;
+        passes_behind(&reads).await;
     }
     assert_eq!(runs(&count), 0, "tried again at once");
     clock.advance(RETRY_SKIPPED);
@@ -299,7 +316,7 @@ async fn a_check_that_could_not_start_is_tried_again_in_a_minute() {
     // That run counted: not due again.
     clock.advance(RETRY_SKIPPED);
     d.app_started();
-    tokio::time::sleep(PAUSE).await;
+    passes_behind(&reads).await;
     assert_eq!(runs(&count), 1, "ran a minute ago");
     stop.cancel();
     looping.await.unwrap();
@@ -314,12 +331,12 @@ async fn a_check_that_ran_and_was_skipped_waits_its_interval() {
     let (d, _events) = diagnostics(&env, &clock).await;
     let (check, count) = counted("sealed.readonly", Runs::Start, CheckState::Skipped);
     d.set_checks(vec![check], CheckSources::default());
-    let (stop, looping) = loop_start_checks(&d);
+    let (stop, looping, reads) = loop_start_checks(&d);
     let ran = || recorded(&d, &clock, "sealed.readonly");
     wait_for("the check at start", ran).await;
     clock.advance(CHECK_INTERVAL - Duration::from_secs(1));
     d.app_started();
-    tokio::time::sleep(PAUSE).await;
+    passes_behind(&reads).await;
     assert_eq!(runs(&count), 1, "a second short of 6 h");
     clock.advance(Duration::from_secs(1));
     d.app_started();
@@ -335,11 +352,11 @@ async fn a_last_run_later_than_now_is_due() {
     let (d, _events) = diagnostics(&env, &clock).await;
     let (check, count, _state) = switched("git.core_longpaths", Runs::Start);
     d.set_checks(vec![check], CheckSources::default());
-    let (stop, looping) = loop_start_checks(&d);
+    let (stop, looping, reads) = loop_start_checks(&d);
     let ran = || recorded(&d, &clock, "git.core_longpaths");
     wait_for("the check at start", ran).await;
     d.app_started();
-    tokio::time::sleep(PAUSE).await;
+    passes_behind(&reads).await;
     assert_eq!(runs(&count), 1, "ran just now");
 
     // The wall clock goes back an hour: its last run is in the future, so it runs again.
@@ -839,7 +856,7 @@ async fn a_pass_by_itself_reads_the_git_config_once() {
         ..CheckSources::default()
     };
     d.set_checks(list, sources);
-    let (stop, looping) = loop_start_checks(&d);
+    let (stop, looping, _) = loop_start_checks(&d);
     wait_for("the pass at start", || runs(&ended) == 1).await;
     stop.cancel();
     looping.await.unwrap();
@@ -1069,7 +1086,7 @@ async fn a_pass_drops_its_reads_when_the_doctor_reported_in_between() {
         ..CheckSources::default()
     };
     d.set_checks(list, sources);
-    let (stop, looping) = loop_start_checks(&d);
+    let (stop, looping, _) = loop_start_checks(&d);
     wait_for("the pass at start", || runs(&ended) == 1).await;
     stop.cancel();
     looping.await.unwrap();
@@ -1082,8 +1099,8 @@ async fn a_pass_drops_its_reads_when_the_doctor_reported_in_between() {
 }
 
 /// What Git for Windows and git-lfs print, at or above the floor.
-const GIT_PRINTS: &str = "git version 2.47.1.windows.1\n";
-const LFS_PRINTS: &str = "git-lfs/3.8.0 (GitHub; windows amd64; go 1.24.4)\n";
+const GIT_PRINTS: &str = "git version 2.56.1.windows.1\n";
+const LFS_PRINTS: &str = "git-lfs/3.8.1 (GitHub; windows amd64; go 1.24.4)\n";
 
 /// A check of `id` whose run gives `result`.
 fn giving(id: &'static str, result: (CheckState, String)) -> Check {
@@ -1095,17 +1112,21 @@ fn giving(id: &'static str, result: (CheckState, String)) -> Check {
 }
 
 #[tokio::test] // spec: OPS-006, QA-108
-async fn git_below_2_38_fails_the_floor() {
-    let (state, detail) = git_floor_of(Ok("git version 2.37.3.windows.1\n"), Some(Ok(LFS_PRINTS)));
-    assert_eq!(state, CheckState::Problem, "{detail}");
-    assert!(
-        detail.contains("Git 2.37.3.windows.1 is older than 2.38"),
-        "{detail}"
-    );
+async fn git_below_the_floor_is_a_problem() {
+    // The first one differs from the floor in the third number only.
+    for git in ["2.56.0.windows.3", "2.37.3.windows.1"] {
+        let printed = format!("git version {git}\n");
+        let (state, detail) = git_floor_of(Ok(&printed), Some(Ok(LFS_PRINTS)));
+        assert_eq!(state, CheckState::Problem, "{git}: {detail}");
+        assert!(
+            detail.contains(&format!("Git {git} is older than 2.56.1")),
+            "{detail}"
+        );
+    }
     // At the floor, and above it: a pass.
     for git in [
-        "git version 2.38.0.windows.1\n",
         GIT_PRINTS,
+        "git version 2.57.0.windows.1\n",
         "git version 3.0.0\n",
     ] {
         let (state, detail) = git_floor_of(Ok(git), Some(Ok(LFS_PRINTS)));
@@ -1116,8 +1137,8 @@ async fn git_below_2_38_fails_the_floor() {
     let (state, detail) = git_floor_of(Err("Git isn't installed (no git on PATH)"), None);
     assert_eq!(state, CheckState::Problem, "{detail}");
     assert_eq!(detail.matches("Git isn't installed").count(), 1, "{detail}");
-    assert!(detail.contains("Git 2.38 or later is needed"), "{detail}");
-    assert!(!detail.contains("Git LFS 3.8 or later"), "{detail}");
+    assert!(detail.contains("Git 2.56.1 or later is needed"), "{detail}");
+    assert!(!detail.contains("Git LFS 3.8.1 or later"), "{detail}");
     let (state, _) = git_floor_of(Ok("something else\n"), Some(Ok(LFS_PRINTS)));
     assert_eq!(state, CheckState::Skipped);
 
@@ -1136,16 +1157,17 @@ async fn git_below_2_38_fails_the_floor() {
 }
 
 #[test] // spec: OPS-006, QA-108
-fn git_lfs_below_3_8_fails_the_floor() {
-    let (state, detail) = git_floor_of(
-        Ok(GIT_PRINTS),
-        Some(Ok("git-lfs/3.6.1 (GitHub; windows amd64; go 1.23.3)\n")),
-    );
-    assert_eq!(state, CheckState::Problem, "{detail}");
-    assert!(
-        detail.contains("Git LFS 3.6.1 is older than 3.8"),
-        "{detail}"
-    );
+fn git_lfs_below_the_floor_is_a_problem() {
+    // The first one differs from the floor in the third number only.
+    for lfs in ["3.8.0", "3.6.1"] {
+        let printed = format!("git-lfs/{lfs} (GitHub; windows amd64; go 1.23.3)\n");
+        let (state, detail) = git_floor_of(Ok(GIT_PRINTS), Some(Ok(&printed)));
+        assert_eq!(state, CheckState::Problem, "{lfs}: {detail}");
+        assert!(
+            detail.contains(&format!("Git LFS {lfs} is older than 3.8.1")),
+            "{detail}"
+        );
+    }
     let (state, detail) = git_floor_of(
         Ok(GIT_PRINTS),
         Some(Ok(
@@ -1184,7 +1206,7 @@ fn git_lfs_below_3_8_fails_the_floor() {
     );
     assert_eq!(state, CheckState::Problem, "{detail}");
     assert!(
-        detail.contains("Git LFS 3.8 or later is needed"),
+        detail.contains("Git LFS 3.8.1 or later is needed"),
         "{detail}"
     );
 }
@@ -1377,21 +1399,21 @@ async fn cuda_13_build_passes() {
 #[allow(clippy::disallowed_methods)] // the test makes git's trace folder
 fn fixed_git_versions_stand_in_for_git_on_a_test_channel() {
     // The test channel's versions are judged as printed ones are.
-    let (state, detail) = fixed_git_floor("2.47.1.windows.1|3.8.0");
+    let (state, detail) = fixed_git_floor("2.56.1.windows.1|3.8.1");
     assert_eq!(state, CheckState::Ok, "{detail}");
-    let (state, detail) = fixed_git_floor("2.47.1.windows.1|3.6.1");
+    let (state, detail) = fixed_git_floor("2.56.1.windows.1|3.6.1");
     assert_eq!(state, CheckState::Problem, "{detail}");
     assert!(
-        detail.contains("Git LFS 3.6.1 is older than 3.8"),
+        detail.contains("Git LFS 3.6.1 is older than 3.8.1"),
         "{detail}"
     );
-    let (state, detail) = fixed_git_floor("2.47.1.windows.1|missing");
+    let (state, detail) = fixed_git_floor("2.56.1.windows.1|missing");
     assert_eq!(state, CheckState::Problem, "{detail}");
     assert!(
-        detail.contains("Git LFS 3.8 or later is needed"),
+        detail.contains("Git LFS 3.8.1 or later is needed"),
         "{detail}"
     );
-    assert_eq!(fixed_git_floor("2.47.1").0, CheckState::Skipped);
+    assert_eq!(fixed_git_floor("2.56.1").0, CheckState::Skipped);
 
     // "missing" through a core's override: a problem naming Git once, and no git runs.
     let env = TestEnv::new();
@@ -1417,7 +1439,7 @@ fn fixed_git_versions_stand_in_for_git_on_a_test_channel() {
     assert_eq!(ran["check"]["state"], "problem", "{ran}");
     let detail = ran["check"]["detail"].as_str().expect("a detail");
     assert_eq!(detail.matches("Git isn't installed").count(), 1, "{detail}");
-    assert!(!detail.contains("Git LFS 3.8 or later"), "{detail}");
+    assert!(!detail.contains("Git LFS 3.8.1 or later"), "{detail}");
     assert_eq!(ran["finding"]["code"], "check.git_floor", "{ran}");
     assert!(
         git_runs(&trace).is_empty(),
@@ -1734,13 +1756,4 @@ fn a_suggested_setup_asks_first_and_adds_exactly_what_it_names() {
             .any(|f| f["code"] == code),
         "{findings}"
     );
-}
-
-/// Makes `path` read-only, or writable again: the fixture stands in for a file the suite can't
-/// write, so it sets the permission itself.
-#[allow(clippy::disallowed_methods, clippy::permissions_set_readonly_false)]
-fn set_readonly(path: &std::path::Path, readonly: bool) {
-    let mut permissions = std::fs::metadata(path).unwrap().permissions();
-    permissions.set_readonly(readonly);
-    std::fs::set_permissions(path, permissions).unwrap();
 }

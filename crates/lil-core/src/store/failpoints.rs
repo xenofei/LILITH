@@ -55,6 +55,9 @@ pub const NAMES: &[&str] = &[
     // Plan 4b (Task 21c): after `workspace.create` made the folder, before it looks at it again
     // (a test registers a workspace around it here; the call then refuses and removes the folder).
     "workspace.after_create",
+    // Plan RF: in `workspace.set_default`, before it waits for another switch of the default to
+    // end (a test runs code here; an error changes nothing).
+    "workspace.before_switch",
     // After `asset.trash` moved the whole asset folder to the trash, before the index hears
     // of it (plan 4b, Task 11; CORE-157).
     "store.after_asset_trash",
@@ -173,7 +176,7 @@ pub const NAMES: &[&str] = &[
     // Plan 6c: in an integrity step, after a file's first block is read: the step waits while
     // it errs, a minute at most (a test holds a step here, mid-hash).
     "integrity.mid_hash",
-    // Plan 6c: in an integrity step, as a database's `quick_check` starts: the step waits while
+    // Plan 6c: in an integrity step, as a database's check starts: the step waits while
     // it errs, a minute at most (a test holds a step here, in its database phase).
     "integrity.mid_check",
     // Plan 6c: in the integrity pass's idle look, once it found nothing holding the pass off
@@ -440,9 +443,9 @@ pub fn armed(channel: &Channel, build_channel: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// QA1 M1: the test kit's list (what the spec tests arm) and the core's (what `parse`
-    /// accepts) are equal, now that Task 16 added `caps.after_reserve`. A spec that names a
-    /// point the core lacks arms nothing at all, so a drift would silently test nothing.
+    /// The test kit's list (what the spec tests arm) and the core's (what `parse` accepts) are
+    /// equal, now that Task 16 added `caps.after_reserve`. A spec that names a point the core
+    /// lacks arms nothing at all, so a drift would silently test nothing.
     #[test] // spec: QA-066
     fn the_core_and_test_kit_fail_point_lists_agree() {
         let kit = lil_testkit::failpoints::NAMES;

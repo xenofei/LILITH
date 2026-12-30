@@ -16,7 +16,7 @@ use lil_platform::output_watch::{
 use lil_platform::watcher::DirChange;
 use lil_protocol::codes;
 use lil_schema::time::rfc3339;
-use lil_schema::{is_os_metadata, media_kind_of};
+use lil_schema::{hex, is_os_metadata, media_kind_of};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -812,15 +812,6 @@ fn refusal(file: &OutputFile, name: &str, import_id: &str) -> Option<Refusal> {
         return Some(Refusal::PathInvalid);
     }
     None
-}
-
-/// Lowercase hex.
-fn hex(digest: &[u8]) -> String {
-    use std::fmt::Write as _;
-    digest.iter().fold(String::with_capacity(64), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
 }
 
 /// The SHA-256 of `file` read through a handle [`open_source`] opened (inside `root`, the

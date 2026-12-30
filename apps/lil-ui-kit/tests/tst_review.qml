@@ -626,7 +626,7 @@ TestCase {
         compare(panel.message.text, "1 edit wasn't applied: the workspace changed, so nothing was sent.")
     }
 
-    // L-2: a mark answered `core.unreachable` says, by the answer's `data.reason` and never its
+    // A mark answered `core.unreachable` says, by the answer's `data.reason` and never its
     // message, that it wasn't applied (nothing was sent) or may not have been (the connection closed,
     // or no reason given: then the bridge's message is the reason).
     function test_an_unreachable_mark_says_why_by_its_reason() { // spec: APP-028, APP-143
@@ -651,7 +651,7 @@ TestCase {
         }
     }
 
-    // M-2: one mark out and two waiting; the answer's outcome and the dropped marks are one line,
+    // One mark out and two waiting; the answer's outcome and the dropped marks are one line,
     // whether the answer or the connection's change comes first.
     function test_an_unreachable_mark_and_the_dropped_queue_are_one_line_data() {
         const NC = "the core isn't connected, so nothing was sent."
@@ -670,8 +670,8 @@ TestCase {
                 {tag: "closed, after a reconnect to another workspace", kind: "closed", first: true,
                  ready: {connection: "ready", workspace: {id: "ws2", path: "D:/art/quay"}},
                  line: "2 edits weren't applied: the workspace changed, so nothing was sent. 1 edit may not have been applied: " + CL},
-                // Review L-1: after a reconnect to the same workspace, a later switch while the
-                // answer is still out doesn't reword the outage's line.
+                // After a reconnect to the same workspace, a later switch while the answer is still
+                // out doesn't reword the outage's line.
                 {tag: "closed, after a reconnect to the same workspace and a later switch", kind: "closed", first: true,
                  ready: {connection: "ready"},
                  then: [{connection: "connecting"}, {connection: "ready", workspace: {id: "ws2", path: "D:/art/quay"}}],
@@ -682,7 +682,7 @@ TestCase {
                  ready: {connection: "ready"}, then: [{connection: "connecting"}],
                  after: [{connection: "ready", workspace: {id: "ws2", path: "D:/art/quay"}}],
                  line: "2 edits weren't applied: " + NC + " 1 edit may not have been applied: " + CL},
-                // Review M-1: the answer comes while the connection still reads `ready` (lil-client
+                // The answer comes while the connection still reads `ready` (lil-client
                 // closes the calls before it sets the state); then a reconnect to another workspace.
                 {tag: "closed while still ready, then a reconnect to another workspace", kind: "closed", first: false,
                  after: [{connection: "connecting"}, {connection: "ready", workspace: {id: "ws2", path: "D:/art/quay"}}],
@@ -928,7 +928,7 @@ TestCase {
         compare(panel.message.text, "Signed off as version 1.2.0.")
     }
 
-    // ---- fix round 2 --------------------------------------------------------------------------
+    // ---- waiting for your last edits, a lost connection, words cut short ----------------------
 
     // Rounds 2 to 5 of 12 takes each, `flags4` on round 4.
     function fourRounds(id, flags4) {
@@ -1314,7 +1314,7 @@ TestCase {
         tryVerify(() => panel.grid.activeFocus, 2000, "the grid has the keyboard")
     }
 
-    // ---- fix round 3 --------------------------------------------------------------------------
+    // ---- what ends a hold ---------------------------------------------------------------------
 
     // Round 2 (4 takes, take 1 picked, `ratings`), after round 1, closed; `over` on the summary.
     function oneRound(id, flags, ratings, over) {
@@ -1523,9 +1523,9 @@ TestCase {
         compare(signoffArgs(core).length, 1)
     }
 
-    // ---- fix round 4 --------------------------------------------------------------------------
+    // ---- several marks in one hold, capped QA words, another workspace ------------------------
 
-    // M1, the auditor's P1: a read out; Shift+X on take 1, P and U on take 2; the old read answers.
+    // A read out; Shift+X on take 1, P and U on take 2; the old read answers.
     function test_the_hold_needs_every_landed_mark() { // spec: CORE-027, APP-112
         const core = makeCore()
         const panel = makePanel(core)
@@ -1576,7 +1576,7 @@ TestCase {
         verify(find(bar, "signoffButton").enabled)
     }
 
-    // L1, the auditor's P2: the fallback asks while a read is out; that read is older.
+    // The fallback asks while a read is out; that read is older.
     function test_an_asked_read_must_start_after_the_asking() { // spec: CORE-027, APP-112
         const core = makeCore()
         const panel = makePanel(core)
@@ -1600,7 +1600,7 @@ TestCase {
         tryVerify(() => !bar.waiting, 2000, "the read after it ends the hold")
     }
 
-    // N4's case: a mark that changes nothing; no event; the fallback's one read shows it.
+    // A mark that changes nothing; no event; the fallback's one read shows it.
     function test_the_fallback_ends_with_one_read_when_none_was_out() { // spec: CORE-027
         const core = makeCore()
         const panel = makePanel(core)
@@ -1619,7 +1619,7 @@ TestCase {
         compare(callsOf(core, "asset.get").length, 2, "one read")
     }
 
-    // M2: chips placed in one pass; at most 50 checks measured and joined.
+    // Chips placed in one pass; at most 50 checks measured and joined.
     function test_qa_chips_are_linear_and_capped() { // spec: P4c-R25, APP-156
         const qaOf = n => {
             const q = {}
@@ -1657,7 +1657,7 @@ TestCase {
         compare(line.Accessible.description, line.text)
     }
 
-    // L3, the auditor's P6: the keep boxes stay through a take landing and a round opening.
+    // The keep boxes stay through a take landing and a round opening.
     function test_the_keep_boxes_stay_in_place() { // spec: APP-156, APP-112
         const core = makeCore()
         const panel = makePanel(core)
@@ -1687,7 +1687,7 @@ TestCase {
         verify(find(panel.bar, "keepRound_" + r4))
     }
 
-    // L2, in part: a cell makes its tooltip only when needed.
+    // A cell makes its tooltip only when needed.
     function test_a_cell_makes_its_tooltip_when_needed() { // spec: APP-038, APP-156
         const core = makeCore()
         const panel = makePanel(core)
@@ -1713,7 +1713,7 @@ TestCase {
         tryVerify(() => !find(other, "takeTipLoader").item, 2000, "and let go after")
     }
 
-    // N1 (b): a ref of another workspace is no asset.
+    // A ref of another workspace is no asset.
     function test_an_asset_of_another_workspace_is_no_asset() { // spec: APP-145, APP-034
         const core = makeCore({workspace: {id: "0123456789abcdef", path: "D:/art/quay"}})
         const panel = makePanel(core)
@@ -1728,7 +1728,7 @@ TestCase {
         compare(callsOf(core, "asset.get").length, 1, "the old ref isn't read in the new workspace")
     }
 
-    // N-4: a hello with no workspace shows nothing, as in the Inspector and the browser
+    // A hello with no workspace shows nothing, as in the Inspector and the browser
     // (Refs.ofWorkspace): the asset held isn't shown, read or writable; back on its workspace, it is.
     function test_a_hello_with_no_workspace_shows_nothing() { // spec: APP-145, ARCH-030
         const core = makeCore()
@@ -1748,7 +1748,7 @@ TestCase {
         tryVerify(() => callsOf(core, "asset.get").length === 2, 2000, "and read anew")
     }
 
-    // N5: the last open round closes; the keyboard stays in the panel and its keys work.
+    // The last open round closes; the keyboard stays in the panel and its keys work.
     function test_the_keyboard_stays_in_the_panel_when_the_last_round_closes() { // spec: APP-156
         const core = makeCore()
         const panel = makePanel(core)
@@ -1765,9 +1765,9 @@ TestCase {
         compare(lastArgs(core, "asset.mark"), {project: "p", asset_id: "img_dock", label: "red"})
     }
 
-    // ---- fix round 5: the rules of the hold and of "+N", one test each ------------------------
+    // ---- the rules of the hold and of "+N", one test each -------------------------------------
 
-    // P16: a mark that lands after the panel asked a read resets the asking, so the read that was
+    // A mark that lands after the panel asked a read resets the asking, so the read that was
     // out (started before that mark landed) doesn't end the hold.
     function test_a_new_mark_resets_the_asking() { // spec: CORE-027, APP-112
         const core = makeCore()
@@ -1798,7 +1798,7 @@ TestCase {
         verify(!bar.waiting, "a read that shows both ends it")
     }
 
-    // P17: a mark lost on the way keeps the hold from ending on a read that shows only the marks
+    // A mark lost on the way keeps the hold from ending on a read that shows only the marks
     // that landed; the reads the panel asks end it.
     function test_a_lost_mark_holds_past_a_read_of_the_landed_ones() { // spec: CORE-027, APP-034
         const core = makeCore()

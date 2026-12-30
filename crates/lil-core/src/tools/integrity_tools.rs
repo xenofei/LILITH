@@ -25,12 +25,20 @@
 //! lock and then queues its job on the same cpu lane, so a job that waited would keep the lane
 //! from it for good. When the lock is held as a step begins, or a step stops for it, the job
 //! saves its place and ends with `cycle_done: false` and the line [`STOPPED_FOR_BACKUP`]; the
-//! idle pass carries the cycle on. One check runs at a time: a run that comes while another check
-//! runs answers at once all the same, and its job's phase reads [`WAITING`] until it starts
-//! ([`CHECKING`] then); an idle-time step yields to it.
+//! idle pass carries the cycle on. While the workspace's index is on its first run
+//! ([`crate::index::Index::finished_manifests`]), as it is after every start, the job waits for it,
+//! giving way to the lock all the same; when that run failed, the job ends with
+//! `state.unavailable`. The idle steps pass the workspace over in both cases. One check runs at a
+//! time: a run that comes while another check runs answers at once all the same, and its job's phase reads
+//! [`WAITING`] until it starts ([`CHECKING`] then); an idle-time step yields to it.
 //!
 //! **Events.** Each new finding raises one `integrity_mismatch` `{kind, code:
 //! "integrity.mismatch", mismatch, at}` on `backups`, with no path. Nothing is ever repaired.
+//!
+//! **Diagnostics** hears of every mismatch in every cycle, a known one too, so a finding you
+//! dismissed comes back while its file is still wrong: one `integrity.mismatch` finding at each
+//! workspace, and one at the core's process for the suite's database ([`place_of`]). A cycle
+//! that ends with nothing left that doesn't match verifies it.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,10 +59,11 @@ use super::dispatcher::CallObserver;
 use super::registry::{Registry, typed_tool};
 use crate::backup::BackupLock;
 use crate::backup::integrity::{
-    Activity, Database, Files, Kind, Pass, Report, SUITE_DB_PATH, SUITE_SCOPE, Start, Status, Stop,
-    Target, Timing, WORKSPACE_DB_PATH,
+    Activity, Database, Files, Kind, Mismatch, Pass, Report, SUITE_DB_PATH, SUITE_SCOPE, Start,
+    Status, Stop, Target, Timing, WORKSPACE_DB_PATH,
 };
 use crate::events::{CORE_PROCESS, EventBus, Op, PlaceComponent, PlacedSink, spawn_watched};
+use crate::index::IndexError;
 use crate::jobs::{
     JobCtx, JobDone, JobFailure, JobFuture, JobHandler, JobSpec, JobSummary, Jobs, Lane, Priority,
     cancelled_error,
@@ -102,6 +111,28 @@ pub fn mismatch_event(mismatch: &str, at: &str) -> serde_json::Value {
         "mismatch": mismatch,
         "at": at,
     })
+}
+
+/// Where Diagnostics keeps what doesn't match in `scope`: at the workspace, or at the core's
+/// process for the suite's database.
+fn place_of(scope: &str) -> (PlaceComponent, &str) {
+    if scope == SUITE_SCOPE {
+        (PlaceComponent::Process, CORE_PROCESS)
+    } else {
+        (PlaceComponent::Workspace, scope)
+    }
+}
+
+/// What Diagnostics keeps of a mismatch: its kind and, for a sealed file, its project and asset
+/// (the names under the keys a bundle numbers). Never its path or ref.
+fn mismatch_data(mismatch: &Mismatch) -> Value {
+    let mut data = json!({"kind": mismatch.kind});
+    let parts: Vec<&str> = mismatch.path.split('/').collect();
+    if let ["projects", project, "assets", asset, _, ..] = parts[..] {
+        data["project"] = json!(project);
+        data["asset_id"] = json!(asset);
+    }
+    data
 }
 
 /// The parts [`Integrity::new`] takes.
@@ -248,15 +279,16 @@ impl Integrity {
         }
     }
 
-    /// The open workspace `open`'s target, with its manifests as its index lists them now;
-    /// `None` when they can't be listed.
-    async fn workspace_target(open: &OpenWorkspace) -> Option<Target> {
-        let manifests = match open.index.manifests().await {
-            Ok(m) => m,
-            // No error text: an index error may name a path (module docs).
-            Err(_) => return None,
+    /// The open workspace `open`'s target, with its manifests as its index lists them now; `None`
+    /// while the index isn't finished: a cycle over its list would drop every finding.
+    ///
+    /// # Errors
+    /// The manifests can't be listed.
+    async fn workspace_target(open: &OpenWorkspace) -> Result<Option<Target>, IndexError> {
+        let Some(manifests) = open.index.finished_manifests().await? else {
+            return Ok(None);
         };
-        Some(Target {
+        Ok(Some(Target {
             scope: open.ws.id.clone(),
             files: Some(Files {
                 root: open.ws.path.clone(),
@@ -267,7 +299,7 @@ impl Integrity {
                 path: WORKSPACE_DB_PATH.to_string(),
                 file: open.state.path().to_path_buf(),
             }],
-        })
+        }))
     }
 
     /// Where the pass's own failures are reported (QA-106): the core's own place.
@@ -307,6 +339,24 @@ impl Integrity {
                 TOPIC,
                 mismatch_event(kind.as_str(), &lil_schema::time::rfc3339(at)),
             );
+        }
+    }
+
+    /// Tells Diagnostics what a step of `scope` saw: each mismatch, a known one too, or that its
+    /// cycle ended with none left (module docs).
+    fn tell_diagnostics(&self, scope: &str, report: &Report) {
+        let (component, subject) = place_of(scope);
+        let diagnostics = self.events.diagnostics_sink().at(component, subject);
+        for mismatch in &report.mismatched {
+            diagnostics.report(
+                &codes::INTEGRITY_MISMATCH,
+                Op::new("integrity.compare", &mismatch.path),
+                MISMATCH_MESSAGE,
+                mismatch_data(mismatch),
+            );
+        }
+        if report.clean {
+            diagnostics.passed(&codes::INTEGRITY_MISMATCH, Op::of("integrity.compare"));
         }
     }
 
@@ -416,8 +466,11 @@ impl Integrity {
             }
             let target = match &open {
                 Some(open) => match Self::workspace_target(open).await {
-                    Some(target) => target,
-                    None => {
+                    Ok(Some(target)) => target,
+                    // The index reports its own failure; a later step looks again.
+                    Ok(None) => continue,
+                    // No error text: an index error may name a path (module docs).
+                    Err(_) => {
                         if self.first_failure(scope) {
                             tracing::warn!(
                                 "the integrity pass couldn't list a workspace's manifests; its step waits"
@@ -443,6 +496,7 @@ impl Integrity {
                 Ok(report) => {
                     self.stepped(scope);
                     self.raise(&report.found);
+                    self.tell_diagnostics(scope, &report);
                     if !report.idle {
                         return;
                     }
@@ -520,6 +574,22 @@ impl Integrity {
         Ok((RunSubmitted { job }, summary))
     }
 
+    /// Waits until the first run of `open`'s index has ended, well or not, or `job` must stop: it is
+    /// cancelled, or the backup lock is taken.
+    async fn first_run_ended(&self, open: &OpenWorkspace, job: &JobCtx) {
+        let mut cancel = job.cancel.clone();
+        let taken = async {
+            while !self.lock.is_held() {
+                tokio::time::sleep(self.timing.poll).await;
+            }
+        };
+        tokio::select! {
+            () = open.index.ready() => {}
+            _ = cancel.wait_for(|c| *c) => {}
+            () = taken => {}
+        }
+    }
+
     /// `integrity.run`'s job (module docs).
     async fn run_job(&self, job: &JobCtx) -> Result<JobDone, JobFailure> {
         let trace = job.trace_id.as_str();
@@ -580,11 +650,24 @@ impl Integrity {
                 }
                 let target = match (&workspace, part) {
                     (Some(open), 0) => match Self::workspace_target(open).await {
-                        Some(t) => t,
-                        None => {
+                        Ok(Some(t)) => t,
+                        Ok(None) if !open.index.failed() => {
+                            self.first_run_ended(open, job).await;
+                            continue;
+                        }
+                        Ok(None) => {
                             return Err(JobFailure::Final(ErrorBody::new(
                                 &codes::STATE_UNAVAILABLE,
-                                "The workspace's index can't be read, so its sealed files can't be listed.",
+                                "The workspace's index isn't ready yet, so its sealed files can't \
+                                 be listed. Try again in a moment.",
+                                trace,
+                            )));
+                        }
+                        Err(_) => {
+                            return Err(JobFailure::Final(ErrorBody::new(
+                                &codes::STATE_UNAVAILABLE,
+                                "The workspace's index can't be read, so its sealed files can't be \
+                                 listed.",
                                 trace,
                             )));
                         }
@@ -598,6 +681,7 @@ impl Integrity {
                     .map_err(|e| JobFailure::Final(state_error(&e, trace)))?;
                 start = Start::Continue;
                 self.raise(&report.found);
+                self.tell_diagnostics(&target.scope, &report);
                 result.checked_files += report.checked_files;
                 result.checked_bytes += report.checked_bytes;
                 result.found += report.found.len() as u64;
@@ -701,6 +785,35 @@ pub fn register_integrity_tools(reg: &mut Registry, integrity: &Arc<Integrity>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test] // spec: OPS-109, QA-113
+    fn a_mismatch_is_kept_at_its_scope_with_no_path_or_ref() {
+        assert_eq!(
+            place_of("0123456789abcdef"),
+            (PlaceComponent::Workspace, "0123456789abcdef")
+        );
+        assert_eq!(
+            place_of(SUITE_SCOPE),
+            (PlaceComponent::Process, CORE_PROCESS)
+        );
+        let sealed = Mismatch {
+            kind: Kind::Changed,
+            r#ref: Some("lil://0123456789abcdef/p/a@1.0.0".into()),
+            path: "projects/p/assets/a/v1.0.0/sub/x.png".into(),
+        };
+        assert_eq!(
+            mismatch_data(&sealed),
+            json!({"kind": "changed", "project": "p", "asset_id": "a"})
+        );
+        for path in [SUITE_DB_PATH, WORKSPACE_DB_PATH] {
+            let database = Mismatch {
+                kind: Kind::Database,
+                r#ref: None,
+                path: path.into(),
+            };
+            assert_eq!(mismatch_data(&database), json!({"kind": "database"}));
+        }
+    }
 
     #[test] // spec: OPS-109
     fn only_an_apps_reads_dont_count() {

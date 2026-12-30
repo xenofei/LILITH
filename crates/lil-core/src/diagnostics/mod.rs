@@ -66,14 +66,14 @@
 //!   type of this module); each is written to the store's `errors` table, `diagnostics.recent`
 //!   groups the last [`RECENT_CAPACITY`] by code, and each is published on the `diagnostics`
 //!   topic as `{kind: "error", code, tool?, at}`.
-//!   A job's final failure is one too (Checkpoint A ruling): as a [`JobCompletion`] it records
-//!   the error with the job's kind as the tool and the job's id; a cancel, a job that never
-//!   started and a resolved unknown job are not failures. Every message is kept redacted as a
-//!   bundle's entries are, then with its paths cut by the rule the core and the apps share
-//!   (Appendix M "App reports"), as all free text the store keeps: an occurrence's message and
-//!   an event's free-text fields ([`EVENT_TEXT_KEYS`]; [`store::Store::set_event_scrub`]) too.
-//!   Structured data, an occurrence's or an event's, is redacted, and only the values under
-//!   [`PATH_KEYS`] are cut: the rest, such as an id the core reads back, is kept as it is.
+//!   A job's final failure is one too: as a [`JobCompletion`] it records the error with the job's
+//!   kind as the tool and the job's id; a cancel, a job that never started and a resolved unknown
+//!   job are not failures. Every message is kept redacted as a bundle's entries are, then with its
+//!   paths cut by the rule the core and the apps share (Appendix M "App reports"), as all free text
+//!   the store keeps: an occurrence's message and an event's free-text fields ([`EVENT_TEXT_KEYS`];
+//!   [`store::Store::set_event_scrub`]) too. Structured data, an occurrence's or an event's, is
+//!   redacted, and only the values under [`PATH_KEYS`] are cut: the rest, such as an id the core
+//!   reads back, is kept as it is.
 //! - **The event log** (APP-134, QA-106; Appendix M "The event log"): the server hands every
 //!   event the bus publishes to the store's sink from the bus's start, and the store keeps
 //!   them all but APP-134's leave-outs. [`Diagnostics::event_history`] reads the newest of them
@@ -111,6 +111,7 @@ pub mod fixes;
 pub mod health;
 pub mod kept_logs;
 pub mod known;
+pub mod log_files;
 pub mod notify;
 pub mod place;
 pub mod recent;
@@ -134,8 +135,8 @@ use serde_json::{Value, json};
 
 pub use crate::redact::Redactor;
 pub use bundle::{
-    BundleResult, Destination, FULL_WARNING, Form, INCIDENT_MARGIN, LOG_TAIL_BYTES, PREVIEW_KEEP,
-    Preview, PreviewFile,
+    BundleResult, Destination, FULL_WARNING, Form, LOG_TAIL_BYTES, PREVIEW_KEEP, Preview,
+    PreviewFile,
 };
 pub use checks::{
     Check, CheckInfo, CheckRan, CheckResult, CheckRun, CheckSources, CheckState, Runs, Severity,
@@ -151,6 +152,7 @@ pub use fixes::{
     Ran, Undo, fixes_at,
 };
 pub use health::{CLOCK_JUMP, Health, Heartbeat, LATE_AFTER, StoreState, watch_by_itself};
+pub use log_files::INCIDENT_MARGIN;
 pub use notify::{DiagnosticsToast, PostToast};
 pub use place::{Component, Place};
 use recent::STORED_MESSAGE_CHARS;
@@ -170,6 +172,7 @@ use crate::jobs::{
     resolved_unknown,
 };
 use crate::session::Session;
+use crate::store::FailPoints;
 use crate::telemetry::{Telemetry, format_ts};
 use crate::tools::ErrorSink;
 use crate::transport::ConnObserver;
@@ -224,13 +227,15 @@ pub struct LoggedEvent {
 
 /// Where the bundle reads the hardware and the engines; either may be missing (tests). And
 /// what tells whether a folder is synced (`diagnostics.bundle_destination`): the core's probe,
-/// or with none the system's. And the workspaces the core looks at ([`LookedAt`]).
+/// or with none the system's. And the workspaces the core looks at ([`LookedAt`]), and the fail
+/// points of a bundle's save (tests).
 #[derive(Clone, Default)]
 pub struct DiagnosticsSources {
     pub telemetry: Option<Arc<Telemetry>>,
     pub engines: Option<EnginesSlot>,
     pub probe: Option<Arc<dyn lil_platform::fs::Probe>>,
     pub workspaces: Option<LookedAt>,
+    pub failpoints: Option<Arc<FailPoints>>,
 }
 
 /// The ids of the workspaces the core looks at now, the open ones and the default (`None`: it
@@ -856,11 +861,13 @@ impl ErrorSink for Diagnostics {
 
 /// The codes whose pass through the route verifies at once, claimed or not: a cap back below
 /// its alert level, a hardware alert's clear, a walk of a workspace that looked at everything
-/// and lists no orphan, an open that takes a workspace's locks, so serves it read-write, and a
-/// workspace whose folder is watched.
+/// and lists no orphan, an open that takes a workspace's locks, so serves it read-write, a
+/// workspace whose folder is watched, and a cycle of the integrity pass that ended with nothing
+/// left that doesn't match.
 pub const VERIFIED_AT_ONCE: &[&CodeSpec] = &[
     &codes::CAP_ALERT,
     &codes::HARDWARE_ALERT,
+    &codes::INTEGRITY_MISMATCH,
     &codes::STORE_ORPHAN,
     &codes::WATCH_LOST,
     &codes::WORKSPACE_READ_ONLY,

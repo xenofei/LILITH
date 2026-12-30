@@ -61,13 +61,13 @@ const ALLOW: &[Allow] = &[
         until: "kept: `.worldwright\\` stays reserved and `ww://` still parses for sealed \
                 snapshots (no planned end)",
     },
-    // Plan 4b, Task 17 (audit H-1): the instruction-name check reads the store's own temp,
-    // backup and conflict names through to their target, the legacy `.ww-` forms included.
+    // Plan 4b, Task 17: the instruction-name check reads the store's own temp, backup and conflict
+    // names through to their target, the legacy `.ww-` forms included.
     Allow {
         globs: &[
             "crates/lil-core/src/store/paths.rs",
             "crates/lil-core/src/store/write.rs",
-            "crates/lil-core/tests/assets.rs",
+            "crates/lil-core/tests/assets/instruction_names.rs",
             "crates/lil-core/tests/store_write.rs",
         ],
         lines_with: &[".ww-bak-", ".ww-tmp-", ".ww-conflict-", "`.ww-` forms"],
@@ -109,18 +109,18 @@ const ALLOW: &[Allow] = &[
         why: "R1, D5",
         until: "plugin rename",
     },
-    // Extras fix round 1 (M2): the plugin hook guards the legacy `Worldwright[-<channel>]`
-    // suite.toml folder, which the suite still reads when the new file is missing (R4).
+    // The plugin hook guards the legacy `Worldwright[-<channel>]` suite.toml folder, which the
+    // suite still reads when the new file is missing (R4).
     Allow {
         globs: &["crates/lil-cli/src/user/hook_patterns.rs"],
         lines_with: &["Worldwright", "\"worldwright"],
-        why: "the hook guards the legacy Worldwright suite.toml folder the suite still reads (M2)",
+        why: "the hook guards the legacy Worldwright suite.toml folder the suite still reads",
         until: "the legacy workspace readers go",
     },
     Allow {
         globs: &["crates/lil-cli/tests/hook_patterns.rs"],
         lines_with: &["Worldwright"],
-        why: "tests that the hook guards the legacy Worldwright suite.toml folder (M2)",
+        why: "tests that the hook guards the legacy Worldwright suite.toml folder",
         until: "the legacy workspace readers go",
     },
     // Rows Task B6 adds.
@@ -150,7 +150,7 @@ const ALLOW: &[Allow] = &[
     },
     // Plan 3, Global Constraints "Old names", the Task 1 `trash.rs` row and the Task 3 row.
     Allow {
-        globs: &["crates/lil-core/tests/trash.rs"],
+        globs: &["crates/lil-core/tests/trash/restore.rs"],
         lines_with: &["\".worldwright\""],
         why: "tests that `.worldwright\\` stays reserved, by its literal name",
         until: "kept: `.worldwright\\` stays reserved (no planned end)",
@@ -227,6 +227,7 @@ const ALLOW: &[Allow] = &[
             "crates/lil-spec-tests/tests/plugin_hooks.rs",
             "crates/lil-spec-tests/tests/doctor_claude.rs",
             "crates/lil-core/src/tools/doctor_tools.rs",
+            "crates/lil-core/src/tools/doctor_tools/claude_rules.rs",
             "crates/lil-cli/src/user/doctor.rs",
             "crates/lil-cli/tests/doctor_claude.rs",
             "crates/lil-cli/tests/plugin_files.rs",
@@ -302,7 +303,7 @@ const ALLOW: &[Allow] = &[
 
 /// Case-insensitive `worldwright`; `ww` in any case with no ASCII letter or digit on either
 /// side; or a PascalCase identifier `Ww` + uppercase letter with no ASCII letter or digit
-/// before it (`WwOutput`, `WwChild`; ruling RN8); or lowercase `ww` at the start of a word
+/// before it (`WwOutput`, `WwChild`); or lowercase `ww` at the start of a word
 /// followed by two or more lowercase letters, the first not `w` (`wwref`, `wwdoc`, `wwbundle`:
 /// the old file extensions and names the bare-`ww` rule above misses). `www…` is not a hit.
 fn is_stale(text: &str) -> bool {
@@ -497,7 +498,7 @@ fn is_stale_finds_old_names_and_ignores_lookalikes() {
         "a.worldwright-local",
         "ww",
         "(Ww)",
-        // RN8: PascalCase identifiers.
+        // PascalCase identifiers.
         "WwOutput",
         "struct WwChild {",
         "Vec<WwOutput>",
@@ -530,7 +531,7 @@ fn is_stale_finds_old_names_and_ignores_lookalikes() {
         "aww",
         "",
         "w",
-        // RN8 needs `Ww`, then an uppercase letter, at the start of a word.
+        // A PascalCase hit needs `Ww`, then an uppercase letter, at the start of a word.
         "Www",
         "Wwise",
         "WwiseBank",
@@ -538,7 +539,7 @@ fn is_stale_finds_old_names_and_ignores_lookalikes() {
         "XWwOutput",
         "Ww2Output",
         "WWOutput",
-        // camelCase is not covered by RN8 (`_wwFlags` exists only in spike history).
+        // camelCase is not looked for (`_wwFlags` exists only in spike history).
         "wwOutput",
         // `wwref` inside a longer word, and the new extension.
         "awwref",
@@ -648,7 +649,7 @@ fn tree_builder_pins_in_workflows_rs_are_reported() {
     }
 }
 
-/// Ruling RN7: the workflows' old tree-builder lines are reported (since PR-D, every old name
+/// The workflows' old tree-builder lines are reported (since PR-D, every old name
 /// in the workflows is).
 #[test]
 fn tree_builder_ww_cli_lines_in_the_workflows_are_reported() {

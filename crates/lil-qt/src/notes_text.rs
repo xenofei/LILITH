@@ -475,7 +475,7 @@ mod tests {
                     "one\r\ntwo\u{2028}three\u{2029}four\u{85}five\u{0B}six\u{0C}seven",
                 ),
             ),
-            // The second audit's probes: a split on U+001E, an escape sequence, a bidi override.
+            // Texts made to break the list: a split on U+001E, an escape sequence, a bidi override.
             (
                 on.clone(),
                 shown(

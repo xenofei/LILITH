@@ -5,7 +5,7 @@
 //! [`RecordPlan`](crate::pipeline::RecordPlan): it calls [`apply_record`] in the call's
 //! workspace, on the store clock's UTC day, and sets the result's `structured.handoff` from
 //! the returned [`HandOff`](crate::pipeline::HandOff), and `structured.warnings` from what
-//! failed after the manifest edit (ruling Q31; an empty list when nothing did), after the
+//! failed after the manifest edit (ruling P2b-R31; an empty list when nothing did), after the
 //! warnings the tool's own result already listed (such as `asset.import`'s creation warning,
 //! ARCH-125). A commit error
 //! before the manifest edit replaces the outcome with the store error (outputs already moved

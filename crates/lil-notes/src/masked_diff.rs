@@ -594,7 +594,7 @@ mod tests {
 
     #[test] // spec: QA-095
     fn every_key_that_runs_a_program_shows_its_value() {
-        // L-R6-1: each value looks like a credential, and each key runs a program.
+        // Each value looks like a credential, and each key runs a program.
         let diff = unified(
             None,
             Some(

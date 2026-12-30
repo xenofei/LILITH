@@ -12,9 +12,9 @@
 //! and it writes `closing`). A probe that exits writes `exit <code> forwarded=<bool>`.
 //! Each line goes to its own `LIL_QT_PROBE_OUT` file.
 //!
-//! **The deny's identity (ruling Q4).** A deny needs a verified `ui:*` caller: the copies are
-//! named `lil-test-app.exe` beside a copy of `lil-core.exe`, whose core takes them for
-//! `ui:test` on the test channel, as `e2e.rs` does.
+//! **The deny's identity.** A deny needs a verified `ui:*` caller: the copies are named
+//! `lil-test-app.exe` beside a copy of `lil-core.exe`, whose core takes them for `ui:test` on the
+//! test channel, as `e2e.rs` does.
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -158,8 +158,8 @@ fn own_folder() -> PathBuf {
 }
 
 // A pipe that isn't an app's own: `creator` makes it and hands its handle to a `holder`, and
-// `says` does both and speaks as told (review finding 6: `GetNamedPipeServerProcessId` names the
-// creator whoever holds the handle now). All blocking calls; a test's end kills them.
+// `says` does both and speaks as told (`GetNamedPipeServerProcessId` names the creator whoever
+// holds the handle now). All blocking calls; a test's end kills them.
 
 /// A first instance of `name`, as the app's, its handle not yet tied to any completion port.
 fn raw_pipe(name: &str) -> windows::Win32::Foundation::HANDLE {
@@ -904,7 +904,7 @@ fn deny_url_opens_no_window_and_answers_once() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Order, teardown, threads and a held pipe (review M-5, I-3, I-2).
+// Order, teardown, threads and a held pipe.
 // ---------------------------------------------------------------------------------------------
 
 #[test] // spec: APP-014
@@ -1086,7 +1086,7 @@ fn a_pipe_held_by_another_program_starts_its_own_instance() {
             assert_eq!(code, 0, "{what} {rest}: {:?}", launch.lines());
             let run: Value = serde_json::from_str(&launch.wait_line("run ")).unwrap();
             // The first launch finds the pipe held; this squatter serves no one, so a later
-            // one finds every instance busy, which can't be told from a hung LILITH (M-14).
+            // one finds every instance busy, which can't be told from a hung LILITH.
             let notice = run["pipe_notice"].as_str().unwrap_or_default();
             assert!(
                 [
@@ -1255,7 +1255,7 @@ fn a_deny_that_fails_exits_non_zero() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Integrity levels (review I-6, M-16).
+// Integrity levels.
 // ---------------------------------------------------------------------------------------------
 
 /// Labels `dir` and what it holds Low-integrity writable (`icacls /setintegritylevel`), as a
@@ -1274,7 +1274,7 @@ fn label_low(dir: &std::path::Path) {
 
 /// A probe launch started at Low integrity, as a sandboxed helper of this user could start the
 /// app: this process's token, duplicated with the Low label (S-1-16-4096), through
-/// `CreateProcessAsUserW` (review I-6's recipe).
+/// `CreateProcessAsUserW`.
 struct LowLaunch {
     process: windows::Win32::Foundation::HANDLE,
     out: PathBuf,
@@ -1286,8 +1286,7 @@ impl LowLaunch {
     }
 
     /// With `restricted`, a write-restricted Medium token instead (restricting SIDs: this user
-    /// and Everyone), as some sandboxes run a helper (review M-20). `extra`: more variables, a
-    /// role's.
+    /// and Everyone), as some sandboxes run a helper. `extra`: more variables, a role's.
     fn start_as(
         restricted: bool,
         folder: &Folder,
@@ -1585,7 +1584,7 @@ fn a_lower_integrity_launch_hands_the_instance_nothing() {
 #[test] // spec: ARCH-027
 fn a_restricted_token_copy_is_never_trusted() {
     // A write-restricted Medium copy of the app's exe holds the pipe: a launch hands it
-    // nothing (review M-20).
+    // nothing.
     let env = TestEnv::new();
     let folder = Folder::new();
     let out_dir = tempfile::tempdir().unwrap();
@@ -1631,7 +1630,7 @@ fn a_restricted_token_copy_is_never_trusted() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// A pipe whose reported server isn't who holds it (the PR #65 audit, finding 6).
+// A pipe whose reported server isn't who holds it (the PR #65 audit).
 // ---------------------------------------------------------------------------------------------
 
 /// Whoever holds the pipe, and how to read what it got.

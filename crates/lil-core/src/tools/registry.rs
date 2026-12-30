@@ -437,8 +437,8 @@ pub type FactsFuture<'a> =
 /// full count) and the versions in the order given ([`super::stages::seal_facts`]).
 /// `Ok(None)` means "this call has no facts", and that is a fact too: the confirmation stores
 /// its hash (`args_hash(null)`, the SHA-256 of `null`) like any other, so facts that appear
-/// before the approved retry, or vanish, ask again (review I1). Only a tool without a facts
-/// function, or a row stored before the hash existed, has no hash and is never checked.
+/// before the approved retry, or vanish, ask again. Only a tool without a facts function, or a
+/// row stored before the hash existed, has no hash and is never checked.
 pub type FactsFn = Arc<dyn for<'a> Fn(&'a ConfirmInput<'a>) -> FactsFuture<'a> + Send + Sync>;
 
 /// `f` as a [`FactsFn`] (a closure's higher-ranked signature is inferred from this bound).

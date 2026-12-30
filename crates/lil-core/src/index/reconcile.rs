@@ -6,7 +6,7 @@
 //! folders (`.lilith/` and the legacy one, `names::is_workspace_dir`) and `.trash/`, the store's
 //! temp (`.<name>.lil-tmp-*`), backup (`.<name>.lil-bak-*`) and conflict (`*.lil-conflict-*`)
 //! names, and their legacy twins (R4), and OS metadata files (`Thumbs.db`, `desktop.ini`,
-//! `.DS_Store`, which are never indexed or hashed; ruling Q32). It never follows a link: a
+//! `.DS_Store`, which are never indexed or hashed; ruling P2b-R32). It never follows a link: a
 //! symbolic link, junction or mount point (a name-surrogate reparse point) is skipped, file or
 //! folder.
 //!
@@ -56,6 +56,16 @@
 //! manifest's `hashes`, a file of an open run: no status, or `open`, and not trashed) keeps its
 //! row and last SHA-256 as `missing`; every other row of a removed file is deleted.
 //!
+//! **A file whose name is free only for a moment**, because the store is replacing it
+//! ([`swap_in_progress`]), isn't removed: it is parked and its row kept, whatever the mode. So is
+//! one that the walk didn't find and that is there again when the run settles what is gone. A
+//! re-check then reads the file, or finds it gone once the replace has ended; at a path's last
+//! re-check ([`PARKED_RETRIES`]) a replace said to go on counts no more.
+//!
+//! **A workspace folder that is missing** (deleted, moved, on an unplugged drive) isn't an empty
+//! one: the run fails and settles nothing, also when the folder goes away while it runs
+//! ([`workspace_folder`]).
+//!
 //! Rows are written compare-and-set: a reconcile's result for a file is dropped when the row
 //! changed after the reconcile read it (a store write in between wins).
 
@@ -73,21 +83,24 @@ use lil_platform::names::{
     TMP_MARKER, is_workspace_dir,
 };
 use lil_protocol::codes;
-use lil_schema::{LinkRef, Manifest, Version, check_rel_path, display_file, fold_tag, takes_of};
+use lil_schema::{
+    LinkRef, Manifest, Version, check_rel_path, display_file, fold_tag, hex, takes_of,
+};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::{
     AssetRow, FileKind, FileRow, FileState, Index, IndexError, Mismatch, OnDisk, PARKED_MAX,
-    ParkedPath, ReconcileOrder, ReconcileReport, Scope, asset_folder_on_disk, asset_of, kind_of,
-    lock, parked_gap, repair, sql,
+    PARKED_RETRIES, ParkedPath, ReconcileOrder, ReconcileReport, Scope, asset_folder_on_disk,
+    asset_of, kind_of, lock, parked_gap, repair, sql, workspace_folder,
 };
 use crate::events::{Op, PlacedSink};
 use crate::graph::is_stale;
 use crate::graph::redirects::{
     MAX_HOPS, Name, REDIRECTS_YAML, Walk, newest_by_from, parse_redirects, walk as walk_redirects,
 };
+use crate::store::write::swap_in_progress;
 use crate::store::{ChangeKind, StoreEvent, WsPath, lfs_pointer_oid, path_data, path_key};
 
 /// A cold rebuild clears the index and trusts manifest hashes; a warm reconcile compares.
@@ -416,12 +429,9 @@ fn walk_dir(
                     .passed(&codes::STORE_FILE_UNUSABLE, Op::of("index.list_folder"));
                 entries
             }
-            Err(e) if rel.is_empty() || e.kind() == io::ErrorKind::NotFound => {
-                if rel.is_empty() && e.kind() != io::ErrorKind::NotFound {
-                    return Err(e);
-                }
-                continue;
-            }
+            // The workspace folder itself: one that is missing isn't an empty one.
+            Err(e) if rel.is_empty() => return Err(e),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => {
                 tracing::warn!(dir = %dir.display(), error = %e, "the index can't list a folder");
                 let diagnostics = walker.diagnostics.file(&rel);
@@ -571,18 +581,9 @@ enum ReadFail {
     Other(io::Error),
 }
 
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes.iter().fold(String::with_capacity(64), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
-}
-
 /// Reads `abs` through `probe.open_read` and takes its identity again: the digest counts only
 /// when size and last write are what `before` says, and ChangeTime too whenever both values
-/// are present and the volume isn't FAT (`change_time`; ruling Q21: FAT has no ChangeTime to
-/// trust).
+/// are present and the volume isn't FAT (`change_time`: FAT has no ChangeTime to trust).
 fn read_stable(
     probe: &dyn Probe,
     abs: &Path,
@@ -671,7 +672,7 @@ struct Judge {
     trusted: Arc<HashMap<String, String>>,
     /// Warm reconcile: the hashes manifests record, by key, read after the manifests were
     /// re-parsed. A hashed file whose content differs stays unverified, so `verify_pending`
-    /// reports it (ruling Q20).
+    /// reports it.
     recorded: Arc<HashMap<String, String>>,
     /// Where a file that can't be looked at or read, and a redirects file that can't be
     /// followed, are reported.
@@ -843,7 +844,7 @@ pub(super) struct Expected {
     /// The suite still expects it on disk (in `hashes`, or a file of an `open` run).
     tracked: bool,
     /// It comes from a run's file list, not from `hashes` (a cold rebuild skips the files of
-    /// an open run whose folder isn't on this machine, ruling Q28).
+    /// an open run whose folder isn't on this machine, ruling P2b-R28).
     from_run: bool,
 }
 
@@ -1767,10 +1768,10 @@ fn repair_input(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssetRow> {
 /// creation UUID). A gone folder (its manifest `missing`):
 /// - whose creation UUID a live folder holds, with every file it still has a row for
 ///   `missing`, and whose folder is confirmed absent on disk (`NotFound` under `root`; a folder
-///   that is there but can't be read is never taken for gone, ruling T8 R1), is the old place of
-///   a move, not a lost asset (ruling T8 I2): its asset row and every row under it (files,
-///   tags, takes, edges, expected files, text) leave the index, so it isn't listed, its files
-///   aren't `missing` and nothing says to put it back;
+///   that is there but can't be read is never taken for gone), is the old place of a move, not a
+///   lost asset: its asset row and every row under it (files, tags, takes, edges, expected files,
+///   text) leave the index, so it isn't listed, its files aren't `missing` and nothing says to put
+///   it back;
 /// - else it keeps today's `missing` listing, with no `repair` and the CORE-047 check alone as
 ///   `needs_repair`.
 ///
@@ -1969,8 +1970,8 @@ fn settle_repairs(
         .map(|r| path_key(&format!("projects/{}/assets/{}", r.project, r.asset_id)))
         .collect();
     // The places live disagreeing folders name, with their UUIDs: a gone row one of them names
-    // with another UUID is evidence that place held another asset (ruling T8 A-H1), so it is
-    // kept, and one disk gives one answer from one refresh to the next.
+    // with another UUID is evidence that place held another asset, so it is kept, and one disk
+    // gives one answer from one refresh to the next.
     let mut claimed: HashMap<String, Vec<Option<String>>> = HashMap::new();
     for r in &live {
         if let Some(((p, a), uuid)) = repair::claim(r) {
@@ -2058,7 +2059,7 @@ fn run_folder(path: &str) -> Option<&str> {
     path.match_indices('/').nth(5).map(|(end, _)| &path[..end])
 }
 
-/// The keys of open-run files whose `candidates/<run>/` folder doesn't exist (ruling Q28):
+/// The keys of open-run files whose `candidates/<run>/` folder doesn't exist (ruling P2b-R28):
 /// `candidates/` is gitignored (CORE-032), so on a fresh clone a manifest lists runs whose
 /// files were never on this machine. A cold rebuild doesn't call those `missing`; a file gone
 /// from a run folder that is there still is, and `hashes` entries always are. Only `NotFound`
@@ -2184,6 +2185,80 @@ struct Looked {
     present: HashSet<String>,
 }
 
+/// Parks `path` for a later re-check.
+fn park(index: &Index, path: &WsPath, report: &mut ReconcileReport) {
+    let key = path_key(path.as_str());
+    report.parked.push(path.clone());
+    let mut parked = lock(&index.parked);
+    if parked.contains_key(&key) || parked.len() < PARKED_MAX {
+        // A path parked again keeps its count and due time: only the tick's re-checks move
+        // them (`Index::retry_parked_due`).
+        parked.entry(key).or_insert_with(|| ParkedPath {
+            path: path.clone(),
+            retries: 0,
+            due: index.clock.monotonic() + parked_gap(0),
+        });
+    } else {
+        tracing::info!(path = %path, "too many parked files; the next rescan looks at this one");
+    }
+}
+
+/// Which of the files `unseen` by the run's looks aren't gone: the store is replacing the file
+/// now (not asked for the keys in `given_up`), or the file is there again, as after a replace
+/// that ended meanwhile. The replace is asked for first: one that ends in between has put the
+/// file back by the second question.
+///
+/// Files in a folder the walk doesn't reach (gone, behind a link, or one that can't be listed)
+/// are as gone as the walk says. A folder is listed once for all its files, and again only for a
+/// file in a folder where the store has a working file.
+fn not_gone(
+    root: &Path,
+    probe: &dyn Probe,
+    unseen: Vec<WsPath>,
+    given_up: &HashSet<String>,
+) -> Vec<WsPath> {
+    // By folder: whether the store has a working file there; `None` for one not reached.
+    let mut folders: HashMap<String, Option<bool>> = HashMap::new();
+    let there = |path: &WsPath| {
+        let (folder, name) = path
+            .as_str()
+            .rsplit_once('/')
+            .unwrap_or(("", path.as_str()));
+        let dir = folder.split('/').fold(root.to_path_buf(), |d, c| d.join(c));
+        let working = *folders
+            .entry(folder.to_string())
+            .or_insert_with(|| working_files(root, probe, folder));
+        working.is_some_and(|working| {
+            (working
+                && !given_up.contains(&path_key(path.as_str()))
+                && swap_in_progress(&dir, name))
+                || std::fs::symlink_metadata(lil_platform::fs::long_path(&dir.join(name)))
+                    .is_ok_and(|m| m.is_file())
+        })
+    };
+    unseen.into_iter().filter(there).collect()
+}
+
+/// Whether one of the store's own names is in `folder` (workspace-relative); `None` when the
+/// walk doesn't reach it.
+fn working_files(root: &Path, probe: &dyn Probe, folder: &str) -> Option<bool> {
+    let mut dir = root.to_path_buf();
+    let mut entries = probe.read_dir(&dir).ok()?;
+    for part in folder.split('/').filter(|part| !part.is_empty()) {
+        dir.push(part);
+        let meta = std::fs::symlink_metadata(lil_platform::fs::long_path(&dir)).ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+        entries = probe.read_dir(&dir).ok()?;
+    }
+    Some(
+        entries
+            .flatten()
+            .any(|entry| skip_file(&entry.file_name().to_string_lossy())),
+    )
+}
+
 /// Looks at `files` on a blocking thread and folds the outcomes into `report`.
 async fn look(
     index: &Index,
@@ -2272,19 +2347,7 @@ async fn look(
             }
             Outcome::Parked => {
                 looked.present.insert(w.key.clone());
-                report.parked.push(w.rel.clone());
-                let mut parked = lock(&index.parked);
-                if parked.contains_key(&w.key) || parked.len() < PARKED_MAX {
-                    // A path parked again keeps its count and due time: only the tick's
-                    // re-checks move them (`Index::retry_parked_due`).
-                    parked.entry(w.key.clone()).or_insert_with(|| ParkedPath {
-                        path: w.rel.clone(),
-                        retries: 0,
-                        due: index.clock.monotonic() + parked_gap(0),
-                    });
-                } else {
-                    tracing::info!(path = %w.rel, "too many parked files; the next rescan looks at this one");
-                }
+                park(index, &w.rel, report);
             }
             Outcome::Skip => {
                 looked.present.insert(w.key.clone());
@@ -2330,7 +2393,7 @@ fn write_rows(
 
 /// What the workspace volume says: whether its FileId and ChangeTime can be trusted, and
 /// whether it is FAT or exFAT. Unreadable facts count as no stable ids, and not FAT (CORE-041
-/// clarification; ruling Q21).
+/// clarification).
 async fn volume_facts(index: &Index) -> Result<(bool, bool), IndexError> {
     let (probe, root) = (index.probe.clone(), index.root.clone());
     Ok(match blocking(move || probe.volume_info(&root)).await? {
@@ -2526,7 +2589,7 @@ pub(super) async fn run(
 
     let mut present = manifests.present;
     present.extend(others.present);
-    let gone: Vec<DbFile> = rows
+    let mut gone: Vec<DbFile> = rows
         .values()
         .filter(|r| in_scope(&r.key, prefixes.as_deref()) && !present.contains(&r.key))
         .cloned()
@@ -2543,6 +2606,45 @@ pub(super) async fn run(
         Mode::Cold => runs_elsewhere(index, &parsed_all).await?,
         Mode::Warm => HashSet::new(),
     };
+    // What the looks didn't find: rows not yet `missing`, and in a cold rebuild (which starts
+    // without any) the files the manifests expect.
+    let unseen: Vec<String> = match mode {
+        Mode::Warm => gone
+            .iter()
+            .filter(|r| r.state != FileState::Missing)
+            .map(|r| r.path.clone())
+            .collect(),
+        Mode::Cold => parsed_all
+            .iter()
+            .flat_map(|p| p.fields.iter().flat_map(|f| &f.expected))
+            .filter(|e| e.tracked && !seen.contains(&e.key) && !elsewhere.contains(&e.key))
+            .map(|e| e.path.clone())
+            .collect(),
+    };
+    let unseen: Vec<WsPath> = unseen.into_iter().map(WsPath::from_disk).collect();
+    let given_up: HashSet<String> = lock(&index.parked)
+        .iter()
+        .filter(|(_, entry)| entry.retries >= PARKED_RETRIES)
+        .map(|(key, _)| key.clone())
+        .collect();
+    let (root, probe) = (index.root.clone(), index.probe.clone());
+    let kept = blocking(move || {
+        let kept = not_gone(&root, probe.as_ref(), unseen, &given_up);
+        // After the last look at the disk: every file looks gone in a workspace folder that is
+        // missing, whatever the scope and the mode, so nothing of this run is written then.
+        workspace_folder(&root).map(|()| kept)
+    })
+    .await?
+    .map_err(|e| {
+        IndexError::Io(format!(
+            "the workspace folder is missing (deleted, moved, or on an unplugged drive): {e}"
+        ))
+    })?;
+    for path in &kept {
+        park(index, path, &mut report);
+    }
+    let kept: HashSet<String> = kept.iter().map(|p| path_key(p.as_str())).collect();
+    gone.retain(|r| !kept.contains(&r.key));
     let root = index.root.clone();
     let conflict_scope = prefixes.clone();
     let removals = index
@@ -2577,6 +2679,7 @@ pub(super) async fn run(
                 redirects.as_deref(),
                 &gone,
                 &seen,
+                &kept,
                 &elsewhere,
                 &replay,
                 whole.then_some(started),
@@ -2591,6 +2694,10 @@ pub(super) async fn run(
         })
         .await?;
     (report.removed, report.missing) = removals;
+    // What is settled as gone needs no re-check.
+    for path in report.removed.iter().chain(&report.missing) {
+        lock(&index.parked).remove(&path_key(path.as_str()));
+    }
     report.removed.sort();
     report.missing.sort();
     report.changed.sort();
@@ -2622,12 +2729,13 @@ fn invalid_names(index: &Index, files: &[Walked], report: &mut ReconcileReport) 
 /// The run's last transaction: a cold rebuild clears the tables, writes every row (asset rows
 /// with their `expected` files, then the files), then replays the store's changes that landed
 /// while it ran (`replay`), then gives every file the suite still expects that the walk didn't
-/// find (`seen`: present or parked) a `missing` row with its recorded SHA-256 (ruling Q25),
-/// except the files of open runs whose folder isn't on this machine (`elsewhere`, ruling Q28); a
-/// warm one writes its rows compare-and-set and settles the rows of files that are gone
-/// (`missing` when the suite still expects them, else deleted). A cold rebuild derives every
-/// asset row's `stale` once its rows and the replayed changes are in; a warm one, each row's as
-/// it writes it. Then the whole scan's start, if it was one. Returns (removed, missing).
+/// find (`seen`: present or parked) a `missing` row with its recorded SHA-256, except the files of
+/// open runs whose folder isn't on this machine (`elsewhere`, ruling P2b-R28); one that isn't gone
+/// (`kept`) gets an unverified `ok` row until its re-check; a warm one writes
+/// its rows compare-and-set and settles the rows of files that are gone (`missing` when the suite
+/// still expects them, else deleted). A cold rebuild derives every asset row's `stale` once its
+/// rows and the replayed changes are in; a warm one, each row's as it writes it. Then the whole
+/// scan's start, if it was one. Returns (removed, missing).
 #[allow(
     clippy::too_many_arguments,
     reason = "one transaction's inputs; the cold rebuild's walk set joined Task 10's list"
@@ -2640,6 +2748,7 @@ fn finish(
     redirects: Option<&[(Name, Name)]>,
     gone: &[DbFile],
     seen: &HashSet<String>,
+    kept: &HashSet<String>,
     elsewhere: &HashSet<String>,
     replay: &[StoreChanges],
     scan_start: Option<i64>,
@@ -2670,15 +2779,21 @@ fn finish(
                 continue;
             }
             let kind = kind_of(&WsPath::from_disk(path.clone())).as_str();
+            let state = if kept.contains(&key) {
+                FileState::Ok
+            } else {
+                FileState::Missing
+            };
             tx.execute(
                 "INSERT INTO files (key, path, project, asset_id, size, last_write, change_time,
                      file_id, volume_serial, attributes, sha256, state, verified, kind)
-                 SELECT key, path, project, asset_id, 0, 0, NULL, NULL, 0, 0, sha256, 'missing', 1,
-                     ?2
+                 SELECT key, path, project, asset_id, 0, 0, NULL, NULL, 0, 0, sha256, ?3, ?4, ?2
                  FROM expected WHERE key = ?1",
-                params![key, kind],
+                params![key, kind, state.as_str(), state == FileState::Missing],
             )?;
-            missing.push(WsPath::from_disk(path));
+            if state == FileState::Missing {
+                missing.push(WsPath::from_disk(path));
+            }
         }
     } else {
         write_rows(tx, rows, parsed, redirects, true, StaleUpkeep::Each)?;
@@ -3047,8 +3162,8 @@ pub(super) async fn verify(index: &Index, max_files: usize) -> Result<Vec<Mismat
     let mut updates: Vec<(DbFile, Option<DbFile>)> = Vec::new();
     let mut redirects = None;
     for (row, recorded, read) in checked {
-        // The manifest's hash first (ruling Q20: a row whose content differs from it stays
-        // unverified until the watcher decides); else the hash the row was given.
+        // The manifest's hash first (a row whose content differs from it stays unverified until
+        // the watcher decides); else the hash the row was given.
         let trusted = recorded.or_else(|| row.sha256.clone());
         let matches = |want: &str| read.sha256 == want || read.lfs.as_deref() == Some(want);
         match trusted.as_deref() {
@@ -3133,7 +3248,7 @@ mod tests {
         assert!(skip_file("a.png.lil-conflict-20270101T000000Z"));
         assert!(!skip_file("a.png.lil-tmp-1-2"), "a temp name is a dot-file");
         assert!(!skip_file("a.png"));
-        // Ruling Q32: OS metadata files are never indexed.
+        // Ruling P2b-R32: OS metadata files are never indexed.
         for name in ["Thumbs.db", "desktop.ini", ".DS_Store", "THUMBS.DB"] {
             assert!(skip_file(name), "{name}");
         }

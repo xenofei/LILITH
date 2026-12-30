@@ -153,7 +153,7 @@ impl FromStr for LinkRef {
             && !n.is_empty()
             && n.bytes().all(|b| b.is_ascii_digit())
         {
-            // `0|[1-9]\d*`, like a version part (ruling Q7).
+            // `0|[1-9]\d*`, like a version part.
             return crate::version::part(n)
                 .and_then(|n| u32::try_from(n).ok())
                 .map(LinkRef::Style)
@@ -500,7 +500,7 @@ mod tests {
             // `#` is refused in candidate file names (it only starts the sealed hash).
             "lil://0123456789abcdef/sketchbook/chr_paper_crane@candidate/r_20261003_1400/a#b.png"
                 .to_string(),
-            // Ruling Q7: no leading zeros.
+            // No leading zeros.
             "lil://0123456789abcdef/sketchbook/chr_paper_crane@01.0.0".to_string(),
         ];
         // A reason never holds what was given (`version`, `file` and the like are its own words).

@@ -23,11 +23,13 @@
 //!    outcome), with `failed_step` `second pass` and the second pass's code and message (a
 //!    `warning`).
 //! 6. **The record**: `last_run` and `last_ok` in the suite database, and when its backup was
-//!    saved, the workspace's newest backup to the destination (the status line's), then
-//!    [`retention::run`](super::retention::run); a failed step is recorded as `failed_step`
-//!    with its code and message, the backup kept. Only the first step that failed is recorded:
-//!    a failed retention, prune or check after a failed second pass leaves `second pass`. Then
-//!    the repository folder's size.
+//!    saved, the workspace's newest backup to the destination (the status line's); the README
+//!    beside the repository, when none is there ([`readme`]); then
+//!    [`retention::run`](super::retention::run): the check when it is due, and the removal of
+//!    old backups, which a check that failed or was cancelled stops. A failed step is recorded
+//!    as `failed_step` with its code and message, the backup kept. Only the first step that
+//!    failed is recorded: a failed check, retention or prune after a failed second pass leaves
+//!    `second pass`. Then the repository folder's size.
 //!
 //! A run is `partial` when the pass whose backup it keeps ended with restic's exit code 3
 //! (OPS-076), whatever it said about the files: `partial_count` is the files it named (each once),
@@ -62,8 +64,9 @@ use lil_protocol::codes::{self, CodeSpec};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::drive::{self, Found, Location, Protected};
+use super::drive::{self, Found, Location, Missing, Protected};
 use super::exclude;
+use super::readme;
 use super::records::{self, ITEMS_LISTED, LastRun, Record, RunOutcome, Step};
 use super::restic::{self, End, Failure, Message, Outcome, RepoAddr, Restic};
 use super::retention::{self, Retained, RetentionCtx, RetentionPhase};
@@ -308,9 +311,28 @@ pub struct RunResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cancelled;
 
-/// "The backup drive <label> isn't connected. Connect it, then back up again."
-pub fn missing_message(label: &str) -> String {
-    format!("The backup drive {label} isn't connected. Connect it, then back up again.")
+/// `backup.destination_missing`'s message for the drive `label`, whose backups are `missing` so.
+pub fn missing_message(label: &str, missing: Missing) -> String {
+    match missing {
+        Missing::Away | Missing::Copied => {
+            format!("The backup drive {label} isn't connected. Connect it, then back up again.")
+        }
+        Missing::NoBackups => {
+            format!("The backup drive {label} is connected, but LILITH's backups aren't on it.")
+        }
+        Missing::Unopened => format!(
+            "The backup drive {label} is connected, but LILITH can't open its backups: a file they \
+             need is missing."
+        ),
+    }
+}
+
+/// [`missing_message`] of a run that wrote nothing to a drive with [`Missing::NoBackups`].
+pub fn backups_missing_message(label: &str) -> String {
+    format!(
+        "The backup drive {label} is connected, but LILITH's backups aren't on it. Nothing was \
+         written to it."
+    )
 }
 
 /// `backup.wrong_password`'s message.
@@ -636,20 +658,18 @@ async fn run(ctx: &RunCtx, destination: &str, tag: &str) -> Result<RunResult, Ca
             spec,
             message,
             detail,
+            missing,
         } => {
+            // Nothing was written: no backup was saved.
+            let message = match missing {
+                Some(Missing::NoBackups) => backups_missing_message(&record.label),
+                _ => message,
+            };
             let result = RunResult {
                 detail,
                 ..refused(destination, spec, &message)
             };
-            record_run(
-                &suite_db,
-                &result,
-                &ctx.workspace.id,
-                now,
-                None,
-                &ctx.diagnostics,
-            )
-            .await;
+            record_run(ctx, &record, &suite_db, &result, now, None, missing).await;
             result
         }
         Attempt::Saved(saved) => finish(ctx, &record, &suite_db, saved, now).await,
@@ -675,6 +695,7 @@ enum SecondPassEnd {
         spec: &'static CodeSpec,
         message: String,
         detail: Option<String>,
+        missing: Option<Missing>,
     },
     Cancelled,
 }
@@ -689,6 +710,8 @@ enum Attempt {
         message: String,
         /// restic's text ([`RunResult::detail`]).
         detail: Option<String>,
+        /// Why the backups weren't there, for `backup.destination_missing`.
+        missing: Option<Missing>,
     },
     Saved(Saved),
 }
@@ -698,7 +721,25 @@ fn failed(spec: &'static CodeSpec, message: String) -> Attempt {
         spec,
         message,
         detail: None,
+        missing: None,
     }
+}
+
+/// `backup.destination_missing`'s attempt to `record`, whose backups are `missing` so.
+fn not_there(record: &Record, missing: Missing) -> Attempt {
+    Attempt::Failed {
+        spec: &codes::BACKUP_DESTINATION_MISSING,
+        message: missing_message(&record.label, missing),
+        detail: None,
+        missing: Some(missing),
+    }
+}
+
+/// Why `record`'s backups aren't there, by a new look at the volumes: restic's exit code 10 is a
+/// drive pulled out in the middle, or a broken repository on one that is connected.
+pub fn look(facts: &Facts, record: &Record) -> Missing {
+    let (volumes, drive) = ((facts.volumes)(), record.drive());
+    drive::missing(&drive, &drive::find(&drive, &volumes), &volumes)
 }
 
 /// `backup.tool`'s attempt for `failure` on the drive `label` ([`tool_message`]).
@@ -707,6 +748,7 @@ fn tool_failed(failure: &Failure, label: &str) -> Attempt {
         spec: &codes::BACKUP_TOOL,
         message: tool_message(failure, label),
         detail: tool_detail(failure),
+        missing: None,
     }
 }
 
@@ -729,10 +771,8 @@ async fn attempt(
                 imposter = matches!(found, Found::Imposter),
                 "the backup drive wasn't found"
             );
-            return Ok(failed(
-                &codes::BACKUP_DESTINATION_MISSING,
-                missing_message(&record.label),
-            ));
+            let missing = drive::missing(&record.drive(), &found, &volumes);
+            return Ok(not_there(record, missing));
         }
     };
     if let Err(e) = records::set_seen(suite_db, id, unix_now(ctx.clock.as_ref())).await {
@@ -883,7 +923,7 @@ async fn attempt(
     let cleanup = make(None);
 
     (ctx.on_progress)(Phase::Backup, None);
-    let first = pass(ctx, &restic, Phase::Backup, &paths, None, &record.label).await;
+    let first = pass(ctx, &restic, Phase::Backup, &paths, None, record).await;
     let first = match first {
         Pass::Saved(saved) => saved,
         Pass::Cancelled => return Err(Cancelled),
@@ -896,7 +936,7 @@ async fn attempt(
         Phase::SecondPass,
         &paths,
         Some(&first.id),
-        &record.label,
+        record,
     )
     .await;
     // The first is forgotten only once the second is saved (OPS-074); else the first's backup
@@ -910,10 +950,12 @@ async fn attempt(
                     spec,
                     message,
                     detail,
+                    missing,
                 }) => SecondPassEnd::Failed {
                     spec,
                     message,
                     detail,
+                    missing,
                 },
                 _ => SecondPassEnd::Cancelled,
             };
@@ -991,6 +1033,7 @@ async fn finish(
     };
     let mut detail = None;
     let mut failed_step = None;
+    let mut missing = None;
     let mut cancelled = false;
     match saved.second_pass {
         None => {}
@@ -998,11 +1041,13 @@ async fn finish(
             spec,
             message: m,
             detail: d,
+            missing: gone,
         }) => {
             failed_step = Some(Step::SecondPass);
             code = Some(spec.code.to_string());
             message = Some(m);
             detail = d;
+            missing = gone;
         }
         Some(SecondPassEnd::Cancelled) => {
             failed_step = Some(Step::SecondPass);
@@ -1024,17 +1069,10 @@ async fn finish(
         partial_count,
         ms: 0,
     };
-    record_run(
-        suite_db,
-        &result,
-        &ctx.workspace.id,
-        now,
-        Some(now),
-        &ctx.diagnostics,
-    )
-    .await;
+    record_run(ctx, record, suite_db, &result, now, Some(now), missing).await;
+    write_readme(id, &saved.repo, &ctx.diagnostics).await;
     if cancelled {
-        // The run was cancelled: the backup is kept and recorded, and nothing more runs.
+        // The run was cancelled: the backup is kept and recorded, and no restic runs any more.
         size(suite_db, id, saved.repo, &ctx.diagnostics).await;
         return result;
     }
@@ -1065,6 +1103,7 @@ async fn finish(
             restic: &restic,
             db: suite_db,
             label: &record.label,
+            look: &|| look(&ctx.facts, record),
             now,
             on_phase: &on_phase,
             diagnostics: &ctx.diagnostics,
@@ -1081,19 +1120,36 @@ async fn finish(
             result.code = Some(step.code.to_string());
             result.message = Some(step.message);
             result.detail = step.detail;
-            record_run(
-                suite_db,
-                &result,
-                &ctx.workspace.id,
-                now,
-                None,
-                &ctx.diagnostics,
-            )
-            .await;
+            record_run(ctx, record, suite_db, &result, now, None, step.missing).await;
         }
     }
     size(suite_db, id, saved.repo, &ctx.diagnostics).await;
     result
+}
+
+/// Leaves the README beside the repository `repo` ([`readme::write_if_absent`]). The backup is
+/// made whether or not it can be written.
+async fn write_readme(id: &str, repo: &Path, diagnostics: &PlacedSink) {
+    let root = repo.parent().unwrap_or(repo).to_path_buf();
+    let written = tokio::task::spawn_blocking(move || {
+        readme::write_if_absent(&root, &crate::store::FailPoints::none())
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+    if let Err(e) = written {
+        tracing::warn!(destination = id, error = %e.kind(), "the README on the backup drive couldn't be written");
+        diagnostics.report(
+            &codes::CORE_UPKEEP_FAILED,
+            Op::new("backup.write_readme", id),
+            "The README on a backup drive couldn't be written, so the drive doesn't yet explain how to restore without LILITH.",
+            json!({"destination": id, "error": e.kind().to_string()}),
+        );
+    } else {
+        diagnostics.passed(
+            &codes::CORE_UPKEEP_FAILED,
+            Op::new("backup.write_readme", id),
+        );
+    }
 }
 
 /// Records the size of the repository folder `repo`.
@@ -1123,15 +1179,41 @@ async fn size(suite_db: &StateDb, id: &str, repo: PathBuf, diagnostics: &PlacedS
     }
 }
 
-/// Records `result`, a run of the workspace `workspace`, as the destination's `last_run` (and
-/// `last_ok`, and that workspace's newest backup to it, with `saved_at`).
+/// [`LastRun::away`] of a run to `record` whose backups were `missing` so, by the look its words go
+/// by. What the run before it left stands ([`left_a_fault`]), as does a record that can't be read.
+async fn was_away(record: &Record, db: &StateDb, missing: Option<Missing>) -> bool {
+    if missing != Some(Missing::Away) {
+        return false;
+    }
+    // A database that fails is reported when the run is recorded in it, next.
+    let before = records::learned(db, &record.id).await;
+    before.is_ok_and(|learned| !learned.last_run.is_some_and(|r| left_a_fault(&r)))
+}
+
+/// Whether `run` left a fault that only a run which succeeds clears: it failed, or a step after its
+/// backup did, and not because the drive was merely away. A step without a code is a second pass
+/// you cancelled. A failed check isn't asked for here: it is kept on its own
+/// ([`records::Learned::check_failed`]), with words of its own in the status, which a failed run
+/// would hide.
+fn left_a_fault(run: &LastRun) -> bool {
+    let step_failed = run.code.is_some()
+        && matches!(
+            run.failed_step,
+            Some(Step::SecondPass | Step::Retention | Step::Prune)
+        );
+    !run.away && (run.outcome == RunOutcome::Failed || step_failed)
+}
+
+/// Records `result`, a run to `record`, as the destination's `last_run` (and `last_ok`, and the
+/// run's workspace's newest backup to it, with `saved_at`). `missing`: [`was_away`]'s.
 async fn record_run(
+    ctx: &RunCtx,
+    record: &Record,
     db: &StateDb,
     result: &RunResult,
-    workspace: &str,
     now: i64,
     saved_at: Option<i64>,
-    diagnostics: &PlacedSink,
+    missing: Option<Missing>,
 ) {
     let run = LastRun {
         at: lil_schema::time::rfc3339(now),
@@ -1147,19 +1229,21 @@ async fn record_run(
             .take(ITEMS_LISTED)
             .map(|p| p.display().to_string())
             .collect(),
+        away: was_away(record, db, missing).await,
     };
-    if let Err(e) = records::set_run(db, &result.destination, workspace, &run, saved_at).await {
-        tracing::warn!(destination = %result.destination, kind = e.kind(), "the backup run can't be recorded");
-        diagnostics.report(
+    let saved = records::set_run(db, &record.id, &ctx.workspace.id, &run, saved_at).await;
+    if let Err(e) = saved {
+        tracing::warn!(destination = %record.id, kind = e.kind(), "the backup run can't be recorded");
+        ctx.diagnostics.report(
             &codes::CORE_RECORD_FAILED,
-            Op::new("backup.record_run", &result.destination),
+            Op::new("backup.record_run", &record.id),
             "How a backup ended couldn't be written down, so the Backups panel may show the one before it.",
-            json!({"destination": result.destination, "error": e.kind()}),
+            json!({"destination": record.id, "error": e.kind()}),
         );
     } else {
-        diagnostics.passed(
+        ctx.diagnostics.passed(
             &codes::CORE_RECORD_FAILED,
-            Op::new("backup.record_run", &result.destination),
+            Op::new("backup.record_run", &record.id),
         );
     }
 }
@@ -1259,8 +1343,9 @@ async fn pass(
     phase: Phase,
     shared_args: &[String],
     parent: Option<&str>,
-    label: &str,
+    record: &Record,
 ) -> Pass {
+    let label = record.label.as_str();
     let mut args = vec!["backup".to_string()];
     if let Some(parent) = parent {
         args.push("--parent".to_string());
@@ -1312,10 +1397,7 @@ async fn pass(
         }
         Outcome::Cancelled => return Pass::Cancelled,
         Outcome::NoRepo => {
-            return Pass::Failed(failed(
-                &codes::BACKUP_DESTINATION_MISSING,
-                missing_message(label),
-            ));
+            return Pass::Failed(not_there(record, look(&ctx.facts, record)));
         }
         Outcome::WrongPassword => {
             return Pass::Failed(failed(

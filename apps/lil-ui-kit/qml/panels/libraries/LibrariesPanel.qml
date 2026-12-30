@@ -86,7 +86,7 @@ Rectangle {
     // Counts the changes of workspace: what began before one sends nothing after it.
     property int _workspaceTurn: 0
     // The workspace's id when last seen ("" for none): the real Core signals `workspaceChanged` with
-    // every `ready`, so only another id is a change (review L-4).
+    // every `ready`, so only another id is a change.
     property string _workspaceId
     property int _deletingTurn: 0
     property bool _popupCounted: false

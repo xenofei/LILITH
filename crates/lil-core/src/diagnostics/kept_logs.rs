@@ -2,7 +2,7 @@
 //! long as the findings' other evidence. A process's log of a day goes once it has written 14
 //! newer ones (ARCH-117). Before that, once it has written [`FRESH_DAYS`] newer ones,
 //! [`Diagnostics::keep_incident_logs`] copies the day's lines within
-//! [`super::bundle::INCIDENT_MARGIN`] of a pinned finding's kept occurrences to a file of the
+//! [`super::log_files::INCIDENT_MARGIN`] of a pinned finding's kept occurrences to a file of the
 //! same name in [`KEPT_LOGS_DIR`], beside the store.
 //!
 //! - It runs with the watch ([`super::watch_by_itself`]), at start and every [`PRUNE_EVERY`],
@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use lil_platform::Env;
 use serde_json::{Value, json};
 
-use super::bundle::{incident_logs, log_files, read_near};
+use super::log_files::{incident_logs, log_files, log_name, read_near};
 use super::store::{PRUNE_EVERY, windows};
 use super::{Diagnostics, lock};
 use crate::store::{FailPoints, fsops};
@@ -195,6 +195,6 @@ impl Diagnostics {
 
 /// The date and process of a log's path.
 fn day_of(path: &Path) -> Option<(String, String)> {
-    let (process, date) = super::bundle::log_name(path.file_name()?.to_str()?)?;
+    let (process, date) = log_name(path.file_name()?.to_str()?)?;
     Some((date.to_string(), process.to_string()))
 }

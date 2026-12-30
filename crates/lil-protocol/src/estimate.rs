@@ -271,8 +271,8 @@ mod tests {
         assert_eq!(Spread::new(f64::NAN, 1.0), None);
     }
 
-    /// Checkpoint A conformance M-8: a `Spread` that `Spread::new` would refuse (only this
-    /// module can make one, its fields being private) counts as not estimated in `sum_part`.
+    /// A `Spread` that `Spread::new` would refuse (only this module can make one, its fields being
+    /// private) counts as not estimated in `sum_part`.
     #[test] // spec: CORE-161
     fn sum_part_counts_a_bad_figure_as_not_estimated() {
         let good = Spread::new(2.0, 5.0).unwrap();

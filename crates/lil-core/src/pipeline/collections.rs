@@ -535,7 +535,7 @@ pub async fn save(
     let lock = store.collections_lock();
     let _held = lock.lock().await;
     // A change that changes nothing never reaches the store's edit, which would create the file
-    // for the quick collection before its first save (review M-1).
+    // for the quick collection before its first save.
     let read = if create {
         None
     } else {
@@ -643,9 +643,9 @@ pub async fn save(
         let Some(copy) = &copy else {
             return Err(refusal(&refused, e));
         };
-        // As `delete` (audit H-1): the file is read again before the copy is dropped, and it
-        // goes only while the entry is still in the file: unchanged, or changed by an outside
-        // edit the edit refused. An entry gone from the file keeps its copy (task audit L-1).
+        // As `delete`: the file is read again before the copy is dropped, and it goes only while
+        // the entry is still in the file: unchanged, or changed by an outside edit the edit
+        // refused. An entry gone from the file keeps its copy.
         let was_refused = conflict.load(Ordering::SeqCst)
             || refused
                 .lock()
@@ -688,14 +688,14 @@ pub async fn save(
     })
 }
 
-/// How long an earlier delete's trash entry may be reused by a retry (audit L-1): a day by the
-/// store's clock, so a reused entry never purges much sooner than 30 days after the delete.
+/// How long an earlier delete's trash entry may be reused by a retry: a day by the store's clock,
+/// so a reused entry never purges much sooner than 30 days after the delete.
 const REUSE_WITHIN_SECS: i64 = 86_400;
 
 /// The trash entry an earlier attempt of this delete (or replace) left (module docs): same
 /// reason, original path and SHA-256, moved within the last day by the store's clock, and its
-/// payload exactly `bytes` (audit M-1: a record whose payload is missing or different is never
-/// reused); never `skip`.
+/// payload exactly `bytes` (a record whose payload is missing or different is never reused);
+/// never `skip`.
 async fn earlier_payload(
     store: &Store,
     reason: &str,
@@ -731,7 +731,7 @@ async fn earlier_payload(
 
 /// Deletes entry `id` (module docs): the trash payload first, then the YAML edit. Returns the
 /// trash record, the deleted entry and the warnings: an error the store reported after the
-/// edit had already taken the entry out of the file (the delete committed; audit H-1).
+/// edit had already taken the entry out of the file (the delete committed).
 ///
 /// # Errors
 /// `params.invalid` for the quick collection; `collection.unknown`; `store.hash_conflict` for
@@ -790,7 +790,7 @@ pub async fn delete(
             // Gone meanwhile (an outside edit): nothing left to take out.
             None => Ok(text.to_string()),
             // Changed meanwhile by an outside edit: the trash holds the entry as it was read,
-            // so the newer one is never taken out (review M-3).
+            // so the newer one is never taken out.
             Some(index) if file[index] != entry => {
                 refused.store(true, Ordering::SeqCst);
                 Err(StoreError::HashConflict {
@@ -815,9 +815,9 @@ pub async fn delete(
     else {
         return Ok((record, entry, Vec::new()));
     };
-    // The store may fail after its replace (audit H-1): the file is read again before anything
-    // is dropped, and the payload goes only while the entry is still in the file, unchanged
-    // (or the edit itself refused it).
+    // The store may fail after its replace: the file is read again before anything is dropped,
+    // and the payload goes only while the entry is still in the file, unchanged (or the edit
+    // itself refused it).
     match read_collections(store).await {
         Ok(now) if now.iter().any(|c| c.id == id) => {
             let dropped = if made_now && (refused.load(Ordering::SeqCst) || now.contains(&entry)) {
@@ -1103,7 +1103,7 @@ async fn resolve_one(
         }
         // A redirects file that doesn't read answers for every name with no live folder: such a
         // ref is `missing` here, with a warning, and the file is reported where it needs repair
-        // (`project.status`), so one damaged file never takes the collections down (audit M-2).
+        // (`project.status`), so one damaged file never takes the collections down.
         Err(e) if resolver.is_file_error(&e) => {
             let warning = format!(
                 "Refs with no asset folder of their own are shown as missing: {}",
@@ -1118,7 +1118,7 @@ async fn resolve_one(
     }
 }
 
-/// Checks the liveness of every ref's name in one batch (review M-5).
+/// Checks the liveness of every ref's name in one batch.
 async fn preload(resolver: &Resolver<'_>, refs: &[String]) {
     let names: Vec<(String, String)> = refs.iter().filter_map(|r| parse_name(r)).collect();
     resolver.preload_live(&names).await;
@@ -1242,7 +1242,7 @@ mod tests {
             bytes,
             "the same bytes every time"
         );
-        // A hand-written null and float are kept (audit L-2).
+        // A hand-written null and float are kept.
         let mut odd = c;
         odd.extra = vec![
             ("weight".into(), serde_json::json!(1.5)),

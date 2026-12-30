@@ -66,13 +66,14 @@ pub use query::{
 /// staleness rule, raises it too: the counts and the flag are stored, not derived at query time.
 pub const INDEX_SCHEMA_VERSION: i64 = 6;
 
-/// Paths parked after an unstable or locked read, at most (beyond that, the next rescan picks
-/// them up).
+/// Paths parked after an unstable or locked read, or while the store replaces the file, at most
+/// (beyond that, the next rescan picks them up).
 pub const PARKED_MAX: usize = 4096;
 /// A parked path still unstable after this many re-checks of the background tick
 /// ([`Index::retry_parked_due`]) is logged and left for the next rescan. The tick re-checks a
 /// path 1, 2, 4, 8 and 16 s apart, the first 1 s after it was parked: about 31 s in all. A
-/// watcher batch's re-check ([`Index::retry_parked`]) doesn't count.
+/// watcher batch's re-check ([`Index::retry_parked`]) doesn't count. A recorded file whose name
+/// is still free at the last one is gone, whatever stands beside it.
 pub const PARKED_RETRIES: u32 = 5;
 /// The jobs that may wait for the index actor.
 const QUEUE: usize = 1024;
@@ -165,8 +166,7 @@ impl FileState {
 /// What is at an asset folder's place on disk, `projects/<project>/assets/<asset_id>` under
 /// `root`, by its attributes alone (`GetFileAttributesW`: no listing of the parent, no handle,
 /// case-insensitive, a reparse point not followed). Only [`OnDisk::Absent`] says nothing is
-/// there; the ghost clean-up and `asset.accept_move` both fail closed on anything else (rulings
-/// T8 R1, R2-1).
+/// there; the ghost clean-up and `asset.accept_move` both fail closed on anything else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnDisk {
     /// `NotFound` (a missing parent folder gives it too): confirmed absent.
@@ -174,11 +174,23 @@ pub enum OnDisk {
     Folder,
     /// A file (or another non-folder entry) at the folder's name.
     File,
-    /// Any other error (access denied, a name that isn't a workspace path, …): unknown.
+    /// Any other error (access denied, a name that isn't a workspace path, …), or the whole
+    /// workspace folder is missing: unknown.
     Unknown,
 }
 
-/// [`OnDisk`] of the asset folder `projects/<project>/assets/<asset_id>` under `root`.
+/// Whether the workspace folder `root` is there now, following a link: the error says why it
+/// isn't. Without it nothing can be told of what it holds, and every path in it looks gone.
+fn workspace_folder(root: &Path) -> std::io::Result<()> {
+    if std::fs::metadata(lil_platform::fs::long_path(root))?.is_dir() {
+        Ok(())
+    } else {
+        Err(std::io::ErrorKind::NotADirectory.into())
+    }
+}
+
+/// [`OnDisk`] of the asset folder `projects/<project>/assets/<asset_id>` under `root`: unknown
+/// while `root` itself is missing.
 pub fn asset_folder_on_disk(root: &Path, project: &str, asset_id: &str) -> OnDisk {
     const DIRECTORY: u32 = 0x10;
     let Ok(rel) = WsPath::parse(&format!("projects/{project}/assets/{asset_id}")) else {
@@ -187,7 +199,9 @@ pub fn asset_folder_on_disk(root: &Path, project: &str, asset_id: &str) -> OnDis
     match lil_platform::fs::attributes(&rel.abs(root)) {
         Ok(attrs) if attrs & DIRECTORY != 0 => OnDisk::Folder,
         Ok(_) => OnDisk::File,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OnDisk::Absent,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && workspace_folder(root).is_ok() => {
+            OnDisk::Absent
+        }
         Err(_) => OnDisk::Unknown,
     }
 }
@@ -389,7 +403,8 @@ pub struct ReconcileReport {
     pub cloud_only: Vec<WsPath>,
     /// Manifests that don't parse or disagree with their folder.
     pub needs_repair: Vec<WsPath>,
-    /// Unstable or locked reads, re-checked later.
+    /// Unstable or locked reads, and files whose name is free only because the store is
+    /// replacing them: re-checked later.
     pub parked: Vec<WsPath>,
     /// Files on disk whose path `WsPath` refuses (a reserved Windows name such as `COM0.png`
     /// or `CONIN$`, or a path over the budget; Appendix E): still indexed, but no tool can
@@ -938,9 +953,9 @@ impl Index {
             .await
     }
 
-    /// The background tick's re-check (audit M-1): the parked paths whose re-check is due at
-    /// `now` (the index clock's monotonic time, [`Index::now`]) are re-checked. One still
-    /// unstable is due again 2, 4, 8 or 16 s later (the first was 1 s after parking); after [`PARKED_RETRIES`]
+    /// The background tick's re-check: the parked paths whose re-check is due at `now` (the
+    /// index clock's monotonic time, [`Index::now`]) are re-checked. One still unstable is due
+    /// again 2, 4, 8 or 16 s later (the first was 1 s after parking); after [`PARKED_RETRIES`]
     /// of these it is logged and dropped from the list, and the next rescan finds it by its
     /// changed identity.
     ///
@@ -1244,7 +1259,7 @@ impl Index {
     }
 
     /// How many assets each project has, by project, from one grouped count; a project
-    /// without assets isn't listed (`projects.list`, Checkpoint A store M5).
+    /// without assets isn't listed (`projects.list`).
     ///
     /// # Errors
     /// [`IndexError::Sql`] when the database fails.
@@ -1325,6 +1340,21 @@ impl Index {
             .await
     }
 
+    /// Whether the scan that called `path` missing is still right: its row says `missing`, and
+    /// no store write has settled it since. What the verification noted of the file's earlier
+    /// content is forgotten then, so the file is verified again when it comes back.
+    ///
+    /// # Errors
+    /// [`IndexError::Sql`] when the database fails.
+    pub(crate) async fn still_missing(&self, path: &WsPath) -> Result<bool, IndexError> {
+        let row = self.files_of_path(path).await?;
+        let missing = row.is_some_and(|row| row.state == FileState::Missing);
+        if missing {
+            lock(&self.mismatched).remove(&path_key(path.as_str()));
+        }
+        Ok(missing)
+    }
+
     /// Every SHA-256 the index's files hold, unverified rows included (a row can stay
     /// unverified indefinitely): what the thumbnail cache's clean-up keeps (APP-038; P4b-R36).
     ///
@@ -1360,6 +1390,23 @@ impl Index {
                     .map_err(|e| sql(&e))
             })
             .await
+    }
+
+    /// [`Index::manifests`], but only of a finished index: `None`, without a wait, until a run over
+    /// the whole workspace has succeeded since the open ([`Index::ready_result`]). Before that the
+    /// list may be empty or old, and nothing may be concluded from what isn't in it.
+    ///
+    /// The readiness is asked first, and the list read then is whole: a ready index never stops
+    /// being ready, and a rebuild that starts in between replaces the rows in one transaction, so
+    /// the list is the one from before it or the one from after it.
+    ///
+    /// # Errors
+    /// [`IndexError::Sql`] when the database fails.
+    pub async fn finished_manifests(&self) -> Result<Option<Vec<WsPath>>, IndexError> {
+        if *self.ready.borrow() != Readiness::Ready {
+            return Ok(None);
+        }
+        self.manifests().await.map(Some)
     }
 
     /// The first sealed or candidate file with the SHA-256 `sha256` (bare hex), a sealed one
@@ -1550,7 +1597,7 @@ impl Index {
         let key = path_key(path.as_str());
         lock(&self.mismatched).remove(&key);
         // A manifest gone `missing` (or back) changes which asset folders are live, and a file
-        // gone `missing` may complete a gone folder (ruling T8 I2).
+        // gone `missing` may complete a gone folder.
         let manifest = kind_of(path) == FileKind::Manifest || state == FileState::Missing;
         let root = self.root.clone();
         self.db

@@ -453,7 +453,7 @@ pub fn app_log_path(logs_dir: &Path, process: &str, unix_secs: i64) -> PathBuf {
 
 /// The last `lines` lines of the log at `path`, read from its last [`LOG_TAIL_BYTES`] while the
 /// app goes on writing it (Rust opens it with read, write and delete sharing, so the writer and
-/// the log's rotation are never held up; spike 14, Q4); `None` when it can't be read.
+/// the log's rotation are never held up; spike 14, Question 4); `None` when it can't be read.
 pub fn log_tail(path: &Path, lines: usize) -> Option<Vec<String>> {
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();

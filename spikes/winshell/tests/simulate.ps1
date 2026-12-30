@@ -13,7 +13,7 @@ What it checks:
   like Task 0's trimmed deploy, has platforms\qwindows.dll only: the on-screen grab is judged, and
   the missing offscreen plugin is recorded as "not tested";
 - nothing is ever copied into the deploy copy (no qoffscreen.dll from elsewhere);
-- no Process object or environment block in any record (fix round 4, N3-C2).
+- no Process object or environment block in any record.
 
 Nothing on this PC is touched: no Sandbox starts, no input is injected, no power request is held,
 no pop-up is shown. The only real processes are the fakes' windowless pings. Everything goes to a
@@ -84,7 +84,7 @@ try {
     Expect 'sandbox-checks.json' ($null -ne $runs) 'written and read back'
     if ($null -ne $runs) {
         Expect 'Sandbox runs' ((P $runs 'verdict') -eq 'PASS (Qt: on-screen grab only; offscreen not tested)' -and (P $runs 'pass') -eq $true) "verdict '$(P $runs 'verdict')'"
-        Expect 'runs requested recorded (scope-cut I1)' ((P $runs 'runs_requested') -eq 3) "runs_requested $(P $runs 'runs_requested')"
+        Expect 'runs requested recorded' ((P $runs 'runs_requested') -eq 3) "runs_requested $(P $runs 'runs_requested')"
         $rr = @(P $runs 'runs')
         Expect 'Sandbox runs' ($rr.Count -eq 3) "3 runs ($($rr.Count))"
         Expect 'Qt bar recorded' ("$(P $runs 'qt_bar')" -match 'on-screen grab only' -and "$(P $runs 'qt_bar')" -match 'no qoffscreen\.dll') "qt_bar: '$(P $runs 'qt_bar')'"
@@ -98,22 +98,22 @@ try {
             $stop2 = "$(P (P (P (P (P $rr[1] 'items') 'lifecycle') 'file') 'stop') 'method')"
             Expect 'Sandbox run 2 ended through its pinned object' ($stop2.StartsWith('Kill')) "stop: '$stop2'"
             $stop1 = "$(P (P (P (P (P $rr[0] 'items') 'lifecycle') 'file') 'stop') 'method')"
-            # Final review I1: the viewer client stays open after the Sandbox's own shutdown; the run
-            # records it and closes it (CloseMainWindow), so nothing is left for the next run.
+            # The viewer client stays open after the Sandbox's own shutdown; the run records it
+            # and closes it (CloseMainWindow), so nothing is left for the next run.
             $lf1 = P (P (P $rr[0] 'items') 'lifecycle') 'file'
             $closed1 = @(P $lf1 'client_close')
             $closed1 = @($closed1 | Where-Object { $_ })
-            Expect 'viewer client recorded and closed (I1)' (@(P $lf1 'lingering_after_stop') -contains 'WindowsSandboxRemoteSession' -and $closed1.Count -eq 1 -and (P $closed1[0] 'how') -eq 'CloseMainWindow' -and @(P $lf1 'lingering_after_close' | Where-Object { $_ }).Count -eq 0) "after stop: $(@(P $lf1 'lingering_after_stop') -join ','); closed: $(@($closed1 | ForEach-Object { P $_ 'how' }) -join ','); after close: $(@(P $lf1 'lingering_after_close') -join ',')"
-            Expect 'nothing left after any run (I1)' (@($rr | Where-Object { @(P (P (P (P $_ 'items') 'lifecycle') 'file') 'lingering_after_close' | Where-Object { $_ }).Count -gt 0 }).Count -eq 0) 'lingering_after_close empty in every run'
-            Expect 'Sandbox run 1 closed by itself, judged from its pinned processes (M11)' ($stop1 -eq 'shutdown /s /t 0 inside') "stop: '$stop1'"
+            Expect 'viewer client recorded and closed' (@(P $lf1 'lingering_after_stop') -contains 'WindowsSandboxRemoteSession' -and $closed1.Count -eq 1 -and (P $closed1[0] 'how') -eq 'CloseMainWindow' -and @(P $lf1 'lingering_after_close' | Where-Object { $_ }).Count -eq 0) "after stop: $(@(P $lf1 'lingering_after_stop') -join ','); closed: $(@($closed1 | ForEach-Object { P $_ 'how' }) -join ','); after close: $(@(P $lf1 'lingering_after_close') -join ',')"
+            Expect 'nothing left after any run' (@($rr | Where-Object { @(P (P (P (P $_ 'items') 'lifecycle') 'file') 'lingering_after_close' | Where-Object { $_ }).Count -gt 0 }).Count -eq 0) 'lingering_after_close empty in every run'
+            Expect 'Sandbox run 1 closed by itself, judged from its pinned processes' ($stop1 -eq 'shutdown /s /t 0 inside') "stop: '$stop1'"
             # The fakes report the host locked for the first two samples: run 1 records it, and
-            # with every item passing the run still passes (scope-cut I2).
+            # with every item passing the run still passes.
             $l1 = P (P (P $rr[0] 'items') 'lifecycle') 'file'
             $l3 = P (P (P $rr[2] 'items') 'lifecycle') 'file'
-            Expect 'host lock sampled (I2)' (@(P $l1 'host_locked_samples').Count -ge 3 -and (P $l1 'host_locked_at_start') -eq $true -and (P $l1 'host_locked_any') -eq $true -and (P $l3 'host_locked_any') -eq $false) "run 1: $(@(P $l1 'host_locked_samples').Count) samples, any $(P $l1 'host_locked_any'); run 3 any $(P $l3 'host_locked_any')"
-            Expect 'a lock with no failed item is still judged (I2)' ((P $rr[0] 'pass') -eq $true -and @(P $rr[0] 'host_locked_not_judged').Count -eq 0) "run 1 pass $(P $rr[0] 'pass')"
+            Expect 'host lock sampled' (@(P $l1 'host_locked_samples').Count -ge 3 -and (P $l1 'host_locked_at_start') -eq $true -and (P $l1 'host_locked_any') -eq $true -and (P $l3 'host_locked_any') -eq $false) "run 1: $(@(P $l1 'host_locked_samples').Count) samples, any $(P $l1 'host_locked_any'); run 3 any $(P $l3 'host_locked_any')"
+            Expect 'a lock with no failed item is still judged' ((P $rr[0] 'pass') -eq $true -and @(P $rr[0] 'host_locked_not_judged').Count -eq 0) "run 1 pass $(P $rr[0] 'pass')"
             $own = @(P (P (P (P (P $rr[0] 'items') 'lifecycle') 'file') 'started') 'own_procs')
-            Expect 'lifecycle record (N3-C2)' ($own.Count -ge 1 -and @($own | Where-Object { @($_.PSObject.Properties.Name | Where-Object { $_ -notin 'pid', 'name', 'start' }).Count -gt 0 }).Count -eq 0) "own_procs hold pid, name and start only ($($own.Count))"
+            Expect 'lifecycle record' ($own.Count -ge 1 -and @($own | Where-Object { @($_.PSObject.Properties.Name | Where-Object { $_ -notin 'pid', 'name', 'start' }).Count -gt 0 }).Count -eq 0) "own_procs hold pid, name and start only ($($own.Count))"
         }
         Expect 'host keep-awake' ((P $runs 'host_kept_awake') -eq $true) 'held for the runs'
         foreach ($n in 1..3) { Expect "lifecycle.json run $n" (Test-Path -LiteralPath (Join-Path $res "sandbox\run-$n\lifecycle.json")) 'kept' }

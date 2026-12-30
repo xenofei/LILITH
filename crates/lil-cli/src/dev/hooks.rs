@@ -293,8 +293,8 @@ pub fn privacy_scans(
 /// Runs `scan` (which returns printable finding lines) on every pushed ref. Any finding, or any
 /// scan that can't run, refuses the push. A finding reported for two refs is shown once; two
 /// findings of one ref that print alike (two different addresses on one line both mask to
-/// `j***@***`) both stay (ruling R37, M3): each printed line is kept as many times as the ref
-/// that has it most often.
+/// `j***@***`) both stay (ruling R37): each printed line is kept as many times as the ref that
+/// has it most often.
 pub fn privacy_pre_push(
     scans: &[PushScan],
     scan: &dyn Fn(&PushScan) -> Result<Vec<String>>,
@@ -679,6 +679,7 @@ mod tests {
                 kind: "modified".into(),
             }],
             warnings: vec![],
+            moved: Default::default(),
         })
     }
 
@@ -941,7 +942,7 @@ mod tests {
         assert_eq!(err.matches("a.txt:3").count(), 1, "{err}");
 
         // Two findings of one ref that print alike (two addresses that mask alike) both stay,
-        // and are still not doubled by a second ref (ruling R37, M3).
+        // and are still not doubled by a second ref (ruling R37).
         let twice = |_: &PushScan| -> Result<Vec<String>> {
             Ok(vec![
                 "a.txt:3: an e-mail address (j***@***)".into(),
@@ -1271,7 +1272,7 @@ mod tests {
         assert!(touches_branch("junk", "main"));
     }
 
-    // ---- fix round 1: C1 (main only moves forward) and minor 7 -----------------------------
+    // ---- main only moves forward -----------------------------------------------------------
 
     #[test]
     fn rollback_of_main_is_refused() {
@@ -1340,7 +1341,7 @@ mod tests {
         assert!(err.contains("every-push"), "{err}");
     }
 
-    // ---- fix round 1: C2 (branch detection) and I3 -----------------------------------------
+    // ---- branch detection ------------------------------------------------------------------
 
     #[test]
     fn head_ref_is_the_full_ref_even_with_a_tag_named_main() {
@@ -1373,7 +1374,7 @@ mod tests {
         assert_eq!(pre_merge_commit(&head_ref, "main"), Ok(()));
     }
 
-    // ---- fix round 1: I4 (the sh scripts) --------------------------------------------------
+    // ---- the sh scripts --------------------------------------------------------------------
 
     fn sh_available() -> bool {
         Command::new("sh")

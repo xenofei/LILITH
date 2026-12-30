@@ -167,7 +167,7 @@ function Get-SandboxProcesses {
 }
 
 # The pids of WindowsSandbox* processes. The ones that exist before this script starts a
-# Sandbox are never touched (fix round 1, I2).
+# Sandbox are never touched.
 function Get-SandboxPids {
     @(Get-Process | Where-Object { $_.Name -match '^WindowsSandbox' } | ForEach-Object { $_.Id })
 }
@@ -185,7 +185,7 @@ function Assert-NoSandboxRunning {
         if ($ids.Count -gt 0) { throw "A Windows Sandbox is already running ($($ids -join ', ')). Close it, then run this again." }
     } else {
         # Processes of the previous run's Sandbox may linger a little after its shutdown: up to
-        # 30 s is allowed for them to go (scope-cut review M11), then it refuses.
+        # 30 s is allowed for them to go, then it refuses.
         $names = 'WindowsSandbox', 'WindowsSandboxClient', 'WindowsSandboxRemoteSession'
         $deadline = (Get-Date).AddSeconds(30)
         while ((Get-Date) -lt $deadline -and @(Get-Process | Where-Object { $_.Name -in $names }).Count -gt 0) { Start-Sleep -Seconds 2 }
@@ -196,8 +196,8 @@ function Assert-NoSandboxRunning {
 
 # This run's own Sandbox processes, pinned (open handles) for Stop-Sandbox. They are kept here and
 # never in a record: ConvertTo-Json throws on a Start-Process object (its StartInfo.Environment),
-# takes seconds on a Get-Process one, and either would carry the whole environment block (fix
-# round 4, N3-C2). The record holds {pid, name, start} for each (Get-ProcRecord).
+# takes seconds on a Get-Process one, and either would carry the whole environment block. The
+# record holds {pid, name, start} for each (Get-ProcRecord).
 $script:SandboxPinned = @()
 $script:ConnectPinned = @()
 
@@ -217,7 +217,7 @@ function Get-OwnPids($Started) {
         if ($Started.own_pids -notcontains $p) {
             $Started.own_pids += $p
             # Pinned the moment it is first seen (an open handle, so a later stop can only reach
-            # this process; fix round 3, N2-C1). Its name is checked again on the pinned object.
+            # this process). Its name is checked again on the pinned object.
             $pp = Get-PinnedProcess $p '' $Started.started_at
             if ($null -ne $pp -and $pp.ProcessName -match '^WindowsSandbox') {
                 $script:SandboxPinned = @($script:SandboxPinned) + @($pp)
@@ -228,14 +228,14 @@ function Get-OwnPids($Started) {
     $fresh
 }
 
-# The viewer client `wsb connect` opens (final review I1). It stays open after the Sandbox itself has
-# shut down, so it is never counted as the Sandbox running, and Close-SandboxClients closes it.
+# The viewer client `wsb connect` opens. It stays open after the Sandbox itself has shut down, so
+# it is never counted as the Sandbox running, and Close-SandboxClients closes it.
 $ClientNames = @('WindowsSandboxRemoteSession')
 
 # With the CLI and an id: that id only. Otherwise: the run's own pinned WindowsSandbox* processes
-# (the launcher and its client) that are still running, the viewer client excepted (scope-cut
-# review M11; final review I1). A new WindowsSandbox* process that could not be pinned (another
-# user's, such as SYSTEM's) is not counted here; Get-SandboxLingering records its name.
+# (the launcher and its client) that are still running, the viewer client excepted. A new
+# WindowsSandbox* process that could not be pinned (another user's, such as SYSTEM's) is not
+# counted here; Get-SandboxLingering records its name.
 function Test-SandboxRunning($Started) {
     if ($Started.id) { return @(Get-WsbIds) -contains $Started.id }
     [void](Get-OwnPids $Started)
@@ -277,7 +277,7 @@ function Close-SandboxClients($Started) {
 }
 
 # The names of every WindowsSandbox* process that appeared after this run's start and still runs,
-# pinned or not (recorded in lifecycle.json; scope-cut review M11, final review I1).
+# pinned or not (recorded in lifecycle.json).
 function Get-SandboxLingering($Started) {
     @(@(Get-SandboxPids) | Where-Object { $_ -notin $Started.pids_before } | ForEach-Object { Get-ProcNameById $_ } | Where-Object { $_ } | Sort-Object -Unique)
 }
@@ -299,7 +299,7 @@ function Start-Sandbox([string]$WsbFile) {
         $id = [regex]::Match($out, '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}').Value
         # The logon command needs a user session: connect opens the Sandbox window.
         if ($id) {
-            # Pinned at its start (final review I1): closed after the run by Close-SandboxClients.
+            # Pinned at its start: closed after the run by Close-SandboxClients.
             $c = Start-Process -FilePath wsb -ArgumentList 'connect', '--id', $id -PassThru
             [void]$c.Handle
             $script:ConnectPinned = @($c)
@@ -378,7 +378,7 @@ function Build-Spike {
     } finally { Pop-Location }
 }
 
-# An empty folder, or a throw: a run is never judged on files an earlier run left (M3).
+# An empty folder, or a throw: a run is never judged on files an earlier run left.
 function New-EmptyDir([string]$Dir) {
     Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force -Path $Dir | Out-Null
@@ -387,8 +387,8 @@ function New-EmptyDir([string]$Dir) {
 
 function New-Bundle([string]$Dir, [string]$TestExe, [string[]]$Dlls, [int]$Run, [string]$DeploySandboxPath, [string]$Exe) {
     New-EmptyDir $Dir
-    # The marker inside.ps1's guard needs (fix round 1, I3). It exists only in the bundle,
-    # which only the Sandbox sees at C:\lil\in.
+    # The marker inside.ps1's guard needs. It exists only in the bundle, which only the Sandbox
+    # sees at C:\lil\in.
     Set-Content -Encoding ascii -Path (Join-Path $Dir 'in-sandbox.marker') -Value 'LILITH spike 11 Sandbox bundle'
     foreach ($sub in 'bin', 'vcrt', 'rusttest') { New-Item -ItemType Directory -Force -Path (Join-Path $Dir $sub) | Out-Null }
     Copy-Item (Join-Path $Spike 'inside.ps1') $Dir
@@ -419,7 +419,7 @@ function New-ResultsFolder([string]$Dir) {
 # ---------------------------------------------------------------- judging
 
 # Each item is judged here from the raw fields inside.ps1 recorded, as the bar says; the
-# `pass` inside.ps1 wrote is kept beside it as `inside_pass` only (fix round 1, M11).
+# `pass` inside.ps1 wrote is kept beside it as `inside_pass` only.
 $ExpectedArgument = '"lilspike:confirm/cf_0123456789abcdef"'
 $Judges = [ordered]@{
     toast      = { param($d) (P $d 'setting') -eq 'Enabled' -and (P $d 'history_has_tag') -eq $true }
@@ -461,10 +461,10 @@ function Judge-Run([string]$Res, [string]$Sfx = '') {
 # otherwise it holds nothing (--api none); either way its hidden window logs every suspend and
 # resume and any clock jump, with times. It watches this script's process and stops with it.
 # Its log and flags live under build\sandbox\host-power, not the user's profile.
-# It runs from a copy of winshell-core.exe and winshell-tool.exe in build\sandbox\host-power\bin-*
-# (fix round 4, m4): cargo can't replace target\release\winshell-core.exe while the core runs
-# from it, so Build-Spike would fail on stale binaries. When they aren't built yet, they are
-# built first (only that build runs before the keep-awake).
+# It runs from a copy of winshell-core.exe and winshell-tool.exe in
+# build\sandbox\host-power\bin-*: cargo can't replace target\release\winshell-core.exe while the
+# core runs from it, so Build-Spike would fail on stale binaries. When they aren't built yet, they
+# are built first (only that build runs before the keep-awake).
 $script:HostPower = $null
 function Start-HostPowerWatch([switch]$Hold) {
     $dir = Join-Path $Build 'host-power'
@@ -483,7 +483,7 @@ function Start-HostPowerWatch([switch]$Hold) {
     try { $r = Invoke-ToolAt (Join-Path $copy 'winshell-tool.exe') spawn '--' (Join-Path $copy 'winshell-core.exe') power --api $(if ($Hold) { 'request' } else { 'none' }) --max-secs 43200 --parent-pid "$PID" --out $out }
     finally { Remove-Item Env:\WINSHELL_LOG_DIR -ErrorAction SilentlyContinue }
     $p = $null
-    # Pinned by its pid and creation time (fix round 4, m1).
+    # Pinned by its pid and creation time.
     $created = Get-SpawnCreated $r
     if ($r -and $r.PSObject.Properties['pid'] -and $created -ne 0) { $p = Get-PinnedProcess ([int]$r.pid) '' ([datetime]::MinValue) $created }
     $script:HostPower = [pscustomobject]@{ Process = $p; Out = $out; Dir = $dir; Hold = [bool]$Hold }
@@ -518,8 +518,8 @@ function Get-RunSleep([long]$FromMs, [long]$ToMs) {
     Get-SleepInWindow @(P $doc 'events') $kernel $FromMs $ToMs
 }
 
-# -Simulate (fix round 4): the fakes replace every Windows call and redirect the paths; the
-# main part below then runs as it does for the owner.
+# -Simulate: the fakes replace every Windows call and redirect the paths; the main part below then
+# runs as it does for the owner.
 if ($Simulate) { . (Join-Path $PSScriptRoot 'tests\sim-fakes.ps1') -SimFor 'run-sandbox' }
 
 if ($Preflight) {
@@ -596,11 +596,11 @@ try {
         $procs = @()
         $startedAt = $null
         $doneAt = $null
-        # The host's lock state, sampled read-only (WTSQuerySessionInformation) through both waits
-        # (scope-cut review I2): recorded, not controlled.
+        # The host's lock state, sampled read-only (WTSQuerySessionInformation) through both
+        # waits: recorded, not controlled.
         $lockSamples = [System.Collections.Generic.List[object]]::new()
         $sampleLock = { $lockSamples.Add([ordered]@{ t_s = [int]((Get-Date) - $t0).TotalSeconds; locked = (Get-SessionLocked) }) }
-        # Ctrl+C or a throw still stops this run's Sandbox (fix round 1, M1).
+        # Ctrl+C or a throw still stops this run's Sandbox.
         try {
             Assert-NoSandboxRunning
             & $sampleLock
@@ -628,7 +628,7 @@ try {
                 Say 'Interrupted: stopping the Sandbox this run started.' 'Red'
                 $stop = Stop-Sandbox $started -Now
             }
-            # The viewer client stays open after the Sandbox has shut down (final review I1).
+            # The viewer client stays open after the Sandbox has shut down.
             $lingeringAfterStop = $(if ($started) { @(Get-SandboxLingering $started) } else { @() })
             $clientClose = $(if ($started) { @(Close-SandboxClients $started) } else { @() })
         }
@@ -660,7 +660,7 @@ try {
         $items = Judge-Run $res
         $items['lifecycle'] = [ordered]@{ pass = $lifecyclePass; file = $lifecycle }
         $judgement = Get-SandboxRunPass $items $lifecycle.host_locked_any
-        # A run during which the PC slept says nothing about the Sandbox (review N-I1).
+        # A run during which the PC slept says nothing about the Sandbox.
         $sleep = Get-RunSleep $t0ms ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
         $interrupted = $sleep.slept
         if ($interrupted) { Say '  interrupted by sleep: this run is not judged' 'Yellow' }
@@ -684,7 +684,7 @@ finally {
     if ($null -ne $summary) {
         $v = Get-SandboxVerdict @($summary.runs) $Runs
         $summary.pass = $v -eq 'PASS'
-        # The Qt bar is half-tested here (scope-cut review M6): the verdict says so itself.
+        # The Qt bar is half-tested here: the verdict says so itself.
         $summary.verdict = $(if ($summary.pass) { 'PASS (Qt: on-screen grab only; offscreen not tested)' } else { $v })
         $summary.qt_bar = $QtBarNote
         $summary.host_power = $hp; $summary.host_kept_awake = [bool]$KeepAwake

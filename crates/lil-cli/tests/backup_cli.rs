@@ -34,8 +34,8 @@ const PHASES: [&str; 5] = [
     "Getting ready",
     "Backing up files",
     "Catching files that changed",
-    "Removing old backups",
     "Checking the backups",
+    "Removing old backups",
 ];
 
 /// A registered default workspace, and the two drive records BLUE then RED appended to
@@ -227,6 +227,14 @@ impl Drives {
     /// The stand-in's script from now on: `script(front)`, the `init` rows used up already.
     fn script(&self, front: &[Value]) {
         write_file(&self.script, script(front).to_string().as_bytes());
+    }
+
+    /// Unplugs the drive labelled `label`.
+    fn unplug(&self, label: &str) {
+        let text = std::fs::read_to_string(&self.volumes).unwrap();
+        let mut rows: Vec<Value> = serde_json::from_str(&text).unwrap();
+        rows.retain(|v| v["label"] != label);
+        write_file(&self.volumes, Value::Array(rows).to_string().as_bytes());
     }
 
     /// Unplugs every drive.
@@ -545,6 +553,94 @@ fn a_failed_backup_says_why_and_the_next_drive_still_runs() {
         blue["last_run"]["detail"], "restic ended with code 1.",
         "{answer}"
     );
+}
+
+/// With one of two drives connected, a run with none named skips the other, says so and exits
+/// 0; the one named still fails. With neither connected none is skipped and both fail: exit 1.
+#[test] // spec: OPS-078
+fn run_skips_a_drive_that_isnt_connected_while_another_is() {
+    let d = Drives::new(&["BLUE", "RED"], &[]);
+    d.unplug("BLUE");
+    let out = d.env.lil(&["backup", "run"]);
+    assert_eq!(out.code, 0, "{out:?}");
+    printed_words("lil backup run", &out);
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert_eq!(
+        outcome_lines(&out.stdout),
+        [
+            "BLUE: not connected, so it was skipped.",
+            "Backed up to RED: 1.5 KiB added."
+        ],
+        "{out:?}"
+    );
+
+    let out = d.env.lil(&["backup", "run", "--destination", &d.ids[0]]);
+    assert_eq!(out.code, 1, "{out:?}");
+    let lines = outcome_lines(&out.stdout);
+    let failed = lines[0].to_string();
+    assert!(failed.starts_with("BLUE: "), "{out:?}");
+    assert!(!out.stdout.contains("skipped"), "{out:?}");
+
+    d.unplug_all();
+    let out = d.env.lil(&["backup", "run"]);
+    assert_eq!(out.code, 1, "{out:?}");
+    assert_eq!(
+        outcome_lines(&out.stdout),
+        [failed.clone(), failed.replace("BLUE", "RED")],
+        "{out:?}"
+    );
+}
+
+/// Only an unplugged drive is skipped. One that is plugged in but whose backup folder is gone or
+/// holds another's marker, or that a copy on another volume stands for, is tried and says why it
+/// failed, and the other drive is still backed up: exit 1. `lil backup status` says too which of
+/// them is connected.
+#[test] // spec: OPS-051, OPS-078
+fn run_never_skips_a_drive_at_fault() {
+    let d = Drives::new(&["BLUE", "RED"], &[]);
+    let root = d.env.root().join("drives").join("BLUE");
+    let (folder, aside) = (root.join("LILITH-Backups"), root.join("aside"));
+    let marker = folder.join("5f1e00aa").join(".lilith-destination.json");
+    let own = std::fs::read(&marker).unwrap();
+    let anothers =
+        json!({"id": "dst_77770000", "repo_id": "5f1e00cc", "created": "2026-12-01T10:00:00Z"});
+    for case in ["folder gone", "marker of another", "copy elsewhere"] {
+        match case {
+            "folder gone" => std::fs::rename(&folder, &aside).unwrap(),
+            "marker of another" => write_file(&marker, anothers.to_string().as_bytes()),
+            _ => {
+                let red = d.env.root().join("drives").join("RED");
+                let rows = json!([volume(3, "BLUE", &root), volume(2, "RED", &red)]);
+                write_file(&d.volumes, rows.to_string().as_bytes());
+            }
+        }
+        let (says, now) = if case == "copy elsewhere" {
+            (
+                "BLUE: The backup drive BLUE isn't connected. Connect it, then back up again.",
+                "BLUE: No backups yet; not connected",
+            )
+        } else {
+            (
+                "BLUE: The backup drive BLUE is connected, but LILITH's backups aren't on it. \
+                 Nothing was written to it.",
+                "BLUE: No backups yet; connected, but its backups weren't found",
+            )
+        };
+        let out = d.env.lil(&["backup", "status"]);
+        printed_words("lil backup status", &out);
+        assert_eq!(out.stdout.lines().nth(1), Some(now), "{case}: {out:?}");
+        let out = d.env.lil(&["backup", "run"]);
+        assert_eq!(out.code, 1, "{case}: {out:?}");
+        assert_eq!(
+            outcome_lines(&out.stdout),
+            [says, "Backed up to RED: 1.5 KiB added."],
+            "{case}: {out:?}"
+        );
+        if case == "folder gone" {
+            std::fs::rename(&aside, &folder).unwrap();
+        }
+        write_file(&marker, &own);
+    }
 }
 
 /// `list` prints a drive's backups newest first, one line each; an id that isn't a destination,

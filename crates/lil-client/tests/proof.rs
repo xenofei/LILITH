@@ -696,9 +696,9 @@ fn a_holder_at_the_clients_own_level_passes_the_proof_outside_the_threat_model()
 /// The access masks a Low process might open a pipe with, each on its own and exactly (through
 /// `NtCreateFile`). The DACL lets this user through (`GA`), and the label's no-write-up alone
 /// doesn't stop `GENERIC_READ`, `FILE_EXECUTE`, `SYNCHRONIZE` or `FILE_READ_ATTRIBUTES`: only a
-/// label that also has no-read-up and no-execute-up does (CP-03, NF-04). With `NWNR` alone
-/// `FILE_EXECUTE` and `SYNCHRONIZE` connect, and with `NW` alone every mask but 0 does; a mask of
-/// 0 is refused by the kernel whatever the label says.
+/// label that also has no-read-up and no-execute-up does. With `NWNR` alone `FILE_EXECUTE` and
+/// `SYNCHRONIZE` connect, and with `NW` alone every mask but 0 does; a mask of 0 is refused by
+/// the kernel whatever the label says.
 const LOW_MASKS: [(&str, u32); 5] = [
     ("GENERIC_READ", 0x8000_0000),
     ("FILE_EXECUTE", 0x20),

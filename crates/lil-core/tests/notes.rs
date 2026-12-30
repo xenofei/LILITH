@@ -2029,10 +2029,10 @@ async fn a_run_with_no_status_is_open_everywhere() {
     fx.shutdown().await;
 }
 
-/// Review m2: the three other sites of the open-run rule read a run with no `status` as open:
-/// a status-less run targeting the approved version's patch makes `asset.get`'s
-/// `proposed_bump` `patch`, its inputs are in `uses`, and a run started beside it keeps
-/// targeting that patch (no new work after the approval).
+/// The three other sites of the open-run rule read a run with no `status` as open: a status-less
+/// run targeting the approved version's patch makes `asset.get`'s `proposed_bump` `patch`, its
+/// inputs are in `uses`, and a run started beside it keeps targeting that patch (no new work
+/// after the approval).
 #[tokio::test] // spec: CORE-180, CORE-177
 async fn a_run_with_no_status_proposes_its_patch_lists_its_inputs_and_keeps_its_target() {
     let fx = Fx::new();

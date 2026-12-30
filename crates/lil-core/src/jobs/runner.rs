@@ -31,6 +31,7 @@ use lil_protocol::estimate::{Estimate, UnknownReason, WallPart};
 use lil_protocol::{
     ErrorBody, ErrorCategory, Outcome, RetryPolicy, SpanKind, SpanStatus, ToolOutput, args_hash,
 };
+use lil_schema::time::parse_rfc3339_ms;
 use serde_json::{Value, json};
 use tokio::sync::{OnceCell, watch};
 use tokio_util::sync::CancellationToken;
@@ -346,7 +347,7 @@ struct Queue {
 /// A queued job's place in `jobs.list {order: "queue"}`, compared field by field in this
 /// order; its text form is the queue order's cursor (`q.<lane>.<held>.<class>.<not head>.
 /// <order_key>.<job_id>`), so a page goes on after the last job's place even when the queue
-/// changed meanwhile (review fix M-1).
+/// changed meanwhile.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct QueuePlace {
     lane: usize,
@@ -430,7 +431,7 @@ pub(crate) struct Shared {
     /// shutdown step's wait).
     changed: watch::Sender<u64>,
     recovered: Mutex<HashMap<String, Arc<OnceCell<()>>>>,
-    /// The order counter was raised to the suite `state.db`'s high-water mark (N4).
+    /// The order counter was raised to the suite `state.db`'s high-water mark.
     order_seeded: OnceCell<()>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The engine ids of the jobs taken up again from an earlier core run (ruling P3-R21):
@@ -694,8 +695,8 @@ impl Shared {
     /// `a`'s 0-based place among its lane's queued jobs of every scope that the lane
     /// dispatches in their turn, when it is one of them (Appendix G "Queue position"): a job a
     /// restart holds is never picked until it is released, so it has no place and isn't
-    /// counted ahead of another (review fix I-1); a lane reason holds every job of its classes
-    /// alike, so a job it holds keeps its place.
+    /// counted ahead of another; a lane reason holds every job of its classes alike, so a job it
+    /// holds keeps its place.
     fn queue_position(q: &Queue, a: &Active) -> Option<u32> {
         let in_turn = |o: &Active| o.queued() && !o.restart_held;
         if !in_turn(a) {
@@ -759,7 +760,7 @@ impl Shared {
 
     /// A job's summary as its submission returns it: one a lane's reason holds already shows
     /// `queue_paused` with those reasons, its `status_seq` ending in that step, as its row does a
-    /// moment later, so the result never says `waiting` first (Checkpoint A walkthrough, ODD-1).
+    /// moment later, so the result never says `waiting` first.
     fn submitted_summary(&self, row: &JobRow) -> JobSummary {
         let live = self.live_of(&row.job_id);
         let held = live.as_ref().is_some_and(|l| !l.pause_reasons.is_empty());
@@ -958,9 +959,9 @@ impl Shared {
     /// Who a job's store writes are for (CORE-040; P4b-R29): its `started_by`'s
     /// ([`StartedBy::writer`]); a retry's is the stricter of that and the writer of the job it
     /// retries, `retry_of` followed to the first job that isn't a retry, so it is `Owner` only
-    /// when every job on the way is yours (audit L-2: `job.retry` runs the original arguments
-    /// again, and an agent's retry of your job is still an agent's). A job on the way that
-    /// can't be read gives `Other` (fail closed).
+    /// when every job on the way is yours (`job.retry` runs the original arguments again, and an
+    /// agent's retry of your job is still an agent's). A job on the way that can't be read gives
+    /// `Other` (fail closed).
     async fn job_writer(
         &self,
         scope: &Scope,
@@ -1252,8 +1253,8 @@ impl Shared {
             let id = self.ids.id("j");
             let (key_scope, idem_key) = idem.unzip();
             let idem_scope = key_scope.or(caller_scope);
-            // N5: a re-run of a job whose withdrawn prompt was never known gone keeps its id,
-            // so its first post waits for that prompt (Appendix G "Withdrawal").
+            // A re-run of a job whose withdrawn prompt was never known gone keeps its id, so its
+            // first post waits for that prompt (Appendix G "Withdrawal").
             let withdrawn_id = match &retry_of {
                 Some(of) => record::get(scope.db(), of)
                     .await
@@ -1427,7 +1428,7 @@ impl Shared {
     /// the time in microseconds, so first in, first out holds across scopes and restarts. Its
     /// high-water mark is kept in the suite `state.db` (read at the first submission of a
     /// run, raised with each), so a clock set back across a restart never gives a newer job
-    /// a lower key (N4). A mark that can't be read or written is logged; the keys still come.
+    /// a lower key. A mark that can't be read or written is logged; the keys still come.
     async fn order_keys(&self, n: usize) -> Vec<i64> {
         self.order_seeded
             .get_or_init(|| async {
@@ -2033,10 +2034,10 @@ impl Shared {
         events.end_span(&job);
     }
 
-    /// A job whose attempt couldn't be persisted (I8, CORE-120): its handler never ran. It is
-    /// written `failed` with `error`, and only once that write is in do its completions run
-    /// (with a [`super::never_started`] outcome); when the database refuses that too, the row
-    /// is left for the next start's recovery, which runs them.
+    /// A job whose attempt couldn't be persisted (CORE-120): its handler never ran. It is written
+    /// `failed` with `error`, and only once that write is in do its completions run (with a
+    /// [`super::never_started`] outcome); when the database refuses that too, the row is left for
+    /// the next start's recovery, which runs them.
     async fn fail_unstarted(self: &Arc<Self>, info: &Info, error: ErrorBody) {
         if let Some(a) = self.queue().jobs.get_mut(info.id.as_str()) {
             a.completing = true;
@@ -2093,8 +2094,8 @@ impl Shared {
     /// reached its engine ([`Shared::hold_if_paused`]), leaves its lane and waits again: its
     /// row was written (`queue_paused`; a withdrawn prompt's id moved to `withdrawn_id`), and
     /// its next attempt posts a new prompt only once an old one is gone (CORE-120). A job
-    /// cancelled meanwhile (N1: a `job.cancel` while the hold was written) ends `cancelled`
-    /// now, as attempt `attempt`, instead of waiting held.
+    /// cancelled meanwhile (a `job.cancel` while the hold was written) ends `cancelled` now, as
+    /// attempt `attempt`, instead of waiting held.
     async fn requeue_withdrawn(self: &Arc<Self>, info: &Info, attempt: u32) {
         let cancelling = {
             let mut q = self.queue();
@@ -2505,11 +2506,11 @@ impl Shared {
         true
     }
 
-    /// `JobCtx::late_withdrawn` (recommendation B, plan 4a ruling, 2026-10-24): running job
-    /// `id`'s prompt, whose withdrawal's delete went unseen, is gone after all. It ends the
-    /// way a withdrawn attempt does: its row moves the id to `withdrawn_id` and shows
-    /// `queue_paused` while a reason of its lane covers it (counted as withdrawn), else
-    /// `waiting`; the next attempt's gone-check keeps the work once.
+    /// `JobCtx::late_withdrawn` (plan 4a ruling, 2026-10-24): running job `id`'s prompt, whose
+    /// withdrawal's delete went unseen, is gone after all. It ends the way a withdrawn attempt
+    /// does: its row moves the id to `withdrawn_id` and shows `queue_paused` while a reason of
+    /// its lane covers it (counted as withdrawn), else `waiting`; the next attempt's gone-check
+    /// keeps the work once.
     pub(crate) async fn late_withdrawn(&self, id: &str, prompt_id: &str) {
         let (scope, lane, held) = {
             let mut q = self.queue();
@@ -2517,8 +2518,8 @@ impl Shared {
             let Some(a) = jobs.get_mut(id) else {
                 return;
             };
-            // A withdrawal still deciding is taken over (M1): it changes only a `Deciding`
-            // value, and its engine call sees the attempt's `cancel_sent` and doesn't withdraw.
+            // A withdrawal still deciding is taken over: it changes only a `Deciding` value, and
+            // its engine call sees the attempt's `cancel_sent` and doesn't withdraw.
             if !a.running
                 || a.completing
                 || a.cancelling
@@ -2550,8 +2551,8 @@ impl Shared {
         }
     }
 
-    /// Counts one withdrawn prompt of `lane`'s pause, only while the lane is still paused (M2:
-    /// a withdrawal decided after a resume reset the count belongs to no pause).
+    /// Counts one withdrawn prompt of `lane`'s pause, only while the lane is still paused (a
+    /// withdrawal decided after a resume reset the count belongs to no pause).
     fn count_withdrawn(q: &mut Queue, lane: Lane) {
         let state = &mut q.lanes[lane.index()];
         if !state.reasons.is_empty() {
@@ -2569,8 +2570,8 @@ impl Shared {
         })
     }
 
-    /// `JobCtx::withdraw_waited_out` (NF-24, CORE-160; Appendix H "Jobs"): while a reason of its
-    /// lane covers running job `id`, which is waiting out `prompt_id`, the prompt of the job it
+    /// `JobCtx::withdraw_waited_out` (CORE-160; Appendix H "Jobs"): while a reason of its lane
+    /// covers running job `id`, which is waiting out `prompt_id`, the prompt of the job it
     /// re-runs, that prompt is withdrawn as a pause withdraws a pending one
     /// ([`Shared::withdraw_one`]: the engine's [`Withdraw`], the fail point, the row, the
     /// count, the attempt's end). A job with external side effects, or one ending, cancelled,
@@ -2926,8 +2927,8 @@ impl Shared {
     }
 
     /// `{kind: "queue", state}` on `jobs` (Appendix G), when `lane`'s state changed since it
-    /// was last published (Checkpoint A I2). Published under the queue lock, so the events go
-    /// out in the order the states were taken.
+    /// was last published. Published under the queue lock, so the events go out in the order the
+    /// states were taken.
     fn publish_queue(&self, lane: Lane) {
         let mut q = self.queue();
         let state = Self::lane_state(&q, lane);
@@ -2967,8 +2968,8 @@ impl Shared {
     /// its `abort` means anything: an error is logged and the withdrawal goes on), its row
     /// changes: the engine id moves to `withdrawn_id`, kept until the next attempt knows the
     /// old prompt gone (CORE-120), and it is `queue_paused` (Appendix G "Withdrawal").
-    /// `waited_out` (NF-24, [`Shared::withdraw_waited_out`]) names the earlier prompt a retry
-    /// waits out instead of the row's own engine id. The engine's answer comes back.
+    /// `waited_out` ([`Shared::withdraw_waited_out`]) names the earlier prompt a retry waits out
+    /// instead of the row's own engine id. The engine's answer comes back.
     async fn withdraw_one(self: &Arc<Self>, id: &str, waited_out: Option<&str>) -> WithdrawOutcome {
         let decided = |me: &Self, w: Withdrawal| {
             if let Some(a) = me.queue().jobs.get_mut(id)
@@ -3004,7 +3005,7 @@ impl Shared {
         let outcome = withdrawer.withdraw(&job, &external_id).await;
         if outcome != WithdrawOutcome::Withdrawn {
             // A waited-out prompt is asked about at each poll: only an answer that changes
-            // something is logged (fix round 1, M4).
+            // something is logged.
             if waited_out.is_none() || outcome == WithdrawOutcome::AlreadyStarted {
                 tracing::info!(job_id = id, outcome = ?outcome, "a paused lane's prompt was not withdrawn; it runs on");
             }
@@ -3014,8 +3015,8 @@ impl Shared {
         if let Err(e) = self.failpoints.hit("jobs.after_withdraw") {
             tracing::info!(job_id = id, error = %e, "fail point jobs.after_withdraw");
         }
-        // Only while still deciding: a late "gone" may have taken the withdrawal over (M1),
-        // and then its row and count are that path's.
+        // Only while still deciding: a late "gone" may have taken the withdrawal over, and then
+        // its row and count are that path's.
         {
             let mut q = self.queue();
             match q.jobs.get_mut(id) {
@@ -3048,8 +3049,8 @@ impl Shared {
 
     /// Whether a restart holds `row` ([`holdable`]); for a retry still waiting for the prompt
     /// of the job it re-runs, only when that job has no external side effects either
-    /// (controller ruling, audit fix round 1: such work stays your decision after a restart).
-    /// A row of that job that can't be read counts as having them.
+    /// (such work stays your decision after a restart). A row of that job that can't be read
+    /// counts as having them.
     async fn restart_holds(&self, row: &JobRow, scope: &Scope) -> bool {
         if !holdable(row) {
             return false;
@@ -3076,7 +3077,7 @@ impl Shared {
         };
         // The restart hold (P4a-R41): a job that never reached an engine stays queued, so the
         // next start holds it rather than failing it. A retry still waiting for the prompt of
-        // the job it re-runs is one, though its attempt runs (audit L2).
+        // the job it re-runs is one, though its attempt runs.
         if (!started || row.waits_for_earlier_prompt())
             && self.restart_holds(&row, &info.scope).await
         {
@@ -3180,13 +3181,11 @@ const RESTORE_KIND: &str = "backup.restore";
 /// Whether a restart holds `row` (P4a-R41; Appendix G "Restart hold"): a queued job that never
 /// reached an engine (`waiting`, `waiting_for_vram` or `queue_paused`, and no engine id),
 /// other than a director task, a restore ([`RESTORE_KIND`], Appendix L) and a job the core
-/// submitted itself (Checkpoint A M2). A retry
-/// still waiting for the prompt of the job it re-runs (`submitting` with `retry_of` and
-/// `withdrawn_id`, [`JobRow::waits_for_earlier_prompt`]) and no engine id of its own is one
-/// too (audit L2): its prompt id is persisted before it is posted (CORE-120), so it posted
+/// submitted itself. A retry still waiting for the prompt of the job it re-runs (`submitting`
+/// with `retry_of` and `withdrawn_id`, [`JobRow::waits_for_earlier_prompt`]) and no engine id of
+/// its own is one too: its prompt id is persisted before it is posted (CORE-120), so it posted
 /// nothing, and its next attempt asks about `withdrawn_id` before it posts. Such a retry with
-/// external side effects is not (controller ruling: [`Shared::restart_holds`] also checks the
-/// job it re-runs).
+/// external side effects is not ([`Shared::restart_holds`] also checks the job it re-runs).
 fn holdable(row: &JobRow) -> bool {
     row.status == JobStatus::Queued
         && (never_ran(row.substatus)
@@ -3208,8 +3207,8 @@ fn cores_own(row: &JobRow) -> bool {
 /// A job with external side effects whose work may have happened is `interrupted_unknown`,
 /// never plain `interrupted`: it was `submitting`, `executing`, `ingesting` or `cancelling` (an
 /// engine job or not, ruling P3-R29), or its row holds an engine id (a recovery that couldn't take it up, an
-/// adopted job waiting for its turn; ruling P3-R21, Task 12 re-review N4). Either way the row
-/// gets [`stopped_error`] in place of any earlier attempt's error.
+/// adopted job waiting for its turn; ruling P3-R21). Either way the row gets [`stopped_error`] in
+/// place of any earlier attempt's error.
 fn interrupt_change(row: &JobRow, now: i64) -> Change {
     let maybe_sent = matches!(
         row.substatus,
@@ -3520,7 +3519,7 @@ impl Jobs {
         let s = &self.shared;
         let row = self.row_of(caller, id).await?;
         // The bundle's `job.json` keeps the whole result, the executed graph included: the
-        // one summary that does (review fix M-9; `get` serves the shown one).
+        // one summary that does (`get` serves the shown one).
         let mut summary = s.summary(&row);
         summary.result.clone_from(&row.result);
         // Never a path, though (Appendix L "Paths").
@@ -3575,7 +3574,7 @@ impl Jobs {
         let since = match &f.since {
             None => None,
             Some(t) => Some(
-                rfc3339_ms(t)
+                parse_rfc3339_ms(t)
                     .map(|ms| ms.div_euclid(1000) - i64::from(ms.rem_euclid(1000) != 0))
                     .ok_or_else(|| {
                         params_invalid(format!("since {t:?} is not an RFC 3339 time"), trace_id)
@@ -3588,7 +3587,7 @@ impl Jobs {
             .map_err(|e| state_unavailable(&e, trace_id))?;
         if queue_order {
             // The jobs after the cursor's place, read a page (and one more) at a time and only
-            // those, without their arguments (review fixes M-1, M-2).
+            // those, without their arguments.
             let wanted: Vec<(QueuePlace, String)> = s
                 .queued_in_order(&scope)
                 .into_iter()
@@ -4030,7 +4029,7 @@ impl Jobs {
                     .map_err(|e| state_unavailable(&e, trace_id))?
                     .into_iter()
                     .filter(|r| {
-                        // The core's own jobs are nobody's to cancel this way (Checkpoint A M2).
+                        // The core's own jobs are nobody's to cancel this way.
                         !cores_own(r)
                             && r.idem_scope
                                 .as_deref()
@@ -4141,8 +4140,8 @@ impl Jobs {
         tracing::info!(lane = lane.wire(), reason = why.wire(), "a lane is paused");
         s.pump();
         s.publish_queue(lane);
-        // The pause answers at once (N2): each withdrawal asks ComfyUI on its own, and the
-        // lane's state is published again once it is decided.
+        // The pause answers at once: each withdrawal asks ComfyUI on its own, and the lane's
+        // state is published again once it is decided.
         for id in withdraw {
             let s = s.clone();
             tokio::spawn(async move {
@@ -4521,45 +4520,17 @@ impl SnapshotProvider for JobSnapshots {
     }
 }
 
-/// Unix milliseconds of an RFC 3339 time, `Z` or an offset `+HH:MM`/`-HH:MM` (`jobs.list`'s
-/// `since`, Appendix G).
-fn rfc3339_ms(s: &str) -> Option<i64> {
-    if s.ends_with('Z') {
-        return crate::telemetry::parse_ts(s);
-    }
-    let at = s.len().checked_sub(6)?;
-    let (time, offset) = (s.get(..at)?, s.get(at..)?.as_bytes());
-    let sign = match offset[0] {
-        b'+' => 1,
-        b'-' => -1,
-        _ => return None,
-    };
-    let digits = |r: std::ops::Range<usize>| -> Option<i64> {
-        let part = &offset[r];
-        part.iter()
-            .all(u8::is_ascii_digit)
-            .then(|| std::str::from_utf8(part).ok()?.parse().ok())?
-    };
-    let (h, m) = (digits(1..3)?, digits(4..6)?);
-    if offset[3] != b':' || h > 23 || m > 59 {
-        return None;
-    }
-    let utc = crate::telemetry::parse_ts(&format!("{time}Z"))?;
-    Some(utc - sign * (h * 60 + m) * 60_000)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use lil_platform::fs::SystemProbe;
     use lil_testkit::{FakeClock, SeqIds, TestEnv};
 
-    /// Audit L2 (P4a-R41, CORE-120): the restart hold takes a retry still waiting for the
-    /// prompt of the job it re-runs (it posted nothing of its own), only without external side
-    /// effects (controller ruling: such work stays your decision), and no other shape it
-    /// didn't take before: never a job with an engine id of its
-    /// own, a `submitting` job without both `retry_of` and `withdrawn_id`, a job in its engine
-    /// or ending, a director task, or a job the core submitted itself.
+    /// The restart hold (P4a-R41, CORE-120) takes a retry still waiting for the prompt of the job
+    /// it re-runs (it posted nothing of its own), only without external side effects (such work
+    /// stays your decision), and no other shape it didn't take before: never a job with an engine
+    /// id of its own, a `submitting` job without both `retry_of` and `withdrawn_id`, a job in its
+    /// engine or ending, a director task, or a job the core submitted itself.
     #[test] // spec: ARCH-022, CORE-160, CORE-120, CORE-128
     fn the_restart_hold_takes_a_retry_waiting_for_an_earlier_prompt_and_nothing_else_new() {
         let waiting = |change: &dyn Fn(&mut JobRow)| {
@@ -4695,8 +4666,8 @@ mod tests {
         }
     }
 
-    /// Re-review M-2: `jobs.list` reads its rows without their arguments, in both orders, and
-    /// a queue-order page reads at most `limit + 1` rows, whatever the queue holds.
+    /// `jobs.list` reads its rows without their arguments, in both orders, and a queue-order page
+    /// reads at most `limit + 1` rows, whatever the queue holds.
     #[tokio::test(start_paused = true)] // spec: CORE-146, ARCH-025
     async fn a_list_reads_brief_rows_and_a_queue_page_only_its_own() {
         let env = TestEnv::new();
@@ -4765,9 +4736,9 @@ mod tests {
         assert_eq!(env.close(), Ok(()), "the test's folder was left behind");
     }
 
-    /// N2: a cancel of a queued job that races the shutdown step (its end has begun when the
-    /// step closes the queue) still ends the job at once as cancelled, with its completions
-    /// releasing the reservation; the step doesn't wait out its grace for it.
+    /// A cancel of a queued job that races the shutdown step (its end has begun when the step
+    /// closes the queue) still ends the job at once as cancelled, with its completions releasing
+    /// the reservation; the step doesn't wait out its grace for it.
     #[tokio::test(start_paused = true)] // spec: ARCH-021, CORE-088, CORE-146
     async fn a_queued_cancel_that_races_the_shutdown_step_ends_at_once() {
         let env = TestEnv::new();
@@ -4852,17 +4823,20 @@ mod tests {
 
     #[test] // spec: Appendix G (jobs.list since)
     fn since_takes_z_or_an_offset() {
-        let z = rfc3339_ms("2026-10-24T10:00:00Z").unwrap();
-        assert_eq!(rfc3339_ms("2026-10-24T12:00:00+02:00"), Some(z));
-        assert_eq!(rfc3339_ms("2026-10-24T07:30:00-02:30"), Some(z));
-        assert_eq!(rfc3339_ms("2026-10-24T10:00:00.250+00:00"), Some(z + 250));
+        let z = parse_rfc3339_ms("2026-10-24T10:00:00Z").unwrap();
+        assert_eq!(parse_rfc3339_ms("2026-10-24T12:00:00+02:00"), Some(z));
+        assert_eq!(parse_rfc3339_ms("2026-10-24T07:30:00-02:30"), Some(z));
+        assert_eq!(
+            parse_rfc3339_ms("2026-10-24T10:00:00.250+00:00"),
+            Some(z + 250)
+        );
         for bad in [
             "2026-10-24T10:00:00",
             "2026-10-24T10:00:00+0200",
             "2026-10-24T10:00:00+24:00",
             "x",
         ] {
-            assert_eq!(rfc3339_ms(bad), None, "{bad}");
+            assert_eq!(parse_rfc3339_ms(bad), None, "{bad}");
         }
     }
 }

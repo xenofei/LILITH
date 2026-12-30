@@ -441,8 +441,8 @@ impl Personal {
                 if lil_platform::fs::attributes(&to_abs).is_ok() {
                     return Err(StoreError::RestoreConflict(rel));
                 }
-                // Claimed first, as the workspace trash does (review M-3): a held payload is
-                // `store.busy` with nothing changed.
+                // Claimed first, as the workspace trash does: a held payload is `store.busy`
+                // with nothing changed.
                 let claimed = claimed_payload(&payload);
                 let (held, claim) = (payload.clone(), claimed.clone());
                 blocking(move || fsops::move_new(&held, &claim))

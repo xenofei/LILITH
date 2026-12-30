@@ -833,8 +833,8 @@ private:
     static inline std::atomic<qint64> s_lastMs{0};
 };
 
-// TestLaunch (a context property): lil-image's own launch path for tst_launch (review I-5),
-// on a test channel of the process's own. The second launch is this runner started again with
+// TestLaunch (a context property): lil-image's own launch path for tst_launch, on a test channel
+// of the process's own. The second launch is this runner started again with
 // `--forward-launch <rest>`, which runs lil_qt::boot_from and claim_instance as main.cpp's step
 // 3b does and exits with their code (main, below). In untrusted mode every call is refused: a launch
 // reaches another process (the second launch, and through the channel's pipe an instance that

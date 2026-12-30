@@ -27,10 +27,10 @@
 //!   cost at `[power] electricity` when set), written behind a `logging` row so a core that
 //!   dies before the line is in writes it at the next start. A job whose handler recorded its
 //!   own draft through [`UsageSink`] (the node install) owns its usage line, so it gets none
-//!   from here (QA1 I5). An `interrupted_unknown` engine job you resolved gets a `cancelled`
-//!   line, with its energy when this core run saw its windows, else without. A job that never
-//!   started gets neither. The completion never settles a reservation: only Caps' does.
-//!   A job with an estimate key (its row's, from its handler) also gets its history row
+//!   from here. An `interrupted_unknown` engine job you resolved gets a `cancelled` line, with
+//!   its energy when this core run saw its windows, else without. A job that never started gets
+//!   neither. The completion never settles a reservation: only Caps' does. A job with an
+//!   estimate key (its row's, from its handler) also gets its history row
 //!   ([`Telemetry::put_job_stats`], Appendix G) once its final state `succeeded` is in
 //!   ([`JobCompletion::succeeded`]), so a job whose Record step failed, or one a shutdown
 //!   interrupted and that runs again, never counts: the time of its execution windows, and

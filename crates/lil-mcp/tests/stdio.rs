@@ -6,8 +6,9 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
+use lil_platform::process;
 use lil_protocol::lowering::{assert_injective, mcp_name};
-use lil_testkit::{CoreFixture, McpStdio, RawPipe, TestEnv, ensure_built};
+use lil_testkit::{CoreFixture, McpStdio, RawPipe, TestApp, TestEnv, ensure_built};
 use serde_json::{Value, json};
 
 /// `initialize` and `notifications/initialized`; returns the result.
@@ -47,6 +48,8 @@ struct Call {
     /// The first text block that is JSON.
     json: Value,
     texts: Vec<String>,
+    /// The whole result, as it came.
+    result: Value,
 }
 
 fn call(mcp: &mut McpStdio, name: &str, args: Value) -> Call {
@@ -68,6 +71,7 @@ fn call(mcp: &mut McpStdio, name: &str, args: Value) -> Call {
         is_error: result["isError"] == true,
         json,
         texts,
+        result: result.clone(),
     }
 }
 
@@ -218,6 +222,31 @@ fn retry_token_becomes_the_idempotency_key() {
     assert_ne!(keys(&a).first(), keys(&b).first());
 }
 
+/// A client that shows its model `structuredContent` in place of the text would hide the file
+/// paths and the sentence of a waiting confirmation.
+#[test] // spec: ARCH-039
+fn no_result_has_structured_content() {
+    let env = TestEnv::new();
+    let _core = CoreFixture::start(&env);
+    let mut mcp = mcp(&env);
+    // An app that can answer, so a destructive call waits for it.
+    let _app = TestApp::start(&env, None, &[]);
+    for (name, args, status) in [
+        ("lil_status", json!({}), "ok"),
+        ("test_echo", json!({"text": "x"}), "ok"),
+        ("test_destructive", json!({}), "pending_confirmation"),
+        ("job_wait", json!({"job_id": 7}), "error"),
+    ] {
+        let c = call(&mut mcp, name, args);
+        assert_eq!(c.json["status"], status, "{name}: {}", c.result);
+        assert!(
+            c.result.get("structuredContent").is_none(),
+            "{name}: {}",
+            c.result
+        );
+    }
+}
+
 #[test] // spec: ARCH-014, AI-108, QA-062
 fn incompatible_core_lists_only_lil_status() {
     let env = TestEnv::new();
@@ -250,7 +279,7 @@ fn incompatible_core_lists_only_lil_status() {
     let other = call(&mut mcp, "test_echo", json!({"text": "x"}));
     assert!(other.is_error, "{:?}", other.texts);
     assert_eq!(other.json["error"]["code"], "protocol.incompatible");
-    // No resources either (review M3).
+    // No resources either.
     let resources = mcp.request("resources/list", json!({}));
     assert_eq!(
         resources["result"]["resources"],
@@ -259,8 +288,8 @@ fn incompatible_core_lists_only_lil_status() {
     );
 }
 
-/// Review M5: a workspace found from Claude Code's folder that `suite.toml` does not list is
-/// left out, and `lil_status` says so instead of a bare `workspace: null`.
+/// A workspace found from Claude Code's folder that `suite.toml` does not list is left out, and
+/// `lil_status` says so instead of a bare `workspace: null`.
 #[test] // spec: ARCH-030
 fn an_unregistered_workspace_is_reported() {
     let env = TestEnv::new();
@@ -320,7 +349,7 @@ fn an_unreachable_core_reports_core_unreachable() {
 
 /// The 2026-07-28 lifecycle that Claude Code negotiates with a server that supports it: no
 /// `initialize`, and every request carries the protocol version and the client's capabilities
-/// in its `_meta` (final review B, PR #107 L4). `tools/list` and a `tools/call` are answered.
+/// in its `_meta`. `tools/list` and a `tools/call` are answered.
 #[test] // spec: ARCH-012
 fn the_2026_07_28_lifecycle_answers_without_initialize() {
     let env = TestEnv::new();
@@ -357,6 +386,23 @@ fn the_2026_07_28_lifecycle_answers_without_initialize() {
     assert_eq!(echoed["structured"]["text"], "inline", "{echoed}");
 }
 
+/// A client that asks for prompts or completions, which `lil-mcp` doesn't declare, gets an empty
+/// answer and no error.
+#[test] // spec: ARCH-012
+fn what_the_server_does_not_offer_is_answered_empty() {
+    let env = TestEnv::new();
+    let _core = CoreFixture::start(&env);
+    let mut mcp = mcp(&env);
+    let prompts = mcp.request("prompts/list", json!({}));
+    assert_eq!(prompts["result"], json!({"prompts": []}), "{prompts}");
+    let completed = mcp.request(
+        "completion/complete",
+        json!({"ref": {"type": "ref/prompt", "name": "x"}, "argument": {"name": "a", "value": "b"}}),
+    );
+    let none = json!({"completion": {"values": []}});
+    assert_eq!(completed["result"], none, "{completed}");
+}
+
 #[test] // spec: ARCH-018
 fn server_starts_the_core_and_reconnects() {
     let env = TestEnv::new();
@@ -381,6 +427,49 @@ fn server_starts_the_core_and_reconnects() {
     let second = ok(&mut mcp, "lil_status", json!({}));
     assert_eq!(second["status"], "connected", "{second}");
     assert_ne!(second["core"]["pid"].as_u64().unwrap(), first_pid);
+}
+
+/// Claude Code and Claude Desktop close a session with a tree kill, which must not reach the core
+/// `lil-mcp` started: it may be in the middle of a render another program waits for.
+#[test] // spec: ARCH-019
+fn a_tree_kill_of_the_client_leaves_the_core_running() {
+    let env = TestEnv::new();
+    let mut mcp = mcp(&env);
+    let status = ok(&mut mcp, "lil_status", json!({}));
+    let pid = u32::try_from(status["core"]["pid"].as_u64().unwrap()).unwrap();
+    let core = process::open(pid).expect("open the core");
+
+    mcp.tree_kill();
+
+    // The same core still answers.
+    let after = env.lil(&["--no-start", "status"]);
+    assert_eq!(after.code, 0, "the core went with its client: {after:?}");
+    let named = format!("core: running (pid {pid},");
+    assert!(after.stdout.starts_with(&named), "not {named}: {after:?}");
+    assert_eq!(core.exit_code().unwrap(), None);
+}
+
+/// Claude Code closes a server's input and gives it a moment to end by itself. A call in flight
+/// doesn't hold `lil-mcp` back (`rmcp` alone would wait 5 s for it), and the core carries on.
+#[test] // spec: ARCH-022
+fn lil_mcp_exits_at_once_when_its_input_closes_during_a_call() {
+    let env = TestEnv::new();
+    let _core = CoreFixture::start(&env);
+    let mut mcp = mcp(&env);
+    let job = ok(&mut mcp, "test_job", json!({"lane": "cpu", "gated": true}));
+    let job_id = job["job"]["job_id"].as_str().unwrap().to_string();
+    // It can't be answered: the job runs until it is released.
+    let wait = json!({"jsonrpc": "2.0", "id": 1000, "method": "tools/call", "params":
+        {"name": "job_wait", "arguments": {"job_id": job_id, "timeout_s": 90}}});
+    mcp.send_line(&wait.to_string());
+
+    mcp.close_stdin();
+    // A failure deadline, below the 5 s of `rmcp`.
+    let code = mcp.wait(Duration::from_secs(3));
+    assert_eq!(code, Some(0), "{}", mcp.stderr_so_far());
+
+    let mut next = crate::mcp(&env);
+    ok(&mut next, "test_job_release", json!({"job_id": job_id}));
 }
 
 #[test] // spec: AI-113
@@ -410,8 +499,8 @@ fn set_mtime(manifest: &Path, at: SystemTime) {
 }
 
 /// `count` more copies of the fixture's `prop_signal_lamp`, as `prop_lamp_<nn>`. Every
-/// manifest's time is set explicitly (review I3: a copy keeps the checkout's times): the
-/// fixture's own on 2026-01-01, the copies one second apart from 2026-01-02, oldest first.
+/// manifest's time is set explicitly (a copy keeps the checkout's times): the fixture's own on
+/// 2026-01-01, the copies one second apart from 2026-01-02, oldest first.
 fn add_assets(ws: &Path, count: usize) -> Vec<String> {
     let assets = ws.join("projects").join("sketchbook").join("assets");
     let source = assets.join("prop_signal_lamp");

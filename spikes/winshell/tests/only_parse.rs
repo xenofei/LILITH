@@ -1,6 +1,6 @@
-//! Rerun review C1: `-Only` given to `pwsh -File` arrives as one comma-joined string. The script
-//! splits it, trims the names and refuses unknown ones before anything runs. `-DryRun` prints the
-//! parsed list as JSON and stops right after the parse (nothing else in the script runs).
+//! `-Only` given to `pwsh -File` arrives as one comma-joined string. The script splits it, trims
+//! the names and refuses unknown ones before anything runs. `-DryRun` prints the parsed list as
+//! JSON and stops right after the parse (nothing else in the script runs).
 
 use std::path::Path;
 use std::process::Command;

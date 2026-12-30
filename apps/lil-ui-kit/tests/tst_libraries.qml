@@ -904,8 +904,8 @@ TestCase {
         verify(!panel.view.nameField.activeFocus, "not on the hidden field")
     }
 
-    // Review L-4: the real Core signals `workspaceChanged` with every `ready`. A reconnect to the
-    // same workspace ends nothing: the rename, the rows, the selection and Delete's question stay.
+    // The real Core signals `workspaceChanged` with every `ready`. A reconnect to the same
+    // workspace ends nothing: the rename, the rows, the selection and Delete's question stay.
     function test_a_reconnect_to_the_same_workspace_keeps_what_is_open() { // spec: APP-078, APP-082
         const core = makeCore()
         const host = shownWith(core, [swatchWs, swatchMine])

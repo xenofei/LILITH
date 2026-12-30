@@ -280,12 +280,12 @@ struct Inner {
     sink: Option<Arc<dyn EventSink>>,
 }
 
-/// The seqs of forgotten per-job topics, as tombstones (re-review fix I-1): a topic published
-/// or subscribed again continues its numbering from its tombstone, so an old cursor of it is
-/// judged against its real seq. The newest [`TOMBSTONES`] are kept; `base` is the highest seq
-/// of those no longer kept, and a topic with neither a live entry nor a tombstone starts its
-/// numbering there, so a cursor of a topic whose tombstone is gone is always older than its
-/// history (a snapshot or `resync_required`), never a replay that skips events.
+/// The seqs of forgotten per-job topics, as tombstones: a topic published or subscribed again
+/// continues its numbering from its tombstone, so an old cursor of it is judged against its real
+/// seq. The newest [`TOMBSTONES`] are kept; `base` is the highest seq of those no longer kept, and
+/// a topic with neither a live entry nor a tombstone starts its numbering there, so a cursor of a
+/// topic whose tombstone is gone is always older than its history (a snapshot or
+/// `resync_required`), never a replay that skips events.
 #[derive(Default)]
 struct Forgotten {
     /// Topic → (its seq, the generation of its entry in `order`).
@@ -342,7 +342,7 @@ impl Forgotten {
 }
 
 /// `topic`'s current seq: its live entry's, else [`Forgotten::peek`]. A subscribe reads it so
-/// and makes no entry: only a publish does (re-review 2 fix M-1).
+/// and makes no entry: only a publish does.
 fn seq_of(topics: &HashMap<String, Topic>, forgotten: &Forgotten, topic: &str) -> u64 {
     topics
         .get(topic)
@@ -776,8 +776,7 @@ impl EventBus {
                 continue;
             }
             // A topic without a live entry is answered from its tombstone or the base, so its
-            // cursor is judged against its real seq (re-review fix I-1); no entry is made for
-            // it (re-review 2 fix M-1).
+            // cursor is judged against its real seq; no entry is made for it.
             let current = match inner.topics.get_mut(topic) {
                 _ if topic == ALL_TOPICS => 0,
                 Some(log) => {
@@ -1056,8 +1055,7 @@ fn publish_locked(
             prune(&mut other.history, now, history_max(name));
         }
         // A per-job topic no client follows is forgotten once it is empty: a finished
-        // job's topics would otherwise stay for the core's lifetime (review fix M-4). Its
-        // seq stays as a tombstone (re-review fix I-1).
+        // job's topics would otherwise stay for the core's lifetime. Its seq stays as a tombstone.
         let (clients, forgotten) = (&inner.clients, &mut inner.forgotten);
         inner.topics.retain(|name, t| {
             let forget = t.history.is_empty()
@@ -1552,7 +1550,7 @@ mod tests {
         assert_eq!(bus.queued(7), CLIENT_QUEUE);
         // ...and one more event overflows it (CLIENT_QUEUE + 1 + 2 published in all).
         bus.publish("test:a", json!("overflow"));
-        // Only `resync_required`, exactly one per subscribed topic, at its current seq (P9).
+        // Only `resync_required`, exactly one per subscribed topic, at its current seq.
         assert_eq!(bus.queued(7), 2);
         assert_eq!(
             bus.queued_events(7),
@@ -1798,7 +1796,7 @@ mod tests {
         bus.publish("test:c", json!(2));
         assert_eq!(bus.queued(1), CLIENT_QUEUE - 3);
         // Replaying ten `test:a` events overflows it on the fourth; the replay stops there,
-        // and `test:c`, later in the same call, replays nothing either (P9).
+        // and `test:c`, later in the same call, replays nothing either.
         let states = bus
             .subscribe(
                 1,
@@ -1860,8 +1858,8 @@ mod tests {
         assert_eq!(bus.queued(1), 4);
     }
 
-    /// Checkpoint A I1: a topic nothing publishes to any more is pruned by the sweep a publish
-    /// on another topic runs; its seq stays.
+    /// A topic nothing publishes to any more is pruned by the sweep a publish on another topic
+    /// runs; its seq stays.
     #[tokio::test] // spec: ARCH-032, CORE-012
     async fn a_quiet_topics_history_is_swept_by_a_publish_elsewhere() {
         let (clock, bus) = bus();
@@ -1884,8 +1882,8 @@ mod tests {
         assert_eq!(bus.publish("test:quiet", json!(5)), 6);
     }
 
-    /// Review M-4: a per-job topic (`job:`, `preview:`) that no client follows is forgotten
-    /// once the sweep empties it; one a client follows, and any other topic, keeps its seq.
+    /// A per-job topic (`job:`, `preview:`) that no client follows is forgotten once the sweep
+    /// empties it; one a client follows, and any other topic, keeps its seq.
     #[tokio::test] // spec: ARCH-032, CORE-012
     async fn an_emptied_per_job_topic_nobody_follows_is_forgotten() {
         let (clock, bus) = bus();
@@ -1900,7 +1898,7 @@ mod tests {
         assert!(bus.knows("job:j_2"), "a client follows it");
         assert!(bus.knows("test:other"), "not a per-job topic");
         // Its seq stays as a tombstone: a cursor at it has missed nothing, one ahead of it is
-        // resynced (re-review fix I-1).
+        // resynced.
         let states = bus
             .subscribe(2, &names(&["job:j_1"]), &cursors(&[("job:j_1", 1)]))
             .await;
@@ -1919,9 +1917,9 @@ mod tests {
         );
     }
 
-    /// Re-review I-1: once a forgotten topic's tombstone is evicted, an old cursor of it gets
-    /// `resync_required`, never a replay: while the topic isn't live, after it is published
-    /// again (its numbering starts above every evicted seq), and for a topic never seen.
+    /// Once a forgotten topic's tombstone is evicted, an old cursor of it gets `resync_required`,
+    /// never a replay: while the topic isn't live, after it is published again (its numbering
+    /// starts above every evicted seq), and for a topic never seen.
     #[tokio::test] // spec: ARCH-032, CORE-012
     async fn an_evicted_tombstone_falls_back_to_resync() {
         let (clock, bus) = bus();
@@ -1966,9 +1964,9 @@ mod tests {
         resynced(4, "job:j_9", 3);
     }
 
-    /// Re-review I-1 (the reviewer's probe): a client follows `job:j_1` to seq 3 and leaves;
-    /// the topic is forgotten; the job then publishes five events. A client coming back with
-    /// cursor 3 gets all five, numbered on from 3, never just the tail of a new numbering.
+    /// A client follows `job:j_1` to seq 3 and leaves; the topic is forgotten; the job then
+    /// publishes five events. A client coming back with cursor 3 gets all five, numbered on from 3,
+    /// never just the tail of a new numbering.
     #[tokio::test] // spec: ARCH-032, CORE-012
     async fn a_returning_cursor_of_a_forgotten_topic_misses_nothing() {
         let (clock, bus) = bus();
@@ -1996,9 +1994,9 @@ mod tests {
         assert_eq!(got, want);
     }
 
-    /// Re-review 2 M-1: a subscribe makes no lasting entry for a topic nothing publishes on:
-    /// it is answered from the tombstones and the base, and the entry is made by the first
-    /// publish, which continues from the tombstone.
+    /// A subscribe makes no lasting entry for a topic nothing publishes on: it is answered from the
+    /// tombstones and the base, and the entry is made by the first publish, which continues from
+    /// the tombstone.
     #[tokio::test] // spec: ARCH-032
     async fn a_subscribe_makes_no_entry_for_a_topic_nothing_publishes_on() {
         let (clock, bus) = bus();
@@ -2028,7 +2026,7 @@ mod tests {
         assert!(bus.knows("job:j_1"));
     }
 
-    /// Checkpoint A I1: a `preview:<job_id>` topic keeps only its newest frame.
+    /// A `preview:<job_id>` topic keeps only its newest frame.
     #[tokio::test] // spec: ARCH-032
     async fn a_preview_topic_keeps_only_its_newest_frame() {
         let (_clock, bus) = bus();
@@ -2275,8 +2273,8 @@ mod tests {
         assert!(!bus.knows("workspace"));
     }
 
-    /// Review M-1: an asset's event and its announcement are queued under one hold of the bus
-    /// lock, so a publisher on another thread never gets between them.
+    /// An asset's event and its announcement are queued under one hold of the bus lock, so a
+    /// publisher on another thread never gets between them.
     #[tokio::test] // spec: ARCH-032
     async fn concurrent_publishers_keep_each_pair_back_to_back() {
         const THREADS: usize = 4;

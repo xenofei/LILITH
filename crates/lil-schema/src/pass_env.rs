@@ -110,7 +110,7 @@ pub fn warning(entry: &str) -> Option<String> {
 /// The `[engines.comfyui] pass_env` entries of a parsed `suite.toml`, split into the ones the
 /// scrub lets through and the ones it rejects (`(entry, why)`, ruling P3-R31). An entry that
 /// isn't a string is rejected as "not a string", and a `pass_env` that isn't an array as
-/// "pass_env is not a list" (M3), so `lil doctor` names it. A missing `pass_env`, or no
+/// "pass_env is not a list", so `lil doctor` names it. A missing `pass_env`, or no
 /// `[engines.comfyui]` table, gives two empty lists.
 pub fn split(suite: &crate::SuiteToml) -> (Vec<String>, Vec<(String, String)>) {
     let text = |v: &toml::Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);

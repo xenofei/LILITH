@@ -83,7 +83,7 @@ impl ProjectYaml {
 /// The `progress.md` of a new project; `<name>` is replaced by the project's name.
 pub const PROGRESS_TEMPLATE: &str = "# <name>\n\n## Done\n\n## Next\n\n## Open questions\n";
 
-/// The top-level `id` key of a workspace file: the workspace id (QA-038, ruling R1).
+/// The top-level `id` key of a workspace file: the workspace id (QA-038).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceIdKey {
     /// No `id` key.

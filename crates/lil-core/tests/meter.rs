@@ -1193,7 +1193,7 @@ async fn fit_signal_is_recorded_per_job() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The node install's one line (QA1 I5).
+// The node install's one line.
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-069, CORE-071
@@ -1480,8 +1480,8 @@ async fn fixed_costs_are_in_month_totals() {
     assert_eq!(backwards.code, "params.invalid");
 }
 
-/// Checkpoint A conformance M-2 (CORE-117): a `comfy.prompt` job that held the GPU lease names
-/// the GPU adapter of the newest reading as its `engine_device`.
+/// CORE-117: a `comfy.prompt` job that held the GPU lease names the GPU adapter of the newest
+/// reading as its `engine_device`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-117
 async fn a_comfy_job_names_its_gpu_as_engine_device() {
     let fake = FakeComfy::start();
@@ -1527,11 +1527,11 @@ async fn a_comfy_job_names_its_gpu_as_engine_device() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 1.
+// Failed and late writes of usage lines, and sums and summaries.
 // ---------------------------------------------------------------------------------------------
 
-/// I1 (CORE-071): when the write-ahead row can't be written, the install fails before comfy-cli
-/// is started, and nothing is recorded after the fact.
+/// CORE-071: when the write-ahead row can't be written, the install fails before comfy-cli is
+/// started, and nothing is recorded after the fact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-071, CORE-069
 async fn an_install_without_its_usage_row_never_starts_comfy_cli() {
     let fake = FakeComfy::start();
@@ -1585,8 +1585,8 @@ async fn an_install_without_its_usage_row_never_starts_comfy_cli() {
     assert!(lines(&rig.loose()).is_empty());
 }
 
-/// I1: a `begin` whose next step fails (`meter.after_pending` as an error) sends nothing and
-/// leaves no row, so no later start writes a line for it.
+/// A `begin` whose next step fails (`meter.after_pending` as an error) sends nothing and leaves
+/// no row, so no later start writes a line for it.
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-071
 async fn a_failed_begin_leaves_no_row() {
     let rig = Rig::new(&busy());
@@ -1611,9 +1611,9 @@ async fn a_failed_begin_leaves_no_row() {
     assert!(lines(&rig.loose()).is_empty());
 }
 
-/// M1 and M10: a `logging` row whose line went to the next month's log (the append began just
-/// before a month's end) is found there and not written again; a `logging` row without a line
-/// (a local-work line a dead core never appended) is written once.
+/// A `logging` row whose line went to the next month's log (the append began just before a
+/// month's end) is found there and not written again; a `logging` row without a line (a
+/// local-work line a dead core never appended) is written once.
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-071, CORE-069
 async fn a_logging_row_is_written_once_across_a_month_end() {
     let env = TestEnv::new();
@@ -1690,7 +1690,7 @@ async fn a_logging_row_is_written_once_across_a_month_end() {
     drop(open);
 }
 
-/// M5: a sum past the micro-unit range is never shown as exact.
+/// A sum past the micro-unit range is never shown as exact.
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-013, CORE-081
 async fn summary_totals_report_overflow() {
     let rig = Rig::new(&busy());
@@ -1717,8 +1717,8 @@ async fn summary_totals_report_overflow() {
     assert!(none.get("overflow").is_none(), "{none}");
 }
 
-/// M11: with a workspace session the summary reads that workspace's logs of every machine (for
-/// the months of its range) as well as the loose log.
+/// With a workspace session the summary reads that workspace's logs of every machine (for the
+/// months of its range) as well as the loose log.
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-082, ARCH-081
 async fn summary_reads_the_workspace_logs_of_every_machine() {
     let env = TestEnv::new();

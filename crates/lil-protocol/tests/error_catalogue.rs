@@ -633,6 +633,11 @@ mod wording {
             "the trash's own Restore, or a restore from a backup, which the page then says in full",
         ),
         (
+            "run a program",
+            "Job, Candidate run",
+            "the verb: a program started on the PC",
+        ),
+        (
             "run the check again",
             "Job, Diagnostics check",
             "the label of the fix that runs a diagnostics check again",

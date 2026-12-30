@@ -3,7 +3,8 @@
 //! what runs learned about it and whether its drive is here now, and the run that is out.
 //!
 //! **`state`**, the first that applies: `running` while a run is out; `failed` when the newest
-//! run of any destination ended `failed`; `none` when no destination holds a backup of the
+//! run of any destination ended `failed` ([`failed`]: a drive that was only away doesn't count
+//! once another has a later backup); `none` when no destination holds a backup of the
 //! workspace asked about yet (or there is none), but `warning` when that isn't known
 //! ([`LastBackup::NotKnown`]); `warning` when a line of [`warning`] applies; else `ok`.
 //!
@@ -39,6 +40,10 @@ use super::run::{Phase, end_line, partial_message, plain};
 
 /// Seven days: a drive not seen, or no backup, for this long is a warning.
 pub const WARN_AFTER_SECS: i64 = 7 * 86_400;
+
+/// Thirty days: a drive merely away, used in turn with another whose last backup is under
+/// [`WARN_AFTER_SECS`] old warns when it isn't seen for this long.
+pub const ROTATED_WARN_AFTER_SECS: i64 = 30 * 86_400;
 
 /// A drive destination's `protection`.
 pub const PROTECTION_THIS_PC: &str = "this PC";
@@ -105,6 +110,12 @@ pub struct DestinationStatus {
     pub kind: String,
     pub label: String,
     pub seen: bool,
+    /// It is merely away ([`super::drive::away`]); with `seen` false too, it is at fault.
+    pub away: bool,
+    /// It is connected without its backups ([`super::drive::backups_missing`]).
+    pub backups_missing: bool,
+    /// What its last check found, until a check passes ([`check_problem`]).
+    pub check_problem: Option<String>,
     pub last_seen: Option<String>,
     pub last_ok: Option<String>,
     pub last_run: Option<LastRunStatus>,
@@ -133,6 +144,10 @@ pub struct Known {
     pub learned: Learned,
     /// Its drive is here now (`drive::find`).
     pub seen: bool,
+    /// [`DestinationStatus::away`].
+    pub away: bool,
+    /// [`DestinationStatus::backups_missing`].
+    pub backups_missing: bool,
     /// [`DestinationStatus::checking`].
     pub checking: bool,
     /// When the newest backup of the workspace asked about to it was saved; with no workspace
@@ -174,7 +189,7 @@ pub fn status(
             None => "Backing up…".to_string(),
         };
         (State::Running, line)
-    } else if known.iter().any(|k| outcome(k) == Some(RunOutcome::Failed)) {
+    } else if known.iter().any(|k| failed(k, known)) {
         (
             State::Failed,
             "Last backup failed: open the Backups panel to see why".to_string(),
@@ -209,8 +224,24 @@ pub fn status(
     }
 }
 
-fn outcome(k: &Known) -> Option<RunOutcome> {
-    k.learned.last_run.as_ref().map(|r| r.outcome)
+/// When each destination of `known` but `k` was last backed up to.
+fn others_ok<'a>(k: &'a Known, known: &'a [Known]) -> impl Iterator<Item = i64> + 'a {
+    known
+        .iter()
+        .filter(|other| other.record.id != k.record.id)
+        .filter_map(|other| other.learned.last_ok)
+}
+
+/// Whether `k`'s newest run failed, so that the state is `failed`. One that failed with its drive
+/// merely away, as the run recorded it, doesn't count once another drive has a later backup. Where
+/// the drive is now says nothing of why the run failed.
+fn failed(k: &Known, known: &[Known]) -> bool {
+    let Some(run) = &k.learned.last_run else {
+        return false;
+    };
+    // Both times are RFC 3339 in UTC to the second, so their order is the texts'.
+    let later = |ok: i64| lil_schema::time::rfc3339(ok) > run.at;
+    run.outcome == RunOutcome::Failed && !(run.away && others_ok(k, known).any(later))
 }
 
 fn failed_step(k: &Known) -> Option<Step> {
@@ -227,34 +258,55 @@ fn run_message(k: &Known) -> String {
         .unwrap_or_default()
 }
 
+/// What the last check of `k` found, as its plain line, from one that failed until one passes,
+/// whatever later runs ended with; `None` otherwise.
+fn check_problem(k: &Known) -> Option<String> {
+    let in_last_run = failed_step(k) == Some(Step::Check);
+    if !k.learned.check_failed && !in_last_run {
+        return None;
+    }
+    let found = k.learned.check_message.as_deref();
+    Some(
+        found
+            .map(|m| plain(m).to_string())
+            .or_else(|| in_last_run.then(|| run_message(k)))
+            .unwrap_or_else(|| end_line(End::Other, &k.record.label)),
+    )
+}
+
 /// The warning line, the first that applies (Appendix L "Words"), when one does. Every
-/// destination holds a backup or none, and none's newest run failed.
+/// destination holds a backup or none, and none's newest run [`failed`].
 fn warning(known: &[Known], newest_ok: i64, now: i64) -> Option<String> {
     for k in known {
-        let check_failed = k.learned.check_failed || failed_step(k) == Some(Step::Check);
-        if check_failed {
-            let message = k
-                .learned
-                .check_message
-                .as_deref()
-                .map(|m| plain(m).to_string())
-                .or_else(|| (failed_step(k) == Some(Step::Check)).then(|| run_message(k)))
-                .unwrap_or_else(|| end_line(End::Other, &k.record.label));
+        if let Some(message) = check_problem(k) {
             return Some(format!(
                 "The last check of {} found a problem: {message}",
                 k.record.label
             ));
         }
     }
-    let unseen = |k: &Known| {
-        k.learned.last_ok.is_some()
+    // One still checked never held a backup: it has words of its own.
+    if let Some(k) = known.iter().find(|k| k.backups_missing && !k.checking) {
+        return Some(format!(
+            "The backup drive {} is connected, but its backups weren't found",
+            k.record.label
+        ));
+    }
+    let unseen_for = |k: &Known| {
+        let in_turn = k.away && others_ok(k, known).any(|ok| now - ok < WARN_AFTER_SECS);
+        let after = if in_turn {
+            ROTATED_WARN_AFTER_SECS
+        } else {
+            WARN_AFTER_SECS
+        };
+        let unseen = k.learned.last_ok.is_some()
             && !k.seen
-            && k.learned
-                .last_seen
-                .is_none_or(|t| now - t >= WARN_AFTER_SECS)
+            && !k.backups_missing
+            && k.learned.last_seen.is_none_or(|t| now - t >= after);
+        unseen.then_some(after / 86_400)
     };
-    if known.iter().any(unseen) {
-        return Some("Backup drive not seen for 7 days".to_string());
+    if let Some(days) = known.iter().find_map(unseen_for) {
+        return Some(format!("Backup drive not seen for {days} days"));
     }
     if now - newest_ok >= WARN_AFTER_SECS {
         return Some(format!(
@@ -308,6 +360,9 @@ fn destination(k: &Known, paths: bool) -> DestinationStatus {
         kind: KIND_DRIVE.to_string(),
         label: k.record.label.clone(),
         seen: k.seen,
+        away: k.away,
+        backups_missing: k.backups_missing,
+        check_problem: check_problem(k),
         last_seen: rfc3339(k.learned.last_seen),
         last_ok: rfc3339(k.learned.last_ok),
         last_run: k.learned.last_run.as_ref().map(|r| {
@@ -360,6 +415,8 @@ mod tests {
             },
             learned: Learned::default(),
             seen: true,
+            away: false,
+            backups_missing: false,
             checking: false,
             workspace_ok: None,
         }
@@ -375,6 +432,7 @@ mod tests {
             failed_step: None,
             partial_count: 0,
             files_unread: Vec::new(),
+            away: false,
         }
     }
 
@@ -532,9 +590,8 @@ mod tests {
         let mut unseen = backed_up("dst_aaaaaaaa", "Blue", DAY);
         unseen.seen = false;
         unseen.learned.last_seen = Some(NOW - 7 * DAY);
-        let other = backed_up("dst_bbbbbbbb", "Red", DAY);
         assert_eq!(
-            line(&[other.clone(), unseen.clone()]),
+            line(std::slice::from_ref(&unseen)),
             (
                 State::Warning,
                 "Backup drive not seen for 7 days".to_string()
@@ -542,11 +599,124 @@ mod tests {
         );
         // Seen six days ago, or here now: no warning.
         unseen.learned.last_seen = Some(NOW - 6 * DAY);
-        assert_eq!(line(&[other.clone(), unseen.clone()]).0, State::Ok);
+        assert_eq!(line(&[unseen]).0, State::Ok);
         // A drive that holds no backup isn't warned about.
+        let other = backed_up("dst_bbbbbbbb", "Red", DAY);
         let mut empty = known("dst_cccccccc", "Green");
         empty.seen = false;
         assert_eq!(line(&[other, empty]).0, State::Ok);
+    }
+
+    /// A connected drive whose backups weren't found is a warning at once, whether or not it holds a
+    /// backup, and is never called not seen. `running`, `none`, `failed` and a failed check come
+    /// first; one still being checked, which never held a backup, doesn't count.
+    #[test] // spec: OPS-051, OPS-085, APP-134
+    fn a_connected_drive_without_its_backups_is_a_warning_at_once() {
+        let gone = |k: Known| Known {
+            seen: false,
+            backups_missing: true,
+            ..k
+        };
+        let words = "The backup drive Blue is connected, but its backups weren't found";
+        let warns = (State::Warning, words.to_string());
+        let mut blue = gone(backed_up("dst_aaaaaaaa", "Blue", DAY));
+        let red = || backed_up("dst_bbbbbbbb", "Red", DAY);
+        for last_seen in [Some(NOW), Some(NOW - 40 * DAY), None] {
+            blue.learned.last_seen = last_seen;
+            assert_eq!(line(std::slice::from_ref(&blue)), warns);
+            assert_eq!(line(&[red(), blue.clone()]), warns);
+        }
+        let mut empty = gone(known("dst_aaaaaaaa", "Blue"));
+        assert_eq!(line(std::slice::from_ref(&empty)).0, State::None);
+        assert_eq!(line(&[red(), empty.clone()]), warns);
+        empty.checking = true;
+        assert_eq!(line(&[red(), empty]).0, State::Ok);
+
+        let running = Running {
+            destination: "dst_aaaaaaaa".into(),
+            phase: Phase::Backup,
+            percent: None,
+        };
+        let s = status(
+            std::slice::from_ref(&blue),
+            LastBackup::None,
+            Some(&running),
+            NOW,
+            true,
+        );
+        assert_eq!(s.state, State::Running);
+        let mut checked = blue.clone();
+        checked.learned.check_failed = true;
+        checked.learned.check_message = Some("Some backup data on Blue is damaged.".into());
+        assert_eq!(
+            line(&[checked]).1,
+            "The last check of Blue found a problem: Some backup data on Blue is damaged."
+        );
+        blue.learned.last_run = Some(run(RunOutcome::Failed));
+        assert_eq!(line(&[blue]).0, State::Failed);
+    }
+
+    /// Two drives used in turn: while one's last backup is under 7 days old, the other may be
+    /// away for 30 days; once it is 7 days old, 7 days again.
+    #[test] // spec: OPS-085, APP-134
+    fn a_drive_used_in_turn_may_be_away_for_30_days() {
+        let away = |days: i64| {
+            let mut k = backed_up("dst_aaaaaaaa", "Blue", days * DAY);
+            k.seen = false;
+            k.away = true;
+            k
+        };
+        let other = |ago: i64| backed_up("dst_bbbbbbbb", "Red", ago);
+        let warns = |line: &str| (State::Warning, line.to_string());
+        let ok = (State::Ok, "Backed up 6 days ago".to_string());
+        assert_eq!(line(&[away(8), other(7 * DAY - 1)]), ok);
+        assert_eq!(line(&[away(29), other(7 * DAY - 1)]), ok);
+        for both in [[away(30), other(DAY)], [other(DAY), away(30)]] {
+            assert_eq!(line(&both), warns("Backup drive not seen for 30 days"));
+        }
+        assert_eq!(
+            line(&[away(8), other(7 * DAY)]),
+            warns("Backup drive not seen for 7 days")
+        );
+        // One at fault, not merely away, has 7 days whatever the other holds.
+        let mut fault = away(8);
+        fault.away = false;
+        assert_eq!(
+            line(&[fault, other(DAY)]),
+            warns("Backup drive not seen for 7 days")
+        );
+    }
+
+    /// A run whose drive was merely away leaves the state `failed` until another drive has a later
+    /// backup. Any other failure, one with the same code too, stays `failed` whatever another drive
+    /// got. Where the drive is now changes neither.
+    #[test] // spec: APP-134, OPS-085
+    fn a_drive_that_was_away_is_no_failure_once_another_has_a_later_backup() {
+        let mut away = backed_up("dst_aaaaaaaa", "Blue", 3 * DAY);
+        away.seen = false;
+        away.away = true;
+        away.learned.last_run = Some(LastRun {
+            at: lil_schema::time::rfc3339(NOW - DAY),
+            code: Some("backup.destination_missing".into()),
+            away: true,
+            ..run(RunOutcome::Failed)
+        });
+        let other = |ago: i64| backed_up("dst_bbbbbbbb", "Red", ago);
+        assert_eq!(line(std::slice::from_ref(&away)).0, State::Failed);
+        assert_eq!(line(&[away.clone(), other(DAY)]).0, State::Failed);
+        assert_eq!(
+            line(&[away.clone(), other(DAY - 1)]),
+            (State::Ok, "Backed up 23 hours ago".to_string())
+        );
+        // Here, merely away and at fault now: only what the run recorded counts.
+        for (seen, now_away) in [(true, false), (false, true), (false, false)] {
+            (away.seen, away.away) = (seen, now_away);
+            for (then_away, state) in [(true, State::Ok), (false, State::Failed)] {
+                away.learned.last_run.as_mut().unwrap().away = then_away;
+                assert_eq!(line(&[away.clone(), other(60)]).0, state);
+                assert_eq!(line(&[other(60), away.clone()]).0, state);
+            }
+        }
     }
 
     /// The age in days: `ok` says it, and past seven days the warning counts whole days, rounded
@@ -637,6 +807,35 @@ mod tests {
             line(&[k]).1,
             "The last check of Blue found a problem: The backup tool stopped with an error."
         );
+    }
+
+    /// A drive's failed check stays in its entry until a check passes, in the check's own words,
+    /// though a later run failed for another reason and the state is `failed`.
+    #[test] // spec: OPS-080, APP-133
+    fn a_failed_check_stays_with_its_drive_until_one_passes() {
+        let problem = |k: &Known| {
+            let s = status(std::slice::from_ref(k), LastBackup::None, None, NOW, true);
+            (
+                s.state,
+                json!(s)["destinations"][0]["check_problem"].clone(),
+            )
+        };
+        let mut k = backed_up("dst_aaaaaaaa", "Blue", DAY);
+        assert_eq!(problem(&k), (State::Ok, json!(null)));
+        k.learned.check_failed = true;
+        k.learned.check_message = Some("Some backup data on Blue is damaged.".into());
+        k.learned.last_run = Some(LastRun {
+            code: Some("backup.tool".into()),
+            message: Some("The backup tool stopped with an error. Details below.".into()),
+            ..run(RunOutcome::Failed)
+        });
+        assert_eq!(
+            problem(&k),
+            (State::Failed, json!("Some backup data on Blue is damaged."))
+        );
+        k.learned.check_failed = false;
+        k.learned.check_message = None;
+        assert_eq!(problem(&k), (State::Failed, json!(null)));
     }
 
     /// The rest of the warnings, in their order: the second pass, a partial run, retention.

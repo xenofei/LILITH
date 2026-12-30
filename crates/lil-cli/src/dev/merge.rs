@@ -196,6 +196,7 @@ pub(crate) fn blocker_lines(v: &Verdict) -> Vec<String> {
     let only_blockers = Verdict {
         needs_approval: v.needs_approval.clone(),
         warnings: Vec::new(),
+        moved: guard::Moved::default(),
     };
     guard::render_plain(&only_blockers)
         .lines()
@@ -380,8 +381,8 @@ pub fn merge_pr(
         bug_fixes_for,
         hooks_path_configured,
     )?;
-    // What the gate shows of the PR (re-review m5): its title and author, escaped, from a read
-    // at the checked head; nothing is decided on them.
+    // What the gate shows of the PR: its title and author, escaped, from a read at the checked
+    // head; nothing is decided on them.
     let (title, author) = match gh.pr(pr) {
         Ok(info) if info.head_sha == head => (
             guard::escape_controls(&info.title),
@@ -948,6 +949,7 @@ mod tests {
                 kind: "modified".into(),
             }],
             warnings: vec![],
+            moved: Default::default(),
         })
     }
 
@@ -1650,6 +1652,7 @@ mod tests {
                     path: "crates/lil-core/src/lib.rs".into(),
                     line: "sleep(d);".into(),
                 }],
+                moved: Default::default(),
             })
         };
         assert_eq!(
@@ -1853,7 +1856,7 @@ mod tests {
         }
     }
 
-    // ---- fix round 1: committed settings (R12) and a verified origin (R13) ------------------
+    // ---- committed settings (R12) and a verified origin (R13) -------------------------------
 
     const COMMITTED: &str = include_str!("../../../../dev/merge-guard.toml");
 
@@ -2442,9 +2445,9 @@ mod tests {
         ));
     }
 
-    /// Review round 1, I-4: the enforcement decision itself. With `--pr`, a change with no
-    /// protected files still fails without the App's approval of the head, and passes with it;
-    /// without `--pr`, only the verdict counts.
+    /// The enforcement decision itself. With `--pr`, a change with no protected files still
+    /// fails without the App's approval of the head, and passes with it; without `--pr`, only
+    /// the verdict counts.
     #[test] // spec: QA-021, QA-036
     fn guard_with_a_pr_needs_the_approval_even_when_nothing_is_protected() {
         let clean = Verdict::default();

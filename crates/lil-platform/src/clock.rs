@@ -91,6 +91,18 @@ fn interrupt_time_bias() -> Option<Duration> {
     ))
 }
 
+/// When Windows started, by the clock as it is set now, in 100 ns ticks since 1601 (a `FILETIME`,
+/// as [`ProcessInspector::started`](crate::process::ProcessInspector::started) gives). A shutdown
+/// with Fast Startup, sleep and hibernation don't end the count, so after such a shutdown it is an
+/// earlier start. A clock that is set later moves it by as much.
+pub fn windows_started() -> u64 {
+    use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+    use windows::Win32::System::WindowsProgramming::QueryInterruptTime;
+    // SAFETY: plain queries.
+    let (now, up) = unsafe { (GetSystemTimeAsFileTime(), QueryInterruptTime()) };
+    (ticks(&now) as u64).saturating_sub(up)
+}
+
 /// 100-ns intervals between 1601-01-01 (the `FILETIME` origin) and 1970-01-01.
 const FILETIME_UNIX_EPOCH: i128 = 116_444_736_000_000_000;
 
@@ -152,6 +164,24 @@ mod tests {
         assert!(
             second + Duration::from_millis(50) >= first,
             "{second:?} after {first:?}"
+        );
+    }
+
+    /// Windows started before this process, and as long ago as Windows' own coarser count says.
+    #[test] // spec: ARCH-074
+    fn windows_started_before_this_process_and_by_its_own_count() {
+        use crate::process::{ProcessInspector as _, SystemInspector};
+        use windows::Win32::System::SystemInformation::GetTickCount64;
+        let started = windows_started();
+        let this = SystemInspector.started(std::process::id()).unwrap();
+        assert!(started < this, "{started}, this process {this}");
+        // SAFETY: a plain query.
+        let up = Duration::from_millis(unsafe { GetTickCount64() });
+        let now = ticks(&to_filetime(SystemTime::now()).unwrap()) as u64;
+        let counted = now - (up.as_nanos() / 100) as u64;
+        assert!(
+            started.abs_diff(counted) < 5 * 10_000_000,
+            "{started}, {counted}"
         );
     }
 

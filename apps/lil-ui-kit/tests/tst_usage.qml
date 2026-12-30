@@ -493,7 +493,7 @@ TestCase {
         tryVerify(() => capsReads() === 3, 2000, "a snapshot reads the caps again")
     }
 
-    // The error a read gets while the connection isn't up yet (SHELL-1).
+    // The error a read gets while the connection isn't up yet.
     function unreachable() {
         return Shapes.refusal("core.unreachable", "No core yet.")
     }

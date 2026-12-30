@@ -1,10 +1,10 @@
 #requires -Version 7
 <#
-Rerun review I1 and M1: the verdict logic of S1.3, S1.4 and S1.7 under run-spike.ps1's own
-Set-StrictMode -Version Latest (dot-sourced with -LibraryOnly; nothing else runs). In run 1's
-code, S1.7 read `$stay.result` from a dictionary that has `result` only when the stay-awake
-wait was skipped, which strict mode turns into an error at the end of the longest unattended
-wait. These cases build the result dictionaries exactly as the checks do.
+The verdict logic of S1.3, S1.4 and S1.7 under run-spike.ps1's own Set-StrictMode -Version Latest
+(dot-sourced with -LibraryOnly; nothing else runs). In run 1's code, S1.7 read `$stay.result`
+from a dictionary that has `result` only when the stay-awake wait was skipped, which strict mode
+turns into an error at the end of the longest unattended wait. These cases build the result
+dictionaries exactly as the checks do.
 
 Run by tests/strict_results.rs (cargo test). Exit 0 = every case passed.
 #>
@@ -118,7 +118,7 @@ Try-Case 'a single missed poll then a slow poll is not a second pop' { @(Get-App
 Try-Case 'never shown' { @(Get-Appearances @((Smp 0.25 $false), (Smp 0.5 $null))).Count } '0'
 Try-Case 'appearance times' { $a = @(Get-Appearances @((Smp 1.5 $true), (Smp 6 $true))); "$($a[0]['from_s'])-$($a[0]['to_s'])" } '1.5-6'
 
-# ---- S1.8: the Hello prompt in front (automation review I4)
+# ---- S1.8: the Hello prompt in front
 $term = [ordered]@{ hwnd = 100; pid = 10; process = 'WindowsTerminal' }
 function Fg([int64]$H, [int]$P, [string]$Proc, [double]$T, [bool]$Typed) { [ordered]@{ hwnd = $H; pid = $P; process = $Proc; first_s = $T; input_since_start = $Typed } }
 Try-Case 'prompt in front: another process took the front, no input' { (Get-PromptInFront $term @($term, (Fg 200 20 'CredentialUIBroker' 0.6 $false))).how } 'in front'
@@ -130,7 +130,7 @@ Try-Case 'prompt in front: the first move decides' { (Get-PromptInFront $term @(
 Try-Case 'prompt in front: nothing known before' { $null -eq (Get-PromptInFront $null @($term)) } 'True'
 Try-Case 'prompt in front: an empty reading before' { $null -eq (Get-PromptInFront (Fg 0 0 $null 0 $false) @($term)) } 'True'
 
-# ---- Scoping to one toast, and the deny list (automation review I2, I3)
+# ---- Scoping to one toast, and the deny list
 Try-Case 'only this toast: its nonce alone' { Test-OnlyThisToast @('LILITH spike', 'Click the Open button (S1.3, 4 of 6) #a1b2c3', 'Open') '#a1b2c3' 1 } 'True'
 Try-Case 'only this toast: another spike toast in the subtree' { Test-OnlyThisToast @('x #a1b2c3', 'y #ffee00') '#a1b2c3' 1 } 'False'
 Try-Case 'only this toast: two Open buttons' { Test-OnlyThisToast @('x #a1b2c3') '#a1b2c3' 2 } 'False'
@@ -150,7 +150,7 @@ $script:AskedCount = 0
 $script:FakeAnswer = $true
 function Ask { $script:AskedCount++; $script:FakeAnswer }
 
-# Resolve-Popped (automation review M6): "not seen" decides only with clean readings.
+# Resolve-Popped: "not seen" decides only with clean readings.
 $script:Uia.proven = $true
 Try-Case 'Resolve-Popped: one appearance' { (Resolve-Popped ([pscustomobject]@{ Record = [ordered]@{ appearances = @([ordered]@{ from_s = 1; to_s = 5 }); clean_polls = 30 } }) 'q').value } 'True'
 Try-Case 'Resolve-Popped: none in clean readings' { (Resolve-Popped ([pscustomobject]@{ Record = [ordered]@{ appearances = @(); clean_polls = 30 } }) 'q').method } 'uia'
@@ -174,7 +174,7 @@ Try-Case 'S1.5 verdict: control popped, pass' { Get-S15Verdict $true $popped } '
 Try-Case 'S1.5 verdict: control popped, fail' { Get-S15Verdict $false $popped } 'FAIL'
 Try-Case 'S1.5 verdict: no banner event seen this run' { Get-S15Verdict $true $notPopped } 'INCOMPLETE (no toast banner event was seen this run: the pop signal could not be confirmed)'
 
-# S1.7 (owner run 3, q5): judged from the execution-state self-check, no real sleep.
+# S1.7 (owner run 3): judged from the execution-state self-check, no real sleep.
 $listedOk = [ordered]@{ listed_while_held = $true; gone_after_clear = $true }
 $listedBad = [ordered]@{ listed_while_held = $false; gone_after_clear = $true }
 Try-Case 'S1.7 self-check and listing: PASS' { Get-S17Verdict2 $true $true $true $listedOk } 'PASS'
@@ -183,7 +183,7 @@ Try-Case 'S1.7 set did not report success' { Get-S17Verdict2 $false $false $fals
 Try-Case 'S1.7 held but self-check failed' { Get-S17Verdict2 $true $true $false $listedOk } 'INCOMPLETE (the execution state did not confirm the held request)'
 Try-Case 'S1.7 listing says not listed but self-check holds' { (Get-S17Verdict2 $true $true $true $listedBad) } 'PASS (execution-state self-check; the owner''s powercfg listing is not on record)'
 
-# ---- The stay-awake wait (automation review I5, M11)
+# ---- The stay-awake wait
 Try-Case 'input during the wait: idle shorter than the stretch' { Test-InputDuring 600 120 } 'True'
 Try-Case 'no input during the wait' { Test-InputDuring 600 598 } 'False'
 Try-Case 'idle unknown is not input' { Test-InputDuring 600 $null } 'False'
@@ -191,10 +191,10 @@ Try-Case 'S1.7 a Sandbox running: not decisive' { (Get-S17Verdict $listed ([orde
 Try-Case 'S1.7 another requester before the hold' { (Get-S17Verdict $listed ([ordered]@{ api = 'request'; result = 'not decisive'; why = 'another requester' }) $null $true).verdict } 'INCOMPLETE (the stay-awake wait was not decisive: another requester)'
 Try-Case 'Test-NeedSte: a not-decisive wait needs no second API' { Test-NeedSte $listed ([ordered]@{ result = 'not decisive' }) } 'False'
 
-# ---- Fix round 2: a foreign window as the "prompt" (m3)
+# ---- A foreign window as the "prompt"
 Try-Case 'prompt in front: another app''s window is not the prompt' { $r = Get-PromptInFront $term @((Fg 400 40 'notepad' 0.5 $false)); "$($null -eq $r.value) $($r.how)" } 'True another window (notepad)'
 
-# ---- Fix round 2: scope names and the target selection, with fake levels (N-I3, m11)
+# ---- Scope names and the target selection, with fake levels
 $own = @('LILITH spike', 'LILITH Spike', 'Open')
 Try-Case 'scope names: this toast''s own' { (Test-ScopeNames @('LILITH spike', 'Click the Open button (S1.3, 4 of 6) #a1b2c3', 'Open', '') '#a1b2c3' $own @()).ok } 'True'
 Try-Case 'scope names: another app''s entry' { $r = Test-ScopeNames @('LILITH spike', 'x #a1b2c3', 'Mail', 'New message from someone') '#a1b2c3' $own @(); "$($r.ok) $($r.unknown)" } 'False 2'
@@ -227,14 +227,14 @@ Try-Case 'target: another spike toast in the scope refuses' {
     $r = Select-ToastTarget @((Lv 0 $false @($text, 'other #ffee00', 'Open') @((Btn 'Open')))) '#a1b2c3' $own @() $isOpen; "$($r.ok)"
 } 'False'
 
-# ---- Fix round 2: the stay-awake wait's evidence (N-I2)
+# ---- The stay-awake wait's evidence
 function Ev($Req) { [ordered]@{ execution_state = $(if ($Req) { '0x1' } else { '0x0' }); system_required = $Req } }
 Try-Case 'stay decisive: clean before, held, after' { $null -eq (Get-StayNotDecisive (Ev $false) @((Ev $true), (Ev $true)) @((Ev $false), (Ev $false))) } 'True'
 Try-Case 'stay not decisive: another requester before' { Get-StayNotDecisive (Ev $true) @((Ev $true)) @((Ev $false)) } 'another requester held the PC awake before the request (execution state 0x1)'
 Try-Case 'stay not decisive: self-check false' { Get-StayNotDecisive (Ev $false) @((Ev $true), (Ev $false)) @((Ev $false)) } 'the execution state did not show the spike''s own request while it was held (self-check false)'
 Try-Case 'stay not decisive: still held after the release' { Get-StayNotDecisive (Ev $false) @((Ev $true)) @((Ev $false), (Ev $true)) } 'another requester still held the PC awake after the release (execution state 0x1)'
 
-# ---- Fix round 2: the Sandbox runs' sleep timeline and verdict (N-I1)
+# ---- The Sandbox runs' sleep timeline and verdict
 $evs = @([ordered]@{ t_ms = 1000; kind = 'set' }, [ordered]@{ t_ms = 5000; kind = 'power_broadcast'; pbt = 'PBT_APMSUSPEND' }, [ordered]@{ t_ms = 9000; kind = 'clock_jump' })
 Try-Case 'sleep in window: a suspend inside' { (Get-SleepInWindow $evs @() 4000 6000).slept } 'True'
 Try-Case 'sleep in window: none inside' { (Get-SleepInWindow $evs @() 6000 8000).slept } 'False'
@@ -244,11 +244,11 @@ function Run1($Pass, $Int) { [ordered]@{ pass = $Pass; interrupted_by_sleep = $I
 Try-Case 'sandbox verdict: 3 of 3' { Get-SandboxVerdict @((Run1 $true $false), (Run1 $true $false), (Run1 $true $false)) } 'PASS'
 Try-Case 'sandbox verdict: one interrupted' { Get-SandboxVerdict @((Run1 $true $false), (Run1 $null $true), (Run1 $true $false)) } 'INCOMPLETE (1 run(s) interrupted by sleep: rerun them)'
 Try-Case 'sandbox verdict: a judged FAIL decides' { Get-SandboxVerdict @((Run1 $false $false), (Run1 $null $true)) } 'FAIL'
-# Scope-cut review I1: fewer finished runs than requested is never PASS.
+# Fewer finished runs than requested is never PASS.
 Try-Case 'sandbox verdict: 1 of 3 runs finished' { Get-SandboxVerdict @((Run1 $true $false)) 3 } 'INCOMPLETE (1 of 3 runs finished)'
 Try-Case 'sandbox verdict: 3 of 3 requested' { Get-SandboxVerdict @((Run1 $true $false), (Run1 $true $false), (Run1 $true $false)) 3 } 'PASS'
 Try-Case 'sandbox verdict: a FAIL still decides with runs missing' { Get-SandboxVerdict @((Run1 $false $false)) 3 } 'FAIL'
-# Scope-cut review I2: a desktop item that failed while the host was locked is not a Sandbox result.
+# A desktop item that failed while the host was locked is not a Sandbox result.
 function Items($Fail) { $i = [ordered]@{}; foreach ($k in 'toast', 'protocol', 'foreground', 'power', 'rust', 'qt') { $i[$k] = [ordered]@{ pass = ($k -notin $Fail) } }; $i['elevation'] = [ordered]@{ recorded = $null }; $i }
 Try-Case 'run pass: locked, Qt failed' { $j = Get-SandboxRunPass (Items @('qt')) $true; "$($j.pass)|$($j.host_locked_not_judged -join ',')" } '|qt'
 Try-Case 'run pass: locked, protocol failed' { $j = Get-SandboxRunPass (Items @('qt', 'protocol')) $true; "$($j.pass)|$($j.host_locked_not_judged -join ',')" } 'False|qt'
@@ -256,10 +256,10 @@ Try-Case 'run pass: unlocked, Qt failed' { $j = Get-SandboxRunPass (Items @('qt'
 Try-Case 'run pass: locked, nothing failed' { $j = Get-SandboxRunPass (Items @()) $true; "$($j.pass)|$($j.host_locked_not_judged -join ',')" } 'True|'
 Try-Case 'sandbox verdict: a run not judged for a lock' { Get-SandboxVerdict @((Run1 $true $false), [ordered]@{ pass = $null; interrupted_by_sleep = $false; host_locked_not_judged = @('qt') }, (Run1 $true $false)) 3 } 'INCOMPLETE (1 run(s) not judged: the host was locked while a desktop item failed)'
 Try-Case 'sandbox verdict: an empty lock list is not a lock' { Get-SandboxVerdict @([ordered]@{ pass = $true; interrupted_by_sleep = $false; host_locked_not_judged = @() }) 1 } 'PASS'
-# ---- Fix round 3: a pinned process (N2-C1). A process this test starts itself (ping, no window)
-# is pinned at once; once it has exited, HasExited stays true on the pinned object and
-# Stop-PinnedProcess does nothing, whatever now has its pid. The identity checks refuse a
-# process that started before the given time or runs another exe.
+# ---- A pinned process. A process this test starts itself (ping, no window) is pinned at once;
+# once it has exited, HasExited stays true on the pinned object and Stop-PinnedProcess does
+# nothing, whatever now has its pid. The identity checks refuse a process that started before the
+# given time or runs another exe.
 function Start-Ping([int]$Count) {
     $si = New-Object System.Diagnostics.ProcessStartInfo
     $si.FileName = Join-Path $env:windir 'System32\PING.EXE'
@@ -270,16 +270,16 @@ function Start-Ping([int]$Count) {
 $pingExe = Join-Path $env:windir 'System32\PING.EXE'
 $t = Get-Date
 # The setup runs inside cases too, so that a script without these functions fails them instead
-# of ending the file (fix round 4, m6).
+# of ending the file.
 $pinned = $null; $pingProc = $null; $live = $null
 Try-Case 'pinned: the process just started is pinned' { $script:pingProc = Start-Ping 1; $script:pinned = Get-PinnedProcess $pingProc.Id $pingExe $t; $null -ne $pinned } 'True'
 Try-Case 'pinned: HasExited after it ended' { [void]$pingProc.WaitForExit(10000); if ($null -ne $pinned) { [void]$pinned.WaitForExit(10000); $pinned.HasExited } else { 'not pinned' } } 'True'
 Try-Case 'pinned: Stop-PinnedProcess on an exited process does nothing' { try { Stop-PinnedProcess $pinned; 'no-op' } catch { "threw $($_.Exception.Message)" } } 'no-op'
-# A ping of about 30 s: only a real stop ends it within a second (fix round 4, m6).
+# A ping of about 30 s: only a real stop ends it within a second.
 Try-Case 'pinned: refuses a process older than the start' { $script:live = Start-Ping 30; $null -eq (Get-PinnedProcess $live.Id $pingExe (Get-Date).AddMinutes(5)) } 'True'
 Try-Case 'pinned: refuses another exe' { $null -eq (Get-PinnedProcess $live.Id 'C:\nowhere\other.exe' $t) } 'True'
 Try-Case 'pinned: refuses a pid that is gone' { $null -eq (Get-PinnedProcess 2147483000 $pingExe $t) } 'True'
-# Fix round 4, m1: the pid and the exact creation time pin one process, with no path and no window.
+# The pid and the exact creation time pin one process, with no path and no window.
 Try-Case 'pinned: by its creation time' { $null -ne (Get-PinnedProcess $live.Id '' ([datetime]::MinValue) $live.StartTime.ToFileTimeUtc()) } 'True'
 Try-Case 'pinned: refuses another creation time' { $null -eq (Get-PinnedProcess $live.Id '' ([datetime]::MinValue) ($live.StartTime.ToFileTimeUtc() + 1)) } 'True'
 Try-Case 'pinned: Stop-PinnedProcess ends the live one it pinned, within 1 s' {
@@ -300,12 +300,12 @@ if ($toolBuilt) {
     } 'True'
 } else { Write-Host 'skip pinned: no built winshell-tool.exe' }
 
-# ---- Fix round 3: S1.3 refusals go to the owner (N2-I2)
+# ---- S1.3 refusals go to the owner
 Try-Case 'fallback: the button refused' { Get-ClickFallback ([ordered]@{ button_missing = $true; button_why = 'no such button inside this toast''s own list item'; clicks = @() }) } 'the script refused to act: no such button inside this toast''s own list item'
 Try-Case 'fallback: every way refused' { Get-ClickFallback ([ordered]@{ clicks = @([ordered]@{ ok = $false; why = 'UIA puts no candidate point on the target' }, [ordered]@{ ok = $false; why = 'the per-monitor DPI context did not apply: nothing clicked' }) }) } 'the script refused to act: UIA puts no candidate point on the target'
 Try-Case 'fallback: the owner was active' { Get-ClickFallback ([ordered]@{ clicks = @([ordered]@{ ok = $false; owner_active = $true; why = 'owner active' }) }) } 'the owner was using the PC during the synthesized click'
 Try-Case 'fallback: a click was made (only the launch is missing): repost' { $null -eq (Get-ClickFallback ([ordered]@{ clicks = @([ordered]@{ ok = $true }) })) } 'True'
-# The list Click-Trial and S1.5's dismissal use, not a copy (fix round 4, m6).
+# The list Click-Trial and S1.5's dismissal use, not a copy.
 $chrome = $script:ToastChrome
 Try-Case 'the toast chrome list is defined' { @($chrome).Count -ge 4 } 'True'
 Try-Case 'S1.5 dismissal: the own dismiss with the chrome in the item' {
@@ -328,7 +328,7 @@ Try-Case 'unknown controls: AutomationId and control type only, never the Name' 
     "$($u.Count) $($u[0]['automation_id']) $($u[0]['control_type']) $(($r | ConvertTo-Json -Depth 5).Contains('Hi from a friend'))"
 } '1 Body2 ControlType.Text False'
 
-# ---- Fix round 3: S1.7 judges the hold's span only (N2-I1)
+# ---- S1.7 judges the hold's span only
 Try-Case 'hold span: from set to cleared' { $sp = Get-HoldSpan @([ordered]@{ kind = 'window'; t_ms = 1 }, [ordered]@{ kind = 'set'; t_ms = 1000 }, [ordered]@{ kind = 'cleared'; t_ms = 9000 }) 500; "$($sp.set_ms)-$($sp.cleared_ms)" } '1000-9000'
 Try-Case 'hold span: no set event falls back to the start' { (Get-HoldSpan @([ordered]@{ kind = 'cleared'; t_ms = 9000 }) 500).set_ms } '500'
 # ---- The CLSID read-back (rerun of 2026-10-23: S1.2p, S1.3 and S1.4 stopped at the compare).
@@ -377,7 +377,7 @@ try {
     Try-Case 'Qt: the app missing is recorded, not launched' { $script:QtLaunched = 0; $r = Invoke-QtItem $qtTmp 'nope.exe' $grab; "$($r.pass) $($r.onscreen.launched) $script:QtLaunched" } 'False False 0'
 } finally { Remove-Item -LiteralPath $qtTmp -Recurse -Force -ErrorAction SilentlyContinue }
 
-# ---- Fix round 4, m9: an unpinned core's result counts only once it is complete
+# ---- An unpinned core's result counts only once it is complete
 $coreTmp = Join-Path ([IO.Path]::GetTempPath()) ('winshell-core-test-' + [guid]::NewGuid().ToString('N') + '.json')
 try {
     Set-Content -LiteralPath $coreTmp -Value '{"command":"power","events":[{"kind":"set","t_ms":1}]}'
@@ -390,8 +390,8 @@ try {
     Try-Case 'core result: a file caught mid-write is not' { $null -eq (Read-CoreFinal $coreTmp) } 'True'
 } finally { Remove-Item -LiteralPath $coreTmp -ErrorAction SilentlyContinue }
 
-# ---- Fix round 4: the pop-up, with its spawn faked by a windowless ping this test starts and
-# never ends (it lives about 4 s). Nothing is shown.
+# ---- The pop-up, with its spawn faked by a windowless ping this test starts and never ends (it
+# lives about 4 s). Nothing is shown.
 $savedTool = $ToolExe
 $ToolExe = $pingExe   # any existing file: Start-HandsOff only checks it is there
 $script:Sleeps = [System.Collections.Generic.List[double]]::new()
@@ -409,7 +409,7 @@ function Invoke-PopupSpawn([string]$Tool, [string[]]$SpawnArgs) {
 try {
     $script:HandsOffLog = @()
     $h = $null
-    # m2: a pop-up that never reports itself shown. The wait gives up after 8 s, and the warning
+    # A pop-up that never reports itself shown. The wait gives up after 8 s, and the warning
     # still lasts 10 s from then.
     Try-Case 'pop-up give-up: pinned, not shown' { $script:h = Start-HandsOff 'test' 5; "$($h.Record.popup_started) $($h.Record.shown)" } 'True False'
     Try-Case 'pop-up give-up: waited 8 s for it' { [math]::Round((@($script:Sleeps) | Select-Object -SkipLast 1 | Measure-Object -Sum).Sum / 1000) } '8'
@@ -417,7 +417,7 @@ try {
     Try-Case 'pop-up give-up: its start is 10 s from the give-up' { [long](Get-Content -Raw -LiteralPath "$($script:PopupState).start").Trim() -ge [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 9000 } 'True'
     # A restarted stay-awake pop-up: not checked, so "shown" is $null.
     Try-Case 'pop-up without the warning wait: shown not checked' { $h2 = Start-HandsOff 'test again' 5 -NoWarnWait; "$($h2.Record.popup_started) $($null -eq $h2.Record.shown)" } 'True True'
-    # N3-I1 and m1: the end tells the running pop-ups to close (their state file) and keeps the log.
+    # The end tells the running pop-ups to close (their state file) and keeps the log.
     Try-Case 'Stop-AllPopups keeps the pop-up log' { $n = @($script:HandsOffLog).Count; Stop-AllPopups; "$n $(@($script:HandsOffLog).Count)" } '2 2'
     Try-Case 'Stop-AllPopups writes the state file and ends nothing' { "$(Test-Path -LiteralPath $h.StateFile) $($h.Process.HasExited)" } 'True False'
     Try-Case 'Stop-AllPopups once they have gone: their state files are removed' {

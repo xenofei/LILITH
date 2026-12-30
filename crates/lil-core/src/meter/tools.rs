@@ -1,6 +1,6 @@
-//! The meter's tools (Appendix F "Product tools"; QA1 I3: they live here, not in `tools`, which
-//! never names a `meter` item): `usage.summary` and `caps.get` (module `meter`; no tool changes
-//! the caps, CORE-008), and on test channels `test.meter_external` (module `test`), an external
+//! The meter's tools (Appendix F "Product tools"; they live here, not in `tools`, which never
+//! names a `meter` item): `usage.summary` and `caps.get` (module `meter`; no tool changes the
+//! caps, CORE-008), and on test channels `test.meter_external` (module `test`), an external
 //! call to a fake provider through the pipeline's estimate, caps, write-ahead and settle.
 //!
 //! `test.meter_external` begins its write-ahead row and leaves it pending; stage 8 finishes it

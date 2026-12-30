@@ -55,5 +55,5 @@ fn is_confirmation_id(id: &str) -> bool {
 fn start(app: &Path, id: Option<&str>) -> std::io::Result<u32> {
     let mut args = vec!["--confirm".to_string()];
     args.extend(id.map(str::to_string));
-    spawn_no_activate(app, &args)
+    Ok(spawn_no_activate(app, &args)?.pid())
 }

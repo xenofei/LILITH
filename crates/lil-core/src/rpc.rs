@@ -81,27 +81,26 @@
 //!   ([`Router::panicked`]).
 //!
 //! **An app's cap prompts** (APP-029; Appendix G "Connections"). A `ui:*` session's pending
-//! cap confirmations, and the `asset.trash` confirmations its own calls made (CORE-157; Task 10
-//! review M5), end with its app's process, not with one of its connections, so a
-//! reconnect keeps them: the process is opened at the hello, and when the connection closes
-//! the confirmations are cancelled once the process exits. They are cancelled at once instead
-//! when there is no process to wait for (it could not be opened), and on a switch: the same
-//! process (client pid and caller kind) has a session in another workspace and none in this
-//! one when the connection closes, or says hello in another workspace afterwards. Either way,
-//! once no app that can answer is connected, the toasts held back while it was in front go out.
-//! A process is assumed to keep one session at a time: a second live one of the same pid and
-//! caller in another workspace counts as a switch, but one with no workspace doesn't, since a
-//! toast's Deny from the app connects so. So a real move to no workspace leaves the prompts
-//! answerable until they expire, the process exits, or it opens another workspace; the app's call
-//! that asked has already ended on such a move, so answering runs nothing, though a raise still
-//! changes the cap. The waits live in one core instance: after
+//! cap confirmations, and the `asset.trash` confirmations its own calls made (CORE-157), end with
+//! its app's process, not with one of its connections, so a reconnect keeps them: the process is
+//! opened at the hello, and when the connection closes the confirmations are cancelled once the
+//! process exits. They are cancelled at once instead when there is no process to wait for (it
+//! could not be opened), and on a switch: the same process (client pid and caller kind) has a
+//! session in another workspace and none in this one when the connection closes, or says hello in
+//! another workspace afterwards. Either way, once no app that can answer is connected, the toasts
+//! held back while it was in front go out. A process is assumed to keep one session at a time: a
+//! second live one of the same pid and caller in another workspace counts as a switch, but one
+//! with no workspace doesn't, since a toast's Deny from the app connects so. So a real move to no
+//! workspace leaves the prompts answerable until they expire, the process exits, or it opens
+//! another workspace; the app's call that asked has already ended on such a move, so answering
+//! runs nothing, though a raise still changes the cap. The waits live in one core instance: after
 //! a core restart, prompts reloaded from `state.db` end at their expiry (Appendix G).
 //!
-//! **Lifecycle** (ARCH-020, ruling P23). [`Router::opened`] and [`Router::closed`] feed the
-//! [`Lifecycle`]'s connection count. A refused connection stops counting when it is refused
-//! (an incompatible client cannot keep an otherwise idle core alive) and is closed once the
-//! core drains; `AwaitingHello` and `Ready` connections count until they close. A `Ready`
-//! connection's session forgets its active project when it closes (ARCH-088).
+//! **Lifecycle** (ARCH-020). [`Router::opened`] and [`Router::closed`] feed the [`Lifecycle`]'s
+//! connection count. A refused connection stops counting when it is refused (an incompatible
+//! client cannot keep an otherwise idle core alive) and is closed once the core drains;
+//! `AwaitingHello` and `Ready` connections count until they close. A `Ready` connection's session
+//! forgets its active project when it closes (ARCH-088).
 //!
 //! **Events** (ARCH-032). A connection is attached to the event bus (its forwarder started on
 //! the connection's outbound channel) when its session is established, and dropped from it in
@@ -132,7 +131,7 @@
 //! connection stays `AwaitingHello`). Then the caller is
 //! verified and the workspace resolved, on a blocking thread (they inspect processes and read
 //! `suite.toml`); the reader awaits that, so a request pipelined right behind the hello still
-//! sees its session (I4). Then the session is minted.
+//! sees its session. Then the session is minted.
 //!
 //! [`Router::opened`] starts the hello timeout: a connection that has neither a session nor a
 //! refusal when it runs out is closed.
@@ -517,7 +516,7 @@ impl RpcRouter {
     }
 
     /// Settles `conn` as refused: it stops counting towards idle and is closed once the core
-    /// drains (ruling P23).
+    /// drains.
     fn refuse(&self, conn: &ConnCtx, client_major: u16) {
         let (uncount, ended) = match self.conns().get_mut(&conn.conn_id) {
             Some(c) => {
@@ -2148,8 +2147,8 @@ async fn thumbs_request(
     Ok(app::ThumbsRequestResult { thumbs })
 }
 
-/// One item on the wire (ruling 3): `state` must be `ready`, `pending` or `icon`; any other is
-/// the core's bug, never sent as it is.
+/// One item on the wire: `state` must be `ready`, `pending` or `icon`; any other is the core's
+/// bug, never sent as it is.
 ///
 /// # Errors
 /// `core.bug` for another state.
@@ -2623,8 +2622,8 @@ mod tests {
         assert_eq!(listed, 3);
     }
 
-    /// Ruling 3 (Task 12): each of the three states maps to its wire value; any other string is
-    /// `core.bug`, never sent as it is.
+    /// Each of the three states maps to its wire value; any other string is `core.bug`, never sent
+    /// as it is.
     #[test] // spec: APP-038
     fn thumb_states_map_to_the_wire_and_others_are_a_bug() {
         for (state, wire) in [

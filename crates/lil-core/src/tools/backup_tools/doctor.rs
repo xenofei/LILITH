@@ -6,7 +6,7 @@
 use lil_platform::volume::Volume;
 
 use super::{Backups, blocking, restic_error};
-use crate::backup::drive::{self, Found};
+use crate::backup::drive::{self, Found, Missing};
 use crate::backup::pin;
 use crate::backup::records::{self, LastBackup, Record};
 use crate::backup::restic::{self, RepoAddr};
@@ -294,7 +294,17 @@ impl Backups {
                 ),
             )
         };
-        let repo = match drive::find(&record.drive(), volumes) {
+        let without_backups = || {
+            (
+                "problem",
+                "connected, but its backups weren't found".to_string(),
+            )
+        };
+        let found = drive::find(&record.drive(), volumes);
+        if drive::backups_missing(&record.drive(), &found, volumes) {
+            return without_backups();
+        }
+        let repo = match found {
             Found::Imposter => {
                 return (
                     "problem",
@@ -322,6 +332,20 @@ impl Backups {
         let restic = self.probe(RepoAddr::Folder(repo), &record.id, &operation);
         let outcome = blocking(move || restic.run_unlocking(&["snapshots"], |_| {})).await;
         drop(operation);
+        if outcome == restic::Outcome::NoRepo {
+            let (facts, record) = (self.setup.facts.clone(), record.clone());
+            match blocking(move || run::look(&facts, &record)).await {
+                Missing::NoBackups => return without_backups(),
+                Missing::Unopened => {
+                    return (
+                        "problem",
+                        "connected, but its backups can't be opened: a file they need is missing"
+                            .to_string(),
+                    );
+                }
+                Missing::Away | Missing::Copied => {}
+            }
+        }
         match outcome {
             restic::Outcome::Ok => {}
             restic::Outcome::WrongPassword => {

@@ -38,7 +38,7 @@ pub(crate) fn setting(aumid: &str) -> Option<NotifierSetting> {
 
 /// [`setting`]'s mapping, apart from Windows: `created` is the notifier (or why it couldn't be
 /// created), and `read` asks it for `Setting()`. Only `Setting()`'s `ERROR_NOT_FOUND` is
-/// `NotYetShown`; a notifier that couldn't be created is `None`, whatever the error (review M1).
+/// `NotYetShown`; a notifier that couldn't be created is `None`, whatever the error.
 pub(crate) fn reading<N>(
     created: windows::core::Result<N>,
     read: impl FnOnce(&N) -> windows::core::Result<NotificationSetting>,

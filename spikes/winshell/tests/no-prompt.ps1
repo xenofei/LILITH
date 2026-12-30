@@ -7,8 +7,8 @@ Read-Host, Wait-Owner, Ask, Pause, Get-Credential or Out-GridView, or a ReadLine
 PromptForChoice or PromptForCredential method call. It reads the scripts' syntax trees (the
 PowerShell parser), not their text, so comments and strings don't count.
 
-On 095a237 the default run started run-spike.ps1, whose Ask and Wait-Owner call Read-Host
-(review C1): this fails there. Run by tests/no_prompt.rs (cargo test). Exit 0 = no prompt.
+On 095a237 the default run started run-spike.ps1, whose Ask and Wait-Owner call Read-Host: this
+fails there. Run by tests/no_prompt.rs (cargo test). Exit 0 = no prompt.
 #>
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest

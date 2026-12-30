@@ -427,7 +427,7 @@ pub struct Confirm {
     /// Who waits for a confirmation to end, by id ([`Confirm::wait_end`]).
     end_waiters: Mutex<HashMap<String, Vec<tokio::sync::oneshot::Sender<ConfState>>>>,
     /// When this core's confirmations started (Unix seconds, the core's clock): an app's
-    /// pending confirmation made before it belongs to an earlier core run (re-check RL-1).
+    /// pending confirmation made before it belongs to an earlier core run.
     started_utc: i64,
     /// The workspaces (their ids; the suite's is [`NO_WORKSPACE`]) whose sweep failed and
     /// hasn't since marked every due confirmation, kept only while open. The sweep runs every
@@ -803,7 +803,7 @@ impl Confirm {
                 Replay::Expired
             }
             // An app's question of an earlier core run, first seen now (another workspace):
-            // its session ended with that run (re-check RL-1).
+            // its session ended with that run.
             ConfState::Pending if self.made_in_an_earlier_run(&row) => {
                 self.cancel_earlier_run(db, &row).await?;
                 Replay::Cancelled
@@ -1135,7 +1135,7 @@ impl Confirm {
                         .map_err(|e| state_error(&e))?;
                 } else if self.made_in_an_earlier_run(&row) {
                     // An app's question of an earlier core run, first seen now: it ends, and
-                    // a history list shows it cancelled (re-check RL-1).
+                    // a history list shows it cancelled.
                     self.cancel_earlier_run(&db, &row)
                         .await
                         .map_err(|e| state_error(&e))?;
@@ -1181,9 +1181,9 @@ impl Confirm {
 
     /// Cancels the pending confirmations the `ui:*` session `session_id` made, whose
     /// connection closed (Appendix F): its cap confirmations, and an `EveryCaller` tool's
-    /// (`asset.trash`, Task 10 review M5: an app's question ends with the app, so no approvable
-    /// toast is left that would do nothing; reopen the app and ask again). Each is published as
-    /// `cancelled`. An agent's safety confirmations stay: the agent retries with its token.
+    /// (`asset.trash`: an app's question ends with the app, so no approvable toast is left that
+    /// would do nothing; reopen the app and ask again). Each is published as `cancelled`. An
+    /// agent's safety confirmations stay: the agent retries with its token.
     pub async fn cancel_for_session(&self, session_id: &str) {
         let ids: Vec<(String, String)> = self
             .tracked()
@@ -1310,11 +1310,11 @@ impl Confirm {
 
     /// Whether `row` is a pending confirmation a `ui:*` session made before this core started
     /// (a cap prompt, an `EveryCaller` question): that session ended with the earlier core run,
-    /// so nothing will end the question but its expiry (audit L-3, re-check RL-1). Decided by
-    /// the row's creation time against this core's start, so a question an app makes while
-    /// this core starts is never taken for one; and never for a row this core tracks, which it
-    /// made itself (a wall clock moved back after the start makes this run's rows look older,
-    /// re-check 2 RL2-1). `load`, `list` and a retry all decide through this.
+    /// so nothing will end the question but its expiry. Decided by the row's creation time
+    /// against this core's start, so a question an app makes while this core starts is never
+    /// taken for one; and never for a row this core tracks, which it made itself (a wall clock
+    /// moved back after the start makes this run's rows look older). `load`, `list` and a retry
+    /// all decide through this.
     fn made_in_an_earlier_run(&self, row: &ConfirmationRow) -> bool {
         row.state == ConfState::Pending
             && row.caller_kind.starts_with("ui:")

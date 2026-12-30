@@ -66,8 +66,8 @@ pub enum CheckState {
     Pending,
     /// The latest trusted run finished as anything but success, but a newer run of its workflow
     /// on the same commit hasn't finished yet (a re-run, or a new run after the PR was reopened
-    /// or marked ready for review; ci-time review I-1). It reads as pending, never as success:
-    /// the newest result decides.
+    /// or marked ready for review). It reads as pending, never as success: the newest result
+    /// decides.
     Rerunning,
     /// Carries GitHub's `conclusion` (`failure`, `neutral`, `skipped`, `cancelled`, ...).
     Failure(String),
@@ -161,9 +161,9 @@ pub trait GitHubApi {
         bail!("this GitHub client can't ask for the App's slug")
     }
     /// Dismisses every `APPROVED` review that `login` left on commit `sha` of PR `number`, with
-    /// `message`, using the reviewer app's `installation_token` (review round 1, I-3: the merge
-    /// flow withdraws its approval when it stops without merging). Returns how many it
-    /// dismissed. Only the real client and the fake answer.
+    /// `message`, using the reviewer app's `installation_token` (the merge flow withdraws its
+    /// approval when it stops without merging). Returns how many it dismissed. Only the real
+    /// client and the fake answer.
     fn dismiss_approvals_as_app(
         &self,
         number: u64,
@@ -385,10 +385,9 @@ fn run_state(run: &Value) -> CheckState {
 
 /// A check's state from its check-runs response, as [`parse_check_state`], except that a failure
 /// reads as [`CheckState::Rerunning`] while [`newer_run_in_progress`] says a newer run of its
-/// workflow hasn't finished (ci-time review I-1). `commit_runs` (the
-/// [`build_commit_runs_request`] pages) is asked for only then. It never turns a failure into a
-/// success, and it fails closed: when `commit_runs` fails or its answer can't be read, the
-/// failure stands.
+/// workflow hasn't finished. `commit_runs` (the [`build_commit_runs_request`] pages) is asked
+/// for only then. It never turns a failure into a success, and it fails closed: when
+/// `commit_runs` fails or its answer can't be read, the failure stands.
 pub fn check_state(
     check_runs: &Value,
     sha: &str,
@@ -1485,8 +1484,8 @@ mod tests {
         commit_run(1, 77, 500, "completed", T0)
     }
 
-    /// ci-time review I-1: a failure reads as pending only while a newer run of its own
-    /// workflow is in progress on the same commit, and never as success.
+    /// A failure reads as pending only while a newer run of its own workflow is in progress on
+    /// the same commit, and never as success.
     #[test] // spec: QA-033
     fn a_failure_with_a_newer_run_of_its_workflow_in_progress_is_rerunning() {
         let state = |checks: &serde_json::Value, runs: Vec<serde_json::Value>| {
@@ -1557,8 +1556,8 @@ mod tests {
         );
     }
 
-    /// ci-time review I-1: only trusted check runs count, and the lookup fails closed: when it
-    /// fails or can't be read, the failure stands.
+    /// Only trusted check runs count, and the lookup fails closed: when it fails or can't be
+    /// read, the failure stands.
     #[test] // spec: QA-033
     fn the_newer_run_lookup_trusts_only_actions_and_fails_closed() {
         let failure = CheckState::Failure("failure".into());

@@ -4,19 +4,21 @@
 //! input of the path test holds a fixture profile path (`C:\Users\Fake`). Wall-clock durations
 //! are failure deadlines only (QA-031).
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use common::diagnostics::{open_run, store_path};
 use lil_core::diagnostics::envrecord::{
     CORE_START, EnvInputs, EnvRecord, GIT_READ_AGAIN, NOT_INSTALLED, changed, diff,
 };
 use lil_core::diagnostics::known::for_finding;
 use lil_core::diagnostics::store::ms;
 use lil_core::diagnostics::{
-    CheckSources, Component, Diagnostics, DiagnosticsSources, Place, STORE_FILE, State, Store,
-    finding_id,
+    CheckSources, Component, Diagnostics, DiagnosticsSources, Place, State, Store, finding_id,
 };
 use lil_core::engines::comfyui::inventory::{ModelFile, models_used};
 use lil_core::engines::comfyui::{ModelRef, PROMPT_KIND};
@@ -37,10 +39,6 @@ const DEADLINE: Duration = Duration::from_secs(30);
 
 /// The fixture profile path every input of the path test holds.
 const PROFILE: &str = r"C:\Users\Fake";
-
-fn store_path(env: &TestEnv) -> PathBuf {
-    env.env.local_dir().join(STORE_FILE)
-}
 
 /// Diagnostics over `env`'s store, with no telemetry or engines.
 fn diagnostics(env: &TestEnv, clock: &Arc<FakeClock>) -> Arc<Diagnostics> {
@@ -694,19 +692,6 @@ fn a_core_start_and_a_job_are_runs() {
     }
 }
 
-/// Opens run `key` of `kind` now, in a span of its own, and takes its record (the environment
-/// as `env`'s `suite.toml` now stands); the span, for [`hit`].
-async fn open_run(d: &Diagnostics, bus: &EventBus, kind: &str, key: &str) -> Arc<Span> {
-    let span = bus.open_span(SpanKind::Internal, Vec::new());
-    span.clone()
-        .scope(async {
-            d.run_opened(kind, key);
-            d.run_recorded(kind, key, None).await;
-        })
-        .await;
-    span
-}
-
 /// One occurrence of the pending-usage finding at `place`, reported in `span`.
 fn hit(d: &Diagnostics, span: &Arc<Span>, place: &Place) {
     span.enter(|| d.report(&codes::USAGE_PENDING, place.clone(), "pending", Value::Null));
@@ -1022,8 +1007,12 @@ async fn a_record_taken_before_the_first_sample_has_the_driver() {
         let d = d.clone();
         async move { d.environment(None).await }
     });
-    // Whichever comes first: the record waits for the sample, which waits for this.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The sample comes only once the record waits for it.
+    let until = Instant::now() + DEADLINE;
+    while telemetry.waiting_for_samples() == 0 {
+        assert!(Instant::now() < until, "the record never waited for it");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     go.send(()).unwrap();
     let record = taking.await.unwrap();
     assert_eq!(record.driver.as_deref(), Some("581.57"));

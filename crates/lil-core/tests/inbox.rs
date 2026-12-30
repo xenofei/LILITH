@@ -1634,9 +1634,8 @@ fn keep_writes_as_its_caller() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Audit fix 1: cloud-only files, the same bytes again, a crash after the record, a linked
-// output folder, sources that grow, OS metadata files and an output folder that can't be
-// listed.
+// Cloud-only files, the same bytes again, a crash after the record, a linked output folder,
+// sources that grow, OS metadata files and an output folder that can't be listed.
 // ---------------------------------------------------------------------------------------------
 
 /// The `inbox_seen` rows of the rig's workspace (read-only): each key's file id.
@@ -2169,8 +2168,8 @@ fn a_missing_output_folder_seeds_empty_and_its_first_files_are_new() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Audit fix 2: the seed follows the output folder, a crash after the record of a refused link,
-// and a file replaced between a crash and the restart.
+// The seed follows the output folder, a crash after the record of a refused link, and a file
+// replaced between a crash and the restart.
 // ---------------------------------------------------------------------------------------------
 
 #[test] // spec: CORE-179

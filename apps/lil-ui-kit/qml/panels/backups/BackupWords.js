@@ -111,11 +111,18 @@ function restoringLine(phase, n) {
     return "Restoring: " + restorePhase(phase) + percent(n)
 }
 
-const sevenDaysMs = 7 * 86400 * 1000
+const dayMs = 86400 * 1000
+
+// When the newest backup on any of `destinations` but the one with `id` was made, or "".
+function newestElsewhere(destinations, id) {
+    return destinations.filter(d => d.id !== id && d.last_ok)
+        .reduce((newest, d) => newest === "" || Date.parse(d.last_ok) > Date.parse(newest) ? d.last_ok : newest, "")
+}
 
 // The panel's lines for one destination of `backup.status`, in order: [{text, tone}], `tone` ""
-// or "warning". The label in a card's title is the card's own.
-function destinationLines(core, d, nowMs) {
+// or "warning". The label in a card's title is the card's own. `elsewhereOk` is newestElsewhere():
+// while that is under 7 days old, a drive merely `away` is used in turn with another and has 30 days.
+function destinationLines(core, d, nowMs, elsewhereOk) {
     const out = []
     const add = (text, tone) => out.push({text: text, tone: tone || ""})
     const label = shown(core, d.label, 64)
@@ -129,15 +136,18 @@ function destinationLines(core, d, nowMs) {
     if (d.protection === "this PC")
         add("Protection: a drive at this PC")
     if (!d.seen)
-        add("Not connected", "warning")
-    if (d.last_ok && !d.seen && (!d.last_seen || nowMs - Date.parse(d.last_seen) >= sevenDaysMs))
-        add("Backup drive not seen for 7 days", "warning")
+        add(d.backups_missing ? "Connected, but its backups weren't found" : "Not connected", "warning")
+    const awayDays = d.away && elsewhereOk && nowMs - Date.parse(elsewhereOk) < 7 * dayMs ? 30 : 7
+    if (d.last_ok && !d.seen && !d.backups_missing && (!d.last_seen || nowMs - Date.parse(d.last_seen) >= awayDays * dayMs))
+        add("Backup drive not seen for " + awayDays + " days", "warning")
     if (run && run.outcome === "failed")
         add("Last backup failed: " + message, "warning")
-    if (run && run.failed_step === "check") {
-        add("The last check of " + label + " found a problem: " + message, "warning")
-        add("The backups on this drive may be damaged. Back up again; if the check fails again, add another backup drive.",
-            "warning")
+    const checkFailedLast = run && run.failed_step === "check"
+    if (checkFailedLast || d.check_problem) {
+        add("The last check of " + label + " found a problem: "
+            + (checkFailedLast ? message : shown(core, d.check_problem, 400)), "warning")
+        add("The backups on this drive may be damaged. LILITH won't remove old backups from it until a check passes. "
+            + "Add another backup drive and back up to it.", "warning")
     }
     if (run && (run.failed_step === "retention" || run.failed_step === "prune"))
         add("Old backups on " + label + " couldn't be removed: " + message, "warning")

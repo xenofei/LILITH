@@ -205,8 +205,8 @@ mod tests {
         assert_eq!(gb(512), 1);
     }
 
-    /// A GPU that is there but silent is waited for, then skipped, never written as `none`
-    /// (Task 9 review M3); a machine with no GPU source is checked at once.
+    /// A GPU that is there but silent is waited for, then skipped, never written as `none`; a
+    /// machine with no GPU source is checked at once.
     #[test] // spec: CORE-067
     fn a_silent_gpu_is_skipped_not_written_as_none() {
         let mut snap = Snapshot::empty(0);

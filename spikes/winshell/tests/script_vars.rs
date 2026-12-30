@@ -1,9 +1,9 @@
-//! Fix round 4 (review N3-C1): a rename in fix round 3 left `HelloWatched` reading
-//! `$script:PopupPids`, which nothing assigned any more; under `Set-StrictMode -Version Latest`
-//! the read throws, and S1.8 stopped with ERROR on every run. This test fails when a script reads
-//! a `$script:Name` that no script assigns, either as `$script:Name = ...` (or `+=`) or as a plain
-//! `$Name = ...` (a top-level script variable). The scripts dot-source each other, so a name
-//! assigned in any of them counts. tests/simulate.ps1 runs the same paths for real.
+//! A rename once left `HelloWatched` reading `$script:PopupPids`, which nothing assigned any
+//! more; under `Set-StrictMode -Version Latest` the read throws, and S1.8 stopped with ERROR on
+//! every run. This test fails when a script reads a `$script:Name` that no script assigns,
+//! either as `$script:Name = ...` (or `+=`) or as a plain `$Name = ...` (a top-level script
+//! variable). The scripts dot-source each other, so a name assigned in any of them counts.
+//! tests/simulate.ps1 runs the same paths for real.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

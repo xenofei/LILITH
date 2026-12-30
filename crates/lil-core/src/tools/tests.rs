@@ -1356,8 +1356,8 @@ fn the_version_tools_are_pinned() {
 
 /// `fill_touches` (P4b-R33; Appendix H "Confirmations"): `{project}` from the arguments, else
 /// the call's project; `{asset_id}`; `{files[]}` one touch per string; and a declaration whose
-/// argument is missing is skipped while the others are still listed (ruling 2's choice: the
-/// touch, not the whole list).
+/// argument is missing is skipped while the others are still listed (only the touch is left out,
+/// not the whole list).
 #[test] // spec: APP-115, CORE-157
 fn fill_touches_fills_templates_from_the_arguments() {
     use lil_protocol::app::{Touch, TouchAccess};
@@ -1912,9 +1912,9 @@ impl Fixture {
     }
 }
 
-/// C1: a retry is never a way around a confirmation. An agent retrying the job of a
-/// `destructive` or `exec` tool gets `confirm.unavailable` and nothing runs; your retry from the
-/// app runs the tool again.
+/// A retry is never a way around a confirmation. An agent retrying the job of a `destructive` or
+/// `exec` tool gets `confirm.unavailable` and nothing runs; your retry from the app runs the
+/// tool again.
 #[tokio::test] // spec: ARCH-052, CORE-116, QA-016, CORE-146
 async fn an_agent_retry_of_a_destructive_or_exec_job_is_confirm_unavailable() {
     let fx = fixture(&[
@@ -2038,9 +2038,9 @@ impl crate::jobs::Reservations for Paid {
     }
 }
 
-/// C1, I3, ruling 3: a retry of a paid job runs the estimate and reserve stages again under a
-/// call id of its own; the new job takes the new reservation over; and an agent's retry of your
-/// job runs in the `agent` class.
+/// A retry of a paid job runs the estimate and reserve stages again under a call id of its own;
+/// the new job takes the new reservation over; and an agent's retry of your job runs in the
+/// `agent` class.
 #[tokio::test] // spec: CORE-015, CORE-088, CORE-124, CORE-146
 async fn a_retry_estimates_and_reserves_again() {
     let paid = Arc::new(Paid {

@@ -15,7 +15,7 @@
 //! - [`display`]: the display file of an asset and the media kinds (P4b-R30, APP-038);
 //! - [`paths`]: workspace-relative path rules (CORE-040);
 //! - [`yaml_edit`], [`workspace_yaml`], [`suite_edit`]: comment-preserving YAML and TOML edits;
-//! - [`logs`]: append-log lines (ARCH-081); [`time`]: UTC dates;
+//! - [`logs`]: append-log lines (ARCH-081); [`time`]: UTC dates, written and read;
 //! - [`money`]: integer micro-unit amounts and currencies (CORE-013);
 //! - [`engine_files`]: `registry/models.yaml` and a node pack's `pyproject.toml` version.
 
@@ -45,7 +45,7 @@ pub use attribution::{
     Actor, ActorKind, TrustRecord, TrustSource, TrustSourceKind, TrustState, carry_derived_trust,
     carry_trust, derived_trust,
 };
-pub use content_hash::{is_os_metadata, sha256_hex, version_content_hash};
+pub use content_hash::{hex, is_os_metadata, sha256_hex, version_content_hash};
 pub use display::{DisplayFile, MediaKind, display_file, media_kind_of, renderable};
 pub use lilref::{LilRef, parse_lilref, write_lilref};
 pub use manifest::{

@@ -965,12 +965,12 @@ async fn list_reports_missing_trashed_and_redirected_refs() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 1 (review C-1, I-1, M-1, M-3, M-4, M-6).
+// A list that empties, saves that change nothing, and changes made meanwhile.
 // ---------------------------------------------------------------------------------------------
 
-/// Review C-1: once the last entry is deleted (`collections: []`), the next entries are written
-/// as a block list again, so the B key on the quick collection keeps working, as do its later
-/// edits and a delete.
+/// Once the last entry is deleted (`collections: []`), the next entries are written as a block
+/// list again, so the B key on the quick collection keeps working, as do its later edits and a
+/// delete.
 #[tokio::test] // spec: CORE-155, ARCH-076
 async fn the_list_stays_editable_after_it_empties() {
     let fx = Fx::new(|_| {}).await;
@@ -994,7 +994,7 @@ async fn the_list_stays_editable_after_it_empties() {
     fx.shutdown().await;
 }
 
-/// Review C-1: the only entry, deleted and restored, can be renamed and deleted again.
+/// The only entry, deleted and restored, can be renamed and deleted again.
 #[tokio::test] // spec: CORE-155, CORE-037, ARCH-076
 async fn a_restored_only_entry_can_be_renamed_and_deleted() {
     let fx = Fx::new(|_| {}).await;
@@ -1014,8 +1014,8 @@ async fn a_restored_only_entry_can_be_renamed_and_deleted() {
     fx.shutdown().await;
 }
 
-/// Review I-1, Appendix H: the cursor hashes `collection` as given, its id, so a change to the
-/// collection between pages (a ref taken out, the B key) keeps an outstanding cursor valid.
+/// Appendix H: the cursor hashes `collection` as given, its id, so a change to the collection
+/// between pages (a ref taken out, the B key) keeps an outstanding cursor valid.
 #[tokio::test] // spec: CORE-155, APP-138
 async fn a_cursor_survives_a_change_to_its_collection() {
     let fx = Fx::new(|_| {}).await;
@@ -1054,8 +1054,8 @@ async fn a_cursor_survives_a_change_to_its_collection() {
     fx.shutdown().await;
 }
 
-/// Review M-1: a save that changes nothing writes nothing and publishes nothing, the quick
-/// collection before its first save included.
+/// A save that changes nothing writes nothing and publishes nothing, the quick collection before
+/// its first save included.
 #[tokio::test] // spec: CORE-155
 async fn a_save_that_changes_nothing_writes_nothing() {
     let fx = Fx::new(|_| {}).await;
@@ -1094,7 +1094,7 @@ async fn a_save_that_changes_nothing_writes_nothing() {
     fx.shutdown().await;
 }
 
-/// Review M-4: a rule holding a null is `params.invalid`, naming the key; nothing is written.
+/// A rule holding a null is `params.invalid`, naming the key; nothing is written.
 #[tokio::test] // spec: CORE-155
 async fn a_rule_with_a_null_is_params_invalid() {
     let fx = Fx::new(|_| {}).await;
@@ -1110,9 +1110,9 @@ async fn a_rule_with_a_null_is_params_invalid() {
     fx.shutdown().await;
 }
 
-/// Review M-3: an entry changed by an outside edit after the delete read it (here at the fail
-/// point, between the payload and the YAML edit) is never taken out: `store.hash_conflict`,
-/// the file as the outside edit left it, and the payload out of the trash again.
+/// An entry changed by an outside edit after the delete read it (here at the fail point, between
+/// the payload and the YAML edit) is never taken out: `store.hash_conflict`, the file as the
+/// outside edit left it, and the payload out of the trash again.
 #[tokio::test] // spec: CORE-155, ARCH-058
 async fn a_delete_refuses_an_entry_changed_meanwhile() {
     let fx = Fx::new(|_| {}).await;
@@ -1145,9 +1145,9 @@ async fn a_delete_refuses_an_entry_changed_meanwhile() {
     fx.shutdown().await;
 }
 
-/// Review M-6: a restore cut short after its merge edit (the entry back in the file exactly as
-/// it was, the trash entry still there) finishes on the retry: the entry leaves the trash and
-/// the file is left as it is.
+/// A restore cut short after its merge edit (the entry back in the file exactly as it was, the
+/// trash entry still there) finishes on the retry: the entry leaves the trash and the file is
+/// left as it is.
 #[tokio::test] // spec: CORE-155, CORE-037
 async fn a_restore_cut_short_after_its_edit_finishes() {
     let fx = Fx::new(|_| {}).await;
@@ -1177,7 +1177,7 @@ async fn a_restore_cut_short_after_its_edit_finishes() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Audit fix round 1 (audit H-1, M-1, M-2, L-1, L-2).
+// Deletes that fail or are retried, and entries edited by hand.
 // ---------------------------------------------------------------------------------------------
 
 /// The `collection.delete` trash entries, newest last.
@@ -1206,8 +1206,8 @@ async fn listed_or_restorable(fx: &Fx, id: &str) -> bool {
     false
 }
 
-/// Audit H-1 (probe G): the store fails after its replace during a delete (`store.after_replace`,
-/// once). The entry is in the file or restorable from the trash, also after `Store::recover()`.
+/// The store fails after its replace during a delete (`store.after_replace`, once). The entry is
+/// in the file or restorable from the trash, also after `Store::recover()`.
 #[tokio::test] // spec: CORE-155, ARCH-058, QA-055
 async fn a_delete_failing_after_its_replace_loses_nothing() {
     let fx = Fx::new(|_| {}).await;
@@ -1242,8 +1242,8 @@ async fn a_delete_failing_after_its_replace_loses_nothing() {
     fx.shutdown().await;
 }
 
-/// Audit M-1 (probe A): a trash record whose payload is gone (as a crash inside the trash write
-/// leaves it) is never reused: the retry writes a fresh payload, and the entry is restorable.
+/// A trash record whose payload is gone (as a crash inside the trash write leaves it) is never
+/// reused: the retry writes a fresh payload, and the entry is restorable.
 #[tokio::test] // spec: CORE-155, ARCH-058
 async fn a_retry_never_reuses_a_record_without_its_payload() {
     let fx = Fx::new(|_| {}).await;
@@ -1287,9 +1287,9 @@ fn remove_by_hand(path: &Path) {
     std::fs::remove_file(path).unwrap();
 }
 
-/// Audit M-2 (probe B): a `registry/redirects.yaml` that doesn't parse never turns a save into
-/// an error after it is made, the list still lists every entry, and a query by a collection
-/// answers with its live refs.
+/// A `registry/redirects.yaml` that doesn't parse never turns a save into an error after it is
+/// made, the list still lists every entry, and a query by a collection answers with its live
+/// refs.
 #[tokio::test] // spec: CORE-155, ARCH-125
 async fn a_broken_redirects_file_never_breaks_the_collections() {
     let fx = Fx::new(|ws| {
@@ -1336,8 +1336,8 @@ async fn a_broken_redirects_file_never_breaks_the_collections() {
     fx.shutdown().await;
 }
 
-/// Audit L-1 (probe C): an earlier attempt's trash entry older than a day is never reused, so
-/// the deleted entry is still restorable after a maintenance pass two days on.
+/// An earlier attempt's trash entry older than a day is never reused, so the deleted entry is
+/// still restorable after a maintenance pass two days on.
 #[tokio::test] // spec: CORE-155, CORE-037, ARCH-058
 async fn an_old_earlier_payload_is_not_reused() {
     use lil_core::store::trash::parse_rfc3339;
@@ -1395,8 +1395,8 @@ async fn an_old_earlier_payload_is_not_reused() {
     fx.shutdown().await;
 }
 
-/// Audit L-2 (probe F): an entry with a hand-written null (`note:`) and a float deletes,
-/// restores and renames through the tools, those keys kept.
+/// An entry with a hand-written null (`note:`) and a float deletes, restores and renames through
+/// the tools, those keys kept.
 #[tokio::test] // spec: CORE-155, ARCH-076
 async fn an_entry_with_a_null_or_float_deletes_and_restores() {
     const ID: &str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
@@ -1911,7 +1911,7 @@ async fn restore_without_a_live_entry_appends_it() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 1 (review I-1): the store's write failing after the trash copy.
+// The store's write failing after the trash copy.
 // ---------------------------------------------------------------------------------------------
 
 /// Arms `point` to fail once, from the moment the trash copy of a replaced list is made (the
@@ -1962,9 +1962,8 @@ async fn held_times(fx: &Fx, marker: &str) -> usize {
     live + trashed
 }
 
-/// Review I-1: the store fails before it replaces the file (`store.write_temp`) during a
-/// replacing save: the save errors, the old list stays live, and the copy made for it leaves the
-/// trash again.
+/// The store fails before it replaces the file (`store.write_temp`) during a replacing save: the
+/// save errors, the old list stays live, and the copy made for it leaves the trash again.
 #[tokio::test] // spec: CORE-155, ARCH-058
 async fn a_replace_whose_store_fails_before_its_replace_drops_its_copy() {
     let fx = Fx::new(|_| {}).await;
@@ -1982,9 +1981,9 @@ async fn a_replace_whose_store_fails_before_its_replace_drops_its_copy() {
     fx.shutdown().await;
 }
 
-/// Review I-1: the store fails after its replace (`store.after_replace`) during a replacing save:
-/// the save was made, so it answers with its `replaced_entry_id` and a warning; the new list is
-/// live and the old one is in the trash once, also after `Store::recover()`.
+/// The store fails after its replace (`store.after_replace`) during a replacing save: the save
+/// was made, so it answers with its `replaced_entry_id` and a warning; the new list is live and
+/// the old one is in the trash once, also after `Store::recover()`.
 #[tokio::test] // spec: CORE-155, ARCH-058, QA-055
 async fn a_replace_whose_store_fails_after_its_replace_keeps_its_copy() {
     let fx = Fx::new(|_| {}).await;
@@ -2014,9 +2013,9 @@ async fn a_replace_whose_store_fails_after_its_replace_keeps_its_copy() {
     fx.shutdown().await;
 }
 
-/// Review I-1: the store fails before it replaces the file during a restore's swap: the restore
-/// errors, the live list stays, the copy made for it leaves the trash again, and the entry to
-/// restore is still there.
+/// The store fails before it replaces the file during a restore's swap: the restore errors, the
+/// live list stays, the copy made for it leaves the trash again, and the entry to restore is
+/// still there.
 #[tokio::test] // spec: CORE-155, CORE-037, ARCH-058
 async fn a_swap_whose_store_fails_before_its_replace_drops_its_copy() {
     let fx = Fx::new(|_| {}).await;
@@ -2040,10 +2039,9 @@ async fn a_swap_whose_store_fails_before_its_replace_drops_its_copy() {
     fx.shutdown().await;
 }
 
-/// Review I-1: the store fails after its replace during a restore's swap: the swap was made, so
-/// it answers with a warning; the restored list is live, the one it pushed out is in the trash
-/// once (the entry it names), and the restored entry left the trash, also after
-/// `Store::recover()`.
+/// The store fails after its replace during a restore's swap: the swap was made, so it answers
+/// with a warning; the restored list is live, the one it pushed out is in the trash once (the
+/// entry it names), and the restored entry left the trash, also after `Store::recover()`.
 #[tokio::test] // spec: CORE-155, CORE-037, ARCH-058, QA-055
 async fn a_swap_whose_store_fails_after_its_replace_keeps_its_copy() {
     let fx = Fx::new(|_| {}).await;
@@ -2087,7 +2085,7 @@ async fn a_swap_whose_store_fails_after_its_replace_keeps_its_copy() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 2 (audit L-1, L-2, N-1).
+// An entry removed or unreadable meanwhile, and a restore that swaps nothing.
 // ---------------------------------------------------------------------------------------------
 
 /// Takes every entry out of the file at `collections.after_replace_payload`, once, as an outside
@@ -2105,9 +2103,9 @@ fn remove_entries_after_copy(fx: &Fx) {
     );
 }
 
-/// Audit L-1: an outside edit removes the entry between a replacing save's trash copy and its
-/// edit. The save answers as before (`collection.unknown`), and the copy stays in the trash, so
-/// the list is held exactly once, as `collection.delete` keeps its payload in the same case.
+/// An outside edit removes the entry between a replacing save's trash copy and its edit. The save
+/// answers as before (`collection.unknown`), and the copy stays in the trash, so the list is held
+/// exactly once, as `collection.delete` keeps its payload in the same case.
 #[tokio::test] // spec: CORE-155, ARCH-058
 async fn a_replace_whose_entry_is_removed_meanwhile_keeps_its_copy() {
     let fx = Fx::new(|_| {}).await;
@@ -2125,9 +2123,9 @@ async fn a_replace_whose_entry_is_removed_meanwhile_keeps_its_copy() {
     fx.shutdown().await;
 }
 
-/// Audit L-1: an outside edit removes the entry between a swap's trash copy of the live list and
-/// its edit. The restore answers as before (`store.hash_conflict`), the copy of the pushed-out
-/// list stays in the trash, and the entry to restore stays there too: each list held once.
+/// An outside edit removes the entry between a swap's trash copy of the live list and its edit.
+/// The restore answers as before (`store.hash_conflict`), the copy of the pushed-out list stays
+/// in the trash, and the entry to restore stays there too: each list held once.
 #[tokio::test] // spec: CORE-155, CORE-037, ARCH-058
 async fn a_swap_whose_entry_is_removed_meanwhile_keeps_its_copy() {
     let fx = Fx::new(|_| {}).await;
@@ -2181,8 +2179,8 @@ impl Probe for FailNextRead {
     }
 }
 
-/// Audit L-2: when the save's first read under the lock fails, it decides on no replace and
-/// makes no copy; the edit then reads the entry and would replace its body, which it refuses
+/// When the save's first read under the lock fails, it decides on no replace and makes no copy;
+/// the edit then reads the entry and would replace its body, which it refuses
 /// (`store.hash_conflict`) rather than replace a list with no copy in the trash.
 #[tokio::test] // spec: CORE-155, ARCH-058
 async fn a_replace_without_its_copy_is_refused() {
@@ -2210,9 +2208,9 @@ async fn a_replace_without_its_copy_is_refused() {
     fx.shutdown().await;
 }
 
-/// Audit N-1: restoring a replaced list identical to the live one (here a later save set the
-/// same list back) swaps nothing: the entry leaves the trash, no copy of the live list is made,
-/// and the event names no trash entry.
+/// Restoring a replaced list identical to the live one (here a later save set the same list back)
+/// swaps nothing: the entry leaves the trash, no copy of the live list is made, and the event
+/// names no trash entry.
 #[tokio::test] // spec: CORE-155, CORE-037
 async fn restoring_a_list_identical_to_the_live_one_swaps_nothing() {
     let fx = Fx::new(|_| {}).await;

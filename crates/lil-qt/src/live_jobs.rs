@@ -32,9 +32,9 @@
 //!   (it has run none of it yet) and of each job listed ahead of it in its lane, one job with no
 //!   estimate for each place ahead the read doesn't list (another scope's) and for the earlier
 //!   prompt a dispatched retry waits on (it has no estimate here), and its own. ComfyUI's outside
-//!   prompts ([`LiveJobs::set_outside`], plan 4a OD-4) are jobs with no estimate ahead of the
-//!   `gpu-heavy` lane: all of them before a queued or `submitting` job, only the running ones (a
-//!   lower bound) before a `queued_in_engine` one. A job a lane reason
+//!   prompts ([`LiveJobs::set_outside`], owner decision 2026-11-01) are jobs with no estimate ahead
+//!   of the `gpu-heavy` lane: all of them before a queued or `submitting` job, only the running
+//!   ones (a lower bound) before a `queued_in_engine` one. A job a lane reason
 //!   holds (`queue_paused`) has no finish time while it is held, and an `interrupted_unknown` job
 //!   neither an ETA nor a running clock.
 //! - **Changes** come as [`Op`]s, ranges where they can, that a list model applies in order with
@@ -605,11 +605,11 @@ impl LiveJobs {
     }
 
     /// ComfyUI's prompts the suite didn't submit (`engines.status`' `outside_jobs`), `running` and
-    /// `queued` (plan 4a, OD-4): each is a job with no estimate ahead of the `gpu-heavy` lane's
-    /// queued jobs. A queued or `submitting` job counts all of them; a `queued_in_engine` one, behind
-    /// the prompt running, only the running ones (a lower bound: the client can't tell which queued
-    /// ones came earlier). Says whether it changed; the rows' ETAs follow at the next
-    /// [`LiveJobs::tick`].
+    /// `queued` (owner decision 2026-11-01): each is a job with no estimate ahead of the
+    /// `gpu-heavy` lane's queued jobs. A queued or `submitting` job counts all of them; a
+    /// `queued_in_engine` one, behind the prompt running, only the running ones (a lower bound: the
+    /// client can't tell which queued ones came earlier). Says whether it changed; the rows' ETAs
+    /// follow at the next [`LiveJobs::tick`].
     pub fn set_outside(&mut self, running: usize, queued: usize) -> bool {
         let changed = self.outside != (running, queued);
         self.outside = (running, queued);
@@ -1019,7 +1019,7 @@ mod tests {
     /// The top bar's reader: the same rules for what is live, and nothing kept of a job but what
     /// a count needs.
     /// A crash leaves a job `running` with substatus `interrupted_unknown`: nothing runs it, so the
-    /// bar counts it neither as running nor as waiting (HM-03, owner decision OD-3 A).
+    /// bar counts it neither as running nor as waiting (owner decision 2026-11-01).
     #[test] // spec: APP-006, APP-114
     fn a_job_whose_outcome_is_unknown_is_in_neither_count() {
         let mut unknown = running("u", "gpu-heavy", None, 7200);

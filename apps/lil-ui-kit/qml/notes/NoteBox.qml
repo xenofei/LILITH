@@ -215,7 +215,7 @@ Rectangle {
 
     // Whether the box may let go of its note: true when it shows none, or nothing in it is
     // unsaved, or the save worked; else false, the text kept and the refusal said, with
-    // "Close without saving" offered. A new pick asks this first, as closing does (L-11).
+    // "Close without saving" offered. A new pick asks this first, as closing does.
     function release() {
         if (!visible || sent || !note || !changed() || save())
             return true

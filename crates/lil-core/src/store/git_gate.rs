@@ -295,9 +295,8 @@ mod tests {
 
     #[test] // spec: ARCH-083
     fn a_gitdir_file_points_the_gate_at_the_real_git_folder() {
-        // Minor 1 of the plan-2b review: a linked worktree, a submodule or
-        // `--separate-git-dir` has a `.git` file, and git's `index.lock` is in the folder it
-        // names.
+        // A linked worktree, a submodule or `--separate-git-dir` has a `.git` file, and git's
+        // `index.lock` is in the folder it names.
         let env = TestEnv::new();
         let root = env.make_workspace("worktree");
         let real = env

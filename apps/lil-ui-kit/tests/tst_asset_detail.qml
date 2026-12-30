@@ -45,8 +45,8 @@ TestCase {
         }
     }
 
-    // A list's handler (fix round 3, H1): `seen` holds what `look(kind)` returned at each
-    // `dataChanged` and `modelReset`.
+    // A list's handler: `seen` holds what `look(kind)` returned at each `dataChanged` and
+    // `modelReset`.
     Component {
         id: listProbe
         Connections {
@@ -61,8 +61,8 @@ TestCase {
         }
     }
 
-    // A panel that reads more than one thing (fix round 4): `seen` holds what `look()` returned
-    // at each `updated()`.
+    // A panel that reads more than one thing: `seen` holds what `look()` returned at each
+    // `updated()`.
     Component {
         id: updatedProbe
         Connections {
@@ -74,7 +74,7 @@ TestCase {
         }
     }
 
-    // The object's own signals in order (fix round 5): each property's change, `updated()` and
+    // The object's own signals in order: each property's change, `updated()` and
     // `versionRead(v)`.
     Component {
         id: signalLog
@@ -96,7 +96,7 @@ TestCase {
         }
     }
 
-    // `hook(v)` at each `versionRead(v)` (fix round 5).
+    // `hook(v)` at each `versionRead(v)`.
     Component {
         id: versionHook
         Connections {
@@ -318,7 +318,7 @@ TestCase {
     }
 
     // An event re-reads later, not at once; never two reads out; events during a read give one
-    // read after it (L4, B10). The frame's length itself (`FRAME_MS`) is a constant no test pins.
+    // read after it. The frame's length itself (`FRAME_MS`) is a constant no test pins.
     function test_events_reread_later_one_read_at_a_time() { // spec: APP-145
         const [core, detail] = loaded()
         const reset = spy(detail.takes, "modelReset")
@@ -356,7 +356,7 @@ TestCase {
 
     // Each change restarts the 100 ms wait. The strict check needs the changes, and the check,
     // within 100 ms of the change before: a try whose `wait(20)` overran (a stalled machine) is
-    // made again, at most three times (fix round 3, N1).
+    // made again, at most three times.
     function test_fast_ref_changes_subscribe_once() { // spec: APP-145
         const tries = []
         let core, detail
@@ -488,7 +488,7 @@ TestCase {
         Thumbs.forget(base + "r_20261101_0900/a.png")
         wait(50)
     }
-    // Answers that are not this object's, or not an asset's detail (fix round 1, I1).
+    // Answers that are not this object's, or not an asset's detail.
     function test_unrelated_and_non_object_answers() { // spec: APP-145
         const [core, detail] = loaded()
         // Another request's answer, of any shape, is left alone.
@@ -519,13 +519,13 @@ TestCase {
         compare(detail.takes.rowCount(), 4)
     }
 
-    // A thumbnail change tells the `thumb` role alone (I4).
+    // A thumbnail change tells the `thumb` role alone.
     function test_a_thumbnail_change_tells_thumb_only() { // spec: APP-038
         const [core, detail] = loaded()
         Thumbs.core = core
         const watch = createTemporaryObject(changesComponent, tc, {target: detail.takes})
         const thumbAsks = () => core.calls.filter(c => c.kind === "appCall" && c.name === "app/thumbs.request")
-        // Rows 1 to 3 in view; only row 3 is read, so only its path is asked and answered (B8).
+        // Rows 1 to 3 in view; only row 3 is read, so only its path is asked and answered.
         detail.takes.visibleRange(1, 3, 160, 100)
         compare(detail.takes.get(3).thumb.state, "pending")
         tryVerify(() => thumbAsks().length === 1)
@@ -538,7 +538,7 @@ TestCase {
     }
 
     // A take that keeps its path and changes its hash is forgotten in the client and asked
-    // again; an unchanged one is not (I4).
+    // again; an unchanged one is not.
     function test_a_changed_file_is_asked_again() { // spec: APP-038
         const [core, detail] = loaded()
         Thumbs.core = core
@@ -569,7 +569,7 @@ TestCase {
         compare(thumbAsks()[1].args.items, [{path: yPath}])
     }
 
-    // `trashed` gives up the read that is out; its late answer changes nothing (I4).
+    // `trashed` gives up the read that is out; its late answer changes nothing.
     function test_trashed_cancels_the_read_out() { // spec: APP-145
         const [core, detail] = loaded()
         core.emit(dockTopic, "event", {kind: "status"})
@@ -584,7 +584,7 @@ TestCase {
         compare(detail.takes.rowCount(), 0)
     }
 
-    // A connection that becomes ready reads again while nothing is loaded (I4).
+    // A connection that becomes ready reads again while nothing is loaded.
     function test_ready_reads_again() { // spec: APP-145
         const [core, detail] = make({assetRef: dockRef})
         tryVerify(() => gets(core).length === 1)
@@ -604,8 +604,7 @@ TestCase {
         compare(gets(core).length, 2)
     }
 
-    // Another asset: the rows go at once (I4); the same asset under another ref keeps
-    // everything (m2).
+    // Another asset: the rows go at once; the same asset under another ref keeps everything.
     function test_another_asset_clears_at_once_the_same_one_keeps() { // spec: APP-145
         const [core, detail] = loaded()
         const calls = core.calls.length
@@ -626,8 +625,7 @@ TestCase {
         compare(core.subscribed, [])
     }
 
-    // `version(v)` asks nothing while hidden; a failed read is kept, as {error}, until a reset
-    // (m3, N1).
+    // `version(v)` asks nothing while hidden; a failed read is kept, as {error}, until a reset.
     function test_version_while_hidden_and_after_a_failure() { // spec: APP-141
         const [core, detail] = loaded()
         const asks = () => core.calls.filter(c => c.name === "asset.get_version")
@@ -659,8 +657,8 @@ TestCase {
         compare(asks().length, 2)
     }
 
-    // The reviewer's loop (N1): panels that ask again on every `versionRead`, against a version
-    // the core always refuses. Exactly one read, then exactly one more after each reset.
+    // A loop: panels that ask again on every `versionRead`, against a version the core always
+    // refuses. Exactly one read, then exactly one more after each reset.
     function test_a_refused_version_is_read_once_until_a_reset() { // spec: APP-141
         const [core, detail] = loaded()
         const asks = () => core.calls.filter(c => c.name === "asset.get_version")
@@ -726,8 +724,8 @@ TestCase {
         settle(6)
     }
 
-    // The versions read follow the asset (N6): a re-read that lands drops them and tells each,
-    // so a panel that still shows one reads it again, and one nobody asks for costs nothing.
+    // The versions read follow the asset: a re-read that lands drops them and tells each, so a
+    // panel that still shows one reads it again, and one nobody asks for costs nothing.
     function test_versions_follow_the_asset() { // spec: APP-141
         const [core, detail] = loaded()
         const asks = () => core.calls.filter(c => c.name === "asset.get_version")
@@ -767,8 +765,8 @@ TestCase {
         compare(asks()[3].args.version, "1.1.0")
     }
 
-    // A list's handler reads the new read everywhere but in the lists replaced after its own
-    // (fix round 3, H1): `notesFor` from a `notes` change has the new text.
+    // A list's handler reads the new read everywhere but in the lists replaced after its own:
+    // `notesFor` from a `notes` change has the new text.
     function test_a_list_handler_reads_the_new_detail() { // spec: APP-145, APP-165
         const note = text => ({id: "n_00000001", target: {version: "1.1.0"}, text: text, state: "open",
                                by: {kind: "owner"}, utc: "2026-12-01T00:00:01Z"})
@@ -785,7 +783,7 @@ TestCase {
         compare(probe.seen, [["dataChanged", "new", "new"]])
     }
 
-    // Another asset: a `notes` reset sees the new asset's (empty) detail, no old notes (H1).
+    // Another asset: a `notes` reset sees the new asset's (empty) detail, no old notes.
     function test_a_reset_handler_sees_the_new_asset() { // spec: APP-145, APP-165
         const [core, detail] = loaded({notes: [{id: "n_00000001", target: {version: "1.1.0"}, text: "t",
                                                 state: "open", by: {kind: "owner"}, utc: "2026-12-01T00:00:01Z"}]})
@@ -798,7 +796,7 @@ TestCase {
         compare(probe.seen, [["modelReset", 0, 0, undefined, false]])
     }
 
-    // A handler that changes `assetRef` from inside a list's signal (N5): the outer read stops
+    // A handler that changes `assetRef` from inside a list's signal: the outer read stops
     // replacing lists, so it ends on the new asset.
     function test_a_handler_that_changes_the_asset_ends_on_it() { // spec: APP-145
         const [core, detail] = loaded()
@@ -831,7 +829,7 @@ TestCase {
     }
 
     // A version read given up when the panel is hidden is told once when it is shown again; its
-    // late answer is ignored and the next ask reads again (fix round 3, M1).
+    // late answer is ignored and the next ask reads again.
     function test_a_version_read_given_up_is_told_once() { // spec: APP-141
         const [core, detail] = loaded()
         const asks = () => core.calls.filter(c => c.name === "asset.get_version")
@@ -852,7 +850,7 @@ TestCase {
     }
 
     // A version read out when a re-read lands is given up and told once; its late answer, after,
-    // is not kept (M1).
+    // is not kept.
     function test_a_version_read_out_across_a_reread_is_told_once() { // spec: APP-141
         const [core, detail] = loaded()
         const asks = () => core.calls.filter(c => c.name === "asset.get_version")
@@ -874,7 +872,7 @@ TestCase {
         compare(detail.version("1.0.0").version, "1.0.0")
     }
 
-    // `reload()`: a way to try again (fix round 3, L1).
+    // `reload()`: a way to try again.
     function test_reload_reads_again() { // spec: APP-145
         const [core, detail] = make({assetRef: dockRef})
         tryVerify(() => gets(core).length === 1)
@@ -902,7 +900,7 @@ TestCase {
         compare(gets(core).length, 3)
     }
 
-    // A snapshot replaces every list and property, with no read (L4).
+    // A snapshot replaces every list and property, with no read.
     function test_a_snapshot_replaces_the_lists_and_properties() { // spec: APP-145
         const [core, detail] = loaded()
         const result = Shapes.assetGetResult("sketchbook", "img_dock", {
@@ -933,7 +931,7 @@ TestCase {
     }
 
     // `updated()` comes once a read, after everything is that read: a read that changes several
-    // lists, one that changes only a note's text, a snapshot, and a failed read (fix round 4).
+    // lists, one that changes only a note's text, a snapshot, and a failed read.
     function test_updated_once_everything_is_the_new_read() { // spec: APP-145, APP-165
         const [core, detail] = loaded()
         const lists = [detail.versions, detail.takes, detail.timeline, detail.uses, detail.usedBy,
@@ -987,7 +985,7 @@ TestCase {
     }
 
     // A handler that changes `assetRef` from a list's `modelReset`: one `updated()`, for the asset
-    // it ended on; none for the read it overtook (fix round 4).
+    // it ended on; none for the read it overtook.
     function test_a_nested_asset_change_says_updated_once() { // spec: APP-145
         const [core, detail] = loaded()
         const probe = createTemporaryObject(updatedProbe, tc, {
@@ -1011,7 +1009,7 @@ TestCase {
         verify(fired)
         compare(probe.seen, [["img_two", false, undefined, 0]])
         // Each property that changed is told once, the overtaken read's and the clearing's
-        // merged (fix round 5, C6).
+        // merged.
         compare(signals.log, ["summaryChanged", "nextVersionsChanged", "proposedBumpChanged", "autoPickChanged",
                               "loadedChanged", "updated"])
         tryVerify(() => gets(core).length === 2)
@@ -1021,7 +1019,7 @@ TestCase {
     }
 
     // A new `core`: the versions read of the old one, and its failures, are dropped and told once
-    // each, and asked of the new one (fix round 4).
+    // each, and asked of the new one.
     function test_a_new_core_drops_the_versions_read() { // spec: APP-141
         const [core, detail] = loaded()
         const asks = c => c.calls.filter(x => x.name === "asset.get_version")
@@ -1060,7 +1058,7 @@ TestCase {
     }
 
     // A `core` change from inside a show's signals: `versionRead` waits until the show has said
-    // `updated()`, and the version is told once (fix round 5, L5).
+    // `updated()`, and the version is told once.
     function test_a_core_change_inside_a_show_tells_after_updated() { // spec: APP-141
         const [core, detail] = loaded()
         cacheVersions(core, detail, ["1.0.0"])
@@ -1085,7 +1083,7 @@ TestCase {
         compare(other.calls.filter(c => c.name === "asset.get_version").length, 1, "asked of the new core")
     }
 
-    // The same with `active` turned off and on from the handler (L5).
+    // The same with `active` turned off and on from the handler.
     function test_active_off_and_on_inside_a_show_tells_after_updated() { // spec: APP-141
         const [core, detail] = loaded()
         cacheVersions(core, detail, ["1.0.0"])
@@ -1108,7 +1106,7 @@ TestCase {
     }
 
     // A `versionRead` handler that changes `assetRef` ends the telling: the old asset's other
-    // versions are not told on the new asset, and none of the new asset is asked for them (L6).
+    // versions are not told on the new asset, and none of the new asset is asked for them.
     function test_a_version_handler_that_changes_the_asset_ends_the_telling() { // spec: APP-141
         const [core, detail] = loaded()
         cacheVersions(core, detail, ["1.0.0", "1.1.0"])
@@ -1128,7 +1126,7 @@ TestCase {
         compare(core.calls.filter(c => c.name === "asset.get_version" && c.args.asset_id === "img_two").length, 0)
     }
 
-    // `versionRead` comes after `updated()` when a read lands (C13).
+    // `versionRead` comes after `updated()` when a read lands.
     function test_version_read_comes_after_updated() { // spec: APP-141, APP-145
         const [core, detail] = loaded()
         cacheVersions(core, detail, ["1.0.0"])
@@ -1139,7 +1137,7 @@ TestCase {
         compare(signals.log, ["updated", "versionRead:1.0.0"])
     }
 
-    // `reload()` with a core that isn't ready does nothing; the core becoming ready reads (C10).
+    // `reload()` with a core that isn't ready does nothing; the core becoming ready reads.
     function test_reload_waits_for_a_ready_core() { // spec: APP-145
         const [core, detail] = make({assetRef: dockRef})
         tryVerify(() => gets(core).length === 1)
@@ -1158,7 +1156,7 @@ TestCase {
     }
 
     // `assetRef` changed from a `dataChanged` handler of a list with two changed rows: the outer
-    // replace tells no more rows, and what is shown is the new asset's (C12).
+    // replace tells no more rows, and what is shown is the new asset's.
     function test_an_asset_change_from_a_row_change_ends_the_rows_told() { // spec: APP-145
         const [core, detail] = loaded()
         const rowsSeen = []
@@ -1180,7 +1178,7 @@ TestCase {
         compare(detail.takes.get(2).flag, "pick", "img_two's own rows")
     }
 
-    // The lists are replaced in the documented order, `notes` last (C1).
+    // The lists are replaced in the documented order, `notes` last.
     function test_the_lists_are_replaced_in_order() { // spec: APP-145
         const [core, detail] = loaded()
         const order = []
@@ -1206,8 +1204,8 @@ TestCase {
         compare(order, names)
     }
 
-    // Every role of the `notes` model, for one note of each kind (m5), and a version's list
-    // with its files (I3).
+    // Every role of the `notes` model, for one note of each kind, and a version's list with its
+    // files.
     function test_notes_model_roles() { // spec: APP-163, APP-165
         const by = kind => ({kind: kind})
         const [core, detail] = loaded({notes: [
@@ -1238,7 +1236,7 @@ TestCase {
             {id: "n_00000003", text: "carried forward", state: "open", by_kind: "owner", untrusted: false,
              counted: true, region: {kind: "rect", x: 0.1, y: 0.2, w: 0.3, h: 0.4}, from_version: "",
              file: "a_cut.png", version: "1.0.0", run_id: "", utc: "2026-12-01T00:00:03Z"},
-            // A region outside the picture is dropped (m4): a whole-file note.
+            // A region outside the picture is dropped: a whole-file note.
             {id: "n_00000004", text: "on a take", state: "resolved", by_kind: "director", untrusted: true,
              counted: true, region: undefined, from_version: "", file: "y.png",
              version: "", run_id: "r_20261201_0900", utc: "2026-12-01T00:00:04Z"},
@@ -1248,13 +1246,13 @@ TestCase {
         const onVersion = detail.notesFor(JSON.stringify({version: "1.1.0"}))
         compare(onVersion.map(n => [n.id, n.file, n.from_version]),
                 [["n_00000001", "", ""], ["n_00000002", "b_mask.png", ""], ["n_00000003", "a_cut.png", "1.0.0"]])
-        // A view of the display file, named or "" (N3), pins the notes whose `file` is "".
+        // A view of the display file, named or "", pins the notes whose `file` is "".
         compare(detail.notesFor(JSON.stringify({version: "1.1.0", file: "b.png"})).map(n => n.id), ["n_00000001"])
         compare(detail.notesFor(JSON.stringify({version: "1.1.0", file: ""})).map(n => n.id), ["n_00000001"])
         compare(detail.notesFor(JSON.stringify({version: "1.1.0", file: "B_MASK.PNG"})).map(n => n.id),
                 ["n_00000002"])
-        // 1.0.0's note on a_cut.png names 1.0.0's file: listed above, pinned on no file of 1.1.0
-        // (N2); on 1.0.0 it is pinned on its file.
+        // 1.0.0's note on a_cut.png names 1.0.0's file: listed above, pinned on no file of 1.1.0;
+        // on 1.0.0 it is pinned on its file.
         compare(detail.notesFor(JSON.stringify({version: "1.1.0", file: "A_CUT.PNG"})), [])
         compare(detail.notesFor(JSON.stringify({version: "1.0.0", file: "A_CUT.PNG"})).map(n => n.id),
                 ["n_00000003"])

@@ -1,6 +1,6 @@
-//! I3 (fix round 1): `inside.ps1` refuses to run outside Windows Sandbox. Run on the host with
-//! `-GuardOnly`, so even a broken guard can't reach anything past it (`-GuardOnly` exits 0 right
-//! after the guard). Uses Windows PowerShell 5.1, the Sandbox's shell.
+//! `inside.ps1` refuses to run outside Windows Sandbox. Run on the host with `-GuardOnly`, so
+//! even a broken guard can't reach anything past it (`-GuardOnly` exits 0 right after the
+//! guard). Uses Windows PowerShell 5.1, the Sandbox's shell.
 
 use std::path::Path;
 use std::process::Command;

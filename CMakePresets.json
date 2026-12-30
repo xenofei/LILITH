@@ -7,8 +7,12 @@
       "hidden": true,
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
+      "description": "The linker flags replace CMake's /debug /INCREMENTAL, which pads every program and keeps code that nothing calls. No /OPT:ICF: stacks would show wrong names.",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_EXE_LINKER_FLAGS_RELWITHDEBINFO": "/debug /INCREMENTAL:NO /OPT:REF /OPT:NOICF",
+        "CMAKE_SHARED_LINKER_FLAGS_RELWITHDEBINFO": "/debug /INCREMENTAL:NO /OPT:REF /OPT:NOICF",
+        "CMAKE_MODULE_LINKER_FLAGS_RELWITHDEBINFO": "/debug /INCREMENTAL:NO /OPT:REF /OPT:NOICF",
         "CMAKE_PREFIX_PATH": "$env{LIL_QT_DIR}"
       }
     },

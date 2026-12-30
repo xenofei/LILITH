@@ -65,6 +65,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use lil_schema::hex;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -246,14 +247,6 @@ fn hmac(key: &[u8], text: &[u8]) -> String {
     outer.update(block.map(|b| b ^ 0x5c));
     outer.update(inner.finalize());
     hex(&outer.finalize())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
 }
 
 /// A `suite.toml` key part as a setting's key keeps it (module docs).

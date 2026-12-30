@@ -677,7 +677,7 @@ async fn busy_flag_follows_running_jobs() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fix round 1.
+// Missing readings, attempts and leases, and jobs larger than the card.
 // ---------------------------------------------------------------------------------------------
 
 /// The row of job `id` in the suite `state.db`.
@@ -688,9 +688,9 @@ async fn row(rig: &Rig, id: &str) -> record::JobRow {
         .unwrap()
 }
 
-/// I1: with NVML present, a job is never let through unchecked for want of a reading. Before
-/// the first sample it waits, and runs checked once the sample is in; while the GPU reading is
-/// lost it waits again.
+/// With NVML present, a job is never let through unchecked for want of a reading. Before the
+/// first sample it waits, and runs checked once the sample is in; while the GPU reading is lost
+/// it waits again.
 #[tokio::test] // spec: ARCH-071
 async fn with_nvml_a_job_waits_for_a_reading_instead_of_running_unchecked() {
     let rig = Rig::new(
@@ -867,7 +867,7 @@ async fn unknown_per_process_memory_runs_the_lease_holders_job_unchecked() {
     rig.shutdown().await;
 }
 
-/// I3: the watchdog times only the current attempt while it executes: not the backoff, not the
+/// The watchdog times only the current attempt while it executes: not the backoff, not the
 /// attempts before it.
 #[tokio::test] // spec: ARCH-072, CORE-126
 async fn watchdog_ignores_backoff_and_earlier_attempts() {
@@ -910,9 +910,9 @@ async fn watchdog_ignores_backoff_and_earlier_attempts() {
     rig.shutdown().await;
 }
 
-/// M1: the lease passes when the job is asked about, so a job for another engine that waits
-/// for the previous engine's memory gets that engine unloaded while it waits, and runs once the
-/// memory is free (deviation 1: passing it only at `Go` would leave it waiting for good).
+/// The lease passes when the job is asked about, so a job for another engine that waits for the
+/// previous engine's memory gets that engine unloaded while it waits, and runs once the memory
+/// is free (passing it only at `Go` would leave it waiting for good).
 #[tokio::test] // spec: ARCH-071
 async fn a_job_waiting_on_the_previous_engines_memory_gets_it_unloaded() {
     let engines = Arc::new(Engines {
@@ -951,7 +951,7 @@ async fn a_job_waiting_on_the_previous_engines_memory_gets_it_unloaded() {
     rig.shutdown().await;
 }
 
-/// M2: a job that waited for VRAM and is overtaken by a better class waits for its turn again.
+/// A job that waited for VRAM and is overtaken by a better class waits for its turn again.
 #[tokio::test] // spec: ARCH-071, CORE-124
 async fn an_overtaken_vram_wait_goes_back_to_waiting() {
     let rig = Rig::new(
@@ -1083,9 +1083,8 @@ fn go_samples(rig: &Rig, need: u64) -> Vec<u64> {
         .collect()
 }
 
-/// N1, ruling P3-R16b: free VRAM wobbling by 100 MiB (12000, 12100, 12000, …) rises only once,
-/// to its first high, so the oversized job runs (the reviewer's probe: before, it waited for
-/// all 30 samples).
+/// Ruling P3-R16b: free VRAM wobbling by 100 MiB (12000, 12100, 12000, …) rises only once, to
+/// its first high, so the oversized job runs (before, it waited for all 30 samples).
 #[tokio::test] // spec: ARCH-071
 async fn free_vram_wobble_does_not_keep_an_oversized_job_waiting() {
     // free = min(16384 − 600, nvml_free) − 512.
@@ -1107,8 +1106,8 @@ async fn free_vram_wobble_does_not_keep_an_oversized_job_waiting() {
     rig.shutdown().await;
 }
 
-/// N2, ruling P3-R16b: the flat count starts only with the first sample after the needed
-/// unload finished, so samples taken while the other engine still held its memory don't count.
+/// Ruling P3-R16b: the flat count starts only with the first sample after the needed unload
+/// finished, so samples taken while the other engine still held its memory don't count.
 #[tokio::test] // spec: ARCH-071
 async fn the_flat_count_starts_after_the_unloads_finish() {
     let engines = Arc::new(Engines {
@@ -1142,9 +1141,9 @@ async fn the_flat_count_starts_after_the_unloads_finish() {
     rig.shutdown().await;
 }
 
-/// N3: when the lease changes hands, the unload state of the previous holder goes with it. A
-/// lease that goes back and forth while the unloads are slow sends each switch's unload, and an
-/// old unload that finishes late doesn't mark an engine that took the lease back as unloaded.
+/// When the lease changes hands, the unload state of the previous holder goes with it. A lease
+/// that goes back and forth while the unloads are slow sends each switch's unload, and an old
+/// unload that finishes late doesn't mark an engine that took the lease back as unloaded.
 #[tokio::test] // spec: ARCH-071
 async fn a_lease_ping_pong_carries_no_stale_unload_state() {
     let engines = Arc::new(Engines {
@@ -1193,7 +1192,7 @@ async fn a_lease_ping_pong_carries_no_stale_unload_state() {
     rig.shutdown().await;
 }
 
-/// M3: input names only real engines; the row column reads the test kind back.
+/// Input names only real engines; the row column reads the test kind back.
 #[test] // spec: ARCH-064
 fn the_test_engine_kind_is_not_input() {
     assert_eq!(EngineKind::parse("comfyui"), Some(EngineKind::ComfyUi));
@@ -1205,7 +1204,7 @@ fn the_test_engine_kind_is_not_input() {
     );
 }
 
-/// M5: a job that ran unchecked stays marked after it is preempted and runs again checked.
+/// A job that ran unchecked stays marked after it is preempted and runs again checked.
 #[tokio::test] // spec: ARCH-071, CORE-125
 async fn a_job_that_ran_unchecked_stays_marked_after_a_preemption() {
     let rig = Rig::new(

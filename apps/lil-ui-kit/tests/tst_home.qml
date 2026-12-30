@@ -1208,7 +1208,7 @@ TestCase {
         shell.destroy()
     }
 
-    // --- Fix round 1. ---
+    // --- The kept time, retries, and coming back. ---
 
     function test_a_retry_survives_a_read_that_does_not_cover_it() { // spec: APP-111
         for (const [name, refusedName] of [["cards", "projects.list"], ["jobs", "jobs.list"], ["counts", "assets.query"]]) {
@@ -1550,7 +1550,7 @@ TestCase {
     }
 
     function test_a_kept_time_the_core_would_refuse_is_never_sent() { // spec: P4a-R16
-        for (const bad of ["2026-02-31T00:00:00Z", "2026-10-30T12:00:60Z", "2026-10-30T12:00:00z"]) {
+        for (const bad of ["2026-02-31T00:00:00Z", "2026-10-30T12:00:61Z", "2026-10-30T12:00:00z"]) {
             const dir = stateWith("ws1", bad)
             const core = makeCore()
             answered = {}
@@ -1603,7 +1603,7 @@ TestCase {
         compare(view.itemAtIndex(0).text, "ComfyUI prompt · sketchbook · Outcome unknown")
     }
 
-    // --- Fix round 2. ---
+    // --- One more read, and lines that hide rows. ---
 
     function test_a_job_watched_ending_does_not_come_back_after_you_leave() { // spec: APP-111
         const dir = stateWith("ws1", seen)
@@ -1854,7 +1854,7 @@ TestCase {
         shell.destroy()
     }
 
-    // --- The merge audit. ---
+    // --- The focus, windows that aren't active, and a time that can't be kept. ---
 
     function test_focus_false_does_not_cover_the_tab_you_are_in() { // spec: APP-065
         const core = makeCore()

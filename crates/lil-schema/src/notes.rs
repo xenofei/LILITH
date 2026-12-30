@@ -1477,8 +1477,7 @@ mod tests {
         assert_eq!(m, before);
     }
 
-    /// Plan 4c follow-up, row 34 (N3): a stored target whose `file` isn't text is no target,
-    /// never a note on the whole version.
+    /// A stored target whose `file` isn't text is no target, never a note on the whole version.
     #[test] // spec: CORE-180
     fn a_target_whose_file_isnt_text_is_no_target() {
         for file in [

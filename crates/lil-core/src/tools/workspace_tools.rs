@@ -40,7 +40,7 @@
 //! 3. A folder that holds a workspace file (`names::workspace_file_in`: `lilith.yaml`, or the
 //!    legacy one, R4) is registered only (`created: false`); the only write in it is the
 //!    workspace id ([`adopt`], QA-038): a `lilith.yaml` without `id` gets its id as a targeted
-//!    edit, and a copy of a registered workspace (ruling R5: its id is that of a registered
+//!    edit, and a copy of a registered workspace (its id is that of a registered
 //!    folder that still exists elsewhere and still carries it) gets its own id, the hash of its
 //!    path, with a warning. A legacy workspace file is never written.
 //! 4. Otherwise the hub opens it and its store writes `projects/gallery/project.yaml` (the
@@ -65,7 +65,7 @@
 //!    recorded in its `[[workspaces]]` entry, the hub re-reads the default, and a workspace
 //!    that isn't the default is closed again. When the folder isn't registered yet and a
 //!    registered workspace whose folder is gone has its id, that registration moves to it
-//!    (ruling R4, `register_workspace_moving`): one entry, a moved default stays the default,
+//!    (`register_workspace_moving`): one entry, a moved default stays the default,
 //!    and the hub lets go of what it had open under the id.
 //!
 //! Warnings, never errors (Review Focus 4): a network or cloud-synced folder, and a volume
@@ -369,7 +369,7 @@ fi
 exit 0
 "##;
 
-/// Line 2 of [`PRE_COMMIT_V1`], by which `lil doctor` recognises the suite's hook (PF-31).
+/// Line 2 of [`PRE_COMMIT_V1`], by which `lil doctor` recognises the suite's hook.
 pub const PRE_COMMIT_MARKER: &str = "# lilith-pre-commit v1";
 
 /// The first project of every new workspace, its default project (ARCH-098, CORE-182).
@@ -581,7 +581,7 @@ pub fn register_workspace_tools(
 
 /// `workspaces.list`'s entries (module docs); `served` is the id of the workspace this core
 /// serves. No `suite.toml` registers none; one that can't be read or isn't valid is the
-/// message of a `store.io` error, as the workspace tools that write it give (review M4).
+/// message of a `store.io` error, as the workspace tools that write it give.
 fn listed(env: &Env, served: Option<&str>) -> Result<Vec<WorkspaceListed>, String> {
     let file = env.suite_toml_to_read();
     let text = match env.read_suite_toml() {
@@ -626,7 +626,7 @@ fn listed(env: &Env, served: Option<&str>) -> Result<Vec<WorkspaceListed>, Strin
         }
         let is_default = default.as_deref() == Some(key.as_str());
         let entry = match std::fs::canonicalize(registered) {
-            // A file at the registered path is the wrong type, not missing (review M5).
+            // A file at the registered path is the wrong type, not missing.
             Ok(canonical) if !canonical.is_dir() => {
                 let path = strip_verbatim(&canonical);
                 check_workspace(&path);
@@ -765,8 +765,8 @@ fn resolve(abs: &Path, shown: &str, trace_id: &str) -> Result<WorkspaceRef, Erro
     })
 }
 
-/// Step 3's one write in a workspace that is registered, not created (QA-038; rulings R3 and
-/// R5), before it is registered: a copy of a registered workspace ([`copy_of`]) gets its own
+/// Step 3's one write in a workspace that is registered, not created (QA-038),
+/// before it is registered: a copy of a registered workspace ([`copy_of`]) gets its own
 /// id, the hash of its path, and the warning that says so; otherwise a `lilith.yaml` without
 /// `id` gets `ws.id` (its path's hash). Returns the workspace with the id it now has. A
 /// `lilith.yaml` whose id can't be added is logged and registered as it is (the first
@@ -897,7 +897,7 @@ async fn fill_restored(
     }
 }
 
-/// The registered workspace folder `ws` is a copy of (ruling R5): another registered folder
+/// The registered workspace folder `ws` is a copy of: another registered folder
 /// (`default_workspace` or a `[[workspaces]]` entry, compared with `folder_key`) that still
 /// exists and whose workspace id is `id`. `None` when there is none or `suite.toml` can't be
 /// read.
@@ -1244,7 +1244,7 @@ async fn default_switched(
     t.hub.close_others(&new.id).await;
 }
 
-/// After a registration moved from the gone folder `from` to `ws` (ruling R4): the hub lets go
+/// After a registration moved from the gone folder `from` to `ws`: the hub lets go
 /// of what it had open under the id, at the old path, so the next open is at the new one.
 async fn moved(t: &Tools, ws: &WorkspaceRef, from: Option<&str>) {
     if let Some(from) = from {
@@ -1474,6 +1474,8 @@ async fn set_default(
     let (ws, copied) = adopt(t, ws, trace_id).await?;
     warnings.extend(copied);
     warnings.extend(fill_restored(t, &ws, true, trace_id).await?);
+    // Only a test's barrier: an error from it changes nothing.
+    let _ = t.hub.failpoints().hit("workspace.before_switch");
     let switching = t.switching.lock().await;
     t.hub.refresh_default();
     let old = t.hub.default_ref();
@@ -1556,7 +1558,7 @@ mod tests {
     }
 
     /// The hook is LF only (`sh` reads a CR as part of a word), Git for Windows runs it (line
-    /// 1 `#!/bin/sh`), and `lil doctor` recognises it (line 2, PF-31).
+    /// 1 `#!/bin/sh`), and `lil doctor` recognises it (line 2).
     #[test] // spec: ARCH-086
     fn the_hook_is_lf_with_its_shebang_and_marker() {
         assert!(!PRE_COMMIT_V1.contains('\r'));

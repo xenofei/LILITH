@@ -72,6 +72,7 @@ const PASSED_ON: &[(&str, usize)] = &[
     ("crates/lil-core/src/diagnostics/mod.rs", 1),
     ("crates/lil-core/src/events/report.rs", 3),
     ("crates/lil-core/src/rpc/app_reports.rs", 1),
+    ("crates/lil-core/src/tools/integrity_tools.rs", 1),
     ("crates/lil-core/src/tools/pick_log.rs", 1),
     ("crates/lil-core/src/watch/mod.rs", 1),
     ("crates/lil-qt/src/diagnostics.rs", 2),
@@ -136,7 +137,10 @@ const DEBUGGED: &[(&str, &[&str])] = &[
     ("crates/lil-core/src/store/suite_toml.rs", &["moved_from"]),
     ("crates/lil-core/src/store/versions.rs", &["stays"]),
     ("crates/lil-core/src/store/write.rs", &["unlisted"]),
-    ("crates/lil-core/src/tools/doctor_tools.rs", &["renamed"]),
+    (
+        "crates/lil-core/src/tools/doctor_tools/legacy.rs",
+        &["renamed"],
+    ),
     ("crates/lil-core/src/watch/mod.rs", &["code"]),
     (
         "crates/lil-core/src/workspace.rs",

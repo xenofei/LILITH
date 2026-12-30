@@ -2,13 +2,18 @@
 //! stage folder and the two phases", "Retention and the monthly check", "restic's exit codes")
 //! with the stand-in restic (`lil-test-restic`, OPS-090): the exact arguments of every call, the
 //! checks before restic, the lock, a stale lock, a partial backup, a cancelled first pass and
-//! the steps after the backup. The last test runs the real restic in temporary folders
-//! (`#[ignore = "restic"]`), its password command answered by an in-process core.
+//! the steps after the backup. The module `readme` has the README a run leaves on the drive, and
+//! `real_restic` runs with the real restic.
 //!
 //! The drive is a temporary folder posing as a mounted volume, the secret store is in memory
 //! and no test reads this PC's volumes or sync programs. The core's write gate is one per
 //! process, so these tests take turns ([`serial`]). Wall-clock durations here are failure
 //! deadlines only, never measurements (QA-031).
+
+#[path = "backup_run/readme.rs"]
+mod readme;
+#[path = "backup_run/real_restic.rs"]
+mod real_restic;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -17,6 +22,7 @@ use std::time::{Duration, Instant};
 use lil_core::backup::Shared;
 use lil_core::backup::drive::{BACKUPS_FOLDER, Location, MARKER_FILE};
 use lil_core::backup::exclude;
+use lil_core::backup::readme::README_FILE;
 use lil_core::backup::records::{self, Learned, Record, RunOutcome, Step};
 use lil_core::backup::run::{self, Cancelled, Facts, Phase, RunCtx, RunResult};
 use lil_core::backup::secret::{Secret, SecretEnv, entry};
@@ -371,6 +377,8 @@ fn forget_manual() -> Vec<String> {
         "host,tags",
         "--tag",
         "manual",
+        "--keep-within",
+        "7d",
         "--keep-daily",
         "7",
         "--keep-weekly",
@@ -394,7 +402,17 @@ fn forget_pre() -> Vec<String> {
     ])
 }
 
-/// A whole run: both passes, the forget of the first, retention and the first check, with
+/// The calls that remove old backups: retention's two `forget`s and `prune`, not the `forget`
+/// of a run's own first pass.
+fn removals(calls: &[Vec<String>]) -> Vec<Vec<String>> {
+    calls
+        .iter()
+        .filter(|c| c[0] == "prune" || (c[0] == "forget" && c.contains(&"--group-by".into())))
+        .cloned()
+        .collect()
+}
+
+/// A whole run: both passes, the forget of the first, the first check and retention, with
 /// their exact arguments; the second snapshot is the run's, both passes' data counts, and
 /// `last_ok`, `last_run`, the check and the size are recorded. The stage is gone and the lock
 /// free afterwards.
@@ -414,10 +432,10 @@ async fn a_run_keeps_the_second_pass_and_forgets_the_first() {
             f.backup_args(None),
             f.backup_args(Some(FIRST)),
             strs(&["forget", FIRST]),
+            strs(&["check", "--read-data-subset=1/12"]),
             forget_manual(),
             forget_pre(),
             strs(&["prune"]),
-            strs(&["check", "--read-data-subset=1/12"]),
         ]
     );
     let learned = f.learned().await;
@@ -447,8 +465,8 @@ async fn a_run_keeps_the_second_pass_and_forgets_the_first() {
             Phase::Staging,
             Phase::Backup,
             Phase::SecondPass,
-            Phase::Retention,
-            Phase::Check
+            Phase::Check,
+            Phase::Retention
         ]
     );
     assert!(
@@ -645,6 +663,7 @@ async fn the_checks_before_restic_stop_the_run_with_their_codes() {
     );
     let last = f.learned().await.last_run.unwrap();
     assert_eq!(last.code.as_deref(), Some("backup.destination_missing"));
+    assert!(last.away, "{last:?}");
     *f.volume.lock().unwrap() = Some(vec![DRIVE_DISK]);
 
     // The record's marker on a volume with another GUID: a copied folder, never written to.
@@ -693,10 +712,145 @@ async fn the_checks_before_restic_stop_the_run_with_their_codes() {
     assert!(!stage::folder(&f.env.env).exists(), "nothing was staged");
 }
 
-/// A failed prune doesn't undo the backup: the run stays `ok`, `last_run` names the step with
-/// its code and message, and the check, after it, doesn't run (it stays due). A failed check is
-/// recorded the same way and is due again at the next run, on the same twelfth; once it passes
-/// it isn't due again for 30 days, then reads the next twelfth.
+/// restic's exit code 10 means a drive pulled out in the middle or a broken repository on one that
+/// is there: the run records which, at the first pass, the second and the removal of old backups.
+/// Its words go by the same look: they say that nothing was written only when nothing was, that the
+/// backups aren't there only when no file of one is, and else that they can't be opened.
+/// A drive that is merely away after a failure of another kind isn't, until a run succeeds.
+#[tokio::test] // spec: OPS-051, APP-134
+async fn a_run_records_whether_its_drive_was_merely_away() {
+    let _one = ONE.lock().await;
+    let f = Fixture::new().await;
+    let here = || Some(vec![DRIVE_DISK]);
+    let not_connected =
+        "The backup drive Blue drive isn't connected. Connect it, then back up again.";
+    let without_backups =
+        "The backup drive Blue drive is connected, but LILITH's backups aren't on it.";
+    let unopened = "The backup drive Blue drive is connected, but LILITH can't open its backups: a \
+                    file they need is missing.";
+
+    // The check, due until one passes; its words are kept till then.
+    f.script(&[row(&["check"], &[], 10)]);
+    let result = f.run().await;
+    assert_eq!(result.failed_step, Some(Step::Check), "{result:?}");
+    let learned = f.learned().await;
+    for said in [result.message, learned.check_message] {
+        assert_eq!(said.as_deref(), Some(without_backups));
+    }
+    f.script(&[]);
+    assert_eq!(f.run().await.code, None);
+
+    for (pulled, files_left) in [(true, false), (false, false), (false, true)] {
+        if files_left {
+            write_file(&f.repo.join("snapshots").join("1111aaaa"), b"a backup");
+        }
+        for (phase, step) in [
+            (Phase::Backup, &["backup"][..]),
+            (Phase::SecondPass, &["backup", "--parent"][..]),
+            (Phase::Retention, &["forget", "--keep-daily"][..]),
+        ] {
+            f.script(&[row(step, &[], 10)]);
+            let mut ctx = f.ctx();
+            let volume = f.volume.clone();
+            ctx.on_progress = Arc::new(move |at, _| {
+                if pulled && at == phase {
+                    *volume.lock().unwrap() = None;
+                }
+            });
+            let result = run::backup(ctx, DST, run::TAG_MANUAL).await.unwrap();
+            assert_eq!(
+                result.code.as_deref(),
+                Some("backup.destination_missing"),
+                "{step:?}: {result:?}"
+            );
+            let last = f.learned().await.last_run.unwrap();
+            assert_eq!(last.away, pulled, "{step:?}: {last:?}");
+            let says = match (pulled, files_left) {
+                (true, _) => not_connected.to_string(),
+                (_, true) => unopened.to_string(),
+                _ if phase == Phase::Backup => {
+                    format!("{without_backups} Nothing was written to it.")
+                }
+                _ => without_backups.to_string(),
+            };
+            assert_eq!(result.message, Some(says), "{step:?}, {pulled}");
+            assert_eq!(last.message, result.message);
+            *f.volume.lock().unwrap() = here();
+            f.script(&[]);
+            assert_eq!(f.run().await.code, None);
+        }
+    }
+
+    // A broken repository, then the drive in the drawer.
+    f.script(&[row(&["backup"], &[], 10)]);
+    f.run().await;
+    *f.volume.lock().unwrap() = None;
+    f.run().await;
+    assert!(!f.learned().await.last_run.unwrap().away);
+    *f.volume.lock().unwrap() = here();
+    f.script(&[]);
+    assert_eq!(f.run().await.outcome, RunOutcome::Ok);
+    *f.volume.lock().unwrap() = None;
+    f.run().await;
+    assert!(f.learned().await.last_run.unwrap().away);
+}
+
+/// A backup that was saved, but whose second pass or clean-up failed, leaves a fault of the drive
+/// too: a run that then finds no drive doesn't count it as merely away. A second pass you
+/// cancelled is no fault, and a failed check is kept on its own.
+#[tokio::test] // spec: OPS-051, APP-134
+async fn a_failed_step_is_a_fault_that_a_run_without_the_drive_keeps() {
+    let _one = ONE.lock().await;
+    let f = Fixture::new().await;
+    for (step, args, away) in [
+        (Step::Check, Some(&["check"][..]), true),
+        (Step::SecondPass, Some(&["backup", "--parent"][..]), false),
+        (
+            Step::Retention,
+            Some(&["forget", "--keep-daily"][..]),
+            false,
+        ),
+        (Step::Prune, Some(&["prune"][..]), false),
+        (Step::SecondPass, None, true),
+    ] {
+        let failing: Vec<Value> = args.iter().map(|args| row(args, &[], 1)).collect();
+        f.script(&failing);
+        let mut ctx = f.ctx();
+        if args.is_none() {
+            let cancel = ctx.cancel.clone();
+            ctx.on_progress = Arc::new(move |at, _| {
+                if at == Phase::SecondPass {
+                    cancel.cancel();
+                }
+            });
+        }
+        let saved = run::backup(ctx, DST, run::TAG_MANUAL).await.unwrap();
+        assert_eq!(
+            (saved.outcome, saved.failed_step),
+            (RunOutcome::Ok, Some(step)),
+            "{saved:?}"
+        );
+        assert_eq!(saved.code.is_none(), args.is_none(), "{saved:?}");
+
+        // In the drawer, for one run and for the next.
+        *f.volume.lock().unwrap() = None;
+        for _ in 0..2 {
+            f.run().await;
+            let learned = f.learned().await;
+            let last = learned.last_run.unwrap();
+            assert_eq!(last.away, away, "{step:?}, {args:?}: {last:?}");
+            assert_eq!(learned.check_failed, step == Step::Check);
+        }
+        *f.volume.lock().unwrap() = Some(vec![DRIVE_DISK]);
+        f.script(&[]);
+        assert_eq!(f.run().await.code, None);
+    }
+}
+
+/// A failed prune doesn't undo the backup: the run stays `ok` and `last_run` names the step with
+/// its code and message. A failed check is recorded the same way and is due again at the next
+/// run, on the same twelfth; once it passes it isn't due again for 30 days, then reads the next
+/// twelfth.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)] // spec: OPS-080
 async fn a_failed_step_after_the_backup_is_a_warning_and_a_failed_check_is_due_again() {
     let _one = serial().await;
@@ -722,13 +876,10 @@ async fn a_failed_step_after_the_backup_is_a_warning_and_a_failed_check_is_due_a
     let last = learned.last_run.unwrap();
     assert_eq!(last.failed_step, Some(Step::Prune));
     assert_eq!(last.detail.as_deref(), Some("a pack is damaged: <path>"));
-    assert!(
-        !f.calls().iter().any(|c| c[0] == "check"),
-        "no check after a failed prune"
-    );
+    assert_eq!(learned.check_round, 1, "the check came first, and passed");
 
     clear(&f.log);
-    f.clock.advance(DAY);
+    f.clock.advance(31 * DAY);
     f.script(&[json!({"args_contain": ["check"], "stdout": [], "exit": 1,
         "stderr": [json!({"message_type": "exit_error", "code": 1,
                           "message": "Fatal: repository contains errors"}).to_string()]})]);
@@ -741,7 +892,7 @@ async fn a_failed_step_after_the_backup_is_a_warning_and_a_failed_check_is_due_a
     );
     assert_eq!(
         f.calls().last().unwrap(),
-        &strs(&["check", "--read-data-subset=1/12"])
+        &strs(&["check", "--read-data-subset=2/12"])
     );
     let learned = f.learned().await;
     assert!(learned.check_failed);
@@ -756,14 +907,14 @@ async fn a_failed_step_after_the_backup_is_a_warning_and_a_failed_check_is_due_a
     f.script(&[]);
     let result = f.run().await;
     assert_eq!((result.outcome, result.failed_step), (RunOutcome::Ok, None));
-    assert_eq!(
-        f.calls().last().unwrap(),
-        &strs(&["check", "--read-data-subset=1/12"]),
+    assert!(
+        f.calls()
+            .contains(&strs(&["check", "--read-data-subset=2/12"])),
         "the failed check is due again, on the same twelfth"
     );
     let learned = f.learned().await;
     assert!(!learned.check_failed);
-    assert_eq!(learned.check_round, 1);
+    assert_eq!(learned.check_round, 2);
     assert_eq!(
         learned.last_run.unwrap().failed_step,
         None,
@@ -780,9 +931,93 @@ async fn a_failed_step_after_the_backup_is_a_warning_and_a_failed_check_is_due_a
     clear(&f.log);
     f.clock.advance(2 * DAY);
     f.run().await;
+    assert!(
+        f.calls()
+            .contains(&strs(&["check", "--read-data-subset=3/12"]))
+    );
+}
+
+/// On a drive that may be damaged an old backup can be the only good one, so a check that fails
+/// removes none: neither retention's `forget`s nor `prune` runs, in that run or a later one,
+/// whatever made the check fail. The next run checks before anything is removed, and the first
+/// run whose check passes removes old backups again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)] // spec: OPS-080
+async fn a_failed_check_removes_no_backup_until_one_passes() {
+    let _one = serial().await;
+    let f = Fixture::new().await;
+    let all = [forget_manual(), forget_pre(), strs(&["prune"])];
+    f.run().await;
+    assert_eq!(removals(&f.calls()), all);
+    f.clock.advance(31 * DAY);
+
+    let check = strs(&["check", "--read-data-subset=2/12"]);
+    // Damaged data, then a check that never got to read any (still locked after the unlock).
+    for (exit, stderr) in [
+        (1, "Fatal: repository contains errors"),
+        (11, "Fatal: repository is already locked"),
+    ] {
+        clear(&f.log);
+        f.script(&[
+            json!({"args_contain": ["check"], "stdout": [], "exit": exit,
+            "stderr": [json!({"message_type": "exit_error", "code": exit,
+                              "message": stderr}).to_string()]}),
+        ]);
+        let result = f.run().await;
+        assert_eq!(result.outcome, RunOutcome::Ok, "{result:?}");
+        assert_eq!(result.backup_id.as_deref(), Some(SECOND));
+        assert_eq!(result.failed_step, Some(Step::Check));
+        let calls = f.calls();
+        assert!(calls.contains(&check), "{calls:?}");
+        assert_eq!(removals(&calls), Vec::<Vec<String>>::new(), "exit {exit}");
+        assert!(f.learned().await.check_failed);
+        f.clock.advance(DAY);
+    }
+
+    clear(&f.log);
+    f.script(&[]);
+    let result = f.run().await;
+    assert_eq!((result.outcome, result.failed_step), (RunOutcome::Ok, None));
+    let calls = f.calls();
+    assert_eq!(calls[3], check, "the check comes before any removal");
+    assert_eq!(calls[4..], all, "and once it passes, they run again");
+    assert!(!f.learned().await.check_failed);
+}
+
+/// A check that is cancelled removes no old backup either, and stays due: the next run checks
+/// first. The backup is kept and recorded, with no failed step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)] // spec: OPS-080
+async fn a_cancelled_check_removes_no_backup_and_stays_due() {
+    let _one = serial().await;
+    let f = Fixture::new().await;
+    f.script(&[
+        json!({"args_contain": ["check"], "stdout": [status(0.5)], "repeat": 72_000,
+                      "line_ms": 50, "exit": 0, "times": 1}),
+    ]);
+    let ctx = f.ctx();
+    let cancel = ctx.cancel.clone();
+    let running = tokio::spawn(run::backup(ctx, DST, run::TAG_MANUAL));
+    let started = Instant::now();
+    while !f.calls().iter().any(|c| c[0] == "check") {
+        assert!(started.elapsed() < DEADLINE, "the check never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cancel.cancel();
+    let result = tokio::time::timeout(DEADLINE, running)
+        .await
+        .expect("the cancel stops restic, which would print for an hour")
+        .unwrap()
+        .expect("the backup is saved");
+    assert_eq!((result.outcome, result.failed_step), (RunOutcome::Ok, None));
+    assert_eq!(removals(&f.calls()), Vec::<Vec<String>>::new());
+    assert_eq!(f.learned().await.check_ok, None);
+
+    clear(&f.log);
+    let result = f.run().await;
+    assert_eq!((result.outcome, result.failed_step), (RunOutcome::Ok, None));
+    assert_eq!(f.calls()[3], strs(&["check", "--read-data-subset=1/12"]));
     assert_eq!(
-        f.calls().last().unwrap(),
-        &strs(&["check", "--read-data-subset=2/12"])
+        removals(&f.calls()),
+        [forget_manual(), forget_pre(), strs(&["prune"])]
     );
 }
 
@@ -817,11 +1052,12 @@ async fn a_failed_second_pass_keeps_the_first() {
         [
             f.backup_args(None),
             f.backup_args(Some(FIRST)),
+            strs(&["check", "--read-data-subset=1/12"]),
             forget_manual(),
             forget_pre(),
             strs(&["prune"]),
         ],
-        "no forget of the first; retention runs and stops at the failed prune"
+        "no forget of the first; the check and retention run, up to the failed prune"
     );
     let learned = f.learned().await;
     assert!(learned.last_ok.is_some(), "the first pass's backup is kept");
@@ -869,6 +1105,7 @@ async fn a_cancelled_second_pass_keeps_the_first() {
     assert_eq!(result.code, None);
     assert_eq!(result.message.as_deref(), Some(run::SECOND_PASS_CANCELLED));
     assert_eq!(f.calls(), [f.backup_args(None), f.backup_args(Some(FIRST))]);
+    assert!(f.repo.with_file_name(README_FILE).is_file());
     let learned = f.learned().await;
     assert!(learned.last_ok.is_some());
     let last = learned.last_run.unwrap();
@@ -947,223 +1184,4 @@ async fn a_run_is_refused_before_anything_when_it_cant_be_made() {
     assert_eq!(not_held.code.as_deref(), Some("state.unavailable"));
     assert!(f.calls().is_empty());
     assert_eq!(f.learned().await, Learned::default());
-}
-
-/// A copy of the test build's `lil.exe` in this test binary's folder. `lil` trusts a core only
-/// when the core's executable is in its own folder (ARCH-027), as `lil.exe` and
-/// `lil-core.exe` are in the install folder; the in-process core's executable is this test
-/// binary, so the `lil` that restic runs is this copy.
-#[allow(clippy::disallowed_methods)] // a copy of a test binary, beside the test binary
-fn lil_beside_this_core() -> PathBuf {
-    let here = std::env::current_exe().unwrap();
-    let copy = here.parent().unwrap().join("lil-for-backup-run.exe");
-    std::fs::copy(&lil_testkit::ensure_built().lil, &copy).unwrap();
-    copy
-}
-
-/// `path` as restic writes it in a snapshot (`/C/a/b`).
-fn in_snapshot(path: &Path) -> String {
-    let text = path.display().to_string();
-    let (drive, rest) = text
-        .split_once(":\\")
-        .expect("an absolute path with a drive");
-    format!("/{drive}/{}", rest.replace('\\', "/"))
-}
-
-/// The real restic (`lil dev fetch-tools`), run in temporary folders: a repository made with
-/// the generated password, three runs (a file changed before the third, which is a month later),
-/// then the repository read with that password only: every first pass was forgotten, and
-/// retention removed the second run's backup and kept the first and the newest, with their tags
-/// and host; the newest holds the workspace, the settings and the stage, not what OPS-071 leaves
-/// out nor the staged originals; the changed file has its new bytes; the check passes; another
-/// password doesn't open it.
-///
-/// End to end (Appendix L "The password"): every restic the run starts gets its password from
-/// the real `lil backup password-command`, which asks an in-process core sharing the run's
-/// operations and secret store over the channel's pipe; the core's guard checks, with the real
-/// process inspector, that the command's parent is the restic the run started. No password is
-/// in restic's environment or arguments.
-#[test] // spec: OPS-049, OPS-050, OPS-074, OPS-080
-#[ignore = "restic"]
-fn the_real_restic_backs_up_retains_and_checks() {
-    use lil_core::{CoreConfig, start_in_thread};
-
-    let _one = ONE.blocking_lock();
-    let exe = lil_platform::env::dev_tool_path("restic").unwrap();
-    assert!(
-        exe.is_file(),
-        "{} is missing: run lil dev fetch-tools",
-        exe.display()
-    );
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()
-        .unwrap();
-    let f = rt.block_on(Fixture::new());
-    let password = lil_core::backup::secret::new_password();
-    f.shared.secrets.set(&entry(DST), &password).unwrap();
-    // The core runs on its own thread and runtime, as `lil-core.exe` would.
-    let _core = start_in_thread(CoreConfig {
-        backup: f.shared.clone(),
-        ..CoreConfig::for_env(f.env.env.clone()).expect("core config")
-    });
-    rt.block_on(real_runs(&f, &exe, &password));
-}
-
-async fn real_runs(f: &Fixture, exe: &Path, password: &Secret) {
-    let mut restic_env = SecretEnv::none();
-    for (name, value) in f.env.child_env() {
-        restic_env = restic_env.with(
-            name.to_string_lossy(),
-            Secret::new(value.to_string_lossy().into_owned()),
-        );
-    }
-    let exe = exe.to_path_buf();
-    let lil = lil_beside_this_core();
-    let ctx = || RunCtx {
-        restic_exe: exe.clone(),
-        restic_pin: lil_core::backup::pin::Pin::compiled(),
-        lil_exe: lil.clone(),
-        restic_env: restic_env.clone(),
-        restic_within: Duration::from_secs(600),
-        ..f.ctx()
-    };
-
-    // The repository, made through the same runner and password command.
-    {
-        let operation = f.shared.operations.open(DST, None);
-        let restic = lil_core::backup::restic::Restic::new(
-            exe.clone(),
-            lil_core::backup::pin::Pin::compiled(),
-            lil_core::backup::restic::RepoAddr::Folder(f.repo.clone()),
-            f.env.env.local_dir().join("cache").join("restic"),
-            lil_core::backup::restic::password_command(&lil, DST),
-            restic_env.clone(),
-            &operation,
-        )
-        .within(Duration::from_secs(600));
-        let init = tokio::task::spawn_blocking(move || restic.run(&["init"], |_| {}))
-            .await
-            .unwrap();
-        assert_eq!(init, lil_core::backup::restic::Outcome::Ok);
-    }
-
-    let first = run::backup(ctx(), DST, run::TAG_MANUAL).await.unwrap();
-    assert_eq!(first.outcome, RunOutcome::Ok, "{first:?}");
-    assert_eq!(f.learned().await.check_round, 1, "the first run checks");
-    let second = run::backup(ctx(), DST, run::TAG_MANUAL).await.unwrap();
-    assert_eq!(second.outcome, RunOutcome::Ok, "{second:?}");
-    write_file(&f.ws.path.join("notes").join("a.txt"), b"a changed note");
-    f.clock.advance(31 * DAY);
-    let third = run::backup(ctx(), DST, run::TAG_MANUAL).await.unwrap();
-    assert_eq!(third.outcome, RunOutcome::Ok, "{third:?}");
-    assert_eq!(third.failed_step, None);
-    let learned = f.learned().await;
-    assert_eq!(
-        learned.check_round, 2,
-        "the month-later run checks the next twelfth"
-    );
-    assert!(learned.size_bytes.is_some_and(|s| s > 0));
-
-    // The repository, read with the generated password only.
-    let restic = |password: &str, args: &[&str]| {
-        std::process::Command::new(&exe)
-            .args(["--repo"])
-            .arg(&f.repo)
-            .args(["--cache-dir"])
-            .arg(f.env.root().join("reader-cache"))
-            .args(args)
-            .env_remove("RESTIC_PASSWORD_COMMAND")
-            .env_remove("RESTIC_PASSWORD_FILE")
-            .env_remove("RESTIC_REPOSITORY")
-            .env("RESTIC_PASSWORD", password)
-            .output()
-            .unwrap()
-    };
-    let listed = restic(password.expose(), &["--json", "snapshots"]);
-    assert!(listed.status.success(), "{listed:?}");
-    let snapshots: Value = serde_json::from_slice(&listed.stdout).unwrap();
-    let snapshots = snapshots.as_array().unwrap();
-    // Every first pass was forgotten; retention kept the newest backup of the day and, as
-    // restic does while the policy has room, the oldest one, and removed the second run's.
-    let ids: Vec<&str> = snapshots
-        .iter()
-        .map(|s| s["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        ids,
-        [
-            first.backup_id.as_deref().unwrap(),
-            third.backup_id.as_deref().unwrap()
-        ],
-        "{snapshots:?}"
-    );
-    let ws_tag = format!("ws-{}", f.ws.id);
-    for kept in snapshots {
-        assert_eq!(kept["hostname"], f.env.env.machine_id());
-        let mut tags: Vec<&str> = kept["tags"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t.as_str().unwrap())
-            .collect();
-        tags.sort_unstable();
-        assert_eq!(tags, ["manual", ws_tag.as_str()]);
-    }
-
-    let ls = restic(password.expose(), &["ls", "latest"]);
-    assert!(ls.status.success(), "{ls:?}");
-    let ls = String::from_utf8(ls.stdout).unwrap();
-    let has = |path: &Path| ls.lines().any(|l| l == in_snapshot(path));
-    let stage = stage::folder(&f.env.env);
-    assert!(has(&f.ws.path.join("notes").join("a.txt")), "{ls}");
-    assert!(has(&f.env.env.data_dir().join("suite.toml")), "{ls}");
-    assert!(has(&stage.join(stage::MAP_FILE)), "{ls}");
-    assert!(has(&stage.join("local").join("state.db")), "{ls}");
-    let local = f
-        .env
-        .env
-        .workspace_local_dir_for(&f.ws.path, &f.ws.id)
-        .unwrap();
-    assert!(has(&local.join("assistant").join("c1.jsonl")), "{ls}");
-    assert!(!has(&f.ws.path.join(".lilith").join("core.lock")), "{ls}");
-    assert!(!has(&stage.join(run::EXCLUDES_FILE)), "{ls}");
-    // Each staged file is in the backup as its copy, never as its original.
-    let map = restic(
-        password.expose(),
-        &["dump", "latest", &in_snapshot(&stage.join(stage::MAP_FILE))],
-    );
-    assert!(map.status.success(), "{map:?}");
-    let map: stage::StageMap = serde_json::from_slice(&map.stdout).unwrap();
-    let mut staged_files = 0;
-    for item in &map.items {
-        let Some(copy) = &item.staged else { continue };
-        staged_files += 1;
-        assert!(has(&stage.join(copy.replace('/', "\\"))), "{copy}: {ls}");
-        let (token, rest) = item.restores_to.split_once('/').unwrap();
-        let root = match token {
-            stage::WORKSPACE => f.ws.path.clone(),
-            stage::LOCAL => f.env.env.local_dir(),
-            stage::WORKSPACE_LOCAL => local.clone(),
-            other => panic!("unexpected token {other}"),
-        };
-        let original = root.join(rest.replace('/', "\\"));
-        assert!(!has(&original), "{} is staged: {ls}", original.display());
-    }
-    assert!(staged_files >= 3, "{map:?}");
-
-    let note = restic(
-        password.expose(),
-        &[
-            "dump",
-            "latest",
-            &in_snapshot(&f.ws.path.join("notes").join("a.txt")),
-        ],
-    );
-    assert_eq!(note.stdout, b"a changed note");
-    let check = restic(password.expose(), &["check"]);
-    assert!(check.status.success(), "{check:?}");
-    let wrong = restic("ANOTHERPASSWORDENTIRELY", &["snapshots"]);
-    assert_eq!(wrong.status.code(), Some(12), "{wrong:?}");
 }

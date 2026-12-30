@@ -103,7 +103,7 @@ pub struct Mapped<'a> {
 /// off, the mapped folders, one logon command.
 pub fn wsb_xml(mapped: &[Mapped], logon_command: &str) -> String {
     let mut x = String::from("<Configuration>\r\n");
-    // Nothing reaches the host but the mapped folders (fix round 1, M2).
+    // Nothing reaches the host but the mapped folders.
     for setting in [
         "Networking",
         "ClipboardRedirection",

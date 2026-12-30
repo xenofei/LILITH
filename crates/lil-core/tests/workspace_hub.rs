@@ -632,7 +632,7 @@ fn old_core_takes(path: &Path) -> Option<lil_platform::fs::LockedFile> {
     fsops::lock_exclusive(path).unwrap()
 }
 
-/// QA-038, rulings R1 and R3: a read-write open writes the workspace id into a `lilith.yaml`
+/// QA-038: a read-write open writes the workspace id into a `lilith.yaml`
 /// without one, as a targeted edit that keeps its comments and order; either access records
 /// the id in the workspace's `suite.toml` entry. A read-only open, a malformed id and a legacy
 /// workspace file are never written.
@@ -1329,8 +1329,8 @@ fn a_whole_reconcile_never_waits_on_a_held_version_lock() {
     states.close();
 }
 
-/// Ruling R2-1: an open records its workspace id in `suite.toml` by a swap, and a hello that
-/// reads the file meanwhile still resolves; two records at once in one core both land. Without
+/// An open records its workspace id in `suite.toml` by a swap, and a hello that reads the file
+/// meanwhile still resolves; two records at once in one core both land. Without
 /// `Env::read_suite_toml` a read met the swap's sharing violation or the name's absence inside
 /// `ReplaceFileW` (on this machine roughly half the reads of a loop like this one).
 #[test] // spec: QA-038, CORE-005

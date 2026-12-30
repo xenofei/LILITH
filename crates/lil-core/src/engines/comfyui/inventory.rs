@@ -31,13 +31,13 @@ use std::sync::{Arc, Weak};
 use lil_parse::{Family, HeaderError};
 use lil_platform::fs::{FileIdentity, Probe};
 use lil_protocol::{ErrorBody, codes};
+use lil_schema::hex;
 use rusqlite::params;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use super::client::hex;
 use super::environment;
 use super::graph::{ModelRef, is_model_file};
 use crate::engines::{ENGINES_MODULE, Engines};
@@ -354,8 +354,7 @@ fn walk(dir: &Path, probe: &dyn Probe) -> Walked {
     let mut visited: HashSet<String> = HashSet::new();
     let mut stack: Vec<(PathBuf, String, usize)> = vec![(dir.to_path_buf(), String::new(), 0)];
     while let Some((at, rel, depth)) = stack.pop() {
-        // The folder itself, past any link: its volume and FileId (re-review N3), else its
-        // resolved path.
+        // The folder itself, past any link: its volume and FileId, else its resolved path.
         let resolved = std::fs::canonicalize(&at).unwrap_or_else(|_| at.clone());
         let key = probe
             .identity(&resolved)
@@ -645,8 +644,8 @@ impl InventoryHandler {
             ))));
         };
         let comfy = engines.comfy().clone();
-        // The readiness epoch it inventories is the one when it starts (review M5): one that
-        // waited in the queue across a reconnect still counts for the engine now.
+        // The readiness epoch it inventories is the one when it starts: one that waited in the
+        // queue across a reconnect still counts for the engine now.
         let epoch = comfy.ready_epoch();
         let Some(client) = comfy.client().cloned() else {
             return Err(JobFailure::Final(trace(ErrorBody::new(
@@ -942,9 +941,9 @@ mod tests {
         }
     }
 
-    /// The cached-hash and folder identity is the volume serial plus the FileId (final-3a M1):
-    /// one FileId on two volumes is two files, so a hash is never reused across volumes, and
-    /// a file without a FileId has no identity.
+    /// The cached-hash and folder identity is the volume serial plus the FileId: one FileId on
+    /// two volumes is two files, so a hash is never reused across volumes, and a file without a
+    /// FileId has no identity.
     #[test] // spec: CORE-130
     fn identity_is_the_volume_serial_and_the_file_id() {
         let f = Some([7u8; 16]);

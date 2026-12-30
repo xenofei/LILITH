@@ -17,7 +17,7 @@ target_link_libraries(lil-qt-shim
     PRIVATE Qt6::GuiPrivate)
 
 # Lilith.Shim: the LilShim singleton for QML. A static module (backing library and plugin),
-# linked into lil-image.exe and the test executable, so nothing of it is deployed (Ruling Q8).
+# linked into lil-image.exe and the test executable, so nothing of it is deployed.
 qt_add_qml_module(lil-qt-shim-qml
     URI Lilith.Shim
     VERSION 1.0
@@ -35,8 +35,8 @@ target_link_libraries(lil-qt-shim-qml PRIVATE Qt6::GuiPrivate KDAB::kddockwidget
 # lil_qt's exports (in the DLL), and Clipboard, the MIME data and the drag (in Lilith.Shim).
 target_sources(lil-qt-shim PRIVATE include/lilshim/ExportSink.h src/ExportSink.cpp)
 target_sources(lil-qt-shim-qml PRIVATE src/ClipboardBridge.h src/ClipboardBridge.cpp)
-# Task 18, fix round 2: the bundled UI face (Inter 4.1, OFL-1.1; NOTICE section 7), as a Qt
-# resource of the DLL, and the call that loads it (lilshim::applyThemeFont).
+# The bundled UI face (Inter 4.1, OFL-1.1; NOTICE section 7), as a Qt resource of the DLL, and the
+# call that loads it (lilshim::applyThemeFont).
 target_sources(lil-qt-shim PRIVATE include/lilshim/Fonts.h src/Fonts.cpp)
 qt_add_resources(lil-qt-shim lil-fonts
     PREFIX /lilith/fonts

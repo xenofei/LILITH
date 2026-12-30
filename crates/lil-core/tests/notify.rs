@@ -656,8 +656,7 @@ fn a_restart_hold_posts_one_toast() {
         assert_eq!(held.len(), 1, "{held:?}");
         let toast = &held[0];
         assert_eq!(toast["title"], "Jobs held after a restart", "{toast}");
-        // A test core starts with no handlers: the toast has no target and says so
-        // (Checkpoint A walkthrough, ODD-6).
+        // A test core starts with no handlers: the toast has no target and says so.
         assert_eq!(
             toast["body"], "3 jobs wait until you resume them in Jobs · Open LILITH to see it",
             "{toast}"
@@ -675,9 +674,9 @@ fn a_restart_hold_posts_one_toast() {
     assert!(posts(&mut p, "job_failed").is_empty());
 }
 
-/// Owner decision 2026-10-26 (Checkpoint A walkthrough): the restart hold's toast comes once
-/// per held batch, across restarts; a later start that holds the same jobs again posts
-/// nothing, and a hold of new jobs posts again.
+/// Owner decision 2026-10-26: the restart hold's toast comes once per held batch, across
+/// restarts; a later start that holds the same jobs again posts nothing, and a hold of new jobs
+/// posts again.
 #[test] // spec: APP-146, ARCH-022, CORE-160
 fn a_restart_hold_toasts_once_per_held_batch() {
     let Some(logs) = capture_logs("a_restart_hold_toasts_once_per_held_batch") else {
@@ -721,8 +720,7 @@ fn a_restart_hold_toasts_once_per_held_batch() {
             .filter(|j| j["pause_reasons"] == json!(["restart"]))
             .count();
         assert_eq!(held, 2, "held again: {listed}");
-        // The recovery's toast decision is logged once it is made (review M-5): wait for it,
-        // not for time.
+        // The recovery's toast decision is logged once it is made: wait for it, not for time.
         until("the restart hold's outcome logged", || {
             logs.text()
                 .lines()
@@ -750,8 +748,8 @@ fn a_restart_hold_toasts_once_per_held_batch() {
     assert_ne!(first[0], more[0]);
 }
 
-/// Checkpoint A walkthrough (ODD-6): while the handlers aren't this channel's, a toast with
-/// a target is posted without it, and its text says to open LILITH, the ending always shown.
+/// While the handlers aren't this channel's, a toast with a target is posted without it, and
+/// its text says to open LILITH, the ending always shown.
 #[test] // spec: APP-146, APP-022
 fn without_the_handlers_a_toast_has_no_target_and_says_to_open_lilith() {
     let env = TestEnv::new();
@@ -786,8 +784,8 @@ fn without_the_handlers_a_toast_has_no_target_and_says_to_open_lilith() {
     assert_eq!(back["body"], "test.job · no project · 0 s", "{back}");
 }
 
-/// Checkpoint A walkthrough (BUG-1): every toast's text goes through the diagnostics
-/// redaction before it is posted: a failed job's error message, an agent's notice.
+/// Every toast's text goes through the diagnostics redaction before it is posted: a failed
+/// job's error message, an agent's notice.
 #[test] // spec: APP-146, ARCH-121
 fn every_toasts_text_is_redacted() {
     let env = TestEnv::new();
@@ -826,9 +824,9 @@ fn every_toasts_text_is_redacted() {
     }
 }
 
-/// Review I-1: a key that a control character splits is redacted as the toast shows it. The
-/// text is normalised first (the control goes, joining the key) and the result redacted, so
-/// the join never puts the key back in clear: BEL, NUL, NEL and DEL.
+/// A key that a control character splits is redacted as the toast shows it. The text is
+/// normalised first (the control goes, joining the key) and the result redacted, so the join
+/// never puts the key back in clear: BEL, NUL, NEL and DEL.
 #[test] // spec: APP-146, ARCH-121, APP-022
 fn a_key_split_by_a_control_character_is_redacted_as_shown() {
     let env = TestEnv::new();
@@ -896,8 +894,8 @@ fn notice_body(p: &mut RawPipe, tag: &str) -> String {
     })
 }
 
-/// Re-review I-A: a key the 200-character cut runs through is redacted whole, as it came,
-/// before the cut, so no head of it is left in the toast.
+/// A key the 200-character cut runs through is redacted whole, as it came, before the cut, so
+/// no head of it is left in the toast.
 #[test] // spec: APP-146, ARCH-121, APP-022
 fn a_key_across_the_cut_is_redacted_whole() {
     let env = TestEnv::new();
@@ -1053,8 +1051,8 @@ fn a_key_cut_by_written_escapes_is_redacted_whole_in_its_toast() {
     assert!(leaks.is_empty(), "{} leaks: {leaks:#?}", leaks.len());
 }
 
-/// Re-review I-A: a terminal sequence still bounds a key, and one inside a key doesn't hide
-/// it: an ANSI-coloured AWS key id and Slack token, and a GitHub token a CSI splits.
+/// A terminal sequence still bounds a key, and one inside a key doesn't hide it: an
+/// ANSI-coloured AWS key id and Slack token, and a GitHub token a CSI splits.
 #[test] // spec: APP-146, ARCH-121, APP-022
 fn a_coloured_or_csi_split_key_is_redacted() {
     let env = TestEnv::new();
@@ -1092,9 +1090,9 @@ fn a_coloured_or_csi_split_key_is_redacted() {
     assert!(leaks.is_empty(), "{leaks:#?}");
 }
 
-/// Re-review M-A: a Unicode default-ignorable character inside a key (a format control, a
-/// variation selector, a filler, a tag character) is removed before the toast's text is
-/// redacted, so it can't hide the key; the bidirectional controls are still shown as markers.
+/// A Unicode default-ignorable character inside a key (a format control, a variation selector,
+/// a filler, a tag character) is removed before the toast's text is redacted, so it can't hide
+/// the key; the bidirectional controls are still shown as markers.
 #[test] // spec: APP-146, ARCH-121, APP-022
 fn an_invisible_character_inside_a_key_is_removed_and_the_key_redacted() {
     let env = TestEnv::new();
@@ -1139,7 +1137,7 @@ fn an_invisible_character_inside_a_key_is_removed_and_the_key_redacted() {
     );
 }
 
-/// Review M-2: a zero cap's alerts show the spend itself, since no percentage of 0 exists.
+/// A zero cap's alerts show the spend itself, since no percentage of 0 exists.
 #[test] // spec: APP-146, CORE-089
 fn a_zero_caps_alerts_show_the_spend() {
     let env = TestEnv::new();
@@ -1170,8 +1168,7 @@ fn a_zero_caps_alerts_show_the_spend() {
     }
 }
 
-/// Checkpoint A walkthrough (ODD-5): a call that needs a confirmation and passes a cap names
-/// the cap in its toast too.
+/// A call that needs a confirmation and passes a cap names the cap in its toast too.
 #[test] // spec: APP-146, APP-022, APP-054
 fn a_confirm_and_cap_toast_names_the_cap() {
     let env = TestEnv::new();
@@ -1334,7 +1331,7 @@ fn a_restart_reposts_the_waiting_toasts_and_removes_them_when_answered() {
     };
     // The next core posts it again, Tag and all (replacing the old toast and its dead Deny).
     // A test core starts with no handlers, so it comes without its target and its Open and
-    // Deny, and says to open LILITH (Checkpoint A walkthrough, ODD-6).
+    // Deny, and says to open LILITH.
     let _core = core_with(&env, FakeClock::new(), Some(ids), None);
     let mut p = pipe(&env, json!({}));
     let toast = until(&format!("the toast of {id} again"), || {
@@ -1371,10 +1368,9 @@ fn a_restart_reposts_the_waiting_toasts_and_removes_them_when_answered() {
     });
 }
 
-/// Checkpoint A walkthrough (ODD-6, review): a confirmation's toast reposted at a restart
-/// without its target (a test core starts with no handlers) is posted again by the next
-/// reconcile once the handlers are this channel's, with Open, Deny and a fresh token: the
-/// fresh token denies, and the earlier run's is dead.
+/// A confirmation's toast reposted at a restart without its target (a test core starts with no
+/// handlers) is posted again by the next reconcile once the handlers are this channel's, with
+/// Open, Deny and a fresh token: the fresh token denies, and the earlier run's is dead.
 #[test] // spec: APP-146, APP-022, ARCH-055
 fn a_reposted_toast_gets_its_buttons_and_a_fresh_token_once_the_handlers_are_back() {
     let env = TestEnv::new();
@@ -1437,9 +1433,9 @@ fn a_reposted_toast_gets_its_buttons_and_a_fresh_token_once_the_handlers_are_bac
     });
 }
 
-/// Review M-3: a repost of a bare confirmation toast that fails (here Windows' toasts are
-/// turned off for the app as the handlers come back) leaves the bare toast where it is. Each
-/// reconcile is logged once it is done, so the check waits for it, not for time.
+/// A repost of a bare confirmation toast that fails (here Windows' toasts are turned off for
+/// the app as the handlers come back) leaves the bare toast where it is. Each reconcile is
+/// logged once it is done, so the check waits for it, not for time.
 #[test] // spec: APP-146, APP-022, ARCH-055
 fn a_failed_repost_keeps_the_bare_toast() {
     let Some(logs) = capture_logs("a_failed_repost_keeps_the_bare_toast") else {
@@ -1884,8 +1880,7 @@ fn cap_alert_posts_once_per_threshold() {
         );
     }
     let alerts = until_posts(&mut p, "cap_alert", 3);
-    // Owner decision 2026-10-26 (Checkpoint A walkthrough): one toast per threshold, each
-    // with the spend as it was then.
+    // Owner decision 2026-10-26: one toast per threshold, each with the spend as it was then.
     let text = |t: &Value, k: &str| t[k].as_str().unwrap().to_string();
     let period = text(&alerts[0], "title")
         .rsplit_once('(')
@@ -1997,7 +1992,7 @@ fn agent_open_posts_agent_activity_with_an_open_url() {
     let shown = p.tool_ok("ui.show", json!({"target": target}), None);
     assert_eq!(shown["running"], false, "{shown}");
     let toast = until_posts(&mut p, "agent_activity", 1).remove(0);
-    // A script (this `cli` pipe) is named as the confirmation toast names it (ruling).
+    // A script (this `cli` pipe) is named as the confirmation toast names it.
     assert_eq!(toast["title"], "A script (lil)", "{toast}");
     assert_eq!(
         toast["body"], "A script (lil) opened picture.png",
@@ -2085,7 +2080,7 @@ fn a_workspace_recovered_later_posts_its_own_restart_toast() {
     let toast = until_posts(&mut p, "job_failed", 1).remove(0);
     assert_eq!(toast["title"], "Jobs held after a restart", "{toast}");
     assert_eq!(
-        // No handlers on a test core until a test sets them (ODD-6).
+        // No handlers on a test core until a test sets them.
         toast["body"],
         "2 jobs wait until you resume them in Jobs · Open LILITH to see it",
         "{toast}"
@@ -2173,8 +2168,8 @@ fn a_carried_over_confirmation_of_a_later_workspace_gets_its_toast_when_its_retr
     assert_eq!(toast["tag"], id.as_str(), "{toast}");
 }
 
-/// m5: a settled batch whose job is retried ends again, and toasts again (the retry is a new
-/// job id, so the settled batch's memory doesn't hold it back).
+/// A settled batch whose job is retried ends again, and toasts again (the retry is a new job
+/// id, so the settled batch's memory doesn't hold it back).
 #[test] // spec: APP-146
 fn a_retried_job_of_a_settled_batch_toasts_again() {
     let env = TestEnv::new();
