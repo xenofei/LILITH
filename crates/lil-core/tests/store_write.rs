@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use lil_core::state::{PRUNE_DONE_SQL, StateDb, StateScope};
 use lil_core::store::{
-    CommitOp, Expect, FailPoints, ManifestEdit, OutputMove, Phase, SealRequest, Step, Store,
-    StoreError, Writer, WsPath, armed, fsops, lfs_pointer_oid, next_step,
+    ChangeSink, CommitOp, Expect, FailPoints, ManifestEdit, OutputMove, Phase, SealRequest, Step,
+    Store, StoreError, StoreEvent, Writer, WsPath, armed, fsops, lfs_pointer_oid, next_step,
 };
 use lil_platform::fs::{
     FileIdentity, PLACEHOLDER_ATTRIBUTES, Probe, RetryClass, Share, SystemProbe, VolumeInfo,
@@ -1454,6 +1454,100 @@ async fn stale_temps_of_dead_processes_are_removed_by_recover() {
     want.sort();
     assert_eq!(ws.names("notes"), want);
     assert_eq!(ws.read("notes/a.txt"), b"kept");
+}
+
+/// The paths of every change the store told the index of.
+#[derive(Default)]
+struct Told(Mutex<Vec<String>>);
+
+impl ChangeSink for Told {
+    fn applied<'a>(
+        &'a self,
+        events: &'a [StoreEvent],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        let paths = events.iter().map(|e| e.path.as_str().to_string());
+        self.0.lock().unwrap().extend(paths);
+        Box::pin(std::future::ready(()))
+    }
+}
+
+/// What a power cut that loses the last rename of a finished write leaves: the content of
+/// `rel` is back under the temp name of the process `dead`, and `rel` holds `before`. Returns
+/// the temp file's path.
+#[allow(clippy::disallowed_methods)]
+fn lose_the_rename(ws: &Ws, rel: &str, dead: u32, before: Option<&[u8]>) -> String {
+    let (dir, name) = rel.rsplit_once('/').unwrap();
+    let temp = format!("{dir}/.{name}.lil-tmp-{dead}-1");
+    std::fs::rename(ws.file(rel), ws.file(&temp)).unwrap();
+    if let Some(before) = before {
+        write_file(&ws.file(rel), before);
+    }
+    temp
+}
+
+/// A new file whose rename was lost after its row was cleared is only in the temp file:
+/// recovery puts it back and tells the index. One at a name the store writes for nobody but
+/// you is set aside instead, as a backup of it is, and never deleted.
+#[tokio::test(start_paused = true)] // spec: ARCH-074, QA-011, CORE-040
+async fn a_lost_rename_of_a_new_file_is_finished_by_recovery() {
+    let ws = workspace();
+    let store = ws.plain();
+    let (dead, _child) = exited_pid();
+    put(&store, "notes/a.txt", "the only copy", Expect::New).await;
+    let temp = lose_the_rename(&ws, "notes/a.txt", dead, None);
+    let rules = p("notes/CLAUDE.md");
+    store
+        .write(&rules, b"# rules".to_vec(), Expect::New, Writer::Owner)
+        .await
+        .expect("your own write");
+    lose_the_rename(&ws, "notes/CLAUDE.md", dead, None);
+
+    let told = Arc::new(Told::default());
+    store.set_sink(told.clone());
+    let report = store.recover().await.expect("recover");
+    assert!(ws.file("notes/a.txt").exists(), "the file is lost");
+    assert_eq!(ws.read("notes/a.txt"), b"the only copy");
+    assert_eq!(report.temps_restored, [p(&temp)]);
+    assert!(report.temps_removed.is_empty(), "{report:?}");
+    let [kept] = &report.conflicts_kept[..] else {
+        panic!("one file is set aside: {report:?}");
+    };
+    assert!(
+        kept.as_str().starts_with("notes/CLAUDE.md.lil-conflict-"),
+        "{kept}"
+    );
+    assert_eq!(ws.read(kept.as_str()), b"# rules");
+    assert_eq!(ws.names("notes").len(), 2, "{:?}", ws.names("notes"));
+    let mut paths = told.0.lock().unwrap().clone();
+    paths.sort();
+    assert_eq!(paths, [kept.as_str(), "notes/a.txt"]);
+}
+
+/// A replace whose rename was lost after its row was cleared: the target holds the version
+/// before, or what somebody saved since. It stays, and the new content becomes a visible
+/// conflict copy. A temp file is removed only when the target holds the same content.
+#[tokio::test(start_paused = true)] // spec: ARCH-074, QA-011
+async fn a_lost_replace_keeps_the_new_content_as_a_conflict_copy() {
+    let (dead, _child) = exited_pid();
+    for (target, copies) in [("v1", 1), ("saved outside", 1), ("v2", 0)] {
+        let ws = workspace();
+        let store = ws.plain();
+        put(&store, "notes/a.txt", "v1", Expect::New).await;
+        put(&store, "notes/a.txt", "v2", Expect::Generated).await;
+        let temp = lose_the_rename(&ws, "notes/a.txt", dead, Some(target.as_bytes()));
+
+        let report = store.recover().await.expect("recover");
+        assert_eq!(ws.read("notes/a.txt"), target.as_bytes(), "{target}");
+        let conflicts = ws.conflicts("notes");
+        assert_eq!(conflicts.len(), copies, "{target}: {report:?}");
+        for copy in &conflicts {
+            assert_eq!(ws.read(&format!("notes/{copy}")), b"v2", "{target}");
+        }
+        assert_eq!(report.conflicts_kept.len(), copies, "{target}: {report:?}");
+        let removed: Vec<WsPath> = (copies == 0).then(|| p(&temp)).into_iter().collect();
+        assert_eq!(report.temps_removed, removed, "{target}");
+        assert!(ws.leftovers("notes").is_empty(), "{target}: {report:?}");
+    }
 }
 
 /// What a core from before the rename left in its own folder stays there (R4): recovery and

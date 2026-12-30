@@ -515,6 +515,9 @@ pub fn lfs_pointer_oid(bytes: &[u8]) -> Option<String> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
     pub temps_removed: Vec<WsPath>,
+    /// Temp files moved onto their missing targets: each held the only copy of a finished write,
+    /// whose rename a power cut lost.
+    pub temps_restored: Vec<WsPath>,
     pub backups_restored: Vec<WsPath>,
     pub backups_removed: Vec<WsPath>,
     /// `<name>.lil-conflict-<utc>` copies made (the core's bytes set aside beside an outside
@@ -2954,7 +2957,8 @@ impl Store {
     // -----------------------------------------------------------------------------------------
 
     /// Run by a read-write core at workspace open (Appendix E recovery rules):
-    /// - temp files of processes that no longer run are removed;
+    /// - temp files of processes that no longer run are removed, except one that holds the only
+    ///   copy of a finished write ([`Store::rescue_temp`]);
     /// - each pending row is resolved (its backups by the five rules), then the row cleared;
     /// - a backup left without a row is restored when its target is missing; otherwise it is
     ///   removed when it equals the target or the generated hash, and else moved aside to a
@@ -3018,17 +3022,27 @@ impl Store {
                 continue;
             }
             let rel = self.rel_of(&temp.path);
-            // Once removed, a temp file is gone for good: its one removal settles it, and the
+            // Once removed or moved, a temp file is gone for good: that settles it, and the
             // failed write's removal of it too.
             let op = Op::new("recover.remove_temp", rel.as_str());
-            match self.remove(&temp.path).await {
-                Ok(()) => {
+            let settled = match self.rescue_temp(temp, &mut report).await {
+                Ok(true) => Ok(true),
+                Ok(false) => match self.remove(&temp.path).await {
+                    Ok(()) => Ok(false),
+                    Err(e) => Err(e.to_string()),
+                },
+                Err(e) => Err(e.to_string()),
+            };
+            match settled {
+                Ok(rescued) => {
                     self.diagnostics.settled(&codes::CORE_UPKEEP_FAILED, op);
                     self.diagnostics.settled(
                         &codes::CORE_UPKEEP_FAILED,
                         Op::new(REMOVE_TEMP, rel.as_str()),
                     );
-                    report.temps_removed.push(rel);
+                    if !rescued {
+                        report.temps_removed.push(rel);
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(path = %rel, error = %e, "a stale temp file stays");
@@ -3036,7 +3050,7 @@ impl Store {
                     diagnostics.report(
                         &codes::CORE_UPKEEP_FAILED,
                         op,
-                        &format!("A stale temporary file couldn't be removed; the next open tries again: {e}"),
+                        &format!("A stale temporary file couldn't be put back or removed; the next open tries again: {e}"),
                         json!({"path": rel.as_str()}),
                     );
                 }
@@ -3179,6 +3193,76 @@ impl Store {
         copies.retain(|c| !gone.contains(&c.key()));
         report.conflict_copies = copies;
         Ok(report)
+    }
+
+    /// Keeps a dead process's temp file that holds the content of a finished write, whose rename
+    /// a power cut lost after the pending row was cleared: its target has no row, its hash is
+    /// the generated one, and the target doesn't hold the same content. A missing target gets it
+    /// back; a target that holds anything else, or can't be compared (a placeholder, a link, a
+    /// folder), stays, and the content becomes a visible conflict copy. So does one whose target
+    /// the store wouldn't write ([`Store::resolve_loose_backup`] has the same checks). Links and
+    /// the legacy workspace data folder never get here: the walk leaves them out.
+    ///
+    /// Returns whether the temp file was moved; `false` means that it can be removed.
+    ///
+    /// # Errors
+    /// The row, the temp file or the target can't be read, or the move failed: the temp file is
+    /// where it was and must stay.
+    async fn rescue_temp(
+        &self,
+        temp: &Leftover,
+        report: &mut RecoveryReport,
+    ) -> Result<bool, StoreError> {
+        let dir = temp.path.parent().unwrap_or(&self.root);
+        let target = dir.join(&temp.target);
+        let rel = self.rel_of(&target);
+        let io = |e: io::Error| StoreError::io(&rel, &e);
+        let _held = self.lock_path(&rel).await;
+        let (pending, generated) = self.own_hashes(&rel).await?;
+        let Some(generated) = generated.filter(|_| pending.is_empty()) else {
+            return Ok(false);
+        };
+        match self.see_hash(&temp.path).await.map_err(io)? {
+            Seen::Found(h) if h.sha256 == generated => {}
+            Seen::Placeholder => return Err(StoreError::cloud_only(&self.rel_of(&temp.path))),
+            _ => return Ok(false),
+        }
+        if check_component(&temp.target).is_ok() {
+            match self.see_hash(&target).await.map_err(io)? {
+                Seen::Found(h) if h.sha256 == generated => return Ok(false),
+                Seen::Missing if self.writable_on_disk(&rel, Writer::Other).await.is_ok() => {
+                    let (from, to) = (temp.path.clone(), target.clone());
+                    match self
+                        .fs_retry(None, move || fsops::move_new(&from, &to))
+                        .await
+                    {
+                        Ok(()) => {
+                            tracing::info!(path = %rel, "a finished write whose rename was lost is put back");
+                            report.temps_restored.push(self.rel_of(&temp.path));
+                            self.emit(vec![StoreEvent {
+                                path: rel.clone(),
+                                kind: ChangeKind::Written,
+                                sha256: None,
+                                identity: None,
+                            }])
+                            .await;
+                            return Ok(true);
+                        }
+                        // A file that appeared since the look is never replaced.
+                        Err(e) if classify(&e) == RetryClass::TargetExists => {}
+                        Err(e) => return Err(io(e)),
+                    }
+                }
+                _ => {}
+            }
+        }
+        let kept = self
+            .move_aside(&temp.path, dir, &temp.target)
+            .await
+            .map_err(io)?;
+        tracing::info!(path = %rel, kept = %kept, "a finished write whose rename was lost is kept as a conflict copy");
+        report.conflicts_kept.push(kept);
+        Ok(true)
     }
 
     /// The five rules for one pending row; the row is cleared at the end. Boxed for the same
