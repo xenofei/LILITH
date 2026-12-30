@@ -15,16 +15,27 @@
 //! function (its name comes from a macro, say), a test inside a `macro_rules!`, a data function
 //! without its test, or braces that don't match up.
 //!
-//! **What "moved" doesn't show:** whether the new file is part of the build, and whether a
-//! helper, a constant or a setting around the test means something else there.
+//! **Whether a test still runs** is told from the text: the conditions it stands under
+//! ([`conditions`]: on itself, the modules around it, its file and the `mod` lines that lead
+//! there), whether anything leads to its file ([`reach`]), and whether it stands in a macro call
+//! or a block. `proptest!` is the one macro known to run its tests.
+//!
+//! **What this doesn't show:** whether a condition holds; whether a helper, a constant or a
+//! setting around the test means something else at its new place; that one of several programs
+//! that share a file no longer takes it up; and a test in a file that the change doesn't touch,
+//! whose `mod` line went or got a condition. See [`reach`] for what it doesn't follow.
+
+mod reach;
 
 use super::fix_check::{Lexed, git, lex, texts_at};
 use anyhow::{Context, Result, bail};
-use std::collections::HashMap;
+use reach::Ways;
+use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 use std::path::Path;
 
 /// One test function.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct TestFn {
     pub name: String,
     /// The file it stands in, repo-relative.
@@ -33,6 +44,10 @@ pub(super) struct TestFn {
     pub attrs: String,
     /// The function without its comments and layout.
     pub body: String,
+    /// The [`conditions`] in its file that a Rust test stands under.
+    pub conditions: BTreeSet<String>,
+    /// Whether a Rust test stands in a macro call or a block, where nothing says that it runs.
+    pub enclosed: bool,
 }
 
 /// The tests of some files.
@@ -41,6 +56,8 @@ pub(super) struct Tests {
     pub found: Vec<TestFn>,
     /// The files with a test that couldn't be read for certain.
     pub unread: Vec<String>,
+    /// How each file that runs is reached at that commit; `None` when nobody looked.
+    pub ways: Option<Ways>,
 }
 
 /// What became of the tests ([`compare`]). Pairs are `(before, after)`.
@@ -51,6 +68,12 @@ pub(super) struct Compared {
     pub moved_changed: Vec<(TestFn, TestFn)>,
     /// The tests, as they are now, with an `ignore` that they didn't have before.
     pub switched_off: Vec<TestFn>,
+    /// The tests that stand under conditions they didn't stand under before, with those.
+    pub restricted: Vec<(TestFn, BTreeSet<String>)>,
+    /// The tests in a file that nothing leads to: they moved there, or something did before.
+    pub unreached: Vec<TestFn>,
+    /// The tests in a macro call or a block that didn't stand in one before.
+    pub enclosed: Vec<TestFn>,
     pub unread: Vec<String>,
 }
 
@@ -65,11 +88,13 @@ pub(super) fn tests_in(path: &str, text: &str) -> Tests {
     let (found, all_read) = if is_qml_test(path) {
         qml_tests(path, text)
     } else {
-        rust_tests(path, text)
+        let file = read_rust(path, text);
+        (file.tests, file.all_read)
     };
     Tests {
         found,
         unread: if all_read { vec![] } else { vec![path.into()] },
+        ways: None,
     }
 }
 
@@ -127,6 +152,31 @@ pub(super) fn changed_tests(repo: &Path, base: &str, head: &str) -> Result<(Test
     Ok((read(&old)?, read(&new)?))
 }
 
+/// What became of the tests between the merge base of `base` and `head`, and `head`.
+pub(super) fn compared(repo: &Path, base: &str, head: &str) -> Result<Compared> {
+    let (mut old, mut new) = changed_tests(repo, base, head)?;
+    if !old.found.is_empty() {
+        let merge_base = git(repo, &["merge-base", base, head])?;
+        old.ways = Some(ways_at(repo, String::from_utf8_lossy(&merge_base).trim())?);
+        new.ways = Some(ways_at(repo, head)?);
+    }
+    Ok(compare(&old, &new))
+}
+
+/// The ways to the files that run at the commit `rev` ([`reach`]).
+fn ways_at(repo: &Path, rev: &str) -> Result<Ways> {
+    let listed = git(repo, &["ls-tree", "-r", "--name-only", "-z", rev, "--"])?;
+    let listed = String::from_utf8_lossy(&listed);
+    // A name with a line break can't be asked for below.
+    let files = listed.split('\0').filter(|f| !f.contains('\n')).collect();
+    reach::ways(&files, &|paths| {
+        let object = |path: &str| format!("{rev}:{path}");
+        let mut texts = texts_at(repo, &Vec::from_iter(paths.iter().map(|p| object(p))))?;
+        let text = |path: &&str| Some((path.to_string(), texts.remove(&object(path))?));
+        Ok(paths.iter().filter_map(text).collect())
+    })
+}
+
 /// Pairs the tests one to one by name: in the same file, else in another one, each time the
 /// unchanged ones first. A test left over was removed, so a renamed one counts as removed.
 pub(super) fn compare(old: &Tests, new: &Tests) -> Compared {
@@ -165,9 +215,21 @@ pub(super) fn compare(old: &Tests, new: &Tests) -> Compared {
         }
     }
     for (n, i) in new.found.iter().zip(before) {
-        let had = i.map(|i| ignores(&old.found[i])).unwrap_or_default();
+        let o = i.map(|i| &old.found[i]);
+        let had = o.map(ignores).unwrap_or_default();
         if ignores(n).iter().any(|a| !had.contains(a)) {
             out.switched_off.push(n.clone());
+        }
+        if n.enclosed && !o.is_some_and(|o| o.enclosed) {
+            out.enclosed.push(n.clone());
+        }
+        let Some(o) = o else { continue };
+        if !new.reaches(&n.path) && (n.path != o.path || old.reaches(&o.path)) {
+            out.unreached.push(n.clone());
+        }
+        let added = new_conditions(&old.conditions_on(o), &new.conditions_on(n));
+        if !added.is_empty() {
+            out.restricted.push((n.clone(), added));
         }
     }
     out.unread = old.unread.iter().chain(&new.unread).cloned().collect();
@@ -176,21 +238,35 @@ pub(super) fn compare(old: &Tests, new: &Tests) -> Compared {
     out
 }
 
+impl Tests {
+    fn reaches(&self, path: &str) -> bool {
+        self.ways.as_ref().is_none_or(|w| w.contains_key(path))
+    }
+
+    /// All conditions on a test of these, once for each way that leads to its file.
+    fn conditions_on(&self, test: &TestFn) -> Vec<BTreeSet<String>> {
+        match self.ways.as_ref().and_then(|w| w.get(&test.path)) {
+            Some(ways) => ways.iter().map(|way| way | &test.conditions).collect(),
+            None => vec![test.conditions.clone()],
+        }
+    }
+}
+
+/// The conditions that are new on the way with the fewest new ones, from one of `old`.
+fn new_conditions(old: &[BTreeSet<String>], new: &[BTreeSet<String>]) -> BTreeSet<String> {
+    let added = new.iter().flat_map(|n| old.iter().map(move |o| n - o));
+    added.min_by_key(BTreeSet::len).unwrap_or_default()
+}
+
 /// The attributes of a Rust test that hold the word `ignore` in code (`cfg_attr` ones too).
 fn ignores(t: &TestFn) -> Vec<String> {
     if is_qml_test(&t.path) {
         return Vec::new();
     }
     let tokens = tokens(&lex(&t.attrs));
-    let mut out = Vec::new();
-    let mut i = 0;
-    while let Some(end) = close(&tokens, i + 1) {
-        if tokens[i..end].iter().any(|t| t.text == "ignore") {
-            out.push(join(&tokens[i..=end]));
-        }
-        i = end + 1;
-    }
-    out
+    let mut all = attributes(&tokens);
+    all.retain(|a| a.iter().any(|t| t.text == "ignore"));
+    all.into_iter().map(join).collect()
 }
 
 // ---- reading a file ----
@@ -323,17 +399,117 @@ fn function(tokens: &[Token], mut i: usize) -> Option<(String, usize)> {
     plain.then_some((name, end))
 }
 
-/// The tests of a Rust file, and whether every test in it could be read.
-fn rust_tests(path: &str, text: &str) -> (Vec<TestFn>, bool) {
+/// What each of a run of attributes `#[…]` holds between its brackets.
+fn attributes(tokens: &[Token]) -> Vec<&[Token]> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(end) = close(tokens, i + 1) {
+        out.push(&tokens[i + 2..end]);
+        i = end + 1;
+    }
+    out
+}
+
+/// The conditions among some attributes: each `cfg(…)`, and each `cfg_attr(…)` that adds one or
+/// names a module's file. Plain `cfg(test)` is none.
+fn conditions(attributes: &[&[Token]]) -> Vec<String> {
+    let has = |a: &[Token], word| a.iter().any(|t| t.text == word);
+    let on_condition = attributes.iter().filter(|a| match a[..] {
+        [ref first, ..] if first.text == "cfg_attr" => has(a, "cfg") || has(a, "path"),
+        [ref first, ..] => first.text == "cfg",
+        [] => false,
+    });
+    on_condition
+        .map(|a| a.iter().map(|t| t.text.as_str()).collect())
+        .filter(|text: &String| text != "cfg(test)")
+        .collect()
+}
+
+/// What a Rust file holds.
+#[derive(Default)]
+struct RustFile {
+    tests: Vec<TestFn>,
+    mods: Vec<ModLine>,
+    /// Whether every test in it could be read.
+    all_read: bool,
+}
+
+/// A line `mod <name>;` that stands in no macro call and no block.
+struct ModLine {
+    name: String,
+    /// The modules around it in its file.
+    within: Vec<String>,
+    /// The file that `#[path = "…"]` names.
+    file: Option<String>,
+    conditions: BTreeSet<String>,
+}
+
+/// Something with brackets around the place that is read.
+#[derive(Default)]
+struct Around {
+    /// The name of a module.
+    module: Option<String>,
+    /// Whether it is something else than the file, a module or a `proptest!`.
+    encloses: bool,
+    conditions: Vec<String>,
+}
+
+/// What opens at the bracket at `i`, when the last attributes read stand at `attrs`.
+fn opened(tokens: &[Token], i: usize, attrs: &Range<usize>) -> Around {
+    let before = |n: usize, text| i >= n && is(tokens, i - n, text);
+    let is_module = is(tokens, i, "{") && before(2, "mod");
+    if !is_module && !(before(1, "!") && before(2, "proptest")) {
+        return Around {
+            encloses: true,
+            ..Around::default()
+        };
+    }
+    Around {
+        module: is_module.then(|| tokens[i - 1].text.clone()),
+        encloses: false,
+        conditions: conditions(&attributes_on(tokens, i, attrs)),
+    }
+}
+
+/// The attributes at `attrs` when they stand on the item that `i` is part of: no other item ends
+/// between them.
+fn attributes_on<'t>(tokens: &'t [Token], i: usize, attrs: &Range<usize>) -> Vec<&'t [Token]> {
+    let ends = |t: &Token| matches!(t.text.as_str(), "{" | "}" | ";");
+    if tokens[attrs.end..i].iter().any(ends) {
+        return Vec::new();
+    }
+    attributes(&tokens[attrs.clone()])
+}
+
+/// Reads a Rust file.
+fn read_rust(path: &str, text: &str) -> RustFile {
     let tokens = tokens(&lex(text));
-    let mut found = Vec::new();
-    let mut all_read = braces_match(&tokens);
+    let mut out = RustFile {
+        all_read: braces_match(&tokens),
+        ..RustFile::default()
+    };
     // Where the `macro_rules!` being read ends.
     let mut macro_end = 0;
+    // The file itself, and what stands around the place being read, from the outside in.
+    let mut around = vec![Around::default()];
+    // The last attributes read.
+    let mut attrs = 0..0;
     let mut i = 0;
     while i < tokens.len() {
         if is(&tokens, i, "macro_rules") && is(&tokens, i + 1, "!") {
             macro_end = close(&tokens, i + 3).unwrap_or(tokens.len());
+        }
+        // `#![…]` stands on what is around it.
+        if is(&tokens, i, "#")
+            && is(&tokens, i + 1, "!")
+            && let Some(end) = close(&tokens, i + 2)
+        {
+            if let Some(innermost) = around.last_mut() {
+                let found = conditions(&[&tokens[i + 3..end]]);
+                innermost.conditions.extend(found);
+            }
+            i = end + 1;
+            continue;
         }
         let from = i;
         let mut is_test = false;
@@ -345,24 +521,53 @@ fn rust_tests(path: &str, text: &str) -> (Vec<TestFn>, bool) {
             is_test |= name.last().is_some_and(|t| t.text == "test");
             i = end + 1;
         }
+        let enclosed = around.iter().any(|a| a.encloses);
+        let modules = around.iter().filter_map(|a| a.module.clone());
+        let on_all = around.iter().flat_map(|a| a.conditions.iter().cloned());
         if i == from {
+            match tokens[i].text.as_str() {
+                "{" | "(" | "[" => around.push(opened(&tokens, i, &attrs)),
+                "}" | ")" | "]" if around.len() > 1 => {
+                    around.pop();
+                }
+                "mod" if is(&tokens, i + 2, ";") && !enclosed => {
+                    let on_it = attributes_on(&tokens, i, &attrs);
+                    let path = on_it.iter().flat_map(|a| a.windows(3)).find_map(|w| {
+                        let named = w[0].text == "path" && w[1].text == "=";
+                        named.then(|| w[2].text.trim_matches('"').to_string())
+                    });
+                    out.mods.push(ModLine {
+                        name: tokens[i + 1].text.clone(),
+                        within: modules.collect(),
+                        file: path,
+                        conditions: on_all.chain(conditions(&on_it)).collect(),
+                    });
+                }
+                _ => {}
+            }
             i += 1;
+            continue;
         }
+        attrs = from..i;
         if !is_test {
             continue;
         }
         // The scan goes on inside the function, so a test in it is looked at too.
         match function(&tokens, i).filter(|_| i >= macro_end) {
-            Some((name, end)) => found.push(TestFn {
+            Some((name, end)) => out.tests.push(TestFn {
                 name,
                 path: path.into(),
                 attrs: join(&tokens[from..i]),
                 body: join(&tokens[i..=end]),
+                conditions: on_all
+                    .chain(conditions(&attributes(&tokens[from..i])))
+                    .collect(),
+                enclosed,
             }),
-            None => all_read = false,
+            None => out.all_read = false,
         }
     }
-    (found, all_read)
+    out
 }
 
 /// The tests of a `tst_*.qml` file, and whether every test in it could be read.
@@ -419,8 +624,8 @@ fn qml_tests(path: &str, text: &str) -> (Vec<TestFn>, bool) {
         let test = TestFn {
             name: name.into(),
             path: path.into(),
-            attrs: String::new(),
             body,
+            ..TestFn::default()
         };
         found.push((scope, test));
     }
@@ -536,13 +741,14 @@ fn code_text(lexed: &[(char, Lexed)]) -> String {
 mod tests {
     use super::*;
     use crate::dev::fix_check::tests::Repo;
-    use crate::dev::guard::{render_plain, verdict};
+    use crate::dev::guard::{Protected, evaluate, render_plain, verdict};
 
     /// What the approval report says of a change from the files `old` to the files `new` (an
     /// empty text: no such file).
-    fn report(old: &[(&str, &str)], new: &[(&str, &str)]) -> String {
+    pub(super) fn report(old: &[(&str, &str)], new: &[(&str, &str)]) -> String {
         let r = Repo::new();
         r.write("dev/protected-paths.txt", "never-touched.txt\n");
+        r.write(MANIFEST.0, MANIFEST.1);
         let commit = |files: &[(&str, &str)]| {
             for (path, text) in files {
                 if text.is_empty() {
@@ -558,7 +764,35 @@ mod tests {
         render_plain(&verdict(&r.dir, &base, &head).unwrap())
     }
 
-    const CLEAN: &str = "Nothing needs approval and nothing looks suspicious.";
+    const MANIFEST: (&str, &str) = ("Cargo.toml", "[package]\nname = \"x\"\n");
+
+    /// The same without a repository, so without what it takes from the lines of the diff: `old`
+    /// is a whole tree, but for its manifest, and `new` the files that differ afterwards.
+    pub(super) fn said(old: &[(&str, &str)], new: &[(&str, &str)]) -> String {
+        let side = |files: &HashMap<&str, &str>| {
+            let mut all = Tests::default();
+            for (path, text) in files {
+                let tests = tests_in(path, text);
+                all.found.extend(tests.found);
+                all.unread.extend(tests.unread);
+            }
+            let read = |paths: &[&str]| {
+                let text = |p: &&str| Some((p.to_string(), Some(files.get(*p)?.to_string())));
+                Ok(paths.iter().filter_map(text).collect())
+            };
+            all.ways = Some(reach::ways(&files.keys().copied().collect(), &read).unwrap());
+            all
+        };
+        let mut files = HashMap::from([MANIFEST]);
+        files.extend(old.iter().copied());
+        let before = side(&files);
+        files.extend(new.iter().copied());
+        let tests = compare(&before, &side(&files));
+        let protected = Protected::parse("never-touched.txt").unwrap();
+        render_plain(&evaluate(&protected, &[], &[], &tests, &[], &[]))
+    }
+
+    pub(super) const CLEAN: &str = "Nothing needs approval and nothing looks suspicious.";
 
     #[test] // spec: QA-021
     fn a_removed_qml_test_is_named() {
@@ -592,7 +826,7 @@ mod tests {
         );
     }
 
-    const STAYS: &str = "#[test]\nfn stays() {\n    assert!(one());\n}\n";
+    pub(super) const STAYS: &str = "#[test]\nfn stays() {\n    assert!(one());\n}\n";
     const SLEEPS: &str =
         "#[test]\nfn sleeps() {\n    std::thread::sleep(TICK);\n    assert_eq!(one(), 1);\n}\n";
     const IGNORED: &str =
@@ -604,7 +838,10 @@ mod tests {
         report(
             &[("tests/a.rs", &format!("{STAYS}\n{moved}"))],
             &[
-                ("tests/a.rs", &format!("mod part;\n\n{STAYS}")),
+                (
+                    "tests/a.rs",
+                    &format!("#[path = \"a/part.rs\"]\nmod part;\n\n{STAYS}"),
+                ),
                 (
                     "tests/a/part.rs",
                     &format!("use super::*;\n\n{}", edit(&moved)),
@@ -617,9 +854,7 @@ mod tests {
     fn a_split_file_gives_one_summary_line() {
         assert_eq!(
             split(str::to_string),
-            format!(
-                "{CLEAN}\nMoved to another file without a change: 2 tests, and 1 lines with a sleep, a retry or a lint suppression."
-            )
+            "Nothing needs approval.\nMoved to another file without a change: 2 tests, and 1 lines with a sleep, a retry or a lint suppression.\n- `tests/a/part.rs`: 2 tests"
         );
     }
 
@@ -630,7 +865,7 @@ mod tests {
                 "Warning: a test moved and changed: `{name}`, from `tests/a.rs` to `tests/a/part.rs`"
             )
         };
-        let one = "Moved to another file without a change: 1 tests, and 1 lines with a sleep, a retry or a lint suppression.";
+        let one = "Moved to another file without a change: 1 tests, and 1 lines with a sleep, a retry or a lint suppression.\n- `tests/a/part.rs`: 1 tests";
         assert_eq!(
             split(|t| t.replace("assert_eq!(one(), 1)", "assert_eq!(one(), 2)")),
             format!("{}\n{one}", changed("sleeps"))
@@ -642,7 +877,10 @@ mod tests {
         ] {
             assert_eq!(
                 split(|t| t.replace("#[test]\nfn sleeps", cfg)),
-                format!("{}\n{one}", changed("sleeps"))
+                format!(
+                    "{}\nWarning: tests in `tests/a/part.rs` now stand under `cfg(any())`, which they didn't before: sleeps\n{one}",
+                    changed("sleeps")
+                )
             );
         }
         assert_eq!(
@@ -791,12 +1029,12 @@ TestCase {
         let t = |path: &str, body: &str| TestFn {
             name: "a".into(),
             path: path.into(),
-            attrs: String::new(),
             body: body.into(),
+            ..TestFn::default()
         };
         let tests = |found: &[TestFn]| Tests {
             found: found.to_vec(),
-            unread: vec![],
+            ..Tests::default()
         };
         // Two in one file, in two modules: the unchanged one is its own partner, so the other
         // one moved.

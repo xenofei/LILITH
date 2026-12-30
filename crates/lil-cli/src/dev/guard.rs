@@ -5,7 +5,7 @@
 //! [`evaluate`] is the pure core: it takes the changes, the diff hunks, the compared tests
 //! ([`super::test_compare`]) and the new expected-fail entries and returns a [`Verdict`]. Git is
 //! only touched by [`verdict`], [`collect_changes`], [`file_at`], [`expected_fail_changes`] and
-//! [`changed_tests`].
+//! [`compared`].
 //!
 //! Conventions:
 //! - All paths are repo-relative with `/` separators (see [`normalize_path`]).
@@ -20,10 +20,10 @@
 //!   expected-fail exemption; symlinks, type changes and mode changes need approval.
 
 use crate::dev::spec_tests;
-use crate::dev::test_compare::{Compared, changed_tests, compare};
+use crate::dev::test_compare::{Compared, TestFn, compared};
 use anyhow::{Context, Result, bail};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 /// Repo-relative path of the expected-fail list.
@@ -222,6 +222,22 @@ pub enum Warning {
         from: String,
         to: String,
     },
+    /// Tests in a file that nothing leads to any more, or that they moved to.
+    UnreachedTests {
+        path: String,
+        tests: usize,
+    },
+    /// Tests that stand under a `cfg` they didn't stand under before.
+    RestrictedTests {
+        path: String,
+        conditions: String,
+        names: String,
+    },
+    /// Tests that newly stand in a macro call or a function.
+    EnclosedTests {
+        path: String,
+        names: String,
+    },
     IgnoredTest {
         path: String,
         name: String,
@@ -245,9 +261,10 @@ pub enum Warning {
 }
 
 /// What only moved to another file: counted, not listed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Moved {
-    pub tests: usize,
+    /// How many tests went to each file.
+    pub tests: BTreeMap<String, usize>,
     /// Lines with a sleep, a retry or a lint suppression.
     pub lines: usize,
 }
@@ -575,8 +592,21 @@ fn is_test_path(path: &str) -> bool {
         || file.ends_with("_tests.rs")
 }
 
+/// The names of some tests by what `key` says of each.
+fn names_by<'t, T: 't, K: Ord>(
+    tests: &'t [T],
+    key: impl Fn(&'t T) -> (K, &'t TestFn),
+) -> BTreeMap<K, String> {
+    let mut out: BTreeMap<K, Vec<&str>> = BTreeMap::new();
+    for (key, test) in tests.iter().map(key) {
+        out.entry(key).or_default().push(&test.name);
+    }
+    let joined = out.into_iter().map(|(key, names)| (key, names.join(", ")));
+    joined.collect()
+}
+
 /// The warnings of a change, and what only moved. The tests are compared as whole functions
-/// ([`compare`]); sleeps, retries and lint suppressions are looked for in the added lines of
+/// ([`compared`]); sleeps, retries and lint suppressions are looked for in the added lines of
 /// `.rs` files, where a line counts as moved when the same line left another file, one for one.
 fn warnings_for(hunks: &[Hunk], tests: &Compared) -> (Vec<Warning>, Moved) {
     let mut out = Vec::new();
@@ -599,13 +629,32 @@ fn warnings_for(hunks: &[Hunk], tests: &Compared) -> (Vec<Warning>, Moved) {
             name: t.name.clone(),
         });
     }
+    let mut unreached: BTreeMap<&str, usize> = BTreeMap::new();
+    for t in &tests.unreached {
+        *unreached.entry(&t.path).or_default() += 1;
+    }
+    for (path, tests) in unreached {
+        let path = path.to_string();
+        out.push(Warning::UnreachedTests { path, tests });
+    }
+    for ((path, on_them), names) in names_by(&tests.restricted, |(t, c)| ((&t.path, c), t)) {
+        out.push(Warning::RestrictedTests {
+            path: path.clone(),
+            conditions: Vec::from_iter(on_them.iter().map(String::as_str)).join(" "),
+            names,
+        });
+    }
+    for (path, names) in names_by(&tests.enclosed, |t| (&t.path, t)) {
+        let path = path.clone();
+        out.push(Warning::EnclosedTests { path, names });
+    }
     for path in &tests.unread {
         out.push(Warning::UnreadTests { path: path.clone() });
     }
-    let mut moved = Moved {
-        tests: tests.moved.len(),
-        lines: 0,
-    };
+    let mut moved = Moved::default();
+    for (_, new) in &tests.moved {
+        *moved.tests.entry(new.path.clone()).or_default() += 1;
+    }
 
     let is_rs = |h: &Hunk| {
         normalize_path(&h.path)
@@ -1049,12 +1098,11 @@ pub fn verdict(repo: &Path, base: &str, head: &str) -> Result<Verdict> {
     let (changes, hunks) = collect_changes(repo, &base, &head)?;
     let (expected_fail_added, _removed) = expected_fail_changes(repo, &base, &head)?;
     let spec_files = spec_files_added(&changes);
-    let (old_tests, new_tests) = changed_tests(repo, &base, &head)?;
     let mut verdict = evaluate(
         &protected,
         &changes,
         &hunks,
-        &compare(&old_tests, &new_tests),
+        &compared(repo, &base, &head)?,
         &expected_fail_added,
         &spec_files,
     );
@@ -1122,12 +1170,17 @@ pub(crate) fn escape_controls(s: &str) -> String {
 }
 
 /// Plain-language lines for reports: one line per blocker, then one per warning, then one that
-/// counts what only moved. Control characters in paths and lines are escaped
+/// counts what only moved and one for each file that tests went to. Control characters in paths and lines are escaped
 /// ([`escape_controls`]).
 pub fn render_plain(v: &Verdict) -> String {
     let mut lines = Vec::new();
     if v.is_clean() {
-        lines.push("Nothing needs approval and nothing looks suspicious.".to_string());
+        // Where a test went is for the reader to judge.
+        lines.push(String::from(if v.moved.tests.is_empty() {
+            "Nothing needs approval and nothing looks suspicious."
+        } else {
+            "Nothing needs approval."
+        }));
     }
     for b in &v.needs_approval {
         lines.push(escape_controls(&match b {
@@ -1153,6 +1206,20 @@ pub fn render_plain(v: &Verdict) -> String {
             Warning::ChangedOnMove { name, from, to } => {
                 format!("Warning: a test moved and changed: `{name}`, from `{from}` to `{to}`")
             }
+            Warning::UnreachedTests { path, tests } => {
+                let no_way = if path.ends_with(".rs") {
+                    format!("no `mod` line leads from a crate or test root to `{path}`")
+                } else {
+                    format!("no CMake list takes up `{path}`")
+                };
+                format!("Warning: {no_way}, so its {tests} tests may never run")
+            }
+            Warning::RestrictedTests { path, conditions, names } => format!(
+                "Warning: tests in `{path}` now stand under `{conditions}`, which they didn't before: {names}"
+            ),
+            Warning::EnclosedTests { path, names } => format!(
+                "Warning: tests in `{path}` stand in a macro call or a function, where nothing says that they run: {names}"
+            ),
             Warning::IgnoredTest { path, name } => {
                 format!("Warning: a test was switched off in `{path}`: {name}")
             }
@@ -1173,8 +1240,12 @@ pub fn render_plain(v: &Verdict) -> String {
     if v.moved != Moved::default() {
         lines.push(format!(
             "Moved to another file without a change: {} tests, and {} lines with a sleep, a retry or a lint suppression.",
-            v.moved.tests, v.moved.lines
+            v.moved.tests.values().sum::<usize>(),
+            v.moved.lines
         ));
+    }
+    for (path, tests) in &v.moved.tests {
+        lines.push(escape_controls(&format!("- `{path}`: {tests} tests")));
     }
     lines.join("\n")
 }
@@ -1182,7 +1253,7 @@ pub fn render_plain(v: &Verdict) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dev::test_compare::tests_in;
+    use crate::dev::test_compare::{changed_tests, compare, tests_in};
     use std::process::Command;
 
     /// The real protected-path list, so the tests cover the file as shipped.

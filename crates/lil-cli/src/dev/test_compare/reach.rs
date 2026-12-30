@@ -1,0 +1,459 @@
+//! Which files hold tests that run: the ones that `mod` lines reach from a crate or test root,
+//! and the `tst_*.qml` files that a CMake list takes up. For the approval report (QA-021).
+//!
+//! **Roots** are the library, the programs and the test programs of every `Cargo.toml`, as cargo
+//! finds them by their place or as the manifest names them, and an example with `test = true`; not
+//! one with `test = false` or `harness = false`. **A `mod` line** counts where the compiler takes
+//! it as it stands: not in a macro call or a function. `#[path]` counts, also within a `cfg_attr`.
+//!
+//! **What this doesn't see:** whether the workspace or CI builds the crate, a `mod` line that a
+//! macro writes or `include!` brings in (such a file counts as not reached), a folder that a CMake
+//! list gives to Qt Quick Test as a whole (the same), and whether that list is part of the build.
+
+use super::super::fix_check::Texts;
+use super::{ModLine, is_qml_test, read_rust};
+use anyhow::Result;
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// The files of a commit whose tests run, each with the ways that lead to it: the conditions
+/// ([`super::conditions`]) on the `mod` lines of one way.
+pub(super) type Ways = HashMap<String, Vec<BTreeSet<String>>>;
+
+/// The ways to every file that runs, of a commit with these `files`; `read` gives the texts of
+/// some of them, by path.
+pub(super) fn ways(files: &HashSet<&str>, read: &dyn Fn(&[&str]) -> Result<Texts>) -> Result<Ways> {
+    let named = |name: &str| -> Vec<&str> {
+        let is_it = |f: &&str| f.rsplit('/').next() == Some(name);
+        files.iter().copied().filter(is_it).collect()
+    };
+    let mut out = Ways::new();
+    for (list, text) in read(&named("CMakeLists.txt"))? {
+        for file in qml_files(&list, &text.unwrap_or_default(), files) {
+            out.insert(file, vec![BTreeSet::new()]);
+        }
+    }
+    // Each file to follow, the folder its modules stand in, and the conditions on the way to it.
+    let mut next: Vec<(String, String, BTreeSet<String>)> = Vec::new();
+    for (manifest, text) in read(&named("Cargo.toml"))? {
+        for root in roots(&manifest, &text.unwrap_or_default(), files) {
+            next.push((root.clone(), folder(&root).into(), BTreeSet::new()));
+        }
+    }
+    let mut lines: HashMap<String, Vec<ModLine>> = HashMap::new();
+    let mut seen = HashSet::new();
+    while !next.is_empty() {
+        let new = next.iter().map(|(path, ..)| path.as_str());
+        let new: BTreeSet<&str> = new.filter(|p| !lines.contains_key(*p)).collect();
+        for (path, text) in read(&Vec::from_iter(new))? {
+            lines.insert(path, mod_lines(&text.unwrap_or_default()));
+        }
+        for way in std::mem::take(&mut next) {
+            if !seen.insert(way.clone()) {
+                continue;
+            }
+            let (path, dir, conditions) = way;
+            for line in lines.get(&path).into_iter().flatten() {
+                let mut on_it = conditions.clone();
+                on_it.extend(line.conditions.iter().cloned());
+                let dir = line.within.iter().fold(dir.clone(), |d, m| joined(&d, m));
+                // The files it may name, each with the folder of that file's own modules.
+                let named = if let Some(file) = &line.file {
+                    let in_module = !line.within.is_empty();
+                    let file = joined(if in_module { &dir } else { folder(&path) }, file);
+                    vec![(file.clone(), folder(&file).to_string())]
+                } else {
+                    let own = joined(&dir, &line.name);
+                    vec![
+                        (format!("{own}.rs"), own.clone()),
+                        (format!("{own}/mod.rs"), own),
+                    ]
+                };
+                let named = named.into_iter().map(|(f, dir)| (f, dir, on_it.clone()));
+                next.extend(named.filter(|(f, ..)| files.contains(f.as_str())));
+            }
+            out.entry(path).or_default().push(conditions);
+        }
+    }
+    Ok(out)
+}
+
+/// The `mod` lines of a file. Reading it token by token is slow, so a text without a `mod` before
+/// a word and a semicolon isn't read.
+fn mod_lines(text: &str) -> Vec<ModLine> {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c.is_whitespace();
+    let may_be_one = |(at, _)| text[at + 3..].trim_start_matches(word).starts_with(';');
+    if text.match_indices("mod").any(may_be_one) {
+        read_rust("", text).mods
+    } else {
+        Vec::new()
+    }
+}
+
+/// The files that hold the tests cargo runs for the manifest at `path`, before their modules.
+fn roots(path: &str, text: &str, files: &HashSet<&str>) -> BTreeSet<String> {
+    let manifest: toml::Table = text.parse().unwrap_or_default();
+    let dir = folder(path);
+    let inside = path.strip_suffix("Cargo.toml").unwrap_or("");
+    let mut out: BTreeSet<String> = files
+        .iter()
+        .filter_map(|f| f.strip_prefix(inside))
+        .filter(|f| f.ends_with(".rs"))
+        .filter(|f| {
+            matches!(
+                f.split('/').collect::<Vec<_>>()[..],
+                ["src", "lib.rs" | "main.rs"]
+                    | ["src", "bin", _]
+                    | ["src", "bin", _, "main.rs"]
+                    | ["tests", _]
+                    | ["tests", _, "main.rs"]
+            )
+        })
+        .map(|f| joined(dir, f))
+        .collect();
+    for (kind, home) in [
+        ("lib", "src"),
+        ("bin", "src/bin"),
+        ("test", "tests"),
+        ("example", "examples"),
+    ] {
+        let targets = match manifest.get(kind) {
+            Some(toml::Value::Array(all)) => all.iter().collect(),
+            one => Vec::from_iter(one),
+        };
+        for target in targets {
+            let text = |key| target.get(key).and_then(toml::Value::as_str);
+            let on = |key| target.get(key).and_then(toml::Value::as_bool);
+            let name = text("name").filter(|_| kind != "lib").unwrap_or("lib");
+            let places = match text("path") {
+                Some(path) => vec![path.to_string()],
+                None => vec![
+                    format!("{home}/{name}.rs"),
+                    format!("{home}/{name}/main.rs"),
+                ],
+            };
+            let places = places.iter().map(|p| joined(dir, p));
+            let runs = on("test").unwrap_or(kind != "example") && on("harness") != Some(false);
+            for place in places.filter(|p| files.contains(p.as_str())) {
+                if runs {
+                    out.insert(place);
+                } else {
+                    out.remove(&place);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The `tst_*.qml` files that the CMake list at `path` names, or takes up with `tst_*.qml`.
+fn qml_files(path: &str, text: &str, files: &HashSet<&str>) -> Vec<String> {
+    let code = text.lines().map(|l| l.split('#').next().unwrap_or(""));
+    let words = code.flat_map(|l| l.split(|c: char| c.is_whitespace() || "()\"".contains(c)));
+    let mut out = Vec::new();
+    for word in words.filter(|w| w.ends_with(".qml")) {
+        let named = joined(
+            folder(path),
+            word.trim_start_matches("${CMAKE_CURRENT_SOURCE_DIR}/"),
+        );
+        let taken =
+            |f: &&&str| **f == named || named.ends_with("tst_*.qml") && folder(f) == folder(&named);
+        out.extend(
+            files
+                .iter()
+                .filter(|f| is_qml_test(f))
+                .filter(taken)
+                .map(|f| f.to_string()),
+        );
+    }
+    out
+}
+
+/// The folder a path stands in; empty at the top.
+fn folder(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// `path` as seen from the folder `from`, with its `.` and `..` followed.
+fn joined(from: &str, path: &str) -> String {
+    let mut out: Vec<&str> = from.split('/').filter(|p| !p.is_empty()).collect();
+    for part in path.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            _ => out.push(part),
+        }
+    }
+    out.join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{CLEAN, STAYS, said};
+
+    const WORKS: &str = "#[test]\nfn works() {\n    assert!(two());\n}\n";
+
+    /// What the report says when `works` leaves `tests/a.rs` and these are the files afterwards;
+    /// `tests/a.rs` keeps its other test and gets `line` at its start.
+    fn moved(line: &str, files: &[(&str, &str)]) -> String {
+        let kept = format!("{line}{STAYS}");
+        let mut new = vec![("tests/a.rs", kept.as_str())];
+        new.extend(files);
+        said(&[("tests/a.rs", &format!("{STAYS}\n{WORKS}"))], &new)
+    }
+
+    /// The report's lines on one test that moved to `path`.
+    fn went_to(path: &str) -> String {
+        format!(
+            "Moved to another file without a change: 1 tests, and 0 lines with a sleep, a retry or a lint suppression.\n- `{path}`: 1 tests"
+        )
+    }
+
+    #[test] // spec: QA-021
+    fn a_test_moved_to_a_file_that_no_mod_line_reaches_is_a_warning() {
+        for path in [
+            "tests/a/dead.rs",
+            "docs/a.rs",
+            "src/dead.rs",
+            "examples/a.rs",
+        ] {
+            assert_eq!(
+                moved("", &[(path, WORKS)]),
+                format!(
+                    "Warning: no `mod` line leads from a crate or test root to `{path}`, so its 1 tests may never run\n{}",
+                    went_to(path)
+                )
+            );
+        }
+        // A `mod` line in a comment, a text, a macro call or a function is none.
+        for line in [
+            "// mod deep { mod part; }\n",
+            "const A: &str = \"mod deep { mod part; }\";\n",
+            "drops! { mod deep { mod part; } }\n",
+            "fn f() { mod deep { mod part; } }\n",
+        ] {
+            let text = moved(line, &[("tests/deep/part.rs", WORKS)]);
+            assert!(text.starts_with("Warning: no `mod` line leads"), "{text}");
+        }
+    }
+
+    #[test] // spec: QA-021
+    fn a_file_is_reached_as_rustc_finds_it() {
+        let nothing_wrong = |path: &str| format!("Nothing needs approval.\n{}", went_to(path));
+        for (line, path, others) in [
+            // A test program of its own, and the module files of one.
+            ("", "tests/b.rs", &[][..]),
+            ("", "tests/b/main.rs", &[]),
+            ("mod part;\n", "tests/part/mod.rs", &[]),
+            (
+                "#[path = \"a/part.rs\"]\nmod part;\n",
+                "tests/a/part.rs",
+                &[],
+            ),
+            (
+                "#[path = \"../other/part.rs\"]\npub(crate) mod part;\n",
+                "other/part.rs",
+                &[],
+            ),
+            ("mod deep { mod part; }\n", "tests/deep/part.rs", &[]),
+            // A file that `#[path]` names finds its own modules beside it, any other one in the
+            // folder of its name.
+            (
+                "#[path = \"a/part.rs\"]\nmod part;\n",
+                "tests/a/leaf.rs",
+                &[("tests/a/part.rs", "mod leaf;\n")],
+            ),
+            (
+                "mod part;\n",
+                "tests/part/leaf.rs",
+                &[("tests/part.rs", "mod leaf;\n")],
+            ),
+            // The library, its `cfg(test)` module, a program.
+            (
+                "",
+                "src/x/tests.rs",
+                &[
+                    ("src/lib.rs", "pub mod x;\n"),
+                    ("src/x.rs", "#[cfg(test)]\nmod tests;\n"),
+                ],
+            ),
+            ("", "src/bin/b.rs", &[]),
+            // Targets that the manifest names.
+            (
+                "",
+                "odd/place.rs",
+                &[(
+                    "Cargo.toml",
+                    "[package]\nname = \"x\"\n[[test]]\nname = \"p\"\npath = \"odd/place.rs\"\n",
+                )],
+            ),
+            (
+                "",
+                "examples/e.rs",
+                &[(
+                    "Cargo.toml",
+                    "[package]\nname = \"x\"\n[[example]]\nname = \"e\"\ntest = true\n",
+                )],
+            ),
+        ] {
+            let mut files = vec![(path, WORKS)];
+            files.extend(others);
+            assert_eq!(moved(line, &files), nothing_wrong(path));
+        }
+        // A target whose tests the manifest leaves out.
+        for off in [
+            "[[test]]\nname = \"b\"\ntest = false\n",
+            "[[test]]\nname = \"b\"\nharness = false\n",
+        ] {
+            let manifest = format!("[package]\nname = \"x\"\n{off}");
+            let text = moved("", &[("tests/b.rs", WORKS), ("Cargo.toml", &manifest)]);
+            assert!(text.starts_with("Warning: no `mod` line leads"), "{text}");
+        }
+    }
+
+    /// The report's line on `works`, which stands under a new `cfg` in `path`.
+    fn under(cfgs: &str, path: &str) -> String {
+        format!(
+            "Warning: tests in `{path}` now stand under `{cfgs}`, which they didn't before: works"
+        )
+    }
+
+    #[test] // spec: QA-021
+    fn a_test_moved_under_a_cfg_is_a_warning() {
+        let part = "#[path = \"a/part.rs\"]\nmod part;\n";
+        for (line, path, text) in [
+            // On the `mod` line, the file, a module around it and a `proptest!`.
+            (
+                &*format!("#[cfg(any())]\n{part}"),
+                "tests/a/part.rs",
+                WORKS.to_string(),
+            ),
+            (part, "tests/a/part.rs", format!("#![cfg(any())]\n{WORKS}")),
+            (
+                "",
+                "tests/b.rs",
+                format!("#[cfg(any())]\npub(crate) mod m {{\n{WORKS}}}\n"),
+            ),
+            (
+                "",
+                "tests/b.rs",
+                format!("mod m {{\n#![cfg(any())]\n{WORKS}}}\n"),
+            ),
+            (
+                "",
+                "tests/b.rs",
+                format!("#[cfg(any())]\nproptest! {{\n{WORKS}}}\n"),
+            ),
+        ] {
+            assert_eq!(
+                moved(line, &[(path, &text)]),
+                format!("{}\n{}", under("cfg(any())", path), went_to(path)),
+                "{text}"
+            );
+        }
+        // On the test itself it is a change too.
+        assert_eq!(
+            moved("", &[("tests/b.rs", &format!("#[cfg(any())]\n{WORKS}"))]),
+            format!(
+                "Warning: a test moved and changed: `works`, from `tests/a.rs` to `tests/b.rs`\n{}",
+                under("cfg(any())", "tests/b.rs")
+            )
+        );
+        // `cfg(test)` is no news, and a `cfg` on another item isn't the test's.
+        let text = format!("#[cfg(any())]\nuse a::b;\n#[cfg(test)]\nmod tests {{\n{WORKS}}}\n");
+        assert_eq!(
+            moved("", &[("tests/b.rs", &text)]),
+            format!("Nothing needs approval.\n{}", went_to("tests/b.rs"))
+        );
+    }
+
+    #[test] // spec: QA-021
+    fn a_cfg_that_was_there_before_the_move_is_no_warning() {
+        let old = format!("#![cfg(windows)]\n{STAYS}\n{WORKS}");
+        let new = format!("#![cfg(windows)]\n#[path = \"a/part.rs\"]\nmod part;\n{STAYS}");
+        assert_eq!(
+            said(
+                &[("tests/a.rs", &old)],
+                &[("tests/a.rs", &new), ("tests/a/part.rs", WORKS)]
+            ),
+            format!("Nothing needs approval.\n{}", went_to("tests/a/part.rs"))
+        );
+    }
+
+    #[test] // spec: QA-021
+    fn a_test_put_under_a_cfg_in_place_is_a_warning() {
+        let path = "tests/a.rs";
+        let module = |cfg: &str| format!("{cfg}mod m {{\n{WORKS}}}\n");
+        for (old, new) in [
+            (WORKS.to_string(), format!("#[cfg(any())]\n{WORKS}")),
+            (WORKS.to_string(), format!("#![cfg(any())]\n{WORKS}")),
+            (module(""), module("#[cfg(any())]\n")),
+            (module(""), module("#[cfg_attr(all(), cfg(any()))]\n")),
+        ] {
+            let text = said(&[(path, &old)], &[(path, &new)]);
+            let cfg = if new.contains("cfg_attr") {
+                "cfg_attr(all(),cfg(any()))"
+            } else {
+                "cfg(any())"
+            };
+            assert_eq!(text, under(cfg, path), "{new}");
+            // The other way round it stands more freely.
+            assert_eq!(said(&[(path, &new)], &[(path, &old)]), CLEAN);
+        }
+    }
+
+    #[test] // spec: QA-021
+    fn a_test_in_a_macro_call_or_a_function_is_a_warning() {
+        let within = |open: &str| format!("{open} {{\n{WORKS}}}\n");
+        let warning = "Warning: tests in `tests/b.rs` stand in a macro call or a function, where nothing says that they run: works";
+        for open in ["drops!", "fn nobody()", "const _: () ="] {
+            assert_eq!(
+                moved("", &[("tests/b.rs", &within(open))]),
+                format!("{warning}\n{}", went_to("tests/b.rs"))
+            );
+        }
+        // One that stood in such a place before is no news.
+        let path = "tests/b.rs";
+        assert_eq!(
+            said(
+                &[(path, &within("fn one()"))],
+                &[(path, &within("fn two()"))]
+            ),
+            CLEAN
+        );
+    }
+
+    #[test] // spec: QA-021
+    fn a_qml_test_moved_where_no_cmake_list_takes_it_up_is_a_warning() {
+        let case = |tests: &str| format!("TestCase {{\n{tests}}}\n");
+        let test = |name: &str| format!("    function {name}() {{\n        verify(true)\n    }}\n");
+        let list = "# ui/dead/tst_*.qml\nfile(GLOB found ${CMAKE_CURRENT_SOURCE_DIR}/tst_*.qml\n    ${CMAKE_CURRENT_SOURCE_DIR}/../bench/tst_*.qml)\nlil_qml_test(named named/tst_c.qml)\n";
+        let to = |path: &str| {
+            said(
+                &[
+                    ("ui/CMakeLists.txt", list),
+                    ("ui/tst_a.qml", &case(&(test("test_a") + &test("test_b")))),
+                ],
+                &[
+                    ("ui/tst_a.qml", &case(&test("test_a"))),
+                    (path, &case(&test("test_b"))),
+                ],
+            )
+        };
+        for path in ["ui/tst_b.qml", "bench/tst_b.qml", "ui/named/tst_c.qml"] {
+            assert_eq!(
+                to(path),
+                format!("Nothing needs approval.\n{}", went_to(path))
+            );
+        }
+        let path = "ui/dead/tst_b.qml";
+        assert_eq!(
+            to(path),
+            format!(
+                "Warning: no CMake list takes up `{path}`, so its 1 tests may never run\n{}",
+                went_to(path)
+            )
+        );
+    }
+}
