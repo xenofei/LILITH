@@ -737,67 +737,6 @@ fn trash_args(asset: &str) -> Value {
     json!({"project": P4, "asset_id": asset})
 }
 
-/// An in-process core on `env` that trusts the test app (`lil-test-app.exe`), with `failpoints`.
-fn app_core(env: &TestEnv, failpoints: Arc<FailPoints>) -> lil_core::CoreThread {
-    let base = CoreConfig::for_env(env.env.clone()).expect("core config");
-    start_in_thread(CoreConfig {
-        clock: FakeClock::new(),
-        ids: Arc::new(SeqIds::new()),
-        test_parent_pid: None,
-        failpoints,
-        trusted: TrustedDirs {
-            app_dirs: vec![ensure_built().dir.clone()],
-            test_app: true,
-            ..base.trusted.clone()
-        },
-        ..base
-    })
-}
-
-/// A copy of the fixture workspace registered as `env`'s default.
-fn served_workspace(env: &TestEnv, name: &str) -> PathBuf {
-    let ws = env.copy_fixture_workspace(name);
-    env.register_workspace(&ws, true);
-    ws
-}
-
-/// A `cli` connection whose hello names `ws`.
-fn cli_pipe(env: &TestEnv, ws: &Path) -> RawPipe {
-    let mut pipe = RawPipe::connect(env);
-    let hello = pipe.hello(json!({"workspace": env.workspace_id(ws)}));
-    assert_eq!(hello["result"]["status"], "ok", "{hello}");
-    pipe
-}
-
-/// The app's `asset.trash` of the crane, approved by the app when it asks: the last outcome.
-fn app_trash(app: &mut TestApp) -> Value {
-    let k = tkey();
-    let first = app.tool("asset.trash", trash_args(CRANE), Some(&k));
-    if first["status"] != "pending_confirmation" {
-        return first;
-    }
-    let id = first["confirmation_id"].as_str().unwrap().to_string();
-    let answered = app.call(
-        "app/confirmation.answer",
-        json!({"confirmation_id": id, "answer": "approve"}),
-    );
-    assert_eq!(answered["result"]["status"], "ok", "{answered}");
-    app.tool("asset.trash", trash_args(CRANE), Some(&k))
-}
-
-/// Waits (failure deadline only) until `doc.list_open` shows no hold.
-fn wait_no_holds(pipe: &mut RawPipe) {
-    let until = std::time::Instant::now() + DEADLINE;
-    loop {
-        let open = pipe.tool_ok("doc.list_open", json!({}), None);
-        if open["documents"].as_array().is_some_and(Vec::is_empty) {
-            return;
-        }
-        assert!(std::time::Instant::now() < until, "holds stayed: {open}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
 /// The crane's folder renamed in Explorer to `chr_origami`: its manifest keeps its file name,
 /// `chr_paper_crane.manifest.json`, and its `locks` (CORE-154's `moved` state).
 fn crane_folder_renamed(ws: &Path) {

@@ -1,8 +1,56 @@
-//! The whole-asset trash over the pipe of a core: the server's in-use check, an app's question
-//! ending with the app, a crash after the move, and a resource restored under a new id; and app
-//! questions around a core's start.
+//! The whole-asset trash over the pipe of a core: the server's in-use check, holds that name a
+//! folder another way, an app's question ending with the app, a crash after the move, and a
+//! resource restored under a new id; and app questions around a core's start.
 
 use super::*;
+
+/// An in-process core on `env` that trusts the test app (`lil-test-app.exe`), with `failpoints`.
+fn app_core(env: &TestEnv, failpoints: Arc<FailPoints>) -> lil_core::CoreThread {
+    let base = CoreConfig::for_env(env.env.clone()).expect("core config");
+    start_in_thread(CoreConfig {
+        clock: FakeClock::new(),
+        ids: Arc::new(SeqIds::new()),
+        test_parent_pid: None,
+        failpoints,
+        trusted: TrustedDirs {
+            app_dirs: vec![ensure_built().dir.clone()],
+            test_app: true,
+            ..base.trusted.clone()
+        },
+        ..base
+    })
+}
+
+/// A copy of the fixture workspace registered as `env`'s default.
+fn served_workspace(env: &TestEnv, name: &str) -> PathBuf {
+    let ws = env.copy_fixture_workspace(name);
+    env.register_workspace(&ws, true);
+    ws
+}
+
+/// A `cli` connection whose hello names `ws`.
+fn cli_pipe(env: &TestEnv, ws: &Path) -> RawPipe {
+    let mut pipe = RawPipe::connect(env);
+    let hello = pipe.hello(json!({"workspace": env.workspace_id(ws)}));
+    assert_eq!(hello["result"]["status"], "ok", "{hello}");
+    pipe
+}
+
+/// The app's `asset.trash` of the crane, approved by the app when it asks: the last outcome.
+fn app_trash(app: &mut TestApp) -> Value {
+    let k = tkey();
+    let first = app.tool("asset.trash", trash_args(CRANE), Some(&k));
+    if first["status"] != "pending_confirmation" {
+        return first;
+    }
+    let id = first["confirmation_id"].as_str().unwrap().to_string();
+    let answered = app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": id, "answer": "approve"}),
+    );
+    assert_eq!(answered["result"]["status"], "ok", "{answered}");
+    app.tool("asset.trash", trash_args(CRANE), Some(&k))
+}
 
 fn asset_trash_entries(pipe: &mut RawPipe) -> Vec<Value> {
     let list = pipe.tool_ok("trash.list", json!({"scope": "workspace"}), None);
@@ -13,6 +61,19 @@ fn asset_trash_entries(pipe: &mut RawPipe) -> Vec<Value> {
         .filter(|e| e["reason"] == "asset.trash")
         .cloned()
         .collect()
+}
+
+/// Waits (failure deadline only) until `doc.list_open` shows no hold.
+fn wait_no_holds(pipe: &mut RawPipe) {
+    let until = std::time::Instant::now() + DEADLINE;
+    loop {
+        let open = pipe.tool_ok("doc.list_open", json!({}), None);
+        if open["documents"].as_array().is_some_and(Vec::is_empty) {
+            return;
+        }
+        assert!(std::time::Instant::now() < until, "holds stayed: {open}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// A fail point hook that, the first time it runs, says so and then waits until released.
@@ -413,6 +474,219 @@ fn crash_after_the_move_restores_cleanly() {
     assert!(read_only(&crane.join("v1.0.0").join("crane_b.png")));
     let detail = pipe.tool_ok("asset.get", trash_args(CRANE), None);
     assert_eq!(detail["approved_version"], "1.0.0", "{detail}");
+}
+
+/// A document hold that names the asset folder through an alias counts as a use too: a trailing
+/// dot (Win32 strips it), the 8.3 form of the workspace's path, and a junction to the workspace.
+/// Each is resolved to the folder's final path before it is compared.
+#[test] // spec: CORE-157
+fn holds_through_aliases_of_the_folder_count_as_in_use() {
+    let env = TestEnv::new();
+    let ws = served_workspace(&env, "hold-aliases");
+    let _core = app_core(&env, FailPoints::none());
+    let mut pipe = cli_pipe(&env, &ws);
+    let mut app = TestApp::start(&env, Some(&ws), &[]);
+    let crane = asset_path(&ws, CRANE);
+    let short = lil_platform::fs::short_name(&ws).expect("the 8.3 form of the workspace");
+    let link = env.root().join("ws_link");
+    junction(&link, &ws);
+    let under = |root: &Path| {
+        root.join("projects")
+            .join(P4)
+            .join("assets")
+            .join(CRANE)
+            .join("work")
+            .join("a.lil")
+            .to_string_lossy()
+            .into_owned()
+    };
+    for path in [
+        format!("projects/{P4}/assets/{CRANE}./work/a.lil"),
+        format!("projects/{P4}/assets/{CRANE} /work/a.lil"),
+        under(&short),
+        under(&link),
+    ] {
+        let mut holder = TestApp::start(&env, Some(&ws), &[]);
+        let held = holder.tool(
+            "test.hold",
+            json!({"doc_id": "doc_alias", "path": path}),
+            Some(&tkey()),
+        );
+        assert_eq!(held["status"], "ok", "{held}");
+        let out = app_trash(&mut app);
+        assert_eq!(out["error"]["code"], "asset.in_use", "{path}: {out}");
+        assert!(crane.is_dir(), "{path}: nothing moved");
+        drop(holder);
+        wait_no_holds(&mut pipe);
+    }
+    remove_empty_outside(&link);
+    let ran = app_trash(&mut app);
+    assert_eq!(ran["status"], "ok", "{ran}");
+}
+
+/// A hold whose path runs through the asset folder counts as a use even when a junction inside
+/// the folder leads outside the workspace (its final path is elsewhere): by its plain path,
+/// relative or absolute.
+#[test] // spec: CORE-157
+fn a_hold_through_a_junction_out_of_the_folder_counts_as_in_use() {
+    let env = TestEnv::new();
+    let ws = served_workspace(&env, "hold-junction");
+    let _core = app_core(&env, FailPoints::none());
+    let mut pipe = cli_pipe(&env, &ws);
+    let mut app = TestApp::start(&env, Some(&ws), &[]);
+    let crane = asset_path(&ws, CRANE);
+    let outside = env.root().join("outside_docs");
+    write_file(&outside.join("doc.lil"), b"a document kept elsewhere");
+    let work = crane.join("work");
+    write_file(&work.join("keep.txt"), b"keep");
+    let link = work.join("ext");
+    junction(&link, &outside);
+    let canonical = std::fs::canonicalize(&ws).unwrap();
+    let text = canonical.to_string_lossy().into_owned();
+    let absolute = PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
+        .join("projects")
+        .join(P4)
+        .join("assets")
+        .join(CRANE)
+        .join("work")
+        .join("ext")
+        .join("doc.lil");
+    for path in [
+        format!("projects/{P4}/assets/{CRANE}/work/ext/doc.lil"),
+        absolute.to_string_lossy().into_owned(),
+    ] {
+        let mut holder = TestApp::start(&env, Some(&ws), &[]);
+        let held = holder.tool(
+            "test.hold",
+            json!({"doc_id": "doc_ext", "path": path}),
+            Some(&tkey()),
+        );
+        assert_eq!(held["status"], "ok", "{held}");
+        let out = app_trash(&mut app);
+        assert_eq!(out["error"]["code"], "asset.in_use", "{path}: {out}");
+        assert!(crane.is_dir(), "{path}: nothing moved");
+        drop(holder);
+        wait_no_holds(&mut pipe);
+    }
+    remove_empty_outside(&link);
+    assert!(
+        outside.join("doc.lil").exists(),
+        "the outside document is untouched"
+    );
+    let ran = app_trash(&mut app);
+    assert_eq!(ran["status"], "ok", "{ran}");
+}
+
+/// A core that starts finds the pending confirmations an app's sessions made in the previous core
+/// run (an `EveryCaller` question, a cap prompt) and cancels them: those sessions ended with that
+/// core, so no approvable question is left that would do nothing. An agent's question stays: the
+/// agent retries with its token.
+#[tokio::test] // spec: CORE-157, APP-044, ARCH-055
+async fn a_core_restart_cancels_the_apps_pending_questions() {
+    let env = TestEnv::new();
+    let states = Arc::new(StateRegistry::open(&env.env, no_fatal()).expect("the suite state.db"));
+    let fake = FakeClock::new();
+    let clock: Arc<dyn Clock> = fake.clone();
+    let events = Arc::new(EventBus::new(clock.clone()));
+    let ids: Arc<dyn lil_platform::IdSource> = Arc::new(SeqIds::new());
+    let confirm = |ids: Arc<dyn lil_platform::IdSource>| {
+        Confirm::new(
+            states.clone(),
+            events.clone(),
+            clock.clone(),
+            ids,
+            UiPresence::new(),
+            Arc::new(NoNotificationPath),
+            Duration::from_secs(30 * 60),
+            McpConfirmation::Core,
+            FailPoints::none(),
+        )
+    };
+    let request = |caller: &str, session: &str, covers: Vec<lil_protocol::Cover>| {
+        lil_core::confirm::ConfirmRequest {
+            scope: format!("{caller}|none"),
+            idem_key: tkey(),
+            tool: "asset.trash".into(),
+            args_hash: "h".into(),
+            arguments: json!({}),
+            caller_kind: caller.into(),
+            session_id: session.into(),
+            project: None,
+            covers,
+            cap: None,
+            files: None,
+            facts: None,
+            facts_sha256: None,
+        }
+    };
+    let before = confirm(ids.clone());
+    let app_question = before
+        .request(request(
+            "ui:test",
+            "s_app",
+            vec![lil_protocol::Cover::Confirm],
+        ))
+        .await
+        .unwrap();
+    let app_cap = before
+        .request(request("ui:test", "s_app", vec![lil_protocol::Cover::Cap]))
+        .await
+        .unwrap();
+    let agent = before
+        .request(request("cli", "s_cli", vec![lil_protocol::Cover::Confirm]))
+        .await
+        .unwrap();
+    drop(before);
+
+    // The next core run, a second later (the same id source, so its ids stay new).
+    fake.advance(Duration::from_secs(1));
+    let after = confirm(ids.clone());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    events.attach(9, tx);
+    events
+        .subscribe(9, &["confirmations".to_string()], &Default::default())
+        .await;
+    after.load(states.suite()).await.unwrap();
+    let pending: Vec<String> = after
+        .list(ListState::Pending, 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(
+        pending,
+        std::slice::from_ref(&agent.confirmation_id),
+        "only the agent's stays"
+    );
+    let history = after.list(ListState::History, 50).await.unwrap();
+    for id in [&app_question.confirmation_id, &app_cap.confirmation_id] {
+        let row = history
+            .iter()
+            .find(|r| &r.id == id)
+            .unwrap_or_else(|| panic!("{id}"));
+        assert_eq!(row.state.wire(), "cancelled", "{id}");
+    }
+    let mut cancelled = Vec::new();
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while cancelled.len() < 2 && tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+            Ok(Some(line)) => {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                if v["params"]["data"]["kind"] == "cancelled" {
+                    let id = &v["params"]["data"]["confirmation"]["id"];
+                    cancelled.push(id.as_str().unwrap().to_string());
+                }
+            }
+            Ok(None) => break,
+            Err(_) => {}
+        }
+    }
+    cancelled.sort();
+    let mut want = vec![app_question.confirmation_id, app_cap.confirmation_id];
+    want.sort();
+    assert_eq!(cancelled, want, "each published as cancelled");
+    states.close();
 }
 
 /// The two runs of a core's confirmations over one `state.db` registry, on one fake clock:

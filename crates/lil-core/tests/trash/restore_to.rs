@@ -1,7 +1,182 @@
 //! `trash.restore {to}` (CORE-037, ARCH-125, CORE-157; P4b-R39): a whole asset restored under
-//! another name, the redirect it writes or leaves out, and what refuses it.
+//! another name, the redirect it writes or leaves out, who is told of it, and what refuses it.
 
 use super::*;
+
+/// A restore under another name while another asset answers to the old name tells the old name's
+/// topic nothing: the live asset there didn't move. The new name's topic and `workspace` hear of
+/// the move as when the old name is free.
+#[tokio::test] // spec: ARCH-032, CORE-037
+async fn a_restore_under_another_name_tells_a_live_old_name_nothing() {
+    let (fx, _fake) = AssetFx::faked(|_| {}).await;
+    let entry_id = fx.trash_ok(CRANE).await;
+    let source = fx.env.root().join("sources").join("new_crane.png");
+    write_file(&source, b"a new crane");
+    fx.ok(
+        "asset.import",
+        json!({"project": P4, "asset_id": CRANE, "type": "image",
+               "files": [source.to_string_lossy()], "mode": "copy"}),
+    )
+    .await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    fx.events.attach(9, tx);
+    let old = format!("asset:lil://{}/{P4}/{CRANE}", fx.ws_id());
+    let new = format!("asset:lil://{}/{P4}/{ORIGAMI}", fx.ws_id());
+    let workspace = "workspace".to_string();
+    fx.events
+        .subscribe(
+            9,
+            &[old.clone(), new.clone(), workspace.clone()],
+            &Default::default(),
+        )
+        .await;
+    fx.ok(
+        "trash.restore",
+        json!({"entry_id": entry_id, "to": ORIGAMI}),
+    )
+    .await;
+    // A fence after the call: every event it published comes before it.
+    fx.events
+        .publish_marker("workspace", json!({"kind": "fence"}));
+    let mut seen: Vec<(String, Value)> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !seen.iter().any(|(_, d)| d["kind"] == "fence") {
+        assert!(tokio::time::Instant::now() < deadline, "{seen:#?}");
+        while let Ok(line) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            let topic = v["params"]["topic"].as_str().unwrap().to_string();
+            seen.push((topic, v["params"]["data"].clone()));
+        }
+        tokio::task::yield_now().await;
+    }
+    let on = |t: &str| -> Vec<Value> {
+        seen.iter()
+            .filter(|(topic, d)| topic == t && d["kind"] != "fence")
+            .map(|(_, d)| d.clone())
+            .collect()
+    };
+    assert!(
+        !on(&old).iter().any(|d| d["kind"] == "moved"),
+        "the live old name was told it moved: {seen:#?}"
+    );
+    let moved = json!({"kind": "moved", "from": format!("{P4}/{CRANE}"),
+                       "to": format!("{P4}/{ORIGAMI}")});
+    assert_eq!(on(&new), std::slice::from_ref(&moved), "{seen:#?}");
+    assert_eq!(
+        on(&workspace),
+        [
+            json!({"kind": "asset_changed", "project": P4, "asset_id": ORIGAMI,
+                "change": "moved"})
+        ],
+        "{seen:#?}"
+    );
+    let live = fx.ok("asset.get", trash_args(CRANE)).await;
+    assert_eq!(live["asset_id"], CRANE, "{live}");
+    fx.shutdown().await;
+}
+
+/// The same with a copy of the asset itself (same creation UUID) put back at the old place after
+/// the trash: a live asset answers to the old name, so its topic is told nothing; the new name's
+/// topic gets its `moved`.
+#[tokio::test] // spec: ARCH-032, CORE-037
+async fn a_restore_beside_a_same_uuid_copy_tells_the_old_name_nothing() {
+    let (fx, _fake) = AssetFx::faked(|_| {}).await;
+    let aside = fx.env.root().join("aside").join(CRANE);
+    explorer_copy(&asset_path(&fx.ws, CRANE), &aside);
+    let entry_id = fx.trash_ok(CRANE).await;
+    explorer_copy(&aside, &asset_path(&fx.ws, CRANE));
+    fx.reconcile().await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    fx.events.attach(9, tx);
+    let old = format!("asset:lil://{}/{P4}/{CRANE}", fx.ws_id());
+    let new = format!("asset:lil://{}/{P4}/{ORIGAMI}", fx.ws_id());
+    fx.events
+        .subscribe(9, &[old.clone(), new.clone()], &Default::default())
+        .await;
+    fx.ok(
+        "trash.restore",
+        json!({"entry_id": entry_id, "to": ORIGAMI}),
+    )
+    .await;
+    fx.events.publish_marker(&new, json!({"kind": "fence"}));
+    let mut seen: Vec<(String, Value)> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !seen.iter().any(|(_, d)| d["kind"] == "fence") {
+        assert!(tokio::time::Instant::now() < deadline, "{seen:#?}");
+        while let Ok(line) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            let topic = v["params"]["topic"].as_str().unwrap().to_string();
+            seen.push((topic, v["params"]["data"].clone()));
+        }
+        tokio::task::yield_now().await;
+    }
+    let on = |t: &str| -> Vec<Value> {
+        seen.iter()
+            .filter(|(topic, d)| topic == t && d["kind"] != "fence")
+            .map(|(_, d)| d.clone())
+            .collect()
+    };
+    assert_eq!(on(&old), Vec::<Value>::new(), "{seen:#?}");
+    let moved = json!({"kind": "moved", "from": format!("{P4}/{CRANE}"),
+                       "to": format!("{P4}/{ORIGAMI}")});
+    assert_eq!(on(&new), std::slice::from_ref(&moved), "{seen:#?}");
+    fx.shutdown().await;
+}
+
+/// Plan 4c follow-up (Row 31): a restore under another name beside a live folder at the old
+/// name that holds the asset's own creation UUID (a copy put back after the trash) writes no
+/// redirect from the old name: old refs keep reaching that folder, the result's warning says
+/// no redirect was added (without naming the old name as where they keep reaching), and the
+/// old name's topic gets no `moved`. The rule is meant to be wider than this case: a live
+/// asset with the same creation UUID that old refs reach through a redirect chain is the same
+/// asset still live, and keeps them too (`OldRefs::SameAsset`).
+#[tokio::test] // spec: ARCH-125, CORE-037
+async fn a_restore_beside_a_same_uuid_folder_writes_no_redirect() {
+    let (fx, _fake) = AssetFx::faked(|_| {}).await;
+    let aside = fx.env.root().join("aside").join(CRANE);
+    explorer_copy(&asset_path(&fx.ws, CRANE), &aside);
+    let entry_id = fx.trash_ok(CRANE).await;
+    explorer_copy(&aside, &asset_path(&fx.ws, CRANE));
+    fx.reconcile().await;
+    let before = fx.redirects();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    fx.events.attach(9, tx);
+    let old = format!("asset:lil://{}/{P4}/{CRANE}", fx.ws_id());
+    fx.events
+        .subscribe(9, std::slice::from_ref(&old), &Default::default())
+        .await;
+    let restored = fx
+        .ok(
+            "trash.restore",
+            json!({"entry_id": entry_id, "to": ORIGAMI}),
+        )
+        .await;
+    fx.events.publish_marker(&old, json!({"kind": "fence"}));
+    assert_eq!(fx.redirects(), before, "no redirect from the old name");
+    assert_eq!(
+        restored["warnings"],
+        json!([format!(
+            "No redirect from {P4}/{CRANE} was added for the restored asset."
+        )]),
+        "{restored}"
+    );
+    let mut seen: Vec<Value> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !seen.iter().any(|d| d["kind"] == "fence") {
+        assert!(tokio::time::Instant::now() < deadline, "{seen:#?}");
+        while let Ok(line) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            seen.push(v["params"]["data"].clone());
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(!seen.iter().any(|d| d["kind"] == "moved"), "{seen:#?}");
+    let r = fx
+        .ok("ref.resolve", json!({ "ref": fx.sealed(CRANE) }))
+        .await;
+    assert_eq!(r["asset_id"], CRANE, "{r}");
+    fx.shutdown().await;
+}
 
 /// P4b-R39, CORE-037: `trash.restore {to}` of a whole asset restores it under the free id,
 /// renames its manifest and sets its `asset_id`, re-applies read-only, and appends one redirect
