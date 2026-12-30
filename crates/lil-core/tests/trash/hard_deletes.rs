@@ -1,23 +1,14 @@
 //! CORE-110: the only hard deletes.
 
-use super::*;
+use lil_testkit::diagnostics_allow::production_sources;
 
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            rust_files(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            out.push(path);
-        }
-    }
-}
+/// The core's source, workspace-relative.
+const SRC: &str = "crates/lil-core/src/";
 
 #[test] // spec: CORE-110
 fn hard_deletes_happen_only_in_purge_temp_cleanup_and_index_rebuild() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    rust_files(&src, &mut files);
+    // Without the test modules in the source: a test may delete its own fixture.
+    let files = production_sources(SRC);
     // Whole-file and whole-tree deletes: the purge, temps, settled backups, recovery, empty
     // staging handles, the index rebuild, the 90-day prune of the core's own copies of a
     // `state.db` made before a migration (OPS-083), a backup run's stage folder, the core's own
@@ -72,18 +63,13 @@ fn hard_deletes_happen_only_in_purge_temp_cleanup_and_index_rebuild() {
     ];
     let mut found = Vec::new();
     let mut outside = Vec::new();
-    for file in &files {
-        let rel = file
-            .strip_prefix(&src)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        let text = std::fs::read_to_string(file).unwrap();
+    for (file, text) in &files {
+        let rel = file.strip_prefix(SRC).unwrap();
         for (i, line) in text.lines().enumerate() {
             for (token, allowed) in &tokens {
                 if line.contains(token) {
                     let at = format!("{rel}:{}: {}", i + 1, line.trim());
-                    if allowed(&rel) {
+                    if allowed(rel) {
                         found.push(at);
                     } else {
                         outside.push(at);
