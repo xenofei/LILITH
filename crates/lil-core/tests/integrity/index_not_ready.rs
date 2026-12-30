@@ -55,6 +55,8 @@ impl Fx {
     /// Stops the core, removes the workspace's `index.db`, and starts the core again with its
     /// index held in the rebuild that follows.
     fn restart_without_an_index(&mut self) {
+        // A session opens the workspace, which makes its index.
+        drop(self.cli());
         drop(self.core.take());
         remove(&self.env.workspace_local_dir(&self.ws).join("index.db"));
         let asset = self.ws.join("projects/sketchbook/assets/chr_paper_crane");

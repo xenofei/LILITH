@@ -655,17 +655,19 @@ impl Integrity {
                             self.first_run_ended(open, job).await;
                             continue;
                         }
-                        listed => {
-                            let why = if listed.is_ok() {
-                                "The workspace's index isn't ready yet, so its sealed files can't be \
-                                 listed. Try again in a moment."
-                            } else {
-                                "The workspace's index can't be read, so its sealed files can't be \
-                                 listed."
-                            };
+                        Ok(None) => {
                             return Err(JobFailure::Final(ErrorBody::new(
                                 &codes::STATE_UNAVAILABLE,
-                                why,
+                                "The workspace's index isn't ready yet, so its sealed files can't \
+                                 be listed. Try again in a moment.",
+                                trace,
+                            )));
+                        }
+                        Err(_) => {
+                            return Err(JobFailure::Final(ErrorBody::new(
+                                &codes::STATE_UNAVAILABLE,
+                                "The workspace's index can't be read, so its sealed files can't be \
+                                 listed.",
                                 trace,
                             )));
                         }
