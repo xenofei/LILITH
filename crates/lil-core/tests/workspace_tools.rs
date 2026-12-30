@@ -824,8 +824,8 @@ fn switches_at_once_are_told_in_order_and_the_last_one_stays_open() {
             json!({"path": arg(&a)}),
             &key(),
         );
-        // The second goes from there straight into the wait, or past it if nothing holds it. The
-        // first goes on only after its hook's next look, so the second is ahead of it.
+        // From there the second goes straight into the wait, or reads the default if nothing holds
+        // it: far less than the first still has to do before `suite.toml` names another one.
         let until = Instant::now() + DEADLINE;
         while waiting.load(Ordering::SeqCst) == before {
             assert!(Instant::now() < until, "{first}: the second call comes");
