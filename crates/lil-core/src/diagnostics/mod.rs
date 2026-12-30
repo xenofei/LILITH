@@ -862,12 +862,13 @@ impl ErrorSink for Diagnostics {
 /// The codes whose pass through the route verifies at once, claimed or not: a cap back below
 /// its alert level, a hardware alert's clear, a walk of a workspace that looked at everything
 /// and lists no orphan, an open that takes a workspace's locks, so serves it read-write, a
-/// workspace whose folder is watched, and a cycle of the integrity pass that ended with nothing
-/// left that doesn't match.
+/// workspace whose folder is watched, a cycle of the integrity pass that ended with nothing
+/// left that doesn't match, and an inventory of ComfyUI's models that read everything there is.
 pub const VERIFIED_AT_ONCE: &[&CodeSpec] = &[
     &codes::CAP_ALERT,
     &codes::HARDWARE_ALERT,
     &codes::INTEGRITY_MISMATCH,
+    &codes::MODEL_UNREADABLE,
     &codes::STORE_ORPHAN,
     &codes::WATCH_LOST,
     &codes::WORKSPACE_READ_ONLY,

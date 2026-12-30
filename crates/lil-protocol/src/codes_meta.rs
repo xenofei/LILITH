@@ -102,7 +102,7 @@ const BACKGROUND: CodeMeta = CodeMeta {
 /// couldn't write down (settled at the next start, or lost), a file the suite can't use or a
 /// sealed file left unprotected (until it is mended), a sealed file or a database that no longer
 /// matches its record (until it is restored), keep-awake refused, a file an app keeps its
-/// state in that it can't read or write.
+/// state in that it can't read or write, a model folder or file that can't be read.
 const BACKGROUND_NEEDS_YOU: CodeMeta = CodeMeta {
     needs_you: true,
     ..BACKGROUND
@@ -419,6 +419,7 @@ pub const META: &[(&CodeSpec, CodeMeta)] = &[
         &c::CHECK_BACKUP_AGE,
         NEEDS_YOU.with_fixes(&[FixId::RunCheckAgain]),
     ),
+    (&c::MODEL_UNREADABLE, BACKGROUND_NEEDS_YOU),
 ];
 
 /// `code`'s metadata, or `None` for a code that has none.

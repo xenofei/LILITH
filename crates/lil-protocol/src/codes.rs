@@ -607,6 +607,14 @@ pub const CHECK_BACKUP_DRIVE: CodeSpec =
     spec("check.backup.drive", C::UserFixable, R::Never, false);
 pub const CHECK_BACKUP_AGE: CodeSpec = spec("check.backup.age", C::UserFixable, R::Never, false);
 
+// Plan FP (Appendix D).
+
+/// Background failure (QA-106): something ComfyUI may load models from can't be read (an extra
+/// paths file, a folder or a model file), so LILITH's lists may miss models (CORE-130);
+/// `data: {path, what}`, `what` one of `paths_file`, `folder` and `file`. A Diagnostics entry
+/// only, never a call's outcome.
+pub const MODEL_UNREADABLE: CodeSpec = spec("model.unreadable", C::UserFixable, R::Never, false);
+
 /// Every code, in table order.
 pub const ALL: &[&CodeSpec] = &[
     &CONFIRM_DENIED,
@@ -759,6 +767,7 @@ pub const ALL: &[&CodeSpec] = &[
     &CHECK_BACKUP_DESTINATIONS,
     &CHECK_BACKUP_DRIVE,
     &CHECK_BACKUP_AGE,
+    &MODEL_UNREADABLE,
 ];
 
 #[cfg(test)]
@@ -1124,6 +1133,7 @@ mod tests {
         ("check.backup.destinations", C::UserFixable, R::Never, false),
         ("check.backup.drive", C::UserFixable, R::Never, false),
         ("check.backup.age", C::UserFixable, R::Never, false),
+        ("model.unreadable", C::UserFixable, R::Never, false),
     ];
 
     /// `^[a-z_]+(\.[a-z_]+)+$`
@@ -1137,7 +1147,7 @@ mod tests {
 
     #[test] // spec: QA-003, QA-004, QA-005
     fn code_specs_follow_the_table() {
-        assert_eq!(TABLE.len(), 150);
+        assert_eq!(TABLE.len(), 151);
         assert_eq!(ALL.len(), TABLE.len());
         for (spec, (code, category, retry, provisional)) in ALL.iter().zip(TABLE) {
             assert_eq!(spec.code, *code);

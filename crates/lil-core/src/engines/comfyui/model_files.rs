@@ -93,7 +93,7 @@ fn look(root: &Path, args: &[String], kinds: &HashSet<String>) -> Shelf {
         }
         let walked = walk(&folder.dir, &SystemProbe);
         // One of the root's own folders that isn't there holds nothing.
-        out.all_read &= !walked.unreadable.iter().any(|dir| dir.exists());
+        out.all_read &= !walked.unreadable.iter().any(|u| u.path.exists());
         for found in walked.files {
             let this = same_file(&found);
             let hidden = match first.get(&(folder.kind.clone(), found.rel.to_lowercase())) {

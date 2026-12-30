@@ -44,6 +44,9 @@ use lil_protocol::{CallerKind, codes};
 use lil_testkit::{FakeClock, FakeComfy, SeqIds, TestEnv};
 use serde_json::{Value, json};
 
+#[path = "comfy_observe/extra_models.rs"]
+mod extra_models;
+
 /// How long a test waits for something before it fails (never a pass condition).
 const DEADLINE: Duration = Duration::from_secs(30);
 /// Pause between polls of a state that changes on its own.
@@ -672,7 +675,7 @@ async fn model_hashes_are_cached_by_path_size_mtime_and_file_id() {
         )
     };
 
-    let first = scan(&probe).await.unwrap();
+    let first = scan(&probe).await.unwrap().files;
     assert_eq!(
         probe.0.load(Ordering::SeqCst),
         2,
@@ -686,7 +689,7 @@ async fn model_hashes_are_cached_by_path_size_mtime_and_file_id() {
     );
 
     let counting = Arc::new(CountingProbe::default());
-    let second = scan(&counting).await.unwrap();
+    let second = scan(&counting).await.unwrap().files;
     assert_eq!(
         counting.0.load(Ordering::SeqCst),
         0,
@@ -696,7 +699,7 @@ async fn model_hashes_are_cached_by_path_size_mtime_and_file_id() {
 
     touch_later(&models.join(r"loras\b.gguf"));
     let counting = Arc::new(CountingProbe::default());
-    let third = scan(&counting).await.unwrap();
+    let third = scan(&counting).await.unwrap().files;
     assert_eq!(
         counting.0.load(Ordering::SeqCst),
         1,
@@ -1231,7 +1234,8 @@ async fn a_model_hash_is_cancelled_between_chunks() {
         Arc::new(|| false),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .files;
     assert_eq!(counting.0.load(Ordering::SeqCst), 1);
     assert!(files[0].sha256.is_some());
 }
@@ -1261,7 +1265,8 @@ async fn a_linked_folder_that_loops_lists_each_model_once() {
         Arc::new(|| false),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .files;
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(paths, [r"checkpoints\a.safetensors"]);
     assert_eq!(counting.0.load(Ordering::SeqCst), 1, "hashed once");
@@ -1650,7 +1655,7 @@ async fn families_are_cached_by_identity_and_read_once() {
     };
 
     let probe = Arc::new(OpenedProbe::default());
-    let first = scan(&probe).await.unwrap();
+    let first = scan(&probe).await.unwrap().files;
     assert_eq!(
         probe.opened(),
         ["a.safetensors", "b.gguf"],
@@ -1660,7 +1665,7 @@ async fn families_are_cached_by_identity_and_read_once() {
     assert_eq!(families, [Some("arch-x"), Some("arch-g")]);
 
     let probe = Arc::new(OpenedProbe::default());
-    let second = scan(&probe).await.unwrap();
+    let second = scan(&probe).await.unwrap().files;
     assert!(probe.opened().is_empty(), "{:?}", probe.opened());
     assert_eq!(second, first);
 
@@ -1670,7 +1675,7 @@ async fn families_are_cached_by_identity_and_read_once() {
         &models.join(r"linked\a_link.safetensors"),
     );
     let probe = Arc::new(OpenedProbe::default());
-    let third = scan(&probe).await.unwrap();
+    let third = scan(&probe).await.unwrap().files;
     assert!(probe.opened().is_empty(), "{:?}", probe.opened());
     let linked = third
         .iter()
@@ -1682,7 +1687,7 @@ async fn families_are_cached_by_identity_and_read_once() {
     // A changed file is read again, header and all.
     touch_later(&models.join(r"text\b.gguf"));
     let probe = Arc::new(OpenedProbe::default());
-    let fourth = scan(&probe).await.unwrap();
+    let fourth = scan(&probe).await.unwrap().files;
     assert_eq!(probe.opened(), ["b.gguf"]);
     let b = fourth.iter().find(|f| f.path == r"text\b.gguf").unwrap();
     assert_eq!(b.family.as_deref(), Some("arch-g"));
@@ -1713,7 +1718,8 @@ async fn pickle_formats_are_never_parsed() {
     let p: Arc<dyn Probe> = probe.clone();
     let first = inventory::scan(&models, &NO_FOLDERS, p, db.clone(), Arc::new(|| false))
         .await
-        .unwrap();
+        .unwrap()
+        .files;
     assert_eq!(
         probe.opened(),
         ["m.bin", "m.ckpt", "m.pt", "m.pth", "s.sft"],
@@ -1734,7 +1740,8 @@ async fn pickle_formats_are_never_parsed() {
     let p: Arc<dyn Probe> = probe.clone();
     let second = inventory::scan(&models, &NO_FOLDERS, p, db, Arc::new(|| false))
         .await
-        .unwrap();
+        .unwrap()
+        .files;
     assert_eq!(probe.opened(), ["s.sft"], "no pickle file was opened");
     assert_eq!(second, first);
 }
@@ -2148,12 +2155,12 @@ async fn a_family_read_that_fails_is_read_again() {
         .unwrap();
     drop(conn);
 
-    let closed = scan(Arc::new(ClosedProbe)).await.unwrap();
+    let closed = scan(Arc::new(ClosedProbe)).await.unwrap().files;
     assert_eq!(closed[0].family, None);
     assert!(closed[0].sha256.is_some(), "the cached hash stays");
     assert_eq!(family_read(&db, "a.safetensors"), 0, "to be read again");
 
-    let read = scan(Arc::new(SystemProbe)).await.unwrap();
+    let read = scan(Arc::new(SystemProbe)).await.unwrap().files;
     assert_eq!(read[0].family.as_deref(), Some("arch-x"));
     assert_eq!(family_read(&db, "a.safetensors"), 1);
 }

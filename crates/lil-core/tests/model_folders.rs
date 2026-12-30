@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lil_core::engines::comfyui::inventory::{self, ModelFile};
-use lil_core::engines::comfyui::{ModelFolders, model_folders};
+use lil_core::engines::comfyui::{ModelFolders, UnreadKind, model_folders};
 use lil_core::state::StateRegistry;
 use lil_platform::fs::{FileIdentity, Probe, SystemProbe, VolumeInfo};
 use lil_testkit::TestEnv;
@@ -79,7 +79,7 @@ const ROOT_LORAS: &str = r"comfy\models\loras";
 fn the_roots_own_folders_come_first() {
     let place = Place::new();
     let read = place.read(&["main.py"]);
-    assert_eq!(read.unread, Vec::<PathBuf>::new());
+    assert_eq!(read.unread, []);
     for (kind, dirs) in [
         ("checkpoints", vec!["checkpoints"]),
         ("text_encoders", vec!["text_encoders", "clip"]),
@@ -120,7 +120,7 @@ fn every_file_the_command_line_names_is_read_after_the_roots() {
     let (joined, short) = (format!("{flag}={two}"), format!("--extra-mod={three}"));
     let read = place.read(&["main.py", flag, &one, "--lowvram", &joined, &short]);
     assert_eq!(place.dirs(&read, "loras"), all);
-    assert_eq!(read.unread, Vec::<PathBuf>::new());
+    assert_eq!(read.unread, []);
     // Another flag's value isn't a file of this one.
     let read = place.read(&["main.py", "--extra-model-paths-configs", &one]);
     assert_eq!(place.dirs(&read, "loras"), all[..2]);
@@ -135,7 +135,8 @@ fn a_relative_file_counts_from_where_comfyui_was_started() {
     write_file(&place.root.join("x.yaml"), b"a:\n  loras: inner\n");
     let loras = |script: &str| {
         let read = place.read(&[script, "--extra-model-paths-config", "x.yaml"]);
-        (place.dirs(&read, "loras"), read.unread)
+        let unread: Vec<PathBuf> = read.unread.iter().map(|u| u.path.clone()).collect();
+        (place.dirs(&read, "loras"), unread)
     };
     let inner = vec![ROOT_LORAS.to_string(), r"comfy\inner".to_string()];
     let outer = vec![ROOT_LORAS.to_string(), "outer".to_string()];
@@ -171,7 +172,7 @@ fn a_default_folder_goes_to_the_front() {
     let order = |text: &str| {
         write_file(&place.at("x.yaml"), text.as_bytes());
         let read = place.read(&["main.py", flag, place.at("x.yaml").to_str().unwrap()]);
-        assert_eq!(read.unread, Vec::<PathBuf>::new());
+        assert_eq!(read.unread, []);
         place.dirs(&read, "loras")
     };
     assert_eq!(order("a:\n  vae: a\n"), ["d", "c", ROOT_LORAS, "a", "b"]);
@@ -199,7 +200,7 @@ fn base_path_is_expanded_and_counts_from_the_file() {
     let second = |yaml: &str| {
         place.yaml(yaml);
         let read = place.read(&[]);
-        assert_eq!(read.unread, Vec::<PathBuf>::new(), "{yaml}");
+        assert_eq!(read.unread, [], "{yaml}");
         place.dirs(&read, "loras").pop().unwrap()
     };
     let shared = place.at("shared").display().to_string();
@@ -252,7 +253,7 @@ fn one_key_can_hold_several_folders_and_an_old_name() {
     for ignored in ["unet", "clip", "custom_nodes", "configs"] {
         assert_eq!(place.dirs(&read, ignored), Vec::<String>::new());
     }
-    assert_eq!(read.unread, Vec::<PathBuf>::new());
+    assert_eq!(read.unread, []);
 }
 
 /// A file or folder that can't be read is named, and the others count.
@@ -280,15 +281,25 @@ fn what_cannot_be_read_is_named_and_the_rest_goes_on() {
     ] {
         write_file(&extra, bytes);
         let read = place.read(&args);
+        let unread: Vec<_> = read
+            .unread
+            .iter()
+            .map(|u| (u.path.clone(), u.kind, u.why.is_some()))
+            .collect();
         assert_eq!(
-            read.unread,
-            [extra.clone(), place.at("missing.yaml"), place.at("gone")]
+            unread,
+            [
+                (extra.clone(), UnreadKind::PathsFile, true),
+                (place.at("missing.yaml"), UnreadKind::PathsFile, true),
+                // Not there, which is no fault.
+                (place.at("gone"), UnreadKind::Folder, false),
+            ]
         );
         assert_eq!(place.dirs(&read, "loras"), [ROOT_LORAS, "good"]);
     }
     // Without the root's file there is nothing to read there.
     lil_testkit::files::remove_file(&extra);
-    assert_eq!(place.read(&["main.py"]).unread, Vec::<PathBuf>::new());
+    assert_eq!(place.read(&["main.py"]).unread, []);
 }
 
 /// A folder counts once in a kind, where it is first, whatever name leads to it.
@@ -342,7 +353,7 @@ impl Probe for Counting {
 /// The inventory of `place`, and how many files were opened for it.
 async fn scan(place: &Place, states: &StateRegistry) -> (Vec<ModelFile>, usize) {
     let probe = Arc::new(Counting::default());
-    let files = inventory::scan(
+    let found = inventory::scan(
         &place.root.join("models"),
         &place.read(&["main.py"]),
         probe.clone(),
@@ -351,7 +362,7 @@ async fn scan(place: &Place, states: &StateRegistry) -> (Vec<ModelFile>, usize) 
     )
     .await
     .unwrap();
-    (files, probe.0.load(Ordering::SeqCst))
+    (found.files, probe.0.load(Ordering::SeqCst))
 }
 
 fn states(place: &Place) -> StateRegistry {
@@ -449,7 +460,8 @@ async fn without_an_extra_file_nothing_is_added_or_renamed() {
         Arc::new(|| false),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .files;
     let (mut files, _) = scan(&place, &states).await;
     let mut hidden = Vec::new();
     for file in files.iter_mut().filter(|f| f.hidden) {

@@ -191,9 +191,9 @@ reason = "plan 6a: 3 (ComfyUI engine work)"
 [[allow]]
 check = "background-warning"
 file = "crates/lil-core/src/engines/comfyui/inventory.rs"
-count = 6
+count = 5
 plan = "plan 6a"
-reason = "plan 6a: 6 (ComfyUI engine work)"
+reason = "plan 6a: 5 (ComfyUI engine work)"
 
 [[allow]]
 check = "background-warning"

@@ -17,6 +17,7 @@ pub mod inventory;
 pub mod model_files;
 pub mod model_folders;
 pub mod model_source;
+pub mod model_unread;
 pub mod model_walk;
 pub mod outside;
 pub mod salvage;
@@ -38,6 +39,7 @@ pub use handler::{
 pub use install::{INSTALL_KIND, NodeInstallHandler};
 pub use inventory::{INVENTORY_KIND, InventoryHandler, ModelsReport};
 pub use model_folders::{ModelFolder, ModelFolders, model_folders};
+pub use model_unread::{Unread, UnreadKind};
 pub use outside::{OutsideWatch, POLL_EVERY};
 pub use supervisor::ComfyEndpoint;
 pub use uploads::{UPLOAD_KEEP, Uploads, upload_name};

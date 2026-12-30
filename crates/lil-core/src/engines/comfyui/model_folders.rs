@@ -26,6 +26,7 @@ use lil_platform::fs::{Probe, SystemProbe};
 use lil_platform::paths::strip_verbatim;
 use lil_schema::extra_model_paths::{ExtraSection, MAX_BYTES, read_extra_model_paths};
 
+use super::model_unread::{Unread, UnreadKind};
 use super::model_walk::folder_key;
 use crate::engines::config::is_flag;
 
@@ -82,9 +83,9 @@ pub struct ModelFolders {
     /// Kind by kind, each kind's in the order ComfyUI looks in them; a real folder once in a
     /// kind. The root's own are here whether or not they exist.
     pub folders: Vec<ModelFolder>,
-    /// The extra paths files that couldn't be read, and the folders they name that couldn't:
-    /// models may be there.
-    pub unread: Vec<PathBuf>,
+    /// The extra paths files that couldn't be read, and the folders they name that couldn't,
+    /// those that aren't there included: models may be there.
+    pub unread: Vec<Unread>,
 }
 
 /// The kind of the root's folder `models\<name>`; one ComfyUI doesn't know is its own.
@@ -118,17 +119,22 @@ pub fn model_folders(root: &Path, args: &[String]) -> ModelFolders {
                 }
             }
             Err(why) => {
-                tracing::warn!(file = %file.path.display(), why, "an extra model paths file can't be read");
-                out.unread.push(file.path);
+                out.unread.push(Unread {
+                    path: file.path,
+                    kind: UnreadKind::PathsFile,
+                    why: Some(why),
+                });
             }
         }
     }
     for (kind, dirs) in kinds {
         let mut seen = HashSet::new();
         for dir in dirs {
-            if !own.contains(&dir) && SystemProbe.read_dir(&dir).is_err() {
-                if !out.unread.contains(&dir) {
-                    out.unread.push(dir);
+            if !own.contains(&dir)
+                && let Err(e) = SystemProbe.read_dir(&dir)
+            {
+                if !out.unread.iter().any(|u| u.path == dir) {
+                    out.unread.push(Unread::folder(dir, &e));
                 }
             } else if seen.insert(folder_key(&dir, &SystemProbe)) {
                 let kind = kind.clone();

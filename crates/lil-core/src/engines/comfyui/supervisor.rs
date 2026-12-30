@@ -36,7 +36,7 @@ use crate::engines::{
     COMFYUI_ROLE, Catalogue, EngineClass, EngineState, EngineStatus, InventoryStatus,
     LaunchProfileStatus, Listen, OutsideJobs, TOPIC,
 };
-use crate::events::{CORE_PROCESS, EventBus, Op, PlaceComponent};
+use crate::events::{CORE_PROCESS, DiagnosticsSink, EventBus, Op, PlaceComponent};
 use crate::jobs::{EngineKind, Jobs};
 use crate::meter::UsageSink;
 use crate::state::StateDb;
@@ -775,6 +775,11 @@ impl Comfy {
             .utc_now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+    }
+
+    /// The core's route to Diagnostics.
+    pub(crate) fn diagnostics_sink(&self) -> DiagnosticsSink {
+        self.events.diagnostics_sink()
     }
 
     /// Now, RFC 3339 UTC, by the core's clock.

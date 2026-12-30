@@ -10,6 +10,7 @@ use lil_schema::hex;
 
 use super::graph::is_model_file;
 use super::model_folders::{ModelFolders, kind_below_models};
+use super::model_unread::{Unread, UnreadKind};
 
 /// How deep below `models\` the walk goes (a linked folder that loops ends there).
 pub const MAX_DEPTH: usize = 12;
@@ -25,12 +26,12 @@ pub(super) struct Found {
     pub id: FileIdentity,
 }
 
-/// What a walk found: the model files, and the folders it could not read (their cached rows
-/// are kept: the folder may be back next time).
+/// What a walk found: the model files, and the folders and model files it could not read (a
+/// folder's cached rows are kept: it may be back next time).
 #[derive(Default)]
 pub(super) struct Walked {
     pub files: Vec<Found>,
-    pub unreadable: Vec<PathBuf>,
+    pub unreadable: Vec<Unread>,
 }
 
 /// Every model file below `models_dir`, then those of `folders`' extra folders, named
@@ -122,7 +123,7 @@ fn resolved_key(path: &Path) -> String {
     resolved.display().to_string().to_lowercase()
 }
 
-/// Every model file below `dir`, with its identity; unreadable entries are logged and left out.
+/// Every model file below `dir`, with its identity; one without is among the unreadable.
 /// Each folder is walked once ([`folder_key`]), so a linked folder that loops, or two links to
 /// one folder, list each file once.
 pub(super) fn walk(dir: &Path, probe: &dyn Probe) -> Walked {
@@ -133,9 +134,12 @@ pub(super) fn walk(dir: &Path, probe: &dyn Probe) -> Walked {
         if !visited.insert(folder_key(&at, probe)) {
             continue;
         }
-        let Ok(entries) = probe.read_dir(&at) else {
-            out.unreadable.push(at);
-            continue;
+        let entries = match probe.read_dir(&at) {
+            Ok(entries) => entries,
+            Err(e) => {
+                out.unreadable.push(Unread::folder(at, &e));
+                continue;
+            }
         };
         for entry in entries.filter_map(Result::ok) {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -163,9 +167,11 @@ pub(super) fn walk(dir: &Path, probe: &dyn Probe) -> Walked {
                     hidden: false,
                     id,
                 }),
-                Err(e) => {
-                    tracing::warn!(file = %path.display(), error = %e, "a model file can't be read")
-                }
+                Err(e) => out.unreadable.push(Unread {
+                    path,
+                    kind: UnreadKind::File,
+                    why: Some(e.to_string()),
+                }),
             }
         }
     }

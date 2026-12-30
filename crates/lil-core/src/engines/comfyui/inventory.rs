@@ -43,7 +43,8 @@ use super::environment;
 use super::graph::ModelRef;
 use super::hash_cache::{Fresh, Row, by_identity, known_row, read_rows, same_file, write_rows};
 use super::model_folders::{ModelFolders, model_folders};
-use super::model_walk::{identity_key, walk, walk_all};
+use super::model_unread::{self, Unread};
+use super::model_walk::{Walked, identity_key, walk, walk_all};
 use crate::engines::{ENGINES_MODULE, Engines};
 use crate::jobs::{
     EngineKind, JobCtx, JobDone, JobFailure, JobFuture, JobHandler, JobSpec, Lane, Priority,
@@ -86,8 +87,8 @@ pub struct Inventory {
     pub refreshed: String,
     /// ComfyUI's command line (`system_stats.system.argv`): where it looks for models.
     pub argv: Vec<String>,
-    /// The extra paths files and folders that couldn't be read: models may be there.
-    pub unread: Vec<PathBuf>,
+    /// What ComfyUI may load models from that wasn't read: models may be there.
+    pub unread: Vec<Unread>,
 }
 
 impl Inventory {
@@ -127,6 +128,14 @@ pub fn inventory_spec(epoch: u64) -> JobSpec {
         group: None,
         external_side_effects: false,
     }
+}
+
+/// What a [`scan`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scan {
+    pub files: Vec<ModelFile>,
+    /// The folders and model files that are there and couldn't be read.
+    pub unread: Vec<Unread>,
 }
 
 /// Why a scan stopped.
@@ -171,12 +180,15 @@ pub async fn scan(
     probe: Arc<dyn Probe>,
     db: Arc<StateDb>,
     cancelled: Cancelled,
-) -> Result<Vec<ModelFile>, ScanError> {
+) -> Result<Scan, ScanError> {
     let (dir, listed) = (models_dir.to_path_buf(), folders.clone());
     let walk_probe = probe.clone();
     let walked = tokio::task::spawn_blocking(move || walk_all(&dir, &listed, walk_probe.as_ref()))
         .await
-        .unwrap_or_default();
+        .unwrap_or_else(|_| Walked {
+            files: Vec::new(),
+            unreadable: vec![Unread::unfinished(models_dir.to_path_buf())],
+        });
     let cached = read_rows(&db)
         .await
         .map_err(|e| ScanError::State(e.to_string()))?;
@@ -268,7 +280,7 @@ pub async fn scan(
         .unreadable
         .iter()
         .chain(&folders.unread)
-        .map(|d| below(d))
+        .map(|u| below(&u.path))
         .collect();
     let gone: Vec<String> = cached
         .keys()
@@ -285,7 +297,9 @@ pub async fn scan(
             .map_err(|e| ScanError::State(e.to_string()))?;
     }
     files.sort_by(|a, b| (&a.path, a.hidden).cmp(&(&b.path, b.hidden)));
-    Ok(files)
+    let mut unread = walked.unreadable;
+    unread.retain(|u| u.why.is_some());
+    Ok(Scan { files, unread })
 }
 
 /// The paths below `models_dir` of its model files (as [`ModelFile::path`]), found by walking
@@ -380,10 +394,10 @@ fn hash_open(
 }
 /// The models of a job's environment record (diagnostics, QA-110): for each of `refs` (a
 /// graph's model references) the file of `files` it names (as [`super::graph::in_inventory`]
-/// matches, the first by path when several do, one that is hidden last), as `(id, sha256)`, its id the file's name
-/// (its folders below `models\` left out, as an unnamed entry of [`model_entries`] is
-/// named); sorted, each once. The hash is the inventory's: no file is read again; a file with
-/// none (a cloud placeholder) or no file is left out.
+/// matches, the first by path when several do, one that is hidden last), as `(id, sha256)`, its
+/// id the file's name (its folders below `models\` left out, as an unnamed entry of
+/// [`model_entries`] is named); sorted, each once. The hash is the inventory's: no file is read
+/// again; a file with none (a cloud placeholder) or no file is left out.
 pub fn models_used(files: &[ModelFile], refs: &[ModelRef]) -> Vec<(String, String)> {
     let mut models: Vec<(String, String)> = refs
         .iter()
@@ -603,12 +617,12 @@ impl InventoryHandler {
                     .await
                     .unwrap_or_else(|_| ModelFolders {
                         folders: Vec::new(),
-                        unread: vec![whole],
+                        unread: vec![Unread::unfinished(whole)],
                     })
             }
             None => ModelFolders::default(),
         };
-        let files = match &root {
+        let found = match &root {
             Some(root) => {
                 let cancel = job.cancel.clone();
                 scan(
@@ -628,17 +642,22 @@ impl InventoryHandler {
                     ))),
                 })?
             }
-            None => Vec::new(),
+            None => Scan {
+                files: Vec::new(),
+                unread: Vec::new(),
+            },
         };
-        let models = model_entries(&files, &registry);
+        let models = model_entries(&found.files, &registry);
         if root.is_some() {
+            let unread = [folders.unread, found.unread].concat();
+            model_unread::report(&comfy.diagnostics_sink(), &unread);
             comfy.set_inventory(
                 epoch,
                 Inventory {
-                    files,
+                    files: found.files,
                     refreshed: captured,
                     argv,
-                    unread: folders.unread,
+                    unread,
                 },
             );
         }

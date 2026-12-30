@@ -38,6 +38,10 @@ const DIRS: &[&str] = &[
 /// ([`is_count`]).
 const PLAIN: &[(&str, &[&str])] = &[
     ("crates/lil-core/src/diagnostics/bundle.rs", &["file"]),
+    (
+        "crates/lil-core/src/engines/comfyui/model_unread.rs",
+        &["words"],
+    ),
     ("crates/lil-core/src/inbox/entry.rs", &["id"]),
     (
         "crates/lil-core/src/interchange/handlers.rs",
