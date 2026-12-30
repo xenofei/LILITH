@@ -1,5 +1,7 @@
 //! Whether a profile's files are there: found by folder, size and hash, never by name.
 
+use lil_testkit::Unlistable;
+
 use super::*;
 
 /// The files of the tests' profile as the engine takes them.
@@ -142,15 +144,23 @@ async fn a_hidden_file_and_one_in_the_cloud_are_not_there() {
 }
 
 /// With a folder that can't be read, a file that isn't found may still be there; one that is
-/// found is found.
+/// found is found. A folder that isn't there holds nothing, so the file is missing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-130
 async fn a_folder_that_cannot_be_read_leaves_a_file_unknown() {
     let fake = fitting_comfy();
     write_file(
         &fake.root().join("extra_model_paths.yaml"),
-        b"a:\n  base_path: gone\n  loras: loras\n",
+        b"a:\n  base_path: shared\n  loras: loras\n",
     );
     let fx = Fx::new(fake.port(), &fake.root());
+    let State::Missing(missing) = fx.state(&profile_with_add_on()).await else {
+        panic!("not missing");
+    };
+    assert_eq!(missing[0].name, ADD_ON.1);
+
+    let shared = fake.root().join(r"shared\loras");
+    write_file(&shared.join("readme.txt"), b"");
+    let _closed = Unlistable::new(&shared);
     assert_eq!(fx.state(&profile()).await, State::Unchecked);
     let State::Unknown(why) = fx.state(&profile_with_add_on()).await else {
         panic!("known");

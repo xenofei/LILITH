@@ -11,8 +11,8 @@ const SHOWN_CHARS: usize = 260;
 pub(super) const NO_ROOT: &str = "LILITH doesn't know where your ComfyUI is, so it can't \
     look for the model files. Set root under [engines.comfyui] in suite.toml to ComfyUI's folder.";
 pub(super) const FOLDERS_UNREAD: &str = "Some of ComfyUI's model folders couldn't be read, \
-    and a file may be in one of them: check the folders that ComfyUI's extra_model_paths.yaml names, and that \
-    their drives are connected.";
+    and a file may be in one of them: check ComfyUI's extra_model_paths.yaml and the folders it \
+    names, and that their drives are connected.";
 
 /// `text` from outside as a sentence shows it.
 fn shown(text: &str) -> String {

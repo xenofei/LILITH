@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use lil_platform::fs::{FileIdentity, Probe as _, SystemProbe};
+use lil_platform::fs::{FileIdentity, SystemProbe};
 
 use super::hash_cache::{by_identity, known_row, read_rows, write_rows};
 use super::inventory::{Cancelled, read_model};
@@ -83,7 +83,7 @@ fn look(root: &Path, args: &[String], kinds: &HashSet<String>) -> Shelf {
     let folders = model_folders(root, args);
     let mut out = Shelf {
         kinds: HashMap::new(),
-        all_read: folders.unread.is_empty() && SystemProbe.read_dir(&root.join("models")).is_ok(),
+        all_read: folders.unread.is_empty(),
     };
     // By kind and name (any case), the file ComfyUI loads.
     let mut first: HashMap<(String, String), String> = HashMap::new();
@@ -92,8 +92,7 @@ fn look(root: &Path, args: &[String], kinds: &HashSet<String>) -> Shelf {
             continue;
         }
         let walked = walk(&folder.dir, &SystemProbe);
-        // One of the root's own folders that isn't there holds nothing.
-        out.all_read &= !walked.unreadable.iter().any(|u| u.path.exists());
+        out.all_read &= walked.unreadable.is_empty();
         for found in walked.files {
             let this = same_file(&found);
             let hidden = match first.get(&(folder.kind.clone(), found.rel.to_lowercase())) {
