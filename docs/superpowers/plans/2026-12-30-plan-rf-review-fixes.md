@@ -68,6 +68,12 @@
 - Two apps started at the same moment: exactly one core, and both connect (Task 14).
 - A reviewer key made with the old library: it must still open, or no merge can be approved (Task 20).
 
+## Diagnostics this plan adds
+
+- **Findings:** `integrity.mismatch`, from plan 6c, also opens a finding that needs the user: every full cycle of the integrity pass reports each file or database that still doesn't match, and a clean cycle verifies the finding (Task 28). `core.upkeep_failed` has a new source, the README on a backup drive (Task 11).
+- **Events, error codes and detectors:** none.
+- **Diagnostics checks:** no new one. `git_floor` has higher floors (Task 17), and the check of a state database is SQLite's full one in the integrity pass and in a backup (Task 13).
+
 ---
 
 ## Part A — private labels
