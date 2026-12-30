@@ -216,7 +216,7 @@ pub enum Warning {
         path: String,
         name: String,
     },
-    /// A test that stands in another file now and isn't the same any more.
+    /// A test that stands in another file or module now and isn't the same any more.
     ChangedOnMove {
         name: String,
         from: String,
@@ -617,10 +617,16 @@ fn warnings_for(hunks: &[Hunk], tests: &Compared) -> (Vec<Warning>, Moved) {
         });
     }
     for (old, new) in &tests.moved_changed {
+        // Within one file, its module says where it went.
+        let place = |t: &TestFn| match (old.path == new.path, t.module.as_str()) {
+            (false, _) => format!("`{}`", t.path),
+            (true, "") => format!("`{}` (no module)", t.path),
+            (true, module) => format!("`{}` (module `{module}`)", t.path),
+        };
         out.push(Warning::ChangedOnMove {
             name: old.name.clone(),
-            from: old.path.clone(),
-            to: new.path.clone(),
+            from: place(old),
+            to: place(new),
         });
     }
     for t in &tests.switched_off {
@@ -1204,7 +1210,7 @@ pub fn render_plain(v: &Verdict) -> String {
                 format!("Warning: a test was removed in `{path}`: {name}")
             }
             Warning::ChangedOnMove { name, from, to } => {
-                format!("Warning: a test moved and changed: `{name}`, from `{from}` to `{to}`")
+                format!("Warning: a test moved and changed: `{name}`, from {from} to {to}")
             }
             Warning::UnreachedTests { path, tests } => {
                 let no_way = if path.ends_with(".rs") {

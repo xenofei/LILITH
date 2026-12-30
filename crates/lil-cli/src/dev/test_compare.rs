@@ -44,6 +44,8 @@ pub(super) struct TestFn {
     pub attrs: String,
     /// The function without its comments and layout.
     pub body: String,
+    /// The modules around a Rust test in its file, `a::b`.
+    pub module: String,
     /// The [`conditions`] in its file that a Rust test stands under.
     pub conditions: BTreeSet<String>,
     /// Whether a Rust test stands in a macro call or a block, where nothing says that it runs.
@@ -177,8 +179,9 @@ fn ways_at(repo: &Path, rev: &str) -> Result<Ways> {
     })
 }
 
-/// Pairs the tests one to one by name: in the same file, else in another one, each time the
-/// unchanged ones first. A test left over was removed, so a renamed one counts as removed.
+/// Pairs the tests one to one by name: in the same file, else in another one; in the same file
+/// first those in the same module, and each time the unchanged ones first. A test left over was
+/// removed, so a renamed one counts as removed.
 pub(super) fn compare(old: &Tests, new: &Tests) -> Compared {
     let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, t) in new.found.iter().enumerate() {
@@ -188,7 +191,16 @@ pub(super) fn compare(old: &Tests, new: &Tests) -> Compared {
     // The old test's index by the new one's, and the other way round.
     let mut before: Vec<Option<usize>> = vec![None; new.found.len()];
     let mut after: Vec<Option<usize>> = vec![None; old.found.len()];
-    for (same_file, unchanged) in [(true, true), (true, false), (false, true), (false, false)] {
+    // Whether the two stand in the same file and module, and whether nothing in them changed.
+    let rounds = [
+        (true, true, true),
+        (true, true, false),
+        (true, false, true),
+        (true, false, false),
+        (false, false, true),
+        (false, false, false),
+    ];
+    for (same_file, same_module, unchanged) in rounds {
         for (i, o) in old.found.iter().enumerate() {
             if after[i].is_some() {
                 continue;
@@ -198,6 +210,7 @@ pub(super) fn compare(old: &Tests, new: &Tests) -> Compared {
                 let n = &new.found[j];
                 before[j].is_none()
                     && (!same_file || n.path == o.path)
+                    && (!same_module || n.module == o.module)
                     && (!unchanged || same(o, n))
             });
             if let Some(j) = after[i] {
@@ -209,7 +222,7 @@ pub(super) fn compare(old: &Tests, new: &Tests) -> Compared {
     for (o, j) in old.found.iter().zip(after) {
         match j.map(|j| &new.found[j]) {
             None => out.removed.push(o.clone()),
-            Some(n) if n.path == o.path => {}
+            Some(n) if n.path == o.path && (n.module == o.module || same(o, n)) => {}
             Some(n) if same(o, n) => out.moved.push((o.clone(), n.clone())),
             Some(n) => out.moved_changed.push((o.clone(), n.clone())),
         }
@@ -559,6 +572,7 @@ fn read_rust(path: &str, text: &str) -> RustFile {
                 path: path.into(),
                 attrs: join(&tokens[from..i]),
                 body: join(&tokens[i..=end]),
+                module: modules.collect::<Vec<_>>().join("::"),
                 conditions: on_all
                     .chain(conditions(&attributes(&tokens[from..i])))
                     .collect(),
@@ -855,6 +869,36 @@ mod tests {
         assert_eq!(
             split(str::to_string),
             "Nothing needs approval.\nMoved to another file without a change: 2 tests, and 1 lines with a sleep, a retry or a lint suppression.\n- `tests/a/part.rs`: 2 tests"
+        );
+    }
+
+    #[test] // spec: QA-021
+    fn a_test_that_changed_in_another_module_of_its_file_is_named() {
+        let within = |module: &str, body: &str| {
+            format!("mod {module} {{\n    #[test]\n    fn works() {{{body}}}\n}}\n")
+        };
+        let path = "tests/a.rs";
+        let of = |old: &str, new: &str| said(&[(path, old)], &[(path, new)]);
+        assert_eq!(
+            of(&within("a", " check(); "), &within("b", "")),
+            "Warning: a test moved and changed: `works`, from `tests/a.rs` (module `a`) to `tests/a.rs` (module `b`)"
+        );
+        // Only the module or only the content changed.
+        assert_eq!(
+            of(&within("a", " check(); "), &within("b", " check(); ")),
+            CLEAN
+        );
+        assert_eq!(
+            of(&within("a", " check(); "), &within("a", " check(1); ")),
+            CLEAN
+        );
+        // The one that is gone is named, not the one that stayed and changed.
+        assert_eq!(
+            of(
+                &(within("a", " one(); ") + &within("b", " two(); ")),
+                &within("b", " three(); ")
+            ),
+            "Warning: a test was removed in `tests/a.rs`: works"
         );
     }
 
