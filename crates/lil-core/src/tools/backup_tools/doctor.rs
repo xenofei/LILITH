@@ -294,7 +294,17 @@ impl Backups {
                 ),
             )
         };
-        let repo = match drive::find(&record.drive(), volumes) {
+        let without_backups = || {
+            (
+                "problem",
+                "connected, but its backups weren't found".to_string(),
+            )
+        };
+        let found = drive::find(&record.drive(), volumes);
+        if drive::backups_missing(&record.drive(), &found, volumes) {
+            return without_backups();
+        }
+        let repo = match found {
             Found::Imposter => {
                 return (
                     "problem",
@@ -326,6 +336,9 @@ impl Backups {
             restic::Outcome::Ok => {}
             restic::Outcome::WrongPassword => {
                 return ("problem", DOCTOR_WRONG_PASSWORD.to_string());
+            }
+            restic::Outcome::NoRepo if drive::connected(&record.drive(), &self.volumes().await) => {
+                return without_backups();
             }
             other => {
                 let message = restic_error(other, &record.label, "")

@@ -129,10 +129,56 @@ pub fn find(record: &DriveRecord, volumes: &[Volume]) -> Found {
 /// with its GUID is mounted. A drive that is plugged in but whose folder or marker is gone, and an
 /// imposter, are faults (Appendix L "Marker file").
 pub fn away(record: &DriveRecord, found: &Found, volumes: &[Volume]) -> bool {
-    *found == Found::Absent
-        && !volumes
-            .iter()
-            .any(|v| v.guid.eq_ignore_ascii_case(&record.volume_guid))
+    *found == Found::Absent && !connected(record, volumes)
+}
+
+/// Whether the drive of `record`, `found` so among the mounted `volumes`, is plugged in without its
+/// backups: its folder or marker is gone, or another's. A copy on another volume while the drive
+/// itself is unplugged is none of this (Appendix L "Marker file").
+pub fn backups_missing(record: &DriveRecord, found: &Found, volumes: &[Volume]) -> bool {
+    !matches!(found, Found::Here(_)) && connected(record, volumes)
+}
+
+/// Whether a mounted volume has `record`'s GUID, whatever is on it.
+pub fn connected(record: &DriveRecord, volumes: &[Volume]) -> bool {
+    volumes
+        .iter()
+        .any(|v| v.guid.eq_ignore_ascii_case(&record.volume_guid))
+}
+
+/// What a repository's `snapshots` folder holds ([`snapshot_files`]).
+pub enum SnapshotFiles {
+    /// There is no repository folder.
+    NoRepository,
+    /// No file (or no `snapshots` folder).
+    None,
+    /// A file at least: a backup.
+    Some,
+    /// The folder couldn't be read.
+    Unreadable,
+}
+
+/// What the `snapshots` folder of the repository folder `repo` holds: each file there is one
+/// backup, and none needs the password to be seen.
+pub fn snapshot_files(repo: &Path) -> SnapshotFiles {
+    use std::io::ErrorKind::NotFound;
+    match std::fs::metadata(lil_platform::fs::long_path(repo)) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return SnapshotFiles::NoRepository,
+        Err(e) if e.kind() == NotFound => return SnapshotFiles::NoRepository,
+        Err(_) => return SnapshotFiles::Unreadable,
+    }
+    let mut entries = match std::fs::read_dir(lil_platform::fs::long_path(&repo.join("snapshots")))
+    {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == NotFound => return SnapshotFiles::None,
+        Err(_) => return SnapshotFiles::Unreadable,
+    };
+    match entries.next() {
+        None => SnapshotFiles::None,
+        Some(Ok(_)) => SnapshotFiles::Some,
+        Some(Err(_)) => SnapshotFiles::Unreadable,
+    }
 }
 
 /// [`repositories`] of `volume`, or none when it can't hold backups

@@ -119,9 +119,9 @@
 //!   `reconnects_refusals_name_nothing_internal`.
 //! - **`lil doctor`'s backup lines**: every state of a drive and of the newest backup in
 //!   `core/backup_tools/doctor.rs`'s `the_doctor_*` tests, through `backup_lines` (opens, not
-//!   connected, a password that doesn't open it, unreadable, another drive than the one added,
-//!   its last check's problem, old backups not removed, unopened while a run or a reconnect is
-//!   out, still checked, records unreadable; none yet, just now, days ago); no drive yet and
+//!   connected, connected without its backups, a password that doesn't open it, unreadable,
+//!   another drive than the one added, its last check's problem, old backups not removed,
+//!   unopened while a run or a reconnect is out, still checked, records unreadable; none yet, just now, days ago); no drive yet and
 //!   none yet in `core/doctor_tool.rs`. As `lil` prints them: opens, a password that doesn't open
 //!   it, unreadable, not connected, the tool's and the newest backup's lines,
 //!   `cli/backup_cli.rs` `lil_doctors_backup_lines_name_nothing_internal`; the line it says

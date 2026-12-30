@@ -593,7 +593,8 @@ fn run_skips_a_drive_that_isnt_connected_while_another_is() {
 
 /// Only an unplugged drive is skipped. One that is plugged in but whose backup folder is gone or
 /// holds another's marker, or that a copy on another volume stands for, is tried and says why it
-/// failed, and the other drive is still backed up: exit 1.
+/// failed, and the other drive is still backed up: exit 1. `lil backup status` says too which of
+/// them is connected.
 #[test] // spec: OPS-051, OPS-078
 fn run_never_skips_a_drive_at_fault() {
     let d = Drives::new(&["BLUE", "RED"], &[]);
@@ -613,14 +614,26 @@ fn run_never_skips_a_drive_at_fault() {
                 write_file(&d.volumes, rows.to_string().as_bytes());
             }
         }
+        let (says, now) = if case == "copy elsewhere" {
+            (
+                "BLUE: The backup drive BLUE isn't connected. Connect it, then back up again.",
+                "BLUE: No backups yet; not connected",
+            )
+        } else {
+            (
+                "BLUE: The backup drive BLUE is connected, but LILITH's backups aren't on it. \
+                 Nothing was written to it.",
+                "BLUE: No backups yet; Connected, but its backups weren't found",
+            )
+        };
+        let out = d.env.lil(&["backup", "status"]);
+        printed_words("lil backup status", &out);
+        assert_eq!(out.stdout.lines().nth(1), Some(now), "{case}: {out:?}");
         let out = d.env.lil(&["backup", "run"]);
         assert_eq!(out.code, 1, "{case}: {out:?}");
         assert_eq!(
             outcome_lines(&out.stdout),
-            [
-                "BLUE: The backup drive BLUE isn't connected. Connect it, then back up again.",
-                "Backed up to RED: 1.5 KiB added."
-            ],
+            [says, "Backed up to RED: 1.5 KiB added."],
             "{case}: {out:?}"
         );
         if case == "folder gone" {

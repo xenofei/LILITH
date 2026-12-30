@@ -555,41 +555,6 @@ fn spec_of(code: &str) -> &'static CodeSpec {
         .unwrap_or(&codes::BACKUP_TOOL)
 }
 
-/// What a repository's `snapshots` folder holds ([`snapshot_files`]).
-enum SnapshotFiles {
-    /// There is no repository folder.
-    NoRepository,
-    /// No file (or no `snapshots` folder).
-    None,
-    /// A file at least: a backup.
-    Some,
-    /// The folder couldn't be read.
-    Unreadable,
-}
-
-/// What the `snapshots` folder of the repository folder `repo` holds: each file there is one
-/// backup, and none needs the password to be seen.
-fn snapshot_files(repo: &Path) -> SnapshotFiles {
-    use std::io::ErrorKind::NotFound;
-    match std::fs::metadata(lil_platform::fs::long_path(repo)) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => return SnapshotFiles::NoRepository,
-        Err(e) if e.kind() == NotFound => return SnapshotFiles::NoRepository,
-        Err(_) => return SnapshotFiles::Unreadable,
-    }
-    let mut entries = match std::fs::read_dir(lil_platform::fs::long_path(&repo.join("snapshots")))
-    {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == NotFound => return SnapshotFiles::None,
-        Err(_) => return SnapshotFiles::Unreadable,
-    };
-    match entries.next() {
-        None => SnapshotFiles::None,
-        Some(Ok(_)) => SnapshotFiles::Some,
-        Some(Err(_)) => SnapshotFiles::Unreadable,
-    }
-}
-
 /// Runs `f` off the async threads.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::task::spawn_blocking(f)
@@ -959,6 +924,7 @@ impl Backups {
             let found = drive::find(&record.drive(), &volumes);
             let seen = matches!(found, Found::Here(_));
             let away = drive::away(&record.drive(), &found, &volumes);
+            let backups_missing = drive::backups_missing(&record.drive(), &found, &volumes);
             if seen {
                 if let Err(e) = records::set_seen(db, &record.id, now).await {
                     tracing::warn!(destination = %record.id, kind = e.kind(), "the backup drive's last sighting can't be recorded");
@@ -990,6 +956,7 @@ impl Backups {
                 learned,
                 seen,
                 away,
+                backups_missing,
                 checking,
                 workspace_ok,
             });

@@ -112,6 +112,8 @@ pub struct DestinationStatus {
     pub seen: bool,
     /// It is merely away ([`super::drive::away`]); with `seen` false too, it is at fault.
     pub away: bool,
+    /// It is connected without its backups ([`super::drive::backups_missing`]).
+    pub backups_missing: bool,
     pub last_seen: Option<String>,
     pub last_ok: Option<String>,
     pub last_run: Option<LastRunStatus>,
@@ -142,6 +144,8 @@ pub struct Known {
     pub seen: bool,
     /// [`DestinationStatus::away`].
     pub away: bool,
+    /// [`DestinationStatus::backups_missing`].
+    pub backups_missing: bool,
     /// [`DestinationStatus::checking`].
     pub checking: bool,
     /// When the newest backup of the workspace asked about to it was saved; with no workspace
@@ -339,6 +343,7 @@ fn destination(k: &Known, paths: bool) -> DestinationStatus {
         label: k.record.label.clone(),
         seen: k.seen,
         away: k.away,
+        backups_missing: k.backups_missing,
         last_seen: rfc3339(k.learned.last_seen),
         last_ok: rfc3339(k.learned.last_ok),
         last_run: k.learned.last_run.as_ref().map(|r| {
@@ -392,6 +397,7 @@ mod tests {
             learned: Learned::default(),
             seen: true,
             away: false,
+            backups_missing: false,
             checking: false,
             workspace_ok: None,
         }

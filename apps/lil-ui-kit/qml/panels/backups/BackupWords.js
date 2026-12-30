@@ -136,7 +136,7 @@ function destinationLines(core, d, nowMs, elsewhereOk) {
     if (d.protection === "this PC")
         add("Protection: a drive at this PC")
     if (!d.seen)
-        add("Not connected", "warning")
+        add(d.backups_missing ? "Connected, but its backups weren't found" : "Not connected", "warning")
     const awayDays = d.away && elsewhereOk && nowMs - Date.parse(elsewhereOk) < 7 * dayMs ? 30 : 7
     if (d.last_ok && !d.seen && (!d.last_seen || nowMs - Date.parse(d.last_seen) >= awayDays * dayMs))
         add("Backup drive not seen for " + awayDays + " days", "warning")

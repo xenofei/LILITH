@@ -45,6 +45,11 @@ const MESSAGE_BUILDERS: &[Builder] = &[
         messages: &[("backup.destination_missing", &["missing_message"])],
     },
     Builder {
+        name: "backups_missing_message",
+        files: &["crates/lil-core/src/backup/run.rs"],
+        messages: &[("backup.destination_missing", &["backups_missing_message"])],
+    },
+    Builder {
         name: "wrong_password_message",
         files: &["crates/lil-core/src/backup/run.rs"],
         messages: &[("backup.wrong_password", &["wrong_password_message"])],
@@ -1117,6 +1122,7 @@ fn every_warning_status_line_is_appendix_ls() {
         },
         seen: true,
         away: false,
+        backups_missing: false,
         checking: false,
         workspace_ok: Some(NOW - ago),
     };

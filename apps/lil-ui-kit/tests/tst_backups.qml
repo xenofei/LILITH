@@ -420,6 +420,22 @@ TestCase {
             compare(card(i).removeButton.text, "Remove…")
     }
 
+    // A drive that is plugged in without its backups isn't called unplugged; a core that doesn't
+    // say so yet gets the words of one that isn't connected.
+    function test_a_connected_drive_without_its_backups_says_so() { // spec: OPS-051, APP-133
+        const gone = over => Shapes.backupDestination(blue, "Blue drive", Object.assign({seen: false}, over))
+        for (const [destination, line] of [
+                 [gone({backups_missing: true}), "Connected, but its backups weren't found"],
+                 [gone({backups_missing: undefined}), "Not connected"],
+                 [gone({away: true}), "Not connected"]]) {
+            // A new core numbers its calls from the start again.
+            answered = {}
+            const panel = loaded(makeCore(), [destination]).panel
+            tryCompare(panel.cardRepeater, "count", 1)
+            compare(cardLines(panel.cardRepeater.itemAt(0)).slice(3), [line])
+        }
+    }
+
     // A drive away for a while warns after 7 days, or after 30 while another drive's last backup is
     // under 7 days old (two drives used in turn). One at fault, not merely away, has 7 days always.
     function test_a_drive_used_in_turn_may_be_away_for_30_days() { // spec: OPS-085, APP-133

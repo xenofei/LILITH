@@ -19,7 +19,7 @@ fn add_two_drives(fx: &Fx, app: &mut TestApp) -> (Value, Value) {
 }
 
 #[allow(clippy::disallowed_methods)] // a folder of the test's own drive
-fn renamed(from: &Path, to: &Path) {
+pub(super) fn renamed(from: &Path, to: &Path) {
     std::fs::rename(from, to).unwrap();
 }
 
@@ -91,8 +91,8 @@ fn a_run_leaves_out_a_drive_that_isnt_connected_while_another_is() {
     fx.stop();
 }
 
-/// The ways a drive can be found, each with another drive here: whether the status calls it `seen`
-/// or merely `away`, whether a run with no drive named leaves it out, and whether its failure
+/// The ways a drive can be found, each with another drive here: whether the status calls it `seen`,
+/// merely `away` or connected with its `backups_missing`, what a run says of it, whether a run with no drive named leaves it out, and whether its failure
 /// still makes the status `failed` once the other has a later backup. Only an unplugged drive is
 /// left out and forgiven, also once it is plugged in again. One that is plugged in with a broken
 /// repository, its backup folder gone or another's marker, and a copy of it on another volume, are
@@ -104,6 +104,9 @@ fn only_an_unplugged_drive_is_left_out_and_forgiven() {
     let mut app = fx.app();
     let (first, second) = add_two_drives(&fx, &mut app);
     let missing = json!("backup.destination_missing");
+    let not_connected = "The backup drive BLUE isn't connected. Connect it, then back up again.";
+    let without_backups = "The backup drive BLUE is connected, but LILITH's backups aren't on it. \
+                           Nothing was written to it.";
     let folder = fx.drive.root.join(BACKUPS_FOLDER);
     let aside = fx.drive.root.join("aside");
     let marker = folder.join(REPO_ID).join(MARKER_FILE);
@@ -116,13 +119,13 @@ fn only_an_unplugged_drive_is_left_out_and_forgiven() {
         let job = run_backup_with(app, json!({"destination": second}));
         assert_eq!(job["status"], "succeeded", "{job}");
     };
-    for (case, seen, away) in [
-        ("here", true, false),
-        ("unplugged", false, true),
-        ("repository broken", true, false),
-        ("folder gone", false, false),
-        ("marker of another", false, false),
-        ("copy elsewhere", false, false),
+    for (case, seen, away, backups_missing, says) in [
+        ("here", true, false, false, ""),
+        ("unplugged", false, true, false, not_connected),
+        ("repository broken", true, false, false, without_backups),
+        ("folder gone", false, false, true, without_backups),
+        ("marker of another", false, false, true, without_backups),
+        ("copy elsewhere", false, false, false, not_connected),
     ] {
         fx.drive
             .mounted
@@ -150,6 +153,8 @@ fn only_an_unplugged_drive_is_left_out_and_forgiven() {
             missing.clone()
         };
         assert_eq!(job["error"]["code"], ended, "{case}: {job}");
+        let said = job["error"]["message"].as_str().unwrap_or_default();
+        assert_eq!(said, says, "{case}: {job}");
         // With none named.
         fx.clock.advance(Duration::from_secs(60));
         let job = run_backup(&mut app);
@@ -163,8 +168,8 @@ fn only_an_unplugged_drive_is_left_out_and_forgiven() {
         let s = status(&mut app);
         let d = &s["destinations"][0];
         assert_eq!(
-            (&d["seen"], &d["away"]),
-            (&json!(seen), &json!(away)),
+            (&d["seen"], &d["away"], &d["backups_missing"]),
+            (&json!(seen), &json!(away), &json!(backups_missing)),
             "{case}: {s}"
         );
         let fault = !(case == "here" || away);

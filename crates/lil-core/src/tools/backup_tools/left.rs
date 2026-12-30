@@ -12,11 +12,11 @@ use tokio_util::sync::CancellationToken;
 
 use super::sheet::OpenAdd;
 use super::{
-    ADD_SETTLING, ADD_UNDOING, Backups, KEYS_UNKNOWN, NOTHING_ADDED, SnapshotFiles, blocking,
-    drive_here, snapshot_files, still_checking_message, volume_here,
+    ADD_SETTLING, ADD_UNDOING, Backups, KEYS_UNKNOWN, NOTHING_ADDED, blocking, drive_here,
+    still_checking_message, volume_here,
 };
 use crate::backup::adding;
-use crate::backup::drive::{self, BACKUPS_FOLDER};
+use crate::backup::drive::{self, BACKUPS_FOLDER, SnapshotFiles};
 use crate::backup::records::{self, DEFAULT_LABEL, Record};
 use crate::backup::restic::{self, Message, RepoAddr};
 use crate::backup::secret::entry;
@@ -742,7 +742,7 @@ impl Backups {
         let repo = root.join(BACKUPS_FOLDER).join(&mark.repo_id);
         let files = {
             let repo = repo.clone();
-            blocking(move || snapshot_files(&repo)).await
+            blocking(move || drive::snapshot_files(&repo)).await
         };
         match files {
             SnapshotFiles::NoRepository => return Some(false),

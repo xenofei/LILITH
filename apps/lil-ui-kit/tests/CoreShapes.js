@@ -882,8 +882,8 @@ codes["tool.unknown"] = ["user_fixable", "after_resolve"]
 // `monthly_cost` null, `protection` "this PC"; `last_run` null until a run, `last_seen`/`last_ok`
 // RFC 3339 UTC or null; `checking` true only for a new drive LILITH is still checking.
 function backupDestination(id, label, over) {
-    return Object.assign({id: id, kind: "drive", label: label, seen: true, away: false, last_seen: null, last_ok: null,
-                          last_run: null, size_bytes: null, pending_copies: 0, monthly_cost: null,
+    return Object.assign({id: id, kind: "drive", label: label, seen: true, away: false, backups_missing: false, last_seen: null,
+                          last_ok: null, last_run: null, size_bytes: null, pending_copies: 0, monthly_cost: null,
                           protection: "this PC", checking: false}, over || {})
 }
 

@@ -714,12 +714,18 @@ async fn the_checks_before_restic_stop_the_run_with_their_codes() {
 
 /// restic's exit code 10 means a drive pulled out in the middle or a broken repository on one that
 /// is there: the run records which, at the first pass, the second and the removal of old backups.
+/// Its words go by the same look, and say that nothing was written only when nothing was, and that
+/// the backups aren't there only when no file of one is.
 /// A drive that is merely away after a failure of another kind isn't, until a run succeeds.
 #[tokio::test] // spec: OPS-051, APP-134
 async fn a_run_records_whether_its_drive_was_merely_away() {
     let _one = ONE.lock().await;
     let f = Fixture::new().await;
     let here = || Some(vec![DRIVE_DISK]);
+    let not_connected =
+        "The backup drive Blue drive isn't connected. Connect it, then back up again.";
+    let without_backups = "The backup drive Blue drive is connected, but LILITH's backups aren't on \
+                           it. Nothing was written to it.";
     for (phase, step) in [
         (Phase::Backup, &["backup"][..]),
         (Phase::SecondPass, &["backup", "--parent"][..]),
@@ -742,15 +748,23 @@ async fn a_run_records_whether_its_drive_was_merely_away() {
             );
             let last = f.learned().await.last_run.unwrap();
             assert_eq!(last.away, pulled, "{step:?}: {last:?}");
+            let says = if phase == Phase::Backup && !pulled {
+                without_backups
+            } else {
+                not_connected
+            };
+            assert_eq!(result.message.as_deref(), Some(says), "{step:?}, {pulled}");
+            assert_eq!(last.message, result.message);
             *f.volume.lock().unwrap() = here();
             f.script(&[]);
             assert_eq!(f.run().await.code, None);
         }
     }
 
-    // A broken repository, then the drive in the drawer.
+    // A broken repository, a backup's file still in it, then the drive in the drawer.
     f.script(&[row(&["backup"], &[], 10)]);
-    f.run().await;
+    write_file(&f.repo.join("snapshots").join("1111aaaa"), b"a backup");
+    assert_eq!(f.run().await.message.as_deref(), Some(not_connected));
     *f.volume.lock().unwrap() = None;
     f.run().await;
     assert!(!f.learned().await.last_run.unwrap().away);
