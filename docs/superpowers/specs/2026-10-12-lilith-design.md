@@ -4832,6 +4832,7 @@ This appendix records the names and formats that plan 4e implements for Point an
   - after "Resend with pictures masked", `window-<n>.masked.png` and `pick-<n>.masked.png` beside them: the same pictures with every rectangle of the window's `picture_rects` blacked out, in a crop as far as the rectangle falls inside it;
   - `replies.jsonl`, one line per reply, appended; a reply never edits `note.json`;
   - `note.lock`, the note's exclusive lock: every save, send, reply and move holds it for its whole read, check and write, so the app, the worker and `lil dev notes mark` never write the note at once;
+  - (plan RF) a write of `note.json` or `state.json` replaces the whole file, and Windows can take the file's name away for a moment while it does. So a read without `note.lock` that finds either one missing, or is refused it, looks again for up to 100 ms before it says that there is no such note, while the note's folder is there; a list looks again for all such notes together, within one such wait. A note whose folder is gone is "not found" at once;
   - the files attached with `lil note --attach`, copied in;
   - `run/`, written by the runner: `report.json`, `diff.patch` (the change through the scrub, ARCH-121, for what leaves the PC; the panel never shows it), `checks.json`, `before-<n>.png`, `after-<n>.png` and `log.jsonl`, the model's events as they arrive.
 - **`note.json` v1** (QA-093). One JSON object. Times are RFC 3339 in UTC.

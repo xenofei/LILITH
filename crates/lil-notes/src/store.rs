@@ -99,6 +99,9 @@ struct Reply<'a> {
     text: &'a str,
 }
 
+/// A note and where it is now.
+type Got = (Note, StateRecord);
+
 /// The note folders of one channel.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -314,16 +317,19 @@ impl Store {
     }
 
     /// Every note in the store, oldest first. A folder that isn't a readable note is passed
-    /// over.
+    /// over; all of them together cost one short wait ([`Store::get_all`]).
     pub fn list(&self) -> Vec<Summary> {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return Vec::new();
         };
-        let mut list: Vec<Summary> = entries
-            .filter_map(|entry| {
-                let name = entry.ok()?.file_name();
-                let id = NoteId::parse(name.to_str()?).ok()?;
-                let (note, record) = self.get(&id).ok()?;
+        let ids = entries
+            .filter_map(|entry| NoteId::parse(entry.ok()?.file_name().to_str()?).ok())
+            .collect();
+        let mut list: Vec<Summary> = self
+            .get_all(ids, &wait_out_replace)
+            .into_iter()
+            .filter_map(|(id, got)| {
+                let (note, record) = got.ok()?;
                 let restored = self.restored(&id);
                 Some(Summary {
                     id,
@@ -355,19 +361,64 @@ impl Store {
     }
 
     /// The note and its state, read without its lock: a file another process is replacing just
-    /// then is read again ([`Store::read_again`]).
+    /// then is read again ([`Store::get_all`]).
     pub fn get(&self, id: &NoteId) -> Result<(Note, StateRecord)> {
         self.get_waiting(id, &wait_out_replace)
     }
 
-    /// [`Store::get`], with `wait` between two reads of a file.
-    fn get_waiting(
+    /// [`Store::get`], with `wait` between two reads.
+    fn get_waiting(&self, id: &NoteId, wait: &dyn Fn(Instant) -> bool) -> Result<Got> {
+        let (_, got) = self
+            .get_all(vec![id.clone()], wait)
+            .pop()
+            .expect("one note asked for, one answer");
+        got
+    }
+
+    /// The notes `ids`, in no order. Those a file of which may be being replaced
+    /// ([`Store::may_be_replaced`]) are all read again together until `wait`, given the time of
+    /// the first look's end, says to stop, so notes that are broken for good cost one wait in all.
+    fn get_all(
         &self,
-        id: &NoteId,
+        ids: Vec<NoteId>,
         wait: &dyn Fn(Instant) -> bool,
-    ) -> Result<(Note, StateRecord)> {
+    ) -> Vec<(NoteId, Result<Got>)> {
+        let mut done = Vec::new();
+        let mut unread = ids;
+        let mut start = None;
+        loop {
+            let (missing, read): (Vec<_>, Vec<_>) = unread
+                .into_iter()
+                .map(|id| {
+                    let got = self.read_note(&id);
+                    (id, got)
+                })
+                .partition(|(id, got)| self.may_be_replaced(id, got));
+            done.extend(read);
+            if missing.is_empty() || !wait(*start.get_or_insert_with(Instant::now)) {
+                done.extend(missing);
+                return done;
+            }
+            unread = missing.into_iter().map(|(id, _)| id).collect();
+        }
+    }
+
+    /// Whether `got` may only say that another process is replacing a file of the note: "not
+    /// found" or "access denied", with the note's folder there. The folder is never replaced, so a
+    /// note without one is gone. `note.json` can't tell: its own name may be the one missing.
+    fn may_be_replaced(&self, id: &NoteId, got: &Result<Got>) -> bool {
+        let passing = match got {
+            Err(NoteError::NotFound(_)) => true,
+            Err(NoteError::Io(_, e)) => e.kind() == io::ErrorKind::PermissionDenied,
+            _ => false,
+        };
+        passing && self.note_dir(id).is_dir()
+    }
+
+    /// The note and its state, each file read once.
+    fn read_note(&self, id: &NoteId) -> Result<Got> {
         let path = self.note_dir(id).join(NOTE_JSON);
-        let bytes = self.read_again(id, &path, wait)?;
+        let bytes = read(id, &path)?;
         let note = Note::from_json(&bytes).map_err(|e| match e {
             NoteError::Json(_, e) => NoteError::Json(path.clone(), e),
             e => e,
@@ -375,34 +426,7 @@ impl Store {
         if note.id != *id {
             return Err(NoteError::BadId(note.id.to_string()));
         }
-        let path = self.note_dir(id).join(STATE_JSON);
-        let bytes = self.read_again(id, &path, wait)?;
-        let record = serde_json::from_slice(&bytes).map_err(|e| NoteError::Json(path, e))?;
-        Ok((note, record))
-    }
-
-    /// [`read`] of `path`, a file of the note's folder, while another process may be replacing
-    /// it: "not found" and "access denied" are tried again until `wait` says to stop, while the
-    /// note's `note.json` exists. A note that is gone is "not found" at once.
-    fn read_again(
-        &self,
-        id: &NoteId,
-        path: &Path,
-        wait: &dyn Fn(Instant) -> bool,
-    ) -> Result<Vec<u8>> {
-        let note = self.note_dir(id).join(NOTE_JSON);
-        let start = Instant::now();
-        loop {
-            let got = read(id, path);
-            let passing = match &got {
-                Err(NoteError::NotFound(_)) => true,
-                Err(NoteError::Io(_, e)) => e.kind() == io::ErrorKind::PermissionDenied,
-                _ => false,
-            };
-            if !passing || !note.exists() || !wait(start) {
-                return got;
-            }
-        }
+        Ok((note, self.read_state(id)?))
     }
 
     /// Takes the note's lock, waiting up to [`LOCK_WAIT`] for another process to let go of it.
@@ -515,8 +539,8 @@ impl Store {
         Ok(())
     }
 
-    /// `state.json`, read under the note's lock: a missing file is "not found" at once, as a new
-    /// draft's is.
+    /// `state.json`, read once: a missing file is "not found" at once, as a new draft's is under
+    /// the note's lock.
     pub(crate) fn read_state(&self, id: &NoteId) -> Result<StateRecord> {
         let path = self.note_dir(id).join(STATE_JSON);
         let bytes = read(id, &path)?;
@@ -1102,6 +1126,55 @@ mod tests {
             let err = store.get(&note.id).unwrap_err();
             assert!(matches!(err, NoteError::NotFound(_)), "{name}: {err}");
         }
+    }
+
+    /// The name of `note.json` can be gone for the read and for whatever is looked at after it.
+    #[test] // spec: QA-094
+    fn a_note_file_missing_for_a_moment_is_read_again() {
+        let (_tmp, store) = store();
+        let note = sample(Kind::Change, Small);
+        store.save_draft(&note).unwrap();
+        let folder = store.note_dir(&note.id);
+        let (file, aside) = (folder.join(NOTE_JSON), folder.join("aside"));
+        std::fs::rename(&file, &aside).unwrap();
+        // The other process finishes its replace while the read waits, however long that takes.
+        let got = store.get_waiting(&note.id, &|_| {
+            std::fs::rename(&aside, &file).unwrap();
+            true
+        });
+        assert_eq!(got.unwrap().0.text, note.text);
+
+        // A note whose folder is gone is waited for not at all.
+        std::fs::remove_dir_all(&folder).unwrap();
+        let err = store
+            .get_waiting(&note.id, &|_| panic!("waited for a note that is gone"))
+            .unwrap_err();
+        assert!(matches!(err, NoteError::NotFound(_)), "{err}");
+    }
+
+    /// A list with several notes that can't be read waits once, not once for each.
+    #[test] // spec: QA-094
+    fn notes_missing_for_a_moment_are_waited_for_together() {
+        let (_tmp, store) = store();
+        let notes = [sample(Kind::Change, Small), sample(Kind::Change, Small)];
+        let files = notes.each_ref().map(|note| {
+            store.save_draft(note).unwrap();
+            let file = store.note_dir(&note.id).join(NOTE_JSON);
+            let aside = file.with_file_name("aside");
+            std::fs::rename(&file, &aside).unwrap();
+            (file, aside)
+        });
+        let waits = std::cell::Cell::new(0);
+        let got = store.get_all(notes.iter().map(|n| n.id.clone()).collect(), &|_| {
+            waits.set(waits.get() + 1);
+            for (file, aside) in &files {
+                std::fs::rename(aside, file).unwrap();
+            }
+            true
+        });
+        assert_eq!(waits.get(), 1);
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|(_, got)| got.is_ok()), "{got:?}");
     }
 
     #[test] // spec: QA-092
