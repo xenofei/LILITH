@@ -14,6 +14,8 @@
 
 use serde_json::{Map, Value};
 
+use crate::engines::config::is_flag;
+
 /// The model file extensions (Appendix F): the inventory's files, the references' values.
 pub const MODEL_EXTENSIONS: [&str; 7] = [
     ".safetensors",
@@ -115,28 +117,12 @@ pub fn apply_node_replacements(graph: &mut Value, map: &Value) -> Vec<(String, S
     applied
 }
 
-/// The flags with which ComfyUI looks for models outside `<root>\models` (its
-/// `cli_args.py`): with any of them the model check is skipped.
-pub const OTHER_MODEL_PATH_FLAGS: [&str; 3] = [
-    "--extra-model-paths-config",
-    "--models-directory",
-    "--base-directory",
-];
-
-/// The shortest abbreviation of each of [`OTHER_MODEL_PATH_FLAGS`] that the check takes:
-/// ComfyUI's argparse accepts any unambiguous prefix.
-const OTHER_MODEL_PATH_STEMS: [&str; 3] = ["--extra-model", "--models", "--base"];
-
-/// Whether the command line `args` holds one of [`OTHER_MODEL_PATH_FLAGS`], whole or
-/// abbreviated as argparse allows (`--base-dir`), as `--flag value` or `--flag=value`.
-pub fn names_other_model_paths(args: &[String]) -> bool {
-    args.iter().any(|a| {
-        let name = a.split_once('=').map_or(a.as_str(), |(n, _)| n);
-        OTHER_MODEL_PATH_FLAGS
-            .iter()
-            .zip(OTHER_MODEL_PATH_STEMS)
-            .any(|(flag, stem)| name.starts_with(stem) && flag.starts_with(name))
-    })
+/// Whether the command line `args` moves ComfyUI's own model folders out of `<root>\models`,
+/// in any spelling its parser takes ([`is_flag`]). The inventory doesn't follow that, so the
+/// model check is skipped; the folders of extra paths files it knows.
+pub fn moves_the_model_folders(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| is_flag(a, "--base-directory") || is_flag(a, "--models-directory"))
 }
 
 /// `items` joined by newlines: at most `max_items` of them, whole items only, at most
@@ -297,31 +283,26 @@ mod tests {
     }
 
     #[test] // spec: CORE-018
-    fn other_model_path_flags_are_found_in_either_form() {
+    fn flags_that_move_the_model_folders_are_found_in_either_form() {
         let args = |a: &[&str]| a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-        assert!(names_other_model_paths(&args(&[
+        assert!(moves_the_model_folders(&args(&[
             "main.py",
             "--base-directory",
             "D:\\c"
         ])));
-        assert!(names_other_model_paths(&args(&[
-            "--extra-model-paths-config=x.yaml"
-        ])));
-        assert!(names_other_model_paths(&args(&["--models-directory", "m"])));
-        assert!(!names_other_model_paths(&args(&[
-            "--base-directoryx",
-            "--port",
-            "8188"
-        ])));
+        assert!(moves_the_model_folders(&args(&["--models-directory", "m"])));
         // Abbreviated, as argparse accepts.
-        for abbreviated in ["--base-dir", "--models-dir=m", "--extra-model", "--base"] {
+        for abbreviated in ["--base-dir", "--models-dir=m", "--base"] {
             assert!(
-                names_other_model_paths(&args(&[abbreviated])),
+                moves_the_model_folders(&args(&[abbreviated])),
                 "{abbreviated}"
             );
         }
-        assert!(!names_other_model_paths(&args(&[
-            "--ba", "--model", "--extra"
+        assert!(!moves_the_model_folders(&args(&[
+            "--base-directoryx",
+            "--port",
+            "8188",
+            "--extra-model-paths-config=x.yaml",
         ])));
     }
 

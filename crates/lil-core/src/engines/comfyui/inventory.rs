@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use lil_parse::{Family, HeaderError};
-use lil_platform::fs::Probe;
+use lil_platform::fs::{Probe, SystemProbe};
 use lil_protocol::{ErrorBody, codes};
 use lil_schema::hex;
 use schemars::JsonSchema;
@@ -44,7 +44,7 @@ use super::graph::ModelRef;
 use super::hash_cache::{Fresh, Row, by_identity, known_row, read_rows, same_file, write_rows};
 use super::model_folders::{ModelFolders, model_folders};
 use super::model_unread::{self, Unread};
-use super::model_walk::{Walked, identity_key, walk, walk_all};
+use super::model_walk::{Walked, identity_key, walk_all};
 use crate::engines::{ENGINES_MODULE, Engines};
 use crate::jobs::{
     EngineKind, JobCtx, JobDone, JobFailure, JobFuture, JobHandler, JobSpec, Lane, Priority,
@@ -302,16 +302,16 @@ pub async fn scan(
     Ok(Scan { files, unread })
 }
 
-/// The paths below `models_dir` of its model files (as [`ModelFile::path`]), found by walking
-/// it again with no hashing: the model check looks here before it refuses a reference the
-/// inventory doesn't hold (a model added while ComfyUI runs). Reads folders only: call it off
-/// the runtime's threads.
-pub fn list_paths(models_dir: &Path, probe: &dyn Probe) -> Vec<String> {
-    walk(models_dir, probe)
-        .files
-        .into_iter()
-        .map(|f| f.rel)
-        .collect()
+/// The paths ([`ModelFile::path`]) of the model files of the ComfyUI in `root` with the command
+/// line `args`, found by looking at its folders again with no hashing: the model check does so
+/// before it refuses a reference the inventory doesn't hold (a model added while ComfyUI runs).
+/// `None` when something couldn't be read: any model may be there. Call it off the runtime's
+/// threads.
+pub(super) fn list_paths(root: &Path, args: &[String]) -> Option<Vec<String>> {
+    let folders = model_folders(root, args);
+    let walked = walk_all(&root.join("models"), &folders, &SystemProbe);
+    let all_read = folders.unread.is_empty() && walked.unreadable.iter().all(|u| u.why.is_none());
+    all_read.then(|| walked.files.into_iter().map(|f| f.rel).collect())
 }
 
 /// Opens `path` once through `probe` and reads its family (a header format only, never a

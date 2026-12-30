@@ -975,7 +975,7 @@ fn gone_graph() -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-018
-async fn model_check_is_skipped_without_a_refreshed_inventory_or_with_extra_model_paths() {
+async fn model_check_is_skipped_without_a_refreshed_inventory_or_with_an_unread_paths_file() {
     // No inventory refreshed yet.
     let env = TestEnv::new();
     let fake = FakeComfy::start();
@@ -999,17 +999,17 @@ async fn model_check_is_skipped_without_a_refreshed_inventory_or_with_extra_mode
     assert_eq!(posted(&fake).len(), 1, "no root: posted");
     drop(rig);
 
-    // `<root>\extra_model_paths.yaml`: models may live elsewhere.
+    // An `<root>\extra_model_paths.yaml` that can't be read: models may live elsewhere.
     let env = TestEnv::new();
     let fake = FakeComfy::start();
     attach(&env, &fake, true);
-    lil_testkit::files::write_file(&fake.root().join("extra_model_paths.yaml"), b"a: {}\n");
+    lil_testkit::files::write_file(&fake.root().join("extra_model_paths.yaml"), b"- a list\n");
     let rig = Rig::new(&env);
     rig.ready().await;
     rig.observed().await;
     let id = rig.submit(gone_graph()).await;
     assert_eq!(rig.done(&id).await.status, JobStatus::Succeeded);
-    assert_eq!(posted(&fake).len(), 1, "extra model paths: posted");
+    assert_eq!(posted(&fake).len(), 1, "unread paths file: posted");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-018
@@ -1310,7 +1310,7 @@ async fn model_check_is_skipped_when_comfyui_runs_with_other_model_paths() {
     let env = TestEnv::new();
     let fake = FakeComfy::start();
     attach(&env, &fake, true);
-    env.suite_toml_set("[engines.comfyui]\nextra_args = ['--extra-model-paths-config=x.yaml']\n");
+    env.suite_toml_set("[engines.comfyui]\nextra_args = ['--models-directory=m']\n");
     let rig = Rig::new(&env);
     rig.ready().await;
     rig.observed().await;

@@ -1,5 +1,6 @@
 //! ComfyUI's extra model folders, as the engine's own jobs meet them: what the inventory can't
-//! read is told to Diagnostics (CORE-130, QA-106).
+//! read is told to Diagnostics (CORE-130, QA-106), and the check of a graph's models knows the
+//! folders (CORE-018).
 
 use super::*;
 use lil_core::diagnostics::{Finding, State as FindingState};
@@ -147,6 +148,9 @@ async fn what_cannot_be_read_is_one_finding_until_a_scan_reads_everything() {
         ] {
             assert!(!kept.contains(hidden), "case {n}: {kept}");
         }
+        // The model may be where nobody could look.
+        let (done, posted) = run_lora(&watched.rig, &fake, "gone.safetensors").await;
+        assert_eq!((done.status, posted), (JobStatus::Succeeded, 1), "case {n}");
 
         watched.scan_again().await;
         let found = watched.findings();
@@ -161,6 +165,8 @@ async fn what_cannot_be_read_is_one_finding_until_a_scan_reads_everything() {
         let found = watched.findings();
         assert_eq!(found.len(), 1, "case {n}: {found:?}");
         assert_eq!(found[0].state, FindingState::VerifiedFixed, "case {n}");
+        let (done, posted) = run_lora(&watched.rig, &fake, "gone.safetensors").await;
+        assert_eq!((done.status, posted), (JobStatus::Failed, 1), "case {n}");
     }
 }
 
@@ -176,4 +182,47 @@ async fn an_extra_folder_that_is_not_there_is_no_finding() {
     );
     let watched = Watched::new(&env).await;
     assert_eq!(watched.findings(), []);
+    // The model check can't tell, though: the folder's drive may be off.
+    let (done, _) = run_lora(&watched.rig, &fake, "gone.safetensors").await;
+    assert_eq!(done.status, JobStatus::Succeeded);
+}
+
+/// Runs a graph with the LoRA `name`; how its job ended, and how many graphs ComfyUI has now.
+async fn run_lora(rig: &Rig, fake: &FakeComfy, name: &str) -> (JobSummary, usize) {
+    let lora = json!({"class_type": "LoraLoader", "inputs": {"lora_name": name}});
+    let id = rig.submit(graph_with(json!({ "3": lora }))).await;
+    (rig.done(&id).await, posted(fake).len())
+}
+
+/// A graph names a model of an extra folder as ComfyUI lists it, by its path below the folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-018, CORE-130
+async fn the_model_check_knows_the_extra_folders() {
+    let env = TestEnv::new();
+    let fake = FakeComfy::start();
+    attach(&env, &fake, true);
+    let shared = fake.root().join("shared");
+    let yaml = fake.root().join("extra_model_paths.yaml");
+    write_file(&yaml, b"a:\n  loras: shared\n");
+    write_file(&shared.join(r"sub\listed.safetensors"), b"1");
+    let rig = Rig::new(&env);
+    rig.ready().await;
+    rig.observed().await;
+
+    let (done, posted) = run_lora(&rig, &fake, r"sub\listed.safetensors").await;
+    assert_eq!((done.status, posted), (JobStatus::Succeeded, 1), "listed");
+
+    write_file(&shared.join(r"sub\later.safetensors"), b"2");
+    let (done, posted) = run_lora(&rig, &fake, r"sub\later.safetensors").await;
+    assert_eq!((done.status, posted), (JobStatus::Succeeded, 2), "added");
+
+    let (done, posted) = run_lora(&rig, &fake, "gone.safetensors").await;
+    assert_eq!((done.status, posted), (JobStatus::Failed, 2), "nowhere");
+    let error = done.error.unwrap();
+    assert_eq!(error.code, "comfyui.execution_failed");
+    assert_eq!(error.detail.unwrap().text, "gone.safetensors");
+
+    // What the inventory read can't be read now, so the model may be there.
+    write_file(&yaml, b"- a list\n");
+    let (done, posted) = run_lora(&rig, &fake, "gone.safetensors").await;
+    assert_eq!((done.status, posted), (JobStatus::Succeeded, 3), "unread");
 }

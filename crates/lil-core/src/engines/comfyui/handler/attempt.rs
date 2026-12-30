@@ -138,8 +138,8 @@ impl Attempt<'_> {
     /// partner nodes fail with `comfyui.partner_nodes` (until plan 6b), their classes as
     /// untrusted detail; model references the inventory doesn't hold fail with
     /// `comfyui.execution_failed`, checked only when `root` is known, the inventory was
-    /// refreshed since the engine became ready, and `<root>\extra_model_paths.yaml` doesn't
-    /// exist (models may live elsewhere then).
+    /// refreshed since the engine became ready and read everything there is, and ComfyUI's own
+    /// model folders are in `root` (models may be elsewhere otherwise).
     async fn check_graph(&self, graph: &Value) -> Result<(), JobFailure> {
         let info = self
             .comfy
@@ -170,32 +170,31 @@ impl Attempt<'_> {
         let Some(inventory) = self.comfy.current_inventory() else {
             return Ok(());
         };
-        // Models may live elsewhere then.
+        // The model may be where the inventory didn't look.
         let extra_args = self
             .comfy
             .config()
             .map(|c| c.extra_args.clone())
             .unwrap_or_default();
-        if root.join("extra_model_paths.yaml").exists()
-            || graph::names_other_model_paths(&extra_args)
-            || graph::names_other_model_paths(&inventory.argv)
+        if !inventory.unread.is_empty()
+            || graph::moves_the_model_folders(&extra_args)
+            || graph::moves_the_model_folders(&inventory.argv)
         {
             return Ok(());
         }
         let refs = graph::model_refs(&checked);
         let mut missing = graph::missing_models(&refs, &inventory.paths());
         if !missing.is_empty() {
-            // A model added since the inventory: the folder is looked at again, names only,
-            // before anything is refused.
-            let models = root.join("models");
+            // A model added since the inventory: the folders are looked at again, names only,
+            // before anything is refused. A look that can't tell, or panics, refuses nothing.
+            let (root, args) = (root.clone(), self.comfy.model_args());
             let now = tokio::task::spawn_blocking(move || {
-                crate::engines::comfyui::inventory::list_paths(
-                    &models,
-                    &lil_platform::fs::SystemProbe,
-                )
+                crate::engines::comfyui::inventory::list_paths(&root, &args)
             })
-            .await
-            .unwrap_or_default();
+            .await;
+            let Ok(Some(now)) = now else {
+                return Ok(());
+            };
             missing = graph::missing_models(&refs, &now);
         }
         if missing.is_empty() {
@@ -206,8 +205,8 @@ impl Attempt<'_> {
             error(
                 &codes::COMFYUI_EXECUTION_FAILED,
                 format!(
-                    "The graph names {} model file(s) that ComfyUI's models folder doesn't \
-                     hold (listed in the detail); nothing was sent. engines.status shows the \
+                    "The graph names {} model file(s) that none of ComfyUI's model folders \
+                     holds (listed in the detail); nothing was sent. engines.status shows the \
                      inventory.",
                     missing.len()
                 ),
