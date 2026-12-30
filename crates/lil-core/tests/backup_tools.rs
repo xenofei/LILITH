@@ -36,6 +36,8 @@ mod replay;
 mod runs;
 #[path = "backup_tools/sheet.rs"]
 mod sheet;
+#[path = "backup_tools/two_drives.rs"]
+mod two_drives;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
