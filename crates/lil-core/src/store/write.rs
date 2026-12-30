@@ -516,7 +516,7 @@ pub fn lfs_pointer_oid(bytes: &[u8]) -> Option<String> {
 pub struct RecoveryReport {
     pub temps_removed: Vec<WsPath>,
     /// Temp files moved onto their missing targets: each held the only copy of a finished write,
-    /// whose rename a power cut lost.
+    /// whose rename a power cut lost. One kept as a conflict copy is in `conflicts_kept`.
     pub temps_restored: Vec<WsPath>,
     pub backups_restored: Vec<WsPath>,
     pub backups_removed: Vec<WsPath>,
@@ -3196,12 +3196,13 @@ impl Store {
     }
 
     /// Keeps a dead process's temp file that holds the content of a finished write, whose rename
-    /// a power cut lost after the pending row was cleared: its target has no row, its hash is
-    /// the generated one, and the target doesn't hold the same content. A missing target gets it
-    /// back; a target that holds anything else, or can't be compared (a placeholder, a link, a
-    /// folder), stays, and the content becomes a visible conflict copy. So does one whose target
-    /// the store wouldn't write ([`Store::resolve_loose_backup`] has the same checks). Links and
-    /// the legacy workspace data folder never get here: the walk leaves them out.
+    /// a power cut lost after the pending row was cleared: its hash is the generated one, and the
+    /// target doesn't hold the same content. A missing target gets it back; a target that holds
+    /// anything else, or can't be compared (a placeholder, a link, a folder), stays, and the
+    /// content becomes a visible conflict copy. So does one whose target the store wouldn't write
+    /// ([`Store::resolve_loose_backup`] has the same checks), and one whose missing target has a
+    /// pending row: the row is a later write's, and its own rules run on that target afterwards.
+    /// Links and the legacy workspace data folder never get here: the walk leaves them out.
     ///
     /// Returns whether the temp file was moved; `false` means that it can be removed.
     ///
@@ -3219,7 +3220,7 @@ impl Store {
         let io = |e: io::Error| StoreError::io(&rel, &e);
         let _held = self.lock_path(&rel).await;
         let (pending, generated) = self.own_hashes(&rel).await?;
-        let Some(generated) = generated.filter(|_| pending.is_empty()) else {
+        let Some(generated) = generated else {
             return Ok(false);
         };
         match self.see_hash(&temp.path).await.map_err(io)? {
@@ -3230,7 +3231,10 @@ impl Store {
         if check_component(&temp.target).is_ok() {
             match self.see_hash(&target).await.map_err(io)? {
                 Seen::Found(h) if h.sha256 == generated => return Ok(false),
-                Seen::Missing if self.writable_on_disk(&rel, Writer::Other).await.is_ok() => {
+                Seen::Missing
+                    if pending.is_empty()
+                        && self.writable_on_disk(&rel, Writer::Other).await.is_ok() =>
+                {
                     let (from, to) = (temp.path.clone(), target.clone());
                     match self
                         .fs_retry(None, move || fsops::move_new(&from, &to))

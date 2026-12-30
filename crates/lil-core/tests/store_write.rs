@@ -1550,6 +1550,53 @@ async fn a_lost_replace_keeps_the_new_content_as_a_conflict_copy() {
     }
 }
 
+/// The lost rename of a finished write under a later write that was stopped before its swap:
+/// that write's row says nothing about the earlier content, which is kept as a conflict copy
+/// unless the target holds it. It is never put back, since the row's own rules run on that
+/// target; the row is resolved, and the later write's own temp file removed.
+#[tokio::test(start_paused = true)] // spec: ARCH-074, QA-011
+async fn a_lost_rename_under_a_later_write_keeps_the_only_copy() {
+    use lil_core::state::Pending;
+    let (dead, _child) = exited_pid();
+    for (target, copies) in [(None, 1), (Some("v1"), 1), (Some("v2"), 0)] {
+        let ws = workspace();
+        let store = ws.plain();
+        put(&store, "notes/a.txt", "v1", Expect::New).await;
+        put(&store, "notes/a.txt", "v2", Expect::Generated).await;
+        let earlier = lose_the_rename(&ws, "notes/a.txt", dead, target.map(str::as_bytes));
+        let later = format!("notes/.a.txt.lil-tmp-{dead}-3");
+        write_file(&ws.file(&later), b"v3");
+        ws.state
+            .set_pending(&Pending {
+                path: "notes/a.txt".to_string(),
+                old_sha256: Some(sha(b"v2")),
+                new_sha256: sha(b"v3"),
+                started_utc: 1,
+            })
+            .await
+            .unwrap();
+
+        let report = store.recover().await.expect("recover");
+        let conflicts = ws.conflicts("notes");
+        assert_eq!(conflicts.len(), copies, "{target:?}: {report:?}");
+        for copy in &conflicts {
+            assert_eq!(ws.read(&format!("notes/{copy}")), b"v2", "{target:?}");
+        }
+        match target {
+            Some(text) => assert_eq!(ws.read("notes/a.txt"), text.as_bytes()),
+            None => assert!(!ws.file("notes/a.txt").exists(), "{report:?}"),
+        }
+        assert_eq!(report.pending_resolved, [p("notes/a.txt")], "{target:?}");
+        assert_eq!(ws.state.pending("notes/a.txt").await.unwrap(), None);
+        let mut removed = vec![p(&later)];
+        if copies == 0 {
+            removed.insert(0, p(&earlier));
+        }
+        assert_eq!(report.temps_removed, removed, "{target:?}");
+        assert!(ws.leftovers("notes").is_empty(), "{target:?}: {report:?}");
+    }
+}
+
 /// What a core from before the rename left in its own folder stays there (R4): recovery and
 /// reads never move, restore or delete anything in the legacy workspace data folder, even
 /// with a copied-forward pending row for it.
