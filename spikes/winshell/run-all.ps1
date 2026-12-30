@@ -68,9 +68,9 @@ if ($b.Count -gt 0 -and -not $PartB) {
 }
 # The Part B code is unmaintained: it refuses unless that is acknowledged.
 if ($PartB -and -not $PartBUnmaintained) {
-    throw ("-PartB runs unmaintained code: the full-automation Part B never ran on a real desktop, and its review's " +
-        "C2 (a hang with a Hello prompt on screen), C3 (S1.8's KEK route judged from the wrong prompt) and I1 " +
-        "(S1.5 judged from toast events) are still open, so its verdicts are not reliable. Part B's results are the " +
+    throw ("-PartB runs unmaintained code: the full-automation Part B never ran on a real desktop, and three " +
+        "faults (a hang with a Hello prompt on screen, S1.8's KEK route judged from the wrong prompt, and " +
+        "S1.5 judged from toast events) are still open, so its verdicts are not reliable. Part B's results are the " +
         "owner's recorded runs (docs/spikes/11-windows-integration.md, section 5). Add -PartBUnmaintained to run it " +
         "anyway. Nothing was done.")
 }
