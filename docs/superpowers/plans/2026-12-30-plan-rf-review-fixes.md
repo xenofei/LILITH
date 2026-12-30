@@ -236,7 +236,7 @@
 **Interfaces:** `RecoveryReport.temps_restored: Vec<WsPath>`; `async fn rescue_temp(&self, temp: &Leftover, report: &mut RecoveryReport) -> Result<bool, StoreError>`.
 
 - [ ] Spec: Appendix E "Durability" and the line on stale temporary files.
-- [ ] Before a dead process's temporary file is deleted, with no pending row and its hash equal to the recorded one: a missing target gets it back (`move_new`, with a store event); a target with another hash stays, and the content becomes a visible conflict copy. Everything else as today, with the same checks on links, legacy folders and writability as `resolve_loose_backup`.
+- [ ] Before a dead process's temporary file is deleted, its hash equal to the recorded one: a missing target gets it back (`move_new`, with a store event), or with a pending row the content becomes a visible conflict copy; a target with another hash stays, and the content becomes a visible conflict copy. Everything else as today, with the same checks on links, legacy folders and writability as `resolve_loose_backup`.
 - [ ] Tests: `a_lost_rename_of_a_new_file_is_finished_by_recovery`, `a_lost_replace_keeps_the_new_content_as_a_conflict_copy`.
 
 ### Task 16: The usage line is on the disk before its row goes
