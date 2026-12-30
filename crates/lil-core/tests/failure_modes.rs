@@ -578,8 +578,16 @@ fn trash_and_restore_the_asset(_env: &TestEnv, _ws: &Path, pipe: &mut RawPipe) {
     );
 }
 
-/// The integrity pass checks the workspace and meets the changed file.
-fn run_the_integrity_pass(_env: &TestEnv, _ws: &Path, pipe: &mut RawPipe) {
+/// The integrity pass checks the workspace and meets the changed file. The watcher first writes
+/// the edit it found at the open into the asset's manifest, after the fence: a check that met the
+/// manifest being replaced couldn't read it and would skip the asset.
+fn run_the_integrity_pass(_env: &TestEnv, ws: &Path, pipe: &mut RawPipe) {
+    let manifest = ws.join(SEALED_ASSET).join("prop_signal_lamp.manifest.json");
+    let deadline = Instant::now() + FAULT_WAIT;
+    while !std::fs::read_to_string(&manifest).is_ok_and(|text| text.contains("human_edits")) {
+        assert!(Instant::now() < deadline, "the edit was never recorded");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     pipe.tool_ok("integrity.run", json!({}), Some("failure-mode-integrity"));
     until_a_finding(pipe, "a sealed file that doesn't match");
 }
