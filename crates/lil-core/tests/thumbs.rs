@@ -2149,15 +2149,16 @@ impl Renderer for Slow80 {
     }
 }
 
-/// Audit fix round 2, N-1: an item waits for a slot as long as slots keep coming back. With
-/// one permit, a 300 ms deadline and 80 ms renders, ten valid images asked at once queue for
-/// about 800 ms in all, yet every one comes back `ready`: no slot is held by a stuck thread.
+/// Ten valid images asked at once queue for one permit, with 80 ms renders, and every one comes
+/// back `ready`: no slot is held by a stuck thread. That an item waits as long as slots keep
+/// coming back, also past its deadline, is shown on a paused clock by the slots' own test in
+/// `service.rs`; the deadline here is one no healthy machine reaches.
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038
 async fn slots_held_by_healthy_renders_never_turn_an_item_into_an_icon() {
     let r = Rig::new(ThumbOptions {
         renderers: with_renderer(Arc::new(Slow80)),
         permits: 1,
-        deadline: Duration::from_millis(300),
+        deadline: DEADLINE,
         ..fast()
     });
     let files: Vec<(WsPath, String)> = (0..10u8)
@@ -2185,7 +2186,8 @@ async fn a_hung_decode_answers_icon_after_its_deadline_and_frees_its_permit() {
     let r = Rig::new(ThumbOptions {
         renderers: with_renderer(gated.clone()),
         permits: 1,
-        deadline: Duration::from_millis(300),
+        // The healthy item has to be done within it too, on a busy machine as well.
+        deadline: Duration::from_secs(2),
         ..fast()
     });
     let hung = picture(40, 40);

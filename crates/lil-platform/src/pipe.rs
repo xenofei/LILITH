@@ -223,8 +223,9 @@ const MEDIUM_RID: u32 = 0x2000;
 /// Above Medium it also has an explicit Medium no-write-up label, `S:(ML;;NW;;;ME)`, so a server
 /// at Medium can always set the event, whatever an elevated process's objects get by default. At
 /// Medium or below it has none: at Medium the event is Medium by default, and below Medium the
-/// kernel gives it the process's own level. No elevated process has run this: only its string, and
-/// that Windows takes that string from a process at Medium, are tested.
+/// kernel gives it the process's own level. CI runs elevated, so there [`ProofEvent::new`] makes
+/// the labelled event for real. What no test covers is a server at Medium that sets an elevated
+/// client's event.
 fn proof_sddl(user_sid: &str, own_integrity: u32) -> String {
     let rights = EVENT_MODIFY_STATE.0 | SYNCHRONIZATION_SYNCHRONIZE.0;
     let label = if own_integrity > MEDIUM_RID {

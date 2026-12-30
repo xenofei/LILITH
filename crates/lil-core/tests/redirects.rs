@@ -12,6 +12,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use lil_core::events::EventBus;
 use lil_core::interchange::{Interchange, register_interchange_tools, write_lilref};
@@ -65,10 +66,26 @@ fn edit_manifest(ws: &Path, asset: &str, f: impl FnOnce(&mut Value)) {
     write_file(&path, serde_json::to_string_pretty(&m).unwrap().as_bytes());
 }
 
-/// Renames a file or folder as an outside program (Explorer) would.
+/// Renames a file or folder as an outside program (Explorer) would. Windows refuses while the
+/// file, or one in the folder, is open, and a virus scanner may hold one for a moment: then it
+/// tries again for up to 5 s, as you would.
 #[allow(clippy::disallowed_methods)]
 fn outside_rename(from: &Path, to: &Path) {
-    std::fs::rename(from, to).unwrap_or_else(|e| panic!("cannot rename {}: {e}", from.display()));
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let until = Instant::now() + Duration::from_secs(5);
+    while let Err(e) = std::fs::rename(from, to) {
+        let held = matches!(
+            e.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        );
+        assert!(
+            held && Instant::now() < until,
+            "cannot rename {}: {e}",
+            from.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Makes a folder (and those above it) as an outside program would.
@@ -2080,6 +2097,9 @@ async fn a_rename_alone_leaves_the_flag_as_it_was() {
     });
     let open = fx.open().await;
     assert!(derived_stale(&open, LAMP).await);
+    // After its first build the index reads the files it only knows from manifests, and Windows
+    // refuses to rename a folder while a file in it is open. Once all are read, it opens none.
+    open.index.verify_pending(usize::MAX).await.unwrap();
     // Renamed outside the suite, then the move accepted (the redirect, then the manifest).
     outside_rename(&asset_dir(&fx.ws, CRANE), &asset_dir(&fx.ws, ORIGAMI));
     fx.ok(

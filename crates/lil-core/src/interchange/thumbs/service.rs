@@ -1845,4 +1845,35 @@ mod tests {
         }
         assert_eq!(seen, [2, 4, 8, 16, 32, 60, 60, 60]);
     }
+
+    /// How long an item waits for a slot before it gives up, when none comes back.
+    const WINDOW: Duration = Duration::from_millis(300);
+
+    /// Ten items queue for one slot that each holds for 80 ms: the last ones wait far longer than
+    /// one window, and still every one gets it, because slots keep coming back. The clock is
+    /// tokio's paused one, so no slow machine changes it.
+    #[tokio::test(start_paused = true)] // spec: APP-038
+    async fn a_slot_is_waited_for_while_slots_keep_coming_back() {
+        let pool = Pool::new(1);
+        let begun = tokio::time::Instant::now();
+        let items = (0..10).map(|_| async {
+            let slot = pool.acquire(WINDOW).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            slot.is_some()
+        });
+        let got = futures_util::future::join_all(items).await;
+        assert_eq!(got, [true; 10]);
+        assert!(begun.elapsed() > 2 * WINDOW, "{:?}", begun.elapsed());
+    }
+
+    /// When no slot comes back for a whole window, an item gives up, then and not before.
+    #[tokio::test(start_paused = true)] // spec: APP-038
+    async fn a_slot_nobody_gives_back_is_given_up_after_one_window() {
+        let pool = Pool::new(1);
+        let _held = pool.acquire(WINDOW).await.expect("the only slot is free");
+        let begun = tokio::time::Instant::now();
+        assert!(pool.acquire(WINDOW).await.is_none());
+        let waited = begun.elapsed();
+        assert!(waited >= WINDOW && waited < 2 * WINDOW, "{waited:?}");
+    }
 }
