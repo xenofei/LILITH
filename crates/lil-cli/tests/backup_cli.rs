@@ -34,8 +34,8 @@ const PHASES: [&str; 5] = [
     "Getting ready",
     "Backing up files",
     "Catching files that changed",
-    "Removing old backups",
     "Checking the backups",
+    "Removing old backups",
 ];
 
 /// A registered default workspace, and the two drive records BLUE then RED appended to

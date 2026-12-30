@@ -371,6 +371,8 @@ fn forget_manual() -> Vec<String> {
         "host,tags",
         "--tag",
         "manual",
+        "--keep-within",
+        "7d",
         "--keep-daily",
         "7",
         "--keep-weekly",
@@ -394,7 +396,17 @@ fn forget_pre() -> Vec<String> {
     ])
 }
 
-/// A whole run: both passes, the forget of the first, retention and the first check, with
+/// The calls that remove old backups: retention's two `forget`s and `prune`, not the `forget`
+/// of a run's own first pass.
+fn removals(calls: &[Vec<String>]) -> Vec<Vec<String>> {
+    calls
+        .iter()
+        .filter(|c| c[0] == "prune" || (c[0] == "forget" && c.contains(&"--group-by".into())))
+        .cloned()
+        .collect()
+}
+
+/// A whole run: both passes, the forget of the first, the first check and retention, with
 /// their exact arguments; the second snapshot is the run's, both passes' data counts, and
 /// `last_ok`, `last_run`, the check and the size are recorded. The stage is gone and the lock
 /// free afterwards.
@@ -414,10 +426,10 @@ async fn a_run_keeps_the_second_pass_and_forgets_the_first() {
             f.backup_args(None),
             f.backup_args(Some(FIRST)),
             strs(&["forget", FIRST]),
+            strs(&["check", "--read-data-subset=1/12"]),
             forget_manual(),
             forget_pre(),
             strs(&["prune"]),
-            strs(&["check", "--read-data-subset=1/12"]),
         ]
     );
     let learned = f.learned().await;
@@ -447,8 +459,8 @@ async fn a_run_keeps_the_second_pass_and_forgets_the_first() {
             Phase::Staging,
             Phase::Backup,
             Phase::SecondPass,
-            Phase::Retention,
-            Phase::Check
+            Phase::Check,
+            Phase::Retention
         ]
     );
     assert!(
@@ -693,10 +705,10 @@ async fn the_checks_before_restic_stop_the_run_with_their_codes() {
     assert!(!stage::folder(&f.env.env).exists(), "nothing was staged");
 }
 
-/// A failed prune doesn't undo the backup: the run stays `ok`, `last_run` names the step with
-/// its code and message, and the check, after it, doesn't run (it stays due). A failed check is
-/// recorded the same way and is due again at the next run, on the same twelfth; once it passes
-/// it isn't due again for 30 days, then reads the next twelfth.
+/// A failed prune doesn't undo the backup: the run stays `ok` and `last_run` names the step with
+/// its code and message. A failed check is recorded the same way and is due again at the next
+/// run, on the same twelfth; once it passes it isn't due again for 30 days, then reads the next
+/// twelfth.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)] // spec: OPS-080
 async fn a_failed_step_after_the_backup_is_a_warning_and_a_failed_check_is_due_again() {
     let _one = serial().await;
@@ -722,13 +734,10 @@ async fn a_failed_step_after_the_backup_is_a_warning_and_a_failed_check_is_due_a
     let last = learned.last_run.unwrap();
     assert_eq!(last.failed_step, Some(Step::Prune));
     assert_eq!(last.detail.as_deref(), Some("a pack is damaged: <path>"));
-    assert!(
-        !f.calls().iter().any(|c| c[0] == "check"),
-        "no check after a failed prune"
-    );
+    assert_eq!(learned.check_round, 1, "the check came first, and passed");
 
     clear(&f.log);
-    f.clock.advance(DAY);
+    f.clock.advance(31 * DAY);
     f.script(&[json!({"args_contain": ["check"], "stdout": [], "exit": 1,
         "stderr": [json!({"message_type": "exit_error", "code": 1,
                           "message": "Fatal: repository contains errors"}).to_string()]})]);
@@ -741,7 +750,7 @@ async fn a_failed_step_after_the_backup_is_a_warning_and_a_failed_check_is_due_a
     );
     assert_eq!(
         f.calls().last().unwrap(),
-        &strs(&["check", "--read-data-subset=1/12"])
+        &strs(&["check", "--read-data-subset=2/12"])
     );
     let learned = f.learned().await;
     assert!(learned.check_failed);
@@ -756,14 +765,14 @@ async fn a_failed_step_after_the_backup_is_a_warning_and_a_failed_check_is_due_a
     f.script(&[]);
     let result = f.run().await;
     assert_eq!((result.outcome, result.failed_step), (RunOutcome::Ok, None));
-    assert_eq!(
-        f.calls().last().unwrap(),
-        &strs(&["check", "--read-data-subset=1/12"]),
+    assert!(
+        f.calls()
+            .contains(&strs(&["check", "--read-data-subset=2/12"])),
         "the failed check is due again, on the same twelfth"
     );
     let learned = f.learned().await;
     assert!(!learned.check_failed);
-    assert_eq!(learned.check_round, 1);
+    assert_eq!(learned.check_round, 2);
     assert_eq!(
         learned.last_run.unwrap().failed_step,
         None,
@@ -780,9 +789,93 @@ async fn a_failed_step_after_the_backup_is_a_warning_and_a_failed_check_is_due_a
     clear(&f.log);
     f.clock.advance(2 * DAY);
     f.run().await;
+    assert!(
+        f.calls()
+            .contains(&strs(&["check", "--read-data-subset=3/12"]))
+    );
+}
+
+/// On a drive that may be damaged an old backup can be the only good one, so a check that fails
+/// removes none: neither retention's `forget`s nor `prune` runs, in that run or a later one,
+/// whatever made the check fail. The next run checks before anything is removed, and the first
+/// run whose check passes removes old backups again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)] // spec: OPS-080
+async fn a_failed_check_removes_no_backup_until_one_passes() {
+    let _one = serial().await;
+    let f = Fixture::new().await;
+    let all = [forget_manual(), forget_pre(), strs(&["prune"])];
+    f.run().await;
+    assert_eq!(removals(&f.calls()), all);
+    f.clock.advance(31 * DAY);
+
+    let check = strs(&["check", "--read-data-subset=2/12"]);
+    // Damaged data, then a check that never got to read any (still locked after the unlock).
+    for (exit, stderr) in [
+        (1, "Fatal: repository contains errors"),
+        (11, "Fatal: repository is already locked"),
+    ] {
+        clear(&f.log);
+        f.script(&[
+            json!({"args_contain": ["check"], "stdout": [], "exit": exit,
+            "stderr": [json!({"message_type": "exit_error", "code": exit,
+                              "message": stderr}).to_string()]}),
+        ]);
+        let result = f.run().await;
+        assert_eq!(result.outcome, RunOutcome::Ok, "{result:?}");
+        assert_eq!(result.backup_id.as_deref(), Some(SECOND));
+        assert_eq!(result.failed_step, Some(Step::Check));
+        let calls = f.calls();
+        assert!(calls.contains(&check), "{calls:?}");
+        assert_eq!(removals(&calls), Vec::<Vec<String>>::new(), "exit {exit}");
+        assert!(f.learned().await.check_failed);
+        f.clock.advance(DAY);
+    }
+
+    clear(&f.log);
+    f.script(&[]);
+    let result = f.run().await;
+    assert_eq!((result.outcome, result.failed_step), (RunOutcome::Ok, None));
+    let calls = f.calls();
+    assert_eq!(calls[3], check, "the check comes before any removal");
+    assert_eq!(calls[4..], all, "and once it passes, they run again");
+    assert!(!f.learned().await.check_failed);
+}
+
+/// A check that is cancelled removes no old backup either, and stays due: the next run checks
+/// first. The backup is kept and recorded, with no failed step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)] // spec: OPS-080
+async fn a_cancelled_check_removes_no_backup_and_stays_due() {
+    let _one = serial().await;
+    let f = Fixture::new().await;
+    f.script(&[
+        json!({"args_contain": ["check"], "stdout": [status(0.5)], "repeat": 72_000,
+                      "line_ms": 50, "exit": 0, "times": 1}),
+    ]);
+    let ctx = f.ctx();
+    let cancel = ctx.cancel.clone();
+    let running = tokio::spawn(run::backup(ctx, DST, run::TAG_MANUAL));
+    let started = Instant::now();
+    while !f.calls().iter().any(|c| c[0] == "check") {
+        assert!(started.elapsed() < DEADLINE, "the check never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cancel.cancel();
+    let result = tokio::time::timeout(DEADLINE, running)
+        .await
+        .expect("the cancel stops restic, which would print for an hour")
+        .unwrap()
+        .expect("the backup is saved");
+    assert_eq!((result.outcome, result.failed_step), (RunOutcome::Ok, None));
+    assert_eq!(removals(&f.calls()), Vec::<Vec<String>>::new());
+    assert_eq!(f.learned().await.check_ok, None);
+
+    clear(&f.log);
+    let result = f.run().await;
+    assert_eq!((result.outcome, result.failed_step), (RunOutcome::Ok, None));
+    assert_eq!(f.calls()[3], strs(&["check", "--read-data-subset=1/12"]));
     assert_eq!(
-        f.calls().last().unwrap(),
-        &strs(&["check", "--read-data-subset=2/12"])
+        removals(&f.calls()),
+        [forget_manual(), forget_pre(), strs(&["prune"])]
     );
 }
 
@@ -817,11 +910,12 @@ async fn a_failed_second_pass_keeps_the_first() {
         [
             f.backup_args(None),
             f.backup_args(Some(FIRST)),
+            strs(&["check", "--read-data-subset=1/12"]),
             forget_manual(),
             forget_pre(),
             strs(&["prune"]),
         ],
-        "no forget of the first; retention runs and stops at the failed prune"
+        "no forget of the first; the check and retention run, up to the failed prune"
     );
     let learned = f.learned().await;
     assert!(learned.last_ok.is_some(), "the first pass's backup is kept");
@@ -973,7 +1067,7 @@ fn in_snapshot(path: &Path) -> String {
 /// The real restic (`lil dev fetch-tools`), run in temporary folders: a repository made with
 /// the generated password, three runs (a file changed before the third, which is a month later),
 /// then the repository read with that password only: every first pass was forgotten, and
-/// retention removed the second run's backup and kept the first and the newest, with their tags
+/// retention kept all three backups, which restic saw made on one day, with their tags
 /// and host; the newest holds the workspace, the settings and the stage, not what OPS-071 leaves
 /// out nor the staged originals; the changed file has its new bytes; the check passes; another
 /// password doesn't open it.
@@ -1085,8 +1179,8 @@ async fn real_runs(f: &Fixture, exe: &Path, password: &Secret) {
     assert!(listed.status.success(), "{listed:?}");
     let snapshots: Value = serde_json::from_slice(&listed.stdout).unwrap();
     let snapshots = snapshots.as_array().unwrap();
-    // Every first pass was forgotten; retention kept the newest backup of the day and, as
-    // restic does while the policy has room, the oldest one, and removed the second run's.
+    // Every first pass was forgotten; retention kept every backup of the last 7 days (the fake
+    // clock isn't restic's, so all three are of today), not only the newest of the day.
     let ids: Vec<&str> = snapshots
         .iter()
         .map(|s| s["id"].as_str().unwrap())
@@ -1095,6 +1189,7 @@ async fn real_runs(f: &Fixture, exe: &Path, password: &Secret) {
         ids,
         [
             first.backup_id.as_deref().unwrap(),
+            second.backup_id.as_deref().unwrap(),
             third.backup_id.as_deref().unwrap()
         ],
         "{snapshots:?}"

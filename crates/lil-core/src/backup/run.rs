@@ -24,10 +24,11 @@
 //!    `warning`).
 //! 6. **The record**: `last_run` and `last_ok` in the suite database, and when its backup was
 //!    saved, the workspace's newest backup to the destination (the status line's), then
-//!    [`retention::run`](super::retention::run); a failed step is recorded as `failed_step`
-//!    with its code and message, the backup kept. Only the first step that failed is recorded:
-//!    a failed retention, prune or check after a failed second pass leaves `second pass`. Then
-//!    the repository folder's size.
+//!    [`retention::run`](super::retention::run): the check when it is due, and the removal of
+//!    old backups, which a check that failed or was cancelled stops. A failed step is recorded
+//!    as `failed_step` with its code and message, the backup kept. Only the first step that
+//!    failed is recorded: a failed check, retention or prune after a failed second pass leaves
+//!    `second pass`. Then the repository folder's size.
 //!
 //! A run is `partial` when the pass whose backup it keeps ended with restic's exit code 3
 //! (OPS-076), whatever it said about the files: `partial_count` is the files it named (each once),

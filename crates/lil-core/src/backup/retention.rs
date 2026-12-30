@@ -1,11 +1,15 @@
 //! What follows a saved backup in the drive's repository (OPS-080, OPS-081; Appendix L
-//! "Retention and the monthly check"): the two `forget` policies, `prune`, and the check when
-//! it is due.
+//! "Retention and the monthly check"): the check when it is due, the two `forget` policies and
+//! `prune`.
 //!
 //! Each step runs under OPS-081's stale-lock rule ([`Restic::run_unlocking`]). The steps run
-//! in that order and the first that fails ends them: the backup is kept whatever happens here,
-//! and the step's failure is the run's `failed_step` (a `warning`, Appendix L). A check that
-//! didn't run because an earlier step failed stays due.
+//! in that order and the first that fails or is cancelled ends them: the backup is kept whatever
+//! happens here, and the step's failure is the run's `failed_step` (a `warning`, Appendix L).
+//!
+//! **No old backup goes while the drive may be damaged** (OPS-080). An old backup can then be
+//! the only good one, so after a check that failed, for whatever reason, or was cancelled,
+//! nothing is removed until a check passes. No state of its own keeps that: such a check is
+//! still due ([`check_due`]), so every later run checks before it removes anything.
 //!
 //! **The check's sample.** `restic check --read-data-subset=<n>/12` ([`CHECK_PARTS`]) reads a
 //! twelfth of the repository's packs: `n` goes from 1 to 12 and moves on by one each time a
@@ -27,13 +31,17 @@ pub const CHECK_PARTS: u32 = 12;
 /// A check that passed this long ago (30 days) or more is due again.
 pub const CHECK_EVERY_SECS: i64 = 30 * 24 * 3600;
 
-/// The `forget` policy of the backups you start (OPS-080).
+/// The `forget` policy of the backups you start (OPS-080): 7 daily, 4 weekly and 12 monthly ones
+/// and, besides them, every one of the last 7 days (restic keeps a backup when any one option
+/// asks for it).
 pub const FORGET_MANUAL: &[&str] = &[
     "forget",
     "--group-by",
     "host,tags",
     "--tag",
     "manual",
+    "--keep-within",
+    "7d",
     "--keep-daily",
     "7",
     "--keep-weekly",
@@ -127,9 +135,12 @@ pub struct RetentionCtx<'a> {
     pub diagnostics: &'a PlacedSink,
 }
 
-/// Retention for `destination` (module docs). The check's result is recorded in the suite
-/// database: when it passed and which twelfth it read, or that it failed (due again).
+/// Retention for `destination` (module docs): the check when it is due, then the removal of old
+/// backups.
 pub async fn run(ctx: &RetentionCtx<'_>, destination: &str) -> Retained {
+    if let Err(stop) = check_when_due(ctx, destination).await {
+        return stop;
+    }
     (ctx.on_phase)(RetentionPhase::Retention);
     for (step, args) in [
         (Step::Retention, FORGET_MANUAL),
@@ -141,6 +152,15 @@ pub async fn run(ctx: &RetentionCtx<'_>, destination: &str) -> Retained {
             return stop;
         }
     }
+    Retained::Done
+}
+
+/// The check of `destination`'s repository, when it is due. Its result is recorded in the suite
+/// database: when it passed and which twelfth it read, or that it failed (due again).
+///
+/// # Errors
+/// The check failed or was cancelled: how retention ends.
+async fn check_when_due(ctx: &RetentionCtx<'_>, destination: &str) -> Result<(), Retained> {
     let learned = match records::learned(ctx.db, destination).await {
         Ok(learned) => {
             ctx.diagnostics.passed(
@@ -166,7 +186,7 @@ pub async fn run(ctx: &RetentionCtx<'_>, destination: &str) -> Retained {
         }
     };
     if !check_due(&learned, ctx.now) {
-        return Retained::Done;
+        return Ok(());
     }
     (ctx.on_phase)(RetentionPhase::Check);
     let round = check_round(&learned);
@@ -207,7 +227,7 @@ pub async fn run(ctx: &RetentionCtx<'_>, destination: &str) -> Retained {
         passed = result.is_ok(),
         "the backup check ran"
     );
-    result.err().unwrap_or(Retained::Done)
+    result
 }
 
 /// One restic call under OPS-081, off the async threads.

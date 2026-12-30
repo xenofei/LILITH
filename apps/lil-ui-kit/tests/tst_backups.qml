@@ -398,8 +398,8 @@ TestCase {
                                      "Last backup failed: The backup drive isn't connected."])
         compare(cardLines(card(3)), [last, "Size: 1.5 GiB", "Protection: a drive at this PC",
                                      "The last check of Grey drive found a problem: The backup tool failed: pack 3 is damaged",
-                                     "The backups on this drive may be damaged. Back up again; if the check fails again, "
-                                     + "add another backup drive."])
+                                     "The backups on this drive may be damaged. LILITH won't remove old backups from it "
+                                     + "until a check passes. Add another backup drive and back up to it."])
         compare(cardLines(card(4)).slice(3), ["Old backups on White drive couldn't be removed: The backup tool failed: the "
                                               + "lock is held"])
         compare(cardLines(card(5)).slice(3), ["Backed up 2 hours ago, but the second pass didn't finish: " + second])
@@ -1094,8 +1094,8 @@ TestCase {
         core.emit("job:" + job, "event", Shapes.jobProgress(42, 100))
         tryCompare(panel.runningLine, "text", "Backing up: Backing up files 42%")
         step("second pass", 7, "Backing up: Catching files that changed 7%")
-        step("retention", null, "Backing up: Removing old backups")
         step("check", null, "Backing up: Checking the backups")
+        step("retention", null, "Backing up: Removing old backups")
         verify(!panel.backUpButton.enabled)
         // The end.
         core.emit("backups", "event", Shapes.backupChanged("ok", "Backed up just now", blue, null, job))

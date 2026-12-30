@@ -136,8 +136,8 @@ function destinationLines(core, d, nowMs) {
         add("Last backup failed: " + message, "warning")
     if (run && run.failed_step === "check") {
         add("The last check of " + label + " found a problem: " + message, "warning")
-        add("The backups on this drive may be damaged. Back up again; if the check fails again, add another backup drive.",
-            "warning")
+        add("The backups on this drive may be damaged. LILITH won't remove old backups from it until a check passes. "
+            + "Add another backup drive and back up to it.", "warning")
     }
     if (run && (run.failed_step === "retention" || run.failed_step === "prune"))
         add("Old backups on " + label + " couldn't be removed: " + message, "warning")
