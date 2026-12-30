@@ -2,8 +2,8 @@
 //! attached engine, its HTTP [`client`] and websocket ([`ws`]), the `comfy.prompt` jobs
 //! ([`handler`]) with their graph checks ([`graph`]), uploads ([`uploads`]) and staged outputs
 //! ([`salvage`]), node installs through comfy-cli ([`install`]), outside jobs ([`outside`]), and
-//! the model inventory with its report and the stored environment captures ([`inventory`],
-//! [`environment`]).
+//! the model inventory with its report and the stored environment captures ([`inventory`], whose
+//! files [`model_walk`] finds, and [`environment`]).
 
 pub mod client;
 pub mod environment;
@@ -11,6 +11,7 @@ pub mod graph;
 pub mod handler;
 pub mod install;
 pub mod inventory;
+pub mod model_walk;
 pub mod outside;
 pub mod salvage;
 pub mod supervisor;
