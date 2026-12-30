@@ -285,6 +285,13 @@ fn warning(known: &[Known], newest_ok: i64, now: i64) -> Option<String> {
             ));
         }
     }
+    // One still checked never held a backup: it has words of its own.
+    if let Some(k) = known.iter().find(|k| k.backups_missing && !k.checking) {
+        return Some(format!(
+            "The backup drive {} is connected, but its backups weren't found",
+            k.record.label
+        ));
+    }
     let unseen_for = |k: &Known| {
         let in_turn = k.away && others_ok(k, known).any(|ok| now - ok < WARN_AFTER_SECS);
         let after = if in_turn {
@@ -294,6 +301,7 @@ fn warning(known: &[Known], newest_ok: i64, now: i64) -> Option<String> {
         };
         let unseen = k.learned.last_ok.is_some()
             && !k.seen
+            && !k.backups_missing
             && k.learned.last_seen.is_none_or(|t| now - t >= after);
         unseen.then_some(after / 86_400)
     };
@@ -597,6 +605,55 @@ mod tests {
         let mut empty = known("dst_cccccccc", "Green");
         empty.seen = false;
         assert_eq!(line(&[other, empty]).0, State::Ok);
+    }
+
+    /// A connected drive whose backups weren't found is a warning at once, whether or not it holds a
+    /// backup, and is never called not seen. `running`, `none`, `failed` and a failed check come
+    /// first; one still being checked, which never held a backup, doesn't count.
+    #[test] // spec: OPS-051, OPS-085, APP-134
+    fn a_connected_drive_without_its_backups_is_a_warning_at_once() {
+        let gone = |k: Known| Known {
+            seen: false,
+            backups_missing: true,
+            ..k
+        };
+        let words = "The backup drive Blue is connected, but its backups weren't found";
+        let warns = (State::Warning, words.to_string());
+        let mut blue = gone(backed_up("dst_aaaaaaaa", "Blue", DAY));
+        let red = || backed_up("dst_bbbbbbbb", "Red", DAY);
+        for last_seen in [Some(NOW), Some(NOW - 40 * DAY), None] {
+            blue.learned.last_seen = last_seen;
+            assert_eq!(line(std::slice::from_ref(&blue)), warns);
+            assert_eq!(line(&[red(), blue.clone()]), warns);
+        }
+        let mut empty = gone(known("dst_aaaaaaaa", "Blue"));
+        assert_eq!(line(std::slice::from_ref(&empty)).0, State::None);
+        assert_eq!(line(&[red(), empty.clone()]), warns);
+        empty.checking = true;
+        assert_eq!(line(&[red(), empty]).0, State::Ok);
+
+        let running = Running {
+            destination: "dst_aaaaaaaa".into(),
+            phase: Phase::Backup,
+            percent: None,
+        };
+        let s = status(
+            std::slice::from_ref(&blue),
+            LastBackup::None,
+            Some(&running),
+            NOW,
+            true,
+        );
+        assert_eq!(s.state, State::Running);
+        let mut checked = blue.clone();
+        checked.learned.check_failed = true;
+        checked.learned.check_message = Some("Some backup data on Blue is damaged.".into());
+        assert_eq!(
+            line(&[checked]).1,
+            "The last check of Blue found a problem: Some backup data on Blue is damaged."
+        );
+        blue.learned.last_run = Some(run(RunOutcome::Failed));
+        assert_eq!(line(&[blue]).0, State::Failed);
     }
 
     /// Two drives used in turn: while one's last backup is under 7 days old, the other may be

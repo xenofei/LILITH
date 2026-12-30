@@ -441,8 +441,11 @@ TestCase {
     // say so yet gets the words of one that isn't connected.
     function test_a_connected_drive_without_its_backups_says_so() { // spec: OPS-051, APP-133
         const gone = over => Shapes.backupDestination(blue, "Blue drive", Object.assign({seen: false}, over))
+        const weeks = {last_ok: isoAgo(40 * day), last_seen: isoAgo(40 * day)}
         for (const [destination, line] of [
                  [gone({backups_missing: true}), "Connected, but its backups weren't found"],
+                 // However long ago it was seen with them.
+                 [gone(Object.assign({backups_missing: true}, weeks)), "Connected, but its backups weren't found"],
                  [gone({backups_missing: undefined}), "Not connected"],
                  [gone({away: true}), "Not connected"]]) {
             // A new core numbers its calls from the start again.

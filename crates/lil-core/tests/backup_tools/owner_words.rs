@@ -1133,6 +1133,8 @@ fn every_warning_status_line_is_appendix_ls() {
     let mut unseen = known("Blue", DAY);
     unseen.learned.last_seen = Some(NOW - 8 * DAY);
     unseen.seen = false;
+    let mut without_backups = unseen.clone();
+    without_backups.backups_missing = true;
     let mut in_turn = unseen.clone();
     in_turn.learned.last_seen = Some(NOW - 30 * DAY);
     in_turn.away = true;
@@ -1195,6 +1197,11 @@ fn every_warning_status_line_is_appendix_ls() {
             check,
             "The last check of <label> found a problem: <the error's plain line>",
             format!("The last check of Blue found a problem: {message}"),
+        ),
+        (
+            without_backups,
+            "The backup drive <label> is connected, but its backups weren't found",
+            "The backup drive Blue is connected, but its backups weren't found".to_string(),
         ),
         (
             unseen,

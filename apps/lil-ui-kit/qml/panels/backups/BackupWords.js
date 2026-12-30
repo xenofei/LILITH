@@ -138,7 +138,7 @@ function destinationLines(core, d, nowMs, elsewhereOk) {
     if (!d.seen)
         add(d.backups_missing ? "Connected, but its backups weren't found" : "Not connected", "warning")
     const awayDays = d.away && elsewhereOk && nowMs - Date.parse(elsewhereOk) < 7 * dayMs ? 30 : 7
-    if (d.last_ok && !d.seen && (!d.last_seen || nowMs - Date.parse(d.last_seen) >= awayDays * dayMs))
+    if (d.last_ok && !d.seen && !d.backups_missing && (!d.last_seen || nowMs - Date.parse(d.last_seen) >= awayDays * dayMs))
         add("Backup drive not seen for " + awayDays + " days", "warning")
     if (run && run.outcome === "failed")
         add("Last backup failed: " + message, "warning")
