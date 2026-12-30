@@ -5069,6 +5069,9 @@ Plan 6c builds the drive destination, started by you, with no schedule (OPS-078;
        restic -r "E:\LILITH-Backups\<folder>" restore <id> --target "C:\restored"
   3. The files are now under C:\restored, in the folders they had on the old PC, starting with the
      drive's letter as a folder.
+     restic may end with 'Access is denied' for C\Users and 'There were 1 errors'. Your files are
+     there all the same. On another PC, Windows may ask before it opens the folder with your old
+     user name: choose Continue.
 
   Some files are not in their usual place yet: project records, settings, logs and databases.
   They are in the folder named backup-stage. The file stage-map.json in it says where each belongs:

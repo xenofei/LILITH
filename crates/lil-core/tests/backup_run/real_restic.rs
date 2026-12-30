@@ -318,7 +318,8 @@ fn restored_whole(out: &std::process::Output, root: &Path) -> bool {
 /// Following the README's steps as they stand on the drive, with restic and the password alone,
 /// gives the work back: the backup is listed, restored into an empty folder with the old
 /// folders under the drive's letter, and each staged file, copied where `stage-map.json` says,
-/// has the hash the map gives it; a manifest and the state databases are among them.
+/// has the hash the map gives it; a manifest and the state databases are among them. When restic
+/// ends the restore with errors, they are the ones the README names.
 #[test] // spec: OPS-050, OPS-075
 #[ignore = "restic"]
 fn the_readmes_steps_restore_without_lilith() {
@@ -366,6 +367,14 @@ async fn restored_by_the_readme(real: &Real) {
             _ => out.status.success(),
         };
         assert!(ended, "{step:?}: {out:?}");
+        // The errors a restore ends with without administrator rights, as the README quotes them.
+        if !out.status.success() {
+            let said = String::from_utf8_lossy(&out.stderr);
+            for words in ["Access is denied", r"C\Users", "There were 1 errors"] {
+                assert!(said.contains(words), "{words}: {said}");
+                assert!(readme.contains(words), "{words}: {readme}");
+            }
+        }
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains(says), "{step:?}: {text}");
     }
