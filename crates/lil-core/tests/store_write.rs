@@ -7,6 +7,8 @@
 //! sleeps (QA-031). Fixture files are made with `lil_testkit::files::write_file`; the one
 //! outside rename (standing in for what a real error 1177 leaves) carries its own allowance.
 
+#[path = "store_write/restored_backups.rs"]
+mod restored_backups;
 #[path = "store_write/reused_ids.rs"]
 mod reused_ids;
 

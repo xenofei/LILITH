@@ -3177,9 +3177,15 @@ impl Store {
 
         // The conflict copies were reported as they were made (`move_aside`).
         let mut events: Vec<StoreEvent> = Vec::new();
-        for path in &report.backups_restored {
+        for backup in &report.backups_restored {
+            // The file it is again: the backup's own name is gone.
+            let backup = backup.abs(&self.root);
+            let name = backup.file_name().unwrap_or_default().to_string_lossy();
+            let Some((_, target, ..)) = parse_leftover(&name) else {
+                continue;
+            };
             events.push(StoreEvent {
-                path: path.clone(),
+                path: self.rel_of(&backup.with_file_name(target)),
                 kind: ChangeKind::Written,
                 sha256: None,
                 identity: None,
