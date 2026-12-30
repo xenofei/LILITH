@@ -102,6 +102,7 @@ use lil_platform::fs::Probe;
 use lil_protocol::app::ThumbItem;
 use lil_protocol::codes;
 use lil_schema::display::{media_kind_of, renderable};
+use lil_schema::hex;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -1611,14 +1612,6 @@ fn open_inside(abs: &Path, root: &Path, probe: &dyn Probe) -> Option<std::fs::Fi
     }
     lil_platform::fs::file_inside(&file, root)?;
     Some(file)
-}
-
-fn hex(digest: &[u8]) -> String {
-    use std::fmt::Write as _;
-    digest.iter().fold(String::with_capacity(64), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
 }
 
 /// The modified time of `path` when it is a plain file (not a link, a folder or anything else).

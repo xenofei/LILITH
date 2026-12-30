@@ -31,13 +31,13 @@ use std::sync::{Arc, Weak};
 use lil_parse::{Family, HeaderError};
 use lil_platform::fs::{FileIdentity, Probe};
 use lil_protocol::{ErrorBody, codes};
+use lil_schema::hex;
 use rusqlite::params;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use super::client::hex;
 use super::environment;
 use super::graph::{ModelRef, is_model_file};
 use crate::engines::{ENGINES_MODULE, Engines};

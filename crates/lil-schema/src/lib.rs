@@ -45,7 +45,7 @@ pub use attribution::{
     Actor, ActorKind, TrustRecord, TrustSource, TrustSourceKind, TrustState, carry_derived_trust,
     carry_trust, derived_trust,
 };
-pub use content_hash::{is_os_metadata, sha256_hex, version_content_hash};
+pub use content_hash::{hex, is_os_metadata, sha256_hex, version_content_hash};
 pub use display::{DisplayFile, MediaKind, display_file, media_kind_of, renderable};
 pub use lilref::{LilRef, parse_lilref, write_lilref};
 pub use manifest::{

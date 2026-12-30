@@ -83,7 +83,9 @@ use lil_platform::names::{
     TMP_MARKER, is_workspace_dir,
 };
 use lil_protocol::codes;
-use lil_schema::{LinkRef, Manifest, Version, check_rel_path, display_file, fold_tag, takes_of};
+use lil_schema::{
+    LinkRef, Manifest, Version, check_rel_path, display_file, fold_tag, hex, takes_of,
+};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -577,14 +579,6 @@ enum ReadFail {
     Parked,
     Gone,
     Other(io::Error),
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes.iter().fold(String::with_capacity(64), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
 }
 
 /// Reads `abs` through `probe.open_read` and takes its identity again: the digest counts only

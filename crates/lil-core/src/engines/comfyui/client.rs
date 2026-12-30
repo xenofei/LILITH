@@ -18,6 +18,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use lil_protocol::{ErrorBody, codes};
+use lil_schema::hex;
 use reqwest::Url;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -865,17 +866,6 @@ fn unreachable(e: reqwest::Error) -> ComfyError {
     } else {
         ComfyError::Unreachable(e.to_string())
     }
-}
-
-/// Lowercase hex.
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
-            let _ = write!(s, "{b:02x}");
-            s
-        })
 }
 
 /// `response` when its status is a success; otherwise [`ComfyError::Http`] with (the start of)

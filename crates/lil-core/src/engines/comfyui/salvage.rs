@@ -10,9 +10,9 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use lil_protocol::{ErrorBody, FileRef, codes};
+use lil_schema::hex;
 use sha2::{Digest as _, Sha256};
 
-use super::client::hex;
 use crate::jobs::JobCtx;
 use crate::store::{STAGING_DIR, fsops};
 

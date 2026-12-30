@@ -417,6 +417,8 @@ impl Lifecycle {
     /// work, while an app is connected. `None` while a call runs, a blocker has work, no app is
     /// connected, or the core drains. A blocker's work restarts the quiet period at
     /// the first look that sees it done. It changes nothing the idle exit reads.
+    /// [`crate::backup::integrity::Activity::idle_for`] is another measure: it needs no app, starts
+    /// with the core, and an interface's own reads don't start it again.
     pub fn quiet_for(&self) -> Option<Duration> {
         let working = self.has_work();
         let mut inner = self.shared.lock();

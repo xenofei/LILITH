@@ -57,6 +57,7 @@ use std::time::Duration;
 
 use lil_platform::Clock;
 use lil_platform::fs::{FileIdentity, Probe};
+use lil_schema::hex;
 use rusqlite::{OptionalExtension as _, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -1411,10 +1412,6 @@ fn hold(fp: &FailPoints, name: &str) {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// What [`check_database`] found.
 #[derive(Debug, PartialEq, Eq)]
 enum DbCheck {
@@ -1577,6 +1574,8 @@ impl Activity {
 
     /// How long nothing has held the pass off; `None` while something does now (a call in
     /// flight, a job, a backup), which also starts the idle time again for the counted ones.
+    /// [`crate::lifecycle::Lifecycle::quiet_for`] is another measure: it needs a connected app,
+    /// and every call starts it again.
     pub fn idle_for(&self) -> Option<Duration> {
         if self.counted_in_flight.load(Ordering::SeqCst) > 0 || self.busy() {
             self.touch();

@@ -46,7 +46,7 @@ use lil_protocol::codes::{
 };
 use lil_protocol::{Detail, ErrorBody, codes};
 use lil_schema::paths::check_component;
-use lil_schema::{EditError, Manifest, YamlEdit, YamlEditError, sha256_hex};
+use lil_schema::{EditError, Manifest, YamlEdit, YamlEditError, hex, sha256_hex};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -646,14 +646,6 @@ impl Backoff {
 pub(super) struct FileHash {
     pub(super) sha256: String,
     lfs_oid: Option<String>,
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes.iter().fold(String::with_capacity(64), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
 }
 
 /// Hashes an open file in 64 KiB pieces, keeping the start for the LFS check.
