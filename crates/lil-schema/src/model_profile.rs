@@ -30,6 +30,9 @@ pub struct LicenceNote {
     pub name: String,
     pub url: Option<String>,
     pub note: String,
+    /// What the licence limits, in fixed words such as `non_commercial`. A word this version
+    /// doesn't know is kept: each recipe copies the note, and a later version may know it.
+    pub flags: Vec<String>,
     /// The date the licence was read, `YYYY-MM-DD`.
     pub read: String,
 }
@@ -241,6 +244,7 @@ pub(crate) fn licence_note(licence: &Field) -> Result<LicenceNote, ProfileError>
         name: licence.key("name").text()?,
         url: licence.key("url").text_if_given()?,
         note: licence.key("note").text()?,
+        flags: licence.key("flags").list_or_none(|f| f.text())?,
         read: date,
     })
 }
@@ -389,6 +393,7 @@ mod tests {
     fn a_whole_profile_is_read_and_unknown_keys_refuse_nothing() {
         let mut data = sample();
         data["best_for"] = json!(["places"]);
+        data["licence"]["flags"] = json!(["non_commercial", "a_later_one"]);
         data["draft"]["prefix"] = json!("sketch, ");
         data["add_ons"] =
             json!([{"sha256": hash('d'), "size": 7, "name": "extra.safetensors", "strength": 0.8}]);
@@ -405,6 +410,7 @@ mod tests {
         assert_eq!(p.size.presets, [(1024, 1024), (832, 1216)]);
         assert_eq!(p.add_ons[0].strength, 0.8);
         assert_eq!(p.licence.url, None);
+        assert_eq!(p.licence.flags, ["non_commercial", "a_later_one"]);
     }
 
     #[test] // spec: IMG-099

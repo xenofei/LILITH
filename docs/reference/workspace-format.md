@@ -384,7 +384,7 @@ Jobs that run without a workspace write no line.
 ```
 
 - An entry's `source` is a text that says where the model came from. A file's `source` is a mapping, as described below.
-- `status`, `source`, `last_verified`, `shutdown_date`, `replacement` and `licence` are optional. `licence` is the licence note (spec CORE-174): `{name, url?, note, read}`, where `read` is the day the licence was read, or the word `unknown`. An unknown `status`, a date the calendar doesn't have, or a `licence` not of this shape is left out with a warning, and the entry stays.
+- `status`, `source`, `last_verified`, `shutdown_date`, `replacement` and `licence` are optional. `licence` is the licence note (spec CORE-174): `{name, url?, note, flags?, read}`, where `flags` is a list of words such as `non_commercial` and `read` is the day the licence was read; or the word `unknown` in place of the note. An unknown `status`, a date the calendar doesn't have, or a `licence` not of this shape is left out with a warning, and the entry stays.
 - A file's optional `source` records the hub it came from: `{hub: civitai, version_id: <the model version's id>}` or `{hub: huggingface, repo: <owner>/<name>, revision?: <a branch, tag or commit>}`. Any other, or one not of these shapes, counts as none. The shareable diagnostics bundle keeps a model file's name in its records only when its SHA-256 matches a file with a hub `source`, and in free text only a name that is wholly such a file's name (spec Appendix M); the suite never looks a hash up on a hub.
 
 `registry/providers.yaml`:

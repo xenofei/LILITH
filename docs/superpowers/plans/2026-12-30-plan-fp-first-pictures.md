@@ -247,7 +247,7 @@ status: Option<ModelStatus>,        // current | preview | deprecated | shut_dow
 source: Option<String>, last_verified: Option<String>, shutdown_date: Option<String>,
 replacement: Option<String>, licence: Option<LicenceNote>,
 // model_profile.rs
-pub struct LicenceNote { pub name: String, pub url: Option<String>, pub note: String, pub read: String }
+pub struct LicenceNote { pub name: String, pub url: Option<String>, pub note: String, pub flags: Vec<String>, pub read: String }
 pub struct ProfileFile { pub role: FileRole, pub folder: String, pub name: String, pub size: u64, pub sha256: String }
 pub enum FileRole { Model, TextEncoder, Vae }                      // Task 14 adds its two
 pub struct PassSettings { pub steps: u32, pub cfg: f64, pub sampler: String, pub scheduler: String,
@@ -293,7 +293,7 @@ pub fn profile_hash(data: &Value) -> String;   // SHA-256 of the canonical JSON
 | text encoder | `text_encoders` | `qwen_3_06b_base` | 1,192,135,096 | `cd2a512003e2f9f3cd3c32a9c3573f820bb28c940f73c57b1ddaa983d9223eba` |
 | VAE | `vae` | `qwen_image_vae` | 253,806,246 | `a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f` |
 
-- [ ] Its settings: 8 steps, CFG 1.0, `euler`, `simple`. Sizes: multiples of 16; 1024×1024, 832×1216, 1216×832, 1344×768. The licence note says that the model is for non-commercial use and the pictures for any (IMG-189).
+- [ ] Its settings: 8 steps, CFG 1.0, `euler`, `simple`. Sizes: multiples of 16; 1024×1024, 832×1216, 1216×832, 1344×768. The licence note says that the model is for non-commercial use and the pictures for any (IMG-189), and its flags hold `non_commercial` (CORE-174).
 - [ ] `choose`: the one asked for, else `models.image_generate` of the project and then the workspace, else `anima`. An id that names no profile is `resource.unknown` and lists the ids there are; it never falls back in silence. An id in several scopes: the workspace's, then the personal one, then the shipped one.
 - [ ] `ResourceScope` gets `Shipped`. `resource.list` and `resource.get` show it. It counts only when no other scope has the id, so a personal copy never makes the id ambiguous. `resource.save` and `resource.delete` with that scope are `params.invalid`, with a sentence that says to save a copy of one's own.
 - [ ] `state`: `missing` when no file of the profile's size stands in the right folder, when a known hash differs, or when another file of the same name hides it; `unchecked` when the hash isn't known yet; `unknown`, with the reason, when no engine is configured or its folders can't be read.

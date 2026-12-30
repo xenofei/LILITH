@@ -310,7 +310,7 @@ mod tests {
   last_verified: 2026-12-30
   shutdown_date: 2027-02-10
   replacement: n
-  licence: {name: Sample licence, url: \"https://example.com/l\", note: Read it first., read: 2026-12-30}
+  licence: {name: Sample licence, url: \"https://example.com/l\", note: Read it first., flags: [non_commercial], read: 2026-12-30}
 - {id: n, status: current, licence: unknown}
 - {id: o, status: preview}
 - {id: p, status: deprecated}
@@ -327,6 +327,7 @@ mod tests {
                 name: "Sample licence".into(),
                 url: Some("https://example.com/l".into()),
                 note: "Read it first.".into(),
+                flags: vec!["non_commercial".into()],
                 read: "2026-12-30".into(),
             })
         );
