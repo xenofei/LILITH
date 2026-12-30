@@ -283,7 +283,7 @@ The payload is a `QVariantList` of one `QUrl`, offered for `text/uri-list`.
     - This changes one sentence of P4c-R19: a large file's `retrieveData` no longer waits for the background copy, because the drag does not start before that copy is done. Task 25 corrects the spec text first.
     - The cached route's cost at the start of the drag is still unmeasured; Task 25 measures it with real files.
   - **Still unknown:**
-    - A drop onto another program was not measured: the drop target here is in the same process (M7). When and how often another program (Explorer, a browser) asks, and whether its ask comes through OLE on the GUI thread the same way, are unknown.
+    - A drop onto another program was not measured: the drop target here is in the same process. When and how often another program (Explorer, a browser) asks, and whether its ask comes through OLE on the GUI thread the same way, are unknown.
     - How many asks other targets make is unknown.
     - Why Qt asks twice at the start is unknown. The stack shows the asks inside `ole32`'s drag through Qt's Windows plugin, but not whether they come from building the OLE data object or from the spike's own window being a drop target.
 

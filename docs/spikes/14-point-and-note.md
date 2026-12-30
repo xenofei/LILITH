@@ -8,10 +8,10 @@ GPU: not used. Every Qt check runs on Qt's offscreen platform, where Qt Quick re
 
 Plan 4e, Task 2. Point and note lets the owner point at a part of a running LILITH app, write what should change, and have Claude Code start on it. Four answers that later tasks of plan 4e build on:
 
-- **Q1 Source lines:** on Qt 6.12, does `QQmlData::get(obj)` give a line and column for items created from a QML file? For plain items, `Loader` content, `Repeater` and `ListView` delegates, `Component.createObject`, KDDockWidgets' frame items and items made in C++: which fields hold them, in which header, and what does `qmlContext(obj)->baseUrl()` give?
-- **Q2 Window grabs:** can `QQuickWindow::grabWindow()` take a picture of a floating KDDockWidgets window and of the confirm window, and how long does a window of 2560 × 1440 logical pixels at a scale of 1.5 take, against QA-093's 1 s capture budget?
-- **Q3 Headless Claude Code:** for the installed `claude` CLI, its version; the flags for a non-interactive run with a JSON or stream-JSON result, a fixed tool list, a deny list, a permission mode that never prompts and a structured final report; what a run that hits the plan limit prints and its exit code (from the documentation, not provoked); and the argument list that becomes `CLAUDE_ARGS_V1`.
-- **Q4 Qt warnings and the app log:** where recent Qt warnings and errors go today, and whether the newest `lil-image.<date>.log` can be tailed safely while the app writes to it.
+- **Question 1, source lines:** on Qt 6.12, does `QQmlData::get(obj)` give a line and column for items created from a QML file? For plain items, `Loader` content, `Repeater` and `ListView` delegates, `Component.createObject`, KDDockWidgets' frame items and items made in C++: which fields hold them, in which header, and what does `qmlContext(obj)->baseUrl()` give?
+- **Question 2, window grabs:** can `QQuickWindow::grabWindow()` take a picture of a floating KDDockWidgets window and of the confirm window, and how long does a window of 2560 × 1440 logical pixels at a scale of 1.5 take, against QA-093's 1 s capture budget?
+- **Question 3, headless Claude Code:** for the installed `claude` CLI, its version; the flags for a non-interactive run with a JSON or stream-JSON result, a fixed tool list, a deny list, a permission mode that never prompts and a structured final report; what a run that hits the plan limit prints and its exit code (from the documentation, not provoked); and the argument list that becomes `CLAUDE_ARGS_V1`.
+- **Question 4, Qt warnings and the app log:** where recent Qt warnings and errors go today, and whether the newest `lil-image.<date>.log` can be tailed safely while the app writes to it.
 
 ## 2. Setup
 
@@ -34,11 +34,11 @@ The probe was kept outside the repository, as the task asked, so this section de
 
 - **A QML plugin, `SpikeProbe`** (a dynamic `qt_add_qml_module`, built against the same Qt and linked to `Qt6::QmlPrivate` and `Qt6::QuickPrivate`). Its singleton `Probe` has `describe(obj)`, which reads `QQmlData::get(obj)` and `qmlContext(obj)->baseUrl()`; `walk(item, depth)`, `describe` for every item below one; `makeCppItem(parent)`, a plain `QQuickItem` made in C++; `windows()`, the top-level windows; and `grab(window, n)`, which times `n` calls of `grabWindow()` with `QElapsedTimer`, and reports the image's size and device pixel ratio and the number of distinct colours on a 64 × 64 grid (a blank grab has one).
 - **A QML test, `tst_probe.qml`,** run by the repository's own test runner, `tst_lil_ui_kit.exe -import <probe>/qml -input tst_probe.qml`, so the real `Lilith.UiKit`, `Lilith.Shim`, `Lilith.Core` and KDDockWidgets are loaded as in the QML tests. It uses the tests' `FakeCore.qml` and `ConfirmShapes.js`, copied beside it.
-  - **Q1:** a plain `Rectangle` and one nested in it; an instance of a QML file type (`Tile.qml`) and of a UI kit control (`LButton`); a `Loader` with an inline `Component` and one with `source: "Loaded.qml"`; a `Repeater` and a `ListView` delegate; `Component.createObject`; `Qt.createQmlObject`; a `QQuickItem` made in C++. Then the item tree of a `ShellWindow` (over `FakeCore`) with one KDDockWidgets dock, docked and floating.
-  - **Q2:** the `ShellWindow` at 2560 × 1440 logical; the floating dock's window at its own size and then at 2560 × 1440; a `ConfirmWindow` (over `FakeCore`) showing one confirmation, at its own 620 × 640 and then at 2560 × 1440. Each grab is taken `n` times in a row.
+  - **Question 1:** a plain `Rectangle` and one nested in it; an instance of a QML file type (`Tile.qml`) and of a UI kit control (`LButton`); a `Loader` with an inline `Component` and one with `source: "Loaded.qml"`; a `Repeater` and a `ListView` delegate; `Component.createObject`; `Qt.createQmlObject`; a `QQuickItem` made in C++. Then the item tree of a `ShellWindow` (over `FakeCore`) with one KDDockWidgets dock, docked and floating.
+  - **Question 2:** the `ShellWindow` at 2560 × 1440 logical; the floating dock's window at its own size and then at 2560 × 1440; a `ConfirmWindow` (over `FakeCore`) showing one confirmation, at its own 620 × 640 and then at 2560 × 1440. Each grab is taken `n` times in a row.
   - Three screen setups, each in its own process, with `QT_QPA_PLATFORM=offscreen:configfile=<file>` and `QT_QPA_FONTDIR` set to the Windows fonts folder: scale 1 (a 2560 × 1440 screen, `dpr` 1); the offscreen config's own `"dpr": 1.5` (a 3840 × 2160 screen); and `QT_SCALE_FACTOR=1.5` with a 3840 × 2160, `dpr` 1 screen (2560 × 1440 logical). The last ran twice, with 20 and 50 grabs.
-- **Q3:** `claude --version` and `claude --help` only. Nothing else was run: no session, no `-p` run. Behaviour the help doesn't state comes from the Claude Code documentation (headless mode, the CLI reference, the error reference, the permissions and Agent SDK pages), and is marked so.
-- **Q4:** the code (`crates/lil-platform/src/logs.rs`, `apps/lil-qt-shim/src/LogBridge.cpp`, `crates/lil-qt/src/qt/mod.rs`, `apps/lil-image/main.cpp`), then a small Rust program built against `crates/lil-platform` by path, which logs through the app's own writer, `lil_platform::logs::DailyWriter` with the 64 MiB cap and `init_with` (process name `lil-image`, a `qt` target line per Qt warning, as `lil_qt::log_line` makes it), but with a date of its own and into a temporary folder of its own, never the app's logs folder. A second process of the same program tails it.
+- **Question 3:** `claude --version` and `claude --help` only. Nothing else was run: no session, no `-p` run. Behaviour the help doesn't state comes from the Claude Code documentation (headless mode, the CLI reference, the error reference, the permissions and Agent SDK pages), and is marked so.
+- **Question 4:** the code (`crates/lil-platform/src/logs.rs`, `apps/lil-qt-shim/src/LogBridge.cpp`, `crates/lil-qt/src/qt/mod.rs`, `apps/lil-image/main.cpp`), then a small Rust program built against `crates/lil-platform` by path, which logs through the app's own writer, `lil_platform::logs::DailyWriter` with the 64 MiB cap and `init_with` (process name `lil-image`, a `qt` target line per Qt warning, as `lil_qt::log_line` makes it), but with a date of its own and into a temporary folder of its own, never the app's logs folder. A second process of the same program tails it.
   - 20,000 lines, one every 100 µs (about 11 s), tailed from the start; then the same with the date changing from one day to the next at line 10,000.
   - The tailer opens with `std::fs::File::open` (Rust's default sharing on Windows: read, write and delete), reads from where it stopped, takes whole lines only, parses each as JSON and checks the sequence numbers. At the end of a file it looks for a newer `lil-image.<date>.log`; it drains the old file before it moves on.
   - What a careless reader does: a handle with `FILE_SHARE_READ` only, opened while the writer has the file open, and held while the writer starts.
@@ -66,7 +66,7 @@ Copied from the plan (Task 2), unchanged by the results.
 
 ## 5. Measurements
 
-### Q1 Source lines
+### Question 1: Source lines
 
 The fields are `QQmlData::lineNumber` and `QQmlData::columnNumber` (`quint16`, 1-based; 0 means none), in `QtQml/private/qqmldata_p.h`. The file they belong to is `QQmlData::compilationUnit->fileName()`, which needs `QtQml/private/qv4executablecompilationunit_p.h`; `QQmlData::context->url()` and `outerContext->url()` come from `QtQml/private/qqmlcontextdata_p.h`. All three are private headers (`Qt6::QmlPrivate`).
 
@@ -102,7 +102,7 @@ Results at scale 1 (identical in the three runs). "Line" is `lineNumber:columnNu
 - **An item made from C++** has either no `QQmlData` or one with line 0, no compilation unit and no context. That covers KDDockWidgets' C++ view classes, items made by `new QQuickItem`, and the content items that `Flickable` and `ListView` make for themselves. KDDockWidgets' frame items that come from its QML files (`Group.qml`, `FloatingWindow.qml` and so on, under `qrc:/kddockwidgets/`) have lines in those files.
 - **Where an item with no line sits:** in the trees walked, most have an ancestor with a line: a C++ `DockWidget` sits in an item of `Group.qml`, a C++ `Group` or `DropArea` in `FloatingWindow.qml` or the shell's `DockingArea`. Three have none: the window's root item, and in a floating window KDDockWidgets' C++ `FloatingWindow` and its C++ `TitleBar`, which sit right under the root; they have children with lines (`FloatingWindow.qml`).
 
-### Q2 Window grabs
+### Question 2: Window grabs
 
 Every grab returned a picture with content: 4 to 61 distinct colours on the 64 × 64 grid, and the saved pictures of the floating dock window (its title bar and content) and of the confirm window (the confirmation's card, Deny and Approve) look right. The graphics API was `Software` in every window.
 
@@ -132,7 +132,7 @@ Times in ms, offscreen, software backend:
 
 The scale 1 rows come from the plain 2560 × 1440 screen; the scale 1.5 rows from `QT_SCALE_FACTOR=1.5`. The run with the config's `"dpr": 1.5` grabbed at scale 1 (above) and is left out: shell p50 3.71, max 26.25 ms.
 
-### Q3 Headless Claude Code
+### Question 3: Headless Claude Code
 
 `claude --version` printed `2.1.325 (Claude Code)`, exit 0. `claude --help` (exit 0) lists every flag below; the notes say what comes from the documentation instead.
 
@@ -154,7 +154,7 @@ The scale 1 rows come from the plain 2560 × 1440 screen; the scale 1.5 rows fro
 - "Claude Code exits with code 0 on success and a non-zero code when the run fails"; a failure inside the run is printed as the result on stdout. The documentation gives no exit code of its own for the plan limit.
 - With `stream-json`, a `rate_limit_event` message carries `rate_limit_info.status` (`allowed`, `allowed_warning` or `rejected`) and `resetsAt` (Unix seconds); `rejected` means the limit was hit. A retried transient error shows as `system` / `api_retry` with `error: "rate_limit"`, which is not the plan limit.
 
-### Q4 Qt warnings and the app log
+### Question 4: Qt warnings and the app log
 
 **Where they go today** (from the code):
 
@@ -185,10 +185,10 @@ No read ended in the middle of a line in these runs, because each line is one wr
 
 ## 6. Verdict
 
-- **Q1: yes, for every item created from QML. The gate does not apply.** Plain items, nested items, `Loader` content, `Repeater` and `ListView` delegates, `Component.createObject`, `Qt.createQmlObject` and the UI kit's own items all have `lineNumber` and `columnNumber`, with `compilationUnit->fileName()` as their file. Only items made in C++ have none: KDDockWidgets' C++ view classes, `new QQuickItem`, and the content items of `Flickable` and `ListView`. An instance of a QML file type is placed where it is used, not in its own file.
-- **Q2: yes, both, offscreen.** `grabWindow()` takes a picture of the floating dock's `KDDockWidgets::QuickView` and of the `ConfirmWindow`, each with its own content. At 2560 × 1440 logical and a scale of 1.5 (3840 × 2160 pixels), on the software backend, the slowest of the 210 grabs at that size was 117.5 ms and every p95 was under 95 ms, well inside QA-093's 1 s (which is measured on a smaller window, 2400 × 1350 logical at a scale of 1.5). The same on the desktop's D3D11 renderer, and grabs of real windows, needs the hands-off run.
-- **Q3: every flag the run needs is in 2.1.325's help**; `CLAUDE_ARGS_V1` is proposed in §7. The plan limit has documented text and a documented stream event, but no exit code of its own.
-- **Q4: Qt warnings and errors reach the day's `lil-image.<date>.log` as `qt` lines; debug messages don't. Tailing is safe** with a handle that shares read, write and delete, whole lines only, and a move to the newer date's file after draining the old one. A handle that shares read only must never be used: held while the app has not yet opened the day's file (a start, or a new day), it costs the app every line it logs meanwhile, with nothing in the log to say so.
+- **Question 1: yes, for every item created from QML. The gate does not apply.** Plain items, nested items, `Loader` content, `Repeater` and `ListView` delegates, `Component.createObject`, `Qt.createQmlObject` and the UI kit's own items all have `lineNumber` and `columnNumber`, with `compilationUnit->fileName()` as their file. Only items made in C++ have none: KDDockWidgets' C++ view classes, `new QQuickItem`, and the content items of `Flickable` and `ListView`. An instance of a QML file type is placed where it is used, not in its own file.
+- **Question 2: yes, both, offscreen.** `grabWindow()` takes a picture of the floating dock's `KDDockWidgets::QuickView` and of the `ConfirmWindow`, each with its own content. At 2560 × 1440 logical and a scale of 1.5 (3840 × 2160 pixels), on the software backend, the slowest of the 210 grabs at that size was 117.5 ms and every p95 was under 95 ms, well inside QA-093's 1 s (which is measured on a smaller window, 2400 × 1350 logical at a scale of 1.5). The same on the desktop's D3D11 renderer, and grabs of real windows, needs the hands-off run.
+- **Question 3: every flag the run needs is in 2.1.325's help**; `CLAUDE_ARGS_V1` is proposed in §7. The plan limit has documented text and a documented stream event, but no exit code of its own.
+- **Question 4: Qt warnings and errors reach the day's `lil-image.<date>.log` as `qt` lines; debug messages don't. Tailing is safe** with a handle that shares read, write and delete, whole lines only, and a move to the newer date's file after draining the old one. A handle that shares read only must never be used: held while the app has not yet opened the day's file (a start, or a new day), it costs the app every line it logs meanwhile, with nothing in the log to say so.
 
 ## 7. Decision
 
