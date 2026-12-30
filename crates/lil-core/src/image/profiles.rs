@@ -9,7 +9,7 @@ use lil_protocol::{ErrorBody, codes};
 use lil_schema::model_profile::ModelProfile;
 use serde_json::{Value, json};
 
-use crate::resources::{ResourceScope, Resources, Stored};
+use crate::resources::{ResourceScope, Resources, Stored, unknown};
 use crate::settings::SettingSource;
 use crate::tools::CallCtx;
 
@@ -126,16 +126,19 @@ pub async fn choose(
     };
     let Some(at) = profiles.iter().position(|p| id_of(p) == id) else {
         let ids: Vec<String> = profiles.iter().map(id_of).collect();
-        let mut error = ErrorBody::new(
-            &codes::RESOURCE_UNKNOWN,
+        let mut error = unknown(
+            ctx,
+            PROFILE_KIND,
+            &id,
             format!(
                 "There is no model profile `{}`.{stands_in} The profiles there are: `{}`.",
                 lil_parse::shown_text(&id, 80),
                 ids.join("`, `")
             ),
-            ctx.trace_id.clone(),
         );
-        error.data = Some(json!({"kind": PROFILE_KIND, "id": id, "ids": ids}));
+        if let Some(data) = &mut error.data {
+            data["ids"] = json!(ids);
+        }
         return Err(error);
     };
     profiles.swap_remove(at).map_err(|refused| {

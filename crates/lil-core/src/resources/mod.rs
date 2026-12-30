@@ -262,6 +262,13 @@ fn ids_of(kind: &str, names: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// `resource.unknown` for the resource `kind`/`id`, which `message` says isn't there.
+pub(crate) fn unknown(ctx: &CallCtx, kind: &str, id: &str, message: String) -> ErrorBody {
+    let mut body = ErrorBody::new(&codes::RESOURCE_UNKNOWN, message, ctx.trace_id.clone());
+    body.data = Some(json!({ "kind": kind, "id": id }));
+    body
+}
+
 /// Whether `id` matches `^[a-z][a-z0-9_-]{0,62}$`.
 pub fn valid_id(id: &str) -> bool {
     let mut chars = id.chars();
@@ -642,17 +649,14 @@ impl Resources {
         }
         match found.len() {
             1 => Ok(found.remove(0)),
-            0 => {
-                let mut body = ErrorBody::new(
-                    &codes::RESOURCE_UNKNOWN,
-                    format!(
-                        "there is no {kind} resource `{id}`; resource.list lists the ones there are"
-                    ),
-                    ctx.trace_id.clone(),
-                );
-                body.data = Some(json!({ "kind": kind, "id": id }));
-                Err(body)
-            }
+            0 => Err(unknown(
+                ctx,
+                kind,
+                id,
+                format!(
+                    "there is no {kind} resource `{id}`; resource.list lists the ones there are"
+                ),
+            )),
             _ => {
                 let mut body = ErrorBody::new(
                     &codes::RESOURCE_AMBIGUOUS_SCOPE,
