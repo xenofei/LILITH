@@ -4,11 +4,11 @@
 //! |---|---|---|---|
 //! | `resource.save` | write | `{kind, id, name, data, scope?}` | `{resource, path, replaced_entry_id?}` |
 //! | `resource.list` | read | `{kind?, scope?, cursor?}` | `{resources: [{kind, id, name, scope, updated}], next_cursor?}` |
-//! | `resource.get` | read | `{kind, id, scope?}` | `{resource, path, scope}` |
+//! | `resource.get` | read | `{kind, id, scope?}` | `{resource, path?, scope}` |
 //! | `resource.delete` | destructive | `{kind, id, scope?}` | `{entry_id, scope}` |
 //!
 //! `path` is relative to the scope's resources folder, `<kind>/<id>.json` with a forward slash
-//! (ruling P3-R13). `replaced_entry_id` is the trash entry of the version a save replaced.
+//! (ruling P3-R13); a shipped resource has no file, so no `path`. `replaced_entry_id` is the trash entry of the version a save replaced.
 //! `resource.list` pages by offset (`tools::paging`: a page ends before its rows' JSON passes
 //! `LIST_ROWS_BYTES`, ARCH-025).
 
@@ -28,23 +28,26 @@ const SAVE_DESCRIPTION: &str = "Save a Library resource: a swatch, palette, prom
     model_profile, which goes to the personal scope. Saving over an existing resource never \
     loses it: the old file goes to the trash first (reason resource.save) and replaced_entry_id \
     names the entry, so trash.restore can bring it back. The resource keeps its first created \
-    time.";
+    time. The scope shipped can't be saved to: a copy of your own with the same id takes the \
+    shipped one's place.";
 
 const LIST_DESCRIPTION: &str = "List Library resources: kind, id, name, scope and last update, \
-    for one kind or all, in the workspace, the personal scope or (without scope) both. A row \
+    for one kind or all, in the workspace, the personal scope, the shipped scope (what comes \
+    with LILITH) or, without scope, all of them. A row \
     over 64 KiB of JSON is listed as its scope, kind and id with row_cut: true (resource.get \
     reads it). A page may end before the list does (under 3 MiB): pass its next_cursor as \
     cursor for the rest.";
 
 const GET_DESCRIPTION: &str = "Read one Library resource by kind and id. Without scope \
-    both scopes are searched; an id that exists in both needs scope \
-    (resource.ambiguous_scope). scope in the result names where it was found. path is \
-    relative to the scope's resources folder.";
+    the workspace and the personal scope are searched, and an id that exists in both needs \
+    scope (resource.ambiguous_scope); one that is in neither is looked for among those that \
+    come with LILITH (scope shipped). scope in the result names where it was found. path is \
+    relative to the scope's resources folder; a shipped resource has none.";
 
 const DELETE_DESCRIPTION: &str = "Delete a Library resource. It is moved to the trash, never \
     destroyed: entry_id names the trash entry, and trash.restore brings it back for 30 days. \
     An id that exists in both scopes needs scope (resource.ambiguous_scope); scope in the \
-    result names where it was. Asks the person to confirm when an agent calls it.";
+    result names where it was. One that comes with LILITH can't be deleted. Asks the person to confirm when an agent calls it.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -99,8 +102,10 @@ struct TargetArgs {
 #[derive(Debug, Serialize, JsonSchema)]
 struct GetResult {
     resource: Resource,
-    /// Relative to the scope's resources folder: `<kind>/<id>.json`.
-    path: String,
+    /// Relative to the scope's resources folder: `<kind>/<id>.json`; none for a shipped one,
+    /// which has no file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
     /// Where it was found.
     scope: ResourceScope,
 }
@@ -190,12 +195,11 @@ pub fn register_resource_tools(reg: &mut Registry, resources: &Arc<Resources>) {
         move |ctx, args: TargetArgs| {
             let r = r.clone();
             Box::pin(async move {
-                let (resource, scope, _file) =
-                    r.find(ctx, &args.kind, &args.id, args.scope).await?;
+                let (resource, scope, file) = r.find(ctx, &args.kind, &args.id, args.scope).await?;
                 let summary = format!("{} {}", resource.kind, resource.id);
                 Ok((
                     GetResult {
-                        path: relative(&resource.kind, &resource.id),
+                        path: file.map(|_| relative(&resource.kind, &resource.id)),
                         resource,
                         scope,
                     },

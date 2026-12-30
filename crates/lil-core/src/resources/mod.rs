@@ -4,7 +4,8 @@
 //! A resource is one JSON file, `{schema_version: 1, kind, id, name, created, updated, data}`
 //! in that key order, at `library/resources/<kind>/<id>.json` in the workspace
 //! ([`ResourceScope::Workspace`]) or `%APPDATA%\LILITH\resources\<kind>\<id>.json`
-//! ([`ResourceScope::Personal`]). The kinds are [`RESOURCE_KINDS`] (`resource.kind_unknown`
+//! ([`ResourceScope::Personal`]); a few come with LILITH ([`ResourceScope::Shipped`]) and have no
+//! file. The kinds are [`RESOURCE_KINDS`] (`resource.kind_unknown`
 //! for any other), and an id matches `^[a-z][a-z0-9_-]{0,62}$` (`params.invalid`).
 //!
 //! **Scope.** A save without a scope goes to the workspace when the session has one, except a
@@ -13,6 +14,10 @@
 //! scope looks in every scope the session can see; one that exists in both is refused with
 //! `resource.ambiguous_scope` (P3-R23), so a call never acts on a resource other than the one
 //! meant. Every `get`, `delete` and `list` result names the scope.
+//!
+//! **Shipped.** What comes with LILITH is always listed, and nothing changes or deletes it. A
+//! `get` or `delete` without a scope finds it only when no other scope has the id, so a copy of
+//! your own takes its place and never makes the id ambiguous (PFP-R9).
 //!
 //! **Nothing is lost** (CORE-110). A save over an existing resource first moves the old file to
 //! the scope's trash with the reason `"resource.save"` (the workspace's `.trash\`, or the
@@ -29,6 +34,7 @@
 //! the server gives the trash tools as their `ResourceIds` service.
 
 mod id_edit;
+mod shipped;
 pub mod tools;
 
 use std::path::PathBuf;
@@ -80,6 +86,8 @@ pub const DELETE_REASON: &str = "resource.delete";
 pub enum ResourceScope {
     Workspace,
     Personal,
+    /// Comes with LILITH: it can be read, and copied into another scope.
+    Shipped,
 }
 
 impl ResourceScope {
@@ -87,6 +95,7 @@ impl ResourceScope {
         match self {
             ResourceScope::Workspace => "workspace",
             ResourceScope::Personal => "personal",
+            ResourceScope::Shipped => "shipped",
         }
     }
 }
@@ -123,6 +132,15 @@ pub struct ResourceSummary {
     pub name: String,
     pub scope: ResourceScope,
     pub updated: String,
+}
+
+/// One resource of a kind as its scope has it ([`Resources::read_kind`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stored {
+    pub id: String,
+    pub scope: ResourceScope,
+    /// Why it can't be used, for a file that isn't a resource file.
+    pub resource: Result<Resource, String>,
 }
 
 /// The core's resources (module docs).
@@ -327,10 +345,17 @@ impl Resources {
     }
 
     /// The scope `scope` of the call, which for `Workspace` needs the session's workspace.
+    /// `Shipped` has no place: what is there can't be written or trashed.
     fn place(&self, ctx: &CallCtx, scope: ResourceScope) -> Result<Place, ErrorBody> {
         match scope {
             ResourceScope::Workspace => Ok(Place::Workspace(ctx.workspace()?.store.clone())),
             ResourceScope::Personal => Ok(Place::Personal(self.personal.clone())),
+            ResourceScope::Shipped => Err(invalid(
+                ctx,
+                "What comes with LILITH can't be changed or deleted. Save a copy of your own \
+                 with the scope `workspace` or `personal`; with the same id it takes its place."
+                    .to_string(),
+            )),
         }
     }
 
@@ -338,10 +363,12 @@ impl Resources {
     fn scopes(ctx: &CallCtx, scope: Option<ResourceScope>) -> Vec<ResourceScope> {
         match scope {
             Some(scope) => vec![scope],
-            None if ctx.workspace.is_some() => {
-                vec![ResourceScope::Workspace, ResourceScope::Personal]
-            }
-            None => vec![ResourceScope::Personal],
+            None if ctx.workspace.is_some() => vec![
+                ResourceScope::Workspace,
+                ResourceScope::Personal,
+                ResourceScope::Shipped,
+            ],
+            None => vec![ResourceScope::Personal, ResourceScope::Shipped],
         }
     }
 
@@ -350,7 +377,8 @@ impl Resources {
     /// resource as written, its absolute path and the trash entry of the file it replaced.
     ///
     /// # Errors
-    /// `resource.kind_unknown`; `params.invalid` for a bad id; `workspace.required` for the
+    /// `resource.kind_unknown`; `params.invalid` for a bad id and for the shipped scope;
+    /// `workspace.required` for the
     /// workspace scope without a workspace; the store's errors (`workspace.read_only`,
     /// `store.io`, …). When the new file can't be written after the old one went to the trash,
     /// the old one is put back.
@@ -453,67 +481,22 @@ impl Resources {
             check_kind(ctx, kind)?;
         }
         let mut found = Vec::new();
-        for scope in Self::scopes(ctx, scope) {
-            let place = self.place(ctx, scope)?;
-            for kind in RESOURCE_KINDS
-                .iter()
-                .filter(|k| kind.is_none_or(|want| want == **k))
-            {
-                let ids = match place.ids(kind).await {
-                    Ok(ids) => {
-                        // Each folder and file is its own place's subject, so a pass is a good
-                        // run of reading that one (QA-114).
-                        place
-                            .diagnostics()
-                            .file(kind)
-                            .passed(&codes::STORE_FILE_UNUSABLE, Op::of("resources.list_folder"));
-                        ids
-                    }
-                    Err(e @ StoreError::PathInvalid { .. }) => {
-                        tracing::warn!(error = %e, "a linked resource folder is left out of the list");
-                        let diagnostics = place.diagnostics().file(kind);
-                        diagnostics.report(
-                            &codes::STORE_FILE_UNUSABLE,
-                            Op::of("resources.list_folder"),
-                            &format!("A resource folder that is a link is left out of the resource list: {e}"),
-                            json!({"resource_kind": kind}),
-                        );
-                        continue;
-                    }
-                    Err(e) => return Err(store_error(ctx, &e)),
-                };
-                for id in ids {
-                    let rel = place.rel(kind, &id);
-                    let Some(bytes) = place.read(&rel).await.map_err(|e| store_error(ctx, &e))?
-                    else {
-                        continue;
-                    };
-                    match parse(&rel, &bytes) {
-                        Ok(r) => {
-                            place
-                                .diagnostics()
-                                .file(rel.as_str())
-                                .passed(&codes::STORE_FILE_UNUSABLE, Op::of("resources.read"));
-                            found.push(ResourceSummary {
-                                kind: (*kind).to_string(),
-                                id,
-                                name: r.name,
-                                scope,
-                                updated: r.updated,
-                            });
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "a file in the resource folder is left out of the list");
-                            let diagnostics = place.diagnostics().file(rel.as_str());
-                            diagnostics.report(
-                                &codes::STORE_FILE_UNUSABLE,
-                                Op::of("resources.read"),
-                                &format!("A resource file doesn't parse, so it is left out of the resource list: {e}"),
-                                json!({"resource_kind": kind, "id": id}),
-                            );
-                        }
-                    }
-                }
+        for kind in RESOURCE_KINDS
+            .iter()
+            .filter(|k| kind.is_none_or(|want| want == **k))
+        {
+            for scope in Self::scopes(ctx, scope) {
+                let stored = self.read_scope(ctx, kind, scope).await?;
+                found.extend(stored.into_iter().filter_map(|stored| {
+                    let r = stored.resource.ok()?;
+                    Some(ResourceSummary {
+                        kind: (*kind).to_string(),
+                        id: stored.id,
+                        name: r.name,
+                        scope,
+                        updated: r.updated,
+                    })
+                }));
             }
         }
         let rank = |kind: &str| RESOURCE_KINDS.iter().position(|k| *k == kind);
@@ -521,7 +504,98 @@ impl Resources {
         Ok(found)
     }
 
-    /// The resource `kind`/`id` and its absolute path, from `scope`, or from the one scope that
+    /// Every resource of `kind` in the scopes the call can see, whole: the workspace's, then the
+    /// personal ones, then the shipped ones. A file that isn't a resource is here too, with the
+    /// reason.
+    ///
+    /// # Errors
+    /// The store's errors.
+    pub async fn read_kind(&self, ctx: &CallCtx, kind: &str) -> Result<Vec<Stored>, ErrorBody> {
+        let mut found = Vec::new();
+        for scope in Self::scopes(ctx, None) {
+            found.extend(self.read_scope(ctx, kind, scope).await?);
+        }
+        Ok(found)
+    }
+
+    /// The resources of `kind` in `scope`. A folder that is a link counts as empty; it and each
+    /// file that isn't a resource are reported.
+    async fn read_scope(
+        &self,
+        ctx: &CallCtx,
+        kind: &str,
+        scope: ResourceScope,
+    ) -> Result<Vec<Stored>, ErrorBody> {
+        let mut found = Vec::new();
+        if scope == ResourceScope::Shipped {
+            found.extend(shipped::of_kind(kind).map(|r| Stored {
+                id: r.id.clone(),
+                scope,
+                resource: Ok(r.clone()),
+            }));
+            return Ok(found);
+        }
+        let place = self.place(ctx, scope)?;
+        let ids = match place.ids(kind).await {
+            Ok(ids) => {
+                // Each folder and file is its own place's subject, so a pass is a good run of
+                // reading that one (QA-114).
+                place
+                    .diagnostics()
+                    .file(kind)
+                    .passed(&codes::STORE_FILE_UNUSABLE, Op::of("resources.list_folder"));
+                ids
+            }
+            Err(e @ StoreError::PathInvalid { .. }) => {
+                tracing::warn!(error = %e, "a linked resource folder is left out of the list");
+                let diagnostics = place.diagnostics().file(kind);
+                diagnostics.report(
+                    &codes::STORE_FILE_UNUSABLE,
+                    Op::of("resources.list_folder"),
+                    &format!(
+                        "A resource folder that is a link is left out of the resource list: {e}"
+                    ),
+                    json!({"resource_kind": kind}),
+                );
+                return Ok(found);
+            }
+            Err(e) => return Err(store_error(ctx, &e)),
+        };
+        for id in ids {
+            let rel = place.rel(kind, &id);
+            let Some(bytes) = place.read(&rel).await.map_err(|e| store_error(ctx, &e))? else {
+                continue;
+            };
+            let resource = match parse(&rel, &bytes) {
+                Ok(r) => {
+                    place
+                        .diagnostics()
+                        .file(rel.as_str())
+                        .passed(&codes::STORE_FILE_UNUSABLE, Op::of("resources.read"));
+                    Ok(r)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "a file in the resource folder is left out of the list");
+                    let diagnostics = place.diagnostics().file(rel.as_str());
+                    diagnostics.report(
+                        &codes::STORE_FILE_UNUSABLE,
+                        Op::of("resources.read"),
+                        &format!("A resource file doesn't parse, so it is left out of the resource list: {e}"),
+                        json!({"resource_kind": kind, "id": id}),
+                    );
+                    Err(e.to_string())
+                }
+            };
+            found.push(Stored {
+                id,
+                scope,
+                resource,
+            });
+        }
+        Ok(found)
+    }
+
+    /// The resource `kind`/`id` and its absolute path (none for a shipped one), from `scope`, or from the one scope that
     /// has it when there is none (module docs).
     ///
     /// # Errors
@@ -534,7 +608,7 @@ impl Resources {
         kind: &str,
         id: &str,
         scope: Option<ResourceScope>,
-    ) -> Result<(Resource, PathBuf), ErrorBody> {
+    ) -> Result<(Resource, Option<PathBuf>), ErrorBody> {
         let (resource, _, path) = self.find(ctx, kind, id, scope).await?;
         Ok((resource, path))
     }
@@ -549,15 +623,21 @@ impl Resources {
         kind: &str,
         id: &str,
         scope: Option<ResourceScope>,
-    ) -> Result<(Resource, ResourceScope, PathBuf), ErrorBody> {
+    ) -> Result<(Resource, ResourceScope, Option<PathBuf>), ErrorBody> {
         check(ctx, kind, id)?;
         let mut found = Vec::new();
         for scope in Self::scopes(ctx, scope) {
+            if scope == ResourceScope::Shipped {
+                // It steps back for a copy of your own (module docs).
+                let shipped = shipped::of_kind(kind).find(|r| r.id == id && found.is_empty());
+                found.extend(shipped.map(|r| (r.clone(), scope, None)));
+                continue;
+            }
             let place = self.place(ctx, scope)?;
             let rel = place.rel(kind, id);
             if let Some(bytes) = place.read(&rel).await.map_err(|e| store_error(ctx, &e))? {
                 let resource = parse(&rel, &bytes).map_err(|e| store_error(ctx, &e))?;
-                found.push((resource, scope, place.abs(&rel)));
+                found.push((resource, scope, Some(place.abs(&rel))));
             }
         }
         match found.len() {
@@ -594,7 +674,7 @@ impl Resources {
     /// `trash.restore` brings it back).
     ///
     /// # Errors
-    /// As [`Resources::get`], and the store's errors.
+    /// As [`Resources::get`]; `params.invalid` for a shipped one; the store's errors.
     pub async fn delete(
         &self,
         ctx: &CallCtx,

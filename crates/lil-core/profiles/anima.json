@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "kind": "model_profile",
+  "id": "anima",
+  "name": "Anima Turbo",
+  "created": "2026-12-30T00:00:00Z",
+  "updated": "2026-12-30T00:00:00Z",
+  "data": {
+    "adapter": "anima",
+    "dialect": "anima",
+    "files": [
+      {
+        "role": "model",
+        "folder": "diffusion_models",
+        "name": "anima-turbo-v1.2.safetensors",
+        "size": 4182230656,
+        "sha256": "61399914175858db09b03f329a93193277a8e682077695b5ee006c12fb22be21"
+      },
+      {
+        "role": "text_encoder",
+        "folder": "text_encoders",
+        "name": "qwen_3_06b_base.safetensors",
+        "size": 1192135096,
+        "sha256": "cd2a512003e2f9f3cd3c32a9c3573f820bb28c940f73c57b1ddaa983d9223eba"
+      },
+      {
+        "role": "vae",
+        "folder": "vae",
+        "name": "qwen_image_vae.safetensors",
+        "size": 253806246,
+        "sha256": "a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f"
+      }
+    ],
+    "draft": {
+      "steps": 8,
+      "cfg": 1.0,
+      "sampler": "euler",
+      "scheduler": "simple"
+    },
+    "size": {
+      "multiple": 16,
+      "min_side": 512,
+      "max_side": 1536,
+      "presets": [
+        [1024, 1024],
+        [832, 1216],
+        [1216, 832],
+        [1344, 768]
+      ]
+    },
+    "loras": true,
+    "licence": {
+      "name": "CircleStone Labs Non-Commercial License v1.2",
+      "url": "https://huggingface.co/circlestone-labs/Anima/blob/main/LICENSE.md",
+      "note": "The model is for non-commercial use only. The pictures you make with it are yours to use for anything.",
+      "flags": ["non_commercial"],
+      "read": "2026-12-24"
+    }
+  }
+}

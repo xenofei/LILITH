@@ -559,7 +559,7 @@ async fn no_workspace_session_uses_personal() {
             }
         }
     };
-    let list = ctx_less("resource.list", json!({})).await;
+    let list = ctx_less("resource.list", json!({"kind": "swatch"})).await;
     assert_eq!(list["resources"][0]["scope"], "personal", "{list}");
     assert_eq!(list["resources"].as_array().unwrap().len(), 1, "{list}");
     let got = ctx_less("resource.get", json!({"kind": "swatch", "id": "red"})).await;
@@ -578,7 +578,7 @@ async fn list_and_get_see_both_scopes_and_the_workspace_wins() {
     fx.save("personal", "sunset", 1).await;
     fx.save("workspace", "sunset", 2).await;
     fx.save("workspace", "dawn", 3).await;
-    let list = fx.ok("resource.list", json!({})).await;
+    let list = fx.ok("resource.list", json!({"kind": "palette"})).await;
     let rows: Vec<(String, String)> = list["resources"]
         .as_array()
         .unwrap()
@@ -627,6 +627,73 @@ async fn list_and_get_see_both_scopes_and_the_workspace_wins() {
         )
         .await;
     assert_eq!(got["resource"]["data"], json!({"a": 1}));
+    fx.shutdown().await;
+}
+
+/// The scopes `resource.list` shows the model profile `anima` in.
+async fn anima_scopes(fx: &Fx, args: Value) -> Vec<String> {
+    let list = fx.ok("resource.list", args).await;
+    list["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "model_profile" && r["id"] == "anima")
+        .map(|r| r["scope"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// What comes with LILITH has no file: it is listed and read, and steps back for a copy.
+#[tokio::test] // spec: APP-078, IMG-099
+async fn a_shipped_resource_is_read_and_a_copy_of_your_own_takes_its_place() {
+    let fx = Fx::new();
+    let anima = json!({"kind": "model_profile", "id": "anima"});
+    assert_eq!(anima_scopes(&fx, json!({})).await, ["shipped"]);
+    let shipped_only = json!({"scope": "shipped"});
+    assert_eq!(anima_scopes(&fx, shipped_only).await, ["shipped"]);
+    let shipped = fx.ok("resource.get", anima.clone()).await;
+    assert_eq!(shipped["scope"], "shipped", "{shipped}");
+    assert_eq!(shipped["resource"]["name"], "Anima Turbo", "{shipped}");
+    assert_eq!(shipped.get("path"), None, "there is no file: {shipped}");
+
+    fx.ok(
+        "resource.save",
+        json!({"kind": "model_profile", "id": "anima", "name": "My own", "data": {"a": 1}}),
+    )
+    .await;
+    // Both are listed; without a scope the copy is the one that is read, and the one deleted.
+    let both = ["personal", "shipped"];
+    assert_eq!(anima_scopes(&fx, json!({})).await, both);
+    let got = fx.ok("resource.get", anima.clone()).await;
+    assert_eq!(got["resource"]["name"], "My own", "{got}");
+    assert_eq!(got["path"], "model_profile/anima.json", "{got}");
+    let named = json!({"kind": "model_profile", "id": "anima", "scope": "shipped"});
+    assert_eq!(fx.ok("resource.get", named).await, shipped);
+    let deleted = fx.ok("resource.delete", anima.clone()).await;
+    assert_eq!(deleted["scope"], "personal", "{deleted}");
+    assert_eq!(fx.ok("resource.get", anima).await, shipped);
+    fx.shutdown().await;
+}
+
+#[tokio::test] // spec: APP-078, IMG-099
+async fn a_shipped_resource_is_never_changed_or_deleted() {
+    let fx = Fx::new();
+    let anima = json!({"kind": "model_profile", "id": "anima"});
+    let named = json!({"kind": "model_profile", "id": "anima", "scope": "shipped"});
+    let save = json!({"kind": "palette", "id": "sea", "name": "Sea", "data": {},
+                      "scope": "shipped"});
+    for (tool, args) in [
+        ("resource.delete", anima),
+        ("resource.delete", named),
+        ("resource.save", save),
+    ] {
+        let refused = fx.err(tool, args).await;
+        assert_eq!(refused.code, "params.invalid", "{refused:?}");
+        assert!(
+            refused.message.contains("Save a copy of your own"),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(anima_scopes(&fx, json!({})).await, ["shipped"]);
     fx.shutdown().await;
 }
 
@@ -1059,7 +1126,7 @@ async fn resource_list_hides_ids_that_get_refuses() {
         &fx.personal_file("palette", "lpt1"),
         file.to_string().as_bytes(),
     );
-    let list = fx.ok("resource.list", json!({})).await;
+    let list = fx.ok("resource.list", json!({"kind": "palette"})).await;
     let ids: Vec<&str> = list["resources"]
         .as_array()
         .unwrap()
