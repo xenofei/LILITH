@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use lil_schema::time::{days_from_civil, is_date};
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -299,26 +300,18 @@ pub fn prune_retired_at(dir: &Path, process: &str, today: &str) {
     }
 }
 
-/// Days since 1970-01-01 of a `YYYY-MM-DD` date (Howard Hinnant's days-from-civil).
+/// Days since 1970-01-01 of a `YYYY-MM-DD` date. A day its month doesn't have (31 February)
+/// counts on into the next month, so a file with such a name still goes by its age.
 fn days_of(date: &str) -> Option<i64> {
     if !is_date(date) {
         return None;
     }
-    let (y, m, d): (i64, i64, i64) = (
+    let (y, m, d): (i64, u32, u32) = (
         date[..4].parse().ok()?,
         date[5..7].parse().ok()?,
         date[8..].parse().ok()?,
     );
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
+    ((1..=12).contains(&m) && (1..=31).contains(&d)).then(|| days_from_civil(y, m, d))
 }
 
 /// One process's day logs as QA-109's log detector reads them ([`log_days`]): whether its log
@@ -433,18 +426,6 @@ fn prune(dir: &Path, process: &str, today: &str) {
     }
 }
 
-/// `YYYY-MM-DD` with digits.
-fn is_date(s: &str) -> bool {
-    s.len() == 10
-        && s.bytes().enumerate().all(|(i, b)| {
-            if i == 4 || i == 7 {
-                b == b'-'
-            } else {
-                b.is_ascii_digit()
-            }
-        })
-}
-
 /// Today's UTC date, `YYYY-MM-DD`.
 fn utc_today() -> String {
     utc_date(SystemTime::now())
@@ -453,25 +434,8 @@ fn utc_today() -> String {
 /// `t` as RFC 3339 UTC with microseconds, `YYYY-MM-DDTHH:MM:SS.ffffffZ`.
 fn utc_timestamp(t: SystemTime) -> String {
     let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let secs = d.as_secs();
-    let (days, rem) = (secs / 86_400, secs % 86_400);
-    // Howard Hinnant's civil-from-days, for days since 1970-01-01.
-    let z = days as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:06}Z",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60,
-        d.subsec_micros()
-    )
+    let secs = lil_schema::time::rfc3339(d.as_secs() as i64);
+    format!("{}.{:06}Z", secs.trim_end_matches('Z'), d.subsec_micros())
 }
 
 #[cfg(test)]
@@ -490,6 +454,8 @@ mod tests {
         assert_eq!(days_of("1970-01-01"), Some(0));
         assert_eq!(days_of("2024-03-01"), Some(1_709_251_200 / 86_400));
         assert_eq!(days_of("2026-13-01"), None);
+        // An old file with a day that its month doesn't have still goes by its age.
+        assert_eq!(days_of("2026-02-31"), days_of("2026-03-03"));
         for bad in ["2026-1-24", "2026/10/24", "2026-10-2x", "notes"] {
             assert!(!is_date(bad), "{bad}");
         }

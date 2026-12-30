@@ -7,6 +7,8 @@ use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use lil_schema::time::is_date;
+
 use crate::telemetry::parse_ts;
 
 /// A bundle from a finding holds the log lines this close to one of its occurrences.
@@ -133,16 +135,4 @@ pub(super) fn read_near(path: &Path, times: &[i64], max: u64) -> std::io::Result
         kept.drain(..start);
     }
     Ok(kept)
-}
-
-/// `YYYY-MM-DD` with digits.
-fn is_date(s: &str) -> bool {
-    s.len() == 10
-        && s.bytes().enumerate().all(|(i, b)| {
-            if i == 4 || i == 7 {
-                b == b'-'
-            } else {
-                b.is_ascii_digit()
-            }
-        })
 }

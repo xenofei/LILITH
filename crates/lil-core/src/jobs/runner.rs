@@ -31,6 +31,7 @@ use lil_protocol::estimate::{Estimate, UnknownReason, WallPart};
 use lil_protocol::{
     ErrorBody, ErrorCategory, Outcome, RetryPolicy, SpanKind, SpanStatus, ToolOutput, args_hash,
 };
+use lil_schema::time::parse_rfc3339_ms;
 use serde_json::{Value, json};
 use tokio::sync::{OnceCell, watch};
 use tokio_util::sync::CancellationToken;
@@ -3573,7 +3574,7 @@ impl Jobs {
         let since = match &f.since {
             None => None,
             Some(t) => Some(
-                rfc3339_ms(t)
+                parse_rfc3339_ms(t)
                     .map(|ms| ms.div_euclid(1000) - i64::from(ms.rem_euclid(1000) != 0))
                     .ok_or_else(|| {
                         params_invalid(format!("since {t:?} is not an RFC 3339 time"), trace_id)
@@ -4519,33 +4520,6 @@ impl SnapshotProvider for JobSnapshots {
     }
 }
 
-/// Unix milliseconds of an RFC 3339 time, `Z` or an offset `+HH:MM`/`-HH:MM` (`jobs.list`'s
-/// `since`, Appendix G).
-fn rfc3339_ms(s: &str) -> Option<i64> {
-    if s.ends_with('Z') {
-        return crate::telemetry::parse_ts(s);
-    }
-    let at = s.len().checked_sub(6)?;
-    let (time, offset) = (s.get(..at)?, s.get(at..)?.as_bytes());
-    let sign = match offset[0] {
-        b'+' => 1,
-        b'-' => -1,
-        _ => return None,
-    };
-    let digits = |r: std::ops::Range<usize>| -> Option<i64> {
-        let part = &offset[r];
-        part.iter()
-            .all(u8::is_ascii_digit)
-            .then(|| std::str::from_utf8(part).ok()?.parse().ok())?
-    };
-    let (h, m) = (digits(1..3)?, digits(4..6)?);
-    if offset[3] != b':' || h > 23 || m > 59 {
-        return None;
-    }
-    let utc = crate::telemetry::parse_ts(&format!("{time}Z"))?;
-    Some(utc - sign * (h * 60 + m) * 60_000)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4849,17 +4823,20 @@ mod tests {
 
     #[test] // spec: Appendix G (jobs.list since)
     fn since_takes_z_or_an_offset() {
-        let z = rfc3339_ms("2026-10-24T10:00:00Z").unwrap();
-        assert_eq!(rfc3339_ms("2026-10-24T12:00:00+02:00"), Some(z));
-        assert_eq!(rfc3339_ms("2026-10-24T07:30:00-02:30"), Some(z));
-        assert_eq!(rfc3339_ms("2026-10-24T10:00:00.250+00:00"), Some(z + 250));
+        let z = parse_rfc3339_ms("2026-10-24T10:00:00Z").unwrap();
+        assert_eq!(parse_rfc3339_ms("2026-10-24T12:00:00+02:00"), Some(z));
+        assert_eq!(parse_rfc3339_ms("2026-10-24T07:30:00-02:30"), Some(z));
+        assert_eq!(
+            parse_rfc3339_ms("2026-10-24T10:00:00.250+00:00"),
+            Some(z + 250)
+        );
         for bad in [
             "2026-10-24T10:00:00",
             "2026-10-24T10:00:00+0200",
             "2026-10-24T10:00:00+24:00",
             "x",
         ] {
-            assert_eq!(rfc3339_ms(bad), None, "{bad}");
+            assert_eq!(parse_rfc3339_ms(bad), None, "{bad}");
         }
     }
 }

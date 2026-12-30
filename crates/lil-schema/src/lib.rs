@@ -15,7 +15,7 @@
 //! - [`display`]: the display file of an asset and the media kinds (P4b-R30, APP-038);
 //! - [`paths`]: workspace-relative path rules (CORE-040);
 //! - [`yaml_edit`], [`workspace_yaml`], [`suite_edit`]: comment-preserving YAML and TOML edits;
-//! - [`logs`]: append-log lines (ARCH-081); [`time`]: UTC dates;
+//! - [`logs`]: append-log lines (ARCH-081); [`time`]: UTC dates, written and read;
 //! - [`money`]: integer micro-unit amounts and currencies (CORE-013);
 //! - [`engine_files`]: `registry/models.yaml` and a node pack's `pyproject.toml` version.
 

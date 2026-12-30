@@ -1550,7 +1550,7 @@ TestCase {
     }
 
     function test_a_kept_time_the_core_would_refuse_is_never_sent() { // spec: P4a-R16
-        for (const bad of ["2026-02-31T00:00:00Z", "2026-10-30T12:00:60Z", "2026-10-30T12:00:00z"]) {
+        for (const bad of ["2026-02-31T00:00:00Z", "2026-10-30T12:00:61Z", "2026-10-30T12:00:00z"]) {
             const dir = stateWith("ws1", bad)
             const core = makeCore()
             answered = {}
