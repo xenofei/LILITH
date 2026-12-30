@@ -4,7 +4,8 @@
 //!
 //! `note.json` is written while the note is a draft and made read-only when it is sent; a later
 //! save is refused with `notes.locked`. Every write of `note.json` and `state.json` replaces the
-//! whole file atomically: a reader sees the old file or the new one, never part of one.
+//! whole file: a reader that opens it gets the old file or the new one, never part of one. The
+//! name itself may be missing for a moment, so a read without the note's lock tries again.
 //!
 //! The app, the worker and `lil dev notes mark` are separate processes, so every save, send,
 //! reply and move holds the note's lock file, `note.lock`, for its whole read, check and write.
@@ -46,6 +47,9 @@ const MOVERS: [&str; 4] = ["app", "lil", "worker", "orchestrator"];
 
 /// How long a replace waits out another program's handle on the file.
 const SHARE_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a read without the note's lock waits out a replace of the file.
+const REPLACED_READ_WAIT: Duration = Duration::from_millis(100);
 
 /// `state.json`: where the note is now (Appendix K).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,7 +181,8 @@ impl Store {
     /// finished.
     pub fn send(&self, id: &NoteId) -> Result<()> {
         let _held = self.lock(id)?;
-        let (mut note, record) = self.get(id)?;
+        // Nobody replaces a file while the lock is held: one read is enough.
+        let (mut note, record) = self.get_waiting(id, &|_| false)?;
         if record.state != State::Draft {
             return Err(NoteError::Locked(id.clone()));
         }
@@ -349,10 +354,20 @@ impl Store {
             .collect()
     }
 
-    /// The note and its state.
+    /// The note and its state, read without its lock: a file another process is replacing just
+    /// then is read again ([`Store::read_again`]).
     pub fn get(&self, id: &NoteId) -> Result<(Note, StateRecord)> {
+        self.get_waiting(id, &wait_out_replace)
+    }
+
+    /// [`Store::get`], with `wait` between two reads of a file.
+    fn get_waiting(
+        &self,
+        id: &NoteId,
+        wait: &dyn Fn(Instant) -> bool,
+    ) -> Result<(Note, StateRecord)> {
         let path = self.note_dir(id).join(NOTE_JSON);
-        let bytes = read(id, &path)?;
+        let bytes = self.read_again(id, &path, wait)?;
         let note = Note::from_json(&bytes).map_err(|e| match e {
             NoteError::Json(_, e) => NoteError::Json(path.clone(), e),
             e => e,
@@ -360,7 +375,34 @@ impl Store {
         if note.id != *id {
             return Err(NoteError::BadId(note.id.to_string()));
         }
-        Ok((note, self.read_state(id)?))
+        let path = self.note_dir(id).join(STATE_JSON);
+        let bytes = self.read_again(id, &path, wait)?;
+        let record = serde_json::from_slice(&bytes).map_err(|e| NoteError::Json(path, e))?;
+        Ok((note, record))
+    }
+
+    /// [`read`] of `path`, a file of the note's folder, while another process may be replacing
+    /// it: "not found" and "access denied" are tried again until `wait` says to stop, while the
+    /// note's `note.json` exists. A note that is gone is "not found" at once.
+    fn read_again(
+        &self,
+        id: &NoteId,
+        path: &Path,
+        wait: &dyn Fn(Instant) -> bool,
+    ) -> Result<Vec<u8>> {
+        let note = self.note_dir(id).join(NOTE_JSON);
+        let start = Instant::now();
+        loop {
+            let got = read(id, path);
+            let passing = match &got {
+                Err(NoteError::NotFound(_)) => true,
+                Err(NoteError::Io(_, e)) => e.kind() == io::ErrorKind::PermissionDenied,
+                _ => false,
+            };
+            if !passing || !note.exists() || !wait(start) {
+                return got;
+            }
+        }
     }
 
     /// Takes the note's lock, waiting up to [`LOCK_WAIT`] for another process to let go of it.
@@ -473,6 +515,8 @@ impl Store {
         Ok(())
     }
 
+    /// `state.json`, read under the note's lock: a missing file is "not found" at once, as a new
+    /// draft's is.
     pub(crate) fn read_state(&self, id: &NoteId) -> Result<StateRecord> {
         let path = self.note_dir(id).join(STATE_JSON);
         let bytes = read(id, &path)?;
@@ -561,6 +605,16 @@ pub fn now_utc() -> String {
     lil_schema::time::rfc3339(i64::try_from(secs).unwrap_or(i64::MAX))
 }
 
+/// Waits a little between two reads, without the note's lock, of a file another process may be
+/// replacing. `false`, at once, when [`REPLACED_READ_WAIT`] has passed since `start`.
+pub(crate) fn wait_out_replace(start: Instant) -> bool {
+    let again = start.elapsed() < REPLACED_READ_WAIT;
+    if again {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    again
+}
+
 fn read(id: &NoteId, path: &Path) -> Result<Vec<u8>> {
     std::fs::read(path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
@@ -578,16 +632,16 @@ pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_atomic(path, &bytes).map_err(|e| NoteError::Io(path.to_path_buf(), e))
 }
 
-/// Writes `bytes` to `path` through a new temporary file beside it, flushed to disk with
-/// `lil_platform::fs::flush`, then renamed over `path` in one step, so a reader sees the old file
-/// or the new one and the name is never missing. (`ReplaceFileW`, `lil_platform::fs::replace_file`,
-/// leaves the name missing for a moment: `writes_are_atomic` caught it.) A failed write's
-/// temporary file is removed.
 /// The temporary file's name [`write_atomic`] writes `name` through, beside it.
 pub(crate) fn temp_name(name: &str) -> String {
     format!(".{name}.tmp")
 }
 
+/// Writes `bytes` to `path` through a new temporary file beside it, flushed to disk with
+/// `lil_platform::fs::flush`, then renamed over `path`, so a reader that opens `path` gets the
+/// old file or the new one, never part of one. The name can be missing for a moment (seen with
+/// `ReplaceFileW` and with this rename): a read without the note's lock waits that out
+/// ([`wait_out_replace`]). A failed write's temporary file is removed.
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::new(
@@ -982,22 +1036,21 @@ mod tests {
         store.save_draft(&note).unwrap();
         store.send(&note.id).unwrap();
         store.set_state(&note.id, Running, "worker", None).unwrap();
-        let path = store.dir().join(note.id.as_str()).join("state.json");
 
         let stop = Arc::new(AtomicBool::new(false));
         let reader = {
-            let stop = Arc::clone(&stop);
+            let (stop, store, id) = (Arc::clone(&stop), store.clone(), note.id.clone());
             std::thread::spawn(move || {
                 let mut reads = 0u32;
                 while !stop.load(Ordering::Relaxed) {
-                    let bytes = std::fs::read(&path)
-                        .unwrap_or_else(|e| panic!("state.json could not be read: {e}"));
-                    let record: StateRecord = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                        panic!(
-                            "a partial state.json ({e}): {}",
-                            String::from_utf8_lossy(&bytes)
-                        )
-                    });
+                    // The store's own read: the name alone can be missing during a rename. Its
+                    // wait is long here, so a busy PC fails nothing.
+                    let (_, record) = store
+                        .get_waiting(&id, &|start| {
+                            std::thread::sleep(Duration::from_millis(1));
+                            start.elapsed() < Duration::from_secs(30)
+                        })
+                        .unwrap_or_else(|e| panic!("a missing or partial state.json: {e}"));
                     assert!(matches!(record.state, Running | WaitingQuota));
                     reads += 1;
                 }
@@ -1013,7 +1066,9 @@ mod tests {
             store.set_state(&note.id, Running, "worker", None).unwrap();
         }
         stop.store(true, Ordering::Relaxed);
-        let reads = reader.join().expect("the reader saw a partial state.json");
+        let reads = reader
+            .join()
+            .expect("the reader saw a missing or partial state.json");
         assert!(reads > 0);
         // No temporary file is left beside it.
         let mut names: Vec<String> = std::fs::read_dir(store.dir().join(note.id.as_str()))
@@ -1022,6 +1077,31 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["note.json", "note.lock", "state.json"]);
+    }
+
+    /// Another process's save can take the name away for a moment; a note that is gone stays
+    /// "not found".
+    #[test] // spec: QA-094
+    fn a_state_file_missing_for_a_moment_is_read_again() {
+        let (_tmp, store) = store();
+        let note = sample(Kind::Change, Small);
+        store.save_draft(&note).unwrap();
+        let folder = store.note_dir(&note.id);
+        let (state, aside) = (folder.join(STATE_JSON), folder.join("aside"));
+        std::fs::rename(&state, &aside).unwrap();
+        // The other process finishes its replace while the read waits, however long that takes.
+        let got = store.get_waiting(&note.id, &|_| {
+            std::fs::rename(&aside, &state).unwrap();
+            true
+        });
+        assert_eq!(got.unwrap().1.state, Draft);
+
+        // Gone for good, the state alone or the whole note.
+        for name in [STATE_JSON, NOTE_JSON] {
+            std::fs::remove_file(folder.join(name)).unwrap();
+            let err = store.get(&note.id).unwrap_err();
+            assert!(matches!(err, NoteError::NotFound(_)), "{name}: {err}");
+        }
     }
 
     #[test] // spec: QA-092
