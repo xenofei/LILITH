@@ -1,5 +1,5 @@
 //! What the core opens before it builds its modules: the test channels' start gate, the suite
-//! `state.db` and the hardware telemetry.
+//! `state.db`, the diagnostics store, the workspace hub and the hardware telemetry.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,9 +10,73 @@ use serde_json::Value;
 
 use super::suite_settings::power_settings;
 use crate::config::{CoreConfig, CoreExit};
+use crate::diagnostics::{STORE_FILE, Store};
 use crate::events::{DiagnosticsSink, EventBus, Op, PlaceComponent};
 use crate::state::{OnFatal, StateError, StateRegistry};
 use crate::telemetry::{HwSources, Telemetry, TickMode};
+use crate::tools::TestGates;
+use crate::workspace::WorkspaceHub;
+
+/// What [`open_stores`] opened, in its order.
+pub(super) struct Opened {
+    pub(super) state: Arc<StateRegistry>,
+    pub(super) test_gates: Arc<TestGates>,
+    pub(super) diagnostics_store: Store,
+    /// When this start replaced the diagnostics store, if it did ([`Store::replaced_at`]).
+    pub(super) undone_known_since: Option<i64>,
+    pub(super) hub: Arc<WorkspaceHub>,
+}
+
+/// Opens the suite `state.db`, then the diagnostics store, and makes the workspace hub on them.
+///
+/// # Errors
+/// The suite `state.db` doesn't open ([`open_suite_state`]); nothing else is opened then.
+pub(super) fn open_stores(
+    cfg: &CoreConfig,
+    events: &Arc<EventBus>,
+    on_fatal: OnFatal,
+) -> Result<Opened, CoreExit> {
+    // Every start makes the suite `state.db` before the diagnostics store.
+    let used_before = used_before(&cfg.env);
+    let state = Arc::new(open_suite_state(
+        &cfg.env,
+        on_fatal,
+        events.diagnostics_sink(),
+    )?);
+    let test_gates = Arc::new(TestGates::new());
+    // The diagnostics store (QA-105), opened with the bus so the event log keeps every event
+    // this core publishes but APP-134's leave-outs (QA-106; the store's sink leaves them out).
+    let diagnostics_store = Store::open_after(
+        &cfg.env.local_dir().join(STORE_FILE),
+        cfg.clock.clone(),
+        used_before,
+    );
+    let undone_known_since = diagnostics_store.replaced_at();
+    // Every event is kept redacted, its paths cut, from the first (Appendix M "App reports").
+    diagnostics_store.set_event_scrub(crate::diagnostics::event_scrub(cfg.env.clone()));
+    events.set_sink(diagnostics_store.event_sink());
+    let hub = WorkspaceHub::new(
+        cfg.env.clone(),
+        state.clone(),
+        events.clone(),
+        cfg.clock.clone(),
+        cfg.ids.clone(),
+        cfg.failpoints.clone(),
+        cfg.probe.clone(),
+        cfg.watch.clone(),
+    );
+    // The live topics' snapshots (ARCH-044): `asset:` and `project:`.
+    crate::tools::register_snapshots(events, &hub);
+    // A deleted asset's pick log copies go when maintenance purges it (CORE-176).
+    crate::tools::pick_log::register_purge_hook(&hub);
+    Ok(Opened {
+        state,
+        test_gates,
+        diagnostics_store,
+        undone_known_since,
+        hub,
+    })
+}
 
 /// Starts the hardware telemetry (CORE-059): this machine's hardware sampled once a second, or,
 /// on a test channel, the fake hardware script `LIL_TEST_FAKE_HW` names (none: no hardware at
@@ -96,7 +160,7 @@ pub(super) async fn test_start_gate(env: &Env) {
 /// Whether the suite ran on this PC before this start: its `state.db` is there, or `suite.toml`,
 /// which is in another folder, holds the id a core records for each workspace it opens. What
 /// can't be told counts as used, so no earlier record is taken for one that never was.
-pub(super) fn used_before(env: &Env) -> bool {
+fn used_before(env: &Env) -> bool {
     if env.suite_state_db().try_exists().unwrap_or(true) {
         return true;
     }
@@ -110,7 +174,7 @@ pub(super) fn used_before(env: &Env) -> bool {
 
 /// Opens the suite `state.db` and maps its failures to the core's exit codes (5, 6, 7 or 2),
 /// logging each with the path. Its databases report on `diagnostics`.
-pub(super) fn open_suite_state(
+fn open_suite_state(
     env: &Env,
     on_fatal: OnFatal,
     diagnostics: DiagnosticsSink,

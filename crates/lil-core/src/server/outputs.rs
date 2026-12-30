@@ -4,11 +4,8 @@ use crate::engines::tools::EnginesSlot;
 use crate::engines::{EngineClass, EngineState};
 use crate::inbox::EngineOutput;
 
-/// `suite.toml` for a reader of `section` at start: `None` for no file, and for a file that
-/// can't be read or doesn't parse, which is logged (a malformed file never turns a setting off
-/// silently; the engine supervisor logs its own `[engines.comfyui]` the same way). The owned
-/// engine's output folder for the inbox (P4b-R32): none until the engines exist, for an attached
-/// engine or none, and while the owned one isn't ready.
+/// The owned engine's output folder for the inbox (P4b-R32): none until the engines exist, for an
+/// attached engine or none, and while the owned one isn't ready.
 pub(super) struct EnginesOutput(pub(super) EnginesSlot);
 
 impl EngineOutput for EnginesOutput {

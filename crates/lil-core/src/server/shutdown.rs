@@ -1,5 +1,5 @@
-//! How the core stops: the supervisor that waits for a drain and shuts down in order, and the
-//! restart a fix asks for.
+//! How the core stops: what holds it up and the steps its shutdown takes, the supervisor that
+//! waits for a drain and shuts down in order, and the restart a fix asks for.
 
 use std::io;
 use std::sync::Arc;
@@ -10,14 +10,54 @@ use serde_json::Value;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::desktop::{AutoPause, KeepAwake};
+use super::register::DesktopParts;
+use super::start::Core;
+use crate::confirm::Confirm;
+use crate::desktop::{AutoPause, DesktopWatch, KeepAwake, start_autopause, start_keep_awake};
 use crate::diagnostics::{CoreRestart, Diagnostics};
+use crate::engines::Engines;
 use crate::events::{CORE_PROCESS, DiagnosticsSink, Op, PlaceComponent, Reporter};
+use crate::jobs::Jobs;
 use crate::lifecycle::{DrainReason, Lifecycle, ShutdownReport};
 use crate::state::StateRegistry;
 use crate::store::FailPoints;
 use crate::telemetry::Telemetry;
 use crate::workspace::WorkspaceHub;
+
+/// Adds what holds the core up (its idle blockers) and its shutdown's steps, in their order, and
+/// starts the auto-pause and keep-awake, which the shutdown stops.
+pub(super) fn set_blockers_and_steps(
+    core: Core<'_>,
+    jobs: &Arc<Jobs>,
+    desktop: &DesktopParts,
+    desktop_watch: &Arc<DesktopWatch>,
+    engines: &Arc<Engines>,
+    confirm: &Arc<Confirm>,
+) -> (Arc<AutoPause>, Arc<KeepAwake>) {
+    let Core {
+        events, lifecycle, ..
+    } = core;
+    lifecycle.add_blocker(jobs.clone());
+    // The auto-pause and keep-awake (CORE-160, ARCH-127).
+    let autopause = start_autopause(desktop_watch, jobs.clone(), desktop.settings.current());
+    let keep_awake = start_keep_awake(
+        desktop.desktop.clone(),
+        jobs.clone(),
+        desktop.settings.current(),
+        events.diagnostics_sink(),
+    );
+    // Outside ComfyUI jobs keep the core up, and a running one holds a requested drain only
+    // (ARCH-020, ARCH-023, ARCH-069); the poller runs while the engine is ready.
+    let outside = engines.outside_watch();
+    outside.follow_drain(lifecycle);
+    lifecycle.add_blocker(outside);
+    engines.observe();
+    lifecycle.add_blocker(confirm.clone());
+    lifecycle.add_shutdown_step(engines.cancel_prompts_step());
+    lifecycle.add_shutdown_step(jobs.persist_interrupted_step());
+    lifecycle.add_shutdown_step(engines.stop_engines_step());
+    (autopause, keep_awake)
+}
 
 /// `restart_core` (QA-112, APP-034): a requested drain, after which the next app connection
 /// starts a new core. Held weakly: the jobs hold Diagnostics, which holds the fixes.
@@ -63,7 +103,7 @@ pub(super) struct Supervised {
 }
 
 /// Waits for a drain (or for the listener to fail, which is fatal), then shuts down in the
-/// order of [`RunningCore`]'s docs.
+/// order of [`RunningCore`](super::RunningCore)'s docs.
 pub(super) async fn supervise(s: Supervised) -> ShutdownReport {
     let Supervised {
         lifecycle,

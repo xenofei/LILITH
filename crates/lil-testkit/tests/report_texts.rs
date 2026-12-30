@@ -129,7 +129,7 @@ const DEBUGGED: &[(&str, &[&str])] = &[
     ("crates/lil-core/src/meter/caps.rs", &["outside", "spent"]),
     ("crates/lil-core/src/resources/mod.rs", &["purged"]),
     ("crates/lil-core/src/rpc.rs", &["timeout"]),
-    ("crates/lil-core/src/server/mod.rs", &["outcome"]),
+    ("crates/lil-core/src/server/notices.rs", &["outcome"]),
     ("crates/lil-core/src/server/shutdown.rs", &["report.steps"]),
     ("crates/lil-core/src/store/order.rs", &["unlisted"]),
     ("crates/lil-core/src/store/suite_toml.rs", &["moved_from"]),
