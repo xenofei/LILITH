@@ -35,6 +35,11 @@
 //! manifest is still there: when the drive or the asset's folder went away after the manifest was
 //! read, neither is found, and the file counts as one that can't be read now.
 //!
+//! **A second look.** A manifest that can't be read can be one that is just being replaced, so its
+//! files aren't left for the next cycle: once the cycle has checked everything else, it goes through
+//! such manifests once more ([`Again`]), without waiting for any. One that still can't be read is
+//! left, so the cycle always ends.
+//!
 //! **Findings** are raised once: a later cycle that finds one again keeps it as it is (its
 //! `found_at` too), a check that finds the file or database matching again drops it, and a
 //! cycle's end drops the ones it didn't find again (their version is gone). [`Pass::step`]
@@ -48,7 +53,7 @@
 //! No path is ever in a log line here: paths go only into the findings, which the tools give to
 //! `ui:*` and `cli` callers alone (Appendix L "Paths").
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -423,6 +428,18 @@ struct Look {
     seen: Seen,
 }
 
+/// The manifests a cycle couldn't read and looks at once more at its end (module docs). Kept in
+/// memory only: after a restart of the core they wait for the next cycle.
+#[derive(Debug, Clone, Default)]
+struct Again {
+    /// The cycle they are of ([`Cycle::cycle`]).
+    cycle: i64,
+    /// In path order.
+    manifests: Vec<String>,
+    /// Everything else is checked: the cursor is among these now.
+    begun: bool,
+}
+
 /// What a step's walk did, for its one transaction.
 #[derive(Debug, Default)]
 struct Walked {
@@ -432,6 +449,7 @@ struct Walked {
     cursor: Option<(String, String)>,
     /// The file the step stopped in partway, if it did.
     partial: Option<Partial>,
+    again: Again,
     databases_done: u32,
     /// The files whose check ended.
     files: u64,
@@ -453,6 +471,8 @@ pub struct Pass {
     probe: Arc<dyn Probe>,
     fp: Arc<FailPoints>,
     clock: Arc<dyn Clock>,
+    /// By scope.
+    again: Arc<Mutex<HashMap<String, Again>>>,
 }
 
 impl std::fmt::Debug for Pass {
@@ -477,6 +497,7 @@ impl Pass {
             probe,
             fp,
             clock,
+            again: Arc::default(),
         }
     }
 
@@ -607,11 +628,19 @@ impl Pass {
                 ..Report::default()
             });
         }
-        let walked = {
+        let again = {
+            let kept = self.again.lock().unwrap_or_else(PoisonError::into_inner);
+            let kept = kept.get(&target.scope).filter(|a| a.cycle == cycle.cycle);
+            kept.cloned().unwrap_or(Again {
+                cycle: cycle.cycle,
+                ..Again::default()
+            })
+        };
+        let mut walked = {
             let (target, from) = (target.clone(), cycle.clone());
             let (probe, fp) = (self.probe.clone(), self.fp.clone());
             tokio::task::spawn_blocking(move || {
-                walk(&target, &from, partial, timing, &*probe, &fp, &*stop)
+                walk(&target, &from, partial, again, timing, &*probe, &fp, &*stop)
             })
             .await
             .map_err(|e| StateError::Io(format!("an integrity step's thread failed: {e}")))?
@@ -639,10 +668,16 @@ impl Pass {
             stopped: walked.stopped,
         };
         let databases: Vec<String> = target.databases.iter().map(|d| d.path.clone()).collect();
+        let again = std::mem::take(&mut walked.again);
         let (found, clean) = self
             .db
             .call(move |conn| save(conn, &scope, &cycle, &walked, &databases, now))
             .await?;
+        // Only now, as the cursor: a step that couldn't be saved is done again.
+        self.again
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(target.scope.clone(), again);
         tracing::debug!(
             files = report.checked_files,
             bytes = report.checked_bytes,
@@ -1049,11 +1084,16 @@ fn save(
 
 /// The step's reads (module docs), on a blocking thread: from `from`'s cursor (and the file
 /// `partial` stopped in) until the step's bytes or files run out, the cycle's files and databases
-/// are all checked, or `stop` says so.
+/// and then the manifests of `again` are all checked, or `stop` says so.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the target, where to go on from and the step's limits"
+)]
 fn walk(
     target: &Target,
     from: &Cycle,
     partial: Option<Partial>,
+    again: Again,
     timing: Timing,
     probe: &dyn Probe,
     fp: &FailPoints,
@@ -1063,7 +1103,9 @@ fn walk(
     let mut w = Walked {
         cursor: from.cursor.clone(),
         partial,
+        again,
         databases_done: from.databases_done,
+        percent: from.percent,
         ..Walked::default()
     };
     let mut manifests: Vec<String> = target
@@ -1079,102 +1121,21 @@ fn walk(
             .checked_div(units)
             .map_or(0, |p| u8::try_from(p).unwrap_or(100))
     };
-    if let Some(files) = &target.files
-        && from.databases_done == 0
-    {
-        for (i, manifest) in manifests.iter().enumerate() {
-            let after = match &w.cursor {
-                // A manifest whose files weren't listed (online-only, or unreadable) is done.
-                Some((m, f)) if m == manifest && f.is_empty() => continue,
-                Some((m, f)) if m == manifest => Some(f.clone()),
-                Some((m, _)) if m > manifest => continue,
-                _ => None,
-            };
-            w.percent = share(i);
-            if w.visited >= timing.step_files || w.bytes >= budget {
-                return w;
-            }
-            if stop() {
-                w.stopped = true;
-                return w;
-            }
-            let Some(folder) = asset_folder(manifest) else {
-                continue;
-            };
-            let hashes = match sealed_files(probe, &files.root, manifest) {
-                Listed::Files(hashes) => hashes,
-                Listed::Online => {
-                    w.visited += 1;
-                    w.skipped_manifests += 1;
-                    w.kept_under.push(folder.to_string());
-                    w.cursor = Some((manifest.clone(), String::new()));
-                    continue;
-                }
-                Listed::Unread => {
-                    w.visited += 1;
-                    w.kept_under.push(folder.to_string());
-                    w.cursor = Some((manifest.clone(), String::new()));
-                    continue;
-                }
-            };
-            for (inner, want) in hashes {
-                if after.as_ref().is_some_and(|a| inner <= *a) {
-                    continue;
-                }
-                let path = joined(folder, &inner);
-                let Ok(rel) = relative(&path) else {
-                    continue;
-                };
-                if w.visited >= timing.step_files || w.bytes >= budget {
-                    return w;
-                }
-                if stop() {
-                    w.stopped = true;
-                    return w;
-                }
-                // The file a step stopped in is the first after the cursor; any other drops it.
-                let resume = w.partial.take().filter(|p| p.path == path);
-                let abs = files.root.join(rel);
-                let limit = budget - w.bytes;
-                w.visited += 1;
-                let seen = match check_file(probe, &abs, &path, &want, resume, limit, fp, stop) {
-                    Checked::Paused {
-                        partial,
-                        bytes,
-                        stopped,
-                    } => {
-                        w.bytes += bytes;
-                        w.partial = partial.map(|p| *p);
-                        w.stopped = stopped;
-                        return w;
-                    }
-                    Checked::Unread => Seen::Kept,
-                    // The drive or the asset's folder went away: nothing says the file is gone.
-                    Checked::Missing if !is_there(probe, &files.root, manifest) => Seen::Kept,
-                    Checked::Skipped => {
-                        w.skipped += 1;
-                        Seen::Kept
-                    }
-                    Checked::Missing => {
-                        w.files += 1;
-                        Seen::Mismatch(Kind::Missing)
-                    }
-                    Checked::Read { bytes, seen } => {
-                        w.files += 1;
-                        w.bytes += bytes;
-                        seen
-                    }
-                };
-                w.looks.push(Look {
-                    r#ref: sealed_ref(&files.workspace_id, manifest, &inner),
-                    path,
-                    seen,
-                });
-                w.cursor = Some((manifest.clone(), inner));
-            }
+    let limits = Limits {
+        timing,
+        probe,
+        fp,
+        stop,
+    };
+    if !w.again.begun {
+        if let Some(files) = &target.files
+            && from.databases_done == 0
+            && !walk_files(&mut w, files, &manifests, &share, &limits)
+        {
+            return w;
         }
+        w.partial = None;
     }
-    w.partial = None;
     let files_units = manifests.len();
     while (w.databases_done as usize) < target.databases.len() {
         let db = &target.databases[w.databases_done as usize];
@@ -1205,9 +1166,147 @@ fn walk(
         w.bytes += size;
         w.databases_done += 1;
     }
+    if let Some(files) = &target.files
+        && !w.again.manifests.is_empty()
+    {
+        if !w.again.begun {
+            w.again.begun = true;
+            w.cursor = None;
+        }
+        let again = w.again.manifests.clone();
+        if !walk_files(&mut w, files, &again, &share, &limits) {
+            return w;
+        }
+    }
     w.done = true;
     w.percent = 100;
     w
+}
+
+/// What a step reads through, and what ends it.
+struct Limits<'a> {
+    timing: Timing,
+    probe: &'a dyn Probe,
+    fp: &'a FailPoints,
+    stop: &'a (dyn Fn() -> bool + Send + Sync),
+}
+
+/// Checks the sealed files of `manifests` (in path order) from `w`'s cursor on. Whether it got
+/// through them all: else the step ends here.
+fn walk_files(
+    w: &mut Walked,
+    files: &Files,
+    manifests: &[String],
+    share: &dyn Fn(usize) -> u8,
+    limits: &Limits<'_>,
+) -> bool {
+    let budget = limits.timing.step_bytes.max(1);
+    for (i, manifest) in manifests.iter().enumerate() {
+        let after = match &w.cursor {
+            // A manifest whose files weren't listed (online-only, or unreadable) is done.
+            Some((m, f)) if m == manifest && f.is_empty() => continue,
+            Some((m, f)) if m == manifest => Some(f.clone()),
+            Some((m, _)) if m > manifest => continue,
+            _ => None,
+        };
+        if !w.again.begun {
+            w.percent = share(i);
+        }
+        if w.visited >= limits.timing.step_files || w.bytes >= budget {
+            return false;
+        }
+        if (limits.stop)() {
+            w.stopped = true;
+            return false;
+        }
+        let Some(folder) = asset_folder(manifest) else {
+            continue;
+        };
+        let hashes = match sealed_files(limits.probe, &files.root, manifest) {
+            Listed::Files(hashes) => hashes,
+            Listed::Online => {
+                w.visited += 1;
+                w.skipped_manifests += 1;
+                w.kept_under.push(folder.to_string());
+                w.cursor = Some((manifest.clone(), String::new()));
+                continue;
+            }
+            Listed::Unread => {
+                if !w.again.begun {
+                    w.again.manifests.push(manifest.clone());
+                }
+                w.visited += 1;
+                w.kept_under.push(folder.to_string());
+                w.cursor = Some((manifest.clone(), String::new()));
+                continue;
+            }
+        };
+        for (inner, want) in hashes {
+            if after.as_ref().is_some_and(|a| inner <= *a) {
+                continue;
+            }
+            let path = joined(folder, &inner);
+            let Ok(rel) = relative(&path) else {
+                continue;
+            };
+            if w.visited >= limits.timing.step_files || w.bytes >= budget {
+                return false;
+            }
+            if (limits.stop)() {
+                w.stopped = true;
+                return false;
+            }
+            // The file a step stopped in is the first after the cursor; any other drops it.
+            let resume = w.partial.take().filter(|p| p.path == path);
+            let abs = files.root.join(rel);
+            let limit = budget - w.bytes;
+            w.visited += 1;
+            let seen = match check_file(
+                limits.probe,
+                &abs,
+                &path,
+                &want,
+                resume,
+                limit,
+                limits.fp,
+                limits.stop,
+            ) {
+                Checked::Paused {
+                    partial,
+                    bytes,
+                    stopped,
+                } => {
+                    w.bytes += bytes;
+                    w.partial = partial.map(|p| *p);
+                    w.stopped = stopped;
+                    return false;
+                }
+                Checked::Unread => Seen::Kept,
+                // The drive or the asset's folder went away: nothing says the file is gone.
+                Checked::Missing if !is_there(limits.probe, &files.root, manifest) => Seen::Kept,
+                Checked::Skipped => {
+                    w.skipped += 1;
+                    Seen::Kept
+                }
+                Checked::Missing => {
+                    w.files += 1;
+                    Seen::Mismatch(Kind::Missing)
+                }
+                Checked::Read { bytes, seen } => {
+                    w.files += 1;
+                    w.bytes += bytes;
+                    seen
+                }
+            };
+            w.looks.push(Look {
+                r#ref: sealed_ref(&files.workspace_id, manifest, &inner),
+                path,
+                seen,
+            });
+            w.cursor = Some((manifest.clone(), inner));
+        }
+    }
+    true
 }
 
 /// What a manifest lists.
@@ -1591,6 +1690,8 @@ impl Activity {
 
 #[cfg(test)]
 mod tests {
+    mod second_look;
+
     use std::sync::atomic::AtomicBool;
 
     use lil_platform::fs::{FileIdentity, SystemProbe, VolumeInfo};
