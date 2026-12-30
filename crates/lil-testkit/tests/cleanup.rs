@@ -28,7 +28,7 @@ use lil_testkit::env::{Leftovers, SweepEntry, sweep};
 const TESTS: [(&str, &str); 5] = [
     (
         "assets",
-        "import_copy_creates_asset_with_uuid_and_candidate_run",
+        "import::import_copy_creates_asset_with_uuid_and_candidate_run",
     ),
     (
         "record",

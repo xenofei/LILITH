@@ -532,7 +532,7 @@ async fn expect_generated_without_a_row_is_conflict_or_new() {
 /// The real probe, except that one path reports the cloud placeholder attributes; every data
 /// open is counted.
 ///
-/// Paths are compared as `folder_key` compares them, not by spelling (as in `assets.rs`).
+/// Paths are compared as `folder_key` compares them, not by spelling (as in `assets/import.rs`).
 #[derive(Debug)]
 struct CloudProbe {
     placeholder: PathBuf,

@@ -67,7 +67,7 @@ const ALLOW: &[Allow] = &[
         globs: &[
             "crates/lil-core/src/store/paths.rs",
             "crates/lil-core/src/store/write.rs",
-            "crates/lil-core/tests/assets.rs",
+            "crates/lil-core/tests/assets/instruction_names.rs",
             "crates/lil-core/tests/store_write.rs",
         ],
         lines_with: &[".ww-bak-", ".ww-tmp-", ".ww-conflict-", "`.ww-` forms"],
