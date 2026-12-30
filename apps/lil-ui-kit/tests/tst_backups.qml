@@ -420,6 +420,23 @@ TestCase {
             compare(card(i).removeButton.text, "Remove…")
     }
 
+    // A failed check keeps its lines until a check passes, also when a later backup failed for
+    // another reason (`check_problem`).
+    function test_a_failed_check_stays_on_the_card() { // spec: OPS-080, APP-133
+        const failed = Shapes.backupLastRun(isoAgo(hour), "failed", {code: "backup.same_disk", message: "Another reason."})
+        const core = makeCore()
+        const panel = loaded(core, [
+            backedUp(blue, "Blue drive", {last_run: failed, check_problem: "Some backup data on Blue drive is damaged."}),
+            backedUp("dst_00000002", "Red drive", {last_run: failed})]).panel
+        tryCompare(panel.cardRepeater, "count", 2)
+        const card = i => panel.cardRepeater.itemAt(i)
+        compare(cardLines(card(0)).slice(3), ["Last backup failed: Another reason.",
+                                              "The last check of Blue drive found a problem: Some backup data on Blue drive is damaged.",
+                                              "The backups on this drive may be damaged. LILITH won't remove old backups from it "
+                                              + "until a check passes. Add another backup drive and back up to it."])
+        compare(cardLines(card(1)).slice(3), ["Last backup failed: Another reason."])
+    }
+
     // A drive that is plugged in without its backups isn't called unplugged; a core that doesn't
     // say so yet gets the words of one that isn't connected.
     function test_a_connected_drive_without_its_backups_says_so() { // spec: OPS-051, APP-133

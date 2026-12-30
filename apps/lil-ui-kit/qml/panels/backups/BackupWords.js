@@ -142,8 +142,10 @@ function destinationLines(core, d, nowMs, elsewhereOk) {
         add("Backup drive not seen for " + awayDays + " days", "warning")
     if (run && run.outcome === "failed")
         add("Last backup failed: " + message, "warning")
-    if (run && run.failed_step === "check") {
-        add("The last check of " + label + " found a problem: " + message, "warning")
+    const checkFailedLast = run && run.failed_step === "check"
+    if (checkFailedLast || d.check_problem) {
+        add("The last check of " + label + " found a problem: "
+            + (checkFailedLast ? message : shown(core, d.check_problem, 400)), "warning")
         add("The backups on this drive may be damaged. LILITH won't remove old backups from it until a check passes. "
             + "Add another backup drive and back up to it.", "warning")
     }

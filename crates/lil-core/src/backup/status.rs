@@ -114,6 +114,8 @@ pub struct DestinationStatus {
     pub away: bool,
     /// It is connected without its backups ([`super::drive::backups_missing`]).
     pub backups_missing: bool,
+    /// What its last check found, until a check passes ([`check_problem`]).
+    pub check_problem: Option<String>,
     pub last_seen: Option<String>,
     pub last_ok: Option<String>,
     pub last_run: Option<LastRunStatus>,
@@ -256,19 +258,27 @@ fn run_message(k: &Known) -> String {
         .unwrap_or_default()
 }
 
+/// What the last check of `k` found, as its plain line, from one that failed until one passes,
+/// whatever later runs ended with; `None` otherwise.
+fn check_problem(k: &Known) -> Option<String> {
+    let in_last_run = failed_step(k) == Some(Step::Check);
+    if !k.learned.check_failed && !in_last_run {
+        return None;
+    }
+    let found = k.learned.check_message.as_deref();
+    Some(
+        found
+            .map(|m| plain(m).to_string())
+            .or_else(|| in_last_run.then(|| run_message(k)))
+            .unwrap_or_else(|| end_line(End::Other, &k.record.label)),
+    )
+}
+
 /// The warning line, the first that applies (Appendix L "Words"), when one does. Every
 /// destination holds a backup or none, and none's newest run [`failed`].
 fn warning(known: &[Known], newest_ok: i64, now: i64) -> Option<String> {
     for k in known {
-        let check_failed = k.learned.check_failed || failed_step(k) == Some(Step::Check);
-        if check_failed {
-            let message = k
-                .learned
-                .check_message
-                .as_deref()
-                .map(|m| plain(m).to_string())
-                .or_else(|| (failed_step(k) == Some(Step::Check)).then(|| run_message(k)))
-                .unwrap_or_else(|| end_line(End::Other, &k.record.label));
+        if let Some(message) = check_problem(k) {
             return Some(format!(
                 "The last check of {} found a problem: {message}",
                 k.record.label
@@ -344,6 +354,7 @@ fn destination(k: &Known, paths: bool) -> DestinationStatus {
         seen: k.seen,
         away: k.away,
         backups_missing: k.backups_missing,
+        check_problem: check_problem(k),
         last_seen: rfc3339(k.learned.last_seen),
         last_ok: rfc3339(k.learned.last_ok),
         last_run: k.learned.last_run.as_ref().map(|r| {
@@ -739,6 +750,35 @@ mod tests {
             line(&[k]).1,
             "The last check of Blue found a problem: The backup tool stopped with an error."
         );
+    }
+
+    /// A drive's failed check stays in its entry until a check passes, in the check's own words,
+    /// though a later run failed for another reason and the state is `failed`.
+    #[test] // spec: OPS-080, APP-133
+    fn a_failed_check_stays_with_its_drive_until_one_passes() {
+        let problem = |k: &Known| {
+            let s = status(std::slice::from_ref(k), LastBackup::None, None, NOW, true);
+            (
+                s.state,
+                json!(s)["destinations"][0]["check_problem"].clone(),
+            )
+        };
+        let mut k = backed_up("dst_aaaaaaaa", "Blue", DAY);
+        assert_eq!(problem(&k), (State::Ok, json!(null)));
+        k.learned.check_failed = true;
+        k.learned.check_message = Some("Some backup data on Blue is damaged.".into());
+        k.learned.last_run = Some(LastRun {
+            code: Some("backup.tool".into()),
+            message: Some("The backup tool stopped with an error. Details below.".into()),
+            ..run(RunOutcome::Failed)
+        });
+        assert_eq!(
+            problem(&k),
+            (State::Failed, json!("Some backup data on Blue is damaged."))
+        );
+        k.learned.check_failed = false;
+        k.learned.check_message = None;
+        assert_eq!(problem(&k), (State::Failed, json!(null)));
     }
 
     /// The rest of the warnings, in their order: the second pass, a partial run, retention.
