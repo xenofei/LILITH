@@ -71,9 +71,11 @@
 //!
 //!    **Known limits.** These get through, by choice:
 //!    - an id with no hyphen (a letter and one or two digits, `X7`), since that matches too
-//!      much ordinary text and code (milestones, spike numbers); `Q` and a number is the
-//!      exception, and is caught, and so is an id right after a review word and a space on the same line (`review`, `finding`, `round <n>` and the like; not after a comma or a
-//!      bracket, and only the first of a list);
+//!      much ordinary text and code (milestones, spike numbers). Two kinds are caught: `Q` and
+//!      a number, and an id right after a review word on the same line (`review`, `finding`,
+//!      `round <n>` and the like; spaces, a comma, a colon, a semicolon or an opening bracket
+//!      may stand between) or further on in a list that starts there;
+//!    - a finding id in lowercase (`m<n>`), wherever it stands;
 //!    - a label that starts with capitals, or a capital and a digit, instead of a task number
 //!      (`ABC-some-word`, `X9-some-word`), and a finding id that starts with a review round's
 //!      number (`R9-1`): both have the shape of ordinary text (`GPU-only`);

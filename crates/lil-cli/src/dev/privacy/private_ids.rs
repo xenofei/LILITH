@@ -166,13 +166,19 @@ fn finding_id_end(s: &[u8], at: usize, prev: Option<u8>) -> Option<usize> {
 /// covers `re-review`, since a word may start after a hyphen.
 const REVIEW_WORDS: [&str; 4] = ["review", "finding", "audit", "re-check"];
 
-/// Whether `before` ends with a review word and a space: one of [`REVIEW_WORDS`], alone or with
-/// a number after it (`review 2`), `round` and a number (all in any case), `QA<n>` or `T<n>`.
+/// Whether `before` ends with a review word and what may stand between it and a label: spaces;
+/// a comma, colon or semicolon and spaces; or an opening round or square bracket, with or
+/// without spaces around it. A full stop ends the sentence and doesn't count. A review word is
+/// one of [`REVIEW_WORDS`], alone or with a number after it (`review 2`), `round` and a number
+/// (all in any case), `QA<n>` or `T<n>`.
 fn after_review_word(before: &[u8]) -> bool {
-    let trimmed = before.trim_ascii_end();
-    if trimmed.len() == before.len() {
-        return false;
-    }
+    let spaced = before.trim_ascii_end();
+    let trimmed = match spaced {
+        [head @ .., b'(' | b'['] => head.trim_ascii_end(),
+        _ if spaced.len() == before.len() => return false,
+        [head @ .., b',' | b':' | b';'] => head,
+        _ => spaced,
+    };
     let ends_with = |text: &[u8], word: &str| {
         text.len().checked_sub(word.len()).is_some_and(|at| {
             text[at..].eq_ignore_ascii_case(word.as_bytes())
@@ -198,22 +204,33 @@ fn after_review_word(before: &[u8]) -> bool {
         .any(|word| head.ends_with(word.as_bytes()) && ends_with(head, word))
 }
 
-/// The end of a finding id without its hyphen at `at`, right after a review word
-/// ([`after_review_word`]; anywhere else the same letters are a milestone, a spike or code):
-/// two capitals, or one of `A` to `D`, `G` to `I`, `K` to `N` or `S` (`R<n>` is a public
-/// ruling), then one or two digits and an optional lowercase letter. `M<n>` with a letter is a
-/// milestone wherever it stands.
-fn review_label_end(s: &[u8], at: usize) -> Option<usize> {
+/// What may stand between two items of a review's list ([`review_item_end`]).
+const LIST_JOINS: [&str; 8] = [", ", " and ", ", and ", " or ", " & ", "/", "-", "\u{2013}"];
+
+/// The end of an item of a review's list at `at`: a finding id without its hyphen, or a public
+/// ruling (`R<n>`, which [`ids_in`] doesn't report). It stands right after a review word
+/// ([`after_review_word`]), or after one of [`LIST_JOINS`] and the item that ends at `last`;
+/// anywhere else the same letters are a milestone, a spike or code. An id is two capitals, or
+/// one of `A` to `D`, `G` to `I`, `K` to `N` or `S`, then one or two digits and an optional
+/// lowercase letter. `M<n>` with a letter is a milestone wherever it stands, and an id before a
+/// dot and a digit is a spike's step (`S<n>.<n>`).
+fn review_item_end(s: &[u8], at: usize, last: Option<usize>) -> Option<usize> {
     let capitals = s[at..]
         .iter()
         .take_while(|b| b.is_ascii_uppercase())
         .count();
-    if !(capitals == 2 || capitals == 1 && b"ABCDGHIKLMNS".contains(&s[at])) {
+    if !(capitals == 2 || capitals == 1 && b"ABCDGHIKLMNRS".contains(&s[at])) {
         return None;
     }
     let end = numbered_end(s, at + capitals, b"", 2)?;
     let milestone = capitals == 1 && s[at] == b'M' && s[end - 1].is_ascii_lowercase();
-    (!milestone && after_review_word(&s[..at])).then_some(end)
+    let step = s.get(end) == Some(&b'.') && s.get(end + 1).is_some_and(u8::is_ascii_digit);
+    let in_list = last.is_some_and(|from| {
+        LIST_JOINS
+            .iter()
+            .any(|join| s[from..at] == *join.as_bytes())
+    });
+    (!milestone && !step && (in_list || after_review_word(&s[..at]))).then_some(end)
 }
 
 /// The en dash, which joins a range as a hyphen does.
@@ -385,6 +402,8 @@ fn looks_alike(id: &str, line: &str, end: usize) -> bool {
 pub(super) fn ids_in(line: &str, file_line: bool) -> Vec<String> {
     let s = line.as_bytes();
     let mut out: Vec<String> = Vec::new();
+    // The end of the last item of a review's list ([`review_item_end`]).
+    let mut last: Option<usize> = None;
     let mut i = 0;
     while i < s.len() {
         let prev = i.checked_sub(1).map(|j| s[j]);
@@ -417,8 +436,20 @@ pub(super) fn ids_in(line: &str, file_line: bool) -> Vec<String> {
                 .or_else(|| numbered_end(s, i, b"Q", 3))
                 .or_else(|| finding_id_end(s, i, prev))
                 .or_else(|| probe_row_end(s, i, prev))
-                .or_else(|| review_label_end(s, i))
         };
+        if end.is_none()
+            && !italic
+            && let Some(item) = review_item_end(s, i, last)
+        {
+            last = Some(item);
+            let id = line[i..item].to_string();
+            let ruling = s[i] == b'R' && s[i + 1].is_ascii_digit();
+            if !ruling && !looks_alike(&id, line, item) && !out.contains(&id) {
+                out.push(id);
+            }
+            i = item;
+            continue;
+        }
         match end {
             Some(end) => {
                 let quoted = file_line && prev == Some(b'"') && s.get(end) == Some(&b'"');
@@ -445,8 +476,8 @@ pub(super) fn ids_in(line: &str, file_line: bool) -> Vec<String> {
 ///   is not one);
 /// - review finding ids: a capital, a hyphen and a number (`N-<n>`, `B-<n>`; the letters are
 ///   in [`finding_id_end`]), `NF-<n>`, and lettered ones such as `A-RL<n>`;
-/// - the same without a hyphen, only right after a review word (`review N<n>`,
-///   [`review_label_end`]);
+/// - the same without a hyphen, only right after a review word (`review N<n>`, `round 2, N<n>`)
+///   or further on in a list that starts there ([`review_item_end`]);
 /// - probe row ids in prose: `R`, `N`, `P` or `U` and three digits, ranges of them included
 ///   ([`probe_row_end`]).
 ///
@@ -1081,6 +1112,79 @@ mod tests {
         ] {
             assert!(private_ids(kept).is_empty(), "{kept}");
         }
+    }
+
+    #[test] // plan RF: private ids
+    fn a_comma_a_colon_or_a_bracket_may_stand_between_a_review_word_and_its_label() {
+        let id = cat(&["N", "9"]);
+        for word in [
+            "review",
+            "Task 7's re-review 2",
+            "fix round 3",
+            "QA4",
+            "T12",
+        ] {
+            for between in [
+                " ", "  ", ", ", ": ", "; ", ",  ", " (", "(", " ( ", " [", "[", "[ ",
+            ] {
+                let line = format!("{word}{between}{id} is done");
+                assert_eq!(private_ids(&line), std::slice::from_ref(&id), "{line}");
+            }
+            for between in [
+                "", ". ", ".", ",", ":", " - ", " of ", ", then ", " (see ", ") ", ".) (",
+            ] {
+                let line = format!("{word}{between}{id} is done");
+                assert!(private_ids(&line).is_empty(), "{line}");
+            }
+        }
+        for kept in [
+            "round 2: M1a",
+            "round 2, M1b (review)",
+            "T5 J2",
+            "T5: J2",
+            "review (R2)",
+            "round 3: S1.3 refuses",
+            "check (S)",
+        ] {
+            assert!(private_ids(kept).is_empty(), "{kept}");
+        }
+    }
+
+    #[test] // plan RF: private ids
+    fn a_list_after_a_review_word_is_read_to_its_end() {
+        let (a, b, c) = (cat(&["M", "9"]), cat(&["N", "8"]), cat(&["L", "7c"]));
+        for between in [", ", " and ", ", and ", " or ", " & ", "/", "-", "\u{2013}"] {
+            let line = format!("(fix round 2, {a}{between}{b}{between}{c})");
+            assert_eq!(
+                private_ids(&line),
+                [a.as_str(), b.as_str(), c.as_str()],
+                "{line}"
+            );
+            // A public ruling isn't reported, and the list goes on after it.
+            for line in [
+                format!("review {a}{between}R4{between}{b}"),
+                format!("review R4{between}{a}{between}{b}"),
+            ] {
+                assert_eq!(private_ids(&line), [a.as_str(), b.as_str()], "{line}");
+            }
+        }
+        // The list ends at the first thing that is neither.
+        for between in [
+            " ",
+            ". ",
+            "; ",
+            " to the ",
+            ", then ",
+            " and the ",
+            ", M1a, ",
+            " and J2, ",
+            ") and ",
+        ] {
+            let line = format!("review {a}{between}{b}");
+            assert_eq!(private_ids(&line), std::slice::from_ref(&a), "{line}");
+        }
+        // No review word, no list.
+        assert!(private_ids(&format!("R4, {a} and {b}")).is_empty());
     }
 
     #[test] // plan RF: private ids
@@ -1788,8 +1892,8 @@ mod tests {
             ("2026-10-16-plan-2b-core-platform-i-b.md", 6),
             ("2026-10-18-plan-3-core-platform-ii.md", 8),
             ("2026-10-21-plan-4a-shell-and-plumbing.md", 10),
-            ("2026-11-04-plan-4b-core.md", 4),
-            ("2026-12-04-plan-4c-panels.md", 10),
+            ("2026-11-04-plan-4b-core.md", 19),
+            ("2026-12-04-plan-4c-panels.md", 11),
         ];
         let root = workspace_root();
         let mut docs = 0;

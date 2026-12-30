@@ -45,7 +45,7 @@
 - **PRF-R9** Child modules are used for every split: a child sees its parent's private items, so only what a child defines and others call becomes `pub(super)`.
 - **PRF-R10** `/OPT:ICF` is not used: Microsoft advises against it in debug builds, because stacks then show wrong names.
 - **PRF-R11** No `debugging` build profile: it would inherit the override it is meant to lift. A debugger session passes the two settings with `--config` and its own target folder.
-- **PRF-R12** Of an unhyphenated label, only the form right after a review word is recognised. In any place it would report thousands of milestones and spike numbers.
+- **PRF-R12** A label without a hyphen is recognised only right after a review word on the same line, with nothing but spaces, a comma, a colon, a semicolon or an opening bracket between, and in the list that starts there. In any other place the check would report thousands of milestones and spike numbers.
 - **PRF-R13** Damaged, changed and missing sealed files give one finding per workspace, each file an occurrence of it, and are reported again in every cycle. One finding per file would open hundreds for one bad disk, and a dismissed one would never come back.
 - **PRF-R14** The list of all event kinds ever declared isn't a protected file. Taking a row off it gives a warning in the approval report; adding one costs nothing.
 - **PRF-R15** Repeated code is joined only where the copies do the same. The `hex` that wipes its text, the two measures of idle time and the test helpers written apart on purpose stay.
