@@ -56,6 +56,10 @@
 //! manifest's `hashes`, a file of an open run: no status, or `open`, and not trashed) keeps its
 //! row and last SHA-256 as `missing`; every other row of a removed file is deleted.
 //!
+//! **A workspace folder that is missing** (deleted, moved, on an unplugged drive) isn't an empty
+//! one: the run fails and settles nothing, also when the folder goes away while it runs
+//! ([`workspace_folder`]).
+//!
 //! Rows are written compare-and-set: a reconcile's result for a file is dropped when the row
 //! changed after the reconcile read it (a store write in between wins).
 
@@ -81,7 +85,7 @@ use sha2::{Digest as _, Sha256};
 use super::{
     AssetRow, FileKind, FileRow, FileState, Index, IndexError, Mismatch, OnDisk, PARKED_MAX,
     ParkedPath, ReconcileOrder, ReconcileReport, Scope, asset_folder_on_disk, asset_of, kind_of,
-    lock, parked_gap, repair, sql,
+    lock, parked_gap, repair, sql, workspace_folder,
 };
 use crate::events::{Op, PlacedSink};
 use crate::graph::is_stale;
@@ -416,12 +420,9 @@ fn walk_dir(
                     .passed(&codes::STORE_FILE_UNUSABLE, Op::of("index.list_folder"));
                 entries
             }
-            Err(e) if rel.is_empty() || e.kind() == io::ErrorKind::NotFound => {
-                if rel.is_empty() && e.kind() != io::ErrorKind::NotFound {
-                    return Err(e);
-                }
-                continue;
-            }
+            // The workspace folder itself: one that is missing isn't an empty one.
+            Err(e) if rel.is_empty() => return Err(e),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => {
                 tracing::warn!(dir = %dir.display(), error = %e, "the index can't list a folder");
                 let diagnostics = walker.diagnostics.file(&rel);
@@ -2542,6 +2543,16 @@ pub(super) async fn run(
         Mode::Cold => runs_elsewhere(index, &parsed_all).await?,
         Mode::Warm => HashSet::new(),
     };
+    // After the last look at the disk: every file looks gone in a workspace folder that is
+    // missing, whatever the scope and the mode, so nothing of this run is written then.
+    let root = index.root.clone();
+    blocking(move || workspace_folder(&root))
+        .await?
+        .map_err(|e| {
+            IndexError::Io(format!(
+                "the workspace folder is missing (deleted, moved, or on an unplugged drive): {e}"
+            ))
+        })?;
     let root = index.root.clone();
     let conflict_scope = prefixes.clone();
     let removals = index

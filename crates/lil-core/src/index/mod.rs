@@ -173,11 +173,23 @@ pub enum OnDisk {
     Folder,
     /// A file (or another non-folder entry) at the folder's name.
     File,
-    /// Any other error (access denied, a name that isn't a workspace path, …): unknown.
+    /// Any other error (access denied, a name that isn't a workspace path, …), or the whole
+    /// workspace folder is missing: unknown.
     Unknown,
 }
 
-/// [`OnDisk`] of the asset folder `projects/<project>/assets/<asset_id>` under `root`.
+/// Whether the workspace folder `root` is there now, following a link: the error says why it
+/// isn't. Without it nothing can be told of what it holds, and every path in it looks gone.
+fn workspace_folder(root: &Path) -> std::io::Result<()> {
+    if std::fs::metadata(lil_platform::fs::long_path(root))?.is_dir() {
+        Ok(())
+    } else {
+        Err(std::io::ErrorKind::NotADirectory.into())
+    }
+}
+
+/// [`OnDisk`] of the asset folder `projects/<project>/assets/<asset_id>` under `root`: unknown
+/// while `root` itself is missing.
 pub fn asset_folder_on_disk(root: &Path, project: &str, asset_id: &str) -> OnDisk {
     const DIRECTORY: u32 = 0x10;
     let Ok(rel) = WsPath::parse(&format!("projects/{project}/assets/{asset_id}")) else {
@@ -186,7 +198,9 @@ pub fn asset_folder_on_disk(root: &Path, project: &str, asset_id: &str) -> OnDis
     match lil_platform::fs::attributes(&rel.abs(root)) {
         Ok(attrs) if attrs & DIRECTORY != 0 => OnDisk::Folder,
         Ok(_) => OnDisk::File,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OnDisk::Absent,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && workspace_folder(root).is_ok() => {
+            OnDisk::Absent
+        }
         Err(_) => OnDisk::Unknown,
     }
 }

@@ -23,8 +23,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use lil_core::events::EventBus;
 use lil_core::index::{
     AssetPage, AssetQuery, Choice, DeprecatedFilter, FacetCount, FileKind, FileState, Index,
-    NotesFilter, PARKED_RETRIES, ReconcileOrder, Scope, SortDir, SortField, TAGS_FACET_MAX,
-    decode_cursor, encode_cursor, kind_of, query_hash,
+    IndexError, NotesFilter, OnDisk, PARKED_RETRIES, ReconcileOrder, Scope, SortDir, SortField,
+    TAGS_FACET_MAX, asset_folder_on_disk, decode_cursor, encode_cursor, kind_of, query_hash,
 };
 use lil_core::session::Session;
 use lil_core::state::{StateDb, StateRegistry, StateScope};
@@ -1466,6 +1466,137 @@ async fn an_interrupted_first_rebuild_is_redone_at_the_next_open() {
         !index.needs_rebuild(),
         "a finished rebuild is warm from then on"
     );
+}
+
+/// Every file row, asset and orphan of [`put_asset_a`]'s workspace, as the index has them.
+async fn all_rows(index: &Index) -> String {
+    let mut files = index.files_of("p", "a").await.unwrap();
+    files.extend(index.files_of_path(&p("notes/a.txt")).await.unwrap());
+    let assets = index.assets_of("p").await.unwrap();
+    let orphans = index.orphans_of("p").await.unwrap();
+    format!("{files:#?}\n{assets:#?}\n{orphans:#?}")
+}
+
+/// The asset `a` with one sealed file it has and one it lost, a note, and a conflict copy.
+fn put_asset_a(fx: &Fx) {
+    let sealed = b"sealed bytes";
+    fx.write(&format!("{ASSET}/v1.0.0/s.png"), sealed);
+    fx.write(
+        &format!("{ASSET}/a.manifest.json"),
+        &manifest_json(
+            "p",
+            "a",
+            json!({"hashes": {
+                "v1.0.0/s.png": format!("sha256:{}", sha256_bytes(sealed)),
+                "v1.0.0/gone.png": format!("sha256:{}", sha256_bytes(b"gone")),
+            }}),
+        ),
+    );
+    fx.write("notes/a.txt", b"a");
+    fx.write(
+        "projects/p/plan.md.lil-conflict-20270101T080000Z",
+        b"a copy",
+    );
+}
+
+/// A workspace folder that is missing (moved, deleted, on an unplugged drive) isn't an empty
+/// one: every scan fails and changes no row, also when the folder goes away while the scan runs.
+/// Once it is back, a scan finds nothing changed.
+#[tokio::test] // spec: ARCH-079, CORE-038
+async fn a_scan_without_the_workspace_folder_fails_and_changes_nothing() {
+    let fx = fx();
+    put_asset_a(&fx);
+    let probe = FakeProbe::new();
+    let index = fx.open(probe.clone());
+    index.rebuild().await.unwrap();
+    let before = all_rows(&index).await;
+    assert!(before.contains("s.png") && before.contains("lil-conflict"));
+
+    let away = fx.root.with_file_name("ws-away");
+    outside_move(&fx.root, &away);
+    for scope in [
+        Scope::All,
+        Scope::Paths(vec![p("notes/a.txt")]),
+        Scope::Paths(vec![p("projects"), p(&format!("{ASSET}/a.manifest.json"))]),
+    ] {
+        let scanned = index.reconcile(scope.clone()).await;
+        assert!(
+            matches!(scanned, Err(IndexError::Io(_))),
+            "{scope:?}: {scanned:?}"
+        );
+        assert_eq!(all_rows(&index).await, before, "{scope:?}");
+    }
+    let rebuilt = index.rebuild().await;
+    assert!(matches!(rebuilt, Err(IndexError::Io(_))), "{rebuilt:?}");
+    assert_eq!(all_rows(&index).await, before, "a cold rebuild");
+    outside_move(&away, &fx.root);
+
+    // The folder goes away once the walk has listed its files, when the first one is looked at.
+    let gone = Arc::new(AtomicBool::new(true));
+    let (hook_gone, root, to) = (gone.clone(), fx.root.clone(), away.clone());
+    let installed = probe.hook.set(Box::new(move |_: &Path| {
+        if !hook_gone.swap(true, Ordering::SeqCst) {
+            outside_move(&root, &to);
+        }
+    }));
+    assert!(installed.is_ok());
+    for scope in [Scope::All, Scope::Paths(vec![p("projects")])] {
+        gone.store(false, Ordering::SeqCst);
+        let scanned = index.reconcile(scope.clone()).await;
+        assert!(
+            matches!(&scanned, Err(IndexError::Io(why)) if why.contains("folder is missing")),
+            "{scope:?}: {scanned:?}"
+        );
+        assert_eq!(all_rows(&index).await, before, "{scope:?}, midway");
+        outside_move(&away, &fx.root);
+    }
+
+    let report = index.reconcile(Scope::All).await.unwrap();
+    assert!(
+        report.missing.is_empty() && report.removed.is_empty() && report.changed.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(all_rows(&index).await, before);
+}
+
+/// The first build of an index whose workspace folder is missing fails: it isn't taken for the
+/// build of an empty workspace. The next try does it once the folder is back, and lists what
+/// only a cold rebuild lists.
+#[tokio::test] // spec: ARCH-079, ARCH-089, CORE-038
+async fn a_first_build_without_the_folder_stays_failed_and_heals() {
+    let fx = fx();
+    put_asset_a(&fx);
+    let away = fx.root.with_file_name("ws-away");
+    outside_move(&fx.root, &away);
+    let index = fx.open(Arc::new(SystemProbe));
+    assert!(index.needs_rebuild());
+    index.start_first();
+    index.ready().await;
+    assert!(index.failed());
+    assert!(index.ready_result().await.is_err());
+    assert!(index.retry_first().await.is_err());
+    assert!(index.failed(), "it stays failed while the folder is away");
+
+    outside_move(&away, &fx.root);
+    let report = index.retry_first().await.unwrap();
+    assert!(!index.failed());
+    index.ready_result().await.unwrap();
+    assert_eq!(
+        report.missing,
+        [p(&format!("{ASSET}/v1.0.0/gone.png"))],
+        "{report:?}"
+    );
+    assert!(index.asset("p", "a").await.unwrap().is_some());
+}
+
+/// Nothing can be told of an asset folder while the workspace folder itself is missing, so no
+/// asset is taken for one that moved away.
+#[test] // spec: ARCH-079, CORE-154
+fn an_asset_folder_is_absent_only_in_a_workspace_that_is_there() {
+    let fx = fx();
+    assert_eq!(asset_folder_on_disk(&fx.root, "p", "a"), OnDisk::Absent);
+    let away = fx.root.with_file_name("ws-away");
+    assert_eq!(asset_folder_on_disk(&away, "p", "a"), OnDisk::Unknown);
 }
 
 /// An `index.db` of schema 2 (a core from before orphans came from the index) is rebuilt, so
