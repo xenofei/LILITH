@@ -19,6 +19,7 @@ use crate::diagnostics::{Diagnostics, Store, register_diagnostics_tools};
 use crate::docs::{Holds, TestHolds, register_doc_tools, register_test_hold};
 use crate::engines::tools::{EnginesSlot, register_engine_test_tools, register_engine_tools};
 use crate::events::{CORE_PROCESS, PlaceComponent};
+use crate::image::register_image_tools;
 use crate::inbox::{Inbox, InboxOptions, STABLE_WAIT, register_inbox_tools};
 use crate::interchange::thumbs::{ThumbOptions, ThumbService, register_thumbs_tools};
 use crate::interchange::{Interchange, register_interchange_tools};
@@ -241,8 +242,13 @@ pub(super) fn desktop(core: Core<'_>, registry: &mut Registry) -> DesktopParts {
     }
 }
 
-/// Builds the Libraries, the backups and the integrity pass, and registers their tools.
-pub(super) fn libraries(core: Core<'_>, registry: &mut Registry) -> (Arc<Backups>, Arc<Integrity>) {
+/// Builds the Libraries, the backups and the integrity pass, and registers their tools, and the
+/// picture tools, whose model profiles are resources.
+pub(super) fn libraries(
+    core: Core<'_>,
+    registry: &mut Registry,
+    engine_slot: &EnginesSlot,
+) -> (Arc<Backups>, Arc<Integrity>) {
     let Core {
         cfg,
         events,
@@ -264,10 +270,9 @@ pub(super) fn libraries(core: Core<'_>, registry: &mut Registry) -> (Arc<Backups
                 .at(PlaceComponent::Process, CORE_PROCESS),
         ),
     );
-    register_resource_tools(
-        registry,
-        &Arc::new(Resources::new(personal.clone(), cfg.clock.clone())),
-    );
+    let resources = Arc::new(Resources::new(personal.clone(), cfg.clock.clone()));
+    register_resource_tools(registry, &resources);
+    register_image_tools(registry, &resources, engine_slot);
     // The backups (Appendix L): their tools and the `backups` topic's snapshot; once the jobs
     // exist, `backup.run`'s job and its completion follow.
     let backups = Backups::new(BackupParts {

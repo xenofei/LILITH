@@ -18,6 +18,8 @@
 //! may use `tools`, `pipeline`, `index`, `store`, `state`, `workspace` and `events`, never
 //! `engines`, `jobs`, `config` or `interchange`; `server` reads `watch_output` and tells it the
 //! owned engine's output folder through `inbox::EngineOutput`, and registers its tools.
+//! `image` (the picture tools, PFP-R7) stands above the engines: it may use `engines`, `jobs`,
+//! `tools` and `resources`, whose model profiles it reads, and only `server` names it.
 //!
 //! Every module of the crate is scanned, the infrastructure ones too (`state`, `workspace`,
 //! `server`, `transport`, `rpc`, `config`, `events`, `identity`, `lifecycle`, `session`,
@@ -46,7 +48,7 @@ use std::path::{Path, PathBuf};
 
 /// Every module of the crate (`pub mod` in `src/lib.rs`): the CORE-014 modules and the
 /// infrastructure.
-const MODULES: [&str; 32] = [
+const MODULES: [&str; 33] = [
     "store",
     "index",
     "watch",
@@ -64,6 +66,7 @@ const MODULES: [&str; 32] = [
     "interchange",
     "docs",
     "inbox",
+    "image",
     "backup",
     "state",
     "workspace",
@@ -584,14 +587,21 @@ fn module_dependencies_are_acyclic_and_store_depends_on_no_consumer() {
     );
     assert!(graph["store"].contains("write_gate"), "{graph:?}");
     assert!(graph["interchange"].contains("redact"), "{graph:?}");
-    // `resources` is registered by the server like `engines`: no other module names it, and it
-    // uses `tools` (the call context and the registry) and the store.
-    for module in graph.keys().filter(|m| *m != "resources" && *m != "server") {
+    // `resources` is registered by the server like `engines`, and it uses `tools` (the call
+    // context and the registry) and the store. Only `image` names it besides, for the model
+    // profiles (PFP-R7).
+    let above = ["resources", "server", "image"];
+    for module in graph.keys().filter(|m| !above.contains(&m.as_str())) {
         forbidden(module, &["resources"]);
     }
+    // `image` draws with the engines, in jobs, for tools; none of them knows it.
+    for module in ["tools", "jobs", "engines", "pipeline", "diagnostics"] {
+        forbidden(module, &["image"]);
+    }
+    assert!(graph["image"].contains("engines"), "{graph:?}");
     // The holds and the handler registry are leaves of the module graph: the server wires them
     // to the tools, and no other module names them.
-    for leaf in ["interchange", "docs", "inbox"] {
+    for leaf in ["interchange", "docs", "inbox", "image"] {
         let users: Vec<&String> = graph
             .iter()
             .filter(|(m, uses)| m.as_str() != leaf && uses.contains(leaf))

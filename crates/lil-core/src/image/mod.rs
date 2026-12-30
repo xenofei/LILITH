@@ -1,0 +1,23 @@
+//! The `image` module (CORE-014; Appendix H "Model profiles" and "Picture tools", PFP-R7): what
+//! the picture tools need to know before a picture is made.
+//!
+//! - [`profiles`]: which model profile a picture is made with ([`choose`]).
+//! - [`files`]: whether that profile's files are there, as far as that is known without reading
+//!   one ([`state`]), and for certain, asked of the engine that will draw ([`check`]).
+//! - [`tools`]: `image.profiles`.
+//!
+//! The engines answer in files, folders and names; which file has which role, and what a person
+//! is told, is this module's. Like the other product modules it is registered by `server`, and
+//! none of the modules it uses names it.
+
+pub mod files;
+pub mod profiles;
+pub mod tools;
+mod words;
+
+pub use files::{Absence, Installed, MissingFile, State, check, missing_error, state};
+pub use profiles::{Chosen, choose, profile_hash};
+pub use tools::register_image_tools;
+
+/// The tools' module (CORE-014).
+pub const IMAGE_MODULE: &str = "image";

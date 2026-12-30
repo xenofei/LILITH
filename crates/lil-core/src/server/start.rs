@@ -115,7 +115,7 @@ async fn start_serving_unboxed(
         meter: Arc::new(MeterSettle::new(modules.meter.clone()).with_caps(modules.caps.clone())),
         ..PipelineHooks::plan2()
     };
-    let (backups, integrity) = register::libraries(core, &mut registry);
+    let (backups, integrity) = register::libraries(core, &mut registry, &modules.engine_slot);
 
     // The dispatcher, and what needs its jobs.
     let dispatcher = Dispatcher::new(
