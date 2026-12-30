@@ -891,6 +891,20 @@ impl Names {
     }
 }
 
+/// A temp name (`.<name>.lil-tmp-<pid>-<n>`) that nothing in `dir` has, for a file that is written
+/// new outside the store's own writes: a diagnostics bundle saved where you picked. A dead
+/// process's leftover under a pid Windows gave this one again is skipped.
+pub(crate) fn free_temp_name(dir: &Path, name: &str) -> io::Result<String> {
+    let pid = std::process::id();
+    (0..100)
+        .map(|_| {
+            let n = NEXT_N.fetch_add(2, Ordering::Relaxed);
+            format!(".{name}{TMP_MARKER}{pid}-{n}")
+        })
+        .find(|temp| !exists(&dir.join(temp)))
+        .ok_or_else(|| io::Error::other("no free temporary name beside the target"))
+}
+
 /// Which leftover a dot-file beside a target is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LeftoverKind {
@@ -1067,6 +1081,14 @@ fn pid_alive(pid: u32) -> bool {
         Ok(process) => !matches!(process.exit_code(), Ok(Some(_))),
         Err(e) => e.kind() != io::ErrorKind::NotFound,
     }
+}
+
+/// Whether `name` is exactly a temp name as this version writes it (`.<target>.lil-tmp-<pid>-<n>`:
+/// no legacy marker, no leading zero) of a process that no longer runs.
+pub(super) fn is_dead_temp(name: &str) -> bool {
+    parse_leftover(name).is_some_and(|(_, target, pid, n)| {
+        name == format!(".{target}{TMP_MARKER}{pid}-{n}") && !pid_alive(pid)
+    })
 }
 
 /// Whether the store is replacing `dir\name` now, so that the name may be free for a moment

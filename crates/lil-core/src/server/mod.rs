@@ -821,6 +821,7 @@ async fn start_serving_unboxed(
             engines: Some(engine_slot.clone()),
             probe: Some(cfg.probe.clone()),
             workspaces: Some(Arc::new(move || looked_at.upgrade()?.looked_at())),
+            failpoints: Some(cfg.failpoints.clone()),
         },
         diagnostics_store,
     );

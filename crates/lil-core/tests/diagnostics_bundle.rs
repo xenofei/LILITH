@@ -68,6 +68,8 @@ mod full_run;
 mod hiding;
 #[path = "diagnostics_bundle/names.rs"]
 mod names;
+#[path = "diagnostics_bundle/picked_folder.rs"]
+mod picked_folder;
 
 /// The fake clock's start, 2027-01-15T08:00:00Z, and the next midnight (UTC).
 const START_SECS: i64 = 1_800_000_000;

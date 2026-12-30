@@ -134,6 +134,7 @@ use crate::engines::comfyui::environment;
 use crate::events::{CORE_PROCESS, DiagnosticsSink, Op, PlaceComponent};
 use crate::jobs::{JobId, JobSummary};
 use crate::redact::{Compiled, Removed, kind, redactor_for};
+use crate::store::write::free_temp_name;
 use crate::store::{FailPoints, fsops};
 use crate::telemetry::parse_ts;
 use crate::tools::CallCtx;
@@ -495,8 +496,9 @@ impl Diagnostics {
     }
 
     /// Writes preview `preview`'s zip of `form` (the preview's own form when `None`) from its
-    /// files as they are: to the new file `to` when given (never replacing one), else into the
-    /// diagnostics folder. The preview is kept until it is discarded.
+    /// files as they are: to the new file `to` when given (never replacing one, and after
+    /// [`fsops::sweep_dead_temps`] of its folder), else into the diagnostics folder. The preview
+    /// is kept until it is discarded.
     ///
     /// # Errors
     /// `diagnostics.finding_unknown` for a preview Diagnostics doesn't hold (also one removed
@@ -530,6 +532,11 @@ impl Diagnostics {
         };
         let to_shown = to.as_ref().map(|p| p.display().to_string());
         let diagnostics = self.clone();
+        let fp = self
+            .sources
+            .failpoints
+            .clone()
+            .unwrap_or_else(FailPoints::none);
         let id = preview.to_string();
         let written = blocking(trace_id, move || {
             let (unix_secs, made_for, entries) = read_preview(&dir).map_err(Failed::Preview)?;
@@ -538,13 +545,11 @@ impl Diagnostics {
             let bytes = zip_entries(&chosen, form, unix_secs).map_err(Failed::Write)?;
             let path = match to {
                 Some(to) => {
-                    let temp = format!(
-                        ".{}.{}.tmp",
-                        to.file_name().unwrap_or_default().to_string_lossy(),
-                        std::process::id()
-                    );
-                    fsops::write_new_file(&to, &temp, &bytes, &FailPoints::none())
-                        .map_err(Failed::To)?;
+                    let folder = to.parent().unwrap_or(&to);
+                    let name = to.file_name().unwrap_or_default().to_string_lossy();
+                    fsops::sweep_dead_temps(folder);
+                    let temp = free_temp_name(folder, &name).map_err(Failed::Write)?;
+                    fsops::write_new_file(&to, &temp, &bytes, &fp).map_err(Failed::To)?;
                     to
                 }
                 None => diagnostics

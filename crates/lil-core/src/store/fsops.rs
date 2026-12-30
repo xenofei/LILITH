@@ -732,7 +732,6 @@ fn own_leftover(name: &str) -> bool {
 /// mtime is the old file's, so its age says nothing.
 #[allow(clippy::disallowed_methods)]
 fn sweep_leftovers(dir: &Path) {
-    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -742,15 +741,52 @@ fn sweep_leftovers(dir: &Path) {
         if !own_leftover(&name) || !name.ends_with(".tmp") {
             continue;
         }
-        let old = entry
-            .metadata()
-            .ok()
-            .filter(std::fs::Metadata::is_file)
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > DAY);
-        if old {
+        if is_day_old_file(&entry) {
             let _ = remove_file(&entry.path());
+        }
+    }
+}
+
+/// Whether `entry` is a plain file (no folder, no link) last written more than a day ago; a
+/// time in the future isn't.
+fn is_day_old_file(entry: &std::fs::DirEntry) -> bool {
+    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    entry
+        .metadata()
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age > DAY)
+}
+
+/// Removes from `dir`, a folder you picked for a diagnostics bundle, what a save cut short left
+/// there: only plain files with exactly a temp file's name (`.<name>.lil-tmp-<pid>-<n>`), whose
+/// process no longer runs and whose last write is more than a day ago. The day is for a folder
+/// other PCs write to, whose process ids say nothing here.
+///
+/// In a workspace it removes nothing: a temp file there can hold the only copy of finished work,
+/// and recovery, which compares it first, decides about it at the next open. A folder that can't
+/// be read, or a file that can't be removed, is left as it is.
+pub fn sweep_dead_temps(dir: &Path) {
+    // Resolved, so that a link or a mapped drive into a workspace is seen as in it.
+    let Ok(dir) = std::fs::canonicalize(long_path(dir)) else {
+        return;
+    };
+    let in_workspace = |d: &Path| lil_platform::names::workspace_file_in(d).is_some();
+    if dir.ancestors().any(in_workspace) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let dead = entry
+            .file_name()
+            .to_str()
+            .is_some_and(super::write::is_dead_temp);
+        if dead && is_day_old_file(&entry) {
+            let _ = super::write::remove_temp(&entry.path());
         }
     }
 }

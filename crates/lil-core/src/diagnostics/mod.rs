@@ -172,6 +172,7 @@ use crate::jobs::{
     resolved_unknown,
 };
 use crate::session::Session;
+use crate::store::FailPoints;
 use crate::telemetry::{Telemetry, format_ts};
 use crate::tools::ErrorSink;
 use crate::transport::ConnObserver;
@@ -226,13 +227,15 @@ pub struct LoggedEvent {
 
 /// Where the bundle reads the hardware and the engines; either may be missing (tests). And
 /// what tells whether a folder is synced (`diagnostics.bundle_destination`): the core's probe,
-/// or with none the system's. And the workspaces the core looks at ([`LookedAt`]).
+/// or with none the system's. And the workspaces the core looks at ([`LookedAt`]), and the fail
+/// points of a bundle's save (tests).
 #[derive(Clone, Default)]
 pub struct DiagnosticsSources {
     pub telemetry: Option<Arc<Telemetry>>,
     pub engines: Option<EnginesSlot>,
     pub probe: Option<Arc<dyn lil_platform::fs::Probe>>,
     pub workspaces: Option<LookedAt>,
+    pub failpoints: Option<Arc<FailPoints>>,
 }
 
 /// The ids of the workspaces the core looks at now, the open ones and the default (`None`: it
