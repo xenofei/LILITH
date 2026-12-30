@@ -2102,14 +2102,22 @@ async fn the_watcher_reports_an_outside_change_to_one() {
     write_file(&core.path("notes/.claude/settings.json"), b"{}\n");
     write_file(&core.path("notes/plain.md"), b"plain\n");
     write_file(&core.path(".git/CLAUDE.md"), b"# git's\n");
-    core.fence().await;
+    // A file that another program holds at its event is parked, and announced by a later batch:
+    // each fence is one.
+    let announced = |path: &'static str, change: &'static str| {
+        let core = &core;
+        async move {
+            core.until(&format!("{path} {change}"), || async {
+                core.fence().await;
+                let seen = instruction_events(core).await;
+                seen.contains(&(path.to_string(), change.to_string()))
+            })
+            .await;
+        }
+    };
+    announced("CLAUDE.md", "created").await;
+    announced("notes/.claude/settings.json", "created").await;
     let seen = instruction_events(&core).await;
-    for path in ["CLAUDE.md", "notes/.claude/settings.json"] {
-        assert!(
-            seen.iter().any(|(p, c)| p == path && c == "created"),
-            "{path}: {seen:?}"
-        );
-    }
     assert!(
         seen.iter()
             .all(|(p, _)| p == "CLAUDE.md" || p == "notes/.claude/settings.json"),
@@ -2117,22 +2125,10 @@ async fn the_watcher_reports_an_outside_change_to_one() {
     );
 
     edit_outside(&core.path("CLAUDE.md"), b"# edited outside\n");
-    core.fence().await;
-    let seen = instruction_events(&core).await;
-    assert!(
-        seen.iter()
-            .any(|(p, c)| p == "CLAUDE.md" && c == "modified"),
-        "{seen:?}"
-    );
+    announced("CLAUDE.md", "modified").await;
 
     delete_outside(&core.path("notes/.claude/settings.json"));
-    core.fence().await;
-    let seen = instruction_events(&core).await;
-    assert!(
-        seen.iter()
-            .any(|(p, c)| p == "notes/.claude/settings.json" && c == "deleted"),
-        "{seen:?}"
-    );
+    announced("notes/.claude/settings.json", "deleted").await;
 
     // Your own write through the store is no outside change.
     let before = instruction_events(&core).await.len();

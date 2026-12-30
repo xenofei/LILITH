@@ -28,10 +28,10 @@
 //! 4. marks its fences handled ([`Watcher::fence`]).
 //!
 //! **The suite's own moves are never `missing`.** A file the store is replacing is parked by the
-//! index until its name is taken again. A removal under an asset whose version lock
-//! is held (a sign-off between `seal` and its Record stage) waits on its own task for the lock,
-//! then reconciles that asset folder against the manifest the sign-off wrote. A fence waits for
-//! those tasks too.
+//! index until its name is taken again. A removal under an asset whose version lock is held (a
+//! sign-off between `seal` and its Record stage) waits on its own task for the lock, then
+//! reconciles that asset folder against the manifest the sign-off wrote. A fence waits for those
+//! tasks too.
 //!
 //! **Git** (ARCH-083). `index.lock` appearing (or any event of it) or `HEAD` changing sets the
 //! store's git flag and publishes `{kind:"git_paused"}`. Where `.git` is a `gitdir:` file (a
@@ -87,12 +87,13 @@
 //! **Instruction files** (CORE-040). Each reconcile's changed, removed and missing paths with a
 //! component Claude Code loads ([`is_instruction_name`]; never in a `.git` folder) publish
 //! `{kind: "instruction_file", path, change}` on `workspace`: `change` is `created`,
-//! `modified`, `renamed` (the batch's first event of the path) or `deleted`, and `modified` for
-//! a change no event named (a rescan's). The suite's own write isn't one: the index's update
-//! from the store's write keeps it out of the changed paths, and a write the index hasn't seen
-//! (one the reconcile meets before that update, or whose update was lost, as at a crash) is
-//! told by the hash the store accepts as its own ([`Store::accepts_as_own`]); either way it
-//! publishes nothing.
+//! `modified`, `renamed` (the batch's first event of the path) or `deleted`; `created` too for a
+//! file found through its new folder, and `modified` for a change no event named (a rescan's).
+//! A parked file keeps its word until it is announced or no longer parked. The suite's own write
+//! isn't one: the index's update from the store's write keeps it out of the changed paths, and a
+//! write the index hasn't seen (one the reconcile meets before that update, or whose update was
+//! lost, as at a crash) is told by the hash the store accepts as its own
+//! ([`Store::accepts_as_own`]); either way it publishes nothing.
 
 pub mod git;
 pub mod reconcile;
@@ -263,8 +264,9 @@ struct Shared {
     unavailable: AtomicBool,
     /// Wakes the loop when git starts outside a batch (`lil notify`, the verification).
     wake: Notify,
-    /// The first event of each instruction-named path since its last announcement, by path
-    /// key: `created`, `modified` or `renamed` (module docs, "Instruction files").
+    /// The first event of each instruction-named path since its last announcement, and
+    /// `created` for every other new path (it may be a folder), by path key: `created`,
+    /// `modified`, `renamed` or `deleted` (module docs, "Instruction files").
     instruction_changes: Mutex<HashMap<String, &'static str>>,
     /// The parked paths' re-check runs after each batch and on the index's ticks: only its
     /// first failure after a success is reported.
@@ -856,7 +858,8 @@ impl Shared {
                 Class::GitLock | Class::GitHead => self.git_activity(),
                 Class::Ignored => {}
                 Class::Path => {
-                    if instruction_path(&path) {
+                    // A folder's own word stands for the files found through it.
+                    if instruction_path(&path) || change == "created" {
                         lock(&self.instruction_changes)
                             .entry(path_key(path.as_str()))
                             .or_insert(change);
@@ -893,8 +896,19 @@ impl Shared {
         }
         if !busy {
             // What no report named (the store's own writes, which the index already has) is
-            // forgotten; while git works, the post-git rescan still needs it.
-            lock(&self.instruction_changes).clear();
+            // forgotten, except the word of a file that is only parked; while git works, the
+            // post-git rescan still needs all of it.
+            let parked: HashMap<String, &'static str> = self
+                .index
+                .parked_keys()
+                .into_iter()
+                .filter_map(|key| {
+                    let path = WsPath::from_disk(key.clone());
+                    let word = instruction_path(&path).then(|| self.change_word(&path))?;
+                    word.map(|word| (key, word))
+                })
+                .collect();
+            *lock(&self.instruction_changes) = parked;
         }
         self.fences.send_modify(|s| s.seen.extend(fences));
 
@@ -1219,10 +1233,22 @@ impl Shared {
         }
     }
 
+    /// The word for the change of `path`: its own first event's, else `created` when it was
+    /// found through a folder that is new.
+    fn change_word(&self, path: &WsPath) -> Option<&'static str> {
+        let words = lock(&self.instruction_changes);
+        let key = path_key(path.as_str());
+        let mut folders = std::iter::successors(key.rsplit_once('/'), |(d, _)| d.rsplit_once('/'));
+        words.get(&key).copied().or_else(|| {
+            folders
+                .any(|(folder, _)| words.get(folder) == Some(&"created"))
+                .then_some("created")
+        })
+    }
+
     /// Publishes `instruction_file` for each changed, removed or missing path of `report` with
     /// an instruction-named component, unless the store wrote it (module docs, "Instruction
-    /// files"). The batch's first event of the path names the change; removed and missing are
-    /// `deleted`.
+    /// files"). [`Shared::change_word`] names the change; removed and missing are `deleted`.
     async fn announce_instruction_files(&self, report: &ReconcileReport) {
         let gone = report.removed.iter().chain(&report.missing);
         let mut announced: Vec<(WsPath, &'static str)> = gone
@@ -1248,7 +1274,8 @@ impl Shared {
             announced.push((path.clone(), "modified"));
         }
         for (path, default) in announced {
-            let seen = lock(&self.instruction_changes).remove(&path_key(path.as_str()));
+            let seen = self.change_word(&path);
+            lock(&self.instruction_changes).remove(&path_key(path.as_str()));
             let change = match (default, seen) {
                 ("modified", Some(seen)) if seen != "deleted" => seen,
                 _ => default,

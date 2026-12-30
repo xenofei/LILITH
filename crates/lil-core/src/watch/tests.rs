@@ -297,6 +297,17 @@ impl Rig {
             .collect()
     }
 
+    /// The `instruction_file` events published so far, as `(path, change)`.
+    async fn instruction_events(&self) -> Vec<(String, String)> {
+        let text = |e: &Value, key: &str| e[key].as_str().unwrap_or_default().to_string();
+        published(&self.events, "workspace")
+            .await
+            .iter()
+            .filter(|e| e["kind"] == "instruction_file")
+            .map(|e| (text(e, "path"), text(e, "change")))
+            .collect()
+    }
+
     /// Stops the watcher and waits until its loop has let go of the databases.
     async fn close(self) {
         self.watcher.stop();
@@ -396,5 +407,98 @@ async fn a_missing_decision_looks_at_the_row_again() {
     let row = rig.index.files_of_path(&p(MANIFEST)).await.unwrap();
     assert_eq!(row.unwrap().state, FileState::Ok);
     assert!(rig.asset_kinds().await.is_empty());
+    rig.close().await;
+}
+
+/// A probe under which reading a file named in `held` fails as while another program holds it.
+#[derive(Debug, Default)]
+struct HeldProbe {
+    held: Mutex<HashSet<String>>,
+}
+
+impl Probe for HeldProbe {
+    fn identity(&self, path: &Path) -> io::Result<lil_platform::fs::FileIdentity> {
+        SystemProbe.identity(path)
+    }
+
+    fn volume_info(&self, path: &Path) -> io::Result<lil_platform::fs::VolumeInfo> {
+        SystemProbe.volume_info(path)
+    }
+
+    fn open_read(&self, path: &Path) -> io::Result<std::fs::File> {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if lock(&self.held).contains(name.as_ref()) {
+            // ERROR_SHARING_VIOLATION.
+            return Err(io::Error::from_raw_os_error(32));
+        }
+        SystemProbe.open_read(path)
+    }
+}
+
+/// A folder that is new with files in it comes as one event, the folder's own. The instruction
+/// file found through it takes the folder's word: it was created, not modified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-040
+async fn a_file_found_through_its_new_folder_is_created() {
+    let rig = Rig::new(&[], FailPoints::none(), Arc::new(SystemProbe)).await;
+    write_file(&p("notes/new/deep/CLAUDE.md").abs(&rig.root), b"# new\n");
+    rig.handled(DirChange::Added(PathBuf::from("notes/new")))
+        .await;
+    let created = (
+        "notes/new/deep/CLAUDE.md".to_string(),
+        "created".to_string(),
+    );
+    assert_eq!(rig.instruction_events().await, [created]);
+
+    // The word is the batch's alone: a later change in the folder is one of its own.
+    write_file(&p("notes/new/AGENTS.md").abs(&rig.root), b"# later\n");
+    rig.handled(DirChange::Modified(PathBuf::from("notes/new/AGENTS.md")))
+        .await;
+    let events = rig.instruction_events().await;
+    let modified = ("notes/new/AGENTS.md".to_string(), "modified".to_string());
+    assert_eq!(events.last(), Some(&modified), "{events:?}");
+    rig.close().await;
+}
+
+/// An instruction file that can't be read when its event comes is announced once it can be,
+/// batches later, and with the word of that event, or of the folder it was found through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-040, ARCH-079
+async fn a_parked_instruction_file_keeps_its_word() {
+    let probe = Arc::new(HeldProbe::default());
+    lock(&probe.held).extend(["CLAUDE.md".to_string(), "AGENTS.md".to_string()]);
+    let rig = Rig::new(&[], FailPoints::none(), probe.clone()).await;
+    write_file(&p("CLAUDE.md").abs(&rig.root), b"# new\n");
+    write_file(&p("notes/new/AGENTS.md").abs(&rig.root), b"# new\n");
+    rig.handled(DirChange::Added(PathBuf::from("CLAUDE.md")))
+        .await;
+    rig.handled(DirChange::Added(PathBuf::from("notes/new")))
+        .await;
+    // Batches of other changes re-check the parked files, which are still held.
+    for _ in 0..2 {
+        rig.handled(DirChange::Modified(PathBuf::from("CLAUDE.md")))
+            .await;
+        rig.handled(DirChange::Added(PathBuf::from("notes/other.md")))
+            .await;
+    }
+    assert!(rig.instruction_events().await.is_empty());
+    assert_eq!(rig.index.parked_keys().len(), 2);
+
+    lock(&probe.held).clear();
+    rig.handled(DirChange::Added(PathBuf::from("notes/other.md")))
+        .await;
+    let mut events = rig.instruction_events().await;
+    events.sort();
+    let created = |path: &str| (path.to_string(), "created".to_string());
+    assert_eq!(
+        events,
+        [created("CLAUDE.md"), created("notes/new/AGENTS.md")]
+    );
+
+    // Announced, the word is spent.
+    write_file(&p("CLAUDE.md").abs(&rig.root), b"# edited\n");
+    rig.handled(DirChange::Modified(PathBuf::from("CLAUDE.md")))
+        .await;
+    let events = rig.instruction_events().await;
+    let modified = ("CLAUDE.md".to_string(), "modified".to_string());
+    assert_eq!(events.last(), Some(&modified), "{events:?}");
     rig.close().await;
 }
