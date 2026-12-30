@@ -488,7 +488,7 @@ impl Store {
 
     /// Puts the note's file `name` (one of [`NOTE_FILES`]) back to `bytes`, or removes it when
     /// it had none (`None`), under the note's lock: the runner undoes a change another process
-    /// made while a run went (R4-M1). It is read-only again when `was_read_only`.
+    /// made while a run went. It is read-only again when `was_read_only`.
     pub(crate) fn put_back(
         &self,
         id: &NoteId,

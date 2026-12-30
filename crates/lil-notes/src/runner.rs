@@ -114,7 +114,7 @@ const CLAUDE_HELP: &str = "claude-help.txt";
 const BUILD_RECORD: &str = "build.json";
 
 /// Where a note folder that a run added goes, out of the store, as `<id>-<time>`: `list` and
-/// `land` never see it (R5-M2).
+/// `land` never see it.
 const QUARANTINE: &str = "quarantine";
 
 /// The runner's copies of the checkout's git files ([`Runner::checkout_git_files`]) as they were

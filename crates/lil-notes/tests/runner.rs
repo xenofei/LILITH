@@ -2106,7 +2106,7 @@ fn unsafe_path_names_escalate() {
 
 #[test] // spec: QA-095
 fn writes_outside_the_worktree_escalate_before_any_git_or_check() {
-    // R3-H1, belt and braces: whatever the model's file tools reach outside the worktree, the
+    // Belt and braces: whatever the model's file tools reach outside the worktree, the
     // run escalates, no hook runs and no check runs.
     for (mode, named) in [
         ("reach_hooks", "post-commit"),
@@ -2337,7 +2337,7 @@ fn the_runners_temp_files_are_its_own() {
 
 #[test] // spec: QA-095
 fn the_git_dirs_changed_by_a_run_escalate_and_hold_later_runs() {
-    // R4-M1: a clean filter and diff.external in the checkout's .git/config with
+    // A clean filter and diff.external in the checkout's .git/config with
     // info/attributes naming the filter, or the same in the runner worktree's config.worktree.
     // Every git the runner starts reads them, so after the model's run no git runs at all.
     for (mode, named) in [
@@ -2401,7 +2401,7 @@ fn the_git_dirs_changed_by_a_run_escalate_and_hold_later_runs() {
 
 #[test] // spec: QA-095
 fn another_note_changed_by_a_run_escalates_and_is_put_back() {
-    // R4-M1: the model moved another note to approved by editing its state.json.
+    // The model moved another note to approved by editing its state.json.
     let fx = Fixture::new();
     let b = fx.note("Make the label bold.");
     let a = fx.note("Make the icon larger.");
@@ -2546,7 +2546,7 @@ fn the_git_file_hold_shows_a_masked_diff_and_only_accept_releases_it() {
 
 #[test] // spec: QA-095
 fn land_takes_the_proposed_commit_and_the_worktree_commondir_must_be_the_checkouts() {
-    // R5-M1: the note's commit is recorded when it becomes proposed; land takes only it, and a
+    // The note's commit is recorded when it becomes proposed; land takes only it, and a
     // worktree `commondir` pointing anywhere else holds runs and land, even once accepted.
     use lil_notes::cli::{accept_checkout_git, landing_line};
     let fx = Fixture::new();
@@ -2613,7 +2613,7 @@ fn land_takes_the_proposed_commit_and_the_worktree_commondir_must_be_the_checkou
 
 #[test] // spec: QA-095
 fn a_note_added_by_a_run_is_moved_out_of_the_store() {
-    // R5-M2: the model added an approved note, with a branch at another note's commit.
+    // The model added an approved note, with a branch at another note's commit.
     let fx = Fixture::new();
     let b = fx.note("Make the label bold.");
     let a = fx.note("Make the icon larger.");
@@ -2656,7 +2656,7 @@ fn a_note_added_by_a_run_is_moved_out_of_the_store() {
 
 #[test] // spec: QA-095
 fn the_checkouts_hooks_folder_must_match_head_before_a_run_and_in_land() {
-    // R5-M3: land's checkout lines run the checkout's own hooks, so they must be HEAD's.
+    // `land`'s checkout lines run the checkout's own hooks, so they must be HEAD's.
     use lil_notes::cli::{accept_checkout_git, landing_line};
     let fx = Fixture::new();
     let b = fx.note("Make the label bold.");
@@ -2866,7 +2866,7 @@ fn the_runners_own_git_runs_no_external_diff_from_the_checkout() {
 
 #[test] // spec: QA-095
 fn the_restricted_paragraph_runs_to_its_end_in_the_real_wrapping() {
-    // R6-M1: a wrapped line of the real help starts with `--strict-mcp-config`.
+    // A wrapped line of the real help starts with `--strict-mcp-config`.
     let fx = Fixture::new();
     let shown = lil_notes::runner::accept_claude_help(
         &fx.store,

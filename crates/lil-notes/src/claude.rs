@@ -33,7 +33,7 @@ pub const REPORT_SCHEMA_V1: &str = concat!(
 /// (defence in depth: the runner's own checks hold without them). An `Edit(path)` rule covers
 /// every file-editing tool, Write included; a `Write(path)` rule is ignored with a startup
 /// warning, so there are none. Edits are approved only under `apps/`; reading, globbing and
-/// grepping stay worktree-wide. `--restricted` (R3-H1; 2.1.325's help) confines the file tools
+/// grepping stay worktree-wide. `--restricted` (2.1.325's help) confines the file tools
 /// to the working directory, the worktree, and ignores user, project and local settings files.
 /// The prompt goes on standard input. Lists are one comma-separated argument, because these
 /// options take several values and could swallow the next one. None of them spends extra usage.
@@ -433,7 +433,7 @@ mod tests {
 
     #[test] // spec: QA-095
     fn the_file_tools_stay_in_the_worktree_and_edit_only_apps() {
-        // R3-H1: --restricted confines the file tools to the working directory, and edits are
+        // --restricted confines the file tools to the working directory, and edits are
         // approved only under apps/ (an Edit rule covers Write); reading stays worktree-wide.
         assert!(CLAUDE_ARGS_V1.contains(&"--restricted"));
         let at = CLAUDE_ARGS_V1
