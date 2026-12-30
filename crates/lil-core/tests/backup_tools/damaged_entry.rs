@@ -2,6 +2,7 @@
 //! status line say of it, and that what is recorded of its backups counts.
 
 use super::doctor::{check_run, drive_finding, listed};
+use super::owner_words::appendix_l;
 use super::*;
 
 const NO_BACKUPS: &str = "No backups yet: your work exists only on this disk";
