@@ -832,7 +832,7 @@ fn bundle_desktop(l: &Layout, host: &dyn HostOps) -> Result<(), RunError> {
     let built = l.repo.join("target").join("testbins").join("debug");
     let entries = std::fs::read_dir(&built)
         .or_else(|e| fail(format!("couldn't read {}: {e}", built.display())))?;
-    // The programs only: their .pdb files would make the bundle about 800 MB.
+    // The programs only: nothing in the Sandbox reads their .pdb files, which are large.
     for entry in entries.flatten() {
         let path = entry.path();
         let program = path
