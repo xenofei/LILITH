@@ -172,6 +172,8 @@
 //! - **A backup run's message**: every run `core/backup_run.rs` waits for, through `words`
 //!   (busy, a stale lock, a partial backup, the checks before restic, a failed step or second
 //!   pass, an unknown id, a tag that isn't `manual`, a workspace this core doesn't hold).
+//! - **The README on a backup drive**: its words against Appendix L in the core's
+//!   `backup/readme.rs`; the report when it can't be written in `core/backup_run/readme.rs`.
 //! - **What `lil backup run`, `list` and `restore` print**, on stdout and stderr, through
 //!   `printed_words` in `cli/backup_cli.rs`: no core, no destination, each drive's phases and
 //!   outcome, a partial backup's files, a failed drive, an unknown id, the human status, a
@@ -218,6 +220,20 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     (
         "the session doesn't share backups.v1",
         "a reason only written to the log (`why` in tracing::warn!); the caller gets other words",
+    ),
+    (
+        "Without LILITH: these are restic backups (restic.net, free). Type the password in \
+         capitals without spaces.",
+        "restic's web address, on the recovery sheet",
+    ),
+    (
+        "to get your work back. restic is free: https://restic.net. These were made with restic \
+         <version>.",
+        "restic's web address, in the README on a backup drive",
+    ),
+    (
+        "  - In \"items\", copy each \"staged\" file from backup-stage to its \"restores_to\" place.",
+        "the README on a backup drive explains the names inside stage-map.json",
     ),
 ];
 

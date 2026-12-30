@@ -1038,6 +1038,10 @@ pub(super) fn sheet_text(made: &str, grouped: &str) -> String {
         "To use your backups on another PC, or after reinstalling: install LILITH, connect the \
          backup drive, run lil backup reconnect and type this password."
             .to_string(),
+        "Without LILITH: these are restic backups (restic.net, free). Type the password in \
+         capitals without spaces."
+            .to_string(),
+        "README.txt in LILITH-Backups on the drive explains the rest.".to_string(),
     ]
     .join("\n")
 }
@@ -1055,12 +1059,21 @@ mod tests {
         let grouped = Secret::new("A".repeat(52)).grouped();
         let text = sheet_text("19 December 2026", &grouped);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 6);
+        assert_eq!(lines.len(), 8);
         assert_eq!(lines[0], "LILITH backup recovery sheet");
         assert_eq!(lines[1], "Made 19 December 2026");
         assert_eq!(lines[2], format!("Password: {}", ["AAAA"; 13].join(" ")));
         assert!(lines[3].starts_with("This password opens every backup LILITH made on this PC."));
         assert!(lines[5].ends_with("run lil backup reconnect and type this password."));
+        assert_eq!(
+            lines[6],
+            "Without LILITH: these are restic backups (restic.net, free). Type the password in \
+             capitals without spaces."
+        );
+        assert_eq!(
+            lines[7],
+            "README.txt in LILITH-Backups on the drive explains the rest."
+        );
     }
 
     /// `{:?}` of the sheet, or of an answer holding it, never shows the password or the words.

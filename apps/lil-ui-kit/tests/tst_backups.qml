@@ -600,7 +600,9 @@ TestCase {
         + "\nThis password opens every backup LILITH made on this PC. Without it no backup can be restored, and "
         + "nobody can recover it for you, LILITH included.\nKeep this sheet away from this PC: print it, or save it "
         + "somewhere that is neither this PC nor the backup drive.\nTo use your backups on another PC, or after "
-        + "reinstalling: install LILITH, connect the backup drive, run lil backup reconnect and type this password."
+        + "reinstalling: install LILITH, connect the backup drive, run lil backup reconnect and type this password.\n"
+        + "Without LILITH: these are restic backups (restic.net, free). Type the password in capitals without spaces.\n"
+        + "README.txt in LILITH-Backups on the drive explains the rest."
 
     function test_the_sheet_cant_be_closed_unconfirmed() { // spec: OPS-050, OPS-084
         const core = makeCore()

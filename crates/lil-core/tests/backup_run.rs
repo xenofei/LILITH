@@ -2,13 +2,16 @@
 //! stage folder and the two phases", "Retention and the monthly check", "restic's exit codes")
 //! with the stand-in restic (`lil-test-restic`, OPS-090): the exact arguments of every call, the
 //! checks before restic, the lock, a stale lock, a partial backup, a cancelled first pass and
-//! the steps after the backup. The module `real_restic` runs the real one.
+//! the steps after the backup. The module `readme` has the README a run leaves on the drive, and
+//! `real_restic` runs with the real restic.
 //!
 //! The drive is a temporary folder posing as a mounted volume, the secret store is in memory
 //! and no test reads this PC's volumes or sync programs. The core's write gate is one per
 //! process, so these tests take turns ([`serial`]). Wall-clock durations here are failure
 //! deadlines only, never measurements (QA-031).
 
+#[path = "backup_run/readme.rs"]
+mod readme;
 #[path = "backup_run/real_restic.rs"]
 mod real_restic;
 
@@ -19,6 +22,7 @@ use std::time::{Duration, Instant};
 use lil_core::backup::Shared;
 use lil_core::backup::drive::{BACKUPS_FOLDER, Location, MARKER_FILE};
 use lil_core::backup::exclude;
+use lil_core::backup::readme::README_FILE;
 use lil_core::backup::records::{self, Learned, Record, RunOutcome, Step};
 use lil_core::backup::run::{self, Cancelled, Facts, Phase, RunCtx, RunResult};
 use lil_core::backup::secret::{Secret, SecretEnv, entry};
@@ -965,6 +969,7 @@ async fn a_cancelled_second_pass_keeps_the_first() {
     assert_eq!(result.code, None);
     assert_eq!(result.message.as_deref(), Some(run::SECOND_PASS_CANCELLED));
     assert_eq!(f.calls(), [f.backup_args(None), f.backup_args(Some(FIRST))]);
+    assert!(f.repo.with_file_name(README_FILE).is_file());
     let learned = f.learned().await;
     assert!(learned.last_ok.is_some());
     let last = learned.last_run.unwrap();

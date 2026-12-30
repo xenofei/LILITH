@@ -23,7 +23,8 @@
 //!    outcome), with `failed_step` `second pass` and the second pass's code and message (a
 //!    `warning`).
 //! 6. **The record**: `last_run` and `last_ok` in the suite database, and when its backup was
-//!    saved, the workspace's newest backup to the destination (the status line's), then
+//!    saved, the workspace's newest backup to the destination (the status line's); the README
+//!    beside the repository, when none is there ([`readme`]); then
 //!    [`retention::run`](super::retention::run): the check when it is due, and the removal of
 //!    old backups, which a check that failed or was cancelled stops. A failed step is recorded
 //!    as `failed_step` with its code and message, the backup kept. Only the first step that
@@ -65,6 +66,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::drive::{self, Found, Location, Protected};
 use super::exclude;
+use super::readme;
 use super::records::{self, ITEMS_LISTED, LastRun, Record, RunOutcome, Step};
 use super::restic::{self, End, Failure, Message, Outcome, RepoAddr, Restic};
 use super::retention::{self, Retained, RetentionCtx, RetentionPhase};
@@ -1034,8 +1036,9 @@ async fn finish(
         &ctx.diagnostics,
     )
     .await;
+    write_readme(id, &saved.repo, &ctx.diagnostics).await;
     if cancelled {
-        // The run was cancelled: the backup is kept and recorded, and nothing more runs.
+        // The run was cancelled: the backup is kept and recorded, and no restic runs any more.
         size(suite_db, id, saved.repo, &ctx.diagnostics).await;
         return result;
     }
@@ -1095,6 +1098,31 @@ async fn finish(
     }
     size(suite_db, id, saved.repo, &ctx.diagnostics).await;
     result
+}
+
+/// Leaves the README beside the repository `repo` ([`readme::write_if_absent`]). The backup is
+/// made whether or not it can be written.
+async fn write_readme(id: &str, repo: &Path, diagnostics: &PlacedSink) {
+    let root = repo.parent().unwrap_or(repo).to_path_buf();
+    let written = tokio::task::spawn_blocking(move || {
+        readme::write_if_absent(&root, &crate::store::FailPoints::none())
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+    if let Err(e) = written {
+        tracing::warn!(destination = id, error = %e.kind(), "the README on the backup drive couldn't be written");
+        diagnostics.report(
+            &codes::CORE_UPKEEP_FAILED,
+            Op::new("backup.write_readme", id),
+            "The README on a backup drive couldn't be written, so the drive doesn't yet explain how to restore without LILITH.",
+            json!({"destination": id, "error": e.kind().to_string()}),
+        );
+    } else {
+        diagnostics.passed(
+            &codes::CORE_UPKEEP_FAILED,
+            Op::new("backup.write_readme", id),
+        );
+    }
 }
 
 /// Records the size of the repository folder `repo`.

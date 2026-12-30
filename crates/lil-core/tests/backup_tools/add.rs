@@ -72,7 +72,7 @@ fn the_first_drive_gives_the_sheet_once_and_nothing_keeps_the_password() {
     assert_eq!(lines[0], "LILITH backup recovery sheet");
     assert!(lines[1].starts_with("Made "), "{text}");
     assert_eq!(lines[2], format!("Password: {grouped}"));
-    assert_eq!(lines.len(), 6, "{text}");
+    assert_eq!(lines.len(), 8, "{text}");
 
     // The password is the entry's, and the repository and marker are on the drive.
     let password = fx

@@ -1,6 +1,8 @@
 //! A whole backup run with the real restic (`lil dev fetch-tools`; `#[ignore = "restic"]`), in
 //! temporary folders, its password command answered by an in-process core.
 
+use lil_testkit::files::sha256_bytes;
+
 use super::*;
 
 /// A copy of the test build's `lil.exe` in this test binary's folder. `lil` trusts a core only
@@ -24,22 +26,64 @@ fn in_snapshot(path: &Path) -> String {
     format!("/{drive}/{}", rest.replace('\\', "/"))
 }
 
-/// The real restic (`lil dev fetch-tools`), run in temporary folders: a repository made with
-/// the generated password, three runs (a file changed before the third, which is a month later),
-/// then the repository read with that password only: every first pass was forgotten, and
-/// retention kept all three backups, which restic saw made on one day, with their tags
-/// and host; the newest holds the workspace, the settings and the stage, not what OPS-071 leaves
-/// out nor the staged originals; the changed file has its new bytes; the check passes; another
-/// password doesn't open it.
-///
-/// End to end (Appendix L "The password"): every restic the run starts gets its password from
-/// the real `lil backup password-command`, which asks an in-process core sharing the run's
-/// operations and secret store over the channel's pipe; the core's guard checks, with the real
-/// process inspector, that the command's parent is the restic the run started. No password is
-/// in restic's environment or arguments.
-#[test] // spec: OPS-049, OPS-050, OPS-074, OPS-080
-#[ignore = "restic"]
-fn the_real_restic_backs_up_retains_and_checks() {
+/// What a test with the real restic has: the fixture, whose repository the real restic made with
+/// `password`, and what its runs start.
+struct Real {
+    f: Fixture,
+    exe: PathBuf,
+    lil: PathBuf,
+    restic_env: SecretEnv,
+    password: Secret,
+}
+
+impl Real {
+    fn ctx(&self) -> RunCtx {
+        RunCtx {
+            restic_exe: self.exe.clone(),
+            restic_pin: lil_core::backup::pin::Pin::compiled(),
+            lil_exe: self.lil.clone(),
+            restic_env: self.restic_env.clone(),
+            restic_within: Duration::from_secs(600),
+            ..self.f.ctx()
+        }
+    }
+
+    /// Makes the repository, through the same runner and password command as a run.
+    async fn init(&self) {
+        let operation = self.f.shared.operations.open(DST, None);
+        let restic = lil_core::backup::restic::Restic::new(
+            self.exe.clone(),
+            lil_core::backup::pin::Pin::compiled(),
+            lil_core::backup::restic::RepoAddr::Folder(self.f.repo.clone()),
+            self.f.env.env.local_dir().join("cache").join("restic"),
+            lil_core::backup::restic::password_command(&self.lil, DST),
+            self.restic_env.clone(),
+            &operation,
+        )
+        .within(Duration::from_secs(600));
+        let init = tokio::task::spawn_blocking(move || restic.run(&["init"], |_| {}))
+            .await
+            .unwrap();
+        assert_eq!(init, lil_core::backup::restic::Outcome::Ok);
+    }
+
+    /// restic run by hand, as without LILITH: it gets `password` and nothing else of LILITH's.
+    fn restic(&self, password: &str, args: &[&str]) -> std::process::Output {
+        std::process::Command::new(&self.exe)
+            .args(args)
+            .env_remove("RESTIC_PASSWORD_COMMAND")
+            .env_remove("RESTIC_PASSWORD_FILE")
+            .env_remove("RESTIC_REPOSITORY")
+            .env("RESTIC_CACHE_DIR", self.f.env.root().join("reader-cache"))
+            .env("RESTIC_PASSWORD", password)
+            .output()
+            .unwrap()
+    }
+}
+
+/// Runs `test` on a repository the real restic made, with a core that answers its password
+/// command.
+fn with_the_real_restic(test: impl AsyncFnOnce(&Real)) {
     use lil_core::{CoreConfig, start_in_thread};
 
     let _one = ONE.blocking_lock();
@@ -57,15 +101,6 @@ fn the_real_restic_backs_up_retains_and_checks() {
     let f = rt.block_on(Fixture::new());
     let password = lil_core::backup::secret::new_password();
     f.shared.secrets.set(&entry(DST), &password).unwrap();
-    // The core runs on its own thread and runtime, as `lil-core.exe` would.
-    let _core = start_in_thread(CoreConfig {
-        backup: f.shared.clone(),
-        ..CoreConfig::for_env(f.env.env.clone()).expect("core config")
-    });
-    rt.block_on(real_runs(&f, &exe, &password));
-}
-
-async fn real_runs(f: &Fixture, exe: &Path, password: &Secret) {
     let mut restic_env = SecretEnv::none();
     for (name, value) in f.env.child_env() {
         restic_env = restic_env.with(
@@ -73,44 +108,53 @@ async fn real_runs(f: &Fixture, exe: &Path, password: &Secret) {
             Secret::new(value.to_string_lossy().into_owned()),
         );
     }
-    let exe = exe.to_path_buf();
-    let lil = lil_beside_this_core();
-    let ctx = || RunCtx {
-        restic_exe: exe.clone(),
-        restic_pin: lil_core::backup::pin::Pin::compiled(),
-        lil_exe: lil.clone(),
-        restic_env: restic_env.clone(),
-        restic_within: Duration::from_secs(600),
-        ..f.ctx()
+    let real = Real {
+        f,
+        exe,
+        lil: lil_beside_this_core(),
+        restic_env,
+        password,
     };
+    // The core runs on its own thread and runtime, as `lil-core.exe` would.
+    let _core = start_in_thread(CoreConfig {
+        backup: real.f.shared.clone(),
+        ..CoreConfig::for_env(real.f.env.env.clone()).expect("core config")
+    });
+    rt.block_on(async {
+        real.init().await;
+        test(&real).await;
+    });
+}
 
-    // The repository, made through the same runner and password command.
-    {
-        let operation = f.shared.operations.open(DST, None);
-        let restic = lil_core::backup::restic::Restic::new(
-            exe.clone(),
-            lil_core::backup::pin::Pin::compiled(),
-            lil_core::backup::restic::RepoAddr::Folder(f.repo.clone()),
-            f.env.env.local_dir().join("cache").join("restic"),
-            lil_core::backup::restic::password_command(&lil, DST),
-            restic_env.clone(),
-            &operation,
-        )
-        .within(Duration::from_secs(600));
-        let init = tokio::task::spawn_blocking(move || restic.run(&["init"], |_| {}))
-            .await
-            .unwrap();
-        assert_eq!(init, lil_core::backup::restic::Outcome::Ok);
-    }
+/// The real restic (`lil dev fetch-tools`), run in temporary folders: a repository made with
+/// the generated password, three runs (a file changed before the third, which is a month later),
+/// then the repository read with that password only: every first pass was forgotten, and
+/// retention kept all three backups, which restic saw made on one day, with their tags
+/// and host; the newest holds the workspace, the settings and the stage, not what OPS-071 leaves
+/// out nor the staged originals; the changed file has its new bytes; the check passes; another
+/// password doesn't open it.
+///
+/// End to end (Appendix L "The password"): every restic the run starts gets its password from
+/// the real `lil backup password-command`, which asks an in-process core sharing the run's
+/// operations and secret store over the channel's pipe; the core's guard checks, with the real
+/// process inspector, that the command's parent is the restic the run started. No password is
+/// in restic's environment or arguments.
+#[test] // spec: OPS-049, OPS-050, OPS-074, OPS-080
+#[ignore = "restic"]
+fn the_real_restic_backs_up_retains_and_checks() {
+    with_the_real_restic(real_runs);
+}
 
-    let first = run::backup(ctx(), DST, run::TAG_MANUAL).await.unwrap();
+async fn real_runs(real: &Real) {
+    let (f, password) = (&real.f, &real.password);
+    let first = run::backup(real.ctx(), DST, run::TAG_MANUAL).await.unwrap();
     assert_eq!(first.outcome, RunOutcome::Ok, "{first:?}");
     assert_eq!(f.learned().await.check_round, 1, "the first run checks");
-    let second = run::backup(ctx(), DST, run::TAG_MANUAL).await.unwrap();
+    let second = run::backup(real.ctx(), DST, run::TAG_MANUAL).await.unwrap();
     assert_eq!(second.outcome, RunOutcome::Ok, "{second:?}");
     write_file(&f.ws.path.join("notes").join("a.txt"), b"a changed note");
     f.clock.advance(31 * DAY);
-    let third = run::backup(ctx(), DST, run::TAG_MANUAL).await.unwrap();
+    let third = run::backup(real.ctx(), DST, run::TAG_MANUAL).await.unwrap();
     assert_eq!(third.outcome, RunOutcome::Ok, "{third:?}");
     assert_eq!(third.failed_step, None);
     let learned = f.learned().await;
@@ -122,18 +166,8 @@ async fn real_runs(f: &Fixture, exe: &Path, password: &Secret) {
 
     // The repository, read with the generated password only.
     let restic = |password: &str, args: &[&str]| {
-        std::process::Command::new(&exe)
-            .args(["--repo"])
-            .arg(&f.repo)
-            .args(["--cache-dir"])
-            .arg(f.env.root().join("reader-cache"))
-            .args(args)
-            .env_remove("RESTIC_PASSWORD_COMMAND")
-            .env_remove("RESTIC_PASSWORD_FILE")
-            .env_remove("RESTIC_REPOSITORY")
-            .env("RESTIC_PASSWORD", password)
-            .output()
-            .unwrap()
+        let repo = f.repo.display().to_string();
+        real.restic(password, &[&["--repo", &repo], args].concat())
     };
     let listed = restic(password.expose(), &["--json", "snapshots"]);
     assert!(listed.status.success(), "{listed:?}");
@@ -221,4 +255,106 @@ async fn real_runs(f: &Fixture, exe: &Path, password: &Secret) {
     assert!(check.status.success(), "{check:?}");
     let wrong = restic("ANOTHERPASSWORDENTIRELY", &["snapshots"]);
     assert_eq!(wrong.status.code(), Some(12), "{wrong:?}");
+}
+
+/// The words of a command line, a part in double quotes being one.
+fn command_words(line: &str) -> Vec<String> {
+    line.split('"')
+        .enumerate()
+        .flat_map(|(i, part)| match i % 2 {
+            0 => part.split_whitespace().map(str::to_string).collect(),
+            _ => vec![part.to_string()],
+        })
+        .collect()
+}
+
+/// Following the README's steps as they stand on the drive, with restic and the password alone,
+/// gives the work back: the backup is listed, restored into an empty folder with the old
+/// folders under the drive's letter, and each staged file, copied where `stage-map.json` says,
+/// has the hash the map gives it; a manifest and the state databases are among them.
+#[test] // spec: OPS-050, OPS-075
+#[ignore = "restic"]
+fn the_readmes_steps_restore_without_lilith() {
+    with_the_real_restic(restored_by_the_readme);
+}
+
+async fn restored_by_the_readme(real: &Real) {
+    let f = &real.f;
+    let manifest =
+        f.ws.path
+            .join("projects")
+            .join("p")
+            .join("assets")
+            .join("a")
+            .join("a.manifest.json");
+    write_file(&manifest, b"{\"asset\": \"a\"}");
+    let saved = run::backup(real.ctx(), DST, run::TAG_MANUAL).await.unwrap();
+    assert_eq!(saved.outcome, RunOutcome::Ok, "{saved:?}");
+    let id = saved.backup_id.unwrap();
+
+    // Steps 1 and 2: the README's own commands, with their stand-ins filled in.
+    let readme = std::fs::read_to_string(f.repo.with_file_name(README_FILE)).unwrap();
+    let restored = f.env.root().join("restored");
+    let steps: Vec<Vec<String>> = readme
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("restic -r "))
+        .map(|rest| {
+            command_words(&format!("-r {rest}"))
+                .iter()
+                .map(|word| {
+                    word.replace(r"E:\LILITH-Backups\<folder>", &f.repo.display().to_string())
+                        .replace("<id>", &id)
+                        .replace(r"C:\restored", &restored.display().to_string())
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(steps.len(), 2, "{readme}");
+    for (step, says) in steps.iter().zip([&id[..8], ""]) {
+        let args: Vec<&str> = step.iter().map(String::as_str).collect();
+        let out = real.restic(real.password.expose(), &args);
+        assert!(out.status.success(), "{step:?}: {out:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(says), "{step:?}: {text}");
+    }
+
+    // Step 3: a file is where it was, under its drive's letter.
+    let back = |path: &Path| {
+        let old = path.display().to_string();
+        lil_platform::fs::long_path(&restored.join(old.replacen(":\\", "\\", 1)))
+    };
+    let note = f.ws.path.join("notes").join("a.txt");
+    assert_eq!(std::fs::read(back(&note)).unwrap(), b"a note");
+
+    // The staged files, put where the map says.
+    let stage = stage::folder(&f.env.env);
+    let map = std::fs::read(back(&stage.join(stage::MAP_FILE))).unwrap();
+    let map: stage::StageMap = serde_json::from_slice(&map).unwrap();
+    let mut databases = 0;
+    for item in &map.items {
+        let (token, rest) = item
+            .restores_to
+            .split_once('/')
+            .unwrap_or((&item.restores_to, ""));
+        let place = back(&Path::new(&map.roots[token]).join(rest.replace('/', "\\")));
+        let Some(staged) = &item.staged else {
+            assert!(place.exists(), "{item:?}");
+            continue;
+        };
+        assert!(!place.exists(), "{item:?}");
+        let copy = std::fs::read(back(&stage.join(staged.replace('/', "\\")))).unwrap();
+        assert_eq!(
+            Some(sha256_bytes(&copy)),
+            item.sha256,
+            "{}",
+            item.restores_to
+        );
+        write_file(&place, &copy);
+        databases += usize::from(item.kind == stage::ItemKind::Sqlite);
+    }
+    assert!(databases >= 2, "{map:?}");
+    assert_eq!(
+        std::fs::read(back(&manifest)).unwrap(),
+        std::fs::read(&manifest).unwrap()
+    );
 }
