@@ -45,10 +45,14 @@ use serde_json::{Value, json};
 
 #[path = "index/filters.rs"]
 mod filters;
+#[path = "index/missing.rs"]
+mod missing;
 #[path = "index/notes.rs"]
 mod notes;
 #[path = "index/orphans.rs"]
 mod orphans;
+#[path = "index/parked.rs"]
+mod parked;
 #[path = "index/read_tools.rs"]
 mod read_tools;
 #[path = "index/rebuild.rs"]
