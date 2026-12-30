@@ -156,6 +156,7 @@ apps/lil-ui-kit/qml/panels/review/PlainToolTip.qml
 apps/lil-ui-kit/qml/panels/review/QaChips.qml
 apps/lil-ui-kit/qml/panels/review/ReviewMessage.qml
 apps/lil-ui-kit/qml/panels/review/ReviewPanel.qml
+apps/lil-ui-kit/qml/panels/review/ReviewRules.js
 apps/lil-ui-kit/qml/panels/review/RoundGrid.qml
 apps/lil-ui-kit/qml/panels/review/RunRows.js
 apps/lil-ui-kit/qml/panels/review/SignoffBar.qml

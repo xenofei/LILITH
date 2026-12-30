@@ -41,12 +41,13 @@ import QtQuick
 import QtQuick.Layouts
 import Lilith.Core
 import Lilith.UiKit
+import "ReviewRules.js" as Rules
 import "TakeRoles.js" as TakeRoles
 
 FocusScope {
     id: root
 
-    // The ReviewPanel: its detail, grid, readTake(), takeLine() and the session's layout and link.
+    // The ReviewPanel: its detail, grid, readTake() and the session's layout and link.
     property var panel: null
     // Two version strings (versions mode), or null for takes.
     property var versions: null
@@ -130,7 +131,7 @@ FocusScope {
         const t = panel.readTake(s.run_id, s.take)
         if (!t)
             return none
-        return {line: panel.takeLine(t), words: "", path: t.path, name: Core.shownText(t.file, 200), kind: t.media_kind}
+        return {line: Rules.takeLine(t), words: "", path: t.path, name: Core.shownText(t.file, 200), kind: t.media_kind}
     }
 
     // The notes on a side's picture: none while it shows a sentence.

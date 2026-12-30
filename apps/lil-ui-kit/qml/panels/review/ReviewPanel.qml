@@ -184,6 +184,7 @@ import "../../core/BatchWords.js" as BatchWords
 import "../../core/CoreCall.js" as CoreCall
 import "../../core/Refs.js" as Refs
 import "../../core/StatusWords.js" as StatusWords
+import "ReviewRules.js" as Rules
 import "TakeRoles.js" as TakeRoles
 
 ScopeKeys {
@@ -256,8 +257,8 @@ ScopeKeys {
     // The marks are settled (above); one landed and the detail hasn't been read since.
     property bool _marksSettled: true
     property bool _needRead: false
-    // The places the shown asset's landed marks hold, key -> the mark's args (`_placeOf`); a mark
-    // lost on the way (`_lostMark`) holds until a read the panel asked. `_readAsk`: 0, or 1 after
+    // The places the shown asset's landed marks hold, key -> the mark's args (`Rules.placeOf`); a
+    // mark lost on the way (`_lostMark`) holds until a read the panel asked. `_readAsk`: 0, or 1 after
     // the panel asked a read, 2 after it asked once more (above).
     property var _heldMarks: ({})
     property bool _lostMark: false
@@ -327,18 +328,9 @@ ScopeKeys {
 
     // ---- the asset and the view ---------------------------------------------------------------
 
-    // `lil://<workspace>/<project>/<asset_id>`, with or without `@<version>` and `#…`.
-    function _isAssetRef(ref) {
-        return /^lil:\/\/[^\/@#]+\/[^\/@#]+\/[^\/@#]+(@[^\/#]*)?(#.*)?$/.test(ref)
-    }
-
     // Whether `ref` is of the workspace shown (Refs.ofWorkspace): with none shown, no ref is.
     function _inWorkspace(ref) {
         return Refs.ofWorkspace(ref, _workspaceId())
-    }
-
-    function _assetKey(ref) {
-        return String(ref || "").replace(/[@#].*$/, "")
     }
 
     function _followSelection() {
@@ -348,7 +340,7 @@ ScopeKeys {
         if (active === _lastActive)
             return
         _lastActive = active
-        if (_isAssetRef(active))
+        if (Rules.isAssetRef(active))
             _assetRef = active
     }
 
@@ -360,7 +352,7 @@ ScopeKeys {
         }
         const ref = arg.ref !== undefined && arg.ref !== null ? String(arg.ref) : ""
         _versionsAsk = null
-        if (_isAssetRef(ref))
+        if (Rules.isAssetRef(ref))
             _assetRef = ref
         root.view = view
         if (focus)
@@ -372,20 +364,20 @@ ScopeKeys {
         const ref = arg && arg.ref !== undefined && arg.ref !== null ? String(arg.ref) : ""
         const v = arg ? arg.versions : null
         const list = v !== null && typeof v === "object" && typeof v.length === "number" ? Array.from(v) : null
-        if (!_isAssetRef(ref) || !_inWorkspace(ref) || !list || list.length !== 2 || list.some(x => typeof x !== "string")) {
+        if (!Rules.isAssetRef(ref) || !_inWorkspace(ref) || !list || list.length !== 2 || list.some(x => typeof x !== "string")) {
             console.warn("Review: compareVersions needs an asset of this workspace and two versions, so it is ignored.")
             return
         }
         // The same asset and the same two versions again: the request stands, so Compare keeps its
         // active side and the keyboard.
-        const same = !!_versionsAsk && _versionsAsk.key === _assetKey(ref)
+        const same = !!_versionsAsk && _versionsAsk.key === Rules.assetKey(ref)
                      && _versionsAsk.versions[0] === list[0] && _versionsAsk.versions[1] === list[1]
-        if (_assetKey(ref) !== _assetKey(_assetRef))
+        if (Rules.assetKey(ref) !== Rules.assetKey(_assetRef))
             _assetRef = ref
         root.view = "compare"
         // After the asset changed, so its change doesn't drop the request.
         if (!same)
-            _versionsAsk = {ref: ref, key: _assetKey(ref), versions: list}
+            _versionsAsk = {ref: ref, key: Rules.assetKey(ref), versions: list}
         if (focus)
             _takeKeyboard()
     }
@@ -429,14 +421,6 @@ ScopeKeys {
                 path: String(get("display_path") || ""), file: String(get("file") || ""),
                 media_kind: String(get("media_kind") || "other"), flag: String(get("flag") || ""),
                 rating: Number(get("rating") || 0)}
-    }
-
-    // A take's line, in the Loupe's words ("Round 2, take 3 of 4 · picked · rated 4 of 5").
-    function takeLine(t) {
-        return t ? "Round " + t.round + ", take " + t.take + " of " + t.count + " · "
-                   + (t.flag === "pick" ? "picked" : t.flag === "reject" ? "rejected" : "not flagged") + " · "
-                   + (t.rating > 0 ? "rated " + t.rating + " of 5" : "not rated")
-                 : ""
     }
 
     // The current take read from the takes model (above), given anew only when it differs.
@@ -835,7 +819,7 @@ ScopeKeys {
         if (!shell || typeof shell.openPanelOn !== "function" || _shownAsset === "")
             return
         const insp = shell.docks && shell.docks.inspector ? shell.docks.inspector.content : null
-        if (!insp || _assetKey(insp.assetRef) !== _shownAsset) {
+        if (!insp || Rules.assetKey(insp.assetRef) !== _shownAsset) {
             _say("The Inspector shows another asset.")
             return
         }
@@ -846,14 +830,14 @@ ScopeKeys {
     function showNote(arg, focus) {
         const ref = arg && arg.ref !== undefined && arg.ref !== null ? String(arg.ref) : ""
         const id = arg ? arg.id : undefined
-        if (!_isAssetRef(ref) || !Refs.ofWorkspace(ref, _workspaceId()) || typeof id !== "string" || id === "") {
+        if (!Rules.isAssetRef(ref) || !Refs.ofWorkspace(ref, _workspaceId()) || typeof id !== "string" || id === "") {
             console.warn("Review: showNote needs an asset of this workspace and a note's id, so it is ignored.")
             return
         }
-        if (_assetKey(ref) !== _assetKey(_assetRef))
+        if (Rules.assetKey(ref) !== Rules.assetKey(_assetRef))
             _assetRef = ref
         // After the asset changed, so its change doesn't drop the ask.
-        _noteAsk = {key: _assetKey(ref), id: id, focus: !!focus, workspace: _workspaceId()}
+        _noteAsk = {key: Rules.assetKey(ref), id: id, focus: !!focus, workspace: _workspaceId()}
         noteAskLater.restart()
     }
 
@@ -963,11 +947,6 @@ ScopeKeys {
         return !!a && a.project === args.project && a.asset_id === args.asset_id
     }
 
-    // The place a mark writes: "label", or "<run_id>#<take>#flag" / "#rating".
-    function _placeOf(m) {
-        return "label" in m ? "label" : m.run_id + "#" + m.take + ("flag" in m ? "#flag" : "#rating")
-    }
-
     // The detail as read shows every held place's value.
     function _showsHeldMarks() {
         const keys = Object.keys(_heldMarks)
@@ -998,20 +977,6 @@ ScopeKeys {
         _readAsk = 0
         settleTimer.stop()
         _checkSettled()
-    }
-
-    // A good `updated()` for a hold (above): "end" when it ends, "again" when the panel asked and
-    // asks once more, "" when it waits on.
-    // The second ask relies on the detail: an `updated()` after the first ask comes from a read's
-    // answer (the bridge clears its read before telling, so the `reload()` here starts a new one)
-    // or from a snapshot, and the detail delivers no snapshot of an older read once a newer read
-    // was asked (a snapshot comes only after a subscribe, which a new read or a reconnect brings).
-    // If the bridge ever changes that, an older read still out could take the second step and the
-    // hold end one read early.
-    function _holdStep(shows, ask) {
-        if (shows || ask === 2)
-            return "end"
-        return ask === 1 ? "again" : ""
     }
 
     function _pump() {
@@ -1045,7 +1010,7 @@ ScopeKeys {
             if (err)
                 _lostMark = true
             else
-                _heldMarks[_placeOf(args)] = args
+                _heldMarks[Rules.placeOf(args)] = args
         }
         if (err && err.code === "core.unreachable")
             _drop(o.kind === "unsent" ? o.why : BatchWords.reason("not_connected"), "", o)
@@ -1124,7 +1089,7 @@ ScopeKeys {
                 return
             let again = false
             if (root._signoffSettling) {
-                const step = root._holdStep(root._showsSignoff(), root._signoffAsk)
+                const step = Rules.holdStep(root._showsSignoff(), root._signoffAsk)
                 if (step === "end")
                     root._endSignoffHold()
                 else if (step === "again") {
@@ -1133,7 +1098,7 @@ ScopeKeys {
                 }
             }
             if (root._needRead) {
-                const step = root._holdStep(root._showsHeldMarks(), root._readAsk)
+                const step = Rules.holdStep(root._showsHeldMarks(), root._readAsk)
                 if (step === "end")
                     root._endMarkHold()
                 else if (step === "again") {
@@ -1310,7 +1275,7 @@ ScopeKeys {
         assetRef: root._refHere
     }
 
-    property string _shownAsset: _assetKey(detail.assetRef)
+    property string _shownAsset: Rules.assetKey(detail.assetRef)
     on_ShownAssetChanged: {
         banner.refusal = ""
         _sealed = null
