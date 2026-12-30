@@ -2,13 +2,16 @@
 //! and the `tst_*.qml` files that a CMake list takes up. For the approval report (QA-021).
 //!
 //! **Roots** are the library, the programs and the test programs of every `Cargo.toml`, as cargo
-//! finds them by their place or as the manifest names them, and an example with `test = true`; not
-//! one with `test = false` or `harness = false`. **A `mod` line** counts where the compiler takes
+//! finds them by their place (from edition 2018 on; `autotests = false` and the like leave them
+//! out) or as the manifest names them, and an example with `test = true`; not one with
+//! `test = false` or `harness = false`. `required-features` are conditions on the way.
+//! **A `mod` line** counts where the compiler takes
 //! it as it stands: not in a macro call or a function. `#[path]` counts, also within a `cfg_attr`.
 //!
 //! **What this doesn't see:** whether the workspace or CI builds the crate, a `mod` line that a
 //! macro writes or `include!` brings in (such a file counts as not reached), a folder that a CMake
-//! list gives to Qt Quick Test as a whole (the same), and whether that list is part of the build.
+//! list gives to Qt Quick Test as a whole (the same), and whether that list is part of the build or
+//! uses the file where it names it.
 
 use super::super::fix_check::Texts;
 use super::{ModLine, is_qml_test, read_rust};
@@ -16,7 +19,7 @@ use anyhow::Result;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// The files of a commit whose tests run, each with the ways that lead to it: the conditions
-/// ([`super::conditions`]) on the `mod` lines of one way.
+/// ([`super::conditions`]) on the `mod` lines of one way, and the features that its root needs.
 pub(super) type Ways = HashMap<String, Vec<BTreeSet<String>>>;
 
 /// The ways to every file that runs, of a commit with these `files`; `read` gives the texts of
@@ -35,8 +38,8 @@ pub(super) fn ways(files: &HashSet<&str>, read: &dyn Fn(&[&str]) -> Result<Texts
     // Each file to follow, the folder its modules stand in, and the conditions on the way to it.
     let mut next: Vec<(String, String, BTreeSet<String>)> = Vec::new();
     for (manifest, text) in read(&named("Cargo.toml"))? {
-        for root in roots(&manifest, &text.unwrap_or_default(), files) {
-            next.push((root.clone(), folder(&root).into(), BTreeSet::new()));
+        for (root, conditions) in roots(&manifest, &text.unwrap_or_default(), files) {
+            next.push((root.clone(), folder(&root).into(), conditions));
         }
     }
     let mut lines: HashMap<String, Vec<ModLine>> = HashMap::new();
@@ -89,33 +92,27 @@ fn mod_lines(text: &str) -> Vec<ModLine> {
     }
 }
 
-/// The files that hold the tests cargo runs for the manifest at `path`, before their modules.
-fn roots(path: &str, text: &str, files: &HashSet<&str>) -> BTreeSet<String> {
+/// The files that hold the tests cargo runs for the manifest at `path`, before their modules,
+/// each with the features it needs, as conditions.
+fn roots(path: &str, text: &str, files: &HashSet<&str>) -> Vec<(String, BTreeSet<String>)> {
     let manifest: toml::Table = text.parse().unwrap_or_default();
-    let dir = folder(path);
+    let package = |key: &str| manifest.get("package")?.get(key);
+    let package_name = package("name").and_then(toml::Value::as_str).unwrap_or("");
     let inside = path.strip_suffix("Cargo.toml").unwrap_or("");
-    let mut out: BTreeSet<String> = files
-        .iter()
-        .filter_map(|f| f.strip_prefix(inside))
-        .filter(|f| f.ends_with(".rs"))
-        .filter(|f| {
-            matches!(
-                f.split('/').collect::<Vec<_>>()[..],
-                ["src", "lib.rs" | "main.rs"]
-                    | ["src", "bin", _]
-                    | ["src", "bin", _, "main.rs"]
-                    | ["tests", _]
-                    | ["tests", _, "main.rs"]
-            )
-        })
-        .map(|f| joined(dir, f))
-        .collect();
-    for (kind, home) in [
-        ("lib", "src"),
-        ("bin", "src/bin"),
-        ("test", "tests"),
-        ("example", "examples"),
+    let mut out = Vec::new();
+    for (kind, auto) in [
+        ("lib", "autolib"),
+        ("bin", "autobins"),
+        ("test", "autotests"),
+        ("example", "autoexamples"),
     ] {
+        // The targets that stand where cargo looks for this kind: name and file.
+        let by_place = files.iter().filter_map(|file| {
+            let name = name_by_place(kind, file.strip_prefix(inside)?, package_name)?;
+            Some((name, file.to_string()))
+        });
+        let by_place = Vec::from_iter(by_place);
+        let mut unlisted = by_place.clone();
         let targets = match manifest.get(kind) {
             Some(toml::Value::Array(all)) => all.iter().collect(),
             one => Vec::from_iter(one),
@@ -123,26 +120,50 @@ fn roots(path: &str, text: &str, files: &HashSet<&str>) -> BTreeSet<String> {
         for target in targets {
             let text = |key| target.get(key).and_then(toml::Value::as_str);
             let on = |key| target.get(key).and_then(toml::Value::as_bool);
-            let name = text("name").filter(|_| kind != "lib").unwrap_or("lib");
-            let places = match text("path") {
-                Some(path) => vec![path.to_string()],
-                None => vec![
-                    format!("{home}/{name}.rs"),
-                    format!("{home}/{name}/main.rs"),
-                ],
+            let name = text("name")
+                .filter(|_| kind != "lib")
+                .unwrap_or(package_name);
+            let named = by_place.iter().find(|(n, _)| *n == name);
+            let file = match text("path") {
+                Some(path) => joined(inside, path),
+                None => named.map(|(_, file)| file.clone()).unwrap_or_default(),
             };
-            let places = places.iter().map(|p| joined(dir, p));
+            // A listed target takes the place of one of its name, and of one of its file.
+            unlisted.retain(|(n, f)| *n != name && *f != file);
             let runs = on("test").unwrap_or(kind != "example") && on("harness") != Some(false);
-            for place in places.filter(|p| files.contains(p.as_str())) {
-                if runs {
-                    out.insert(place);
-                } else {
-                    out.remove(&place);
-                }
+            if runs && files.contains(file.as_str()) {
+                let needs = target
+                    .get("required-features")
+                    .and_then(toml::Value::as_array);
+                let needs = needs.into_iter().flatten().filter(|_| kind != "lib");
+                let needs = needs.map(|feature| format!("required-features = [{feature}]"));
+                out.push((file, needs.collect()));
             }
+        }
+        let found = package(auto).and_then(toml::Value::as_bool) != Some(false);
+        if kind != "example" && found {
+            out.extend(
+                unlisted
+                    .into_iter()
+                    .map(|(_, file)| (file, BTreeSet::new())),
+            );
         }
     }
     out
+}
+
+/// The name of the target of this kind that cargo sees in `file` by its place in the package.
+fn name_by_place<'a>(kind: &str, file: &'a str, package: &'a str) -> Option<&'a str> {
+    match (kind, &file.split('/').collect::<Vec<_>>()[..]) {
+        ("lib", ["src", "lib.rs"]) | ("bin", ["src", "main.rs"]) => Some(package),
+        ("bin", ["src", "bin", file])
+        | ("test", ["tests", file])
+        | ("example", ["examples", file]) => file.strip_suffix(".rs"),
+        ("bin", ["src", "bin", dir, "main.rs"])
+        | ("test", ["tests", dir, "main.rs"])
+        | ("example", ["examples", dir, "main.rs"]) => Some(dir),
+        _ => None,
+    }
 }
 
 /// The `tst_*.qml` files that the CMake list at `path` names, or takes up with `tst_*.qml`.
@@ -464,6 +485,146 @@ mod tests {
             ("src/part.rs", "pub fn a() {}\n"),
         ];
         assert_eq!(said(&old, &[("src/lib.rs", "\n")]), CLEAN);
+    }
+
+    /// As cargo itself showed for each of these manifests (`cargo metadata`, `cargo test`).
+    #[test] // spec: QA-021
+    fn a_manifest_decides_which_files_are_programs() {
+        let part = ("src/lib.rs", "mod part;\n");
+        for (path, package, targets, runs) in [
+            // Nothing is taken up by its place any more, unless the manifest lists it.
+            ("tests/b.rs", "autotests = false", "", false),
+            ("tests/b/main.rs", "autotests = false", "", false),
+            ("src/bin/b.rs", "autobins = false", "", false),
+            ("src/main.rs", "autobins = false", "", false),
+            ("src/part.rs", "autolib = false", "", false),
+            (
+                "tests/b.rs",
+                "autotests = false",
+                "[[test]]\nname = \"b\"",
+                true,
+            ),
+            (
+                "tests/b/main.rs",
+                "autotests = false",
+                "[[test]]\nname = \"b\"",
+                true,
+            ),
+            (
+                "src/main.rs",
+                "autobins = false",
+                "[[bin]]\nname = \"x\"",
+                true,
+            ),
+            (
+                "src/part.rs",
+                "autolib = false",
+                "[lib]\nname = \"y\"",
+                true,
+            ),
+            ("tests/b.rs", "autobins = false", "", true),
+            // The target of that name is another file.
+            ("src/part.rs", "", "[lib]\npath = \"odd/new.rs\"", false),
+            (
+                "src/main.rs",
+                "",
+                "[[bin]]\nname = \"x\"\npath = \"odd/new.rs\"",
+                false,
+            ),
+            (
+                "tests/b.rs",
+                "",
+                "[[test]]\nname = \"b\"\npath = \"odd/new.rs\"",
+                false,
+            ),
+            (
+                "tests/b.rs",
+                "",
+                "[[test]]\nname = \"z\"\npath = \"odd/new.rs\"",
+                true,
+            ),
+            // The file has another name now.
+            (
+                "tests/b.rs",
+                "",
+                "[[test]]\nname = \"z\"\npath = \"tests/b.rs\"",
+                true,
+            ),
+            (
+                "tests/b.rs",
+                "",
+                "[[test]]\nname = \"z\"\npath = \"tests/b.rs\"\ntest = false",
+                false,
+            ),
+            (
+                "src/main.rs",
+                "",
+                "[[bin]]\nname = \"x\"\ntest = false",
+                false,
+            ),
+            // Two targets in one file, one of them with tests.
+            (
+                "tests/b.rs",
+                "",
+                "[[test]]\nname = \"z\"\npath = \"tests/b.rs\"\ntest = false\n[[test]]\nname = \"b\"",
+                true,
+            ),
+        ] {
+            let manifest = format!("[package]\nname = \"x\"\n{package}\n{targets}\n");
+            let new = [("Cargo.toml", manifest.as_str()), ("odd/new.rs", "\n")];
+            let expected = if runs {
+                CLEAN.to_string()
+            } else {
+                format!(
+                    "Warning: no `mod` line leads from a crate or test root to `{path}`, so its 2 tests may never run"
+                )
+            };
+            assert_eq!(beside(path, &[part], &new), expected, "{manifest}");
+        }
+        // A test that moves to a place that the manifest has never taken up.
+        let manifest = "[package]\nname = \"x\"\nautotests = false\n[[test]]\nname = \"a\"\n";
+        let text = said(
+            &[
+                ("Cargo.toml", manifest),
+                ("tests/a.rs", &format!("{STAYS}\n{WORKS}")),
+            ],
+            &[("tests/a.rs", STAYS), ("tests/b.rs", WORKS)],
+        );
+        assert!(text.starts_with("Warning: no `mod` line leads"), "{text}");
+    }
+
+    #[test] // spec: QA-021
+    fn a_target_that_newly_needs_a_feature_is_a_warning() {
+        let needs = |features: &str| {
+            format!(
+                "[package]\nname = \"x\"\n[[test]]\nname = \"b\"\nrequired-features = {features}\n"
+            )
+        };
+        let change = |path: &str, old: &str, new: &str| {
+            beside(
+                path,
+                &[
+                    ("Cargo.toml", &needs(old)),
+                    ("tests/b.rs", "#[path = \"b/part.rs\"]\nmod part;\n"),
+                ],
+                &[("Cargo.toml", &needs(new))],
+            )
+        };
+        let path = "tests/b/part.rs";
+        let now = |feature: &str| {
+            format!(
+                "Warning: tests in `{path}` now stand under `required-features = [\"{feature}\"]`, which they didn't before: stays, works"
+            )
+        };
+        assert_eq!(change(path, "[]", "[\"f\"]"), now("f"));
+        assert_eq!(change(path, "[\"f\"]", "[\"g\", \"f\"]"), now("g"));
+        for (old, new) in [
+            ("[\"f\"]", "[ \"f\" ] # why"),
+            ("[\"f\", \"g\"]", "[\"g\"]"),
+            ("[\"f\"]", "[]"),
+        ] {
+            assert_eq!(change(path, old, new), CLEAN);
+        }
     }
 
     #[test] // spec: QA-021
