@@ -116,7 +116,7 @@ pub const ENGINE_CLAUDE_CODE_NOT_SIGNED_IN: CodeSpec = spec(
 /// Confirmed by plan 3.
 pub const COMFYUI_UNREACHABLE: CodeSpec =
     spec("comfyui.unreachable", C::ExternalDown, R::Auto, false);
-pub const MODEL_MISSING: CodeSpec = spec("model.missing", C::UserFixable, R::AfterResolve, true);
+pub const MODEL_MISSING: CodeSpec = spec("model.missing", C::UserFixable, R::AfterResolve, false);
 pub const PROVIDER_RATE_LIMITED: CodeSpec =
     spec("provider.rate_limited", C::Transient, R::Auto, true);
 pub const PROVIDER_SPEND_LIMIT: CodeSpec =
@@ -810,7 +810,7 @@ mod tests {
             false,
         ),
         ("comfyui.unreachable", C::ExternalDown, R::Auto, false),
-        ("model.missing", C::UserFixable, R::AfterResolve, true),
+        ("model.missing", C::UserFixable, R::AfterResolve, false),
         ("provider.rate_limited", C::Transient, R::Auto, true),
         ("provider.spend_limit", C::ExternalDown, R::Never, false),
         (

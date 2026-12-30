@@ -4118,7 +4118,7 @@ This appendix records the protocol names, tables and exit codes that plan 2 impl
   | `engine.claude_code.untested_version` | `user_fixable` | `after_resolve` | QA-005, *provisional* |
   | `engine.claude_code.not_signed_in` | `user_fixable` | `after_resolve` | QA-006 |
   | `comfyui.unreachable` | `external_down` | `auto` | QA-005, confirmed by plan 3 |
-  | `model.missing` | `user_fixable` | `after_resolve` | QA-005, *provisional* |
+  | `model.missing` | `user_fixable` | `after_resolve` | QA-005, confirmed by plan FP |
   | `provider.rate_limited` | `transient` | `auto` | QA-005, *provisional* |
   | `provider.spend_limit` | `external_down` | `never` | QA-005 |
   | `provider.content_refused` | `user_fixable` | `after_resolve` | QA-005, *provisional* |
@@ -4620,7 +4620,7 @@ This appendix records the names, shapes and tables that plan 3 implements for jo
   | `ui.show` | read | `interchange` | `{target}` | as `open_in` |
   | `resource.save` | write | `resources` | `{kind, id, name, data, scope?}` | `{resource, path, replaced_entry_id?}` (the trash entry of the version it replaced) |
   | `resource.list` | read | `resources` | `{kind?, scope?}`; `cursor?` (offset pages, design review 2026-12: Appendix D "Framing") | `{resources: [{kind, id, name, scope, updated}]}`; `next_cursor?` |
-  | `resource.get` | read | `resources` | `{kind, id, scope?}` | `{resource, path, scope}` |
+  | `resource.get` | read | `resources` | `{kind, id, scope?}` | `{resource, path?, scope}`; `path` is left out for a resource of the scope `shipped`, which comes with LILITH and has no file (plan FP, 2026-12-30) |
   | `resource.delete` | destructive | `resources` | `{kind, id, scope?}` | `{entry_id, scope}` |
   | `doc.list_open` | read | `docs` | `{}`; `cursor?` (offset pages, design review 2026-12: Appendix D "Framing") | `{documents: [{doc_id, path, held_by}]}`; `next_cursor?` |
 
