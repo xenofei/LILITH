@@ -16,6 +16,7 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | Image studio (ATHANOR) | The first studio, `lil-image`: canvas, ComfyUI graph and embedded ComfyUI web UI. | image app, image editor | IMG-001, IMG-002, APP-164 |
 | LILITH (the shell) | The shared shell every studio runs in; it has no other name, and the Asset browser and Review are panels in it. | Hub (the later app), studio | APP-164 |
 | Prompt Studio | In M1, a main-area tab of the Image studio, backed by the core module `prompt`, that turns a request into a brief and compiles it; a standalone app is Later. | studio (it is not one) | APP-149, AI-157 |
+| Generate panel | The shared panel, id `generate`, where you type a prompt, choose a model, a size and a count, and get quick pictures that open in Review. | Generator, Prompt Studio (the tab that turns a request into a brief) | IMG-085, IMG-185 |
 | Hub | The later `lil-hub` app that takes the shared panels over from the Image studio once a second app exists. Also the H in the suite's name, which is not a component. | Home panel, core | ARCH-011, ARCH-010 |
 | Shared panels | The suite-wide panels (Home, Asset browser, Inspector, Review, Libraries, Jobs, Confirmations, Usage & spend and others) that the Image studio hosts in M1. | studio panels | ARCH-010, APP-008 |
 | Module (core) | One part of `lil-core` with one job, such as `store`, `jobs` or `meter`. | app, service | CORE-014 |
