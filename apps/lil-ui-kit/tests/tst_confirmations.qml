@@ -1302,7 +1302,7 @@ TestCase {
         compare(Shapes.answers(fake)[0].args.answer, "deny")
     }
 
-    // N-1: a long message wraps above the rows the tab still holds, never over them.
+    // A long message wraps above the rows the tab still holds, never over them.
     function test_a_long_read_error_sits_above_the_history_rows() { // spec: APP-046
         failOnWarning(/Binding loop/)
         const viaApp = Shapes.answeredView(Shapes.view({id: "cf_00000000000000e1", tool: "one.tool"}), "approved", "app")

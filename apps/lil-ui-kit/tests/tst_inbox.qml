@@ -1083,7 +1083,7 @@ TestCase {
         compare(walk.report(panel, stackButtons), [])
     }
 
-    // ---- fix round 1 ----------------------------------------------------------------------------
+    // ---- the dialog's choices, and the keys on the Inbox ----------------------------------------
 
     // P with the reads still out: the dialog opens, its reads unanswered.
     function pressKeep(core, panel) {
@@ -1382,7 +1382,7 @@ TestCase {
         compare(hint.text, "G grid · E loupe · C compare · N survey")
     }
 
-    // ---- fix round 2 ----------------------------------------------------------------------------
+    // ---- the dialog's window, an emptied list, an unchanged state -------------------------------
 
     function test_the_dialog_opens_in_the_panels_window() { // spec: APP-010, ARCH-116
         const core = makeCore()
@@ -1474,7 +1474,7 @@ TestCase {
         compare(panel.grid.currentRef, iid(2), "the current tile stays")
     }
 
-    // ---- fix round 3 ----------------------------------------------------------------------------
+    // ---- late and lost answers ------------------------------------------------------------------
 
     function test_a_keep_answer_is_never_lost() { // spec: APP-010, CORE-179
         const core = makeCore()
@@ -1573,7 +1573,7 @@ TestCase {
         core.applyState({connection: "ready", workspace: {id: id, path: "D:/art/" + id}})
     }
 
-    // M-3: a dismiss whose connection closed may have run: its entries may not have been
+    // A dismiss whose connection closed may have run: its entries may not have been
     // dismissed, and only the rest, never sent, weren't.
     function test_a_dismiss_that_may_have_run_says_so() { // spec: CORE-179, APP-028
         const core = makeCore()

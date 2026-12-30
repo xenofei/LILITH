@@ -248,7 +248,7 @@ TestCase {
         verify(t.box.visible, "the box stays open while its text isn't saved")
         compare(t.box.textField.text, "Make it say Keep, in bold")
         verify(t.box.message !== "", "and says why")
-        // L-1: a way out, offered once the save was refused: the text stays to copy until then.
+        // A way out, offered once the save was refused: the text stays to copy until then.
         compare(t.box.closeWithoutSavingButton.text, "Close without saving")
         verify(t.box.closeWithoutSavingButton.visible)
         pressEscape(t)

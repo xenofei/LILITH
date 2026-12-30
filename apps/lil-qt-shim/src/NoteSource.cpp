@@ -45,8 +45,8 @@ bool ownSource(const QObject *o, Source *out)
 // gives the last one, and QtQuick.Layouts and QtQuick.Controls register QQuickItem, QQuickText and
 // others again without a name, which would make every plain Item a QtObject. Modules register as
 // they load, and types can go as the engine trims its caches, so describeItem rebuilds the map on
-// every call (Task 5's review, L-6: a count can stay the same while the types change). It costs
-// tens of microseconds, once per click. GUI thread only.
+// every call (a count can stay the same while the types change). It costs tens of microseconds,
+// once per click. GUI thread only.
 QHash<const QMetaObject *, QString> &registeredNames()
 {
     static QHash<const QMetaObject *, QString> names;

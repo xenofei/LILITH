@@ -112,7 +112,7 @@ TestCase {
         compare(loaded(other).status, Image.Error)
 
         // A job that ended while the app was away: after the reconnect, job:<id> gets a
-        // snapshot of the job itself, its final status at the top (review M-1).
+        // snapshot of the job itself, its final status at the top.
         const away = createTemporaryObject(previewComponent, tc, {core: core, jobId: "j_6"})
         const awayUrl = frame(core, "j_6", twoWide)
         tryCompare(away, "status", Image.Ready)

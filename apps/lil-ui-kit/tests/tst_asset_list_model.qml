@@ -333,7 +333,7 @@ TestCase {
         compare(model.get(0).project, "q")
     }
 
-    // N-3: a change of source drops the old list's error with its rows, before the restart.
+    // A change of source drops the old list's error with its rows, before the restart.
     function test_a_change_of_source_drops_the_error_at_once() { // spec: APP-145
         const core = createTemporaryObject(fakeComponent, tc)
         const model = createTemporaryObject(modelComponent, tc, {core: core, source: "project:p"})
@@ -484,8 +484,8 @@ TestCase {
         verify(!model.error)
     }
 
-    // Review M-5: a page that failed while the core was away is asked again at once on `ready`,
-    // and the backoff starts over.
+    // A page that failed while the core was away is asked again at once on `ready`, and the backoff
+    // starts over.
     function test_a_failed_page_is_asked_again_at_once_when_ready() {
         const all = assets(250)
         const s = loaded(all)
@@ -533,7 +533,7 @@ TestCase {
         verify(!model.stale)
     }
 
-    // Review M-1: a load asked before the resync doesn't clear `stale`; the one after it does.
+    // A load asked before the resync doesn't clear `stale`; the one after it does.
     function test_stale_is_cleared_only_by_a_load_asked_after_the_mark() {
         const s = loaded(assets(3))
         const core = s.core, model = s.model
@@ -549,7 +549,7 @@ TestCase {
         verify(!model.stale)
     }
 
-    // Review I-1: a seal changes an asset's ref; the selection and rowOf follow the asset.
+    // A seal changes an asset's ref; the selection and rowOf follow the asset.
     function test_a_seal_keeps_the_selection() {
         const all = assets(4)
         const s = loaded(all)
@@ -577,8 +577,8 @@ TestCase {
         compare(model.get(model.rowOf(old)).ref, sealed.ref)
     }
 
-    // Review I-2: a reload that keeps the rows walks to the selection aside and swaps it in at
-    // once: the selection is listed at every signal the model emits.
+    // A reload that keeps the rows walks to the selection aside and swaps it in at once: the
+    // selection is listed at every signal the model emits.
     function test_resync_keeps_selection_by_ref() {
         const all = assets(450)
         const s = loaded(all)
@@ -634,7 +634,7 @@ TestCase {
         compare(core.calls.length, 5, "no page more is asked")
     }
 
-    // Review N-1: a reload keeps the rows up to the end of the view, and the view, restoring its
+    // A reload keeps the rows up to the end of the view, and the view, restoring its
     // `contentY` around the reset, stays where it was. The selection (row 50) is far above it.
     function test_a_reload_keeps_the_view_in_place_data() {
         return [{tag: "ListView", component: listViewComponent},
@@ -677,8 +677,8 @@ TestCase {
         compare(view.indexAt(1, view.contentY + 1), first)
     }
 
-    // Review M-4: rows entering the visible range are told once, in the next frame, however often
-    // the range moves meanwhile.
+    // Rows entering the visible range are told once, in the next frame, however often the range
+    // moves meanwhile.
     function test_visible_range_signals_each_row_once_a_frame() {
         const s = loaded(assets(20))
         const model = s.model
@@ -698,7 +698,7 @@ TestCase {
             compare(told[r], 1, "row " + r + " told once")
     }
 
-    // Review M-13 (QM1): rows outside the visible range ask the thumbnail client for nothing.
+    // Rows outside the visible range ask the thumbnail client for nothing.
     function test_rows_outside_the_visible_range_ask_no_thumbnail() {
         const thumbsCore = createTemporaryObject(fakeComponent, tc)
         Thumbs.core = thumbsCore
@@ -722,7 +722,7 @@ TestCase {
         Thumbs.core = null
     }
 
-    // Review M-13 (QM2): a new `core` leaves the old one's topic and requests.
+    // A new `core` leaves the old one's topic and requests.
     function test_changing_core_leaves_the_old_core() {
         const all = assets(250)
         const s = loaded(all)
@@ -745,8 +745,8 @@ TestCase {
         compare(b.subscriberCount("workspace"), 0)
         compare(a.subscriberCount("workspace"), 0)
     }
-    // Round 3, M-1: inside a removal batch, rowOf answers the row the asset has as the rows stand
-    // at each signal (the runs before already removed), so get(rowOf(x)) is x in the handlers.
+    // Inside a removal batch, rowOf answers the row the asset has as the rows stand at each signal
+    // (the runs before already removed), so get(rowOf(x)) is x in the handlers.
     function test_row_of_is_right_inside_a_removal_batch() {
         const s = loaded(assets(6))
         const core = s.core, model = s.model
@@ -786,7 +786,7 @@ TestCase {
         compare(seen[3].row, {a2: 1, a3: -1, a4: 2, a5: 3})
     }
 
-    // Round 3, L-2 (round 4): a huge range is no hang: only the rows held are told and ask.
+    // A huge range is no hang: only the rows held are told and ask.
     function test_a_huge_visible_range_asks_only_for_rows_held() {
         const thumbsCore = createTemporaryObject(fakeComponent, tc)
         Thumbs.core = thumbsCore
@@ -814,7 +814,7 @@ TestCase {
         return paths.sort()
     }
 
-    // Round 4: the range is kept as given: the rows of a first page that lands after the call ask
+    // The range is kept as given: the rows of a first page that lands after the call ask
     // their thumbnails, with no second call.
     function test_rows_that_land_after_visible_range_ask_their_thumbnails() {
         const thumbsCore = createTemporaryObject(fakeComponent, tc)
@@ -831,7 +831,7 @@ TestCase {
         compare(thumbPaths(thumbsCore), shownPaths(0, 19))
     }
 
-    // Round 4: the same for rows appended by fetchMore inside the range given.
+    // The same for rows appended by fetchMore inside the range given.
     function test_a_row_appended_inside_the_range_asks_its_thumbnail() {
         const thumbsCore = createTemporaryObject(fakeComponent, tc)
         Thumbs.core = thumbsCore
@@ -849,8 +849,8 @@ TestCase {
         compare(thumbPaths(thumbsCore), shownPaths(195, 204))
     }
 
-    // Round 3, L-3: a page refused with `retry: never` isn't asked again by the timer; `ready`
-    // and `reload()` ask again.
+    // A page refused with `retry: never` isn't asked again by the timer; `ready` and `reload()` ask
+    // again.
     function test_a_page_refused_for_good_is_not_asked_again_by_the_timer() {
         const all = assets(250)
         const s = loaded(all)
@@ -879,8 +879,8 @@ TestCase {
         verify(!model.stale)
     }
 
-    // Round 3, L-5 (B5): reload() during a load is remembered: the load goes on, and one more
-    // starts once it has swapped in.
+    // reload() during a load is remembered: the load goes on, and one more starts once it has
+    // swapped in.
     function test_a_reload_during_a_load_starts_after_it() {
         const s = loaded(assets(3))
         const core = s.core, model = s.model
@@ -901,7 +901,7 @@ TestCase {
         compare(pages(core).length, 3, "one load more, no more")
     }
 
-    // Round 3, L-5 (B6): two range moves a frame apart tell only the rows that came into view.
+    // Two range moves a frame apart tell only the rows that came into view.
     function test_rows_still_in_view_are_not_told_again() {
         const s = loaded(assets(20))
         const model = s.model
@@ -921,8 +921,8 @@ TestCase {
         compare(told.sort((a, b) => a - b), [5, 6], "rows 2 to 4 were in view already")
     }
 
-    // Round 3, N-2: filtersJson or sortJson that is non-empty and not a JSON object is the error
-    // state: `error` says which, and nothing is asked.
+    // filtersJson or sortJson that is non-empty and not a JSON object is the error state: `error`
+    // says which, and nothing is asked.
     function test_filters_or_sort_that_isnt_an_object_is_an_error() {
         const core = createTemporaryObject(fakeComponent, tc)
         const model = createTemporaryObject(modelComponent, tc, {core: core, source: "project:p",

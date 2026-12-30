@@ -49,7 +49,7 @@ TestCase {
         verify(shown.indexOf('"format":"png"') >= 0, shown)
         verify(shown.indexOf('"bytes":72') >= 0, shown)
 
-        // At any depth (review M-8).
+        // At any depth.
         core.emit("things", "event", {frames: [{format: "png", data_b64: payload}], at: {data_b64: payload}})
         const nested = log.get(999).text
         verify(nested.indexOf(payload) < 0, nested)

@@ -1,9 +1,9 @@
-// A launch through lil-image's own path to the shell (APP-014, P4a-R21; review I-5): this process
-// claims the app's pipe as main.cpp's step 3b does (on a test channel of its own), a second
-// launch (this runner started again with --forward-launch) hands its arguments over and exits 0,
-// and the bridge's router, launch sink and the shell's handleLaunchJson show its target in the
-// Inspector's open note (Task 20), and a refused link in the Opened card. After the instance's
-// end, a launch is the instance itself.
+// A launch through lil-image's own path to the shell (APP-014, P4a-R21): this process claims the
+// app's pipe as main.cpp's step 3b does (on a test channel of its own), a second launch (this
+// runner started again with --forward-launch) hands its arguments over and exits 0, and the
+// bridge's router, launch sink and the shell's handleLaunchJson show its target in the Inspector's
+// open note (Task 20), and a refused link in the Opened card. After the instance's end, a launch is
+// the instance itself.
 import QtQuick
 import QtTest
 import Lilith.UiKit

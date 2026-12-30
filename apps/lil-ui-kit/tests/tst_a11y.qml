@@ -320,15 +320,15 @@ TestCase {
                JSON.stringify(what))
         verify(what.some(x => x.indexOf("unreachableClick") >= 0 && x.indexOf("not in the tab chain") >= 0),
                JSON.stringify(what))
-        // S-1: a broken header button is reported as a button, not as a row.
+        // A broken header button is reported as a button, not as a row.
         verify(what.some(x => x.indexOf("namelessHeader") >= 0 && x.indexOf("no accessible name") >= 0
                               && x.indexOf("row role") < 0), JSON.stringify(what))
         verify(!what.some(x => x.indexOf("namelessHeader") >= 0 && x.indexOf("row role") >= 0),
                JSON.stringify(what))
-        // S-2: rows that take clicks in a list without key navigation aren't reachable.
+        // Rows that take clicks in a list without key navigation aren't reachable.
         verify(what.some(x => x.indexOf("noKeysClick") >= 0 && x.indexOf("not in the tab chain") >= 0),
                JSON.stringify(what))
-        // R-2: a plain item is told to become focusable, not to change a focus policy.
+        // A plain item is told to become focusable, not to change a focus policy.
         verify(!what.some(x => x.indexOf("unreachableClick") >= 0 && x.indexOf("focusPolicy") >= 0),
                JSON.stringify(what))
     }

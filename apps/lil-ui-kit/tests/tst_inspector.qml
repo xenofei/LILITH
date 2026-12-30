@@ -880,7 +880,7 @@ TestCase {
         compare(panel.editError, "4 changes weren't applied: the core isn't connected, so nothing was sent. 8 changes" + lost)
     }
 
-    // M-3: a call out when its batch was dropped, answered that nothing was sent
+    // A call out when its batch was dropped, answered that nothing was sent
     // (`workspaceChanged`), moves from "may not have been applied" to "weren't applied".
     function test_a_dropped_call_answered_not_sent_wasnt_applied() { // spec: APP-145, APP-028
         const core = makeCore()
@@ -899,8 +899,8 @@ TestCase {
         compare(panel.editError, "12 changes weren't applied: the core isn't connected, so nothing was sent.")
     }
 
-    // A connection failure can be answered before QML sees the connection go (audit R-M1): the
-    // answer itself stops its batch, and the batches waiting in that session.
+    // A connection failure can be answered before QML sees the connection go: the answer itself
+    // stops its batch, and the batches waiting in that session.
     function test_a_connection_failure_stops_its_batch() { // spec: APP-145
         const core = makeCore()
         const host = makePanel(core)
@@ -939,7 +939,7 @@ TestCase {
     }
 
     // A real switch goes through "connecting" (no workspace) to "ready" on the other workspace: the
-    // batches dropped as a lost connection were the old workspace's (audit R-L1).
+    // batches dropped as a lost connection were the old workspace's.
     function test_a_real_switch_says_the_workspace_changed() { // spec: APP-145
         const core = makeCore()
         const host = makePanel(core)
@@ -971,7 +971,7 @@ TestCase {
         compare(panel.editError, "12 changes weren't applied: the core isn't connected, so nothing was sent. 8 changes may not have been applied: the connection closed while it was under way; it may have run.")
     }
 
-    // L-3: an outage, a reconnect to the same workspace, then a later switch with no edit between:
+    // An outage, a reconnect to the same workspace, then a later switch with no edit between:
     // the line keeps the reason it was written with.
     function test_a_switch_after_a_reconnect_keeps_the_outages_reason() { // spec: APP-145
         const core = makeCore()
@@ -994,7 +994,7 @@ TestCase {
         compare(panel.editError, said, "the outage's reason stays")
     }
 
-    // The not-sent line stays over an Inbox item and shows there (audit R25).
+    // The not-sent line stays over an Inbox item and shows there.
     function test_inbox_view_shows_the_not_sent_line() { // spec: APP-145
         const core = makeCore()
         const host = makePanel(core)

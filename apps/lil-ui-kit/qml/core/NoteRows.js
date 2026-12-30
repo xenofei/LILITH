@@ -1,8 +1,8 @@
-// The notes a list shows, kept in a ListModel by note id (branch audit F-2): the Inspector's Notes
-// rows and the note pins. A re-read makes the model like the notes in place: a note gone is removed,
-// a new one inserted, one that moved is moved, and only a note whose values changed is set again.
-// A row that stays keeps its delegate, so only the changed notes are drawn again.
-// Each row is {noteId, json}: the note's id, and the note as JSON (a delegate parses it).
+// The notes a list shows, kept in a ListModel by note id: the Inspector's Notes rows and the note
+// pins. A re-read makes the model like the notes in place: a note gone is removed, a new one
+// inserted, one that moved is moved, and only a note whose values changed is set again. A row that
+// stays keeps its delegate, so only the changed notes are drawn again. Each row is {noteId, json}:
+// the note's id, and the note as JSON (a delegate parses it).
 .pragma library
 
 function sync(model, notes) {
@@ -29,7 +29,7 @@ function sync(model, notes) {
         if (model.get(i).json !== want[i].json)
             model.setProperty(i, "json", want[i].json)
     }
-    // Rows past the answer's (an id an earlier answer repeated, review L-2) go too.
+    // Rows past the answer's (an id an earlier answer repeated) go too.
     if (model.count > want.length)
         model.remove(want.length, model.count - want.length)
 }

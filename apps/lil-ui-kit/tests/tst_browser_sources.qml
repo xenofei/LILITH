@@ -306,7 +306,7 @@ TestCase {
     }
 
     // Facet counts are the source's and its filters' own: a change of source drops the old ones
-    // at once (M4), and so does a read that fails (L-4).
+    // at once, and so does a read that fails.
     function test_counts_never_outlive_their_source_or_a_failed_read() { // spec: APP-157, CORE-152
         const core = makeCore()
         const panel = makePanel(core)
@@ -391,7 +391,7 @@ TestCase {
         tryVerify(() => kept().sources["project:q"].tile_px === 384, 3000, "written after the wait")
     }
 
-    // M-4: the file is shared by every workspace, so another workspace's sources (never in the
+    // The file is shared by every workspace, so another workspace's sources (never in the
     // lists) keep their state; an entry goes when this panel sees its source deleted.
     function test_kept_state_survives_another_workspace_and_goes_with_a_delete() { // spec: APP-157, P4c-R15
         const core = makeCore()
@@ -439,7 +439,7 @@ TestCase {
         compare(Object.keys(kept()).sort(), ["project:p", "project:q"], "its own delete drops the entry")
     }
 
-    // M-4: the file is bounded: over 500 entries, those the lists don't hold go first, in key order.
+    // The file is bounded: over 500 entries, those the lists don't hold go first, in key order.
     function test_kept_state_is_bounded() { // spec: APP-157, P4c-R15
         const core = makeCore()
         const dir = TestFiles.newDir("bounded")
@@ -468,7 +468,7 @@ TestCase {
             projects.push({project: x, name: x, status: "active", assets: 0})
         }
         const file = JSON.stringify({version: 1, last_source: "project:p", sources: sources})
-        // R3: a flush before projects.list lands; R3b: with it refused; then with every key held.
+        // A flush before projects.list lands; one with it refused; then one with every key held.
         for (const how of ["unread", "refused", "held"]) {
             const core = makeCore()
             const dir = TestFiles.newDir("bound-" + how)
@@ -506,8 +506,8 @@ TestCase {
         verify("collection:c000" in kept, "not one of the collections, unread")
     }
 
-    // L-1, L-2, L-3: values that aren't the shape are left out when restored; an entry keeps the
-    // keys this build doesn't know; nothing is written when nothing changed.
+    // Values that aren't the shape are left out when restored; an entry keeps the keys this build
+    // doesn't know; nothing is written when nothing changed.
     function test_kept_state_is_checked_and_written_only_when_changed() { // spec: APP-157, P4c-R15
         const core = makeCore()
         const dir = TestFiles.newDir("checked")
@@ -680,7 +680,7 @@ TestCase {
         compare(open(core, "collection.delete").length, 0)
     }
 
-    // M-1: Rename and Delete act on the source shown, never on the keyboard's row, and say which.
+    // Rename and Delete act on the source shown, never on the keyboard's row, and say which.
     function test_rename_and_delete_act_on_the_source_shown() { // spec: APP-156, APP-157, CORE-155
         const core = makeCore()
         const panel = makePanel(core)
@@ -1139,7 +1139,7 @@ TestCase {
         compare(sources.projects.map(p => p.project), ["r"])
     }
 
-    // M-3: a list whose read failed can be read again from its message.
+    // A list whose read failed can be read again from its message.
     // ARCH-025: a list tool's page ends by bytes too. The projects and the collections are read to
     // their last page, each row once, before the list counts as read; a later page that fails keeps
     // the rows read so far, with the line that says which list failed.
@@ -1328,7 +1328,7 @@ TestCase {
         compare(panel2.sourceNotice, "The source shown is no longer there, so “Pier” is shown.")
     }
 
-    // H-1: a link that comes before the first show (the shell calls setFilter at once, and the
+    // A link that comes before the first show (the shell calls setFilter at once, and the
     // panel is shown 50 ms later) wins over browser.json's last source; the chosen source's kept
     // state is restored first and the link's filter put on top.
     function test_a_link_before_the_first_show_wins() { // spec: APP-111, APP-157, P4c-R15, P4c-R18
@@ -1362,7 +1362,7 @@ TestCase {
         compare(panel2.tilePx, 256, "the rest of its kept state")
     }
 
-    // H-1: a showAsset before the first show waits for the list of the source shown then.
+    // A showAsset before the first show waits for the list of the source shown then.
     function test_show_asset_before_the_first_show() { // spec: APP-147, APP-157, P4c-R18
         const all = plain("p", 3).concat(plain("q", 2))
         const dir = TestFiles.newDir("show-first")
@@ -1564,9 +1564,9 @@ TestCase {
         compare(named, [], "the Selection never named one of p's")
     }
 
-    // ---- fix round 3 ----------------------------------------------------------------------------
+    // ---- kept filters, a restore, tags, the Inbox -----------------------------------------------
 
-    // M-1: a saved search keeps its own `deprecated`: chosen with no kept state, the filters start
+    // A saved search keeps its own `deprecated`: chosen with no kept state, the filters start
     // with it; once the source has kept state, that state rules.
     function test_a_saved_search_keeps_its_deprecated_choice() { // spec: APP-157, CORE-155, P4c-R15
         const core = makeCore()
@@ -1632,7 +1632,7 @@ TestCase {
         }, 2000, "late: " + JSON.stringify(lastQuery(core3)))
     }
 
-    // M-3: the Inbox's answer is read in Rust (InboxCount), never parsed in QML: an answer that
+    // The Inbox's answer is read in Rust (InboxCount), never parsed in QML: an answer that
     // isn't JSON at all is a failed read, where JSON.parse would have thrown.
     function test_the_inbox_count_is_read_outside_qml() { // spec: APP-157, CORE-179
         const core = makeCore()
@@ -1652,8 +1652,8 @@ TestCase {
         verify(!sources.readFailed)
     }
 
-    // L-1, L-5: a restored filter is kept only in the shape assets.query takes; a setFilter value
-    // that isn't changes nothing.
+    // A restored filter is kept only in the shape assets.query takes; a setFilter value that isn't
+    // changes nothing.
     function test_filters_keep_only_what_the_query_takes() { // spec: APP-157, P4c-R15
         const core = makeCore()
         const dir = TestFiles.newDir("shapes")
@@ -1703,7 +1703,7 @@ TestCase {
         }
     }
 
-    // L-2: a restore that succeeds gives the keyboard, if on Restore, to the list.
+    // A restore that succeeds gives the keyboard, if on Restore, to the list.
     function test_restore_gives_the_keyboard_back() { // spec: APP-156, APP-157
         const core = makeCore()
         const panel = makePanel(core)
@@ -1720,7 +1720,7 @@ TestCase {
         verify(sources.view.activeFocus, "the source list has the keyboard")
     }
 
-    // L-3: tags compare without case: one row, the facet's spelling and count, ticked; unticking
+    // Tags compare without case: one row, the facet's spelling and count, ticked; unticking
     // removes the chosen value whatever its case.
     function test_tags_compare_without_case() { // spec: APP-157, CORE-152
         const core = makeCore()
@@ -1746,7 +1746,7 @@ TestCase {
         }, 2000, "no tags sent")
     }
 
-    // L-4: the Inbox has no search and no sort: both are off, and say why; no search text is kept
+    // The Inbox has no search and no sort: both are off, and say why; no search text is kept
     // or carried for it; its empty line is the plain one.
     function test_the_inbox_has_no_search_or_sort() { // spec: APP-156, APP-157, CORE-179
         const core = makeCore({project: ""})
@@ -1799,7 +1799,7 @@ TestCase {
         compare(JSON.parse(TestFiles.read(dir + "/browser.json")).sources.inbox.filters, {state: "new"})
     }
 
-    // M28: the dialog's action, triggered again while its call is out, sends nothing more.
+    // The dialog's action, triggered again while its call is out, sends nothing more.
     function test_the_dialog_sends_once_while_its_call_is_out() { // spec: APP-157, CORE-155
         const core = makeCore()
         const panel = makePanel(core)
@@ -1814,9 +1814,9 @@ TestCase {
         verify(dialog.busy)
     }
 
-    // ---- fix round 4 ----------------------------------------------------------------------------
+    // ---- filters set before the lists are read, or for the Inbox --------------------------------
 
-    // L-6: the Inbox takes only its own filter, `state`: a setFilter naming it warns and changes
+    // The Inbox takes only its own filter, `state`: a setFilter naming it warns and changes
     // nothing, and facet filters set while no source is shown aren't carried to it.
     function test_the_inbox_takes_only_its_state() { // spec: APP-157, CORE-179
         const core = makeCore()
@@ -1843,7 +1843,7 @@ TestCase {
         compare(panel2.chips.chips.length, 0, "no chip")
     }
 
-    // L-7: a filter changed before the collections are read doesn't lose the saved search's
+    // A filter changed before the collections are read doesn't lose the saved search's
     // `deprecated`: it is put on when the list lands, beside the change, and kept on leaving.
     function test_a_late_seed_survives_a_filter_changed_before_it() { // spec: APP-157, CORE-155, P4c-R15
         const core = makeCore()

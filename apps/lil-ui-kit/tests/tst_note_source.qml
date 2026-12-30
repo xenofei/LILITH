@@ -249,8 +249,8 @@ TestCase {
     }
 
     // Modules register their types as they load: a type that comes after the first describe still
-    // gets its name (Task 5's review, L-5), and the map is rebuilt on every describe, so a change
-    // that keeps the number of types the same can't leave it stale either (L-6).
+    // gets its name, and the map is rebuilt on every describe, so a change that keeps the number
+    // of types the same can't leave it stale either.
     function test_a_type_loaded_after_the_first_describe_keeps_its_name() { // spec: QA-091, QA-093
         const w = openFixture("FixtureTypes.qml")
         compare(LilShim.describeItem(named(w, "rect")).qmlType, "Rectangle")

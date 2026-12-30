@@ -1,5 +1,5 @@
 // lil-image.exe, the image app (APP-001). Rust settles the start before Qt is initialised
-// (lil_qt::boot), and Qt sees only what the plan hands it (Checkpoint A I-3, as ruled at review).
+// (lil_qt::boot), and Qt sees only what the plan hands it.
 // Every failure below is a refusal: exit 2, before the application object exists.
 //   0. DLL searches are locked to this exe's folder and System32 (SetDefaultDllDirectories, and
 //      SetDllDirectoryW(L"") takes the current folder out), so a DLL planted on PATH or in the
@@ -102,7 +102,7 @@
 #include <windows.h>
 
 #ifdef QT_QML_DEBUG
-#  error "QML debugging stays off in lil-image (Checkpoint A I-3)"
+#  error "QML debugging stays off in lil-image"
 #endif
 
 Q_IMPORT_QML_PLUGIN(Lilith_UiKitPlugin)

@@ -313,7 +313,7 @@ TestCase {
         const move = answer(t.core, c => c.name === "job.move", ok({job: queued("j3", 0)}), "move")
         compare(move.args, {job_id: "j3", to: "next"})
         // The queue order is read again after the move, and the places are the read's, whatever
-        // the history rows' summaries still say (I-1).
+        // the history rows' summaries still say.
         answerLive(t.core, [], [queued("j3", 0), queued("j2", 1)])
         tryVerify(() => row(t.panel, "j3").statusText.indexOf("#1 in queue") >= 0, 2000, row(t.panel, "j3").statusText)
         verify(row(t.panel, "j2").statusText.indexOf("#2 in queue") >= 0, row(t.panel, "j2").statusText)
@@ -1080,7 +1080,7 @@ TestCase {
         compare(callsOf(t.core, isQueueRead).length, reads + 1, "a running job's own update needs no read")
     }
 
-    // --- The jobs the core has dispatched: status queued, in no queue place (audit finding 7a). ---
+    // --- The jobs the core has dispatched: status queued, in no queue place. ---
 
     function dispatched(id, substatus, over) {
         return queued(id, undefined, Object.assign({substatus: substatus,
@@ -1142,7 +1142,7 @@ TestCase {
         compare(order[130], "d0", "after the running jobs, before the queue")
     }
 
-    // --- The queue changes with no status change (Appendix G; audit finding 7b). ---
+    // --- The queue changes with no status change (Appendix G). ---
 
     function test_a_job_released_by_resume_held_gets_its_place_from_a_new_read() { // spec: APP-114, CORE-160
         const held = queued("j3", undefined, {substatus: "queue_paused", pause_reasons: ["restart"],
@@ -1177,7 +1177,7 @@ TestCase {
         compare(callsOf(t.core, c => c.name === "job.move").length, 0)
     }
 
-    // --- A read and a newer queue event (audit finding 7c). ---
+    // --- A read and a newer queue event. ---
 
     function test_a_read_never_undoes_a_newer_queue_event() { // spec: APP-114, CORE-160
         const q = []
@@ -1216,7 +1216,7 @@ TestCase {
         verify(header.text.indexOf("Paused by you") >= 0, header.text)
     }
 
-    // --- Words that must be true (audit finding 7e). ---
+    // --- Words that must be true. ---
 
     function test_no_finished_jobs_isnt_said_while_loading() { // spec: APP-114
         const core = createTemporaryObject(fakeComponent, tc)
@@ -1260,7 +1260,7 @@ TestCase {
         verify(text.indexOf("under 1 s") < 0, text)
     }
 
-    // --- Writes (audit finding 8). ---
+    // --- Writes. ---
 
     function test_a_double_click_of_pause_is_one_call() { // spec: APP-114, CORE-160
         const t = load({jobs: [job("j1")]})
@@ -1396,7 +1396,7 @@ TestCase {
         wait(100)
     }
 
-    // --- Untrusted text (audit finding 4; AI-222). ---
+    // --- Untrusted text (AI-222). ---
 
     // Every Text under `item`, shown or not, base controls' included.
     function allTexts(item, out) {
@@ -1458,7 +1458,7 @@ TestCase {
             verify(shows(marker), marker + " is shown as written")
     }
 
-    // --- A burst of `jobs` events (audit finding 9). ---
+    // --- A burst of `jobs` events. ---
 
     function test_a_burst_of_events_is_one_pass() { // spec: APP-114, APP-139
         const q = []

@@ -81,12 +81,11 @@ Rectangle {
     readonly property var checks: readChecks(selectedId, selectedState, revision + checksRevision)
     readonly property bool checksRunning: !!checks && (checks.state === "requested" || checks.state === "running")
     readonly property bool checksEnded: !!checks && (checks.state === "passed" || checks.state === "failed")
-    // Whether the runner's build folder holds this note's build (H-1): "Try this build" shows
-    // only then.
+    // Whether the runner's build folder holds this note's build: "Try this build" shows only then.
     readonly property bool buildHeld: readBuildHeld(selectedId, selectedState, revision)
 
-    // Whether the runner has a build at all (L-13): without one, the line says there is none
-    // yet, never that it is another note's.
+    // Whether the runner has a build at all: without one, the line says there is none yet, never
+    // that it is another note's.
     readonly property bool anyBuild: readAnyBuild(selectedId, selectedState, revision)
 
     function readBuildHeld(id, state, _revision) {
@@ -175,7 +174,7 @@ Rectangle {
         function onModelReset() {
             root.revision++
         }
-        // How "Try this build" went, once its thread is done (L-14).
+        // How "Try this build" went, once its thread is done.
         function onTried(ok) {
             if (!ok)
                 root.message = root.notes.error

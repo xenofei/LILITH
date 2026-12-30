@@ -1075,8 +1075,8 @@ ScopeKeys {
         const line = BatchWords.join([BatchWords.notDone(unsent, _edits, "applied", reason),
                                       BatchWords.mayNot(maybe, _edits, "applied", maybeWhy)])
         _say(line)
-        // Kept for the next `ready` (review M-1: the mark's answer can come while the connection
-        // still reads `ready`). Made while `ready` (`down` false), it is added to only once the
+        // Kept for the next `ready` (the mark's answer can come while the connection still reads
+        // `ready`). Made while `ready` (`down` false), it is added to only once the
         // connection is down, so two answers while `ready` don't add up.
         _connectionDrop = reason === BatchWords.reason("not_connected") && (!connected || !prev)
             ? {n: unsent, maybe: maybe, maybeWhy: maybeWhy, why: reason, workspace: _queueWorkspace, line: line,
@@ -1100,7 +1100,7 @@ ScopeKeys {
             _say(line)
             kept = {n: d.n, maybe: d.maybe, maybeWhy: d.maybeWhy, why: why, workspace: now, line: line, down: d.down}
         }
-        // Kept, it is `seen` (review L-1): a later switch, the answer still out, leaves the line.
+        // Kept, it is `seen`: a later switch, the answer still out, leaves the line.
         _connectionDrop = _out ? Object.assign({}, kept, {seen: true}) : null
     }
 

@@ -866,9 +866,9 @@ TestCase {
         compare(tipObj.contentItem.textFormat, Text.PlainText, "plain text")
     }
 
-    // Second audit F-5: a pin clicked in Review on an asset the Inspector isn't showing (Review
-    // shows one the browser's selection doesn't name) sends the Inspector nothing, so no ask waits
-    // to fire later, and Review's line says so.
+    // A pin clicked in Review on an asset the Inspector isn't showing (Review shows one the
+    // browser's selection doesn't name) sends the Inspector nothing, so no ask waits to fire later,
+    // and Review's line says so.
     function test_a_pin_on_an_asset_the_inspector_isnt_showing_says_so() { // spec: APP-165
         const core = makeCore()
         const panel = makeReview(core)
@@ -1539,7 +1539,7 @@ TestCase {
         compare(badge.color, Theme.warning, "an agent's badge")
     }
 
-    // F-2: a re-read with one note changed redraws that note only: the other rows and pins are the
+    // A re-read with one note changed redraws that note only: the other rows and pins are the
     // same objects, and the changed one shows its change.
     function test_a_re_read_keeps_the_unchanged_rows_and_pins() { // spec: APP-165
         const take = {run_id: r2, file: "t1.png"}
@@ -1570,8 +1570,8 @@ TestCase {
         compare(tab.list.count, 3)
     }
 
-    // F-2: after each answer, the rows and the pins are its notes, in its order (review L-2); the
-    // notes that only moved keep their rows and pins (review L-5).
+    // After each answer, the rows and the pins are its notes, in its order; the notes that only
+    // moved keep their rows and pins.
     function test_a_re_read_shows_the_answers_notes_in_order_data() {
         return [{tag: "an id twice, then once", first: [10, 11, 10], then: [10, 11]},
                 {tag: "a new order", first: [10, 11, 12], then: [12, 10, 11], moved: true}]

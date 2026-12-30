@@ -4390,7 +4390,7 @@ TestCase {
         verify(panel.findingDetail.fixRepeater.itemAt(0).enabled)
     }
 
-    // --- Fix round 1: errors with their pages, plain words, answers that end ------------------
+    // --- Errors with their pages, plain words, answers that end -------------------------------
 
     // QA-111: a read the panel shows failing shows its error's page, folded: the status line's
     // findings read and a card's read alike.

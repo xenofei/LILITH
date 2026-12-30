@@ -74,15 +74,15 @@
 // the keyboard and no panel is put over the one in use; nor while a confirmation is open (P4a-R10),
 // whatever the request asked. A person's request takes the keyboard only if the focus stayed: the
 // app's focus item when its answer comes is the one it was when the request was accepted (or there
-// was none and there is none); the user may have gone on while it was out (audit M1, as task links
-// do, P4a-R21). The app's focus item is that of whichever of its windows is active (the main window
+// was none and there is none); the user may have gone on while it was out (as task links do,
+// P4a-R21). The app's focus item is that of whichever of its windows is active (the main window
 // or a panel floated in its own), else the last one it knew (_focusItem). Nor is the keyboard ever
-// taken from a text entry or a combo box (audit re-check R2, R4). An agent's asset never moves the selection while
-// the app's focus item is in the Asset browser, the Inspector or Review (their keys and fields act
-// on the selection, audit M2): the note alone shows it, with "Your selection was kept." and "Show
-// in browser" (showKeptInBrowser). Every other outcome is the note alone. Each request that ends
-// writes one log line with its outcome's kind or code only ("open request: sealed"), never a
-// target, ref, path or name.
+// taken from a text entry or a combo box. An agent's asset never moves the selection while the
+// app's focus item is in the Asset browser, the Inspector or Review (their keys and fields act on
+// the selection): the note alone shows it, with "Your selection was kept." and "Show in browser"
+// (showKeptInBrowser). Every other outcome is the note alone. Each request that ends writes one log
+// line with its outcome's kind or code only ("open request: sealed"), never a target, ref, path or
+// name.
 import QtQuick
 import QtQuick.Templates as T
 import com.kdab.dockwidgets 2.0 as KDDW
@@ -1198,8 +1198,7 @@ Window {
 
     // One `ref.resolve` for request `r` (the one out): `ok` with its result, `refused` with a refusal;
     // then the event waiting behind it, if any, goes. A lost core reads as a lost connection, and the
-    // event behind waits for the core (audit L1: the session is gone whatever the connection says
-    // yet).
+    // event behind waits for the core (the session is gone whatever the connection says yet).
     function _openCall(r, args, ok, refused) {
         const out = {request: r, workspace: _openWorkspace, call: null}
         _openOut = out
@@ -1248,8 +1247,8 @@ Window {
     }
 
     // The request's `focus`, unless a confirmation is open now (then nothing moves the keyboard,
-    // P4a-R10), unless the focus didn't stay: the user has moved it since the request was accepted
-    // (audit M1), and never from a text entry, whoever asked (audit re-check R2).
+    // P4a-R10), unless the focus didn't stay: the user has moved it since the request was
+    // accepted, and never from a text entry, whoever asked.
     function _openFocus(r) {
         const item = _focusItem()
         return r.focus && OpenPrompts.count === 0 && item === (r.focusFrom || null) && !_isTextEntry(item)
@@ -1296,8 +1295,8 @@ Window {
     }
 
     // The asset `ref` of request `r`'s answer: selected and shown with the note `fields`. An agent's
-    // never moves the selection under a user who works where it acts (audit M2): then the note
-    // alone, without an asset (it stays until dismissed or replaced), saying the selection was kept.
+    // never moves the selection under a user who works where it acts: then the note alone, without
+    // an asset (it stays until dismissed or replaced), saying the selection was kept.
     function _openAsset(r, ref, fields) {
         if (r.agent && _selectionInUse()) {
             const kept = Object.assign({}, fields, {selectionKept: true, keptRef: ref})
