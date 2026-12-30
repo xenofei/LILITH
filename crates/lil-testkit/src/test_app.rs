@@ -388,6 +388,11 @@ impl McpStdio {
         tree_kill(&mut self.rpc.io.child);
     }
 
+    /// Closes the server's stdin, as a session that ends does.
+    pub fn close_stdin(&mut self) {
+        drop(self.rpc.io.stdin.take());
+    }
+
     /// What `claude` and the server wrote to stderr so far.
     pub fn stderr_so_far(&self) -> String {
         self.rpc.io.stderr()

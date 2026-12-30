@@ -404,6 +404,29 @@ fn a_tree_kill_of_the_client_leaves_the_core_running() {
     assert_eq!(core.exit_code().unwrap(), None);
 }
 
+/// Claude Code closes a server's input and gives it a moment to end by itself. A call in flight
+/// doesn't hold `lil-mcp` back (`rmcp` alone would wait 5 s for it), and the core carries on.
+#[test] // spec: ARCH-022
+fn lil_mcp_exits_at_once_when_its_input_closes_during_a_call() {
+    let env = TestEnv::new();
+    let _core = CoreFixture::start(&env);
+    let mut mcp = mcp(&env);
+    let job = ok(&mut mcp, "test_job", json!({"lane": "cpu", "gated": true}));
+    let job_id = job["job"]["job_id"].as_str().unwrap().to_string();
+    // It can't be answered: the job runs until it is released.
+    let wait = json!({"jsonrpc": "2.0", "id": 1000, "method": "tools/call", "params":
+        {"name": "job_wait", "arguments": {"job_id": job_id, "timeout_s": 90}}});
+    mcp.send_line(&wait.to_string());
+
+    mcp.close_stdin();
+    // A failure deadline, below the 5 s of `rmcp`.
+    let code = mcp.wait(Duration::from_secs(3));
+    assert_eq!(code, Some(0), "{}", mcp.stderr_so_far());
+
+    let mut next = crate::mcp(&env);
+    ok(&mut next, "test_job_release", json!({"job_id": job_id}));
+}
+
 #[test] // spec: AI-113
 fn job_wait_never_waits_past_90_seconds() {
     let env = TestEnv::new();
