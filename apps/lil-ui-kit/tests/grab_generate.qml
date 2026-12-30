@@ -2,6 +2,7 @@
 // beside each other in one picture, as <grab dir>/generate-<group>-<variant>.png (LIL_GRAB_DIR, else
 // CMake's build/<preset>/grabs) for the reviewer. The variants: `usual`, the width of the right area;
 // `longer`, the same with every text 30 % longer; `narrow`, a much narrower panel with the longer texts.
+// `generate-shell.png` is the panel in its place in the whole window.
 import QtQuick
 import QtTest
 import Lilith.Core
@@ -34,6 +35,11 @@ TestCase {
             title: "Generate"
             shown: true
         }
+    }
+
+    Component {
+        id: shellComponent
+        ShellWindow {}
     }
 
     Component {
@@ -178,12 +184,32 @@ TestCase {
             if (row.longer)
                 lengthenAll(panel)
         }
+        save(sheet, row.tag)
+    }
+
+    function test_in_the_shell() { // spec: APP-156
+        const core = createTemporaryObject(fakeComponent, tc)
+        const shell = createTemporaryObject(shellComponent, tc, {core: core, width: 1280, height: 800})
+        verify(shell, "the shell")
+        shell.visible = true
+        tryVerify(() => shell.layoutSettled, 5000, "the docks are laid out")
+        shell.docks.generate.setAsCurrentTab()
+        const answered = {}
+        tryVerify(() => {
+            ShellScene.answerOpen(core, answered, ShellScene.scene())
+            const panel = shell.docks.generate.content
+            return panel && panel.width > 0 && panel.profile !== null && panel.enginesRead.loaded
+        }, 5000, "the panel has its reads")
+        save(shell, "shell")
+    }
+
+    function save(window, tag) {
         wait(200)
-        const img = grabImage(sheet.contentItem)
-        verify(img.width >= sheet.width && img.height >= sheet.height, "the whole sheet")
+        const img = grabImage(window.contentItem)
+        verify(img.width >= window.width && img.height >= window.height, "the whole window")
         const dir = TestFiles.env("LIL_GRAB_DIR") || TestFiles.env("LIL_GRAB_DEFAULT_DIR")
         verify(dir !== "" && TestFiles.mkpath(dir), "a grab folder")
-        img.save(dir + "/generate-" + row.tag + ".png")
-        verify(TestFiles.list(dir).indexOf("generate-" + row.tag + ".png") >= 0)
+        img.save(dir + "/generate-" + tag + ".png")
+        verify(TestFiles.list(dir).indexOf("generate-" + tag + ".png") >= 0)
     }
 }
