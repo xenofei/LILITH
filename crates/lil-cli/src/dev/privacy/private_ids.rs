@@ -317,9 +317,11 @@ enum LookAlike {
     /// A quarter: `Q` and 1 to 4, a space and a four-digit year, not followed by `-` and a
     /// digit (a question number before a date stays a question number).
     Quarter,
-    /// A quantization: `Q` and 2 to 8 and, after spaces, one of these whole words (case
-    /// ignored).
-    Quantization(&'static [&'static str]),
+    /// One of these ids (the first list) and, after spaces, one of these whole words (the
+    /// second; case ignored). Any other use of the id is a label.
+    Before(&'static [&'static str], &'static [&'static str]),
+    /// This id right after this text.
+    After(&'static str, &'static str),
     /// A model's version: `Q` and a number right after this model name.
     Version(&'static str),
     /// The start of a Windows security id, `S` and 1: before a hyphen that no word follows
@@ -348,20 +350,53 @@ const LOOK_ALIKES: &[LookAlike] = &[
     LookAlike::Exact("T5-small"),
     LookAlike::Exact("T5-xxl"),
     LookAlike::Exact("T5-XXL"),
+    // Media formats.
+    LookAlike::Exact("MP3"),
+    LookAlike::Exact("MP4"),
+    LookAlike::Exact("AV1"),
+    LookAlike::Exact("VP9"),
+    // Kubernetes.
+    LookAlike::Exact("K8s"),
+    // A video model, and the other MRI contrast.
+    LookAlike::Exact("T2-Turbo"),
+    LookAlike::Exact("T1-weighted"),
+    // A processor's caches, and the norms and losses of papers on models.
+    LookAlike::Before(
+        &["L1", "L2", "L-1", "L-2"],
+        &[
+            "cache", "caches", "distance", "loss", "losses", "norm", "norms",
+        ],
+    ),
+    // Object storage of Amazon and Backblaze.
+    LookAlike::Before(&["S3", "B2"], &["bucket", "buckets", "storage"]),
+    LookAlike::After("Backblaze ", "B2"),
+    // Paper sizes.
+    LookAlike::Before(
+        &["A4", "A5"],
+        &["page", "pages", "paper", "sheet", "sheets"],
+    ),
+    // Apple's processor and NVIDIA's data-centre card.
+    LookAlike::Before(&["M4"], &["chip", "chips"]),
+    LookAlike::Before(&["P100"], &["gpu", "gpus"]),
+    // The cost of an algorithm.
+    LookAlike::After("O(", "N-1"),
     // P-H3-Image, an image model ComfyUI supports.
     LookAlike::Exact("P-H3"),
     // A quarter of a year (`Q3 2026`).
     LookAlike::Quarter,
     // A model quantization (`Q8 GGUF`, `Q4 quant`, `Q5 quantized`).
-    LookAlike::Quantization(&[
-        "gguf",
-        "quant",
-        "quants",
-        "quantized",
-        "quantised",
-        "quantization",
-        "quantisation",
-    ]),
+    LookAlike::Before(
+        &["Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8"],
+        &[
+            "gguf",
+            "quant",
+            "quants",
+            "quantized",
+            "quantised",
+            "quantization",
+            "quantisation",
+        ],
+    ),
     // Vidu, a video model whose versions are named like quantizations.
     LookAlike::Version("Vidu "),
     // Windows security ids (`S-1-5-18`), in code that reads or tests them.
@@ -384,16 +419,16 @@ fn looks_alike(id: &str, line: &str, end: usize) -> bool {
                 && !rest.get(5).copied().is_some_and(word_byte)
                 && !(rest.get(5) == Some(&b'-') && rest.get(6).is_some_and(u8::is_ascii_digit))
         }
-        LookAlike::Quantization(words) => {
+        LookAlike::Before(ids, words) => {
             let next = line[end..]
                 .trim_start_matches([' ', '\t'])
                 .split(|c: char| !c.is_ascii_alphanumeric())
                 .next()
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            matches!(id, "Q2" | "Q3" | "Q4" | "Q5" | "Q6" | "Q7" | "Q8")
-                && words.contains(&next.as_str())
+            ids.contains(&id) && words.contains(&next.as_str())
         }
+        LookAlike::After(text, name) => id == *name && line[..end - id.len()].ends_with(text),
         LookAlike::Version(model) => id.starts_with('Q') && line[..end - id.len()].ends_with(model),
         LookAlike::SecurityId => {
             let more = |rest: &str, next: fn(&u8) -> bool| {
@@ -1289,6 +1324,49 @@ mod tests {
             (format!("Viduo {q}"), &q),
         ] {
             assert_eq!(private_ids(&line), std::slice::from_ref(id), "{line}");
+        }
+    }
+
+    #[test] // plan RF: private ids
+    fn a_technical_name_is_kept_in_the_wording_that_makes_it_one() {
+        for kept in [
+            "Review MP4 exports, review MP3 files",
+            "review: AV1, VP9",
+            "finding K8s",
+            "T2-Turbo and T1-weighted scans",
+            // Names that could be labels, with the word that says what they are.
+            "Review L2 cache, audit L1 loss",
+            "the L-1 loss and the L-2 norm",
+            "audit S3 bucket",
+            "Audit B2 storage, review Backblaze B2",
+            "review A4 paper and review A5 sheets",
+            "Review M4 chips",
+            "a P100 GPU",
+            "it takes O(N-1) steps",
+        ] {
+            assert!(
+                private_ids(kept).is_empty(),
+                "{kept}: {:?}",
+                private_ids(kept)
+            );
+        }
+        // Without it they are what they look like, and so is another number with it.
+        for id in ["M4", "A5", "L2", "S3", "B2"].map(|id| cat(&[&id[..1], &id[1..]])) {
+            for line in [
+                format!("review {id}"),
+                format!("review {id}: storage is full"),
+            ] {
+                assert_eq!(private_ids(&line), std::slice::from_ref(&id), "{line}");
+            }
+        }
+        for (line, id) in [
+            (cat(&["the ", "N", "-1 rows"]), cat(&["N", "-1"])),
+            (cat(&["(", "L", "-2)"]), cat(&["L", "-2"])),
+            (cat(&["the ", "L", "-3 loss"]), cat(&["L", "-3"])),
+            (cat(&["row ", "P", "100."]), cat(&["P", "100"])),
+            (cat(&["review ", "M", "5 chips"]), cat(&["M", "5"])),
+        ] {
+            assert_eq!(private_ids(&line), [id], "{line}");
         }
     }
 
