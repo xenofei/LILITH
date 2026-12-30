@@ -1,0 +1,7 @@
+# A reviewer key file written by age 0.12.1 (QA-020), as `lil dev reviewer-setup` writes it. It
+# holds no App's key: the text inside and the passphrase are in the test that opens it,
+# `a_key_file_of_the_old_library_opens`. Never make it again with a newer age: that it is an old
+# file is the point.
+app_id = 123
+installation_id = 456
+encrypted_pem = "YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IHNjcnlwdCB2alMvK2tvVTBLODJBNEU2RzJUb2ZnIDE4CmozTlBmVllFNFRjNDdhUlNwZUh3WWU5UHNnS1YxT21qbytUazRrRUkzeDQKLS0tIDl1cmVrZURnTUxhTkc0blh4alZyQWxJZi9kUGFzK1RZNFNhNzV1Z2FjZmMK/kH3A2nHikYpmAAzsR3PFJGcYixe8/zIur1y9iXur/wYP3Tyq/7CG1xZzaLI0dKJtnjd/LEngkgqTjWtHASPvBb5XCk+LZLIKqYiXZaADDRvXF3FM6DLM7LMP5pnqNytIk78EIBpQsCjVzN89xk7/F9LqWn3Bw=="
