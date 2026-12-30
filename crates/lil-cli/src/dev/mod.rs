@@ -19,6 +19,7 @@ pub mod reviewer_key;
 pub mod root;
 pub mod spec_report;
 pub mod spec_tests;
+mod test_compare;
 #[cfg(test)]
 mod workflows;
 

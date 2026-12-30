@@ -2,9 +2,10 @@
 //!
 //! Callers use one entry point, [`verdict`]. It pins both revisions to SHAs, judges the change
 //! against the union of the base and head protected-path lists, and gathers every input itself.
-//! [`evaluate`] is the pure core: it takes the changes, the diff hunks and the new expected-fail
-//! entries and returns a [`Verdict`]. Git is only touched by [`verdict`], [`collect_changes`],
-//! [`file_at`] and [`expected_fail_changes`].
+//! [`evaluate`] is the pure core: it takes the changes, the diff hunks, the compared tests
+//! ([`super::test_compare`]) and the new expected-fail entries and returns a [`Verdict`]. Git is
+//! only touched by [`verdict`], [`collect_changes`], [`file_at`], [`expected_fail_changes`] and
+//! [`changed_tests`].
 //!
 //! Conventions:
 //! - All paths are repo-relative with `/` separators (see [`normalize_path`]).
@@ -19,14 +20,18 @@
 //!   expected-fail exemption; symlinks, type changes and mode changes need approval.
 
 use crate::dev::spec_tests;
+use crate::dev::test_compare::{Compared, changed_tests, compare};
 use anyhow::{Context, Result, bail};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Repo-relative path of the expected-fail list.
 pub const EXPECTED_FAIL_PATH: &str = "crates/lil-spec-tests/expected-fail.toml";
 /// The crate directory that `ExpectedFail::file` is relative to.
 const SPEC_CRATE_DIR: &str = "crates/lil-spec-tests";
+/// The test that holds the list of every event kind ever declared (QA-107).
+const EVENT_KINDS_FILE: &str = "crates/lil-core/tests/event_registry.rs";
 /// Repo-relative path of the protected-path list.
 pub(crate) const PROTECTED_PATHS_FILE: &str = "dev/protected-paths.txt";
 
@@ -207,20 +212,55 @@ pub enum Blocker {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Warning {
-    RemovedTest { path: String, line: String },
-    IgnoredTest { path: String, line: String },
-    NewSleepOrRetry { path: String, line: String },
-    NewLintSuppression { path: String, line: String },
+    RemovedTest {
+        path: String,
+        name: String,
+    },
+    /// A test that stands in another file now and isn't the same any more.
+    ChangedOnMove {
+        name: String,
+        from: String,
+        to: String,
+    },
+    IgnoredTest {
+        path: String,
+        name: String,
+    },
+    /// A file with a test that couldn't be read for certain.
+    UnreadTests {
+        path: String,
+    },
+    NewSleepOrRetry {
+        path: String,
+        line: String,
+    },
+    NewLintSuppression {
+        path: String,
+        line: String,
+    },
+    /// A row gone from the list of every event kind ever declared.
+    RemovedEventKind {
+        row: String,
+    },
+}
+
+/// What only moved to another file: counted, not listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Moved {
+    pub tests: usize,
+    /// Lines with a sleep, a retry or a lint suppression.
+    pub lines: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Verdict {
     pub needs_approval: Vec<Blocker>,
     pub warnings: Vec<Warning>,
+    pub moved: Moved,
 }
 
 impl Verdict {
-    /// No blockers and no warnings.
+    /// No blockers and no warnings; what only moved doesn't count.
     pub fn is_clean(&self) -> bool {
         self.needs_approval.is_empty() && self.warnings.is_empty()
     }
@@ -239,10 +279,11 @@ impl Verdict {
 ///   `tests/<bin>.rs` or `tests/<bin>/main.rs`, and that file is among `spec_files_added`
 ///   (repo-relative paths of files the same change adds). Names of any other shape need approval.
 ///   Deleting or renaming the file, or changing its type or mode, still needs approval.
-pub(crate) fn evaluate(
+pub(super) fn evaluate(
     protected: &Protected,
     changes: &[FileChange],
     hunks: &[Hunk],
+    tests: &Compared,
     expected_fail_added: &[spec_tests::ExpectedFail],
     spec_files_added: &[String],
 ) -> Verdict {
@@ -362,9 +403,11 @@ pub(crate) fn evaluate(
         }
     }
 
+    let (warnings, moved) = warnings_for(hunks, tests);
     Verdict {
         needs_approval,
-        warnings: warnings_for(hunks),
+        warnings,
+        moved,
     }
 }
 
@@ -532,7 +575,38 @@ fn is_test_path(path: &str) -> bool {
         || file.ends_with("_tests.rs")
 }
 
-fn warnings_for(hunks: &[Hunk]) -> Vec<Warning> {
+/// The warnings of a change, and what only moved. The tests are compared as whole functions
+/// ([`compare`]); sleeps, retries and lint suppressions are looked for in the added lines of
+/// `.rs` files, where a line counts as moved when the same line left another file, one for one.
+fn warnings_for(hunks: &[Hunk], tests: &Compared) -> (Vec<Warning>, Moved) {
+    let mut out = Vec::new();
+    for t in &tests.removed {
+        out.push(Warning::RemovedTest {
+            path: t.path.clone(),
+            name: t.name.clone(),
+        });
+    }
+    for (old, new) in &tests.moved_changed {
+        out.push(Warning::ChangedOnMove {
+            name: old.name.clone(),
+            from: old.path.clone(),
+            to: new.path.clone(),
+        });
+    }
+    for t in &tests.switched_off {
+        out.push(Warning::IgnoredTest {
+            path: t.path.clone(),
+            name: t.name.clone(),
+        });
+    }
+    for path in &tests.unread {
+        out.push(Warning::UnreadTests { path: path.clone() });
+    }
+    let mut moved = Moved {
+        tests: tests.moved.len(),
+        lines: 0,
+    };
+
     let is_rs = |h: &Hunk| {
         normalize_path(&h.path)
             .to_ascii_lowercase()
@@ -551,32 +625,29 @@ fn warnings_for(hunks: &[Hunk]) -> Vec<Warning> {
         })
         .map(|h| normalize_path(&h.path))
         .collect();
+    // The files each line left, once per time it did.
+    let mut left: HashMap<&str, Vec<String>> = HashMap::new();
+    for h in hunks.iter().filter(|h| is_rs(h)) {
+        for line in &h.removed {
+            left.entry(line.trim())
+                .or_default()
+                .push(normalize_path(&h.path));
+        }
+    }
 
-    let mut out = Vec::new();
     for h in hunks.iter().filter(|h| is_rs(h)) {
         let path = normalize_path(&h.path);
         let test_file = is_test_path(&path) || mod_tests_files.contains(&path);
-        for line in &h.removed {
-            let s = squash(line);
-            if s.contains("#[test]") || s.contains("#[tokio::test") || line.contains("proptest!") {
-                out.push(Warning::RemovedTest {
-                    path: path.clone(),
-                    line: line.trim().to_string(),
-                });
-            }
+        if path == EVENT_KINDS_FILE {
+            out.extend(removed_event_kinds(h));
         }
         for line in &h.added {
             let s = squash(line);
             let trimmed = line.trim().to_string();
-            if s.contains("#[ignore") {
-                out.push(Warning::IgnoredTest {
-                    path: path.clone(),
-                    line: trimmed.clone(),
-                });
-            }
+            let mut found = Vec::new();
             if test_file && (line.contains("sleep(") || line.to_ascii_lowercase().contains("retry"))
             {
-                out.push(Warning::NewSleepOrRetry {
+                found.push(Warning::NewSleepOrRetry {
                     path: path.clone(),
                     line: trimmed.clone(),
                 });
@@ -585,11 +656,44 @@ fn warnings_for(hunks: &[Hunk]) -> Vec<Warning> {
                 .iter()
                 .any(|p| s.contains(p))
             {
-                out.push(Warning::NewLintSuppression {
+                found.push(Warning::NewLintSuppression {
                     path: path.clone(),
-                    line: trimmed,
+                    line: trimmed.clone(),
                 });
             }
+            if found.is_empty() {
+                continue;
+            }
+            let from = left.get_mut(trimmed.as_str()).and_then(|files| {
+                let other = files.iter().position(|f| *f != path)?;
+                Some(files.swap_remove(other))
+            });
+            if from.is_some() {
+                moved.lines += 1;
+            } else {
+                out.extend(found);
+            }
+        }
+    }
+    (out, moved)
+}
+
+/// The rows `("<topic>", "<kind>"),` that left the list of every event kind ever declared and
+/// didn't come back at another place in it.
+fn removed_event_kinds(h: &Hunk) -> Vec<Warning> {
+    let mut added: Vec<&str> = h.added.iter().map(|l| l.trim()).collect();
+    let mut out = Vec::new();
+    for row in h.removed.iter().map(|l| l.trim()) {
+        if !(row.starts_with("(\"") && row.ends_with("),") && row.matches(',').count() == 2) {
+            continue;
+        }
+        match added.iter().position(|a| *a == row) {
+            Some(i) => {
+                added.swap_remove(i);
+            }
+            None => out.push(Warning::RemovedEventKind {
+                row: row.trim_end_matches(',').to_string(),
+            }),
         }
     }
     out
@@ -787,8 +891,9 @@ fn parse_diff(text: &str) -> Vec<Hunk> {
 }
 
 /// Files changed on `head` since its merge-base with `base` (`git diff base...head`), with
-/// renames detected (`-M`) and file modes read from `--raw`, plus the added and removed text
-/// lines per file (`-U0 -a`). Prefer [`verdict`], which pins the revisions first.
+/// renames detected (`-M`, and `-l0`: no limit, which is otherwise a setting of the PC) and file
+/// modes read from `--raw`, plus the added and removed text lines per file (`-U0 -a`). Prefer
+/// [`verdict`], which pins the revisions first.
 pub(crate) fn collect_changes(
     repo: &Path,
     base: &str,
@@ -808,6 +913,7 @@ pub(crate) fn collect_changes(
             "-z",
             "--raw",
             "-M",
+            "-l0",
             &range,
             "--",
         ],
@@ -827,6 +933,7 @@ pub(crate) fn collect_changes(
             "--no-color",
             "-U0",
             "-M",
+            "-l0",
             "--src-prefix=a/",
             "--dst-prefix=b/",
             &range,
@@ -942,10 +1049,12 @@ pub fn verdict(repo: &Path, base: &str, head: &str) -> Result<Verdict> {
     let (changes, hunks) = collect_changes(repo, &base, &head)?;
     let (expected_fail_added, _removed) = expected_fail_changes(repo, &base, &head)?;
     let spec_files = spec_files_added(&changes);
+    let (old_tests, new_tests) = changed_tests(repo, &base, &head)?;
     let mut verdict = evaluate(
         &protected,
         &changes,
         &hunks,
+        &compare(&old_tests, &new_tests),
         &expected_fail_added,
         &spec_files,
     );
@@ -1012,13 +1121,14 @@ pub(crate) fn escape_controls(s: &str) -> String {
     out
 }
 
-/// Plain-language lines for reports: one line per blocker, then one per warning. Control
-/// characters in paths and lines are escaped ([`escape_controls`]).
+/// Plain-language lines for reports: one line per blocker, then one per warning, then one that
+/// counts what only moved. Control characters in paths and lines are escaped
+/// ([`escape_controls`]).
 pub fn render_plain(v: &Verdict) -> String {
-    if v.is_clean() {
-        return "Nothing needs approval and nothing looks suspicious.".to_string();
-    }
     let mut lines = Vec::new();
+    if v.is_clean() {
+        lines.push("Nothing needs approval and nothing looks suspicious.".to_string());
+    }
     for b in &v.needs_approval {
         lines.push(escape_controls(&match b {
             Blocker::ProtectedChanged { path, kind } => format!(
@@ -1037,19 +1147,34 @@ pub fn render_plain(v: &Verdict) -> String {
     }
     for w in &v.warnings {
         lines.push(escape_controls(&match w {
-            Warning::RemovedTest { path, line } => {
-                format!("Warning: a test was removed in `{path}`: {line}")
+            Warning::RemovedTest { path, name } => {
+                format!("Warning: a test was removed in `{path}`: {name}")
             }
-            Warning::IgnoredTest { path, line } => {
-                format!("Warning: a test was switched off in `{path}`: {line}")
+            Warning::ChangedOnMove { name, from, to } => {
+                format!("Warning: a test moved and changed: `{name}`, from `{from}` to `{to}`")
             }
+            Warning::IgnoredTest { path, name } => {
+                format!("Warning: a test was switched off in `{path}`: {name}")
+            }
+            Warning::UnreadTests { path } => format!(
+                "Warning: not every test in `{path}` could be read, so a removed one might not show here"
+            ),
             Warning::NewSleepOrRetry { path, line } => {
                 format!("Warning: a sleep or retry was added to tests in `{path}`: {line}")
             }
             Warning::NewLintSuppression { path, line } => {
                 format!("Warning: a lint was suppressed in `{path}`: {line}")
             }
+            Warning::RemovedEventKind { row } => format!(
+                "Warning: an event kind was taken off the list of all kinds ever declared: {row}"
+            ),
         }));
+    }
+    if v.moved != Moved::default() {
+        lines.push(format!(
+            "Moved to another file without a change: {} tests, and {} lines with a sleep, a retry or a lint suppression.",
+            v.moved.tests, v.moved.lines
+        ));
     }
     lines.join("\n")
 }
@@ -1057,6 +1182,7 @@ pub fn render_plain(v: &Verdict) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dev::test_compare::tests_in;
     use std::process::Command;
 
     /// The real protected-path list, so the tests cover the file as shipped.
@@ -1092,7 +1218,7 @@ mod tests {
     }
 
     fn eval(changes: &[FileChange]) -> Verdict {
-        evaluate(&protected(), changes, &[], &[], &[])
+        evaluate(&protected(), changes, &[], &Compared::default(), &[], &[])
     }
 
     fn pc(path: &str, kind: &str) -> Blocker {
@@ -1241,6 +1367,7 @@ mod tests {
             &protected(),
             &[toml_change.clone(), change(SPEC_TEST, ChangeKind::Added)],
             &[],
+            &Compared::default(),
             &added,
             &spec_files,
         );
@@ -1251,6 +1378,7 @@ mod tests {
             &protected(),
             std::slice::from_ref(&toml_change),
             &[],
+            &Compared::default(),
             &added,
             &[],
         );
@@ -1266,6 +1394,7 @@ mod tests {
             &protected(),
             std::slice::from_ref(&toml_change),
             &[],
+            &Compared::default(),
             &added,
             &["crates/lil-spec-tests/tests/other.rs".to_string()],
         );
@@ -1276,6 +1405,7 @@ mod tests {
             &protected(),
             &[toml_change],
             &[],
+            &Compared::default(),
             &[ef("n", "../lil-core/tests/x.rs")],
             &["crates/lil-core/tests/x.rs".to_string()],
         );
@@ -1285,7 +1415,14 @@ mod tests {
     #[test]
     fn expected_fail_file_is_relative_to_the_spec_crate_and_normalised() {
         let added = [ef("lil-spec-tests::foo::a", "./tests\\foo.rs")];
-        let v = evaluate(&protected(), &[], &[], &added, &[SPEC_TEST.to_string()]);
+        let v = evaluate(
+            &protected(),
+            &[],
+            &[],
+            &Compared::default(),
+            &added,
+            &[SPEC_TEST.to_string()],
+        );
         assert!(v.needs_approval.is_empty(), "{v:?}");
     }
 
@@ -1302,6 +1439,7 @@ mod tests {
             &protected(),
             &[change(EXPECTED_FAIL_PATH, ChangeKind::Modified)],
             &[],
+            &Compared::default(),
             &added,
             &[],
         );
@@ -1352,7 +1490,6 @@ mod tests {
             hunk(
                 path,
                 &[
-                    "    #[ignore = \"flaky\"]",
                     "    std::thread::sleep(Duration::from_millis(50));",
                     "    retry_until_ready();",
                     "#![allow(dead_code)]",
@@ -1360,17 +1497,25 @@ mod tests {
                     "#[expect(unused)]",
                     "let fine = 1;",
                 ],
-                &[
-                    "    #[test]",
-                    "    #[tokio::test(flavor = \"multi_thread\")]",
-                    "    proptest! {",
-                    "    let untouched = 2;",
-                ],
+                &["    let untouched = 2;"],
             ),
             // Non-Rust files are not scanned.
-            hunk("docs/notes.md", &["#[ignore]", "sleep("], &["#[test]"]),
+            hunk("docs/notes.md", &["#[allow(x)]", "sleep("], &[]),
         ];
-        let v = evaluate(&protected(), &[], &hunks, &[], &[]);
+        let test = |name: &str| format!("#[test]\nfn {name}() {{}}\n");
+        let tests = compare(
+            &tests_in(
+                path,
+                &format!(
+                    "{}#[tokio::test(flavor = \"multi_thread\")]\nasync fn flavored() {{}}\nproptest! {{\n{}}}\n{}",
+                    test("plain"),
+                    test("prop"),
+                    test("off")
+                ),
+            ),
+            &tests_in(path, &format!("#[ignore = \"flaky\"]\n{}", test("off"))),
+        );
+        let v = evaluate(&protected(), &[], &hunks, &tests, &[], &[]);
         assert!(v.needs_approval.is_empty());
         let p = || path.to_string();
         assert_eq!(
@@ -1378,19 +1523,19 @@ mod tests {
             vec![
                 Warning::RemovedTest {
                     path: p(),
-                    line: "#[test]".into()
+                    name: "plain".into()
                 },
                 Warning::RemovedTest {
                     path: p(),
-                    line: "#[tokio::test(flavor = \"multi_thread\")]".into()
+                    name: "flavored".into()
                 },
                 Warning::RemovedTest {
                     path: p(),
-                    line: "proptest! {".into()
+                    name: "prop".into()
                 },
                 Warning::IgnoredTest {
                     path: p(),
-                    line: "#[ignore = \"flaky\"]".into()
+                    name: "off".into()
                 },
                 Warning::NewSleepOrRetry {
                     path: p(),
@@ -1424,7 +1569,7 @@ mod tests {
             &[],
         );
         assert!(
-            evaluate(&protected(), &[], &[src], &[], &[])
+            evaluate(&protected(), &[], &[src], &Compared::default(), &[], &[])
                 .warnings
                 .is_empty()
         );
@@ -1435,7 +1580,7 @@ mod tests {
             &["mod tests {", "sleep(d);"],
             &[],
         );
-        let w = evaluate(&protected(), &[], &[inline], &[], &[]).warnings;
+        let w = evaluate(&protected(), &[], &[inline], &Compared::default(), &[], &[]).warnings;
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(matches!(w[0], Warning::NewSleepOrRetry { .. }));
 
@@ -1445,7 +1590,9 @@ mod tests {
             hunk("crates/lil-core/src/lib.rs", &["sleep(d);"], &[]),
         ];
         assert_eq!(
-            evaluate(&protected(), &[], &split, &[], &[]).warnings.len(),
+            evaluate(&protected(), &[], &split, &Compared::default(), &[], &[])
+                .warnings
+                .len(),
             1
         );
     }
@@ -1454,10 +1601,14 @@ mod tests {
     fn attribute_matching_ignores_whitespace() {
         let h = hunk(
             "crates/lil-core/src/lib.rs",
-            &["#[ allow ( dead_code ) ]", "#[ignore]"],
-            &["#[ test ]"],
+            &["#[ allow ( dead_code ) ]"],
+            &[],
         );
-        let v = evaluate(&protected(), &[], &[h], &[], &[]);
+        let tests = compare(
+            &tests_in(&h.path, "#[ test ]\nfn a() {}\n#[ test ]\nfn b() {}\n"),
+            &tests_in(&h.path, "#[ test ]\n#[ ignore ]\nfn b() {}\n"),
+        );
+        let v = evaluate(&protected(), &[], &[h], &tests, &[], &[]);
         assert_eq!(v.warnings.len(), 3, "{v:?}");
     }
 
@@ -1473,8 +1624,9 @@ mod tests {
             ],
             warnings: vec![Warning::IgnoredTest {
                 path: "a.rs".into(),
-                line: "#[ignore]".into(),
+                name: "off".into(),
             }],
+            moved: Moved::default(),
         };
         let text = render_plain(&v);
         assert!(
@@ -1482,10 +1634,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("t::n"), "{text}");
-        assert!(
-            text.contains("a.rs") && text.contains("#[ignore]"),
-            "{text}"
-        );
+        assert!(text.contains("a.rs") && text.contains("off"), "{text}");
         assert_eq!(text.lines().count(), 3, "{text}");
     }
 
@@ -1711,7 +1860,8 @@ Binary files a/bin.png and b/bin.png differ\n";
         let protected =
             Protected::parse(&std::fs::read_to_string(d.join(PROTECTED_PATHS_FILE)).unwrap())
                 .unwrap();
-        let v = evaluate(&protected, &changes, &hunks, &[], &[]);
+        let (old, new) = changed_tests(d, "main", "feature").unwrap();
+        let v = evaluate(&protected, &changes, &hunks, &compare(&old, &new), &[], &[]);
         assert_eq!(v.needs_approval.len(), 1, "{v:?}");
         assert_eq!(v.warnings.len(), 1, "{v:?}");
     }
@@ -1769,7 +1919,7 @@ Binary files a/bin.png and b/bin.png differ\n";
         assert!(hunks.iter().all(|h| h.path != "main-only.txt"));
 
         let p = Protected::parse("crates/lil-spec-tests/**\n").unwrap();
-        let v = evaluate(&p, &changes, &hunks, &[], &[]);
+        let v = evaluate(&p, &changes, &hunks, &Compared::default(), &[], &[]);
         assert_eq!(v.needs_approval.len(), 2, "{v:?}");
     }
 
@@ -1877,6 +2027,7 @@ Binary files a/bin.png and b/bin.png differ\n";
             &protected(),
             &[change(EXPECTED_FAIL_PATH, ChangeKind::Modified)],
             &[],
+            &Compared::default(),
             &added,
             &[spec_added("tests/dummy.rs")],
         );
@@ -1895,6 +2046,7 @@ Binary files a/bin.png and b/bin.png differ\n";
             &protected(),
             &[],
             &[],
+            &Compared::default(),
             &real,
             &[spec_added("tests/dummy.rs")],
         );
@@ -1911,6 +2063,7 @@ Binary files a/bin.png and b/bin.png differ\n";
             &protected(),
             &[],
             &[],
+            &Compared::default(),
             &one,
             &[spec_added("tests/newbin.rs")],
         );
@@ -1920,6 +2073,7 @@ Binary files a/bin.png and b/bin.png differ\n";
             &protected(),
             &[],
             &[],
+            &Compared::default(),
             &dir,
             &[spec_added("tests/newbin/main.rs")],
         );
@@ -1931,7 +2085,14 @@ Binary files a/bin.png and b/bin.png differ\n";
         let both_new = [spec_added("tests/newbin.rs"), spec_added("tests/other.rs")];
         // The file is new, but it is not the binary the name belongs to.
         let wrong_file = [ef("lil-spec-tests::newbin::t", "tests/other.rs")];
-        let v = evaluate(&protected(), &[], &[], &wrong_file, &both_new);
+        let v = evaluate(
+            &protected(),
+            &[],
+            &[],
+            &Compared::default(),
+            &wrong_file,
+            &both_new,
+        );
         assert_eq!(v.needs_approval.len(), 1, "{v:?}");
         // Names that do not have the `lil-spec-tests::<bin>::<test>` shape need approval.
         for name in [
@@ -1944,7 +2105,7 @@ Binary files a/bin.png and b/bin.png differ\n";
             "lil-spec-tests::a/b::t",
         ] {
             let e = [ef(name, "tests/newbin.rs")];
-            let v = evaluate(&protected(), &[], &[], &e, &both_new);
+            let v = evaluate(&protected(), &[], &[], &Compared::default(), &e, &both_new);
             assert_eq!(v.needs_approval.len(), 1, "{name}: {v:?}");
         }
     }
@@ -2046,13 +2207,13 @@ Binary files a/bin.png and b/bin.png differ\n";
         let dir = temp_repo();
         let d = dir.path();
         write(d, ".gitattributes", "*.rs -diff\n");
-        write(d, "crates/lil-core/tests/t.rs", "fn a() {}\n");
+        write(d, "crates/lil-core/tests/t.rs", "#[test]\nfn a() {}\n");
         commit_all(d, "base");
         git_in(d, &["checkout", "-q", "-b", "feature"]);
         write(
             d,
             "crates/lil-core/tests/t.rs",
-            "#[ignore]\n#[allow(dead_code)]\nfn a() {}\n",
+            "#[test]\n#[ignore]\n#[allow(dead_code)]\nfn a() {}\n",
         );
         commit_all(d, "ignore the test");
         let (_, hunks) = collect_changes(d, "main", "feature").unwrap();
@@ -2064,10 +2225,12 @@ Binary files a/bin.png and b/bin.png differ\n";
                 removed: vec![],
             }]
         );
+        let (old, new) = changed_tests(d, "main", "feature").unwrap();
         let v = evaluate(
             &Protected::parse("nothing/**\n").unwrap(),
             &[],
             &hunks,
+            &compare(&old, &new),
             &[],
             &[],
         );
@@ -2205,6 +2368,7 @@ Binary files a/bin.png and b/bin.png differ\n";
             &protected(),
             &[],
             &[],
+            &Compared::default(),
             &sneaky,
             &[spec_added("tests/FOO/main.rs")],
         );
@@ -2216,6 +2380,7 @@ Binary files a/bin.png and b/bin.png differ\n";
             &protected(),
             &[],
             &[],
+            &Compared::default(),
             &mirrored,
             &[spec_added("tests/foo.rs")],
         );
@@ -2227,6 +2392,7 @@ Binary files a/bin.png and b/bin.png differ\n";
             &protected(),
             &[],
             &[],
+            &Compared::default(),
             &wrong_added_case,
             &[spec_added("tests/Foo.rs")],
         );
@@ -2238,6 +2404,7 @@ Binary files a/bin.png and b/bin.png differ\n";
             &protected(),
             &[],
             &[],
+            &Compared::default(),
             &ok,
             &[spec_added("tests/FOO/main.rs")],
         );
@@ -2514,8 +2681,9 @@ Binary files a/bin.png and b/bin.png differ\n";
             ],
             warnings: vec![Warning::RemovedTest {
                 path: format!("t{ERASE}.rs"),
-                line: format!("fn {ERASE}t() {{}}"),
+                name: format!("{ERASE}t"),
             }],
+            moved: Moved::default(),
         };
         let text = render_plain(&v);
         assert!(

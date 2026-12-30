@@ -679,6 +679,7 @@ mod tests {
                 kind: "modified".into(),
             }],
             warnings: vec![],
+            moved: Default::default(),
         })
     }
 

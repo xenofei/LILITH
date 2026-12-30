@@ -196,6 +196,7 @@ pub(crate) fn blocker_lines(v: &Verdict) -> Vec<String> {
     let only_blockers = Verdict {
         needs_approval: v.needs_approval.clone(),
         warnings: Vec::new(),
+        moved: guard::Moved::default(),
     };
     guard::render_plain(&only_blockers)
         .lines()
@@ -948,6 +949,7 @@ mod tests {
                 kind: "modified".into(),
             }],
             warnings: vec![],
+            moved: Default::default(),
         })
     }
 
@@ -1650,6 +1652,7 @@ mod tests {
                     path: "crates/lil-core/src/lib.rs".into(),
                     line: "sleep(d);".into(),
                 }],
+                moved: Default::default(),
             })
         };
         assert_eq!(
