@@ -762,6 +762,58 @@ async fn a_run_records_whether_its_drive_was_merely_away() {
     assert!(f.learned().await.last_run.unwrap().away);
 }
 
+/// A backup that was saved, but whose second pass or clean-up failed, leaves a fault of the drive
+/// too: a run that then finds no drive doesn't count it as merely away. A second pass you
+/// cancelled is no fault, and a failed check is kept on its own.
+#[tokio::test] // spec: OPS-051, APP-134
+async fn a_failed_step_is_a_fault_that_a_run_without_the_drive_keeps() {
+    let _one = ONE.lock().await;
+    let f = Fixture::new().await;
+    for (step, args, away) in [
+        (Step::Check, Some(&["check"][..]), true),
+        (Step::SecondPass, Some(&["backup", "--parent"][..]), false),
+        (
+            Step::Retention,
+            Some(&["forget", "--keep-daily"][..]),
+            false,
+        ),
+        (Step::Prune, Some(&["prune"][..]), false),
+        (Step::SecondPass, None, true),
+    ] {
+        let failing: Vec<Value> = args.iter().map(|args| row(args, &[], 1)).collect();
+        f.script(&failing);
+        let mut ctx = f.ctx();
+        if args.is_none() {
+            let cancel = ctx.cancel.clone();
+            ctx.on_progress = Arc::new(move |at, _| {
+                if at == Phase::SecondPass {
+                    cancel.cancel();
+                }
+            });
+        }
+        let saved = run::backup(ctx, DST, run::TAG_MANUAL).await.unwrap();
+        assert_eq!(
+            (saved.outcome, saved.failed_step),
+            (RunOutcome::Ok, Some(step)),
+            "{saved:?}"
+        );
+        assert_eq!(saved.code.is_none(), args.is_none(), "{saved:?}");
+
+        // In the drawer, for one run and for the next.
+        *f.volume.lock().unwrap() = None;
+        for _ in 0..2 {
+            f.run().await;
+            let learned = f.learned().await;
+            let last = learned.last_run.unwrap();
+            assert_eq!(last.away, away, "{step:?}, {args:?}: {last:?}");
+            assert_eq!(learned.check_failed, step == Step::Check);
+        }
+        *f.volume.lock().unwrap() = Some(vec![DRIVE_DISK]);
+        f.script(&[]);
+        assert_eq!(f.run().await.code, None);
+    }
+}
+
 /// A failed prune doesn't undo the backup: the run stays `ok` and `last_run` names the step with
 /// its code and message. A failed check is recorded the same way and is due again at the next
 /// run, on the same twelfth; once it passes it isn't due again for 30 days, then reads the next

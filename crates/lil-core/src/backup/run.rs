@@ -1129,8 +1129,8 @@ async fn size(suite_db: &StateDb, id: &str, repo: PathBuf, diagnostics: &PlacedS
 }
 
 /// [`LastRun::away`] of `result`, a run to `record`: with `backup.destination_missing`, one more
-/// look at the volumes, since a broken repository on a connected drive has the same code. A
-/// failure of another kind before it stands, as does one that can't be read.
+/// look at the volumes, since a broken repository on a connected drive has the same code. What the
+/// run before it left stands ([`left_a_fault`]), as does a record that can't be read.
 async fn was_away(ctx: &RunCtx, record: &Record, db: &StateDb, result: &RunResult) -> bool {
     if result.code.as_deref() != Some(codes::BACKUP_DESTINATION_MISSING.code) {
         return false;
@@ -1142,11 +1142,21 @@ async fn was_away(ctx: &RunCtx, record: &Record, db: &StateDb, result: &RunResul
     }
     // A database that fails is reported when the run is recorded in it, next.
     let before = records::learned(db, &record.id).await;
-    before.is_ok_and(|learned| {
-        learned
-            .last_run
-            .is_none_or(|r| r.outcome != RunOutcome::Failed || r.away)
-    })
+    before.is_ok_and(|learned| !learned.last_run.is_some_and(|r| left_a_fault(&r)))
+}
+
+/// Whether `run` left a fault that only a run which succeeds clears: it failed, or a step after its
+/// backup did, and not because the drive was merely away. A step without a code is a second pass
+/// you cancelled. A failed check isn't asked for here: it is kept on its own
+/// ([`records::Learned::check_failed`]), with words of its own in the status, which a failed run
+/// would hide.
+fn left_a_fault(run: &LastRun) -> bool {
+    let step_failed = run.code.is_some()
+        && matches!(
+            run.failed_step,
+            Some(Step::SecondPass | Step::Retention | Step::Prune)
+        );
+    !run.away && (run.outcome == RunOutcome::Failed || step_failed)
 }
 
 /// Records `result`, a run to `record`, as the destination's `last_run` (and `last_ok`, and the

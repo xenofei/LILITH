@@ -381,8 +381,8 @@ pub struct LastRun {
     /// The first [`ITEMS_LISTED`] of them, as token paths.
     pub files_unread: Vec<String>,
     /// It didn't find the drive, and the drive was merely away ([`super::drive::away`]) when that
-    /// was recorded, with no other failure waiting for a run that succeeds: the status forgives it
-    /// once another drive has a later backup. Never in an answer; `false` in a record from before
+    /// was recorded, with no fault from before waiting for a run that succeeds: the status forgives
+    /// it once another drive has a later backup. Never in an answer; `false` in a record from before
     /// it.
     #[serde(default)]
     pub away: bool,

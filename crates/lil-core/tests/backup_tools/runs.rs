@@ -252,6 +252,68 @@ fn only_an_unplugged_drive_is_left_out_and_forgiven() {
     fx.stop();
 }
 
+/// A drive whose backup was saved but whose second pass, clean-up or check failed, then in the
+/// drawer: the status goes on saying that something is wrong, also after a run that finds no drive
+/// and the other drive's later backup. A failed check keeps its own words; the others are a failed
+/// backup to a drive that has to be connected again, until a run to it succeeds.
+#[test] // spec: APP-134, OPS-080, OPS-085
+fn a_failed_step_isnt_forgotten_with_the_drive_in_the_drawer() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let (first, second) = add_two_drives(&fx, &mut app);
+    let repo = fx.drive.root.join(BACKUPS_FOLDER).join(REPO_ID);
+    let repo = repo.display().to_string();
+    let to = |app: &mut TestApp, id: &Value| {
+        fx.clock.advance(Duration::from_secs(60));
+        run_backup_with(app, json!({"destination": id}))
+    };
+    let failed = "Last backup failed: open the Backups panel to see why";
+    for (step, args, before, after) in [
+        (
+            "check",
+            &["check"][..],
+            "The last check of ",
+            ("warning", "The last check of "),
+        ),
+        (
+            "second pass",
+            &["backup", "--parent"][..],
+            "Backed up ",
+            ("failed", failed),
+        ),
+        (
+            "prune",
+            &["prune"][..],
+            "Old backups on ",
+            ("failed", failed),
+        ),
+    ] {
+        let args: Vec<&str> = args.iter().copied().chain([repo.as_str()]).collect();
+        fx.drive.script(&[row(&args, &[], 1)]);
+        let job = to(&mut app, &first);
+        assert_eq!(job["status"], "succeeded", "{step}: {job}");
+        let s = status(&mut app);
+        assert_eq!(s["destinations"][0]["last_run"]["failed_step"], step);
+        assert_eq!(s["state"], "warning", "{step}: {s}");
+        assert!(s["line"].as_str().unwrap().starts_with(before), "{s}");
+
+        fx.drive.mounted.store(false, Ordering::SeqCst);
+        let job = to(&mut app, &first);
+        assert_eq!(job["error"]["code"], "backup.destination_missing", "{job}");
+        assert_eq!(to(&mut app, &second)["status"], "succeeded");
+        let s = status(&mut app);
+        assert_eq!(s["state"], after.0, "{step}: {s}");
+        assert!(s["line"].as_str().unwrap().starts_with(after.1), "{s}");
+
+        fx.drive.mounted.store(true, Ordering::SeqCst);
+        fx.drive.script(&[]);
+        assert_eq!(to(&mut app, &first)["status"], "succeeded");
+        assert_eq!(status(&mut app)["state"], "ok", "{step}");
+    }
+    drop(app);
+    fx.stop();
+}
+
 /// One run to two connected drives, the repository of one being broken (restic's exit code 10): the
 /// state is `failed`, whichever of them stands first in `suite.toml`, though the other's backup is
 /// saved, and later when it is the second.
