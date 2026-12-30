@@ -369,7 +369,7 @@ fi
 exit 0
 "##;
 
-/// Line 2 of [`PRE_COMMIT_V1`], by which `lil doctor` recognises the suite's hook (PF-31).
+/// Line 2 of [`PRE_COMMIT_V1`], by which `lil doctor` recognises the suite's hook.
 pub const PRE_COMMIT_MARKER: &str = "# lilith-pre-commit v1";
 
 /// The first project of every new workspace, its default project (ARCH-098, CORE-182).
@@ -581,7 +581,7 @@ pub fn register_workspace_tools(
 
 /// `workspaces.list`'s entries (module docs); `served` is the id of the workspace this core
 /// serves. No `suite.toml` registers none; one that can't be read or isn't valid is the
-/// message of a `store.io` error, as the workspace tools that write it give (review M4).
+/// message of a `store.io` error, as the workspace tools that write it give.
 fn listed(env: &Env, served: Option<&str>) -> Result<Vec<WorkspaceListed>, String> {
     let file = env.suite_toml_to_read();
     let text = match env.read_suite_toml() {
@@ -626,7 +626,7 @@ fn listed(env: &Env, served: Option<&str>) -> Result<Vec<WorkspaceListed>, Strin
         }
         let is_default = default.as_deref() == Some(key.as_str());
         let entry = match std::fs::canonicalize(registered) {
-            // A file at the registered path is the wrong type, not missing (review M5).
+            // A file at the registered path is the wrong type, not missing.
             Ok(canonical) if !canonical.is_dir() => {
                 let path = strip_verbatim(&canonical);
                 check_workspace(&path);
@@ -1558,7 +1558,7 @@ mod tests {
     }
 
     /// The hook is LF only (`sh` reads a CR as part of a word), Git for Windows runs it (line
-    /// 1 `#!/bin/sh`), and `lil doctor` recognises it (line 2, PF-31).
+    /// 1 `#!/bin/sh`), and `lil doctor` recognises it (line 2).
     #[test] // spec: ARCH-086
     fn the_hook_is_lf_with_its_shebang_and_marker() {
         assert!(!PRE_COMMIT_V1.contains('\r'));

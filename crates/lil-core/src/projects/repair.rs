@@ -14,31 +14,30 @@
 //! - [`accept_move`] (on a `moved` asset whose old place is confirmed empty on disk, whatever
 //!   the index says: its attributes give `NotFound`, so a folder that can't be read or listed,
 //!   or a file at that name, refuses too; else `repair.not_needed`, saying what to remove or
-//!   rename; rulings T8 R1, R2-1, M-b): (1) appends a redirect
-//!   from the old place to the folder, unless the newest redirect from the old place already
-//!   leads there; (2) renames the manifest file to `<asset_id>.manifest.json` when it carries
-//!   another name; (3) sets the manifest's `project` and `asset_id` to the folder. Each step is
-//!   skipped when done, so a retry after a crash before or during step (3) finishes the work
-//!   and writes no second redirect (P4b-R34). A retry after a crash *past* step (3) (the
-//!   manifest edit landed, the call failed after it) finds the asset healthy and answers
-//!   `repair.not_needed`: the work is done, and no `moved` event is published again (ruling
-//!   T8 M2). Dependents aren't rewritten: they resolve through the redirect. Then the index
-//!   drops the old place's rows, a folder the move left behind (ruling T8 I2), also when step
+//!   rename): (1) appends a redirect from the old place to the folder, unless the newest
+//!   redirect from the old place already leads there; (2) renames the manifest file to
+//!   `<asset_id>.manifest.json` when it carries another name; (3) sets the manifest's `project`
+//!   and `asset_id` to the folder. Each step is skipped when done, so a retry after a crash
+//!   before or during step (3) finishes the work and writes no second redirect (P4b-R34). A
+//!   retry after a crash *past* step (3) (the manifest edit landed, the call failed after it)
+//!   finds the asset healthy and answers `repair.not_needed`: the work is done, and no `moved`
+//!   event is published again. Dependents aren't rewritten: they resolve through the redirect.
+//!   Then the index drops the old place's rows, a folder the move left behind, also when step
 //!   (3) found its work done.
 //! - [`make_independent`] (on a `copy` or `duplicate_uuid` asset, else `repair.not_needed`):
 //!   renames the manifest file as (2), then gives the manifest a fresh `creation_uuid` from the
 //!   store's id source and sets its `project` and `asset_id` to the folder. "That copy" is the
 //!   one to change (CORE-154): the one agreeing folder of a group whose other members are its
 //!   copies is refused with `repair.not_needed`, naming the copies; when every folder of the
-//!   group agrees, or none does, any of them may be chosen (ruling T8 I1).
+//!   group agrees, or none does, any of them may be chosen.
 //!
 //! - [`restored_as`] (P4b-R39; CORE-037): after `trash.restore {to}` moved a whole asset's
 //!   folder from the trash to `projects/<p>/assets/<to>/`, the same three steps as an accepted
 //!   move, in the same order (P4b-R34): (1) appends the redirect `<p>/<old id>` →
 //!   `<p>/<to>`, unless the newest redirect from the old id already leads there, or old refs to
-//!   the old id already reach a live asset with another creation UUID (FR1, the accept-move
-//!   chain check [`old_refs`]) or a live folder of this asset at another place, such as a copy
-//!   put back at the old name (plan 4c follow-up): then no redirect is written and the asset is
+//!   the old id already reach a live asset with another creation UUID (the accept-move chain
+//!   check [`old_refs`]) or a live folder of this asset at another place, such as a copy put
+//!   back at the old name (plan 4c follow-up): then no redirect is written and the asset is
 //!   restored all the same; (2) renames
 //!   the manifest file to `<to>.manifest.json`; (3) sets the manifest's `asset_id` to `to`
 //!   (only while it is still the old id). Each step is skipped when done. The folder moves
@@ -49,21 +48,21 @@
 //!
 //! Both decide and write under the lock of the folder's creation UUID
 //! ([`Store::creation_uuid_lock`]), taken after a first look and followed by a second one, so
-//! two repairs of one group of folders never both act on the same view (ruling T8 M3). When the
-//! second look shows another UUID (an outside edit in between), the lock is released and the
-//! two looks are taken again under the new UUID's lock, at most twice more; then the call is
-//! refused with `store.hash_conflict` (ruling T8 A-L3).
+//! two repairs of one group of folders never both act on the same view. When the second look
+//! shows another UUID (an outside edit in between), the lock is released and the two looks are
+//! taken again under the new UUID's lock, at most twice more; then the call is refused with
+//! `store.hash_conflict`.
 //!
-//! `accept_move` never sends one asset's refs to another (rulings T8 A-H1, A-RM1, A-RM2): a
-//! folder whose old place another asset's folder (another creation UUID, or none) also names is
-//! `invalid` in the index, and the refusal names the other claimants (suggesting only a valid
-//! name, A-RL1); and before its redirect, holding the lock of the old name
-//! ([`Store::redirect_from_lock`], taken last), it follows where old refs to that name lead now:
-//! a chain that ends at a live asset folder with another creation UUID refuses, naming that
-//! asset, and so does one that ends in the trash (`asset.trashed`), naming the entry; a chain
-//! that ends nowhere (`target_missing`) or loops (`cycle`) is fine. The
-//! manifest edit re-checks that the manifest still has the creation UUID (and, for a move, the
-//! place) the decision was made on; one changed meanwhile is `store.hash_conflict`.
+//! `accept_move` never sends one asset's refs to another: a folder whose old place another
+//! asset's folder (another creation UUID, or none) also names is `invalid` in the index, and the
+//! refusal names the other claimants (suggesting only a valid name); and before its redirect,
+//! holding the lock of the old name ([`Store::redirect_from_lock`], taken last), it follows
+//! where old refs to that name lead now: a chain that ends at a live asset folder with another
+//! creation UUID refuses, naming that asset, and so does one that ends in the trash
+//! (`asset.trashed`), naming the entry; a chain that ends nowhere (`target_missing`) or loops
+//! (`cycle`) is fine. The manifest edit re-checks that the manifest still has the creation UUID
+//! (and, for a move, the place) the decision was made on; one changed meanwhile is
+//! `store.hash_conflict`.
 
 use lil_platform::fs::Probe;
 use lil_protocol::ErrorBody;
@@ -260,8 +259,8 @@ async fn settled_row(index: &Index, store: &Store, here: &Name) -> Result<AssetR
 /// How many times a repair takes the UUID lock again when the second look shows another UUID.
 const LOCK_RETRIES: usize = 2;
 
-/// The folder's row decided under the lock of its creation UUID (module docs; rulings T8 M3,
-/// A-L3), with the lock's guard; `None` when the folder has no creation UUID.
+/// The folder's row decided under the lock of its creation UUID (module docs), with the lock's
+/// guard; `None` when the folder has no creation UUID.
 ///
 /// # Errors
 /// `store.hash_conflict` when the UUID changes between the two looks every time; the errors
@@ -307,8 +306,8 @@ fn place_of(row: &AssetRow) -> String {
 
 /// The other live disagreeing folders, in a group or alone, whose manifests name the same
 /// place as `row` (without regard to case) with another creation UUID or none: the other
-/// claimants of an `invalid` folder (rulings T8 A-H1, A-RM1). Every disagreeing folder needs a
-/// repair, so the index's repair rows hold them all (a gone folder has none).
+/// claimants of an `invalid` folder. Every disagreeing folder needs a repair, so the index's
+/// repair rows hold them all (a gone folder has none).
 async fn claimants(index: &Index, row: &AssetRow) -> Result<Vec<String>, ErrorBody> {
     if !row.manifest_parses || agrees(row) || uuid_key(row).is_none() {
         return Ok(Vec::new());
@@ -332,11 +331,11 @@ async fn claimants(index: &Index, row: &AssetRow) -> Result<Vec<String>, ErrorBo
         .collect())
 }
 
-/// The refusal of a folder whose old place other assets' folders (`others`) also name (ruling
-/// T8 A-RL1): it reads right for one or several, and suggests only a valid name: the place's
-/// canonical lowercase spelling, or, when even that isn't a valid `<project>/<asset_id>`, that
-/// a valid name comes first. The words come first and the places last, each on its own line:
-/// the diagnostics store cuts a path to the end of its line (Appendix M "App reports").
+/// The refusal of a folder whose old place other assets' folders (`others`) also name: it reads
+/// right for one or several, and suggests only a valid name: the place's canonical lowercase
+/// spelling, or, when even that isn't a valid `<project>/<asset_id>`, that a valid name comes
+/// first. The words come first and the places last, each on its own line: the diagnostics store
+/// cuts a path to the end of its line (Appendix M "App reports").
 fn claimants_refusal(place: &str, others: &[String]) -> String {
     let canonical = place.to_ascii_lowercase();
     let valid = canonical
@@ -429,8 +428,8 @@ fn changed(rel: &WsPath) -> StoreError {
     }
 }
 
-/// Where old refs to `from` lead now, for a redirect from it to the folder `to` (FR1: a
-/// redirect never sends one asset's refs to another; rulings T8 A-H1, A-RM2, A-R2M1).
+/// Where old refs to `from` lead now, for a redirect from it to the folder `to` (a redirect
+/// never sends one asset's refs to another).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OldRefs {
     /// Nowhere that matters: no live asset, a loop or a missing end, or this very folder.
@@ -479,7 +478,7 @@ pub async fn old_refs(
                 .map_err(|e| e.to_error(""))?
                 .and_then(|r| uuid_key(&r));
             // The same asset only when both creation UUIDs are there and equal: two legacy
-            // assets (none) are never taken for one (re-check RL-2).
+            // assets (none) are never taken for one.
             let same_asset = matches!(
                 (end_uuid.as_deref(), uuid),
                 (Some(end), Some(here)) if end == here
@@ -501,8 +500,8 @@ pub struct RestoredAs {
     /// Whether this call appended `<p>/<old>` → `<p>/<to>`.
     pub redirect_written: bool,
     /// The live asset that old refs keep reaching, when the redirect was left out for it: one
-    /// with another creation UUID (FR1), or one with this asset's own at another folder, such as
-    /// a copy put back at the old name (plan 4c follow-up).
+    /// with another creation UUID, or one with this asset's own at another folder, such as a
+    /// copy put back at the old name (plan 4c follow-up).
     pub kept_by: Option<Name>,
 }
 
@@ -543,7 +542,7 @@ pub async fn accept_move(
     // Whatever the index believes, the old place must be confirmed empty on disk (its
     // attributes give `NotFound`, the ghost clean-up's predicate); anything else, a folder (even
     // an empty one or one that can't be read), a file or an error, means this is no move, and
-    // nothing is written (rulings T8 R1, R2-1). A listing only spells the name in the message.
+    // nothing is written. A listing only spells the name in the message.
     let (root, (p, a)) = (store.root().to_path_buf(), from.clone());
     let there = tokio::task::spawn_blocking(move || asset_folder_on_disk(&root, &p, &a))
         .await
@@ -579,10 +578,9 @@ pub async fn accept_move(
     let newest_to = resolver.newest_from(&from.0, &from.1).map(|r| r.to.clone());
     let present = newest_to.as_ref() == Some(&to);
     // Old refs to the old name already lead somewhere else: never to another live asset, nor
-    // over an asset in the trash (ruling T8 A-RM2); a chain that ends nowhere (`target_missing`)
-    // or loops (`cycle`) is fine.
-    // Resolved also with no redirect from the old name: an asset trashed there through the
-    // suite answers `asset.trashed` too (one rule for both trashed cases, ruling T8 A-R2M1).
+    // over an asset in the trash; a chain that ends nowhere (`target_missing`) or loops
+    // (`cycle`) is fine. Resolved also with no redirect from the old name: an asset trashed
+    // there through the suite answers `asset.trashed` too (one rule for both trashed cases).
     let end = if present {
         OldRefs::Free
     } else {
@@ -685,7 +683,7 @@ pub async fn restored_as(
     let from: Name = (project.to_string(), old_id.to_string());
     let to: Name = (project.to_string(), new_id.to_string());
     let dir = dir_of(&to)?;
-    // The restored folder's creation UUID, for the chain check (FR1).
+    // The restored folder's creation UUID, for the chain check.
     let uuid = {
         let names = {
             let (probe, at) = (store.probe().clone(), dir.abs(store.root()));
@@ -716,9 +714,9 @@ pub async fn restored_as(
         found
     };
     // (1) The redirect, under the old name's lock, as an accepted move appends it, unless old
-    // refs to the old name already reach another live asset (FR1, the accept-move check) or a
-    // live folder of this asset itself, such as a copy put back at the old name: that folder
-    // keeps them (plan 4c follow-up).
+    // refs to the old name already reach another live asset (the accept-move check) or a live
+    // folder of this asset itself, such as a copy put back at the old name: that folder keeps
+    // them (plan 4c follow-up).
     let mut kept_by = None;
     let written = {
         let from_lock = store.redirect_from_lock(&from.0, &from.1);

@@ -32,21 +32,19 @@
 //! (`trash.restore_conflict` for a taken name). What `to` is depends on the entry:
 //! - a whole asset folder (`projects/<p>/assets/<a>`, as `asset.trash` leaves it): `to` is a
 //!   free asset id (`params.invalid` otherwise). `registry/redirects.yaml` must be readable
-//!   first (its error, `manifest.needs_repair` for one that doesn't parse, and nothing moves;
-//!   review M-4). Holding the version lock of `<p>/<to>`, the
-//!   folder moves to `projects/<p>/assets/<to>/`, read-only re-applied where hashes match, and
-//!   `projects::repair::restored_as` appends the redirect `<p>/<a>` → `<p>/<to>` (unless old
-//!   refs to `<p>/<a>` already reach a live asset with another creation UUID: then none, and
-//!   `warnings` says so; FR1) (`by` the
-//!   caller, and `actor` the caller's, as `asset.accept_move` writes one), renames the
-//!   manifest to `<to>.manifest.json` and sets its `asset_id` to `to`. A crash after the move
-//!   leaves an asset the index lists as `moved`, which `asset.accept_move` finishes without a
-//!   second redirect. `{kind: "moved", from, to}` is published on the asset's topic at its old
-//!   name (not announced on `workspace`; not at all while a live asset answers to the old
-//!   name), then at its new name, and on `project:<p>`. When `<p>/<to>` is some redirect's
-//!   `from`, the result's
-//!   `warnings` say old refs to that name will now reach this asset (ARCH-125, as for an import;
-//!   it never blocks);
+//!   first (its error, `manifest.needs_repair` for one that doesn't parse, and nothing moves).
+//!   Holding the version lock of `<p>/<to>`, the folder moves to `projects/<p>/assets/<to>/`,
+//!   read-only re-applied where hashes match, and `projects::repair::restored_as` appends the
+//!   redirect `<p>/<a>` → `<p>/<to>` (unless old refs to `<p>/<a>` already reach a live asset with
+//!   another creation UUID: then none, and `warnings` says so) (`by` the caller, and `actor` the
+//!   caller's, as `asset.accept_move` writes one), renames the manifest to `<to>.manifest.json`
+//!   and sets its `asset_id` to `to`. A crash after the move leaves an asset the index lists as
+//!   `moved`, which `asset.accept_move` finishes without a second redirect.
+//!   `{kind: "moved", from, to}` is published on the asset's topic at its old name (not announced
+//!   on `workspace`; not at all while a live asset answers to the old name), then at its new name,
+//!   and on `project:<p>`. When `<p>/<to>` is some redirect's `from`, the result's `warnings` say
+//!   old refs to that name will now reach this asset (ARCH-125, as for an import; it never
+//!   blocks);
 //! - a resource file (`<kind>/<id>.json`, under `library/resources/` in a workspace): `to` is
 //!   the new resource id; the file comes back as `<kind>/<to>.json` with `to` as its `id`
 //!   inside, a targeted edit by the `ResourceIds` service `server` wires (`state.unavailable`
@@ -202,7 +200,7 @@ struct RestoreResult {
     /// The restored path, relative to the scope's root, with `/` separators.
     path: String,
     /// ARCH-125's warning for a whole asset restored under a new id that is a redirect's
-    /// `from`, as `asset.import` and `asset.accept_move` give it (audit L-2); absent when none.
+    /// `from`, as `asset.import` and `asset.accept_move` give it; absent when none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
 }
@@ -429,7 +427,7 @@ fn resource_rewrite(services: &AssetServices, to: &str) -> Result<RestoreRewrite
 }
 
 /// A workspace restore; a whole asset restored under a new id adds ARCH-125's takeover warning
-/// to `warnings` (audit L-2).
+/// to `warnings`.
 async fn restore_workspace(
     ctx: &CallCtx,
     services: &AssetServices,
@@ -481,9 +479,8 @@ async fn restore_workspace(
                      characters)"
                 )));
             }
-            // The redirects file must be readable before anything moves (review M-4): the
-            // restore appends to it. A crash after the move is still finished by
-            // `asset.accept_move` (module docs).
+            // The redirects file must be readable before anything moves: the restore appends to
+            // it. A crash after the move is still finished by `asset.accept_move` (module docs).
             {
                 let resolver = Resolver::load(&open.index, store)
                     .await
@@ -508,7 +505,7 @@ async fn restore_workspace(
             // The old name's topic first, unannounced (Appendix J), as `asset.accept_move`;
             // not while an asset answers to the old name: old refs reach another one
             // (`kept_by`), or the index holds a live row there (a copy of this very asset put
-            // back, audit M-2), or the index can't say: that asset didn't move.
+            // back), or the index can't say: that asset didn't move.
             let old_is_free = done.kept_by.is_none()
                 && matches!(open.index.asset(&project, &old_id).await, Ok(None));
             if old_is_free {
@@ -523,9 +520,9 @@ async fn restore_workspace(
             // Old refs to the new name (a redirect's `from`) now reach this asset: warn, as an
             // import onto it does (ARCH-125). The redirect just written leaves from the old id.
             warnings.extend(takeover_warnings_for(store, &project, to).await);
-            // FR1: old refs to the old id already reach another live asset, or a live folder of
-            // this asset, so no redirect was added (`projects::repair::restored_as`). One at the
-            // old name itself isn't named as where they keep reaching.
+            // Old refs to the old id already reach another live asset, or a live folder of this
+            // asset, so no redirect was added (`projects::repair::restored_as`). One at the old
+            // name itself isn't named as where they keep reaching.
             if let Some((p, a)) = &done.kept_by {
                 let at_old_name =
                     p.eq_ignore_ascii_case(&project) && a.eq_ignore_ascii_case(&old_id);

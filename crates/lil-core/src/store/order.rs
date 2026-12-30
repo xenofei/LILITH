@@ -8,7 +8,7 @@
 //! outputs and before the manifest edit leaves them where they are: they become orphans,
 //! listed by [`Store::orphans`], and nothing is ever deleted.
 //!
-//! Once the manifest edit has succeeded the operation is recorded (ruling Q31): the jobs log
+//! Once the manifest edit has succeeded the operation is recorded (ruling P2b-R31): the jobs log
 //! line, the `progress.md` entry and the fail points after the manifest are best-effort. A
 //! failure there is logged and returned in [`CommitReport::warnings`], never as the commit's
 //! error, and the index step always runs.
@@ -101,7 +101,7 @@ pub struct CommitReport {
     /// The `seq` of the jobs log line.
     pub job_seq: Option<u64>,
     /// What failed after the manifest edit (the jobs log line, the `progress.md` entry, a fail
-    /// point): the operation is recorded all the same (ruling Q31).
+    /// point): the operation is recorded all the same (ruling P2b-R31).
     pub warnings: Vec<String>,
 }
 
@@ -275,7 +275,7 @@ impl Store {
     ///    entry of `op.removed` and one `Written` event per entry of `op.moved`, with its hash
     ///    and identity as given.
     ///
-    /// Steps 3–5 and the fail points after step 2 are best-effort (ruling Q31): a failure is
+    /// Steps 3–5 and the fail points after step 2 are best-effort (ruling P2b-R31): a failure is
     /// logged and listed in [`CommitReport::warnings`], the later steps still run, and step 5
     /// always runs.
     ///
@@ -404,7 +404,7 @@ impl Store {
                 return Err(e);
             }
         };
-        // From here on the operation is recorded: what fails is a warning (ruling Q31).
+        // From here on the operation is recorded: what fails is a warning (ruling P2b-R31).
         let mut warnings = Vec::new();
         let mut warn = |step: &str, e: &StoreError| {
             tracing::warn!(manifest = %subject, step, error = %e, "a step after the manifest edit failed; the operation is recorded");

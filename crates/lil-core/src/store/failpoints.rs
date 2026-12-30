@@ -443,9 +443,9 @@ pub fn armed(channel: &Channel, build_channel: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// QA1 M1: the test kit's list (what the spec tests arm) and the core's (what `parse`
-    /// accepts) are equal, now that Task 16 added `caps.after_reserve`. A spec that names a
-    /// point the core lacks arms nothing at all, so a drift would silently test nothing.
+    /// The test kit's list (what the spec tests arm) and the core's (what `parse` accepts) are
+    /// equal, now that Task 16 added `caps.after_reserve`. A spec that names a point the core
+    /// lacks arms nothing at all, so a drift would silently test nothing.
     #[test] // spec: QA-066
     fn the_core_and_test_kit_fail_point_lists_agree() {
         let kit = lil_testkit::failpoints::NAMES;

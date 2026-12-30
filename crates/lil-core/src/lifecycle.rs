@@ -321,7 +321,7 @@ impl Lifecycle {
         inner.apps = inner.apps.saturating_sub(1);
     }
 
-    /// A counted connection closed (or stopped counting: a refused one, ruling P23).
+    /// A counted connection closed (or stopped counting: a refused one).
     pub fn connection_closed(&self) {
         {
             let mut inner = self.shared.lock();

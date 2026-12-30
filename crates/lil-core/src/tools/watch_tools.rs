@@ -22,11 +22,11 @@
 //! one, is an agent edit; from an app (`ui:*`) or `cli` without `by` it stays a human edit.
 //! `by` is asserted by the caller, so it is checked before anything is reconciled, and a
 //! refused call records nothing (`params.invalid`): `by.kind` is never `owner` (a change of
-//! yours needs no `by`) or `core` (the core never reports through this tool; audit L3), an
-//! agent caller's `by` has its own kind (Claude Code can't report as the assistant), and each
-//! of its ids is at most [`ACTOR_ID_MAX`] characters. Known limit: `lil` run from a shell an agent opened connects as `cli`
-//! (ARCH-047), so its report without `by` is recorded as yours; the plugin's hook passes `by`
-//! for Claude Code's own writes.
+//! yours needs no `by`) or `core` (the core never reports through this tool), an agent
+//! caller's `by` has its own kind (Claude Code can't report as the assistant), and each of its
+//! ids is at most [`ACTOR_ID_MAX`] characters. Known limit: `lil` run from a shell an agent
+//! opened connects as `cli` (ARCH-047), so its report without `by` is recorded as yours; the
+//! plugin's hook passes `by` for Claude Code's own writes.
 
 use lil_protocol::codes::PARAMS_INVALID;
 use lil_protocol::{CallerKind, EffectClass, ErrorBody};

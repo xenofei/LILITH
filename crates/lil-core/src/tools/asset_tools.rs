@@ -68,19 +68,18 @@
 //!   moves), `Store::seal` seals it with that manifest as the snapshot, and the call
 //!   leaves a sealed-version plan that carries the guard. Its manifest edit applies
 //!   `plan_signoff` again to the manifest as it is then, writes `hashes` for every sealed file
-//!   (derived and `source/**` files too, ruling Q17), and fails with `store.hash_conflict`
-//!   unless the chosen files' hashes agree with the sealed ones and the `v<version>/` keys of
-//!   `hashes` are exactly the sealed files. The sealed files (and the snapshot) reach the index
-//!   through `commit.moved`, after the manifest edit. `ref` carries the version's content hash
-//!   (ARCH-042). Sign-off isn't destructive, so an agent may do it (CORE-051). It takes
-//!   exactly one of `files` and `takes` (`params.invalid` otherwise; Appendix H "Takes"):
-//!   with `takes`, `pipeline::chosen_files` chooses each take's primary, then the takes'
-//!   companions, and `signed_off` records `takes` and `companions`. With `review_view`, from a
-//!   `ui:*` caller, the call leaves the pick log's lines (one per signed take,
-//!   `tools::pick_log`) for after its Record stage, which starts them only once the sign-off is
-//!   recorded. A name in `files` with a `/` is the file's path in the asset or run folder; a
-//!   bare name must name exactly one file (`params.invalid` otherwise). Only files at the top
-//!   of the run folder can be signed off: a file in a folder inside it is `params.invalid`.
+//!   (derived and `source/**` files too), and fails with `store.hash_conflict` unless the chosen
+//!   files' hashes agree with the sealed ones and the `v<version>/` keys of `hashes` are exactly
+//!   the sealed files. The sealed files (and the snapshot) reach the index through `commit.moved`,
+//!   after the manifest edit. `ref` carries the version's content hash (ARCH-042). Sign-off isn't
+//!   destructive, so an agent may do it (CORE-051). It takes exactly one of `files` and `takes`
+//!   (`params.invalid` otherwise; Appendix H "Takes"): with `takes`, `pipeline::chosen_files`
+//!   chooses each take's primary, then the takes' companions, and `signed_off` records `takes` and
+//!   `companions`. With `review_view`, from a `ui:*` caller, the call leaves the pick log's lines
+//!   (one per signed take, `tools::pick_log`) for after its Record stage, which starts them only
+//!   once the sign-off is recorded. A name in `files` with a `/` is the file's path in the asset or
+//!   run folder; a bare name must name exactly one file (`params.invalid` otherwise). Only files at
+//!   the top of the run folder can be signed off: a file in a folder inside it is `params.invalid`.
 //!   With `overrides: "<version>"` (CORE-052; P4b-R38) the sign-off overrides that automatic
 //!   sign-off (`pipeline::plan_signoff_with`): the version's `signed_off.by` must be `auto`
 //!   (`params.invalid` otherwise, also for a version overridden already), and its run is
@@ -130,7 +129,7 @@
 //!   left open signs off later by the usual rule. An unknown version is `asset.unknown`. A
 //!   restore writes no pick-log line. A restore whose Record stage failed leaves its run open
 //!   with a sealed, unrecorded `v<target>/`: a retry of the same restore adopts that run and
-//!   signs it off as its target (the seal adopts the folder, ruling Q31) instead of making a
+//!   signs it off as its target (the seal adopts the folder, ruling P2b-R31) instead of making a
 //!   new run, keeping the `restored` reason and event. It adopts the run only while its target
 //!   is above the approved version; once a later sign-off has passed it, the retry makes a new
 //!   run as any restore does, and the leftover run stays open with its unrecorded folder (an
@@ -147,8 +146,8 @@
 //!   when a plain sign-off of another run rejects it.
 //! - **`asset.request_signoff`** moves the status to `in_review` (CORE-053) with a manifest
 //!   edit; an asset already `in_review` is left as it is, and an `approved`, `exported` or
-//!   `released` asset with an open (kept) run takes `CandidateRun` first (ruling Q23). It is not a Record branch, so it
-//!   writes no `progress.md` entry.
+//!   `released` asset with an open (kept) run takes `CandidateRun` first. It is not a Record
+//!   branch, so it writes no `progress.md` entry.
 //! - **`asset.pin_input`** needs a ref that parses (`ref.invalid`; a candidate ref is never an
 //!   input), whose target need not exist on this machine. Its target is resolved through
 //!   `projects::Resolver` (ARCH-125): the project it lives in now decides the `links` source
@@ -226,9 +225,9 @@
 //!
 //! Imported file names are untrusted (ARCH-060): results list them as
 //! `files: [{name, untrusted: true}]`, and summaries never repeat them. A name must be one path
-//! component the workspace accepts, without `#` (ruling Q8). Changes are published on the
-//! asset's topic: `{kind: "manifest"}` and `{kind: "status", status}`; the Record stage
-//! publishes the candidate runs and sealed versions.
+//! component the workspace accepts, without `#`. Changes are published on the asset's topic:
+//! `{kind: "manifest"}` and `{kind: "status", status}`; the Record stage publishes the candidate
+//! runs and sealed versions.
 //!
 //! [`plan_signoff`]: crate::pipeline::plan_signoff
 
@@ -400,7 +399,7 @@ struct ImportResult {
     run_id: Option<String>,
     handoff: HandOff,
     files: Vec<NamedFile>,
-    /// What failed after the manifest recorded the operation (ruling Q31).
+    /// What failed after the manifest recorded the operation (ruling P2b-R31).
     warnings: Vec<String>,
     /// The files left out of your import from the app (CORE-040), when any were.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -420,7 +419,7 @@ struct CollectResult {
     run_id: String,
     handoff: HandOff,
     files: Vec<NamedFile>,
-    /// What failed after the manifest recorded the operation (ruling Q31).
+    /// What failed after the manifest recorded the operation (ruling P2b-R31).
     warnings: Vec<String>,
 }
 
@@ -618,7 +617,7 @@ struct SignoffResult {
     r#ref: String,
     version: String,
     handoff: HandOff,
-    /// What failed after the manifest recorded the operation (ruling Q31).
+    /// What failed after the manifest recorded the operation (ruling P2b-R31).
     warnings: Vec<String>,
 }
 
@@ -629,7 +628,7 @@ struct RestoreResult {
     version: String,
     restored_from: String,
     handoff: HandOff,
-    /// What failed after the manifest recorded the operation (ruling Q31).
+    /// What failed after the manifest recorded the operation (ruling P2b-R31).
     warnings: Vec<String>,
 }
 
@@ -794,7 +793,7 @@ pub(crate) async fn read_manifest(
 }
 
 /// The name a file at `path` gets in the workspace: its last component, which must be one the
-/// workspace accepts and hold no `#` (ruling Q8: candidate refs can't name it otherwise).
+/// workspace accepts and hold no `#` (candidate refs can't name it otherwise).
 fn workspace_name(ctx: &CallCtx, path: &Path) -> Result<String, ErrorBody> {
     let name = path
         .file_name()
@@ -1427,7 +1426,7 @@ async fn takeover_warnings(a: &Asset) -> Vec<String> {
 }
 
 /// [`takeover_warnings`] for `project`/`asset_id` of `store`: also for a whole asset restored
-/// under a new id (`trash.restore {to}`, audit L-2).
+/// under a new id (`trash.restore {to}`).
 pub(super) async fn takeover_warnings_for(
     store: &Store,
     project: &str,
@@ -1789,7 +1788,7 @@ fn with_sealed_keys(mut m: Manifest, sealed_files: &[(String, String)]) -> Manif
 /// Record stage failed), and this sign-off plans another `version`, it can never seal them, so
 /// it is refused before anything is sealed (`version.exists`, naming the run and the folder;
 /// plan 4c follow-up). A sign-off as that very version goes on: the seal adopts the folder
-/// (ruling Q31). Anything else missing is the seal's to report.
+/// (ruling P2b-R31). Anything else missing is the seal's to report.
 async fn refuse_unrecorded_seal(
     ctx: &CallCtx,
     a: &Asset,
@@ -1990,7 +1989,7 @@ async fn signoff_locked(
     let prefix = format!("v{version}/");
     let sealed_files: Vec<(String, String)> = sealed.files.clone();
     // An adopted seal was signed off when it was sealed: the manifest takes the snapshot's
-    // date (ruling Q34).
+    // date (ruling P2b-R34).
     let sealed_on = sealed.signed_off_date.clone().filter(|_| sealed.adopted);
     let (rel, run_id, keep) = (
         a.manifest.clone(),
@@ -2017,9 +2016,9 @@ async fn signoff_locked(
             return Err(conflict(&rel));
         }
         out.name_trust_refs();
-        // Ruling Q17: the chosen files are a subset of the sealed ones, with the same hashes;
-        // then every sealed file goes into `hashes`, and the `v<version>/` keys must be
-        // exactly the sealed files (a stray key there is a conflict).
+        // The chosen files are a subset of the sealed ones, with the same hashes; then every sealed
+        // file goes into `hashes`, and the `v<version>/` keys must be exactly the sealed files (a
+        // stray key there is a conflict).
         let mut hashes: Map<String, Value> = match out.get("hashes") {
             Some(Value::Object(h)) => h.clone(),
             _ => Map::new(),
@@ -2486,7 +2485,7 @@ async fn restore_asset(
     let names = (a.topic(), a.asset_id.clone());
 
     // 2. A failed restore's run whose seal made its version: finished as that version (the
-    // seal adopts the folder, ruling Q31), never a new run.
+    // seal adopts the folder, ruling P2b-R31), never a new run.
     if let Some((run_id, target)) = leftover_restore(&m, from, &versions) {
         let chosen = restored_run(snapshot.as_ref(), from, &run_id, &listed, &actor, now).chosen;
         let record = SignoffRecord {
@@ -2624,8 +2623,7 @@ async fn request_signoff(
         if m.view().status == Some(Status::InReview) {
             return Ok(());
         }
-        // Ruling Q23 (an approved asset with an open, kept run is new work) is
-        // `change_status`'s.
+        // That an approved asset with an open, kept run is new work is `change_status`'s rule.
         change_status(
             m,
             &StatusEvent::RequestSignoff,
@@ -3415,7 +3413,7 @@ fn trash_names(args: &Value, call_project: Option<&str>) -> Result<(String, Stri
 /// Refuses unless `projects/<project>/assets/<asset_id>/` is a live asset folder: the
 /// resolver's answer for the name (`asset.unknown`, `asset.trashed`, `ref.redirect_broken`,
 /// …), and `asset.unknown` for a name that is no folder but redirects to one (a redirect is
-/// never followed, ruling L4).
+/// never followed).
 async fn live_folder(open: &OpenWorkspace, project: &str, asset_id: &str) -> Result<(), ErrorBody> {
     let resolver = Resolver::load(&open.index, &open.store).await?;
     let resolution = resolver.resolve_name(project, asset_id).await?;
@@ -3452,7 +3450,7 @@ fn in_use_error(by: InUse) -> ErrorBody {
     e
 }
 
-/// `state.unavailable` for an empty `asset_use` slot (fail closed, PF-11).
+/// `state.unavailable` for an empty `asset_use` slot (fail closed).
 fn unwired() -> ErrorBody {
     ErrorBody::new(
         &STATE_UNAVAILABLE,
@@ -3462,8 +3460,8 @@ fn unwired() -> ErrorBody {
     )
 }
 
-/// The in-use check through the wired [`crate::tools::AssetUse`] (P4b-R24, PF-11): an empty
-/// slot is `state.unavailable` (fail closed), its error refuses, and a use is `asset.in_use`.
+/// The in-use check through the wired [`crate::tools::AssetUse`] (P4b-R24): an empty slot is
+/// `state.unavailable` (fail closed), its error refuses, and a use is `asset.in_use`.
 async fn not_in_use(
     services: &AssetServices,
     open: &OpenWorkspace,
@@ -3481,9 +3479,9 @@ async fn not_in_use(
 
 /// The asset's dependents (`asset.get`'s `used_by`: the index's edges to it and to every name
 /// that resolves to it), as `<project>/<asset_id>`, deduplicated and sorted. It waits for the
-/// index's first run, as every reader of index data does (audit M-1): during a cold rebuild the
-/// edges aren't there yet, and "no dependents" would be wrong. An index whose first run failed
-/// refuses with its error (`store.io`), never "none".
+/// index's first run, as every reader of index data does: during a cold rebuild the edges aren't
+/// there yet, and "no dependents" would be wrong. An index whose first run failed refuses with its
+/// error (`store.io`), never "none".
 async fn dependents_of(
     open: &OpenWorkspace,
     project: &str,
@@ -3517,7 +3515,7 @@ async fn trash_facts(
         ));
     };
     let (project, asset_id) = trash_names(i.args, i.project)?;
-    // An unwired slot refuses before anything else is looked at (fail closed, PF-11).
+    // An unwired slot refuses before anything else is looked at (fail closed).
     if services.asset_use.get().is_none() {
         return Err(unwired());
     }
@@ -3531,7 +3529,7 @@ async fn trash_facts(
         .await
         .map_err(|e| e.to_error(""))?
         .into_iter()
-        // A sealed folder the manifest records nowhere is an orphan, not a version (review L-1).
+        // A sealed folder the manifest records nowhere is an orphan, not a version.
         .filter(|v| !v.unrecorded)
         .map(|v| v.version.to_string())
         .collect();
@@ -3548,8 +3546,8 @@ async fn trash_facts(
 /// The paths the asset's manifests `locks`, workspace-relative under the folder as it is now,
 /// sorted and deduplicated (owner decision 2026-11-07: the card's warning). Every manifest of
 /// the folder counts, found as the index finds them (`Store::asset_locks`), so a folder renamed
-/// outside the suite still warns (review I-1). A manifest that doesn't parse refuses
-/// (`manifest.needs_repair`): the facts would be wrong.
+/// outside the suite still warns. A manifest that doesn't parse refuses (`manifest.needs_repair`):
+/// the facts would be wrong.
 async fn locked_paths(
     open: &OpenWorkspace,
     project: &str,
@@ -3613,8 +3611,7 @@ async fn trash(
         .version_lock(&a.project, &a.asset_id)
         .try_lock_owned()
         .map_err(|_| traced(ctx, in_use_error(InUse::Signoff)))?;
-    // The dependents at the move (Task 10 audit L6): one added since the facts were checked
-    // is reported here.
+    // The dependents at the move: one added since the facts were checked is reported here.
     let dependents = dependents_of(&open, &a.project, &a.asset_id)
         .await
         .map_err(|e| traced(ctx, e))?;

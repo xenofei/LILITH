@@ -74,8 +74,8 @@ enum Swap {
 }
 
 /// Registers the workspace folder `path` in `env`'s `suite.toml` unless it is registered
-/// already (folders compared with `folder_key`, ruling Q6: the stored spelling is kept), and
-/// with `make_default` makes it `default_workspace`. Returns whether the file was written.
+/// already (folders compared with `folder_key`: the stored spelling is kept), and with
+/// `make_default` makes it `default_workspace`. Returns whether the file was written.
 /// [`register_workspace_moving`], without saying which registration moved.
 ///
 /// # Errors

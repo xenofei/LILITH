@@ -139,7 +139,7 @@ impl Uploads {
     }
 
     /// At the core's start, before any job runs: the references an earlier core took and never
-    /// gave back (it stopped first) are dropped, and the 24 h start now (review M3).
+    /// gave back (it stopped first) are dropped, and the 24 h start now.
     pub async fn reset(&self) {
         let now = self.now();
         let done = self

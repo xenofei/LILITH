@@ -51,7 +51,7 @@ fn launch() -> ExitCode {
 
 /// How long the runtime waits, after the core has stopped, for blocking threads still
 /// running (a thumbnail read stuck past its deadline): such threads are left behind rather
-/// than keeping the process alive (APP-038; audit fix round 1, M-4).
+/// than keeping the process alive (APP-038).
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 fn run() -> Result<u8, CoreExit> {

@@ -2,16 +2,16 @@
 //! JPEG and WebP files; `icon@1` draws nothing (the app draws the media kind's icon, never a
 //! decode error).
 //!
-//! `image@2` decodes untrusted bytes, so before any decoder is made it checks, in this order
-//! (PF-32): the file's size (at most [`MAX_FILE_BYTES`]), its magic bytes (a PNG, JPEG or WebP
-//! signature, whatever the extension says), then the dimensions in its header, read here by
-//! hand from the bytes already in memory (at most [`MAX_SIDE`] a side and [`MAX_PIXELS`]), and
-//! for a JPEG its integrity ([`jpeg_complete`]). Only then does the `image` crate decode, with
-//! its strict [`MAX_SIDE`] limit and the best-effort allocation limit of [`alloc_limit`]. The
-//! decoded image is scaled with Lanczos3 so its long side is the requested size (never up),
-//! and encoded as PNG with one `tEXt` chunk right after its `IHDR`, keyword `lilith:original`,
-//! text `<width>x<height>`: the original's stored size from its header ([`original_chunk`];
-//! Task 32, which made it version 2), read back by [`png_original`].
+//! `image@2` decodes untrusted bytes, so before any decoder is made it checks, in this order:
+//! the file's size (at most [`MAX_FILE_BYTES`]), its magic bytes (a PNG, JPEG or WebP signature,
+//! whatever the extension says), then the dimensions in its header, read here by hand from the
+//! bytes already in memory (at most [`MAX_SIDE`] a side and [`MAX_PIXELS`]), and for a JPEG its
+//! integrity ([`jpeg_complete`]). Only then does the `image` crate decode, with its strict
+//! [`MAX_SIDE`] limit and the best-effort allocation limit of [`alloc_limit`]. The decoded image
+//! is scaled with Lanczos3 so its long side is the requested size (never up), and encoded as PNG
+//! with one `tEXt` chunk right after its `IHDR`, keyword `lilith:original`, text
+//! `<width>x<height>`: the original's stored size from its header ([`original_chunk`]; Task 32,
+//! which made it version 2), read back by [`png_original`].
 
 use std::io::Cursor;
 use std::sync::Arc;
@@ -194,8 +194,7 @@ fn le24(b: &[u8], at: usize) -> Option<u32> {
 /// `VP8X` canvas is checked against every frame header a bounded walk of its chunks sees (each
 /// `VP8 `/`VP8L` chunk, at the top or inside an `ANMF`, and each `ANMF`'s own frame size): a
 /// frame larger than the canvas on either side is `None` too, since a decoder sizes the
-/// frame's planes from it before it compares it with the canvas (audit fix rounds 1 and 2,
-/// L-1, N-2).
+/// frame's planes from it before it compares it with the canvas.
 pub fn header_size(bytes: &[u8], format: Sniffed) -> Option<(u32, u32)> {
     match format {
         Sniffed::Png => {
@@ -253,7 +252,7 @@ const WEBP_CHUNKS: u32 = 10_000;
 /// `VP8 ` or `VP8L` chunk's frame, and each `ANMF` chunk's own frame size and the chunks inside
 /// it (whose frame data starts 16 bytes in); `depth` bounds the nesting and `budget` the
 /// chunks walked. A header that can't be read is left to the decoder; a budget used up before
-/// the chunks end doesn't fit (a frame could hide behind padding; audit fix round 3, P-1).
+/// the chunks end doesn't fit (a frame could hide behind padding).
 fn webp_frames_fit(
     bytes: &[u8],
     mut at: usize,
@@ -337,10 +336,10 @@ fn jpeg_frame_size(bytes: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-/// Whether a JPEG holds a whole scan (PF-24, PF-27): its last end-of-image marker `FF D9`
-/// comes after its last start-of-scan marker `FF DA`. A JPEG cut inside its scan otherwise
-/// decodes without an error, and an EXIF thumbnail's end-of-image marker sits in APP1 before
-/// the main scan, so the last of each is compared. One with no `FF DA` is not whole either.
+/// Whether a JPEG holds a whole scan (PF-24): its last end-of-image marker `FF D9` comes after
+/// its last start-of-scan marker `FF DA`. A JPEG cut inside its scan otherwise decodes without
+/// an error, and an EXIF thumbnail's end-of-image marker sits in APP1 before the main scan, so
+/// the last of each is compared. One with no `FF DA` is not whole either.
 pub fn jpeg_complete(bytes: &[u8]) -> bool {
     let last = |marker: u8| bytes.windows(2).rposition(|w| w == [0xFF, marker]);
     match (last(0xDA), last(0xD9)) {

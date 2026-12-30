@@ -30,7 +30,7 @@
 //!    folders changes the file id), and computes the content hash;
 //! 8. hits the fail point `store.after_seal`.
 //!
-//! **Adopting an unrecorded seal** (ruling Q31). A sign-off whose seal succeeded but whose
+//! **Adopting an unrecorded seal** (ruling P2b-R31). A sign-off whose seal succeeded but whose
 //! Record stage failed (git busy, a held manifest, a fail point) leaves a `v<version>/` that
 //! no manifest records. A retry of the same sign-off adopts it instead of failing with
 //! `version.exists`, and never undoes it (that would mean clearing read-only and moving files
@@ -39,7 +39,7 @@
 //! - the manifest records the version nowhere (not `approved_version`, no run's
 //!   `signed_off.version`);
 //! - `v<version>` itself is a plain folder: a link (never followed), a file or a cloud-only
-//!   placeholder there is `version.exists` (ruling Q34);
+//!   placeholder there is `version.exists` (ruling P2b-R34);
 //! - nothing in it is a link or a cloud-only file;
 //! - its `manifest.snapshot.json` names this run as signed off as this version, with the
 //!   same chosen files;
@@ -47,12 +47,12 @@
 //!   sealed, and each has the run's recorded `sha256` (or, without one, the generated hash
 //!   the seal recorded); each `source/**` file has the generated hash the seal recorded;
 //! - no file the seal would have sealed is missing from it while the run still holds it
-//!   (it is exactly what the seal makes, ruling Q34).
+//!   (it is exactly what the seal makes, ruling P2b-R34).
 //!
 //! An adopted file that lost its read-only bit gets it back (the bit is only ever set, never
-//! cleared, ruling Q34). The adopted files are recorded as generated again,
+//! cleared, ruling P2b-R34). The adopted files are recorded as generated again,
 //! [`Sealed::adopted`] is set, and [`Sealed::signed_off_date`] carries the snapshot's
-//! `signed_off.date`, which the manifest then records (ruling Q34).
+//! `signed_off.date`, which the manifest then records (ruling P2b-R34).
 //!
 //! Every copy and move hits the fail point `store.replace`. They, and the look for links and
 //! cloud-only files in `source/` (which opens each file there), retry sharing violations
@@ -156,7 +156,7 @@ pub struct VersionDir {
     /// it is, never moved.
     pub legacy: bool,
     /// The content hash, computed only from the manifest's `hashes` for the version (ruling
-    /// Q32), or from the files on disk for a legacy version that has no `hashes` entries;
+    /// P2b-R32), or from the files on disk for a legacy version that has no `hashes` entries;
     /// `None` when such a legacy version holds a cloud-only file (never downloaded).
     pub content_hash: Option<String>,
     /// A legacy version holds a cloud-only file, so its content hash isn't known.
@@ -191,7 +191,7 @@ enum Done {
 }
 
 /// Every file under `dir` (links and OS metadata files such as `Thumbs.db` are skipped, never
-/// followed or read; ruling Q32), as (`/`-separated path relative to `dir`, absolute path),
+/// followed or read; ruling P2b-R32), as (`/`-separated path relative to `dir`, absolute path),
 /// sorted by the relative path in byte order. A missing `dir` has none.
 pub(super) fn files_under(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
     let mut found = Vec::new();
@@ -350,7 +350,7 @@ impl Store {
     /// The lock of the redirects from `<project>/<asset_id>` (compared without regard to
     /// case), in the same map under its own prefix. `asset.accept_move` takes it last, around
     /// its check of where old refs to that name lead and its append, so two moves accepted from
-    /// one old place never both pass the check (ruling T8 A-H1).
+    /// one old place never both pass the check.
     pub fn redirect_from_lock(&self, project: &str, asset_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.keyed_lock(format!(
             "redirect_from:{}",
@@ -680,7 +680,7 @@ impl Store {
 
     /// Whether `path` exists, by `probe.identity` (attribute-only, never reads data). Only a
     /// missing path (`NotFound`, or `NotADirectory` below a file) is `false`; any other error
-    /// is `store.io`, so a check built on it fails closed (ruling Q34 carry).
+    /// is `store.io`, so a check built on it fails closed (ruling P2b-R34).
     async fn exists_now(&self, path: &Path) -> Result<bool, StoreError> {
         let (probe, at) = (self.probe().clone(), path.to_path_buf());
         blocking(move || match probe.identity(&at) {
@@ -770,7 +770,7 @@ impl Store {
                     sha256,
                 });
             } else {
-                // `source/` is a folder: its move also retries error 5 (ruling Q19).
+                // `source/` is a folder: its move also retries error 5.
                 self.fs_retry_move(Some("store.replace"), &item.from, move || {
                     fsops::move_new(&from, &to)
                 })
@@ -988,7 +988,7 @@ impl Store {
         }
         let abs = version_rel.abs(self.root());
         // The folder itself first: a link there is never followed, and a file or a
-        // placeholder is no seal (ruling Q34).
+        // placeholder is no seal (ruling P2b-R34).
         let (probe, at) = (self.probe().clone(), abs.clone());
         let itself = blocking(move || see(probe.as_ref(), &at, |_| Ok(())))
             .await
@@ -1140,10 +1140,10 @@ impl Store {
     /// `manifest.snapshot.json`, in an asset whose manifest has no run signed off as that
     /// version, is `legacy` (CORE-033). Nothing is moved or changed.
     ///
-    /// The content hash (ruling Q32) is computed only over the files the manifest's `hashes`
-    /// lists for that version, with their recorded SHA-256, so no sealed file is opened and a
-    /// file added to the folder later never changes it. Only a legacy version with no
-    /// `hashes` entries is hashed from disk, skipping OS metadata files; one that holds a
+    /// The content hash (ruling P2b-R32) is computed only over the files the manifest's
+    /// `hashes` lists for that version, with their recorded SHA-256, so no sealed file is
+    /// opened and a file added to the folder later never changes it. Only a legacy version with
+    /// no `hashes` entries is hashed from disk, skipping OS metadata files; one that holds a
     /// cloud-only file gets no content hash (`cloud_only`), and the file is never read.
     ///
     /// # Errors
@@ -1156,7 +1156,7 @@ impl Store {
     ) -> Result<Vec<VersionDir>, StoreError> {
         let asset = WsPath::parse(&format!("projects/{project}/assets/{asset_id}"))?;
         let manifest = asset.join(&format!("{asset_id}.manifest.json"))?;
-        // Only a manifest that parsed can leave a sealed folder unrecorded (review M-1).
+        // Only a manifest that parsed can leave a sealed folder unrecorded.
         let read_manifest = Op::new("versions.read_manifest", manifest.as_str());
         let (view, parsed) = match self.read(&manifest).await {
             Ok(Some(bytes)) => {

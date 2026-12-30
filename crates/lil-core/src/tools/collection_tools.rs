@@ -255,7 +255,7 @@ async fn view(
     })
 }
 
-/// `c` as listed when its refs' states can't be read: each `missing` (audit M-2).
+/// `c` as listed when its refs' states can't be read: each `missing`.
 fn view_unresolved(c: Collection) -> CollectionView {
     let kind = c.kind();
     let (rule, refs) = match c.body {
@@ -389,7 +389,7 @@ fn plan(args: &SaveArgs) -> Result<Plan, ErrorBody> {
         ));
     }
     if let Some(rule) = &args.rule {
-        // A null would read as "not given" here but can't be written to the file (review M-4).
+        // A null would read as "not given" here but can't be written to the file.
         if let Some((key, _)) = rule.iter().find(|(_, v)| v.is_null()) {
             return Err(invalid(format!(
                 "rule: {key} is null; leave the key out instead"
@@ -509,7 +509,7 @@ async fn save(ctx: &CallCtx, args: SaveArgs) -> Result<(SaveResult, String), Err
         }
         ctx.events.publish("workspace", event);
     }
-    // The save is made: its view never turns it into an error (audit M-2).
+    // The save is made: its view never turns it into an error.
     let summary = format!("saved {} ({})", saved.name, saved.id);
     let collection = match Resolver::load(&open.index, &open.store).await {
         Ok(resolver) => match view(&resolver, saved.clone(), &mut warnings).await {

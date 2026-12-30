@@ -31,17 +31,17 @@
 //!    age secret keys (`AGE-SECRET-KEY-1…`), Slack (`xox[abpr]-…`), AWS key ids (`AKIA…`),
 //!    Google API keys (`AIza…`, `AQ.…`) and
 //!    JWT-shaped tokens (`eyJ….….…`): where a word starts, and glued to a word too
-//!    (`j_sk-ant-…`; Checkpoint A walkthrough) with a body of [`GLUED_BODY`] or more that
-//!    looks like a secret ([`looks_secret`]; a JWT needs only the length). Each body is read
-//!    once, so the work grows linearly with the text. A token's placeholder also takes the rest
-//!    of the token one splitter cut off ([`tail_end`], PR #53 audit): a run of
-//!    [`TAIL_CHARS`] or more of `A-Z a-z 0-9 _ -` across exactly one control character (CR LF
-//!    as one), its written escape, a terminal control sequence (raw or written, or where one
-//!    was removed), an invisible character or U+FFFE or U+FFFF (two of these in a row as
-//!    one), and any SGR leftover `[…m` between them ([`cut_end`]). Only a token's placeholder
-//!    does, as the token is matched, so no other rule's value is touched. A prefix whose body
-//!    such a cut ends too soon is read on across it, and goes with the body's characters after
-//!    it when the two parts together are long enough (PR #53 re-audit).
+//!    (`j_sk-ant-…`) with a body of [`GLUED_BODY`] or more that looks like a secret
+//!    ([`looks_secret`]; a JWT needs only the length). Each body is read once, so the work grows
+//!    linearly with the text. A token's placeholder also takes the rest of the token one splitter
+//!    cut off ([`tail_end`], PR #53 audit): a run of [`TAIL_CHARS`] or more of `A-Z a-z 0-9 _ -`
+//!    across exactly one control character (CR LF as one), its written escape, a terminal control
+//!    sequence (raw or written, or where one was removed), an invisible character or U+FFFE or
+//!    U+FFFF (two of these in a row as one), and any SGR leftover `[…m` between them
+//!    ([`cut_end`]). Only a token's placeholder does, as the token is matched, so no other rule's
+//!    value is touched. A prefix whose body such a cut ends too soon is read on across it, and
+//!    goes with the body's characters after it when the two parts together are long enough (PR #53
+//!    re-audit).
 //! 7. **Credential Manager targets**: [`names::APP_NAME`] or [`names::LEGACY_APP_NAME`], an
 //!    optional `-<channel>`, then `/<name>`, in any letter case; a quoted target to its quote.
 //! 8. **E-mail addresses** (`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`).
@@ -58,8 +58,7 @@
 //!     closing parenthesis, or the word after it (two words after `Bearer`, `Basic`, `Digest`
 //!     or `Token`). A flag holding a scrub word (`--api-key`) takes the next argument as its
 //!     value, space-separated or the next element of an array; a `Debug` or tuple pair whose
-//!     quoted first element holds a scrub word (`("API_KEY", "…")`) its quoted second element
-//!     (Checkpoint A ruling).
+//!     quoted first element holds a scrub word (`("API_KEY", "…")`) its quoted second element.
 //!
 //! **Terminal control sequences** ([`strip_terminal`]): a CSI (`ESC [`, parameter and
 //! intermediate bytes, a final byte, or up to a placeholder the first round left), an OSC
@@ -659,10 +658,10 @@ struct Esc {
 }
 
 /// One text, with the length of the run of `\` that starts at each of its bytes, from a single
-/// backward pass, so no scan counts a run again at every byte of it (Checkpoint A ruling: a key
-/// before a long run of `\` took quadratic time). The table borrows the text it was built from,
-/// and the helpers read both from it, so a table can never index another text (review fix M-7).
-/// Each scan over a text builds one for that text.
+/// backward pass, so no scan counts a run again at every byte of it (a key before a long run of
+/// `\` took quadratic time). The table borrows the text it was built from, and the helpers read
+/// both from it, so a table can never index another text. Each scan over a text builds one for
+/// that text.
 struct Runs<'a> {
     text: &'a str,
     from: Vec<u32>,
@@ -1494,10 +1493,10 @@ const TOKEN_FORMATS: &[TokenFormat] = &[
 /// counts only where a word starts.
 pub const GLUED_BODY: usize = 32;
 
-/// Whether a body glued to a word looks like a secret rather than a name (CA-walk review):
-/// at least two digits and two letters, and one part between `-`, `_` and `.` of 16 characters
-/// or more holding both letters and digits. A hyphenated name (`task-generate-…-batch-01`) has
-/// no such part. Whatever fails this, every suffix of it fails too.
+/// Whether a body glued to a word looks like a secret rather than a name: at least two digits and
+/// two letters, and one part between `-`, `_` and `.` of 16 characters or more holding both
+/// letters and digits. A hyphenated name (`task-generate-…-batch-01`) has no such part. Whatever
+/// fails this, every suffix of it fails too.
 fn looks_secret(body: &[u8]) -> bool {
     let digits = body.iter().filter(|c| c.is_ascii_digit()).count();
     let letters = body.iter().filter(|c| c.is_ascii_alphabetic()).count();
@@ -1514,8 +1513,8 @@ fn looks_secret(body: &[u8]) -> bool {
 /// word with a body of [`GLUED_BODY`] or more that looks like a secret. A body is read only at
 /// its format's prefix, and once a long glued body fails, no later glued start inside it is
 /// read again (its body is a suffix of the one that failed, so it fails too): the work is
-/// linear in the text (CA-walk review). A body one splitter cuts before it is long enough
-/// ([`cut_end`]) is read on across it, once per cut (PR #53 re-audit).
+/// linear in the text. A body one splitter cuts before it is long enough ([`cut_end`]) is read on
+/// across it, once per cut (PR #53 re-audit).
 fn known_tokens(s: &str, cx: &mut Cx) -> String {
     let b = s.as_bytes();
     let run = |from: usize, ok: fn(u8) -> bool| body_run(b, from, ok);
@@ -2728,8 +2727,8 @@ mod tests {
         assert_eq!(r.text("desk-top and task-list-of-many-words").1, 0);
     }
 
-    /// Checkpoint A walkthrough (ODD-7): a well-known token with a long body goes even glued
-    /// to an id (`j_sk-ant-…`); a short body glued to a word is an ordinary word.
+    /// A well-known token with a long body goes even glued to an id (`j_sk-ant-…`); a short body
+    /// glued to a word is an ordinary word.
     #[test] // spec: ARCH-121
     fn long_known_tokens_go_even_glued_to_a_word() {
         let r = Redactor::default();
@@ -2753,8 +2752,8 @@ mod tests {
                 assert_eq!(n, 1, "{text} -> {out}");
             }
         }
-        // A long ordinary name glued to a prefix isn't a key either (review M-1): its body
-        // doesn't look like a secret.
+        // A long ordinary name glued to a prefix isn't a key either: its body doesn't look like a
+        // secret.
         let letters = "abcdefghijklmnopqrstuvwxyzabcdef";
         for text in [
             "the_disk-cleanup-of-old-files ran",
@@ -2772,10 +2771,9 @@ mod tests {
         }
     }
 
-    /// Review I-2: [`known_tokens`] reads each body once, so its work grows linearly with the
-    /// text however many prefixes a long word holds (it was quadratic: every `g`, `h`, `s`,
-    /// `A`, `x` or `e` inside a word read the rest of the word again). Work is counted, never
-    /// timed.
+    /// [`known_tokens`] reads each body once, so its work grows linearly with the text however
+    /// many prefixes a long word holds (it was quadratic: every `g`, `h`, `s`, `A`, `x` or `e`
+    /// inside a word read the rest of the word again). Work is counted, never timed.
     #[test] // spec: ARCH-121
     fn known_tokens_cost_linear_work() {
         for unit in [
@@ -2850,10 +2848,10 @@ mod tests {
         assert_eq!(r.text("--token --verbose").1, 0, "a flag is no value");
     }
 
-    /// Checkpoint A ruling (the PR #49 carry): the work on runs of `\` grows linearly with the
-    /// text. A key before a long run of `\` used to count the rest of the run again at every
-    /// byte of it (quadratic: about 2.4 s for 160,000 in release); each scan now reads one run
-    /// table per text, so four times the run is about four times the bytes read, never 16.
+    /// The work on runs of `\` grows linearly with the text. A key before a long run of `\` used
+    /// to count the rest of the run again at every byte of it (quadratic: about 2.4 s for 160,000
+    /// in release); each scan now reads one run table per text, so four times the run is about
+    /// four times the bytes read, never 16.
     #[test] // spec: ARCH-121
     fn runs_of_backslashes_after_a_key_cost_linear_work() {
         let r = Redactor::default();
@@ -3127,9 +3125,9 @@ mod tests {
         assert!(leaks.is_empty(), "{} leaks: {leaks:#?}", leaks.len());
     }
 
-    /// Checkpoint A ruling (the PR #49 carry): a `Debug` or tuple pair whose quoted first
-    /// element holds a scrub word has its quoted second element redacted, escaped or not; the
-    /// shapes Appendix G lists as known limits keep their value.
+    /// A `Debug` or tuple pair whose quoted first element holds a scrub word has its quoted second
+    /// element redacted, escaped or not; the shapes Appendix G lists as known limits keep their
+    /// value.
     #[test] // spec: ARCH-121
     fn a_tuple_pair_under_a_scrub_word_loses_its_value() {
         let r = Redactor::default();
@@ -3154,7 +3152,7 @@ mod tests {
             }
         }
         // Not under a scrub word, or not a pair: nothing changes. A key whose opening quote
-        // is missing or another one isn't a pair's first element (review fix M-7).
+        // is missing or another one isn't a pair's first element.
         for text in [
             r#"( API_KEY", "listed")"#,
             r#"('API_KEY", "listed")"#,

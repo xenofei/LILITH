@@ -23,7 +23,7 @@
 //! result has `facets: {status, type, tags, rating, label, flag, notes, runs_waiting}` and,
 //! beside it,
 //! `tags_more`
-//! (PR #89 audit, L3). `asset.get`'s omitted `project` is the call's resolved project
+//! `asset.get`'s omitted `project` is the call's resolved project
 //! (`CallCtx::project`: the session's active project, else the workspace's hint, else its
 //! default project).
 //!

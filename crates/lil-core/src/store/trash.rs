@@ -13,8 +13,8 @@
 //! folder, a sealed file its manifest's `hashes` lists is made read-only only where its SHA-256
 //! still matches (CORE-157), and a mismatch is logged and left as it is. The entry leaves the
 //! trash right after the move (the commit point), and read-only is re-applied after that, so a
-//! crash while re-sealing never leaves a listed entry without a payload (audit L-1); a crash
-//! there leaves some sealed files writable, unmodified, as a re-seal that fails does (logged).
+//! crash while re-sealing never leaves a listed entry without a payload; a crash there leaves
+//! some sealed files writable, unmodified, as a re-seal that fails does (logged).
 //! [`Store::trash_restore_to`] restores under another name in the same folder ("restore as…",
 //! CORE-037), optionally rewriting a restored file's bytes (a resource's new id): the payload is
 //! first claimed (moved to `.restoring-<name>` in its entry, retried while something holds it,
@@ -22,17 +22,16 @@
 //! target (never over one), and only then does the entry go; a failed write moves the payload
 //! back.
 //!
-//! **A whole asset** (CORE-157, ruling PF-12): `asset.trash` moves `projects/<p>/assets/<a>`
-//! with [`Store::trash`] and the reason [`ASSET_TRASH_REASON`], as one entry, sealed version
-//! folders included and unmodified. That reason on exactly an asset folder is the one exception
-//! to ruling P3-R7 (owner decision 2026-11-07): the asset's own locked files move with it,
-//! unmodified, as part of the one entry, and come back unmodified, `locks` entries intact, on
-//! restore; the confirmation card warns about them (`ConfirmFacts.locked`). Every other trash of
-//! a folder holding a locked path stays refused (a folder an agent deletes, a project, part of
-//! an asset). Right after the move the fail point `store.after_asset_trash` is hit (before the
-//! index hears of it). After a crash there, the next maintenance pass (right
-//! after the workspace opens) tells the index the folder is gone, so its rows go rather than
-//! stay as `missing`.
+//! **A whole asset** (CORE-157): `asset.trash` moves `projects/<p>/assets/<a>` with
+//! [`Store::trash`] and the reason [`ASSET_TRASH_REASON`], as one entry, sealed version folders
+//! included and unmodified. That reason on exactly an asset folder is the one exception to ruling
+//! P3-R7 (owner decision 2026-11-07): the asset's own locked files move with it, unmodified, as
+//! part of the one entry, and come back unmodified, `locks` entries intact, on restore; the
+//! confirmation card warns about them (`ConfirmFacts.locked`). Every other trash of a folder
+//! holding a locked path stays refused (a folder an agent deletes, a project, part of an asset).
+//! Right after the move the fail point `store.after_asset_trash` is hit (before the index hears
+//! of it). After a crash there, the next maintenance pass (right after the workspace opens) tells
+//! the index the folder is gone, so its rows go rather than stay as `missing`.
 //!
 //! [`Store::maintenance`], which the core runs in the background, right after a workspace
 //! opens and then every 24 hours ([`Store::maintenance_until`] stops between entries and
@@ -500,7 +499,7 @@ pub(super) fn drop_empty_entry(dir: &Path, day: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The name a rewritten restore moves its payload to before it writes anything (review M-3):
+/// The name a rewritten restore moves its payload to before it writes anything:
 /// `.restoring-<name>` beside it, in the entry's `payload` folder. A plain restore of an entry
 /// left so by a crash still finds it (the entry's only payload).
 pub(super) fn claimed_payload(payload: &Path) -> PathBuf {
@@ -842,7 +841,7 @@ impl Store {
         let target = long.key();
         for asset in assets {
             // The path being trashed is never locked by its own list: a stray manifest that
-            // doesn't parse can still be cleaned up (re-review N-3).
+            // doesn't parse can still be cleaned up.
             for (manifest, locks) in self.asset_locks(&asset, Some(&[rel, long])).await? {
                 let longs = self.long_lock_entries(&asset, &manifest, &locks).await?;
                 for entry in longs {
@@ -859,21 +858,20 @@ impl Store {
         Ok(())
     }
 
-    /// Restore only (ruling E2): `store.locked` naming `rel` when a manifest `locks` entry of
-    /// the asset holding `long` (the long form of `rel`) could name a path the restore creates
-    /// once it is back. Each entry is resolved as [`Store::long_lock_entries`] resolves it and
-    /// walked side by side with `long`: a component matches while it is `long`'s component at
-    /// that depth (by `path_key`; the part that exists is in long form on both sides, the part
-    /// the restore creates compares as written). At the first component that doesn't match,
-    /// the entry refuses when the restore creates names at that depth (the first component of
-    /// `long` that doesn't exist on disk, or any depth below it, the restored payload's inside
-    /// included) and that component or one after it has the 8.3 alias shape
-    /// ([`alias_shaped`]): NTFS gives a restored name its short name only once it exists, so an
-    /// alias that names nothing now may name it then. No name is compared with the alias. An
-    /// entry that is `long` or a folder above it is the other lock checks' to refuse. Before
-    /// anything moves; an error other than a missing component refuses (fail closed). A target
-    /// that is an asset folder or above has no manifest on disk to read, so nothing is checked
-    /// for it.
+    /// Restore only: `store.locked` naming `rel` when a manifest `locks` entry of the asset
+    /// holding `long` (the long form of `rel`) could name a path the restore creates once it is
+    /// back. Each entry is resolved as [`Store::long_lock_entries`] resolves it and walked side
+    /// by side with `long`: a component matches while it is `long`'s component at that depth (by
+    /// `path_key`; the part that exists is in long form on both sides, the part the restore
+    /// creates compares as written). At the first component that doesn't match, the entry refuses
+    /// when the restore creates names at that depth (the first component of `long` that doesn't
+    /// exist on disk, or any depth below it, the restored payload's inside included) and that
+    /// component or one after it has the 8.3 alias shape ([`alias_shaped`]): NTFS gives a
+    /// restored name its short name only once it exists, so an alias that names nothing now may
+    /// name it then. No name is compared with the alias. An entry that is `long` or a folder
+    /// above it is the other lock checks' to refuse. Before anything moves; an error other than a
+    /// missing component refuses (fail closed). A target that is an asset folder or above has no
+    /// manifest on disk to read, so nothing is checked for it.
     async fn refuse_unresolved_aliases(
         &self,
         rel: &WsPath,
@@ -948,11 +946,11 @@ impl Store {
 
     /// The `locks` of every manifest of the asset folder `asset` (workspace-relative), each
     /// with its manifest's path: the folder's manifests as the index finds them
-    /// ([`super::order::asset_manifests`], so a folder renamed outside the suite counts too,
-    /// review I-1). A manifest that doesn't parse is `manifest.needs_repair` with its own
-    /// message ([`StoreError::LocksUnreadable`]): its locks can't be known, so whatever asks
-    /// fails closed. A manifest that is one of `skip` (the path being trashed) isn't read: it is
-    /// never locked by its own list (re-review N-3).
+    /// ([`super::order::asset_manifests`], so a folder renamed outside the suite counts too). A
+    /// manifest that doesn't parse is `manifest.needs_repair` with its own message
+    /// ([`StoreError::LocksUnreadable`]): its locks can't be known, so whatever asks fails
+    /// closed. A manifest that is one of `skip` (the path being trashed) isn't read: it is never
+    /// locked by its own list.
     ///
     /// # Errors
     /// `manifest.needs_repair`; the store's read errors; `store.io` when the folder can't be
@@ -1051,7 +1049,7 @@ impl Store {
         let (dir, day, record) = self.new_entry(rel, reason, sha256).await?;
         let to = dir.join(PAYLOAD).join(rel.file_name());
         let (from, target) = (abs.clone(), to.clone());
-        // A folder (a rejected run, a trashed folder) also retries error 5 (ruling Q19).
+        // A folder (a rejected run, a trashed folder) also retries error 5.
         let moved = self
             .fs_retry_move(Some("store.replace"), &abs, move || {
                 fsops::move_new(&from, &target)
@@ -1591,7 +1589,7 @@ impl Store {
         let mut written_sha256 = None;
         let mut claimed_at: Option<PathBuf> = None;
         let moved = match rewrite {
-            // A restored folder also retries error 5 (ruling Q19).
+            // A restored folder also retries error 5.
             None => {
                 self.fs_retry_move(Some("store.replace"), &payload, move || {
                     if lil_platform::fs::attributes(&to_abs).is_ok() {
@@ -1608,10 +1606,10 @@ impl Store {
                 if lil_platform::fs::attributes(&to_abs).is_ok() {
                     return Err(StoreError::RestoreConflict(rel));
                 }
-                // The payload is claimed first (review M-3): moved to the store's own name in
-                // the entry, retried while something holds it, then `store.busy` with nothing
-                // changed. Held, it could otherwise not go once the rewritten file is written,
-                // and the entry would stay to be restored a second time.
+                // The payload is claimed first: moved to the store's own name in the entry,
+                // retried while something holds it, then `store.busy` with nothing changed. Held,
+                // it could otherwise not go once the rewritten file is written, and the entry
+                // would stay to be restored a second time.
                 let claimed = claimed_payload(&payload);
                 let (held, claim) = (payload.clone(), claimed.clone());
                 self.fs_retry_move(None, &payload, move || fsops::move_new(&held, &claim))
@@ -1650,11 +1648,11 @@ impl Store {
             Err(e) => return Err(StoreError::io(&rel, &e)),
         }
         // The commit point: the entry leaves the trash right after the move, before the
-        // re-seal (audit L-1). The re-seal hashes every listed sealed file, seconds for a large
-        // asset, and a crash in it must never leave a listed entry with no payload (which would
-        // block `asset.accept_move`); it only sets attributes, so it can run after. A rewritten
-        // restore leaves the payload behind: it goes with the entry, now that its bytes are at
-        // the target with the new id.
+        // re-seal. The re-seal hashes every listed sealed file, seconds for a large asset, and a
+        // crash in it must never leave a listed entry with no payload (which would block
+        // `asset.accept_move`); it only sets attributes, so it can run after. A rewritten restore
+        // leaves the payload behind: it goes with the entry, now that its bytes are at the target
+        // with the new id.
         let rewritten = claimed_at;
         let (dir, day) = (entry.dir.clone(), entry.day.clone());
         let cleaned = blocking(move || match rewritten {

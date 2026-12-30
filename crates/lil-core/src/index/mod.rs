@@ -165,8 +165,7 @@ impl FileState {
 /// What is at an asset folder's place on disk, `projects/<project>/assets/<asset_id>` under
 /// `root`, by its attributes alone (`GetFileAttributesW`: no listing of the parent, no handle,
 /// case-insensitive, a reparse point not followed). Only [`OnDisk::Absent`] says nothing is
-/// there; the ghost clean-up and `asset.accept_move` both fail closed on anything else (rulings
-/// T8 R1, R2-1).
+/// there; the ghost clean-up and `asset.accept_move` both fail closed on anything else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnDisk {
     /// `NotFound` (a missing parent folder gives it too): confirmed absent.
@@ -938,9 +937,9 @@ impl Index {
             .await
     }
 
-    /// The background tick's re-check (audit M-1): the parked paths whose re-check is due at
-    /// `now` (the index clock's monotonic time, [`Index::now`]) are re-checked. One still
-    /// unstable is due again 2, 4, 8 or 16 s later (the first was 1 s after parking); after [`PARKED_RETRIES`]
+    /// The background tick's re-check: the parked paths whose re-check is due at `now` (the
+    /// index clock's monotonic time, [`Index::now`]) are re-checked. One still unstable is due
+    /// again 2, 4, 8 or 16 s later (the first was 1 s after parking); after [`PARKED_RETRIES`]
     /// of these it is logged and dropped from the list, and the next rescan finds it by its
     /// changed identity.
     ///
@@ -1244,7 +1243,7 @@ impl Index {
     }
 
     /// How many assets each project has, by project, from one grouped count; a project
-    /// without assets isn't listed (`projects.list`, Checkpoint A store M5).
+    /// without assets isn't listed (`projects.list`).
     ///
     /// # Errors
     /// [`IndexError::Sql`] when the database fails.
@@ -1550,7 +1549,7 @@ impl Index {
         let key = path_key(path.as_str());
         lock(&self.mismatched).remove(&key);
         // A manifest gone `missing` (or back) changes which asset folders are live, and a file
-        // gone `missing` may complete a gone folder (ruling T8 I2).
+        // gone `missing` may complete a gone folder.
         let manifest = kind_of(path) == FileKind::Manifest || state == FileState::Missing;
         let root = self.root.clone();
         self.db

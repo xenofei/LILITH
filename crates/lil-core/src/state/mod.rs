@@ -318,7 +318,7 @@ impl PreMigration {
     }
 }
 
-/// The connection's settings, read through the actor (ruling P8).
+/// The connection's settings, read through the actor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateDiagnostics {
     /// `PRAGMA journal_mode`, lowercase.

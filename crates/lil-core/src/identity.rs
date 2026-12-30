@@ -180,9 +180,9 @@ fn runs(client: &ProcessInfo, exe: &str, dirs: &[PathBuf]) -> bool {
 
 /// Whether the MCP server `client` was started by Claude Code itself (ARCH-047, Appendix F):
 /// its direct parent's image is `claude.exe`, and that parent started before `client`, so a
-/// process that took the pid of an exited parent does not count (review M1). A grandparent
-/// never counts, so a shell between them makes this `false`, as does a parent that is gone or
-/// cannot be inspected, or a start time that cannot be read.
+/// process that took the pid of an exited parent does not count. A grandparent never counts, so
+/// a shell between them makes this `false`, as does a parent that is gone or cannot be
+/// inspected, or a start time that cannot be read.
 ///
 /// The parent is recognised by its file name only: a program renamed `claude.exe` passes.
 /// That is the documented limit (Appendix F), and the reason `mcp_confirmation` stays
@@ -547,8 +547,8 @@ mod tests {
         assert!(!claude_is_direct_parent(&table, &mcp(None)));
     }
 
-    /// Review M1: a `claude.exe` whose pid the real parent left behind is not the parent. The
-    /// parent must have started before the client, and both start times must be known.
+    /// A `claude.exe` whose pid the real parent left behind is not the parent. The parent must
+    /// have started before the client, and both start times must be known.
     #[test] // spec: ARCH-047
     fn a_reused_parent_pid_does_not_count() {
         let mcp = process(r"C:\x\lil-mcp.exe", Some(CLAUDE_PID));

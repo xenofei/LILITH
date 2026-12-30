@@ -68,7 +68,7 @@ struct WatchState {
     /// partner classes.
     paid: HashMap<String, Vec<String>>,
     /// Prompts of an earlier core run that an open job's row names (`external_id`): the
-    /// suite's, though no recovery has taken them up yet (re-review N1). Kept as `known` is.
+    /// suite's, though no recovery has taken them up yet. Kept as `known` is.
     earlier: HashSet<String>,
     /// The open rows were read from the table.
     loaded: bool,
@@ -159,13 +159,13 @@ impl OutsideWatch {
     }
 
     /// One poll (module docs). `suite` gives the suite's prompt ids, asked once ComfyUI's
-    /// answers are in (re-review N2: a prompt is claimed before its POST, so any suite prompt
-    /// they show is in it). `open_job` says whether a prompt id is the `external_id` of a job
-    /// not yet final (re-review N1), asked once per new prompt. `object_info` is fetched only
-    /// when a new outside graph needs a look; `db` is the suite `state.db`; `now_utc` is
-    /// seconds since 1970. Returns whether the counts changed and the usage drafts to record;
-    /// the caller marks each one recorded ([`mark_recorded`]) once it has handed it over. A
-    /// request that fails changes nothing.
+    /// answers are in (a prompt is claimed before its POST, so any suite prompt they show is
+    /// in it). `open_job` says whether a prompt id is the `external_id` of a job not yet
+    /// final, asked once per new prompt. `object_info` is fetched only when a new outside
+    /// graph needs a look; `db` is the suite `state.db`; `now_utc` is seconds since 1970.
+    /// Returns whether the counts changed and the usage drafts to record; the caller marks
+    /// each one recorded ([`mark_recorded`]) once it has handed it over. A request that fails
+    /// changes nothing.
     #[allow(
         clippy::too_many_arguments,
         reason = "the poll's inputs, each a different source"
@@ -242,7 +242,7 @@ impl OutsideWatch {
                 }
             }
         }
-        // A new prompt an open job names is an earlier core run's: the suite's (N1).
+        // A new prompt an open job names is an earlier core run's: the suite's.
         let mut fresh: Vec<&QueueEntry> = Vec::new();
         for (e, is_running) in new_outside {
             if open_job(e.prompt_id.clone()).await {

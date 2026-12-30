@@ -206,8 +206,7 @@ pub(crate) struct Comfy {
     /// Cancelled by the `StopEngines` step: the supervisor task ends, a start gives up.
     stopped: CancellationToken,
     /// Cancelled (and replaced) by `stop` and `restart`: every start begun before gives up,
-    /// so neither waits behind a start that hangs for its 600 s (QA1 M12). A child of
-    /// `stopped`.
+    /// so neither waits behind a start that hangs for its 600 s. A child of `stopped`.
     start_cancel: Mutex<CancellationToken>,
     /// The suite `state.db`: the client id, the uploads.
     suite: Arc<StateDb>,
@@ -250,7 +249,7 @@ pub(crate) struct Comfy {
 /// exited, an attached one unanswering for [`RESTART_CLEARS_AFTER`], or another process
 /// ready in its place. A missed status poll (Unreachable, or an attached engine shown stopped
 /// for a moment) keeps it, and its processes, so the idle level and a running job's figure go
-/// on (review I2).
+/// on.
 #[derive(Debug, Default)]
 struct FitSession {
     ready_at_ms: Option<i64>,
@@ -265,8 +264,7 @@ type EngineProcess = (EngineClass, Option<u32>);
 /// Whether an engine ready as `now` starts a new fit session over the session's `current`
 /// process, and the process the session then records. Only another known process starts one:
 /// another class, or another known pid. A lookup that found no pid keeps the session and the
-/// pid it knew, and a first known pid joins the session (audit L2: a failed listener lookup
-/// is no restart).
+/// pid it knew, and a first known pid joins the session (a failed listener lookup is no restart).
 fn session_process(current: Option<EngineProcess>, now: EngineProcess) -> (bool, EngineProcess) {
     match current {
         Some((class, known)) if class == now.0 => match (known, now.1) {
@@ -299,8 +297,8 @@ pub(crate) struct GraphInfo {
 
 impl GraphInfo {
     /// A copy of `graph` as ComfyUI runs it: its node replacements applied for the classes
-    /// ComfyUI doesn't have, each only to a class it has (review M9), as ComfyUI applies them;
-    /// with each `(old, new)` class pair applied, in node order.
+    /// ComfyUI doesn't have, each only to a class it has, as ComfyUI applies them; with each
+    /// `(old, new)` class pair applied, in node order.
     pub(crate) fn replaced(&self, graph: &Value) -> (Value, Vec<(String, String)>) {
         let missing_classes: serde_json::Map<String, Value> = self
             .replacements
@@ -389,7 +387,7 @@ impl Comfy {
         })
     }
 
-    /// At the core's start: the upload references a dead core left are dropped (review M3).
+    /// At the core's start: the upload references a dead core left are dropped.
     pub(crate) async fn reset_uploads(&self) {
         Uploads::new(self.suite.clone(), self.clock.clone())
             .reset()
@@ -674,8 +672,8 @@ impl Comfy {
 
     /// Tells the telemetry the engine's processes, when it became ready and whether an
     /// outside job runs (`engines` uses `telemetry`, never the reverse). The push is made under
-    /// the session's lock, so two pushes land in the order their states were read (audit L3);
-    /// the telemetry takes only its own lock and never calls back.
+    /// the session's lock, so two pushes land in the order their states were read; the telemetry
+    /// takes only its own lock and never calls back.
     fn push_engine_state(&self) {
         let outside_busy = self.outside.any();
         let fit = lock(&self.fit_session);
@@ -876,7 +874,7 @@ impl Comfy {
             return;
         };
         let jobs = self.jobs.upgrade();
-        // Taken once ComfyUI's answers are in (re-review N2).
+        // Taken once ComfyUI's answers are in.
         let suite = || {
             let mut prompt_ids = self.prompts.prompt_ids();
             if let Some(jobs) = &jobs {
@@ -1173,7 +1171,7 @@ impl Comfy {
         if ended {
             self.push_engine_state();
         }
-        // Its outside prompts went with it (review M5: not at the first missed answer).
+        // Its outside prompts went with it (not at the first missed answer).
         if gone && self.outside.clear() {
             self.publish(Announce::OutsideJob);
         }
@@ -1548,7 +1546,7 @@ impl Comfy {
         }
     }
 
-    /// Cancels every start begun so far (QA1 M12): the next start gets a fresh token.
+    /// Cancels every start begun so far: the next start gets a fresh token.
     fn cancel_starts(&self) {
         let fresh = self.stopped.child_token();
         std::mem::replace(&mut *lock(&self.start_cancel), fresh).cancel();
@@ -1864,7 +1862,7 @@ mod tests {
 
     /// A new fit session starts only for another known process: a lookup that finds no
     /// listener keeps the session and the pid it knew, and a first known pid joins the session
-    /// it found (audit L2).
+    /// it found.
     #[test] // spec: ARCH-071, APP-132
     fn a_listener_lookup_that_finds_none_keeps_the_fit_session() {
         use super::{EngineClass, session_process};
@@ -1967,7 +1965,7 @@ mod tests {
         }
     }
 
-    /// DG-02: an inventory a job refreshed in a readiness epoch the engine has left since is only
+    /// An inventory a job refreshed in a readiness epoch the engine has left since is only
     /// `models.report`'s: no `status` event says it (it would carry no inventory to tell it by),
     /// and the engine's current inventory stays none; the newest one of the run is kept. One of
     /// the current epoch is told on the topic and is the current one.

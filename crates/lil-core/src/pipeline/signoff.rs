@@ -5,14 +5,14 @@
 //! files (their `hashes`, from each run file record's `sha256`), so the snapshot written
 //! before the move (step 4) already holds them:
 //! - an open run on an `approved`, `exported` or `released` asset (one kept open at an earlier
-//!   sign-off) takes `CandidateRun` first, then `Signoff` (ruling Q23); `stale` is refused;
+//!   sign-off) takes `CandidateRun` first, then `Signoff`; `stale` is refused;
 //!   `lil_schema::change_status` does both and logs one entry, from the stored status to
-//!   `approved` (ruling PF-5);
-//! - the version is `approved_version` bumped by the confirmed `bump`; without one (ruling
-//!   Q22: omitting `bump` accepts the proposal), the
-//!   manifest's `version` when it is past `approved_version` (new work set it by the bump
-//!   rules), else the run's `target_version` when that is, else `approved_version` bumped by
-//!   `minor`. With nothing approved yet it is the manifest's `version` (`1.0.0` when unset);
+//!   `approved`;
+//! - the version is `approved_version` bumped by the confirmed `bump`; without one (omitting
+//!   `bump` accepts the proposal), the manifest's `version` when it is past `approved_version`
+//!   (new work set it by the bump rules), else the run's `target_version` when that is, else
+//!   `approved_version` bumped by `minor`. With nothing approved yet it is the manifest's
+//!   `version` (`1.0.0` when unset);
 //! - `approved_version` and `version` become it, `status` goes `approved` through the status
 //!   machine;
 //! - the chosen files are named ([`Chosen::Files`]) or come from takes ([`Chosen::Takes`];
@@ -149,7 +149,7 @@ pub fn signed_off_by(caller: &CallerKind) -> String {
 
 /// Who a sign-off is by (CORE-051; Appendix H "Manifest fields"): `signed_off.by` and its
 /// optional `via`, which its status-log entry carries too. Only its constructors make one, so
-/// no caller can name `auto` itself (ruling 4).
+/// no caller can name `auto` itself.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SignedOffBy {
     /// `user`, `assistant`, `claude-code`, `cli` or `auto`.
@@ -178,8 +178,7 @@ impl SignedOffBy {
     }
 
     /// A sign-off `auto_approve` makes under `rule`: `by: auto`, `via: {rule}`. No tool argument
-    /// asks for it, and until the `auto_approve` caller exists only this crate's tests make one
-    /// (ruling 4).
+    /// asks for it, and until the `auto_approve` caller exists only this crate's tests make one.
     #[cfg(test)]
     pub(crate) fn auto(rule: &str) -> SignedOffBy {
         SignedOffBy {
@@ -276,10 +275,10 @@ fn run_dir_of(run: &CandidateRun) -> String {
     run_dir
 }
 
-/// Whether the record `f` of run `run` is the file `given` names (ruling 4; `asset.mark` and
-/// sign-off resolve a file this way), compared as the seal compares names ([`path_key`]): a
-/// name with a `/` (or `\`) is the file's path in the asset folder or in the run folder; a bare
-/// name is the file's bare name (which more than one file may have).
+/// Whether the record `f` of run `run` is the file `given` names (`asset.mark` and sign-off
+/// resolve a file this way), compared as the seal compares names ([`path_key`]): a name with a
+/// `/` (or `\`) is the file's path in the asset folder or in the run folder; a bare name is the
+/// file's bare name (which more than one file may have).
 pub(crate) fn file_named(run: &CandidateRun, f: &CandidateFile, given: &str) -> bool {
     let given = path_key(&given.replace('\\', "/"));
     if given.contains('/') {
@@ -510,8 +509,8 @@ pub fn plan_signoff_with(
         ));
     }
 
-    // Ruling Q22: omitting `bump` accepts the proposal (CORE-027's proposed-then-confirmed);
-    // `version.exists` is only for a real collision.
+    // Omitting `bump` accepts the proposal (CORE-027's proposed-then-confirmed); `version.exists`
+    // is only for a real collision.
     let version = match (record.at, view.approved_version, bump) {
         (Some(at), _, _) => at,
         (None, None, _) => view.version.unwrap_or(Version::new(1, 0, 0)),
@@ -549,12 +548,12 @@ pub fn plan_signoff_with(
         )
         .about(json!({ "asset_id": view.asset_id })));
     }
-    // Ruling Q23: an open run on an approved asset is new work, so it can be signed off; the
-    // status log gets one entry for the sign-off (ruling PF-5).
+    // An open run on an approved asset is new work, so it can be signed off; the status log gets
+    // one entry for the sign-off.
     let mut out = m.clone();
     if admitted {
         // The overridden run counts as open for the sign-off: the status machine takes it as
-        // new work on the approved asset (ruling Q23), and it is `selected` again below.
+        // new work on the approved asset, and it is `selected` again below.
         for r in out.runs_mut() {
             if r.get("run_id")
                 .and_then(Value::as_str)
@@ -1238,7 +1237,7 @@ mod tests {
         assert_eq!(v, Version::new(2, 1, 0));
     }
 
-    #[test] // spec: CORE-032, CORE-048 (ruling Q23)
+    #[test] // spec: CORE-032, CORE-048
     fn a_kept_run_is_signable_after_approval_but_not_when_stale() {
         let (signed, _) = plan_signoff(
             &manifest(),
@@ -1463,7 +1462,7 @@ mod tests {
         }
     }
 
-    #[test] // spec: CORE-026 (controller ruling 4)
+    #[test] // spec: CORE-026
     fn an_ambiguous_bare_name_is_params_invalid_and_a_path_chooses() {
         let m = two_named_a();
         let cli = SignedOffBy::caller(&CallerKind::Cli);

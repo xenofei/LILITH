@@ -66,14 +66,14 @@
 //!   type of this module); each is written to the store's `errors` table, `diagnostics.recent`
 //!   groups the last [`RECENT_CAPACITY`] by code, and each is published on the `diagnostics`
 //!   topic as `{kind: "error", code, tool?, at}`.
-//!   A job's final failure is one too (Checkpoint A ruling): as a [`JobCompletion`] it records
-//!   the error with the job's kind as the tool and the job's id; a cancel, a job that never
-//!   started and a resolved unknown job are not failures. Every message is kept redacted as a
-//!   bundle's entries are, then with its paths cut by the rule the core and the apps share
-//!   (Appendix M "App reports"), as all free text the store keeps: an occurrence's message and
-//!   an event's free-text fields ([`EVENT_TEXT_KEYS`]; [`store::Store::set_event_scrub`]) too.
-//!   Structured data, an occurrence's or an event's, is redacted, and only the values under
-//!   [`PATH_KEYS`] are cut: the rest, such as an id the core reads back, is kept as it is.
+//!   A job's final failure is one too: as a [`JobCompletion`] it records the error with the job's
+//!   kind as the tool and the job's id; a cancel, a job that never started and a resolved unknown
+//!   job are not failures. Every message is kept redacted as a bundle's entries are, then with its
+//!   paths cut by the rule the core and the apps share (Appendix M "App reports"), as all free text
+//!   the store keeps: an occurrence's message and an event's free-text fields ([`EVENT_TEXT_KEYS`];
+//!   [`store::Store::set_event_scrub`]) too. Structured data, an occurrence's or an event's, is
+//!   redacted, and only the values under [`PATH_KEYS`] are cut: the rest, such as an id the core
+//!   reads back, is kept as it is.
 //! - **The event log** (APP-134, QA-106; Appendix M "The event log"): the server hands every
 //!   event the bus publishes to the store's sink from the bus's start, and the store keeps
 //!   them all but APP-134's leave-outs. [`Diagnostics::event_history`] reads the newest of them

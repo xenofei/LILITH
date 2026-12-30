@@ -72,9 +72,9 @@
 //! in this core run or after a restart, asks about it (`/api/jobs/{old}`, `/history/{old}`)
 //! before it posts a new one, and follows it if it is still there (CORE-120). A paused lane's
 //! job that hasn't posted yet is held at the POST ([`JobCtx::hold_if_paused`]). A retry that
-//! waits out the prompt of the job it re-runs (N5) withdraws that prompt the same way while
-//! its lane is paused (NF-24; Appendix H "Jobs"): at most once per attempt, never one of a job
-//! with external side effects, and one that started runs on (`wait_out`).
+//! waits out the prompt of the job it re-runs withdraws that prompt the same way while its lane
+//! is paused (Appendix H "Jobs"): at most once per attempt, never one of a job with external side
+//! effects, and one that started runs on (`wait_out`).
 //!
 //! **Cancel** ([`JobHandler::cancel_in_engine`]) posts `POST /api/jobs/{id}/cancel` once, never
 //! `/interrupt` (ARCH-021); the POST and the cancel take one lock, so a prompt is either never
@@ -271,8 +271,8 @@ pub fn prefix_outputs(graph: &mut Value, job: &JobId) -> String {
 /// those whose class `object_info` marks `output_node`; for a class it doesn't list (or no
 /// `object_info`), a node with a `filename_prefix` input.
 ///
-/// The limit (plan 4a, CP-16): the nodes left out are not looked at, so a run that changes only
-/// what such a node saves (a Save node's quality, fps or format) is still `all_cached`, though it
+/// The limit (plan 4a): the nodes left out are not looked at, so a run that changes only what
+/// such a node saves (a Save node's quality, fps or format) is still `all_cached`, though it
 /// wrote a new, different file. `all_cached` therefore means "every judged node was reused",
 /// never "nothing changed", and the words shown for it (`NOTHING_CHANGED`) say only that.
 pub fn judged_nodes(graph: &Value, object_info: Option<&Value>) -> HashSet<String> {
@@ -306,7 +306,7 @@ pub fn judged_nodes(graph: &Value, object_info: Option<&Value>) -> HashSet<Strin
             .and_then(|n| n.get("inputs"))
             .and_then(Value::as_object);
         // A linked `filename_prefix` is replaced by the suite's own string before the POST,
-        // so what it links to never runs (m2).
+        // so what it links to never runs.
         let links = inputs
             .into_iter()
             .flatten()
@@ -331,8 +331,8 @@ pub fn judged_nodes(graph: &Value, object_info: Option<&Value>) -> HashSet<Strin
         .collect()
 }
 
-/// Tells the telemetry, when dropped, that a job's attempt on the engine ended (review M4: a
-/// panic or an early return ends it too).
+/// Tells the telemetry, when dropped, that a job's attempt on the engine ended (a panic or an
+/// early return ends it too).
 struct JobEndedGuard<'a> {
     comfy: &'a Comfy,
     job_id: &'a str,
@@ -488,10 +488,10 @@ fn below<'p>(path: &'p Path, root: &Path) -> Option<Vec<Component<'p>>> {
     Some(rest.collect())
 }
 
-/// Checks a job input's path (review I3): an absolute path, without `.` or `..`, of a regular
-/// file inside the job's workspace (a valid workspace path, not in a root the store keeps to
-/// itself, by its long name: either data folder, `.git`, `.trash` or the ledger) or directly in the job's cache folder (`cache_dir`), reached through no
-/// link or junction. Returns the reason it is refused.
+/// Checks a job input's path: an absolute path, without `.` or `..`, of a regular file inside the
+/// job's workspace (a valid workspace path, not in a root the store keeps to itself, by its long
+/// name: either data folder, `.git`, `.trash` or the ledger) or directly in the job's cache
+/// folder (`cache_dir`), reached through no link or junction. Returns the reason it is refused.
 pub fn confine_input(
     path: &Path,
     workspace: Option<&Path>,
@@ -517,10 +517,10 @@ pub fn confine_input(
             .collect();
         let rel =
             WsPath::parse(&names.join("/")).map_err(|e| format!("not a workspace path: {e:?}"))?;
-        // Decided on the long form too, as the store decides (Task 12 re-review N1): an 8.3
-        // short name (`LILITH~1`, `GIT~1`, `TRASH~1`) is refused like the long name, and so
-        // is every root the store keeps to itself (either data folder, `.git`, `.trash`, the
-        // ledger). A long form that can't be read refuses the path.
+        // Decided on the long form too, as the store decides: an 8.3 short name (`LILITH~1`,
+        // `GIT~1`, `TRASH~1`) is refused like the long name, and so is every root the store keeps
+        // to itself (either data folder, `.git`, `.trash`, the ledger). A long form that can't be
+        // read refuses the path.
         crate::store::paths::reserved_on_disk(
             root,
             &rel,
@@ -589,12 +589,12 @@ struct Posted {
     prompt_id: Option<String>,
     cancel_sent: bool,
     /// A withdrawal sent its delete for this prompt id and never saw where the prompt went
-    /// (recommendation B, plan 4a ruling, 2026-10-24): finding it gone later is the
-    /// withdrawal's doing, not an outside cancel.
+    /// (plan 4a ruling, 2026-10-24): finding it gone later is the withdrawal's doing, not an
+    /// outside cancel.
     deleted: Option<String>,
     /// The prompt of the job this one re-runs, which the attempt waits out before it posts
-    /// its own (`wait_out`, NF-24), and whether a withdrawal sent its delete already: a
-    /// paused lane's withdrawal may delete it once, never twice.
+    /// its own (`wait_out`), and whether a withdrawal sent its delete already: a paused lane's
+    /// withdrawal may delete it once, never twice.
     waiting_out: Option<(String, bool)>,
 }
 
@@ -704,10 +704,10 @@ async fn send_cancel(live: &Live, client: &ComfyClient, job: &str) {
 const LATE_LOOK_EVERY: Duration = Duration::from_secs(2);
 const LATE_LOOKS: u32 = 5;
 
-/// Task 12 re-review N2: a prompt ComfyUI was still validating when its per-job cancel came
-/// (the cancel found nothing) can still land and run. For about 10 s it is looked at every
-/// 2 s, and cancelled once if it shows up queued or running; a prompt that is done or
-/// cancelled ends the watch. It runs on its own, after the job has ended.
+/// A prompt ComfyUI was still validating when its per-job cancel came (the cancel found nothing)
+/// can still land and run. For about 10 s it is looked at every 2 s, and cancelled once if it
+/// shows up queued or running; a prompt that is done or cancelled ends the watch. It runs on its
+/// own, after the job has ended.
 fn cancel_if_it_lands_late(client: ComfyClient, prompt_id: String, job: String) {
     tokio::spawn(async move {
         for _ in 0..LATE_LOOKS {
@@ -734,7 +734,7 @@ fn cancel_if_it_lands_late(client: ComfyClient, prompt_id: String, job: String) 
 }
 
 /// Ends a waiting retry's logged outage (`silent`) once ComfyUI answers again: one line as it
-/// ends, matching the one as it began (fix round 2).
+/// ends, matching the one as it began.
 fn answered_again(silent: &mut bool, prompt_id: &str) {
     if *silent {
         tracing::info!(
@@ -793,20 +793,20 @@ pub const INGESTING_PHASE: &str = "ingesting";
 /// says whether it is gone (withdrawn) or started (it runs on). When ComfyUI can't say, it is
 /// asked again [`LOOK_AGAIN`] times; a prompt never seen gone isn't withdrawn (plan 4a
 /// ruling, 2026-10-24): the attempt follows it on. The prompt is the attempt's own, or, before
-/// it posts one, the earlier prompt it waits out (NF-24), whose delete is sent at most once.
+/// it posts one, the earlier prompt it waits out, whose delete is sent at most once.
 #[derive(Debug)]
 pub struct ComfyWithdraw {
     engines: Weak<Engines>,
 }
 
 /// How often a withdrawal asks again where a prompt is when ComfyUI didn't say, how long it
-/// waits before each, and the bound on all its looks together (N2: a ComfyUI that takes
-/// connections but doesn't answer never holds up a withdrawal for longer).
+/// waits before each, and the bound on all its looks together (a ComfyUI that takes connections
+/// but doesn't answer never holds up a withdrawal for longer).
 const LOOK_AGAIN: u32 = 3;
 const LOOK_AGAIN_AFTER: Duration = Duration::from_millis(250);
 const LOOKS_WITHIN: Duration = Duration::from_secs(5);
-/// The bound on the `/queue` read and the delete together, under the POST's lock (M3): a
-/// hung ComfyUI never holds a cancel or the shutdown step's `cancel_all` for longer.
+/// The bound on the `/queue` read and the delete together, under the POST's lock: a hung ComfyUI
+/// never holds a cancel or the shutdown step's `cancel_all` for longer.
 const LOCKED_WITHIN: Duration = Duration::from_secs(5);
 
 /// Where a prompt is after a withdrawal's delete.
@@ -878,8 +878,8 @@ impl ComfyWithdraw {
                 return WithdrawOutcome::NotPending;
             }
             // A waited-out prompt is asked about at each poll of a paused lane: its waiting
-            // retry logs an outage once (fix round 2), so a `/queue` read refused or unanswered
-            // in time (audit L1) goes to debug.
+            // retry logs an outage once, so a `/queue` read refused or unanswered in time goes to
+            // debug.
             let waited_out = posted.prompt_id.is_none();
             let locked = tokio::time::timeout(LOCKED_WITHIN, async {
                 let queue = match client.queue().await {
@@ -921,7 +921,7 @@ impl ComfyWithdraw {
                 Err(_) if posted.deleted.as_deref() == Some(prompt_id) => {
                     tracing::warn!(job_id = %job, prompt_id, "ComfyUI didn't answer the withdrawal's delete in time");
                 }
-                // As for a refused read: the waiting retry logs the outage (audit L1).
+                // As for a refused read: the waiting retry logs the outage.
                 Err(_) if waited_out => {
                     tracing::debug!(job_id = %job, prompt_id, "/queue didn't answer in time; the prompt is not withdrawn");
                     return WithdrawOutcome::NotPending;
@@ -932,9 +932,9 @@ impl ComfyWithdraw {
                 }
             }
         }
-        // The looks run without the lock (N2): a cancel or the shutdown step goes ahead
-        // meanwhile. Whether or not the delete was answered, only where the prompt is decides;
-        // a look with no answer is asked again, and still unknown it is no withdrawal.
+        // The looks run without the lock: a cancel or the shutdown step goes ahead meanwhile.
+        // Whether or not the delete was answered, only where the prompt is decides; a look with
+        // no answer is asked again, and still unknown it is no withdrawal.
         let after = Self::looks(client, prompt_id).await;
         let mut posted = live.posted.lock().await;
         let ours = posted.holds(prompt_id) && !posted.cancel_sent && !live_shut(&live);
@@ -1047,15 +1047,16 @@ fn unreachable(e: &ComfyError, job: &JobCtx) -> JobFailure {
 }
 
 /// The prompt id an earlier attempt persisted (CORE-120), and the one a pause withdrew
-/// (`withdrawn_id`, CORE-160), read from the job's row. A row that can't be read is no answer (Task 12 re-review N3): a job with external side effects ends
-/// `Unknown`, since an earlier prompt may have been sent and paid for; any other job is retried
-/// later. Never "no earlier prompt", which would post a new one.
+/// (`withdrawn_id`, CORE-160), read from the job's row. A row that can't be read is no answer: a
+/// job with external side effects ends `Unknown`, since an earlier prompt may have been sent and
+/// paid for; any other job is retried later. Never "no earlier prompt", which would post a new
+/// one.
 async fn earlier_prompt(job: &JobCtx) -> Result<Earlier, JobFailure> {
     let read = async {
         let Some(row) = record::get(&job.state, job.id.as_str()).await? else {
             return Ok(Earlier::default());
         };
-        // A `withdrawn_id` the row copied from the job it re-runs (N5) is that job's prompt.
+        // A `withdrawn_id` the row copied from the job it re-runs is that job's prompt.
         let of = match (&row.withdrawn_id, &row.retry_of) {
             (Some(old), Some(of)) => record::get(&job.state, of)
                 .await?
@@ -1095,7 +1096,7 @@ struct Earlier {
     withdrawn_id: Option<String>,
     /// `withdrawn_id` is the prompt of the job this one re-runs, not its own.
     inherited: bool,
-    /// That job has external side effects: its prompt is never deleted (NF-24).
+    /// That job has external side effects: its prompt is never deleted.
     inherited_external: bool,
 }
 
@@ -1143,8 +1144,8 @@ impl JobHandler for ComfyPromptHandler {
                 ))
             })?;
             let external = job.spec.external_side_effects;
-            // An owned start can take minutes: a cancel ends the attempt at once (Checkpoint A
-            // I5), and the start, the engine's and shared by every job, goes on in its task.
+            // An owned start can take minutes: a cancel ends the attempt at once, and the start,
+            // the engine's and shared by every job, goes on in its task.
             let mut start = {
                 let engines = engines.clone();
                 tokio::spawn(async move { engines.ensure_ready(EngineKind::ComfyUi).await })
@@ -1220,7 +1221,7 @@ impl JobHandler for ComfyPromptHandler {
                 cached: HashSet::new(),
             };
             // The attempt's run on the engine is over however it ends (a panic included): the
-            // fit signal's job ends (ARCH-071; review M4).
+            // fit signal's job ends (ARCH-071).
             let ended = JobEndedGuard {
                 comfy: &comfy,
                 job_id: job.id.as_str(),
@@ -1235,7 +1236,7 @@ impl JobHandler for ComfyPromptHandler {
             {
                 result = Err(JobFailure::Unknown(e));
             }
-            // A prompt the attempt abandons doesn't run on behind the suite's back (M4).
+            // A prompt the attempt abandons doesn't run on behind the suite's back.
             if matches!(result, Err(JobFailure::Unknown(_))) || attempt.abandoned {
                 send_cancel(&attempt.live, &attempt.client, job.id.as_str()).await;
                 let prompt_id = attempt.live.posted.lock().await.prompt_id.clone();
@@ -1338,8 +1339,8 @@ impl Attempt<'_> {
 
     async fn run(&mut self, args: PromptArgs) -> Result<JobDone, JobFailure> {
         // CORE-120: an earlier attempt's prompt is asked about before anything is posted. A
-        // row that can't be read says nothing about one, so nothing is posted (re-review N3:
-        // fail closed; paid work may have been sent).
+        // row that can't be read says nothing about one, so nothing is posted (fail closed; paid
+        // work may have been sent).
         let row = earlier_prompt(self.job).await?;
         let earlier = match (row.external_id, row.withdrawn_id) {
             (Some(prompt_id), _) => Some(prompt_id),
@@ -1350,10 +1351,10 @@ impl Attempt<'_> {
             }
         };
         if let Some(prompt_id) = earlier {
-            // Known to the shutdown step and to a cancel at once (I2), registered before the
-            // shutdown check: a step that ran meanwhile missed it, so it is cancelled here
-            // (`run` cancels an unknown or abandoned attempt's prompt), and paid work that may
-            // be running is unknown, never plain interrupted (re-review N4c, P3-R21).
+            // Known to the shutdown step and to a cancel at once, registered before the shutdown
+            // check: a step that ran meanwhile missed it, so it is cancelled here (`run` cancels
+            // an unknown or abandoned attempt's prompt), and paid work that may be running is
+            // unknown, never plain interrupted (P3-R21).
             self.comfy.prompts().claim(&prompt_id);
             self.live.posted.lock().await.prompt_id = Some(prompt_id.clone());
             if self.shut() {
@@ -1464,7 +1465,7 @@ impl Attempt<'_> {
             .graph_info(&self.client)
             .await
             .map_err(|e| unreachable(&e, self.job))?;
-        // As ComfyUI: only for a class it doesn't have, and only to one it has (review M9).
+        // As ComfyUI: only for a class it doesn't have, and only to one it has.
         let (checked, applied) = info.replaced(graph);
         for (old, new) in applied {
             tracing::info!(job_id = %self.job.id, old, new, "a node of the graph is replaced as ComfyUI will replace it");
@@ -1488,7 +1489,7 @@ impl Attempt<'_> {
         let Some(inventory) = self.comfy.current_inventory() else {
             return Ok(());
         };
-        // Models may live elsewhere then (review I2).
+        // Models may live elsewhere then.
         let extra_args = self
             .comfy
             .config()
@@ -1503,8 +1504,8 @@ impl Attempt<'_> {
         let refs = graph::model_refs(&checked);
         let mut missing = graph::missing_models(&refs, &inventory.paths());
         if !missing.is_empty() {
-            // A model added since the inventory (review I2): the folder is looked at again,
-            // names only, before anything is refused.
+            // A model added since the inventory: the folder is looked at again, names only,
+            // before anything is refused.
             let models = root.join("models");
             let now = tokio::task::spawn_blocking(move || {
                 super::inventory::list_paths(&models, &lil_platform::fs::SystemProbe)
@@ -1575,7 +1576,7 @@ impl Attempt<'_> {
                     input.node
                 )));
             }
-            // File-system lookups: on a blocking thread (QA1 M4).
+            // File-system lookups: on a blocking thread.
             let (path, ws, dir) = (input.path.clone(), workspace.clone(), cache.clone());
             let confined = off_runtime(move || Ok(confine_input(&path, ws.as_deref(), &dir)))
                 .await
@@ -1624,10 +1625,10 @@ impl Attempt<'_> {
     /// job's prompt again and is followed (`Some`); gone, a new one may be posted (`None`).
     /// `withdrawn_id` is cleared only with that answer, so after a stop, a crash or a restart
     /// hold the next attempt asks again: the work never runs twice. A prompt `inherited` from
-    /// the job this one re-runs (N5) is never taken over (its outputs carry that job's
-    /// prefix): while it waits or runs, nothing is posted and the attempt is retried; once it
-    /// ended or is gone, a new prompt is posted. `inherited_external`: that job has external
-    /// side effects, so its prompt is never deleted.
+    /// the job this one re-runs is never taken over (its outputs carry that job's prefix): while
+    /// it waits or runs, nothing is posted and the attempt is retried; once it ended or is gone,
+    /// a new prompt is posted. `inherited_external`: that job has external side effects, so its
+    /// prompt is never deleted.
     async fn settle_withdrawn(
         &self,
         old: &str,
@@ -1658,13 +1659,13 @@ impl Attempt<'_> {
         Ok(follow.map(str::to_string))
     }
 
-    /// Waits, holding the lane, until `old`, the prompt of the job this one re-runs (N5), is
-    /// neither pending nor running, asking ComfyUI every [`POLL_EVERY`] (Appendix G, plan 4a
-    /// ruling, 2026-10-24). A cancel ends the attempt cancelled, the shutdown step interrupted;
-    /// a look that gets no answer is `comfyui.unreachable` (retried; the row keeps the id).
+    /// Waits, holding the lane, until `old`, the prompt of the job this one re-runs, is neither
+    /// pending nor running, asking ComfyUI every [`POLL_EVERY`] (Appendix G, plan 4a ruling,
+    /// 2026-10-24). A cancel ends the attempt cancelled, the shutdown step interrupted; a look
+    /// that gets no answer is `comfyui.unreachable` (retried; the row keeps the id).
     ///
-    /// NF-24 (CORE-160; Appendix H "Jobs"): at each look, while a reason of the job's lane
-    /// covers it and `deletable` (neither job has external side effects), `old` is withdrawn
+    /// The withdrawal (CORE-160; Appendix H "Jobs"): at each look, while a reason of the job's
+    /// lane covers it and `deletable` (neither job has external side effects), `old` is withdrawn
     /// the way a pause withdraws a pending prompt ([`JobCtx::withdraw_waited_out`], then
     /// [`ComfyWithdraw`] under the POST's lock): deleted only while `/queue` lists it pending,
     /// and at most once per attempt; one that started runs on and is waited out. Withdrawn,
@@ -1672,9 +1673,9 @@ impl Attempt<'_> {
     /// until the next attempt knows it gone; that attempt then makes its own first post
     /// (CORE-120).
     ///
-    /// Scope (fix round 1, controller ruling on M1): NF-24 covers a retry inside `wait_out`.
-    /// A lane paused before the retry is dispatched (it is held at once and never waits), and
-    /// a second retry held behind the first, leave their inherited prompts alone.
+    /// Scope: this withdrawal covers a retry inside `wait_out`. A lane paused before the retry is
+    /// dispatched (it is held at once and never waits), and a second retry held behind the first,
+    /// leave their inherited prompts alone.
     async fn wait_out(&self, old: &str, deletable: bool) -> Result<(), JobFailure> {
         self.live.posted.lock().await.waiting_out = Some((old.to_string(), false));
         let waited = self.wait_out_looks(old, deletable).await;
@@ -1683,10 +1684,10 @@ impl Attempt<'_> {
     }
 
     /// [`Attempt::wait_out`]'s looks. While the lane is paused and the withdrawal can still be
-    /// tried (fix round 1, M1), a look that gets no answer doesn't end the attempt: the
-    /// withdrawal is tried again at the next poll. Once its delete was sent, or the prompt
-    /// started, no more withdrawal is asked for in this attempt (M4). Such an outage is logged
-    /// once as it starts and once as ComfyUI answers again, never per poll (fix round 2).
+    /// tried, a look that gets no answer doesn't end the attempt: the withdrawal is tried again
+    /// at the next poll. Once its delete was sent, or the prompt started, no more withdrawal is
+    /// asked for in this attempt. Such an outage is logged once as it starts and once as ComfyUI
+    /// answers again, never per poll.
     async fn wait_out_looks(&self, old: &str, deletable: bool) -> Result<(), JobFailure> {
         let mut cancel = self.job.cancel.clone();
         // A prompt that started never waits in the queue again: no more withdrawals.
@@ -1736,7 +1737,7 @@ impl Attempt<'_> {
             match look {
                 Ok(RemoteState::Queued | RemoteState::Running) => {}
                 Ok(_) => return Ok(()),
-                // Nothing is posted meanwhile: the attempt only waits on (M1).
+                // Nothing is posted meanwhile: the attempt only waits on.
                 Err(e) if retry_withdrawal => {
                     if !silent {
                         tracing::info!(prompt_id = %old, error = %e, "ComfyUI doesn't answer while the lane is paused; the retry waits on and tries the withdrawal again at each poll");
@@ -1907,7 +1908,7 @@ impl Attempt<'_> {
                             break Ended::Withdrawn;
                         }
                         // A restart closes the websocket; a queued prompt someone cancelled
-                        // disappears while it stays connected (I1).
+                        // disappears while it stays connected.
                         break if still_connected(&mut socket).await {
                             Ended::Interrupted
                         } else {
@@ -1915,8 +1916,8 @@ impl Attempt<'_> {
                         };
                     }
                     Err(e) => {
-                        // Silence is not a lost prompt (I4): only the core's own engine
-                        // stopping proves that.
+                        // Silence is not a lost prompt: only the core's own engine stopping
+                        // proves that.
                         if !silent {
                             tracing::warn!(prompt_id, error = %e, "ComfyUI doesn't answer about the job's prompt; the job keeps waiting");
                             silent = true;
@@ -2011,7 +2012,7 @@ impl Attempt<'_> {
             // Withdrawn by a pause: the runner ends the attempt.
             ComfyEvent::Interrupted { .. } if self.withdrawn() => {}
             ComfyEvent::Interrupted { .. } => return Some(Ended::Interrupted),
-            // Only while the job's own prompt executes (M2): before that, a preview is another
+            // Only while the job's own prompt executes: before that, a preview is another
             // prompt's.
             ComfyEvent::Preview { format, bytes } if self.started.is_some() => {
                 if bytes.len() <= MAX_PREVIEW_BYTES {
@@ -2096,7 +2097,7 @@ impl Attempt<'_> {
     }
 
     /// Reports the windows of a run whose prompt succeeded but whose outputs could not be
-    /// taken, as not `ok`: the GPU time was spent whatever the outcome (CORE-065, re-review N7).
+    /// taken, as not `ok`: the GPU time was spent whatever the outcome (CORE-065).
     fn report_failed_windows(&self, windows: &[ExecWindow]) {
         for w in windows {
             self.job.add_window(ExecWindow {
@@ -2224,7 +2225,7 @@ impl Attempt<'_> {
             }
         }
         // A prompt with external side effects ran (and may have been charged): never again
-        // on its own (CORE-128, C1). A local one is retried (the runner's backoff).
+        // on its own (CORE-128). A local one is retried (the runner's backoff).
         if retry {
             JobFailure::Retryable(e)
         } else {
@@ -2288,7 +2289,7 @@ impl Attempt<'_> {
         let mut bad: Option<String> = None;
         let mut warnings: Vec<String> = Vec::new();
         for file in output_files(&history) {
-            // Untrusted names (ARCH-060): checked before anything is joined (I7).
+            // Untrusted names (ARCH-060): checked before anything is joined.
             if !safe_name(&file.filename) || !safe_subfolder(&file.subfolder) {
                 tracing::warn!(name = ?file.filename, subfolder = ?file.subfolder, "an output with a name the suite doesn't take is left in ComfyUI");
                 continue;
@@ -2350,7 +2351,7 @@ impl Attempt<'_> {
                 &why,
             )));
         }
-        // Verified: now the ComfyUI-side copies with the job's prefix go (I5); the others stay.
+        // Verified: now the ComfyUI-side copies with the job's prefix go; the others stay.
         if let Some(root) = &self.endpoint.root {
             let mut copies = Vec::new();
             for (file, _, _) in &staged {
@@ -2533,9 +2534,9 @@ mod tests {
         ids.iter().map(|s| (*s).to_string()).collect()
     }
 
-    /// Fix round 3, I1 (CORE-117; Appendix G): every node ComfyUI executes is judged, an
-    /// output node without a `filename_prefix` included; only the nodes whose prefix the suite
-    /// sets, and nodes with no path to an output, are left out.
+    /// Every node ComfyUI executes is judged (CORE-117; Appendix G), an output node without a
+    /// `filename_prefix` included; only the nodes whose prefix the suite sets, and nodes with no
+    /// path to an output, are left out.
     #[test] // spec: CORE-117
     fn judged_nodes_are_the_executed_ones_but_the_prefixed() {
         let graph = json!({
@@ -2563,10 +2564,9 @@ mod tests {
         assert!(judged_nodes(&json!([]), None).is_empty());
     }
 
-    /// Task 12 re-review N1: an input inside a root the store keeps to itself is refused by its
-    /// long name and by its 8.3 short name (`LILITH~1`, `GIT~1`, `TRASH~1`), as the store
-    /// refuses it; a plain workspace file is accepted. On a volume with 8.3 names off the
-    /// short-name half is skipped.
+    /// An input inside a root the store keeps to itself is refused by its long name and by its
+    /// 8.3 short name (`LILITH~1`, `GIT~1`, `TRASH~1`), as the store refuses it; a plain
+    /// workspace file is accepted. On a volume with 8.3 names off the short-name half is skipped.
     #[test] // spec: CORE-130, ARCH-060
     fn inputs_in_reserved_roots_are_refused_by_long_and_short_name() {
         use lil_platform::names::{LEGACY_WORKSPACE_DIR, WORKSPACE_DIR};
@@ -2609,8 +2609,8 @@ mod tests {
         }
     }
 
-    /// QA1 M3: a failed start's or install's output tail is held to the same 2,048 bytes as
-    /// every other engine text: the newest whole lines, or the end of a longer last line.
+    /// A failed start's or install's output tail is held to the same 2,048 bytes as every other
+    /// engine text: the newest whole lines, or the end of a longer last line.
     #[test] // spec: ARCH-060
     fn output_tails_keep_the_newest_lines_within_2048_bytes() {
         assert_eq!(output_tail_detail(&[]), None);
@@ -2647,7 +2647,7 @@ mod tests {
         });
         let prefix = prefix_outputs(&mut graph, &JobId("j_0123456789abcdef".into()));
         assert_eq!(prefix, "lil_0123456789abcdef_");
-        // A linked prefix is replaced too (review I5): every output carries the job's prefix.
+        // A linked prefix is replaced too: every output carries the job's prefix.
         for node in ["2", "3", "4"] {
             assert_eq!(graph[node]["inputs"]["filename_prefix"], prefix.as_str());
         }

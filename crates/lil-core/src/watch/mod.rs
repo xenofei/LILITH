@@ -54,10 +54,10 @@
 //!
 //! **Who made a change** (CORE-034; P4b-R16). Only a report names one: [`Watcher::notify`]
 //! takes the reporter's actor (`watch.notify` computes it; the watcher never maps a caller).
-//! - A report attributes only the files it names exactly (by path key; audit fix round 1, M1).
-//!   A folder it names is reconciled with its whole subtree, but the changes found there get
-//!   no actor, as the watcher's own decisions don't: they stay human edits. So naming a
-//!   folder never makes your pending edits an agent's, nor an agent's yours.
+//! - A report attributes only the files it names exactly (by path key). A folder it names is
+//!   reconciled with its whole subtree, but the changes found there get no actor, as the
+//!   watcher's own decisions don't: they stay human edits. So naming a folder never makes your
+//!   pending edits an agent's, nor an agent's yours.
 //! - The human edits recorded by the decisions of the files given get that `actor`. That holds
 //!   for a decision made later too: the actor goes with a file deferred to the post-git
 //!   rescan, with a file waiting for a held version lock, and with a read of the file the index
@@ -71,14 +71,14 @@
 //!   - the reporters of deferred and parked files, and the claim records below, live in memory
 //!     only: a core restart during a git pause, a held version lock or a parked read drops
 //!     them, and those changes are then recorded with no actor.
-//! - A **claim** (fix round 1, I2): the watcher's own batch usually records an agent's write
-//!   before the agent's report comes, with no actor. The report's actor is filled into that
-//!   entry only when all of these hold: the actor is an agent's (`claude_code`, `tether`,
-//!   `director`); the entry has no actor; its hash is the file's current one; and the watcher
-//!   recorded it at most [`CLAIM_WINDOW`] before the report (the core's clock, kept in
-//!   memory). The window counts to the report, also when the report waits for git or a
-//!   version lock and the claim runs after it. Otherwise it stays a human edit, which only
-//!   your relabel changes (OD-10). The first claim wins.
+//! - A **claim**: the watcher's own batch usually records an agent's write before the agent's
+//!   report comes, with no actor. The report's actor is filled into that entry only when all of
+//!   these hold: the actor is an agent's (`claude_code`, `tether`, `director`); the entry has no
+//!   actor; its hash is the file's current one; and the watcher recorded it at most
+//!   [`CLAIM_WINDOW`] before the report (the core's clock, kept in memory). The window counts to
+//!   the report, also when the report waits for git or a version lock and the claim runs after
+//!   it. Otherwise it stays a human edit, which only your relabel changes (OD-10). The first
+//!   claim wins.
 //! - An entry that has an actor keeps it: an agent edit is never later made a human one. What
 //!   the watcher sees by itself and the verification record no actor.
 //!
@@ -542,8 +542,8 @@ impl Watcher {
 
     /// The background tick's re-check of the index's parked paths due at `now` (the index
     /// clock's time, [`Index::retry_parked_due`]), decided as after a batch: a hold that ends is
-    /// caught without another file event (audit M-1). Nothing while git works: the post-git
-    /// rescan reads everything.
+    /// caught without another file event. Nothing while git works: the post-git rescan reads
+    /// everything.
     pub async fn retry_parked_due(&self, now: Duration) {
         let s = &self.shared;
         let _apply = s.apply.lock().await;
@@ -1016,8 +1016,7 @@ impl Shared {
                 let decided = self.decide_report(&report, &[]).await;
                 self.apply_all(decided).await;
                 // A read the index no longer parks was decided (and took its reporter), or
-                // given up by this re-check (audit L1): its reporter goes, so it never labels a
-                // later edit.
+                // given up by this re-check: its reporter goes, so it never labels a later edit.
                 let still = self.index.parked_keys();
                 lock(&self.parked_actors).retain(|key, _| still.contains(key));
             }
@@ -1053,7 +1052,7 @@ impl Shared {
     }
 
     /// The reporter of a path a report defers: `actor`, with the claim window measured now,
-    /// at the report (N1).
+    /// at the report.
     fn reporter(&self, path: &WsPath, actor: &Actor) -> Reporter {
         Reporter {
             actor: actor.clone(),
@@ -1368,7 +1367,7 @@ impl Shared {
                 let (mut pending, generated) =
                     self.store.own_hashes(path).await.unwrap_or_default();
                 if entry.is_none() && generated.is_none() && pending.is_empty() {
-                    // Ruling Q32: nothing records a file in a sealed version, so it was added
+                    // Ruling P2b-R32: nothing records a file in a sealed version, so it was added
                     // from outside.
                     if kind == FileKind::Sealed && self.in_sealed_version(path).await {
                         let manifest = self.manifest_path(path).await;
@@ -1666,7 +1665,7 @@ impl Shared {
                 if actor.is_none() && pushed.load(Ordering::SeqCst) {
                     let now = self.store.clock().monotonic();
                     let mut unclaimed = lock(&self.unclaimed);
-                    // Pruned on every insert too (audit L4): it never grows past the window.
+                    // Pruned on every insert too: it never grows past the window.
                     unclaimed.retain(|_, (_, at)| now.saturating_sub(*at) <= CLAIM_WINDOW);
                     unclaimed.insert(path_key(path.as_str()), (sha256.to_string(), now));
                 }
@@ -1830,8 +1829,8 @@ impl Shared {
     }
 
     /// The reads a deferred reconcile parked keep the reporter of their path (or of a folder
-    /// above it) until their next decision (N2), and leave `decided`: a parked read is decided
-    /// by its re-check, not from the row it left as it was.
+    /// above it) until their next decision, and leave `decided`: a parked read is decided by its
+    /// re-check, not from the row it left as it was.
     fn keep_parked_reporters(
         &self,
         report: &ReconcileReport,

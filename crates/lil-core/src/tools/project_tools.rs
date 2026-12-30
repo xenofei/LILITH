@@ -475,7 +475,7 @@ async fn list(ctx: &CallCtx, args: ListArgs) -> Result<(ListResult, String), Err
     let dir = open.ws.path.join("projects");
     // Only the folder names are read here; each project's file goes through the store. No
     // `projects/` folder has no projects; one that can't be read is an error, not an empty
-    // list (review M4).
+    // list.
     let read = tokio::task::spawn_blocking(move || match std::fs::read_dir(&dir) {
         Ok(entries) => Ok(entries
             .filter_map(Result::ok)
@@ -509,7 +509,7 @@ async fn list(ctx: &CallCtx, args: ListArgs) -> Result<(ListResult, String), Err
         .ready_result()
         .await
         .map_err(|e| e.to_error(&ctx.trace_id))?;
-    // One grouped count, not every asset row of every project (Checkpoint A store M5).
+    // One grouped count, not every asset row of every project.
     let counts = open
         .index
         .asset_counts()

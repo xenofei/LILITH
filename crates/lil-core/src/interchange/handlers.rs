@@ -7,12 +7,12 @@
 //! bad file never hides the others. An installed app wins over an external one of the same
 //! name, so a program in the user's folder can't stand in for an app the suite ships, and an
 //! external registration whose `exe` is in the core's folder is skipped, so it can't start a
-//! suite program with arguments of its own (ruling I1 of the Task 11 review); so is one whose
-//! `exe` is the same file as a suite program by file identity (a hard link, an 8.3 name, a UNC
-//! path to a local share: volume serial and file id, review N1). The one
-//! exception is the test app (`lil-test-app.exe`) on a test channel, the channels whose core
-//! accepts it as `ui:test` ([`crate::identity::trusts_test_app`]): tests register it from
-//! outside, and it sits beside the test core.
+//! suite program with arguments of its own; so is one whose `exe` is the same file as a suite
+//! program by file identity (a hard link, an 8.3 name, a UNC path to a local share: volume
+//! serial and file id). The one exception is the test app (`lil-test-app.exe`) on a test
+//! channel, the channels whose core accepts it as `ui:test`
+//! ([`crate::identity::trusts_test_app`]): tests register it from outside, and it sits beside
+//! the test core.
 //!
 //! A [`Target`] is what is to be opened: a file path, a `lil://` ref, a candidate
 //! (`@candidate/<run>/<file>`, APP-057) or a document (`doc:<doc_id>/…`). Its type and format
@@ -149,7 +149,7 @@ fn file_key(path: &Path) -> Option<FileKey> {
 }
 
 /// The [`FileKey`]s of the suite's programs: each `.exe` in the core's folder and each
-/// installed registration's `exe` (review N1).
+/// installed registration's `exe`.
 fn suite_exes(core_dir: &Path, installed: &[AppRegistration]) -> Vec<FileKey> {
     let beside = std::fs::read_dir(core_dir)
         .into_iter()

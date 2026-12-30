@@ -6,7 +6,7 @@
 //! folders (`.lilith/` and the legacy one, `names::is_workspace_dir`) and `.trash/`, the store's
 //! temp (`.<name>.lil-tmp-*`), backup (`.<name>.lil-bak-*`) and conflict (`*.lil-conflict-*`)
 //! names, and their legacy twins (R4), and OS metadata files (`Thumbs.db`, `desktop.ini`,
-//! `.DS_Store`, which are never indexed or hashed; ruling Q32). It never follows a link: a
+//! `.DS_Store`, which are never indexed or hashed; ruling P2b-R32). It never follows a link: a
 //! symbolic link, junction or mount point (a name-surrogate reparse point) is skipped, file or
 //! folder.
 //!
@@ -581,8 +581,7 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Reads `abs` through `probe.open_read` and takes its identity again: the digest counts only
 /// when size and last write are what `before` says, and ChangeTime too whenever both values
-/// are present and the volume isn't FAT (`change_time`; ruling Q21: FAT has no ChangeTime to
-/// trust).
+/// are present and the volume isn't FAT (`change_time`: FAT has no ChangeTime to trust).
 fn read_stable(
     probe: &dyn Probe,
     abs: &Path,
@@ -671,7 +670,7 @@ struct Judge {
     trusted: Arc<HashMap<String, String>>,
     /// Warm reconcile: the hashes manifests record, by key, read after the manifests were
     /// re-parsed. A hashed file whose content differs stays unverified, so `verify_pending`
-    /// reports it (ruling Q20).
+    /// reports it.
     recorded: Arc<HashMap<String, String>>,
     /// Where a file that can't be looked at or read, and a redirects file that can't be
     /// followed, are reported.
@@ -843,7 +842,7 @@ pub(super) struct Expected {
     /// The suite still expects it on disk (in `hashes`, or a file of an `open` run).
     tracked: bool,
     /// It comes from a run's file list, not from `hashes` (a cold rebuild skips the files of
-    /// an open run whose folder isn't on this machine, ruling Q28).
+    /// an open run whose folder isn't on this machine, ruling P2b-R28).
     from_run: bool,
 }
 
@@ -1767,10 +1766,10 @@ fn repair_input(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssetRow> {
 /// creation UUID). A gone folder (its manifest `missing`):
 /// - whose creation UUID a live folder holds, with every file it still has a row for
 ///   `missing`, and whose folder is confirmed absent on disk (`NotFound` under `root`; a folder
-///   that is there but can't be read is never taken for gone, ruling T8 R1), is the old place of
-///   a move, not a lost asset (ruling T8 I2): its asset row and every row under it (files,
-///   tags, takes, edges, expected files, text) leave the index, so it isn't listed, its files
-///   aren't `missing` and nothing says to put it back;
+///   that is there but can't be read is never taken for gone), is the old place of a move, not a
+///   lost asset: its asset row and every row under it (files, tags, takes, edges, expected files,
+///   text) leave the index, so it isn't listed, its files aren't `missing` and nothing says to put
+///   it back;
 /// - else it keeps today's `missing` listing, with no `repair` and the CORE-047 check alone as
 ///   `needs_repair`.
 ///
@@ -1969,8 +1968,8 @@ fn settle_repairs(
         .map(|r| path_key(&format!("projects/{}/assets/{}", r.project, r.asset_id)))
         .collect();
     // The places live disagreeing folders name, with their UUIDs: a gone row one of them names
-    // with another UUID is evidence that place held another asset (ruling T8 A-H1), so it is
-    // kept, and one disk gives one answer from one refresh to the next.
+    // with another UUID is evidence that place held another asset, so it is kept, and one disk
+    // gives one answer from one refresh to the next.
     let mut claimed: HashMap<String, Vec<Option<String>>> = HashMap::new();
     for r in &live {
         if let Some(((p, a), uuid)) = repair::claim(r) {
@@ -2058,7 +2057,7 @@ fn run_folder(path: &str) -> Option<&str> {
     path.match_indices('/').nth(5).map(|(end, _)| &path[..end])
 }
 
-/// The keys of open-run files whose `candidates/<run>/` folder doesn't exist (ruling Q28):
+/// The keys of open-run files whose `candidates/<run>/` folder doesn't exist (ruling P2b-R28):
 /// `candidates/` is gitignored (CORE-032), so on a fresh clone a manifest lists runs whose
 /// files were never on this machine. A cold rebuild doesn't call those `missing`; a file gone
 /// from a run folder that is there still is, and `hashes` entries always are. Only `NotFound`
@@ -2330,7 +2329,7 @@ fn write_rows(
 
 /// What the workspace volume says: whether its FileId and ChangeTime can be trusted, and
 /// whether it is FAT or exFAT. Unreadable facts count as no stable ids, and not FAT (CORE-041
-/// clarification; ruling Q21).
+/// clarification).
 async fn volume_facts(index: &Index) -> Result<(bool, bool), IndexError> {
     let (probe, root) = (index.probe.clone(), index.root.clone());
     Ok(match blocking(move || probe.volume_info(&root)).await? {
@@ -2622,12 +2621,12 @@ fn invalid_names(index: &Index, files: &[Walked], report: &mut ReconcileReport) 
 /// The run's last transaction: a cold rebuild clears the tables, writes every row (asset rows
 /// with their `expected` files, then the files), then replays the store's changes that landed
 /// while it ran (`replay`), then gives every file the suite still expects that the walk didn't
-/// find (`seen`: present or parked) a `missing` row with its recorded SHA-256 (ruling Q25),
-/// except the files of open runs whose folder isn't on this machine (`elsewhere`, ruling Q28); a
-/// warm one writes its rows compare-and-set and settles the rows of files that are gone
-/// (`missing` when the suite still expects them, else deleted). A cold rebuild derives every
-/// asset row's `stale` once its rows and the replayed changes are in; a warm one, each row's as
-/// it writes it. Then the whole scan's start, if it was one. Returns (removed, missing).
+/// find (`seen`: present or parked) a `missing` row with its recorded SHA-256, except the files of
+/// open runs whose folder isn't on this machine (`elsewhere`, ruling P2b-R28); a warm one writes
+/// its rows compare-and-set and settles the rows of files that are gone (`missing` when the suite
+/// still expects them, else deleted). A cold rebuild derives every asset row's `stale` once its
+/// rows and the replayed changes are in; a warm one, each row's as it writes it. Then the whole
+/// scan's start, if it was one. Returns (removed, missing).
 #[allow(
     clippy::too_many_arguments,
     reason = "one transaction's inputs; the cold rebuild's walk set joined Task 10's list"
@@ -3047,8 +3046,8 @@ pub(super) async fn verify(index: &Index, max_files: usize) -> Result<Vec<Mismat
     let mut updates: Vec<(DbFile, Option<DbFile>)> = Vec::new();
     let mut redirects = None;
     for (row, recorded, read) in checked {
-        // The manifest's hash first (ruling Q20: a row whose content differs from it stays
-        // unverified until the watcher decides); else the hash the row was given.
+        // The manifest's hash first (a row whose content differs from it stays unverified until
+        // the watcher decides); else the hash the row was given.
         let trusted = recorded.or_else(|| row.sha256.clone());
         let matches = |want: &str| read.sha256 == want || read.lfs.as_deref() == Some(want);
         match trusted.as_deref() {
@@ -3133,7 +3132,7 @@ mod tests {
         assert!(skip_file("a.png.lil-conflict-20270101T000000Z"));
         assert!(!skip_file("a.png.lil-tmp-1-2"), "a temp name is a dot-file");
         assert!(!skip_file("a.png"));
-        // Ruling Q32: OS metadata files are never indexed.
+        // Ruling P2b-R32: OS metadata files are never indexed.
         for name in ["Thumbs.db", "desktop.ini", ".DS_Store", "THUMBS.DB"] {
             assert!(skip_file(name), "{name}");
         }

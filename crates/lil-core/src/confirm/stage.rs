@@ -221,7 +221,7 @@ impl ConfirmStage for AgentConfirm {
             // facts, so the retry it approves checks them again (P4b-R9). The facts may have
             // changed since the approved retry compared them (they are read again here, after
             // the reserve stage): then the prompt covers the safety confirmation as well, so
-            // approving the cap never lets through facts no one confirmed (review M3).
+            // approving the cap never lets through facts no one confirmed.
             let needs = i.needs_confirmation();
             let facts = if needs {
                 match i.facts().await {

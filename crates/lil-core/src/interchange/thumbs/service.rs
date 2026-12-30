@@ -1,9 +1,9 @@
 //! [`ThumbService`]: the core's thumbnail cache (APP-038; Appendix H "Thumbnails"; P4b-R12,
 //! P4b-R36), the [`Thumbnails`] that `app/thumbs.request` and the pick log reach.
 //!
-//! **The workspace per call** (pre-flight A67): the core serves one default workspace, which
-//! can change, and neither [`Thumbnails`] method names one, so every call resolves the
-//! default workspace anew; nothing is kept from construction. Its local data folder
+//! **The workspace per call**: the core serves one default workspace, which can change, and
+//! neither [`Thumbnails`] method names one, so every call resolves the default workspace anew;
+//! nothing is kept from construction. Its local data folder
 //! (`Env::workspace_local_dir_for_canonical`, ARCH-097) holds the cache.
 //!
 //! **One item.** The media kind comes from the extension; a kind without a renderer of its
@@ -42,17 +42,16 @@
 //!    its capacity slot until its thread ends, so running plus abandoned decodes never pass
 //!    twice the permits: new decodes wait meanwhile (their items answer `pending`).
 //!
-//! **Deadlines and stops** (audit fix rounds 1 and 2, M-1, M-4, N-1): an item waits for a slot
-//! (a hasher, a capacity slot, a decode permit) as long as slots keep coming back: each slot
-//! given back restarts its wait of one [`DECODE_DEADLINE`]. It answers `icon` for want of a slot
-//! only when no slot came back during a whole deadline, or when every slot is held by a thread
-//! already past its own deadline (stuck or abandoned); with its known hash or `null`, and
-//! announced as any other.
-//! A step past its deadline sets its job's stop flag, as the drain sets every job's
-//! ([`ThumbService::stop_on`]): the hash and the read check it between 64 KiB chunks, and the
-//! render before it starts, so an abandoned thread ends at its next check and gives its slot
-//! back (a read blocked inside one call still ends only with that call; the core's `main`
-//! leaves such threads behind after a short grace).
+//! **Deadlines and stops**: an item waits for a slot (a hasher, a capacity slot, a decode permit)
+//! as long as slots keep coming back: each slot given back restarts its wait of one
+//! [`DECODE_DEADLINE`]. It answers `icon` for want of a slot only when no slot came back during a
+//! whole deadline, or when every slot is held by a thread already past its own deadline (stuck or
+//! abandoned); with its known hash or `null`, and announced as any other. A step past its
+//! deadline sets its job's stop flag, as the drain sets every job's ([`ThumbService::stop_on`]):
+//! the hash and the read check it between 64 KiB chunks, and the render before it starts, so an
+//! abandoned thread ends at its next check and gives its slot back (a read blocked inside one
+//! call still ends only with that call; the core's `main` leaves such threads behind after a
+//! short grace).
 //!
 //! **Waiting.** `app/thumbs.request` waits for its jobs up to [`INLINE_WAIT`] in all; an item
 //! not done by then answers `pending` with its hash (waiting on for step 1 if needed), and its
@@ -650,7 +649,7 @@ impl ThumbService {
             .await;
         if size.is_some_and(|len| len > MAX_FILE_BYTES) {
             // Over the size guard, whatever its hash: it can't become a thumbnail, so it is
-            // never read (M-2).
+            // never read.
             return Plan::Done(self.icon(path, expected, px));
         }
         if let Some(sha) = &expected
@@ -667,7 +666,7 @@ impl ThumbService {
                 original,
             });
         }
-        // One job per workspace, path, renderer and size (I1): never shared across paths.
+        // One job per workspace, path, renderer and size: never shared across paths.
         let key = format!(
             "{}|{}|{}@{}|{px}",
             path_key(&ctx.local.to_string_lossy()),
@@ -741,7 +740,7 @@ impl ThumbService {
 
     /// Runs `job`: its hash first when it has none (step 1), then its decode under a capacity
     /// slot, a permit and the deadline (step 2), then files its PNG. Every slot is acquired
-    /// under the deadline (M-1).
+    /// under the deadline.
     async fn run(&self, job: Job, inflight: &Inflight) -> Outcome {
         let mut known = job.expected.clone();
         if known.is_none() {
@@ -803,7 +802,7 @@ impl ThumbService {
             }
             known = Some(sha);
         }
-        // The slots: waited for while they keep coming back, never for stuck threads (N-1).
+        // The slots: waited for while they keep coming back, never for stuck threads.
         let slots = async {
             let capacity = self.capacity.acquire(self.deadline).await?;
             let permit = self.permits.acquire(self.deadline).await?;
@@ -892,7 +891,7 @@ impl ThumbService {
             }
         };
         let (sha, file, original) = match work {
-            // Announced under the hash its waiters were given (M-3).
+            // Announced under the hash its waiters were given.
             Work::Unreadable => return self.icon_outcome(&job, known),
             Work::Oversized => return self.icon_outcome(&job, known),
             Work::Icon(sha) => (sha, None, None),
@@ -1298,7 +1297,7 @@ impl ThumbService {
             return Pass::Unopened;
         };
         // Only the index is kept while the first reconcile runs: the workspace itself is let go
-        // of, so a switch can close it meanwhile (L-4).
+        // of, so a switch can close it meanwhile.
         let (index, ws_id) = (ctx.open.index.clone(), ctx.open.ws.id.clone());
         drop(ctx);
         index.ready().await;
@@ -1484,7 +1483,7 @@ impl Pool {
 
     /// A slot, waiting while slots keep coming back: each one given back (to anyone) restarts
     /// the wait of `window`. `None` when none came back during a whole `window`, or when every
-    /// slot is held by a thread already past its deadline (N-1).
+    /// slot is held by a thread already past its deadline.
     async fn acquire(self: &Arc<Self>, window: Duration) -> Option<Held> {
         loop {
             let changed = self.changed.notified();
@@ -1682,8 +1681,8 @@ fn work(i: &Inputs<'_>, stop: &Stop) -> Work {
     let Ok(len) = file.metadata().map(|m| m.len()) else {
         return Work::Unreadable;
     };
-    // The size guard, before any buffer: over the limit with a known hash, never read (M-2);
-    // without one, only hashed.
+    // The size guard, before any buffer: over the limit with a known hash, never read; without
+    // one, only hashed.
     if len > MAX_FILE_BYTES {
         if i.known.is_some() {
             return Work::Oversized;
@@ -1833,8 +1832,8 @@ mod tests {
         assert_eq!(count, Some((local.to_path_buf(), 0)));
     }
 
-    /// Fix round 2: while the default workspace can't be opened, clean-up's tries back off,
-    /// doubling from the tick up to a minute.
+    /// While the default workspace can't be opened, clean-up's tries back off, doubling from the
+    /// tick up to a minute.
     #[test] // spec: APP-038
     fn clean_up_backoff_doubles_up_to_a_minute() {
         let mut wait = CLEAN_UP_TICK;

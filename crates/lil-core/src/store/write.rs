@@ -93,11 +93,10 @@ pub struct Written {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreError {
     /// The target changed outside the suite, or (`cloud_only`) is a cloud-only placeholder,
-    /// which is never read (ruling Q11). `backup` names the backup that holds the outside
-    /// version when a put-back couldn't finish; the next `recover()` puts it back. `kept` names
-    /// the visible `<name>.lil-conflict-<utc>` copies of outside versions the call set aside
-    /// (a newer save the put-back met at the target, or the backup beside an outside file that
-    /// took the freed name).
+    /// which is never read. `backup` names the backup that holds the outside version when a
+    /// put-back couldn't finish; the next `recover()` puts it back. `kept` names the visible
+    /// `<name>.lil-conflict-<utc>` copies of outside versions the call set aside (a newer save the
+    /// put-back met at the target, or the backup beside an outside file that took the freed name).
     HashConflict {
         path: WsPath,
         backup: Option<WsPath>,
@@ -127,7 +126,7 @@ pub enum StoreError {
     NeedsRepair(WsPath),
     /// A manifest that doesn't parse in an asset folder a trash would move from: the locks it
     /// may hold can't be read, so nothing under its folder is moved (`manifest.needs_repair`,
-    /// its own message; re-review N-3).
+    /// its own message).
     LocksUnreadable(WsPath),
     YamlUnsupported(String),
     VersionExists(String),
@@ -161,8 +160,8 @@ impl StoreError {
         self.to_error("").code
     }
 
-    /// A refused manifest edit (`Manifest::push` on a value that isn't a list, ruling Q5): the
-    /// manifest needs repair and is not written.
+    /// A refused manifest edit (`Manifest::push` on a value that isn't a list): the manifest needs
+    /// repair and is not written.
     pub fn manifest_edit(rel: &WsPath, e: &EditError) -> StoreError {
         tracing::warn!(path = %rel, why = %e, "manifest edit refused");
         StoreError::NeedsRepair(rel.clone())
@@ -904,7 +903,7 @@ fn parse_leftover(file_name: &str) -> Option<(LeftoverKind, String, u32, u64)> {
 /// `.<target>.lil-bak-<pid>-<n>`, the legacy `.ww-` forms), or of a conflict copy
 /// (`<target>.lil-conflict-<utc>[-<k>]`, legacy too). `None` for any other name. The
 /// instruction-name check reads names through it ([`super::paths::names_instruction`];
-/// CORE-040, audit H-1).
+/// CORE-040).
 pub(super) fn stood_for(name: &str) -> Option<String> {
     if let Some((_, target, ..)) = parse_leftover(name) {
         return Some(target);
@@ -1418,8 +1417,7 @@ impl Store {
 
     /// [`Store::fs_retry`] for a move of `from`, which may be a folder: a folder move also
     /// retries error 5, which a handle open anywhere in its subtree causes whatever its share
-    /// mode (the index, Defender, Search, Explorer; ruling Q19). A file move retries what
-    /// `fs_retry` retries.
+    /// mode (the index, Defender, Search, Explorer). A file move retries what `fs_retry` retries.
     pub(super) async fn fs_retry_move<T, F>(
         &self,
         point: Option<&'static str>,
@@ -1723,10 +1721,10 @@ impl Store {
         }
     }
 
-    /// What is at `rel`, with its data (ruling Q12): a missing target with a pending row is
-    /// a swap that stopped part-way, so the row is resolved under the path lock and the path
-    /// read again. It is never "not found" while a backup holds the content: if the row can't
-    /// be resolved the read fails with `store.io` naming the backup.
+    /// What is at `rel`, with its data: a missing target with a pending row is a swap that stopped
+    /// part-way, so the row is resolved under the path lock and the path read again. It is never
+    /// "not found" while a backup holds the content: if the row can't be resolved the read fails
+    /// with `store.io` naming the backup.
     async fn see_data(&self, rel: &WsPath) -> Result<Seen<Vec<u8>>, StoreError> {
         let seen = self.see_bytes(rel).await?;
         if !matches!(seen, Seen::Missing) {
@@ -3295,7 +3293,7 @@ impl Store {
                 .map_err(|e| StoreError::io(&rel, &e))?
         };
         // A row whose target the store wouldn't write (it never journals one): nothing is
-        // restored onto it; its backups are set aside and the row cleared (audit H-2).
+        // restored onto it; its backups are set aside and the row cleared.
         if let Err(problem) = check_component(&name) {
             tracing::info!(path = %rel, why = %problem, "a pending row's target is no name the store writes; its backups are set aside");
             for backup in backups {
@@ -3436,7 +3434,7 @@ impl Store {
         // wouldn't write (`check_component`: Win32 would open `CLAUDE.md ` as `CLAUDE.md`),
         // and, when the target is missing, a path it wouldn't write for anyone but you
         // (`writable` on it and its long form: an instruction name, a sealed folder) is set
-        // aside, never restored or removed (CORE-040; P4b-R29, audit H-1, H-2).
+        // aside, never restored or removed (CORE-040; P4b-R29).
         let refused = match check_component(name) {
             Err(problem) => Some(problem.to_string()),
             Ok(()) if self.path_exists(target).await => None,

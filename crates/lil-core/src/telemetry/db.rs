@@ -1821,7 +1821,7 @@ CREATE INDEX job_stats_key ON job_stats (kind, estimate_key, finished_ms);
     /// An upgraded database: an hour 60 days old that only `h1` holds, and a minute 10 days old
     /// in `m1` (filled into `e15`) and `h1`. A range over both sums both, each sample once: the
     /// hours before the first quarter-hour row from `h1`, the rest from `e15` (CORE-062,
-    /// APP-131; review I1).
+    /// APP-131).
     #[test] // spec: CORE-062, APP-131
     fn an_old_range_sums_the_hours_before_e15_and_the_quarters_after() {
         let dir = tempfile::tempdir().unwrap();
@@ -1850,7 +1850,7 @@ CREATE INDEX job_stats_key ON job_stats (kind, estimate_key, finished_ms);
     }
 
     /// The minute rows' oldest hour is partial (pruned mid-hour), so the quarter-hour rows start
-    /// at the next whole hour and `h1` keeps serving the partial one, whole (review I1).
+    /// at the next whole hour and `h1` keeps serving the partial one, whole.
     #[test] // spec: CORE-062, APP-131
     fn the_v3_back_fill_starts_on_an_hour_boundary() {
         let dir = tempfile::tempdir().unwrap();

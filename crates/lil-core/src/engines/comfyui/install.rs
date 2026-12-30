@@ -11,9 +11,9 @@
 //! `pending` record; when that record can't be written, the job fails with its error and
 //! comfy-cli is never started), and settled with the outcome (`succeeded`, `failed` or `cancelled`) and
 //! the latency once it ends. A comfy-cli that can't be started asked nothing: its record is
-//! abandoned. The draft carries the job id, so it is the job's one usage line (QA1 I5). A
-//! success sets the engine's `restart_needed`; a failure is
-//! `comfyui.node_install_failed` with comfy-cli's output as untrusted detail (ARCH-060).
+//! abandoned. The draft carries the job id, so it is the job's one usage line. A success sets
+//! the engine's `restart_needed`; a failure is `comfyui.node_install_failed` with comfy-cli's
+//! output as untrusted detail (ARCH-060).
 
 use std::collections::VecDeque;
 use std::ffi::OsString;

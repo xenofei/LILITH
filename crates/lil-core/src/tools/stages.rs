@@ -185,7 +185,7 @@ impl ConfirmInput<'_> {
 
     /// The tool's facts for this call, sealed ([`seal_facts`]); `None` only for a tool without
     /// a facts function. A facts function that answers "none" is sealed too: its hash is
-    /// stored, so facts that appear later ask again (review I1).
+    /// stored, so facts that appear later ask again.
     ///
     /// # Errors
     /// The facts function's error: the call is refused with it.
@@ -330,7 +330,7 @@ impl Approval {
 
     /// Whether the facts of the call `i` (which this approval covers) differ now from the ones
     /// you saw (P4b-R9): the tool's facts function runs again and its sealed hash is compared.
-    /// `false` without a stored hash (a pre-migration row, ruling 8) or a facts function.
+    /// `false` without a stored hash (a pre-migration row) or a facts function.
     ///
     /// # Errors
     /// The facts function's error.
