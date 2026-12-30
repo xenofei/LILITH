@@ -81,7 +81,8 @@ fn initialized(mut mcp: McpStdio) -> McpStdio {
     mcp
 }
 
-/// A `tools/call`: whether it is an error, its structured result and its text.
+/// A `tools/call`: whether it is an error, the `structured` part of its first text block that is
+/// JSON, and its text.
 fn call(mcp: &mut McpStdio, name: &str, args: Value) -> (bool, Value, String) {
     let response = mcp.request("tools/call", json!({"name": name, "arguments": args}));
     let result = &response["result"];
@@ -91,9 +92,13 @@ fn call(mcp: &mut McpStdio, name: &str, args: Value) -> (bool, Value, String) {
         .iter()
         .filter_map(|c| c["text"].as_str())
         .collect();
+    let json = text
+        .iter()
+        .find_map(|t| serde_json::from_str::<Value>(t).ok())
+        .unwrap_or_else(|| panic!("{name} has no JSON text: {response}"));
     (
         result["isError"] == true,
-        result["structuredContent"]["structured"].clone(),
+        json["structured"].clone(),
         text.join("\n"),
     )
 }

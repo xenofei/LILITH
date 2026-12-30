@@ -310,8 +310,6 @@ fn artifact_text_lines_are_absolute_paths() {
     assert_eq!(lowered.text[1..], [absolute.to_string()]);
     let json: Value = serde_json::from_str(&lowered.text[0]).unwrap();
     assert_eq!(json["artifacts"][0]["path"], ARTIFACT);
-    let structured = lowered.structured.unwrap();
-    assert_eq!(structured["artifacts"][0]["path"], ARTIFACT);
 
     let loose = lower_outcome(&ok_outcome(), &ctx(&names, None));
     assert_eq!(loose.text[1..], [ARTIFACT.to_string()]);
@@ -331,9 +329,9 @@ fn artifact_text_lines_are_absolute_paths() {
         lowered.text[1..],
         [absolute.to_string(), r"C:\ws\a\b.png".to_string()]
     );
-    let structured = lowered.structured.unwrap();
+    let json: Value = serde_json::from_str(&lowered.text[0]).unwrap();
     assert_eq!(
-        structured["structured"]["job"]["result"]["artifacts"][1]["path"],
+        json["structured"]["job"]["result"]["artifacts"][1]["path"],
         "a/b.png"
     );
 }

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use lil_platform::process;
 use lil_protocol::lowering::{assert_injective, mcp_name};
-use lil_testkit::{CoreFixture, McpStdio, RawPipe, TestEnv, ensure_built};
+use lil_testkit::{CoreFixture, McpStdio, RawPipe, TestApp, TestEnv, ensure_built};
 use serde_json::{Value, json};
 
 /// `initialize` and `notifications/initialized`; returns the result.
@@ -48,6 +48,8 @@ struct Call {
     /// The first text block that is JSON.
     json: Value,
     texts: Vec<String>,
+    /// The whole result, as it came.
+    result: Value,
 }
 
 fn call(mcp: &mut McpStdio, name: &str, args: Value) -> Call {
@@ -69,6 +71,7 @@ fn call(mcp: &mut McpStdio, name: &str, args: Value) -> Call {
         is_error: result["isError"] == true,
         json,
         texts,
+        result: result.clone(),
     }
 }
 
@@ -217,6 +220,31 @@ fn retry_token_becomes_the_idempotency_key() {
         "{other_keys:?}"
     );
     assert_ne!(keys(&a).first(), keys(&b).first());
+}
+
+/// A client that shows its model `structuredContent` in place of the text would hide the file
+/// paths and the sentence of a waiting confirmation.
+#[test] // spec: ARCH-039
+fn no_result_has_structured_content() {
+    let env = TestEnv::new();
+    let _core = CoreFixture::start(&env);
+    let mut mcp = mcp(&env);
+    // An app that can answer, so a destructive call waits for it.
+    let _app = TestApp::start(&env, None, &[]);
+    for (name, args, status) in [
+        ("lil_status", json!({}), "ok"),
+        ("test_echo", json!({"text": "x"}), "ok"),
+        ("test_destructive", json!({}), "pending_confirmation"),
+        ("job_wait", json!({"job_id": 7}), "error"),
+    ] {
+        let c = call(&mut mcp, name, args);
+        assert_eq!(c.json["status"], status, "{name}: {}", c.result);
+        assert!(
+            c.result.get("structuredContent").is_none(),
+            "{name}: {}",
+            c.result
+        );
+    }
 }
 
 #[test] // spec: ARCH-014, AI-108, QA-062

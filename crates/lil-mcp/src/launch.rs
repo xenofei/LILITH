@@ -25,7 +25,7 @@
 //! refusal is part of the call's answer, not a background failure. A launch command for a
 //! program that isn't a suite app beside the core is not `lil-mcp`'s to start, and adds nothing.
 //! The core already posted the `agent_activity` toast for the call (APP-065), so `lil-mcp`
-//! posts none. The result's structured content is the core's, unchanged.
+//! posts none. The result's JSON is the core's, unchanged.
 
 use std::path::{Path, PathBuf};
 

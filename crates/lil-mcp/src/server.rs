@@ -154,16 +154,14 @@ fn mcp_tool(d: &ToolDescriptor) -> Result<Tool, McpError> {
         .map_err(|e| McpError::internal_error(format!("tool {}: {e}", d.name), None))
 }
 
-/// A lowered result as an MCP `CallToolResult`: the text blocks, and `structuredContent`.
+/// A lowered result as an MCP `CallToolResult`: the text blocks alone (ARCH-039).
 fn call_result(lowered: McpResult) -> CallToolResult {
     let content = lowered.text.into_iter().map(ContentBlock::text).collect();
-    let mut result = if lowered.is_error {
+    if lowered.is_error {
         CallToolResult::error(content)
     } else {
         CallToolResult::success(content)
-    };
-    result.structured_content = lowered.structured;
-    result
+    }
 }
 
 /// An error result `lil-mcp` makes itself.
