@@ -1,0 +1,189 @@
+// grab_generate: the Generate panel in every state the plan lists, offscreen, on FakeCore: five states
+// beside each other in one picture, as <grab dir>/generate-<group>-<variant>.png (LIL_GRAB_DIR, else
+// CMake's build/<preset>/grabs) for the reviewer. The variants: `usual`, the width of the right area;
+// `longer`, the same with every text 30 % longer; `narrow`, a much narrower panel with the longer texts.
+import QtQuick
+import QtTest
+import Lilith.Core
+import Lilith.UiKit
+import "CoreShapes.js" as Shapes
+import "ShellScene.js" as ShellScene
+
+TestCase {
+    id: tc
+    name: "GrabGenerate"
+    when: windowShown
+    width: 200
+    height: 100
+
+    readonly property string ref: "lil://0123456789abcdef/sketchbook/img_20261230_0901_0a1b"
+    // A red cube on a table, 26 x 38.
+    readonly property string frame: "iVBORw0KGgoAAAANSUhEUgAAABoAAAAmCAIAAABVkBxPAAAEsElEQVR42u3RzQqzuAKAYW9oNmctCIIgCKISVIJKsBLaIjHGn6ZqUxOjuau5tpk7OF2cs/vgXT+b17IjYkedHVE76u2I2dFgR6MdTXY029HLjrgdve1osaPVjjY7+tiRsKOvHe12JO1I2dFhR9qOTju67MhYTkKcpHMS6iS9kzAnGZxkdJLJSWYneTkJd5K3kyxOsjrJ5iQfJxFO8nWS3UmkkygnOZxEO8npJJeTGMsFxAWdC6gLehcwFwwuGF0wuWB2wcsF3AVvFywuWF2wueDjAuGCrwt2F0gXKBccLtAuOF1wucBYXkq8tPNS6qW9lzIvHbx09NLJS2cvfXkp99K3ly5eunrp5qUfLxVe+vXS3UullyovPbxUe+nppZeXGsvPiZ93fk79vPdz5ueDn49+Pvn57OcvP+d+/vbzxc9XP9/8/OPnws+/fr77ufRz5eeHn2s/P/388nNjBZAEsAsgDWAfQBbAIYBjAKcAzgF8BZAH8B3AJYBrALcAfgIoAvgN4B5AGUAVwCOAOoBnAK8AGissSFh0YUHDog8LFhZDWIxhMYXFHBavsOBh8Q6LJSzWsNjC4hMWIiy+YbGHhQwLFRZHWOiwOMPiCgtjxRWJqy6uaFz1ccXiaoirMa6muJrj6hVXPK7ecbXE1RpXW1x94krE1Teu9riScaXi6ogrHVdnXF1xZSyACEAdQBSgHiAG0ADQCNAE0AzQCyAO0BugBaAVoA2gD0ACoC9AO0ASIAXQAZAG6AToAshYWU2yustqmtV9VrOsHrJ6zOopq+esfmU1z+p3Vi9ZvWb1ltWfrBZZ/c3qPatlVqusPrJaZ/WZ1VdWGws2BDYdbChsetgw2AywGWEzwWaGzQs2HDZv2CywWWGzweYDGwGbL2x22EjYKNgcsNGwOWFzwcZYJSYl7kpMS9yXmJV4KPFY4qnEc4lfJeYlfpd4KfFa4q3EnxKLEn9LvJdYlliV+CixLvFZ4qvExkJ3gu4dulN079GdofuA7uPf//nrv4buEt0Vuh/ortH9RPcL3Y11e5Lbs7s96e3Z357s9hxuz5+421Penur2PG5PfXuet+d1exoLtwS3HW4pbnvcMtwOuP2Jw63ErcLtgVuN2xO3F26N9SDkQboHoQ/SPwh7kOFBfuIeRD6IepDjQfSDnA9yPYixWkpa2rWUtrRvKWvp0NKfuJbKlqqWHi3VLT1berXUWB0jHes6RjvWd4x1bOjYT1zHZMdUx46O6Y6dHbs6Ziw2Ejb+K1A29mxkbBzY+BPHRslGxcaDjZqNJxsvNhprmsk0d9NMp7mfZjbNwzT/xE2znGY1zcc062k+p/maZmNxTjjvOKec95wzzgfOf+I4l5wrzg/ONecn5xfnxloXsi7dutB16deFrcuwLj9x6yLXRa3LsS56Xc51udbFWGIjYuvERsXWi42JbRDbT5zYpNiU2A6xabGdYrvEZiwpiBSdFFSKXgomxSDFT5wUUgolxSGFluKU4pLCWHoneu/0TvXe653pfdD7T5zepd6V3g+9a72fer/0biyjiFGdUdSo3ihm1GDUT5xR0ihl1GGUNuo06jLq37O5/T/sD/eH+8P9n7l/APOxcyFCqd1oAAAAAElFTkSuQmCC"
+
+    Component {
+        id: fakeComponent
+        FakeCore {
+            project: "sketchbook"
+            workspace: ({id: "0123456789abcdef", path: "D:/art/harbor"})
+        }
+    }
+
+    Component {
+        id: panelComponent
+        GeneratePanel {
+            title: "Generate"
+            shown: true
+        }
+    }
+
+    Component {
+        id: sheetComponent
+        Window {
+            readonly property alias row: row
+            visible: true
+            color: Theme.bg
+            Row {
+                id: row
+                spacing: 8
+            }
+        }
+    }
+
+    function answer(core, profile, engines) {
+        for (const c of core.calls.filter(c => c.id in core._open)) {
+            if (c.name === "image.profiles")
+                core.respond(c.id, Shapes.imageProfiles(Array.isArray(profile) ? profile : [Shapes.imageProfile(profile || {})]))
+            else if (c.name === "engines.status")
+                core.respond(c.id, Shapes.tool({engines: engines || [ShellScene.comfy()]}))
+        }
+    }
+
+    // Sends the panel's request and gives it the job `id`.
+    function send(core, panel, id) {
+        panel.generateButton.click()
+        const c = core.calls.filter(c => c.name === "image.generate" && c.id in core._open)[0]
+        verify(c, "a request is out: " + panel.blocked)
+        core.respond(c.id, Shapes.imageRequested(id, "img_" + id, [3141592653589793, 2718281828459045, 1414213562373095, 1732050807568877]))
+    }
+
+    function states(group) {
+        const jobIs = (status, over) => (core, panel) => {
+            send(core, panel, "job_1")
+            core.emit("job:job_1", "event", Shapes.jobStatusEvent(Shapes.imageJob("job_1", status, over)))
+        }
+        const ends = job => (core, panel) => {
+            send(core, panel, "job_1")
+            core.emit("job:job_1", "event", Shapes.jobStatusEvent(job))
+        }
+        const drawing = (core, panel) => {
+            jobIs("running", {phase: "sampling"})(core, panel)
+            for (const node of ["101", "201"])
+                core.emit("job:job_1", "event", Shapes.jobProgressAt(node, 3, 10))
+        }
+        const other = Shapes.imageProfile({id: "other", name: "Other", is_default: false, uses_negative: true,
+                                           best_for: ["places", "objects"],
+                                           add_ons: [{sha256: "00", size: 1, name: "example.safetensors", strength: "1"}]})
+        return {
+            model: [
+                {},
+                {profile: {state: "unchecked"}},
+                {profile: {state: "missing", missing: [Shapes.missingFile("example_model_v1_fp16.safetensors", 4182218328, "diffusion_models"),
+                                                       Shapes.missingFile("example_text_encoder.safetensors", 1192135096, "text_encoders")]}},
+                {profile: {state: "unknown", why: Shapes.elsewhere}},
+                {profile: {state: "unknown", why: "ComfyUI is not configured."},
+                 engines: [ShellScene.comfy({class: "none", state: "stopped", launch_profile: null})]}],
+            waiting: [
+                {act: (core, panel) => { panel.generateButton.click(); panel.status.answerIsSlow() }},
+                {act: jobIs("queued", {substatus: "waiting"})},
+                {act: jobIs("queued", {substatus: "submitting"})},
+                {profile: {state: "unchecked"}, act: jobIs("queued", {substatus: "submitting"})},
+                {act: jobIs("queued", {substatus: "queue_paused", pause_reasons: ["manual"]})}],
+            drawing: [
+                {act: (core, panel) => { drawing(core, panel); core.emitFromCore("preview:job_1", "event", {format: "png", data_b64: frame}) },
+                 ready: panel => panel.status.preview.visible},
+                {act: jobIs("running", {phase: "sampling"})},
+                {act: (core, panel) => { drawing(core, panel); core.emit("job:job_1", "event", {kind: "unresponsive", on: true}) }},
+                {act: jobIs("running", {substatus: "cancelling"})},
+                {act: (core, panel) => {
+                    drawing(core, panel)
+                    send(core, panel, "job_2")
+                    core.emit("job:job_2", "event", Shapes.jobStatusEvent(Shapes.imageJob("job_2", "queued")))
+                }}],
+            ended: [
+                {act: ends(Shapes.imageJobDone("job_1", ref, 4, 4))},
+                {act: ends(Shapes.imageJobDone("job_1", ref, 2, 4, {stopped: {why: "cancelled"}}))},
+                {act: ends(Shapes.imageJobDone("job_1", ref, 2, 4, {
+                    stopped: {why: "failed", error: Shapes.errorBody("comfyui.execution_failed", "ComfyUI reported a fault while it drew.")}}))},
+                {act: ends(Shapes.imageJob("job_1", "cancelled"))},
+                {act: ends(Shapes.imageJobFailed("job_1", "comfyui.unreachable", "ComfyUI stopped answering.", {substatus: "interrupted"}))}],
+            other: [
+                {act: ends(Shapes.imageJobFailed("job_1", "comfyui.execution_failed", "ComfyUI reported a fault."))},
+                {act: (core, panel) => { send(core, panel, "job_1"); core.emit("job:job_1", "snapshot", Shapes.jobGone("job_1")) }},
+                {act: (core, panel) => { drawing(core, panel); core.applyState({connection: "connecting"}) }},
+                {act: (core, panel) => {
+                    panel.generateButton.click()
+                    const c = core.calls.filter(c => c.name === "image.generate")[0]
+                    core.respond(c.id, {status: "error", error: Shapes.unreachable("closed")})
+                }},
+                {profile: [Shapes.imageProfile({is_default: false}), Object.assign({}, other, {is_default: true})],
+                 act: (core, panel) => {
+                     panel.negativeField.text = "a ball"
+                     panel.sizeField.widthField.text = "900"
+                     panel.sizeField.commit()
+                     panel.seedField.box.activated(1)
+                 }}]
+        }[group]
+    }
+
+    // About a third more letters in every word, still readable.
+    function lengthen(text) {
+        return text.replace(/([A-Za-z])([A-Za-z])([A-Za-z])/g, "$1$2$2$3")
+    }
+
+    // Every text that is shown, longer; what is typed stays.
+    function lengthenAll(item) {
+        for (const child of item.children)
+            lengthenAll(child)
+        if ("text" in item && "elide" in item && "textFormat" in item && item.text !== "")
+            item.text = lengthen(item.text)
+    }
+
+    function test_every_state_data() {
+        const rows = []
+        for (const group of ["model", "waiting", "drawing", "ended", "other"]) {
+            rows.push({tag: group + "-usual", group: group, panelWidth: 380, longer: false, height: 860})
+            rows.push({tag: group + "-longer", group: group, panelWidth: 380, longer: true, height: 960})
+            rows.push({tag: group + "-narrow", group: group, panelWidth: 220, longer: true, height: 1300})
+        }
+        return rows
+    }
+
+    function test_every_state(row) { // spec: IMG-142, APP-156
+        const list = states(row.group)
+        const sheet = createTemporaryObject(sheetComponent, tc, {width: list.length * (row.panelWidth + 8) - 8, height: row.height})
+        for (const s of list) {
+            const core = createTemporaryObject(fakeComponent, tc)
+            const panel = createTemporaryObject(panelComponent, sheet.row, {core: core, width: row.panelWidth, height: row.height})
+            verify(panel, "the panel")
+            tryVerify(() => {
+                answer(core, s.profile, s.engines)
+                return panel.profile !== null && panel.enginesRead.loaded
+            }, 3000)
+            panel.promptField.text = "a red cube on a wooden table, soft light from the left, a plain grey wall behind it"
+            if (s.act)
+                s.act(core, panel)
+            if (s.ready)
+                tryVerify(() => s.ready(panel), 3000)
+            wait(50)
+            if (row.longer)
+                lengthenAll(panel)
+        }
+        wait(200)
+        const img = grabImage(sheet.contentItem)
+        verify(img.width >= sheet.width && img.height >= sheet.height, "the whole sheet")
+        const dir = TestFiles.env("LIL_GRAB_DIR") || TestFiles.env("LIL_GRAB_DEFAULT_DIR")
+        verify(dir !== "" && TestFiles.mkpath(dir), "a grab folder")
+        img.save(dir + "/generate-" + row.tag + ".png")
+        verify(TestFiles.list(dir).indexOf("generate-" + row.tag + ".png") >= 0)
+    }
+}
