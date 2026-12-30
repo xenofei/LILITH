@@ -29,6 +29,20 @@ pub fn session_without_workspace(env: &TestEnv) -> RawPipe {
     pipe
 }
 
+/// A `cli` session of `env`'s core, in `ws` when given.
+pub fn session_in(env: &TestEnv, ws: Option<&Path>) -> RawPipe {
+    let mut pipe = RawPipe::connect(env);
+    let workspace = ws.map_or_else(|| "none".to_string(), |ws| env.workspace_id(ws));
+    let hello = pipe.hello(json!({ "workspace": workspace }));
+    assert_eq!(hello["result"]["status"], "ok", "hello: {hello}");
+    pipe
+}
+
+/// `diagnostics.bundle` with `args`, checked `ok`.
+pub fn bundle(pipe: &mut RawPipe, args: Value, key: &str) -> Value {
+    pipe.tool_ok("diagnostics.bundle", args, Some(key))
+}
+
 /// Waits until job `id` has finished; returns its summary.
 pub fn wait_done(pipe: &mut RawPipe, id: &str) -> Value {
     let until = Instant::now() + DEADLINE;
