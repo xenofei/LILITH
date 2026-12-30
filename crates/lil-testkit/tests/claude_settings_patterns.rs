@@ -109,7 +109,7 @@
 //! **The credential helper.** `* dev git-credential*` denies running `lil dev git-credential`
 //! (or `lil dev git-credential`) by hand, which would print the agent token. The committed
 //! script `tools/git-hooks/credential-helper` runs that command, so `*credential-helper*`
-//! (RN6) denies any command line that names it: `sh`, `bash`, `./`, a full path to `sh.exe`,
+//! denies any command line that names it: `sh`, `bash`, `./`, a full path to `sh.exe`,
 //! a path built with `$(git rev-parse --show-toplevel)`, in a pipe or after `cd`. And
 //! `git * credential fill*` adds the spelling with options before `credential`
 //! (`git -C . credential fill`) to `git credential fill*`. Pushes still work: git runs the
@@ -604,7 +604,7 @@ const MUST_MATCH: &[&str] = &[
     "git status; gh pr merge 3",
     "echo y | gh pr merge 3",
     "git fetch || gh auth token",
-    // RN6: the committed credential helper prints the agent token too, however it is started.
+    // The committed credential helper prints the agent token too, however it is started.
     "sh tools/git-hooks/credential-helper get",
     "bash tools/git-hooks/credential-helper get",
     "./tools/git-hooks/credential-helper get",
@@ -634,7 +634,7 @@ const MUST_MATCH_BASH: &[&str] = &[
     "(git push origin main)",
     "git status & git push origin main",
     "git push origin main 2>&1",
-    // RN6.
+    // The credential helper, started in other ways.
     "FOO=1 sh tools/git-hooks/credential-helper get",
     "timeout 30 sh tools/git-hooks/credential-helper get",
 ];
@@ -650,7 +650,7 @@ const MUST_MATCH_POWERSHELL: &[&str] = &[
     "& 'C:\\Program Files\\GitHub CLI\\gh.exe' pr list",
     "& \"C:\\Program Files\\GitHub CLI\\GH.EXE\" pr list",
     "Set-Location repo; git push origin main",
-    // RN6.
+    // The credential helper.
     "& 'C:\\Program Files\\Git\\bin\\sh.exe' tools/git-hooks/credential-helper get",
     "SH .\\TOOLS\\GIT-HOOKS\\CREDENTIAL-HELPER GET",
 ];
@@ -705,7 +705,7 @@ const MUST_NOT_MATCH: &[&str] = &[
     // A denied command only as text.
     "echo gh auth token",
     "git commit -m 'gh pr merge is denied'",
-    // RN6: the helper's name only in other words, or its folder (stage the helper this way).
+    // The credential helper's name only in other words, or its folder (stage the helper this way).
     "cargo nextest run -p lil-cli -E 'binary(credential_helper)'",
     "git add tools/git-hooks/",
     "git commit -m 'credential helper is a committed script'",

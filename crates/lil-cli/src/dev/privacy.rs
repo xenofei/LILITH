@@ -343,7 +343,7 @@ impl Denylist {
     }
 }
 
-/// Loads the denylist from the first of these that is there (ruling RN4): `env` (the
+/// Loads the denylist from the first of these that is there: `env` (the
 /// [`names::DENYLIST_ENV`] variable), else the first of `files` that exists. The variable is
 /// there only when it is set and not blank after trimming; an unset or blank one is skipped. A
 /// value that isn't UTF-8 is there, and an error. The source found first is the denylist even
@@ -2741,7 +2741,7 @@ mod tests {
         );
     }
 
-    /// RN4: an unset or blank variable is not a source; the file is tried.
+    /// An unset or blank variable is not a source; the file is tried.
     #[test] // spec: QA-086
     fn blank_env_falls_through_to_the_file() {
         let tmp = tempfile::tempdir().unwrap();

@@ -303,7 +303,7 @@ const ALLOW: &[Allow] = &[
 
 /// Case-insensitive `worldwright`; `ww` in any case with no ASCII letter or digit on either
 /// side; or a PascalCase identifier `Ww` + uppercase letter with no ASCII letter or digit
-/// before it (`WwOutput`, `WwChild`; ruling RN8); or lowercase `ww` at the start of a word
+/// before it (`WwOutput`, `WwChild`); or lowercase `ww` at the start of a word
 /// followed by two or more lowercase letters, the first not `w` (`wwref`, `wwdoc`, `wwbundle`:
 /// the old file extensions and names the bare-`ww` rule above misses). `www…` is not a hit.
 fn is_stale(text: &str) -> bool {
@@ -498,7 +498,7 @@ fn is_stale_finds_old_names_and_ignores_lookalikes() {
         "a.worldwright-local",
         "ww",
         "(Ww)",
-        // RN8: PascalCase identifiers.
+        // PascalCase identifiers.
         "WwOutput",
         "struct WwChild {",
         "Vec<WwOutput>",
@@ -531,7 +531,7 @@ fn is_stale_finds_old_names_and_ignores_lookalikes() {
         "aww",
         "",
         "w",
-        // RN8 needs `Ww`, then an uppercase letter, at the start of a word.
+        // A PascalCase hit needs `Ww`, then an uppercase letter, at the start of a word.
         "Www",
         "Wwise",
         "WwiseBank",
@@ -539,7 +539,7 @@ fn is_stale_finds_old_names_and_ignores_lookalikes() {
         "XWwOutput",
         "Ww2Output",
         "WWOutput",
-        // camelCase is not covered by RN8 (`_wwFlags` exists only in spike history).
+        // camelCase is not looked for (`_wwFlags` exists only in spike history).
         "wwOutput",
         // `wwref` inside a longer word, and the new extension.
         "awwref",
@@ -649,7 +649,7 @@ fn tree_builder_pins_in_workflows_rs_are_reported() {
     }
 }
 
-/// Ruling RN7: the workflows' old tree-builder lines are reported (since PR-D, every old name
+/// The workflows' old tree-builder lines are reported (since PR-D, every old name
 /// in the workflows is).
 #[test]
 fn tree_builder_ww_cli_lines_in_the_workflows_are_reported() {
