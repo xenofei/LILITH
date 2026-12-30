@@ -1264,7 +1264,7 @@ fn create_writes_the_workspace_id_into_lilith_yaml_and_suite_toml() {
     );
 }
 
-/// Ruling R4: a workspace moved on its volume keeps its id, its single registration (the
+/// A workspace moved on its volume keeps its id, its single registration (the
 /// default stays the default), its local folder and its sessions; a second move is
 /// recognised through the id recorded in `suite.toml`. Every edit of `suite.toml` keeps its
 /// comments and other tables byte for byte.
@@ -1345,7 +1345,7 @@ fn fsops_dir(dir: &Path) {
     lil_core::store::fsops::ensure_dir(dir).unwrap();
 }
 
-/// Ruling R4 with an entry from before ids were recorded: its id is the hash of its
+/// An entry from before ids were recorded: its id is the hash of its
 /// registered path, so a workspace whose `lilith.yaml` carries that id is still recognised.
 #[test] // spec: QA-038, CORE-007
 fn a_moved_workspace_whose_entry_has_no_id_is_still_recognised() {
@@ -2752,7 +2752,7 @@ fn a_held_workspace_cant_move_and_the_next_core_serves_the_moved_folder() {
     // The core stopped: the move goes through, and the next core serves the new folder.
     move_outside(&first, &moved);
     let _core = core(&env);
-    // Registered at its new path (R4): the one entry is moved, and it stays the default.
+    // Registered at its new path: the one entry is moved, and it stays the default.
     let out = none(&env).tool_ok(
         "workspace.set_default",
         json!({"path": arg(&moved)}),

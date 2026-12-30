@@ -100,8 +100,8 @@ pub async fn register_workspace(
 pub struct Registered {
     /// Whether `suite.toml` was written.
     pub written: bool,
-    /// The registered path of the workspace whose registration moved to the new folder
-    /// (ruling R4), as it was written there.
+    /// The registered path of the workspace whose registration moved to the new folder,
+    /// as it was written there.
     pub moved_from: Option<String>,
 }
 
@@ -165,7 +165,7 @@ pub async fn register_workspace_moving(
 }
 
 /// The registered path, in `text`, of a workspace whose folder is gone and whose id is `id`,
-/// when `path` itself isn't registered (ruling R4); `None` otherwise. The default comes first.
+/// when `path` itself isn't registered; `None` otherwise. The default comes first.
 fn moved_from(text: &str, path: &str, id: &str, key: &dyn Fn(&str) -> String) -> Option<String> {
     let suite = SuiteToml::parse(text.strip_prefix('\u{feff}').unwrap_or(text)).ok()?;
     let want = key(path);

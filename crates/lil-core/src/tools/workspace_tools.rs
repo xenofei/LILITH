@@ -65,7 +65,7 @@
 //!    recorded in its `[[workspaces]]` entry, the hub re-reads the default, and a workspace
 //!    that isn't the default is closed again. When the folder isn't registered yet and a
 //!    registered workspace whose folder is gone has its id, that registration moves to it
-//!    (ruling R4, `register_workspace_moving`): one entry, a moved default stays the default,
+//!    (`register_workspace_moving`): one entry, a moved default stays the default,
 //!    and the hub lets go of what it had open under the id.
 //!
 //! Warnings, never errors (Review Focus 4): a network or cloud-synced folder, and a volume
@@ -1244,7 +1244,7 @@ async fn default_switched(
     t.hub.close_others(&new.id).await;
 }
 
-/// After a registration moved from the gone folder `from` to `ws` (ruling R4): the hub lets go
+/// After a registration moved from the gone folder `from` to `ws`: the hub lets go
 /// of what it had open under the id, at the old path, so the next open is at the new one.
 async fn moved(t: &Tools, ws: &WorkspaceRef, from: Option<&str>) {
     if let Some(from) = from {
