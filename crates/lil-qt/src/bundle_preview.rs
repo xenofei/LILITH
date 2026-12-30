@@ -286,6 +286,7 @@ pub fn search(dir: &Path, names: &[String], full_form: bool, needle: &str) -> Fo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_log::Everything;
 
     fn mark(kind: &str, start: usize, len: usize) -> Mark {
         Mark {
@@ -438,39 +439,6 @@ mod tests {
         assert_eq!((found.hits.len(), found.more), (MAX_HITS, 5));
     }
 
-    /// A tracing subscriber that keeps everything every event and span says, at every level.
-    #[derive(Default, Clone)]
-    struct Everything(std::sync::Arc<std::sync::Mutex<String>>);
-
-    impl tracing::field::Visit for Everything {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            self.0
-                .lock()
-                .unwrap()
-                .push_str(&format!("{}={value:?}\n", field.name()));
-        }
-    }
-
-    impl tracing::Subscriber for Everything {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            self.0.lock().unwrap().push_str(span.metadata().name());
-            span.record(&mut self.clone());
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
-            values.record(&mut self.clone());
-        }
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            event.record(&mut self.clone());
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-
     /// QA-121: what you type in the search box reaches no log. The app's own log (the
     /// process's subscriber, as `init_logs` starts it) and a subscriber that keeps every event
     /// and span at every level both hold nothing of a search, a hit, a miss or a file opened
@@ -528,7 +496,7 @@ mod tests {
         };
         assert_eq!(worker.join().unwrap(), 2);
         tracing::info!("after the search");
-        let captured = everything.0.lock().unwrap().clone();
+        let captured = everything.text();
         assert!(captured.contains("the capture works"), "{captured}");
         let mut app_log = String::new();
         for entry in std::fs::read_dir(logs.path()).unwrap() {

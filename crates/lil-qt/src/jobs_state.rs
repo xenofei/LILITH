@@ -12,13 +12,10 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
-use lil_protocol::codes::APP_STATE_UNUSABLE;
 use serde::{Deserialize, Serialize};
 
-use crate::app_state::utc_now;
-use crate::diagnostics::{self, At};
 use crate::format::parse_utc_ms;
-use crate::layout_file::{retry_shared, set_aside, write_replacing};
+use crate::state_file::StateFile;
 
 /// The `version` this build reads and writes.
 pub const JOBS_VERSION: u64 = 1;
@@ -26,58 +23,28 @@ pub const JOBS_VERSION: u64 = 1;
 /// The file's name in the shared panels' state folder.
 pub const JOBS_FILE: &str = "jobs.json";
 
+const FILE: StateFile = StateFile {
+    name: JOBS_FILE,
+    load_op: "jobs_state.load",
+    kept: "jobs state",
+    title: "The Jobs panel's state",
+};
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct JobsFile {
     version: u64,
     cleared_before: BTreeMap<String, String>,
 }
 
-/// What the file holds: its times, or `None` when it is there and couldn't be read (another
-/// program holds it, say), so that a write doesn't drop the other workspaces' times. A file that
-/// can't be read, or doesn't parse and can't be set aside, is reported (`app.state_unusable`,
-/// Appendix M "App reports"); a read that finds the file well, or no file, passes.
+/// What the file holds: its times, or `None` when it is there and couldn't be read, so that a write
+/// doesn't drop the other workspaces' times.
 fn load(dir: &Path) -> Option<BTreeMap<String, String>> {
-    let path = dir.join(JOBS_FILE);
-    let at = At::file("jobs_state.load", &path);
-    // Text that isn't UTF-8 is a file that doesn't parse.
-    let read = match retry_shared(|| std::fs::read_to_string(&path)) {
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(String::new()),
-        other => other,
-    };
-    match read {
-        Ok(text) => match serde_json::from_str::<JobsFile>(&text) {
-            Ok(file) if file.version == JOBS_VERSION => {
-                diagnostics::passed(&APP_STATE_UNUSABLE, &at);
-                Some(file.cleared_before)
-            }
-            Ok(_) | Err(_) => {
-                if let Err(e) = set_aside(&path, &utc_now()) {
-                    tracing::warn!(error = %e, "the jobs state couldn't be set aside");
-                    diagnostics::report(
-                        &APP_STATE_UNUSABLE,
-                        &at,
-                        "The Jobs panel's state doesn't parse and couldn't be set aside.",
-                        diagnostics::io_data(&e),
-                    );
-                }
-                Some(BTreeMap::new())
-            }
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            diagnostics::passed(&APP_STATE_UNUSABLE, &at);
-            Some(BTreeMap::new())
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "the jobs state can't be read");
-            diagnostics::report(
-                &APP_STATE_UNUSABLE,
-                &at,
-                "The Jobs panel's state can't be read.",
-                diagnostics::io_data(&e),
-            );
-            None
-        }
-    }
+    let file = FILE.read(dir, |text| {
+        serde_json::from_str::<JobsFile>(text)
+            .ok()
+            .filter(|file| file.version == JOBS_VERSION)
+    })?;
+    Some(file.unwrap_or_default().cleared_before)
 }
 
 /// When "Clear inactive" was last used in workspace `ws` (RFC 3339 UTC), from the state folder
@@ -102,17 +69,14 @@ pub fn set_cleared_before(dir: &Path, ws: &str, utc: &str) -> io::Result<()> {
         ));
     }
     let Some(mut cleared) = load(dir) else {
-        return Err(io::Error::other(
-            "the jobs state couldn't be read, so it isn't written over",
-        ));
+        return Err(FILE.unread());
     };
     cleared.insert(ws.to_string(), utc.to_string());
     let file = JobsFile {
         version: JOBS_VERSION,
         cleared_before: cleared,
     };
-    let text = serde_json::to_vec_pretty(&file).map_err(io::Error::other)?;
-    write_replacing(&dir.join(JOBS_FILE), &text)
+    FILE.write(dir, &file)
 }
 
 #[cfg(test)]

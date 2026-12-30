@@ -99,6 +99,7 @@ pub mod csv;
 pub mod diagnostics;
 pub mod exports;
 pub mod format;
+pub mod generate_state;
 pub mod inbox_count;
 pub mod jobs_state;
 pub mod layout_file;
@@ -119,6 +120,9 @@ pub mod setup;
 pub mod shared_state;
 pub mod shortcuts;
 pub mod single_instance;
+mod state_file;
+#[cfg(test)]
+mod test_log;
 pub mod throttle;
 pub mod thumbs;
 pub mod topics;

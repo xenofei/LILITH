@@ -23,20 +23,24 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
-use lil_protocol::codes::APP_STATE_UNUSABLE;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::app_state::utc_now;
 use crate::asset_list::Source;
-use crate::diagnostics::{self, At};
-use crate::layout_file::{retry_shared, set_aside, write_replacing};
+use crate::state_file::StateFile;
 
 /// The `version` this build reads and writes.
 pub const BROWSER_VERSION: u64 = 1;
 
 /// The file's name in the shared panels' state folder.
 pub const BROWSER_FILE: &str = "browser.json";
+
+const FILE: StateFile = StateFile {
+    name: BROWSER_FILE,
+    load_op: "browser_state.load",
+    kept: "browser state",
+    title: "The Asset browser's state",
+};
 
 /// The thumbnail size of a source never seen (APP-038's second tier).
 pub const DEFAULT_TILE_PX: u32 = 160;
@@ -120,52 +124,16 @@ fn read(dir: &Path) -> Option<BrowserState> {
 
 /// The file in `dir` as its JSON object, when it is one of this version; `Some(None)` when there
 /// is none, or it doesn't parse, isn't an object or has another version (it is set aside first);
-/// `None` when it is there and couldn't be read.
-/// A file that can't be read, or doesn't parse and can't be set aside, is reported
-/// (`app.state_unusable`, Appendix M "App reports"); a read that finds the file well, or no file,
-/// passes.
+/// `None` when it is there and couldn't be read ([`StateFile::read`]).
 fn read_object(dir: &Path) -> Option<Option<Map<String, Value>>> {
-    let path = dir.join(BROWSER_FILE);
-    let at = At::file("browser_state.load", &path);
-    // Text that isn't UTF-8 is a file that doesn't parse.
-    let text = match retry_shared(|| std::fs::read_to_string(&path)) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => String::new(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            diagnostics::passed(&APP_STATE_UNUSABLE, &at);
-            return Some(None);
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "the browser state can't be read");
-            diagnostics::report(
-                &APP_STATE_UNUSABLE,
-                &at,
-                "The Asset browser's state can't be read.",
-                diagnostics::io_data(&e),
-            );
-            return None;
-        }
-    };
-    match serde_json::from_str::<Value>(&text) {
+    FILE.read(dir, |text| match serde_json::from_str::<Value>(text) {
         Ok(Value::Object(map))
             if map.get("version").and_then(Value::as_u64) == Some(BROWSER_VERSION) =>
         {
-            diagnostics::passed(&APP_STATE_UNUSABLE, &at);
-            Some(Some(map))
+            Some(map)
         }
-        Ok(_) | Err(_) => {
-            if let Err(e) = set_aside(&path, &utc_now()) {
-                tracing::warn!(error = %e, "the browser state couldn't be set aside");
-                diagnostics::report(
-                    &APP_STATE_UNUSABLE,
-                    &at,
-                    "The Asset browser's state doesn't parse and couldn't be set aside.",
-                    diagnostics::io_data(&e),
-                );
-            }
-            Some(None)
-        }
-    }
+        Ok(_) | Err(_) => None,
+    })
 }
 
 /// The state in a file of this version, key by key: what isn't the shape is left out (logged).
@@ -236,8 +204,7 @@ pub fn save(dir: &Path, s: &BrowserState) -> io::Result<()> {
         loupe: s.loupe.clone(),
         other: s.other.clone(),
     };
-    let text = serde_json::to_vec_pretty(&file).map_err(io::Error::other)?;
-    write_replacing(&dir.join(BROWSER_FILE), &text)
+    FILE.write(dir, &file)
 }
 
 /// Writes the browser's `sources` and `last_source` (the panel's whole set: an entry it leaves out
@@ -266,9 +233,7 @@ pub fn save_sources(dir: &Path, update: &Value) -> io::Result<()> {
         }
     };
     let Some(mut state) = read(dir) else {
-        return Err(io::Error::other(
-            "the browser state couldn't be read, so it isn't written over",
-        ));
+        return Err(FILE.unread());
     };
     state.sources = sources;
     state.last_source = last_source;
@@ -290,9 +255,7 @@ pub fn save_loupe(dir: &Path, value: &str) -> io::Result<()> {
         ));
     }
     let Some(file) = read_object(dir) else {
-        return Err(io::Error::other(
-            "the browser state couldn't be read, so it isn't written over",
-        ));
+        return Err(FILE.unread());
     };
     let Some(mut file) = file else {
         // No file of this version: a new one holding the setting.
@@ -303,8 +266,7 @@ pub fn save_loupe(dir: &Path, value: &str) -> io::Result<()> {
         return save(dir, &state);
     };
     file.insert("loupe".into(), Value::from(value));
-    let text = serde_json::to_vec_pretty(&Value::Object(file)).map_err(io::Error::other)?;
-    write_replacing(&dir.join(BROWSER_FILE), &text)
+    FILE.write(dir, &file)
 }
 
 #[cfg(test)]

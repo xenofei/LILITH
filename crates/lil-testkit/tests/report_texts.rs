@@ -60,6 +60,7 @@ const PLAIN: &[(&str, &[&str])] = &[
     ("crates/lil-core/src/server/suite_settings.rs", &["section"]),
     ("crates/lil-core/src/tools/dispatcher.rs", &["d.name"]),
     ("crates/lil-core/src/tools/record_stage.rs", &["d.name"]),
+    ("crates/lil-qt/src/state_file.rs", &["title"]),
 ];
 const PROVIDER: &str =
     "row.record.get(\"provider\").and_then(Value::as_str).unwrap_or(\"a provider\")";

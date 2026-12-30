@@ -56,6 +56,8 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
+#[path = "diagnostics_bundle/app_files.rs"]
+mod app_files;
 #[path = "diagnostics_bundle/contents.rs"]
 mod contents;
 #[path = "diagnostics_bundle/folder.rs"]

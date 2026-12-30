@@ -209,6 +209,7 @@ pub const SUITE_FILE_NAMES: &[&str] = &[
     "layout.json",
     "browser.json",
     "jobs.json",
+    "generate.json",
     "unsent-reports.json",
 ];
 /// The media extensions a numbered file keeps besides

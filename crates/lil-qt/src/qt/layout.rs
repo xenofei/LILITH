@@ -1,8 +1,8 @@
 //! `ShellState`, a QML singleton of module `Lilith.Core`: the shell's layout file and shortcut
 //! map for QML (APP-002, APP-003, APP-011; P4a-R16). Every call names the folder it works in
 //! (`dir`): the app's state folder, which `main.cpp` hands the shell (`app_state_dir`), the shared
-//! panels' state folder for `browser.json` and `jobs.json` (`shared_state_dir`), or a test's own
-//! temporary folder, so a QML test never touches real state.
+//! panels' state folder for `browser.json`, `jobs.json` and `generate.json` (`shared_state_dir`), or
+//! a test's own temporary folder, so a QML test never touches real state.
 //!
 //! - `loadLayout(dir)`: `{"status": "ok", "layout": {...}}`, `{"status": "missing"}` (no
 //!   `layout.json`; its `.bak` is only `replace_file`'s backup and is never read), for a file
@@ -48,6 +48,10 @@
 //!   `"quality"` or `"speed"`; `"quality"` for any other text kept, no file, or no `dir`.
 //!   `setLoupeQuality(dir, value)`: writes that key alone ([`crate::browser_state::save_loupe`]);
 //!   empty, or why it couldn't.
+//! - `generateState(dir)`: the fields kept in the Generate panel's `generate.json`, as a JSON object
+//!   ([`crate::generate_state::load`]); an empty one with no `dir`. `setGenerateState(dir, json)`:
+//!   writes them ([`crate::generate_state::save`]); empty, or why it couldn't, which never says what
+//!   they hold: one is your prompt.
 
 use core::pin::Pin;
 use std::path::{Path, PathBuf};
@@ -158,6 +162,12 @@ pub mod qobject {
 
         #[qinvokable]
         fn set_loupe_quality(self: &ShellState, dir: &QString, value: &QString) -> QString;
+
+        #[qinvokable]
+        fn generate_state(self: &ShellState, dir: &QString) -> QString;
+
+        #[qinvokable]
+        fn set_generate_state(self: &ShellState, dir: &QString, state_json: &QString) -> QString;
     }
 
     #[namespace = "lil_qt"]
@@ -465,6 +475,30 @@ impl qobject::ShellState {
             Ok(()) => QString::default(),
             Err(e) => {
                 tracing::warn!(error = %e, "the loupe setting wasn't saved");
+                QString::from(&e.to_string())
+            }
+        }
+    }
+
+    fn generate_state(&self, dir: &QString) -> QString {
+        let dir = dir.to_string();
+        let kept = if dir.is_empty() {
+            serde_json::Map::new()
+        } else {
+            crate::generate_state::load(Path::new(&dir))
+        };
+        qs(kept.into())
+    }
+
+    fn set_generate_state(&self, dir: &QString, state_json: &QString) -> QString {
+        let dir = dir.to_string();
+        if dir.is_empty() {
+            return QString::from("no state folder");
+        }
+        match crate::generate_state::save(Path::new(&dir), &state_json.to_string()) {
+            Ok(()) => QString::default(),
+            Err(e) => {
+                tracing::warn!(error = %e, "the Generate panel's state wasn't saved");
                 QString::from(&e.to_string())
             }
         }
