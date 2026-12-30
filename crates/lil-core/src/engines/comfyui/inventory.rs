@@ -41,7 +41,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::environment;
 use super::graph::ModelRef;
-use super::hash_cache::{Fresh, Row, read_rows, write_rows};
+use super::hash_cache::{Fresh, Row, by_identity, known_row, read_rows, same_file, write_rows};
 use super::model_folders::{ModelFolders, model_folders};
 use super::model_walk::{identity_key, walk, walk_all};
 use crate::engines::{ENGINES_MODULE, Engines};
@@ -143,7 +143,7 @@ pub type Cancelled = Arc<dyn Fn() -> bool + Send + Sync>;
 /// A family read: `Some(family)` once the header gave its answer (a header that is malformed
 /// or over the limits answers `None`), `None` when the file couldn't be opened or read, so it is
 /// read again next time.
-type FamilyRead = Option<Option<String>>;
+pub(super) type FamilyRead = Option<Option<String>>;
 
 /// The extensions whose header names a family (CORE-164); every other model format is a pickle
 /// or unknown, and is never parsed.
@@ -181,11 +181,7 @@ pub async fn scan(
         .await
         .map_err(|e| ScanError::State(e.to_string()))?;
     // Also what this scan reads: a file that two kinds list is read once.
-    let mut by_identity: HashMap<(String, u64, i64), Row> = cached
-        .values()
-        .filter(|row| !row.2.is_empty())
-        .map(|row| ((row.2.clone(), row.0, row.1), row.clone()))
-        .collect();
+    let mut by_identity = by_identity(&cached);
     let mut files = Vec::with_capacity(walked.files.len());
     let mut fresh: Vec<Fresh> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -198,14 +194,7 @@ pub async fn scan(
         let file_key = identity_key(&f.id);
         let file_id = file_key.clone().unwrap_or_default();
         let own = cached.get(&key);
-        let same_file = file_key.clone().unwrap_or_else(|| key.clone());
-        let same_file = (same_file, f.id.size, f.id.last_write);
-        let known: Option<Row> = match own {
-            Some(row) if row.0 == f.id.size && row.1 == f.id.last_write && row.2 == file_id => {
-                Some(row.clone())
-            }
-            _ => by_identity.get(&same_file).cloned(),
-        };
+        let known: Option<Row> = known_row(&cached, &by_identity, &key, &f.id).cloned();
         let (sha256, family) = if f.id.is_cloud_placeholder() {
             (None, None)
         } else {
@@ -250,7 +239,7 @@ pub async fn scan(
                     was_read,
                 );
                 if own != Some(&row) {
-                    by_identity.insert(same_file, row.clone());
+                    by_identity.insert(same_file(&key, &f.id), row.clone());
                     fresh.push((key.clone(), row));
                 }
             }
@@ -318,7 +307,7 @@ pub fn list_paths(models_dir: &Path, probe: &dyn Probe) -> Vec<String> {
 ///
 /// # Errors
 /// The file can't be opened, or its hash can't be read.
-fn read_model(
+pub(super) fn read_model(
     probe: &dyn Probe,
     path: &Path,
     hash: bool,

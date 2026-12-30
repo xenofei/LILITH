@@ -354,6 +354,16 @@ impl ComfyClient {
         Ok(stats)
     }
 
+    /// `GET /object_info/{class}`: what ComfyUI says of the node class `class` now; `null`
+    /// when it has none of that name.
+    ///
+    /// # Errors
+    /// [`ComfyError`].
+    pub async fn object_info_of(&self, class: &str) -> Result<Value, ComfyError> {
+        let info = self.get_json(&format!("object_info/{class}")).await?;
+        Ok(info.get(class).cloned().unwrap_or(Value::Null))
+    }
+
     /// The PyTorch build ComfyUI runs, read now from `GET /system_stats` (IMG-116).
     ///
     /// # Errors

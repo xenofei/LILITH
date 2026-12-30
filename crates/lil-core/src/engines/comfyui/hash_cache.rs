@@ -1,11 +1,12 @@
 //! The cached hashes of the model files (CORE-130): the rows of `model_hashes` in the suite
-//! `state.db`, read and written. Which row still holds for a file is its reader's to say
-//! ([`super::inventory`]).
+//! `state.db`, read and written, and which row still holds for a file ([`known_row`]).
 
 use std::collections::HashMap;
 
+use lil_platform::fs::FileIdentity;
 use rusqlite::params;
 
+use super::model_walk::identity_key;
 use crate::state::{StateDb, StateError};
 
 /// A cached row: size, mtime, FileId, SHA-256, family and whether the family was read.
@@ -13,6 +14,41 @@ pub(super) type Row = (u64, i64, String, String, Option<String>, bool);
 
 /// A row to write, by its path.
 pub(super) type Fresh = (String, Row);
+
+/// A file whatever path leads to it (its volume and FileId; its path without them), its size
+/// and its mtime.
+pub(super) type SameFile = (String, u64, i64);
+
+/// What tells the file at `path` with the identity `id` from every other one.
+pub(super) fn same_file(path: &str, id: &FileIdentity) -> SameFile {
+    let file = identity_key(id).unwrap_or_else(|| path.to_string());
+    (file, id.size, id.last_write)
+}
+
+/// The rows of `cached` by the file they are of; one without a FileId has only its path.
+pub(super) fn by_identity(cached: &HashMap<String, Row>) -> HashMap<SameFile, Row> {
+    cached
+        .values()
+        .filter(|row| !row.2.is_empty())
+        .map(|row| ((row.2.clone(), row.0, row.1), row.clone()))
+        .collect()
+}
+
+/// The row that still holds for the file at `path` with the identity `id`: its own when its
+/// size, mtime and FileId are those of `id`, else that of the same file reached through another
+/// link.
+pub(super) fn known_row<'a>(
+    cached: &'a HashMap<String, Row>,
+    by_identity: &'a HashMap<SameFile, Row>,
+    path: &str,
+    id: &FileIdentity,
+) -> Option<&'a Row> {
+    let file_id = identity_key(id).unwrap_or_default();
+    cached
+        .get(path)
+        .filter(|row| row.0 == id.size && row.1 == id.last_write && row.2 == file_id)
+        .or_else(|| by_identity.get(&same_file(path, id)))
+}
 
 /// Every cached row, by its file's path.
 ///

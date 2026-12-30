@@ -4,7 +4,8 @@
 //! ([`salvage`]), node installs through comfy-cli ([`install`]), outside jobs ([`outside`]), and
 //! the model inventory with its report and the stored environment captures ([`inventory`], whose
 //! files [`model_walk`] finds in ComfyUI's [`mod@model_folders`] and whose hashes `hash_cache`
-//! keeps, and [`environment`]).
+//! keeps, and [`environment`]). [`model_files`] says which of those files have a certain size,
+//! and [`model_source`] whether the running ComfyUI takes its models from there.
 
 pub mod client;
 pub mod environment;
@@ -13,7 +14,9 @@ pub mod handler;
 mod hash_cache;
 pub mod install;
 pub mod inventory;
+pub mod model_files;
 pub mod model_folders;
+pub mod model_source;
 pub mod model_walk;
 pub mod outside;
 pub mod salvage;

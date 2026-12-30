@@ -101,7 +101,7 @@ pub(super) fn walk_all(models_dir: &Path, folders: &ModelFolders, probe: &dyn Pr
 
 /// What tells `file` from every other one, past links: its volume and FileId, else its resolved
 /// path.
-fn same_file(file: &Found) -> String {
+pub(super) fn same_file(file: &Found) -> String {
     identity_key(&file.id).unwrap_or_else(|| resolved_key(&file.abs))
 }
 
