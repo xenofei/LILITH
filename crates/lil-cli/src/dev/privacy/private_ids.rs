@@ -3,8 +3,8 @@
 
 use super::{
     Added, Denylist, Finding, RawEntry, UTF16_READINGS, What, commit_ids, decode_utf16,
-    each_object, git, git_command, git_stdin, is_sha, message_lines, parse_object, parse_patches,
-    patches, read_whole, redact, short,
+    each_object, git, git_command, git_stdin, is_sha, is_text, message_lines, parse_object,
+    parse_patches, patches, read_whole, redact, short,
 };
 use crate::dev::guard::escape_controls;
 use anyhow::{Context, Result, bail};
@@ -548,8 +548,9 @@ fn blob_lines(bytes: &[u8]) -> HashSet<String> {
 }
 
 /// The private ids on added lines ([`patches`]' or a net diff's `added`), and in every whole
-/// blob of `entries` (one with a NUL or a UTF-16 byte-order mark, [`read_whole`]), read in each
-/// of its readings, as the other rules read them; such a blob's patch lines add nothing more.
+/// blob of `entries` that is text ([`is_text`]: one with a UTF-16 byte-order mark), read in each
+/// of its readings, as the other rules read them; a whole blob's patch lines add nothing more, so
+/// a file that isn't text gives none: its random bytes spell ids by chance.
 fn id_lines(repo: &Path, entries: &[RawEntry], added: &[Added]) -> Result<Vec<IdLine>> {
     let mut blobs: Vec<String> = entries.iter().filter_map(|e| e.blob.clone()).collect();
     blobs.sort();
@@ -560,6 +561,10 @@ fn id_lines(repo: &Path, entries: &[RawEntry], added: &[Added]) -> Result<Vec<Id
             return;
         }
         let mut hits: Vec<(usize, String, String, String)> = Vec::new();
+        if !is_text(bytes) {
+            whole.insert(sha.to_string(), hits);
+            return;
+        }
         for (label, text) in readings(bytes) {
             for (n, line) in text.split('\n').enumerate() {
                 for id in private_ids(line) {
@@ -1331,6 +1336,48 @@ mod tests {
             places.iter().any(|p| p.starts_with("wide.md:1 (UTF-16LE")),
             "{places:?}"
         );
+    }
+
+    #[test] // plan RF: private ids
+    fn a_file_that_is_not_text_gives_no_private_id_in_the_range_the_push_or_the_tree() {
+        let r = Repo::new();
+        let base = r.commit("base");
+        let id = cat(&["T9", "7-made-up-rule"]);
+        // A picture whose bytes happen to spell an id, as UTF-8 and as UTF-16.
+        let mut picture = format!("\u{89}PNG\0\nper {id}\n").into_bytes();
+        picture.extend(utf16le(&format!("\nper {id}\n"), false));
+        r.write("picture.png", &picture);
+        let head = r.commit("Add a picture");
+        let ids = |mode: &Mode| -> Vec<Finding> {
+            let mut found = scan(&r.dir, mode, &none()).unwrap();
+            found.retain(|f| matches!(f.what, What::PrivateId(_)));
+            found
+        };
+        assert_eq!(ids(&Mode::Tree("HEAD".into())), []);
+        assert_eq!(ids(&Mode::Range(format!("{base}..HEAD"))), []);
+        assert_eq!(pushed_ids(&r, &range(&base, &head)), []);
+        // Its name is still read.
+        r.write(&format!("{id}.png"), &picture);
+        r.commit("Add another");
+        let found = ids(&Mode::Range(format!("{base}..HEAD")));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].place, format!("{id}.png (file name)"));
+    }
+
+    #[test] // plan RF: private ids
+    fn text_has_no_zero_byte_or_starts_with_a_utf16_mark() {
+        for text in [
+            b"".to_vec(),
+            b"plain\n".to_vec(),
+            vec![0xE9, 0xFF],
+            utf16le("wide", true),
+            vec![0xFE, 0xFF, 0, b'w'],
+        ] {
+            assert!(is_text(&text), "{text:?}");
+        }
+        for other in [b"a\0b".to_vec(), utf16le("wide", false)] {
+            assert!(!is_text(&other), "{other:?}");
+        }
     }
 
     /// The private ids a push's scan finds, as `(place, id)`.

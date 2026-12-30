@@ -59,6 +59,8 @@
 //!      commits already added at that path, which is public already; messages and names get no
 //!      such pass. Lines are compared without a trailing carriage return, a whole blob's by its
 //!      decoded lines. The pre-push hook is the only check that runs before a branch is public.
+//!    - Only a text file's lines are read ([`is_text`]: no NUL byte, or a UTF-16 byte-order mark
+//!      at the start); any file's name is.
 //!    - In a file line, an id in double quotes is a code value and kept; a message gets no
 //!      such pass, and an id split at its hyphen across two message lines is found.
 //!
@@ -1227,7 +1229,19 @@ const UTF16_READINGS: [(&str, bool, usize); 4] = [
 /// text of CJK or Cyrillic characters has no NUL). `--tree` and `--range` both decide with this
 /// one test (ruling R37, I2), so a BOM file is decoded in range mode as well.
 fn read_whole(bytes: &[u8]) -> bool {
-    bytes.contains(&0) || bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])
+    bytes.contains(&0) || has_utf16_mark(bytes)
+}
+
+/// Whether a blob starts with a UTF-16 byte-order mark, little- or big-endian.
+fn has_utf16_mark(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])
+}
+
+/// `true` for a blob whose lines are read for private ids: one with no NUL byte, or one that
+/// starts with a UTF-16 byte-order mark. The random bytes of a picture or a font spell ids by
+/// chance; the other rules still read them ([`blob_findings`]).
+fn is_text(bytes: &[u8]) -> bool {
+    !bytes.contains(&0) || has_utf16_mark(bytes)
 }
 
 /// Every finding in a whole blob (rulings R34, R35 and R37; nothing is decided from a prefix):
