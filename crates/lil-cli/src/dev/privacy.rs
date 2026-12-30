@@ -5421,7 +5421,7 @@ mod tests {
             "a 3d-model and an 8b-instruct model",
             "id 0f6c-4a2b and 1a2b3c4d-5e6c-7f80-9a0b-1c2d3e4f5a6b",
             "6c-x alone",
-            "T9-x alone",
+            &cat(&["T9", "-x alone"]),
             "T9-7 alone",
             // On the keep-list.
             "a T4-class GPU",
