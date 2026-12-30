@@ -8,7 +8,7 @@ LILITH (Latent Image & Likeness Instrumentality Toolchain Hub) is a desktop crea
 
 ## Status
 
-Early. The M0 spikes are done, and plans 1 to 4c of the [roadmap](docs/superpowers/plans/2026-10-12-roadmap.md) have built the core, the `lil` command line, the MCP server and the Image app's shell with its shared panels. The first pictures come next, before the canvas; the roadmap's "Order of work" says what the first usable build waits for.
+Early. The M0 spikes are done, and the finished plans of the [roadmap](docs/superpowers/plans/2026-10-12-roadmap.md) (1 to 4c, 4e, the Diagnostics foundation, local backups and the Fixes) have built the core, the `lil` command line, the MCP server, the Image app's shell with its shared panels, Point and note, diagnostics that are kept across restarts, and encrypted backups to a second drive. The first pictures come next, before the canvas; the roadmap's "Order of work" says what the first usable build waits for.
 
 The shell's panels:
 
@@ -22,7 +22,8 @@ The shell's panels:
 - **Hardware:** the GPU, its memory and the engines' load, alerts and energy.
 - **Usage & spend:** metered use, costs and spending caps.
 - **Diagnostics:** the core's state, its event log and diagnostics bundles.
-- **Settings** and **Backups** (the backups themselves come with plan 6c).
+- **Settings**.
+- **Backups:** encrypted backups to a second drive, and restoring from them.
 
 ## Point and note
 
