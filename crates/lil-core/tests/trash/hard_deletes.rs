@@ -18,7 +18,8 @@ fn hard_deletes_happen_only_in_purge_temp_cleanup_and_index_rebuild() {
     // core's own copy of what the restore's side folder keeps, deleted when the fill fails or
     // an earlier fill left it, never a live local data folder (Appendix L "Bringing work
     // back"), and Diagnostics' own copies in the local folder: the log lines it keeps with a
-    // finding, and a half-written copy of its database.
+    // finding, and a half-written copy of its database. And on a backup drive, a README the core
+    // was stopped in the middle of writing (`.README.txt.tmp`, OPS-050), never the README itself.
     let deletes = |rel: &str| {
         matches!(
             rel,
@@ -29,6 +30,7 @@ fn hard_deletes_happen_only_in_purge_temp_cleanup_and_index_rebuild() {
                 | "state/mod.rs"
                 | "backup/stage.rs"
                 | "backup/adding.rs"
+                | "backup/readme.rs"
                 | "backup/restore.rs"
                 | "diagnostics/kept_logs.rs"
                 | "diagnostics/store.rs"
