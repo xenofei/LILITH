@@ -25,10 +25,11 @@
 //! lock and then queues its job on the same cpu lane, so a job that waited would keep the lane
 //! from it for good. When the lock is held as a step begins, or a step stops for it, the job
 //! saves its place and ends with `cycle_done: false` and the line [`STOPPED_FOR_BACKUP`]; the
-//! idle pass carries the cycle on. While the workspace's index isn't finished
-//! ([`crate::index::Index::finished_manifests`]), the job ends with `state.unavailable` and the
-//! idle steps pass the workspace over; neither waits for it. One check runs at a time: a run that
-//! comes while another check runs answers at once all the same, and its job's phase reads
+//! idle pass carries the cycle on. While the workspace's index is on its first run
+//! ([`crate::index::Index::finished_manifests`]), as it is after every start, the job waits for it,
+//! giving way to the lock all the same; when that run failed, the job ends with
+//! `state.unavailable`. The idle steps pass the workspace over in both cases. One check runs at a
+//! time: a run that comes while another check runs answers at once all the same, and its job's phase reads
 //! [`WAITING`] until it starts ([`CHECKING`] then); an idle-time step yields to it.
 //!
 //! **Events.** Each new finding raises one `integrity_mismatch` `{kind, code:
@@ -573,6 +574,22 @@ impl Integrity {
         Ok((RunSubmitted { job }, summary))
     }
 
+    /// Waits until the first run of `open`'s index has ended, well or not, or `job` must stop: it is
+    /// cancelled, or the backup lock is taken.
+    async fn first_run_ended(&self, open: &OpenWorkspace, job: &JobCtx) {
+        let mut cancel = job.cancel.clone();
+        let taken = async {
+            while !self.lock.is_held() {
+                tokio::time::sleep(self.timing.poll).await;
+            }
+        };
+        tokio::select! {
+            () = open.index.ready() => {}
+            _ = cancel.wait_for(|c| *c) => {}
+            () = taken => {}
+        }
+    }
+
     /// `integrity.run`'s job (module docs).
     async fn run_job(&self, job: &JobCtx) -> Result<JobDone, JobFailure> {
         let trace = job.trace_id.as_str();
@@ -634,6 +651,10 @@ impl Integrity {
                 let target = match (&workspace, part) {
                     (Some(open), 0) => match Self::workspace_target(open).await {
                         Ok(Some(t)) => t,
+                        Ok(None) if !open.index.failed() => {
+                            self.first_run_ended(open, job).await;
+                            continue;
+                        }
                         listed => {
                             let why = if listed.is_ok() {
                                 "The workspace's index isn't ready yet, so its sealed files can't be \
