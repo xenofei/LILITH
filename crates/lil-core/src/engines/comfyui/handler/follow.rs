@@ -150,8 +150,7 @@ impl Attempt<'_> {
         self.ran |= event.prompt_id().is_some();
         match event {
             ComfyEvent::ExecutionStart { .. } => {
-                self.started = Some(self.comfy.clock.monotonic());
-                self.comfy.job_started(self.job.id.as_str());
+                self.execution_started();
                 if let Some(gpu) = self.comfy.gpu_name() {
                     self.job.set_engine_device(&gpu);
                 }
@@ -262,14 +261,20 @@ impl Attempt<'_> {
                 event = next_event(&mut socket) => match event {
                     None => socket = None,
                     Some(event) => {
-                        self.ran |= event.prompt_id() == Some(prompt_id);
-                        if event.prompt_id() == Some(prompt_id)
-                            && matches!(event, ComfyEvent::Success { .. }
-                                | ComfyEvent::Error { .. }
-                                | ComfyEvent::Interrupted { .. })
-                        {
-                            let_go = true;
-                            break;
+                        if event.prompt_id() != Some(prompt_id) {
+                            continue;
+                        }
+                        self.ran = true;
+                        match event {
+                            // It starts while its cancel is on the way, or is heard of only now.
+                            ComfyEvent::ExecutionStart { .. } => self.execution_started(),
+                            ComfyEvent::Success { .. }
+                            | ComfyEvent::Error { .. }
+                            | ComfyEvent::Interrupted { .. } => {
+                                let_go = true;
+                                break;
+                            }
+                            _ => {}
                         }
                     }
                 },
@@ -283,11 +288,17 @@ impl Attempt<'_> {
                         }
                         // Busy with a step, it may miss one answer. With no connection it is gone,
                         // and the history with it.
-                        Err(e) if wait > CANCEL_WAIT && !matches!(e, ComfyError::Refused(_)) => {}
+                        Err(e)
+                            if self.stop_wait() > CANCEL_WAIT
+                                && !matches!(e, ComfyError::Refused(_)) => {}
                         Err(_) => break,
                     }
                 }
                 () = tokio::time::sleep_until(began + wait) => {
+                    // Cancelled since `wait` was read.
+                    if self.stop_wait() > wait {
+                        continue;
+                    }
                     tracing::warn!(prompt_id, "ComfyUI still has the cancelled job's prompt");
                     break;
                 }

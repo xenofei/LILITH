@@ -41,6 +41,12 @@ pub(super) enum Ended {
 }
 
 impl Attempt<'_> {
+    /// The prompt executes from now on, as far as the attempt can tell.
+    pub(super) fn execution_started(&mut self) {
+        self.started = Some(self.comfy.clock.monotonic());
+        self.comfy.job_started(self.job.id.as_str());
+    }
+
     /// The window from `execution_start` to now, if the prompt started: with the engine's
     /// processes as they are now (the interpreter a venv launcher started included, ARCH-064),
     /// else the endpoint's own process; none when neither is known, so no window ever names a

@@ -59,8 +59,7 @@ impl Attempt<'_> {
                     if state == RemoteState::Running {
                         self.ran = true;
                         // Its execution_start went by unseen: the watchdog starts now.
-                        self.started = Some(self.comfy.clock.monotonic());
-                        self.comfy.job_started(self.job.id.as_str());
+                        self.execution_started();
                         self.job.set_substatus(Substatus::Executing).await;
                     } else {
                         self.job.set_substatus(Substatus::QueuedInEngine).await;

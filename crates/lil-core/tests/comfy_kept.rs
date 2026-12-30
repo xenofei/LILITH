@@ -404,6 +404,37 @@ async fn a_cancel_after_the_last_output_leaves_a_prompt_that_worked() {
     assert_eq!((stopped, windows), (None, 1));
 }
 
+/// A cancel that is on its way when ComfyUI starts the prompt: the job, already told to end, hears
+/// of the start only now, and the time the prompt took counts all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-065
+async fn a_prompt_that_starts_during_its_cancel_has_its_window() {
+    let env = TestEnv::new();
+    let fake = FakeComfy::start();
+    let outside = fake.add_outside_prompt(true, None);
+    let rig = Rig::new(&env, &fake);
+    let id = rig.submit_kept(json!({"graph": saves(2)})).await;
+    rig.until(&id, "queued_in_engine").await;
+    let prompt = prompts(&fake).remove(0);
+    fake.hang_http(true);
+    let starts = async {
+        let cancel = format!("/jobs/{prompt}/cancel");
+        let deadline = Instant::now() + DEADLINE;
+        while count(&fake, "POST", &cancel) == 0 {
+            assert!(Instant::now() < deadline, "no cancel was sent");
+            tokio::time::sleep(POLL).await;
+        }
+        fake.release(&outside);
+        until_output(&fake, "two outputs", |names| names.len() == 2).await;
+        fake.hang_http(false);
+    };
+    tokio::join!(rig.cancel(&id), starts);
+    let job = rig.done(&id).await;
+    assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+    let Ran { files, windows, .. } = rig.kept();
+    assert_eq!(nodes(&fake, &files), ["21", "22"]);
+    assert_eq!(windows, 1);
+}
+
 /// Cancelled while it waits behind another prompt: ComfyUI has no history of it, and the job ends
 /// as cancelled without waiting for one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
