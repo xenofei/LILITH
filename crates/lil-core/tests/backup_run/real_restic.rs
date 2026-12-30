@@ -8,11 +8,13 @@ use super::*;
 /// A copy of the test build's `lil.exe` in this test binary's folder. `lil` trusts a core only
 /// when the core's executable is in its own folder (ARCH-027), as `lil.exe` and
 /// `lil-core.exe` are in the install folder; the in-process core's executable is this test
-/// binary, so the `lil` that restic runs is this copy.
+/// binary, so the `lil` that restic runs is this copy. It is named for `test`: each test here is a
+/// process of its own, and two that run at once can't replace a program the other has running.
 #[allow(clippy::disallowed_methods)] // a copy of a test binary, beside the test binary
-fn lil_beside_this_core() -> PathBuf {
+fn lil_beside_this_core(test: &str) -> PathBuf {
     let here = std::env::current_exe().unwrap();
-    let copy = here.parent().unwrap().join("lil-for-backup-run.exe");
+    let name = format!("lil-for-backup-run-{test}.exe");
+    let copy = here.parent().unwrap().join(name);
     std::fs::copy(&lil_testkit::ensure_built().lil, &copy).unwrap();
     copy
 }
@@ -81,9 +83,9 @@ impl Real {
     }
 }
 
-/// Runs `test` on a repository the real restic made, with a core that answers its password
-/// command.
-fn with_the_real_restic(test: impl AsyncFnOnce(&Real)) {
+/// Runs `test`, called `name`, on a repository the real restic made, with a core that answers its
+/// password command.
+fn with_the_real_restic(name: &str, test: impl AsyncFnOnce(&Real)) {
     use lil_core::{CoreConfig, start_in_thread};
 
     let _one = ONE.blocking_lock();
@@ -111,7 +113,7 @@ fn with_the_real_restic(test: impl AsyncFnOnce(&Real)) {
     let real = Real {
         f,
         exe,
-        lil: lil_beside_this_core(),
+        lil: lil_beside_this_core(name),
         restic_env,
         password,
     };
@@ -142,7 +144,7 @@ fn with_the_real_restic(test: impl AsyncFnOnce(&Real)) {
 #[test] // spec: OPS-049, OPS-050, OPS-074, OPS-080
 #[ignore = "restic"]
 fn the_real_restic_backs_up_retains_and_checks() {
-    with_the_real_restic(real_runs);
+    with_the_real_restic("runs", real_runs);
 }
 
 async fn real_runs(real: &Real) {
@@ -275,7 +277,7 @@ fn command_words(line: &str) -> Vec<String> {
 #[test] // spec: OPS-050, OPS-075
 #[ignore = "restic"]
 fn the_readmes_steps_restore_without_lilith() {
-    with_the_real_restic(restored_by_the_readme);
+    with_the_real_restic("readme", restored_by_the_readme);
 }
 
 async fn restored_by_the_readme(real: &Real) {
