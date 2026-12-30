@@ -2748,7 +2748,7 @@ fn the_runner_starts_only_with_the_restricted_text_the_owner_accepted() {
 
 #[test] // spec: QA-095
 fn a_run_that_rewrote_the_runners_copies_escalates_and_they_are_put_back() {
-    // L-R5-2 (r5_copies_changed): writing the copies is no way to accept a git file.
+    // Writing the copies is no way to accept a git file.
     let fx = Fixture::new();
     let b = fx.note("Make the label bold.");
     let a = fx.note("Make the icon larger.");
@@ -2773,7 +2773,6 @@ fn a_run_that_rewrote_the_runners_copies_escalates_and_they_are_put_back() {
 
 #[test] // spec: QA-095
 fn land_refuses_while_no_copies_are_recorded() {
-    // L-R5-2 (r5_land_nocopies).
     use lil_notes::cli::landing_line;
     let fx = Fixture::new();
     let b = fx.note("Make the label bold.");
@@ -2789,7 +2788,7 @@ fn land_refuses_while_no_copies_are_recorded() {
 
 #[test] // spec: QA-095
 fn accept_checkout_git_waits_for_the_landing_lock() {
-    // L-R5-2 (r5_accept_lock): a land or the worker holding the lock is never cut across.
+    // A land or the worker holding the lock is never cut across.
     use lil_notes::cli::accept_checkout_git;
     let fx = Fixture::new();
     let b = fx.note("Make the label bold.");
@@ -2810,7 +2809,7 @@ fn accept_checkout_git_waits_for_the_landing_lock() {
 
 #[test] // spec: QA-095
 fn a_tainted_run_holds_only_until_the_files_are_back() {
-    // L-R5-2 (r5_taint_reset): in a long-lived runner, the run after the owner put the git
+    // In a long-lived runner, the run after the owner put the git
     // files back restores its worktree as any run does.
     let fx = Fixture::new();
     let b = fx.note("Make the label bold.");
@@ -2843,7 +2842,7 @@ fn a_tainted_run_holds_only_until_the_files_are_back() {
 
 #[test] // spec: QA-095
 fn the_runners_own_git_runs_no_external_diff_from_the_checkout() {
-    // N-R5-2: a diff.external already in the checkout's config never runs in the runner's diff.
+    // A diff.external already in the checkout's config never runs in the runner's diff.
     let fx = Fixture::new();
     let ran = fx.fake.join("extdiff-ran");
     git(
@@ -2889,7 +2888,7 @@ fn the_restricted_paragraph_runs_to_its_end_in_the_real_wrapping() {
 
 #[test] // spec: QA-095
 fn another_notes_commit_changed_by_a_run_is_put_back() {
-    // L-R6-2: land takes the commit in commit.json, so a run's change to it is undone.
+    // Land takes the commit in commit.json, so a run's change to it is undone.
     let fx = Fixture::new();
     let b = fx.note("Make the label bold.");
     let a = fx.note("Make the icon larger.");

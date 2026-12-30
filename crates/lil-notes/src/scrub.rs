@@ -367,7 +367,7 @@ struct Esc {
 /// One text, with the length of the run of `\` that starts at each of its bytes, from a single
 /// backward pass, so no scan counts a run again at every byte of it (Checkpoint A ruling: a key
 /// before a long run of `\` took quadratic time). The table borrows the text it was built from,
-/// and the helpers read both from it, so a table can never index another text (review fix M-7).
+/// and the helpers read both from it, so a table can never index another text.
 /// Each scan over a text builds one for that text.
 struct Runs<'a> {
     text: &'a str,
@@ -1181,7 +1181,7 @@ const TOKEN_FORMATS: &[TokenFormat] = &[
 /// counts only where a word starts.
 pub const GLUED_BODY: usize = 32;
 
-/// Whether a body glued to a word looks like a secret rather than a name (CA-walk review):
+/// Whether a body glued to a word looks like a secret rather than a name:
 /// at least two digits and two letters, and one part between `-`, `_` and `.` of 16 characters
 /// or more holding both letters and digits. A hyphenated name (`task-generate-…-batch-01`) has
 /// no such part. Whatever fails this, every suffix of it fails too.
@@ -1201,7 +1201,7 @@ fn looks_secret(body: &[u8]) -> bool {
 /// word with a body of [`GLUED_BODY`] or more that looks like a secret. A body is read only at
 /// its format's prefix, and once a long glued body fails, no later glued start inside it is
 /// read again (its body is a suffix of the one that failed, so it fails too): the work is
-/// linear in the text (CA-walk review). A body one splitter cuts before it is long enough
+/// linear in the text. A body one splitter cuts before it is long enough
 /// ([`cut_end`]) is read on across it, once per cut (PR #53 re-audit).
 fn known_tokens(s: &str, cx: &mut Cx) -> String {
     let b = s.as_bytes();

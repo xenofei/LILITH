@@ -1,4 +1,4 @@
-//! The `claude` CLI as the runner uses it (QA-095; P4e-R12; spike 14, Q3): the pinned
+//! The `claude` CLI as the runner uses it (QA-095; P4e-R12; spike 14, question 3): the pinned
 //! arguments, the report schema, the check of the installed version's help, and the reading of
 //! its `stream-json` events.
 

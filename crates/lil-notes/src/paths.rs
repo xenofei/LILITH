@@ -222,7 +222,7 @@ mod tests {
         // A module folder in a URL that isn't local doesn't map.
         file_name_only("https://example.invalid/apps/lil-ui-kit/x.qml", "x.qml");
 
-        // The review's inputs (M1, L4): `.` and `..` after a match, percent-encoded separators,
+        // Hostile inputs: `.` and `..` after a match, percent-encoded separators,
         // queries and fragments, and a module URI outside a qrc: URL keep only the file name.
         let cases = [
             (
