@@ -46,7 +46,7 @@ Nothing below starts before a yes. The other tasks don't wait for it.
 ## Rulings
 
 - **PFP-R1** One request is one job, and one job is one ComfyUI prompt. Its graph holds one branch for each picture, with its own seed, behind shared loaders and texts. ComfyUI finishes and saves a branch before it starts the next (`ux_friendly_pick_node`, the same in 0.42.1 and 0.49.3). Which branch comes first isn't promised, so nothing may depend on it: a picture is matched to its seed by its node. So the queue, the pause, the retries, a lost engine and a restart work as they do for `comfy.prompt`; several prompts in one job would have needed each of them a second time.
-- **PFP-R2** Pictures that are made are kept. When you cancel, or the prompt fails for good, after the attempt that is running has saved at least one picture, the job ends as done with what it has: its result says how many were asked for, how many were made, and why it stopped. ComfyUI's history keeps the outputs of a stopped prompt. With no picture made, the job ends as cancelled or failed, as every job does. A failure is retried first as today, and its error is kept among the recent errors like that of a failed job. The exception is a lost engine: the job is interrupted as today, what was saved is listed as orphans, and no run is recorded.
+- **PFP-R2** Pictures that are made are kept. When you cancel, or the prompt fails for good, after the attempt that is running has saved at least one picture, the job ends as done with what it has: its result says how many were asked for, how many were made, and why it stopped. ComfyUI's history keeps the outputs of a stopped prompt. With no picture made, the job ends as cancelled or failed, as every job does. A failure is retried first as today, and its error is kept among the recent errors like that of a failed job. The exception is a lost engine: the job is interrupted as today, what was saved is listed as orphans, and no run is recorded. Pictures of the last attempt that no run holds are never removed, whatever ended the job: they are orphans, at the latest when the workspace opens next (Task 12b).
 - **PFP-R3** A job that only gives way to other work keeps nothing and starts again later from its first picture, with the same seeds. After a restart of the core it is interrupted, as every local job is, and offers Retry. Retry sends the same request again: `random` then draws new seeds, `fixed` gives the same pictures.
 - **PFP-R4** All seeds are fixed when the request is accepted and stand in the job's arguments: `random` draws one for each picture, `fixed` counts up from the given one. A seed is at most 2^53 − 1, because the panel reads numbers as JavaScript does and would change a larger one.
 - **PFP-R5** A run is recorded at the end, not picture by picture. The panel shows the progress and ComfyUI's preview until then.
@@ -341,7 +341,19 @@ The job's kind is `image.generate`. Its result: `{run_id, ref, files, requested,
 - [ ] Diagnostics: a job that ends as done with `stopped.error` is kept in the recent errors with that error, and its run is closed as one that didn't work.
 - [ ] A request of an agent waits behind yours, by `Priority::for_caller`. The estimate key covers the profile, size and count, not the prompt or the seeds; the handler and the tool both give it.
 - [ ] A test searches every log line, event, finding and the diagnostics bundle of a run for a marked prompt and finds none.
-- [ ] Somebody who hasn't seen the code writes the scenarios for stopping from the spec (QA-022).
+- [ ] Somebody who hasn't seen the code writes the scenarios for stopping from the spec (QA-017, point 2).
+
+### Task 12b: Pictures that a stopped core left in ComfyUI's folder
+
+After Task 12. A core that crashes, or stops before ComfyUI has answered, leaves finished pictures in ComfyUI's output folder. The inbox skips them because of their names, so nobody hears of them.
+
+**Files:** create `crates/lil-core/src/image/rescue.rs`; modify `engines/comfyui/salvage.rs` and the place where a workspace's jobs are recovered; test `crates/lil-core/tests/image_rescue.rs`.
+
+- [ ] When a workspace opens, once its jobs are recovered: files in ComfyUI's output folder whose prefix is that of a picture job of this workspace, and whose job has ended, are copied into a staging handle, verified, removed from ComfyUI's folder and listed as orphans. The start doesn't wait for it.
+- [ ] A ComfyUI that still holds the prompt is left alone, and so is one that doesn't answer while its process runs: looked at again when the prompt is gone, or at the next start. No file is taken that may still be written.
+- [ ] Files of another workspace's job, of a job nobody knows and without the prefix are never touched. Without a known `root` nothing happens.
+- [ ] A job whose pictures are in a run already isn't touched. Doing it twice, or crashing in the middle of it, loses nothing and lists nothing twice.
+- [ ] A failure is a finding with its code (QA-106), and the files stay where they are.
 
 ### Task 13: The Generate panel
 
