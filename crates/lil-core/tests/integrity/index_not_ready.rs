@@ -101,6 +101,11 @@ fn an_index_that_is_being_rebuilt_costs_no_finding() {
     unchanged(&mut pipe, "after the full check");
     assert_eq!(job["status"], "failed", "{job}");
     assert_eq!(job["error"]["code"], "state.unavailable", "{job}");
+    assert_eq!(
+        job["error"]["message"],
+        "The workspace's index isn't ready yet, so its sealed files can't be listed. Try again in \
+         a moment."
+    );
 
     let ended = fx.cycles.load(Ordering::SeqCst);
     fx.clock.advance(IDLE_AFTER);

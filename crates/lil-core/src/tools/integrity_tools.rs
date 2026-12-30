@@ -634,10 +634,17 @@ impl Integrity {
                 let target = match (&workspace, part) {
                     (Some(open), 0) => match Self::workspace_target(open).await {
                         Ok(Some(t)) => t,
-                        Ok(None) | Err(_) => {
+                        listed => {
+                            let why = if listed.is_ok() {
+                                "The workspace's index isn't ready yet, so its sealed files can't be \
+                                 listed. Try again in a moment."
+                            } else {
+                                "The workspace's index can't be read, so its sealed files can't be \
+                                 listed."
+                            };
                             return Err(JobFailure::Final(ErrorBody::new(
                                 &codes::STATE_UNAVAILABLE,
-                                "The workspace's index can't be read, so its sealed files can't be listed.",
+                                why,
                                 trace,
                             )));
                         }
