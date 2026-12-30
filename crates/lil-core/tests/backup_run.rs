@@ -663,6 +663,7 @@ async fn the_checks_before_restic_stop_the_run_with_their_codes() {
     );
     let last = f.learned().await.last_run.unwrap();
     assert_eq!(last.code.as_deref(), Some("backup.destination_missing"));
+    assert!(last.away, "{last:?}");
     *f.volume.lock().unwrap() = Some(vec![DRIVE_DISK]);
 
     // The record's marker on a volume with another GUID: a copied folder, never written to.
@@ -709,6 +710,56 @@ async fn the_checks_before_restic_stop_the_run_with_their_codes() {
     assert!(f.calls().is_empty(), "restic never ran");
     assert_eq!(f.learned().await.last_ok, None);
     assert!(!stage::folder(&f.env.env).exists(), "nothing was staged");
+}
+
+/// restic's exit code 10 means a drive pulled out in the middle or a broken repository on one that
+/// is there: the run records which, at the first pass, the second and the removal of old backups.
+/// A drive that is merely away after a failure of another kind isn't, until a run succeeds.
+#[tokio::test] // spec: OPS-051, APP-134
+async fn a_run_records_whether_its_drive_was_merely_away() {
+    let _one = ONE.lock().await;
+    let f = Fixture::new().await;
+    let here = || Some(vec![DRIVE_DISK]);
+    for (phase, step) in [
+        (Phase::Backup, &["backup"][..]),
+        (Phase::SecondPass, &["backup", "--parent"][..]),
+        (Phase::Retention, &["forget", "--keep-daily"][..]),
+    ] {
+        for pulled in [true, false] {
+            f.script(&[row(step, &[], 10)]);
+            let mut ctx = f.ctx();
+            let volume = f.volume.clone();
+            ctx.on_progress = Arc::new(move |at, _| {
+                if pulled && at == phase {
+                    *volume.lock().unwrap() = None;
+                }
+            });
+            let result = run::backup(ctx, DST, run::TAG_MANUAL).await.unwrap();
+            assert_eq!(
+                result.code.as_deref(),
+                Some("backup.destination_missing"),
+                "{step:?}: {result:?}"
+            );
+            let last = f.learned().await.last_run.unwrap();
+            assert_eq!(last.away, pulled, "{step:?}: {last:?}");
+            *f.volume.lock().unwrap() = here();
+            f.script(&[]);
+            assert_eq!(f.run().await.code, None);
+        }
+    }
+
+    // A broken repository, then the drive in the drawer.
+    f.script(&[row(&["backup"], &[], 10)]);
+    f.run().await;
+    *f.volume.lock().unwrap() = None;
+    f.run().await;
+    assert!(!f.learned().await.last_run.unwrap().away);
+    *f.volume.lock().unwrap() = here();
+    f.script(&[]);
+    assert_eq!(f.run().await.outcome, RunOutcome::Ok);
+    *f.volume.lock().unwrap() = None;
+    f.run().await;
+    assert!(f.learned().await.last_run.unwrap().away);
 }
 
 /// A failed prune doesn't undo the backup: the run stays `ok` and `last_run` names the step with

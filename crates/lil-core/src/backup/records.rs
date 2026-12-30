@@ -380,6 +380,12 @@ pub struct LastRun {
     pub partial_count: u64,
     /// The first [`ITEMS_LISTED`] of them, as token paths.
     pub files_unread: Vec<String>,
+    /// It didn't find the drive, and the drive was merely away ([`super::drive::away`]) when that
+    /// was recorded, with no other failure waiting for a run that succeeds: the status forgives it
+    /// once another drive has a later backup. Never in an answer; `false` in a record from before
+    /// it.
+    #[serde(default)]
+    pub away: bool,
 }
 
 /// What the core has learned about one destination (module docs). Times are Unix seconds.
@@ -921,15 +927,23 @@ mod tests {
             failed_step: None,
             partial_count: 1,
             files_unread: vec!["<workspace>/a.txt".into()],
+            away: false,
         };
         assert_eq!(
             serde_json::to_value(&run).unwrap(),
             serde_json::json!({
                 "at": "2026-12-19T10:00:00Z", "outcome": "partial", "code": "backup.partial",
                 "message": "Partial backup: 1 file could not be read", "failed_step": null,
-                "partial_count": 1, "files_unread": ["<workspace>/a.txt"]
+                "partial_count": 1, "files_unread": ["<workspace>/a.txt"], "away": false
             })
         );
+        // One from before `away`: a failure like any other.
+        let old = serde_json::json!({
+            "at": "2026-12-19T10:00:00Z", "outcome": "failed",
+            "code": "backup.destination_missing", "message": null, "failed_step": null,
+            "partial_count": 0, "files_unread": []
+        });
+        assert!(!serde_json::from_value::<LastRun>(old).unwrap().away);
         for (step, name) in [
             (Step::SecondPass, "second pass"),
             (Step::Retention, "retention"),
@@ -1003,6 +1017,7 @@ mod tests {
             failed_step: None,
             partial_count: 0,
             files_unread: Vec::new(),
+            away: false,
         };
         set_run(db, id, "0123456789abcdef", &run, Some(20))
             .await

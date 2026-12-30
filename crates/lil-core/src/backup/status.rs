@@ -31,7 +31,6 @@
 //! A drive destination is never off-site: `pending_copies` 0, `monthly_cost` `null`,
 //! `protection` "this PC". No line here ever says there is no off-site copy.
 
-use lil_protocol::codes;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -227,18 +226,16 @@ fn others_ok<'a>(k: &'a Known, known: &'a [Known]) -> impl Iterator<Item = i64> 
         .filter_map(|other| other.learned.last_ok)
 }
 
-/// Whether `k`'s newest run failed, so that the state is `failed`. One that failed only because
-/// the drive wasn't there doesn't count once another drive has a later backup, unless the drive is
-/// at fault now: neither here nor merely away.
+/// Whether `k`'s newest run failed, so that the state is `failed`. One that failed with its drive
+/// merely away, as the run recorded it, doesn't count once another drive has a later backup. Where
+/// the drive is now says nothing of why the run failed.
 fn failed(k: &Known, known: &[Known]) -> bool {
     let Some(run) = &k.learned.last_run else {
         return false;
     };
-    let was_away =
-        run.code.as_deref() == Some(codes::BACKUP_DESTINATION_MISSING.code) && (k.seen || k.away);
     // Both times are RFC 3339 in UTC to the second, so their order is the texts'.
     let later = |ok: i64| lil_schema::time::rfc3339(ok) > run.at;
-    run.outcome == RunOutcome::Failed && !(was_away && others_ok(k, known).any(later))
+    run.outcome == RunOutcome::Failed && !(run.away && others_ok(k, known).any(later))
 }
 
 fn failed_step(k: &Known) -> Option<Step> {
@@ -410,6 +407,7 @@ mod tests {
             failed_step: None,
             partial_count: 0,
             files_unread: Vec::new(),
+            away: false,
         }
     }
 
@@ -615,9 +613,9 @@ mod tests {
         );
     }
 
-    /// A run that found no drive leaves the state `failed` until another drive has a later
-    /// backup; one of a drive at fault now, and any other failure, stay `failed` whatever another
-    /// drive got.
+    /// A run whose drive was merely away leaves the state `failed` until another drive has a later
+    /// backup. Any other failure, one with the same code too, stays `failed` whatever another drive
+    /// got. Where the drive is now changes neither.
     #[test] // spec: APP-134, OPS-085
     fn a_drive_that_was_away_is_no_failure_once_another_has_a_later_backup() {
         let mut away = backed_up("dst_aaaaaaaa", "Blue", 3 * DAY);
@@ -626,6 +624,7 @@ mod tests {
         away.learned.last_run = Some(LastRun {
             at: lil_schema::time::rfc3339(NOW - DAY),
             code: Some("backup.destination_missing".into()),
+            away: true,
             ..run(RunOutcome::Failed)
         });
         let other = |ago: i64| backed_up("dst_bbbbbbbb", "Red", ago);
@@ -635,15 +634,15 @@ mod tests {
             line(&[away.clone(), other(DAY - 1)]),
             (State::Ok, "Backed up 23 hours ago".to_string())
         );
-        // Plugged in again, its own, and not backed up yet.
-        let mut back = away.clone();
-        (back.seen, back.away) = (true, false);
-        assert_eq!(line(&[back, other(60)]).0, State::Ok);
-        let mut fault = away.clone();
-        fault.away = false;
-        assert_eq!(line(&[fault, other(60)]).0, State::Failed);
-        away.learned.last_run.as_mut().unwrap().code = Some("backup.tool".into());
-        assert_eq!(line(&[away, other(60)]).0, State::Failed);
+        // Here, merely away and at fault now: only what the run recorded counts.
+        for (seen, now_away) in [(true, false), (false, true), (false, false)] {
+            (away.seen, away.away) = (seen, now_away);
+            for (then_away, state) in [(true, State::Ok), (false, State::Failed)] {
+                away.learned.last_run.as_mut().unwrap().away = then_away;
+                assert_eq!(line(&[away.clone(), other(60)]).0, state);
+                assert_eq!(line(&[other(60), away.clone()]).0, state);
+            }
+        }
     }
 
     /// The age in days: `ok` says it, and past seven days the warning counts whole days, rounded

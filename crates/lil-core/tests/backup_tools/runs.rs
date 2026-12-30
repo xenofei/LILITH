@@ -148,11 +148,13 @@ fn a_run_leaves_out_a_drive_that_isnt_connected_while_another_is() {
     fx.stop();
 }
 
-/// The five ways a drive can be found, each with another drive here: whether the status calls it
-/// `seen` or merely `away`, whether a run with no drive named leaves it out, and whether its
-/// failure still makes the status `failed` once the other has a later backup. Only an unplugged
-/// drive is left out and forgiven. One that is plugged in with its backup folder gone or
-/// another's marker, and a copy of it on another volume, are faults: kept, and still seen to fail.
+/// The ways a drive can be found, each with another drive here: whether the status calls it `seen`
+/// or merely `away`, whether a run with no drive named leaves it out, and whether its failure
+/// still makes the status `failed` once the other has a later backup. Only an unplugged drive is
+/// left out and forgiven, also once it is plugged in again. One that is plugged in with a broken
+/// repository, its backup folder gone or another's marker, and a copy of it on another volume, are
+/// faults: kept, and still seen to fail, also once the drive is unplugged and a run then finds no
+/// drive.
 #[test] // spec: OPS-051, OPS-078, OPS-085, APP-134
 fn only_an_unplugged_drive_is_left_out_and_forgiven() {
     let mut fx = Fx::new();
@@ -165,9 +167,16 @@ fn only_an_unplugged_drive_is_left_out_and_forgiven() {
     let own = std::fs::read(&marker).unwrap();
     let anothers =
         json!({"id": "dst_77770000", "repo_id": "5f1e00cc", "created": "2026-12-01T10:00:00Z"});
+    // The other drive's later backup.
+    let other_backed_up = |app: &mut TestApp| {
+        fx.clock.advance(Duration::from_secs(60));
+        let job = run_backup_with(app, json!({"destination": second}));
+        assert_eq!(job["status"], "succeeded", "{job}");
+    };
     for (case, seen, away) in [
         ("here", true, false),
         ("unplugged", false, true),
+        ("repository broken", true, false),
         ("folder gone", false, false),
         ("marker of another", false, false),
         ("copy elsewhere", false, false),
@@ -178,6 +187,10 @@ fn only_an_unplugged_drive_is_left_out_and_forgiven() {
         fx.drive
             .swapped
             .store(case == "copy elsewhere", Ordering::SeqCst);
+        if case == "repository broken" {
+            let repo = folder.join(REPO_ID).display().to_string();
+            fx.drive.script(&[row(&["backup", &repo], &[], 10)]);
+        }
         if case == "folder gone" {
             renamed(&folder, &aside);
         }
@@ -188,7 +201,11 @@ fn only_an_unplugged_drive_is_left_out_and_forgiven() {
         // Named, it is tried whatever became of it.
         fx.clock.advance(Duration::from_secs(3_600));
         let job = run_backup_with(&mut app, json!({"destination": first}));
-        let ended = if seen { Value::Null } else { missing.clone() };
+        let ended = if case == "here" {
+            Value::Null
+        } else {
+            missing.clone()
+        };
         assert_eq!(job["error"]["code"], ended, "{case}: {job}");
         // With none named.
         fx.clock.advance(Duration::from_secs(60));
@@ -199,10 +216,7 @@ fn only_an_unplugged_drive_is_left_out_and_forgiven() {
             rows.remove(0);
         }
         assert_eq!(run_rows(&job), rows, "{case}");
-        // The other drive's later backup.
-        fx.clock.advance(Duration::from_secs(60));
-        let job = run_backup_with(&mut app, json!({"destination": second}));
-        assert_eq!(job["status"], "succeeded", "{case}: {job}");
+        other_backed_up(&mut app);
         let s = status(&mut app);
         let d = &s["destinations"][0];
         assert_eq!(
@@ -210,13 +224,87 @@ fn only_an_unplugged_drive_is_left_out_and_forgiven() {
             (&json!(seen), &json!(away)),
             "{case}: {s}"
         );
-        let state = if seen || away { "ok" } else { "failed" };
+        let fault = !(case == "here" || away);
+        let state = if fault { "failed" } else { "ok" };
         assert_eq!(s["state"], state, "{case}: {s}");
 
+        // Plugged in again, or unplugged.
+        fx.drive
+            .mounted
+            .store(case == "unplugged", Ordering::SeqCst);
+        fx.drive.swapped.store(false, Ordering::SeqCst);
+        assert_eq!(status(&mut app)["state"], state, "{case}, later");
+        if fault {
+            fx.clock.advance(Duration::from_secs(60));
+            let job = run_backup_with(&mut app, json!({"destination": first}));
+            assert_eq!(job["error"]["code"], missing, "{case}: {job}");
+            other_backed_up(&mut app);
+            assert_eq!(status(&mut app)["state"], state, "{case}, unplugged");
+        }
+
+        fx.drive.script(&[]);
         if case == "folder gone" {
             renamed(&aside, &folder);
         }
         write_file(&marker, &own);
+    }
+    drop(app);
+    fx.stop();
+}
+
+/// One run to two connected drives, the repository of one being broken (restic's exit code 10): the
+/// state is `failed`, whichever of them stands first in `suite.toml`, though the other's backup is
+/// saved, and later when it is the second.
+#[test] // spec: APP-134, OPS-085
+fn a_broken_repository_keeps_the_status_failed_in_either_order() {
+    let mut fx = Fx::new();
+    let mut app = fx.app();
+    let (first, second) = add_two_drives(&fx, &mut app);
+    let ids = [first, second.clone()];
+    let missing = json!("backup.destination_missing");
+    let repos = [(&fx.drive.root, REPO_ID), (&fx.drive.root2, "5f1e00bb")]
+        .map(|(root, id)| root.join(BACKUPS_FOLDER).join(id).display().to_string());
+    let mut seen = Vec::new();
+    for broken in [0, 1] {
+        let go = fx.env.root().join(format!("go-{broken}"));
+        let mut rows = vec![
+            row(&["backup", &repos[0]], &[summary(FIRST, 100)], 0),
+            row(&["backup", &repos[1]], &[summary(FIRST, 100)], 0),
+        ];
+        rows[broken] = row(&["backup", &repos[broken]], &[], 10);
+        // The second drive's part is held until the clock has moved on.
+        rows[1]["wait_for"] = json!(go.display().to_string());
+        fx.drive.script(&rows);
+        let submitted = app.tool("backup.run", json!({}), Some(&next_key()));
+        assert_eq!(submitted["status"], "ok", "{submitted}");
+        let job = submitted["structured"]["job"]["job_id"].clone();
+        loop {
+            let change = next_change(&mut app, &mut seen);
+            if change["job"] == job && change["destination"] == second {
+                break;
+            }
+        }
+        fx.clock.advance(Duration::from_secs(60));
+        write_file(&go, b"");
+        let waited = app.tool("job.wait", json!({"job_id": job, "timeout_s": 60}), None);
+        let ended = |i: usize| {
+            if i == broken {
+                missing.clone()
+            } else {
+                Value::Null
+            }
+        };
+        assert_eq!(
+            run_rows(&waited["structured"]["job"]),
+            [(ids[0].clone(), ended(0)), (ids[1].clone(), ended(1))]
+        );
+        let s = status(&mut app);
+        assert_eq!(s["state"], "failed", "{broken}: {s}");
+        assert_eq!(s["destinations"][broken]["seen"], true, "{s}");
+        assert!(
+            s["destinations"][broken]["last_run"].get("away").is_none(),
+            "{s}"
+        );
     }
     drop(app);
     fx.stop();

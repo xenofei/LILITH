@@ -644,15 +644,7 @@ async fn run(ctx: &RunCtx, destination: &str, tag: &str) -> Result<RunResult, Ca
                 detail,
                 ..refused(destination, spec, &message)
             };
-            record_run(
-                &suite_db,
-                &result,
-                &ctx.workspace.id,
-                now,
-                None,
-                &ctx.diagnostics,
-            )
-            .await;
+            record_run(ctx, &record, &suite_db, &result, now, None).await;
             result
         }
         Attempt::Saved(saved) => finish(ctx, &record, &suite_db, saved, now).await,
@@ -1027,15 +1019,7 @@ async fn finish(
         partial_count,
         ms: 0,
     };
-    record_run(
-        suite_db,
-        &result,
-        &ctx.workspace.id,
-        now,
-        Some(now),
-        &ctx.diagnostics,
-    )
-    .await;
+    record_run(ctx, record, suite_db, &result, now, Some(now)).await;
     write_readme(id, &saved.repo, &ctx.diagnostics).await;
     if cancelled {
         // The run was cancelled: the backup is kept and recorded, and no restic runs any more.
@@ -1085,15 +1069,7 @@ async fn finish(
             result.code = Some(step.code.to_string());
             result.message = Some(step.message);
             result.detail = step.detail;
-            record_run(
-                suite_db,
-                &result,
-                &ctx.workspace.id,
-                now,
-                None,
-                &ctx.diagnostics,
-            )
-            .await;
+            record_run(ctx, record, suite_db, &result, now, None).await;
         }
     }
     size(suite_db, id, saved.repo, &ctx.diagnostics).await;
@@ -1152,15 +1128,36 @@ async fn size(suite_db: &StateDb, id: &str, repo: PathBuf, diagnostics: &PlacedS
     }
 }
 
-/// Records `result`, a run of the workspace `workspace`, as the destination's `last_run` (and
-/// `last_ok`, and that workspace's newest backup to it, with `saved_at`).
+/// [`LastRun::away`] of `result`, a run to `record`: with `backup.destination_missing`, one more
+/// look at the volumes, since a broken repository on a connected drive has the same code. A
+/// failure of another kind before it stands, as does one that can't be read.
+async fn was_away(ctx: &RunCtx, record: &Record, db: &StateDb, result: &RunResult) -> bool {
+    if result.code.as_deref() != Some(codes::BACKUP_DESTINATION_MISSING.code) {
+        return false;
+    }
+    let volumes = (ctx.facts.volumes)();
+    let drive = record.drive();
+    if !drive::away(&drive, &drive::find(&drive, &volumes), &volumes) {
+        return false;
+    }
+    // A database that fails is reported when the run is recorded in it, next.
+    let before = records::learned(db, &record.id).await;
+    before.is_ok_and(|learned| {
+        learned
+            .last_run
+            .is_none_or(|r| r.outcome != RunOutcome::Failed || r.away)
+    })
+}
+
+/// Records `result`, a run to `record`, as the destination's `last_run` (and `last_ok`, and the
+/// run's workspace's newest backup to it, with `saved_at`).
 async fn record_run(
+    ctx: &RunCtx,
+    record: &Record,
     db: &StateDb,
     result: &RunResult,
-    workspace: &str,
     now: i64,
     saved_at: Option<i64>,
-    diagnostics: &PlacedSink,
 ) {
     let run = LastRun {
         at: lil_schema::time::rfc3339(now),
@@ -1176,19 +1173,21 @@ async fn record_run(
             .take(ITEMS_LISTED)
             .map(|p| p.display().to_string())
             .collect(),
+        away: was_away(ctx, record, db, result).await,
     };
-    if let Err(e) = records::set_run(db, &result.destination, workspace, &run, saved_at).await {
-        tracing::warn!(destination = %result.destination, kind = e.kind(), "the backup run can't be recorded");
-        diagnostics.report(
+    let saved = records::set_run(db, &record.id, &ctx.workspace.id, &run, saved_at).await;
+    if let Err(e) = saved {
+        tracing::warn!(destination = %record.id, kind = e.kind(), "the backup run can't be recorded");
+        ctx.diagnostics.report(
             &codes::CORE_RECORD_FAILED,
-            Op::new("backup.record_run", &result.destination),
+            Op::new("backup.record_run", &record.id),
             "How a backup ended couldn't be written down, so the Backups panel may show the one before it.",
-            json!({"destination": result.destination, "error": e.kind()}),
+            json!({"destination": record.id, "error": e.kind()}),
         );
     } else {
-        diagnostics.passed(
+        ctx.diagnostics.passed(
             &codes::CORE_RECORD_FAILED,
-            Op::new("backup.record_run", &result.destination),
+            Op::new("backup.record_run", &record.id),
         );
     }
 }

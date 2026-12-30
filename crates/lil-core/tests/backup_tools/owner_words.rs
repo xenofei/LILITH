@@ -1111,6 +1111,7 @@ fn every_warning_status_line_is_appendix_ls() {
                 failed_step: None,
                 partial_count: 0,
                 files_unread: Vec::new(),
+                away: false,
             }),
             ..Learned::default()
         },
