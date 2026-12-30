@@ -6972,7 +6972,7 @@ fn is_status_line(line: &str, spec: &str) -> bool {
 /// kind this test doesn't know fails it, so a new one gets its words checked here. The integrity
 /// job's own words (its phases and the line of a job that gave way) are Appendix L's too. The
 /// panels show no event's text: on each event they read `backup.status` or `integrity.status`
-/// again, whose lines `tst_backups` and `tst_diagnostics` check.
+/// again, whose lines `tst_backups` and `tst_diagnostics_status` check.
 #[test] // spec: APP-134, OPS-109, ARCH-032
 fn every_owner_visible_backups_event_carries_its_words() {
     let spec = appendix_l();

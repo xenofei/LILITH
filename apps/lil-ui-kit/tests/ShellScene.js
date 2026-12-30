@@ -35,7 +35,7 @@ function hardwareSnapshot(over) {
     }, over || {})
 }
 
-// `engines.status`'s ComfyUI row (tst_diagnostics' comfy()).
+// `engines.status`'s ComfyUI row (DiagnosticsCase.qml's comfy()).
 function comfy(over) {
     return Object.assign({
         engine: "comfyui", class: "owned", state: "ready", url: "http://127.0.0.1:8188", pid: 4242,
