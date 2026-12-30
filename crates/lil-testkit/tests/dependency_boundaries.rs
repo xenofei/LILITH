@@ -4,10 +4,11 @@
 //! Each crate's closure is resolved on its own, as a standalone build of that crate resolves
 //! it: `cargo tree -p <crate> -e normal --prefix none` for the one supported target,
 //! `x86_64-pc-windows-msvc` (ruling P3-R8). The workspace-wide `cargo metadata` graph unifies
-//! features across every member: once `lil-mcp` depends on `rmcp`, `rmcp`'s `schemars`
-//! `chrono04` feature puts `chrono` (and through it `windows-link`) into `lil-protocol`'s and
-//! `lil-schema`'s unified closures, although neither crate uses it. Only normal dependency
-//! edges count; dev and build edges do not ship in the crate.
+//! features across every member, so what one crate turns on can put a platform crate into the
+//! closure of another that doesn't use it: up to `rmcp` 3.10, `lil-mcp`'s `rmcp` turned on
+//! `schemars`' `chrono04` feature, and with it `chrono` and `windows-link` stood in
+//! `lil-protocol`'s and `lil-schema`'s unified closures. Only normal dependency edges count; dev
+//! and build edges do not ship in the crate.
 //!
 //! The `cargo metadata` walker stays for the workspace-level check that `rmcp` really is in
 //! the graph, so the per-crate check runs where it matters.

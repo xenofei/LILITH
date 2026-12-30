@@ -386,6 +386,23 @@ fn the_2026_07_28_lifecycle_answers_without_initialize() {
     assert_eq!(echoed["structured"]["text"], "inline", "{echoed}");
 }
 
+/// A client that asks for prompts or completions, which `lil-mcp` doesn't declare, gets an empty
+/// answer and no error.
+#[test] // spec: ARCH-012
+fn what_the_server_does_not_offer_is_answered_empty() {
+    let env = TestEnv::new();
+    let _core = CoreFixture::start(&env);
+    let mut mcp = mcp(&env);
+    let prompts = mcp.request("prompts/list", json!({}));
+    assert_eq!(prompts["result"], json!({"prompts": []}), "{prompts}");
+    let completed = mcp.request(
+        "completion/complete",
+        json!({"ref": {"type": "ref/prompt", "name": "x"}, "argument": {"name": "a", "value": "b"}}),
+    );
+    let none = json!({"completion": {"values": []}});
+    assert_eq!(completed["result"], none, "{completed}");
+}
+
 #[test] // spec: ARCH-018
 fn server_starts_the_core_and_reconnects() {
     let env = TestEnv::new();
