@@ -222,6 +222,13 @@ pub enum Warning {
         from: String,
         to: String,
     },
+    /// A test that does nothing any more, and where it moved from, if it did.
+    IdleTest {
+        name: String,
+        place: String,
+        how: String,
+        from: Option<String>,
+    },
     /// Tests in a file that nothing leads to any more, or that they moved to.
     UnreachedTests {
         path: String,
@@ -260,11 +267,13 @@ pub enum Warning {
     },
 }
 
-/// What only moved to another file: counted, not listed.
+/// What is counted, not judged: what only moved to another file, and tests that changed.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Moved {
     /// How many tests went to each file.
     pub tests: BTreeMap<String, usize>,
+    /// How many tests of each file changed where they stand.
+    pub changed: BTreeMap<String, usize>,
     /// Lines with a sleep, a retry or a lint suppression.
     pub lines: usize,
 }
@@ -277,7 +286,7 @@ pub struct Verdict {
 }
 
 impl Verdict {
-    /// No blockers and no warnings; what only moved doesn't count.
+    /// No blockers and no warnings; what is only counted ([`Moved`]) doesn't matter here.
     pub fn is_clean(&self) -> bool {
         self.needs_approval.is_empty() && self.warnings.is_empty()
     }
@@ -644,17 +653,26 @@ fn warnings_for(hunks: &[Hunk], tests: &Compared) -> (Vec<Warning>, Moved) {
             name: t.name.clone(),
         });
     }
+    // Where a test stands; within one file, its module says where it went.
+    let place = |t: &TestFn, other: &TestFn| match t.module.as_str() {
+        _ if t.path != other.path || t.module == other.module => format!("`{}`", t.path),
+        "" => format!("`{}` (no module)", t.path),
+        module => format!("`{}` (module `{module}`)", t.path),
+    };
     for (old, new) in &tests.moved_changed {
-        // Within one file, its module says where it went.
-        let place = |t: &TestFn| match (old.path == new.path, t.module.as_str()) {
-            (false, _) => format!("`{}`", t.path),
-            (true, "") => format!("`{}` (no module)", t.path),
-            (true, module) => format!("`{}` (module `{module}`)", t.path),
-        };
         out.push(Warning::ChangedOnMove {
             name: old.name.clone(),
-            from: place(old),
-            to: place(new),
+            from: place(old, new),
+            to: place(new, old),
+        });
+    }
+    for (old, new, how) in &tests.silenced {
+        let moved = old.path != new.path || old.module != new.module;
+        out.push(Warning::IdleTest {
+            name: new.name.clone(),
+            place: place(new, old),
+            how: how.to_string(),
+            from: moved.then(|| place(old, new)),
         });
     }
     for t in &tests.switched_off {
@@ -688,6 +706,9 @@ fn warnings_for(hunks: &[Hunk], tests: &Compared) -> (Vec<Warning>, Moved) {
     let mut moved = Moved::default();
     for (_, new) in &tests.moved {
         *moved.tests.entry(new.path.clone()).or_default() += 1;
+    }
+    for test in &tests.changed {
+        *moved.changed.entry(test.path.clone()).or_default() += 1;
     }
 
     let is_rs = |h: &Hunk| {
@@ -1202,13 +1223,14 @@ pub(crate) fn escape_controls(s: &str) -> String {
 }
 
 /// Plain-language lines for reports: one line per blocker, then one per warning, then one that
-/// counts what only moved and one for each file that tests went to. Control characters in paths
-/// and lines are escaped ([`escape_controls`]).
+/// counts what only moved and one for each file that tests went to, and the same for the tests
+/// that changed. Control characters in paths and lines are escaped ([`escape_controls`]).
 pub fn render_plain(v: &Verdict) -> String {
     let mut lines = Vec::new();
     if v.is_clean() {
-        // Where a test went is for the reader to judge.
-        lines.push(String::from(if v.moved.tests.is_empty() {
+        // Where a test went, and what became of it there, is for the reader to judge.
+        let looked_through = v.moved.tests.is_empty() && v.moved.changed.is_empty();
+        lines.push(String::from(if looked_through {
             "Nothing needs approval and nothing looks suspicious."
         } else {
             "Nothing needs approval."
@@ -1237,6 +1259,16 @@ pub fn render_plain(v: &Verdict) -> String {
             }
             Warning::ChangedOnMove { name, from, to } => {
                 format!("Warning: a test moved and changed: `{name}`, from {from} to {to}")
+            }
+            Warning::IdleTest {
+                name,
+                place,
+                how,
+                from,
+            } => {
+                let from = from.as_ref();
+                let from = from.map_or(String::new(), |f| format!(", and it moved there from {f}"));
+                format!("Warning: the test `{name}` in {place} now {how}{from}")
             }
             Warning::UnreachedTests { path, tests } => {
                 let no_way = if path.ends_with(".rs") {
@@ -1269,15 +1301,20 @@ pub fn render_plain(v: &Verdict) -> String {
             ),
         }));
     }
-    if v.moved != Moved::default() {
+    if !v.moved.tests.is_empty() || v.moved.lines > 0 {
         lines.push(format!(
             "Moved to another file without a change: {} tests, and {} lines with a sleep, a retry or a lint suppression.",
             v.moved.tests.values().sum::<usize>(),
             v.moved.lines
         ));
     }
-    for (path, tests) in &v.moved.tests {
-        lines.push(escape_controls(&format!("- `{path}`: {tests} tests")));
+    let file =
+        |(path, tests): (&String, &usize)| escape_controls(&format!("- `{path}`: {tests} tests"));
+    lines.extend(v.moved.tests.iter().map(file));
+    if !v.moved.changed.is_empty() {
+        let tests: usize = v.moved.changed.values().sum();
+        lines.push(format!("Changed where they stand: {tests} tests."));
+        lines.extend(v.moved.changed.iter().map(file));
     }
     lines.join("\n")
 }

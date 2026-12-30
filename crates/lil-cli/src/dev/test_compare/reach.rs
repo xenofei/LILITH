@@ -420,7 +420,8 @@ mod tests {
             };
             assert_eq!(text, under(cfg, path), "{new}");
             // The other way round it stands more freely.
-            assert_eq!(said(&[(path, &new)], &[(path, &old)]), CLEAN);
+            let text = said(&[(path, &new)], &[(path, &old)]);
+            assert!(!text.contains("Warning"), "{text}");
         }
     }
 

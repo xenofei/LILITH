@@ -13,6 +13,10 @@
 //! `skip(` in a helper or in `init` isn't seen. Comments and layout
 //! don't count, all attributes and all texts in quotes do.
 //!
+//! **A test that changed where it stands** is counted, and named when it now does nothing
+//! ([`idle`]) or another list names it. Whether what it checks became less isn't judged. Another
+//! layout is no change; in QML a line that was wrapped differently is one.
+//!
 //! **What can't be read is said** ([`Tests::unread`]): a file with a test that has no plain
 //! function (its name comes from a macro, say), a test inside a `macro_rules!`, a data function
 //! without its test, or braces that don't match up.
@@ -75,6 +79,11 @@ pub(super) struct Compared {
     pub removed: Vec<TestFn>,
     pub moved: Vec<(TestFn, TestFn)>,
     pub moved_changed: Vec<(TestFn, TestFn)>,
+    /// The tests that do nothing any more ([`idle`]) and did before, moved or not, with how.
+    pub silenced: Vec<(TestFn, TestFn, &'static str)>,
+    /// The tests that changed in another way in their file and module, and that no list below
+    /// names.
+    pub changed: Vec<TestFn>,
     /// The tests, as they are now, with an `ignore` that they didn't have before.
     pub switched_off: Vec<TestFn>,
     /// The tests that stand under conditions they didn't stand under before, with those.
@@ -228,7 +237,10 @@ pub(super) fn compare(old: &Tests, new: &Tests) -> Compared {
     for (i, t) in new.found.iter().enumerate() {
         by_name.entry(&t.name).or_default().push(i);
     }
-    let same = |a: &TestFn, b: &TestFn| a.attrs == b.attrs && a.body == b.body;
+    let same = |a: &TestFn, b: &TestFn| {
+        a.body == b.body && (a.attrs == b.attrs || telling_attrs(a) == telling_attrs(b))
+    };
+    let in_place = |o: &TestFn, n: &TestFn| n.path == o.path && n.module == o.module;
     // The old test's index by the new one's, and the other way round.
     let mut before: Vec<Option<usize>> = vec![None; new.found.len()];
     let mut after: Vec<Option<usize>> = vec![None; old.found.len()];
@@ -263,9 +275,16 @@ pub(super) fn compare(old: &Tests, new: &Tests) -> Compared {
     for (o, j) in old.found.iter().zip(after) {
         match j.map(|j| &new.found[j]) {
             None => out.removed.push(o.clone()),
-            Some(n) if n.path == o.path && (n.module == o.module || same(o, n)) => {}
-            Some(n) if same(o, n) => out.moved.push((o.clone(), n.clone())),
-            Some(n) => out.moved_changed.push((o.clone(), n.clone())),
+            Some(n) if same(o, n) => {
+                if n.path != o.path {
+                    out.moved.push((o.clone(), n.clone()));
+                }
+            }
+            Some(n) => match idle(n).filter(|how| idle(o) != Some(how)) {
+                Some(how) => out.silenced.push((o.clone(), n.clone(), how)),
+                None if in_place(o, n) => out.changed.push(n.clone()),
+                None => out.moved_changed.push((o.clone(), n.clone())),
+            },
         }
     }
     for (n, i) in new.found.iter().zip(before) {
@@ -288,6 +307,16 @@ pub(super) fn compare(old: &Tests, new: &Tests) -> Compared {
             out.restricted.push((n.clone(), added));
         }
     }
+    let named = |t: &TestFn| {
+        let restricted = out.restricted.iter().map(|(t, _)| t);
+        let lists = out.switched_off.iter().chain(&out.enclosed);
+        lists
+            .chain(&out.unreached)
+            .chain(restricted)
+            .any(|n| n == t)
+    };
+    let changed = std::mem::take(&mut out.changed);
+    out.changed = changed.into_iter().filter(|t| !named(t)).collect();
     out.unread = old.unread.iter().chain(&new.unread).cloned().collect();
     out.unread.sort();
     out.unread.dedup();
@@ -334,6 +363,54 @@ fn ignores(t: &TestFn) -> Vec<String> {
     let mut all = attributes(&tokens);
     all.retain(|a| a.iter().any(|t| t.text == "ignore"));
     all.into_iter().map(join).collect()
+}
+
+/// What a test's attributes say of running it, so without those for lints and the docs.
+fn telling_attrs(t: &TestFn) -> Vec<String> {
+    if is_qml_test(&t.path) {
+        return vec![t.attrs.clone()];
+    }
+    let tokens = tokens(&lex(&t.attrs));
+    let mut all = attributes(&tokens);
+    all.retain(|a| {
+        let name = a.first().map_or("", |t| &t.text);
+        !matches!(
+            name,
+            "allow" | "expect" | "warn" | "deny" | "forbid" | "doc"
+        )
+    });
+    all.into_iter().map(join).collect()
+}
+
+/// How a test shows nothing when it passes, if that is plain: it holds no code (an `Ok(())` that
+/// its type asks for is none), its first statement is a `return` of nothing, or it is to panic.
+fn idle(t: &TestFn) -> Option<&'static str> {
+    let qml = is_qml_test(&t.path);
+    let lexed = if qml { lex_js(&t.body) } else { lex(&t.body) };
+    let tokens = tokens(&lexed);
+    let mut open = 0;
+    while !is(&tokens, open, "{") {
+        open = close(&tokens, open).unwrap_or(open) + 1;
+        tokens.get(open)?;
+    }
+    let body = &tokens[open + 1..tokens.len() - 1];
+    let nothing = |t: &Token| matches!(t.text.as_str(), ";" | "{" | "}" | "(" | ")" | "Ok");
+    if body.iter().all(nothing) {
+        return Some("has no code any more");
+    }
+    if is(body, 0, "return") {
+        let line_ends = |to: usize| lexed[body[0].at..to].iter().any(|(ch, _)| *ch == '\n');
+        let value = body[1..].iter().take_while(|t| t.text != ";");
+        if body.get(1).is_none_or(|t| line_ends(t.at)) || value.into_iter().all(nothing) {
+            return Some("returns before it does anything");
+        }
+    }
+    let attrs = self::tokens(&lex(&t.attrs));
+    let panics = !qml
+        && attributes(&attrs)
+            .iter()
+            .any(|a| a.iter().any(|t| t.text == "should_panic"));
+    panics.then_some("passes only when it panics (`should_panic`)")
 }
 
 // ---- reading a file ----
@@ -970,8 +1047,12 @@ mod tests {
         let path = "tests/a.rs";
         let of = |old: &str, new: &str| said(&[(path, old)], &[(path, new)]);
         assert_eq!(
-            of(&within("a", " check(); "), &within("b", "")),
+            of(&within("a", " check(); "), &within("b", " check(1); ")),
             "Warning: a test moved and changed: `works`, from `tests/a.rs` (module `a`) to `tests/a.rs` (module `b`)"
+        );
+        assert_eq!(
+            of(&within("a", " check(); "), &within("b", "")),
+            "Warning: the test `works` in `tests/a.rs` (module `b`) now has no code any more, and it moved there from `tests/a.rs` (module `a`)"
         );
         // Only the module or only the content changed.
         assert_eq!(
@@ -980,15 +1061,15 @@ mod tests {
         );
         assert_eq!(
             of(&within("a", " check(); "), &within("a", " check(1); ")),
-            CLEAN
+            "Nothing needs approval.\nChanged where they stand: 1 tests.\n- `tests/a.rs`: 1 tests"
         );
-        // The one that is gone is named, not the one that stayed and changed.
+        // The one that is gone is named, and the one that stayed and changed is counted.
         assert_eq!(
             of(
                 &(within("a", " one(); ") + &within("b", " two(); ")),
                 &within("b", " three(); ")
             ),
-            "Warning: a test was removed in `tests/a.rs`: works"
+            "Warning: a test was removed in `tests/a.rs`: works\nChanged where they stand: 1 tests.\n- `tests/a.rs`: 1 tests"
         );
     }
 
@@ -1204,6 +1285,155 @@ TestCase {
         assert!(!off("", "#[should_panic(expected = \"ignore\")]"));
     }
 
+    /// The file `tests/a.rs` before and after.
+    fn in_place(old: &str, new: &str) -> String {
+        said(&[("tests/a.rs", old)], &[("tests/a.rs", new)])
+    }
+
+    const EMPTY: &str = "has no code any more";
+    const RETURNS: &str = "returns before it does anything";
+    const PANICS: &str = "passes only when it panics (`should_panic`)";
+
+    #[test] // spec: QA-021
+    fn a_test_that_does_nothing_any_more_is_named_where_it_stands() {
+        let test = |attrs: &str, body: &str| format!("{attrs}#[test]\nfn works() {{\n{body}\n}}\n");
+        let works = test("", "assert!(two());");
+        for (new, how) in [
+            (test("", ""), EMPTY),
+            (test("", "// assert!(two());"), EMPTY),
+            (test("", "{};"), EMPTY),
+            (
+                "#[test]\nfn works() -> Result<()> {\n    Ok(())\n}\n".into(),
+                EMPTY,
+            ),
+            (test("", "return;"), RETURNS),
+            (test("", "return;\nassert!(two());"), RETURNS),
+            (
+                "#[test]\nfn works() -> Result<()> {\n    return Ok(());\n}\n".into(),
+                RETURNS,
+            ),
+            (test("#[should_panic]\n", "assert!(two());"), PANICS),
+            (
+                test(
+                    "#[cfg_attr(windows, should_panic(expected = \"a\"))]\n",
+                    "assert!(two());",
+                ),
+                PANICS,
+            ),
+        ] {
+            assert_eq!(
+                in_place(&works, &new),
+                format!("Warning: the test `works` in `tests/a.rs` now {how}"),
+                "{new}"
+            );
+            // It did so before.
+            assert_eq!(in_place(&new, &new.replace("fn", "\nfn")), CLEAN);
+            // One line says where it came from too.
+            assert_eq!(
+                said(
+                    &[("tests/a.rs", &works)],
+                    &[("tests/a.rs", "\n"), ("tests/b.rs", &new)]
+                ),
+                format!(
+                    "Warning: the test `works` in `tests/b.rs` now {how}, and it moved there from `tests/a.rs`"
+                )
+            );
+        }
+    }
+
+    #[test] // spec: QA-021
+    fn a_qml_test_that_does_nothing_any_more_is_named_where_it_stands() {
+        let path = "ui/tst_a.qml";
+        let list = ("ui/CMakeLists.txt", "t(tst_*.qml)\n");
+        let case = |body: &str| {
+            format!("TestCase {{\n    function test_a() {{\n        {body}\n    }}\n}}\n")
+        };
+        let change = |new: &str| {
+            said(
+                &[list, (path, &case("verify(two())"))],
+                &[(path, &case(new))],
+            )
+        };
+        for (new, how) in [
+            ("", EMPTY),
+            ("/* verify(two()) */", EMPTY),
+            ("return", RETURNS),
+            ("return; verify(two())", RETURNS),
+            ("return\n        verify(two())", RETURNS),
+        ] {
+            assert_eq!(
+                change(new),
+                format!("Warning: the test `test_a` in `{path}` now {how}"),
+                "{new}"
+            );
+        }
+        // This one still does what it says.
+        assert_eq!(
+            change("return verify(two())"),
+            format!(
+                "Nothing needs approval.\nChanged where they stand: 1 tests.\n- `{path}`: 1 tests"
+            )
+        );
+    }
+
+    #[test] // spec: QA-021
+    fn tests_that_changed_where_they_stand_are_counted_by_file() {
+        let test = |name: &str, attrs: &str, body: &str| {
+            format!("{attrs}#[test]\nfn {name}() {{\n    {body}\n}}\n")
+        };
+        let counted =
+            "Nothing needs approval.\nChanged where they stand: 1 tests.\n- `tests/a.rs`: 1 tests";
+        let works = test("works", "", "a(); assert!(two());");
+        for new in [
+            test("works", "", "a();"),
+            test("works", "", "if false { a(); assert!(two()); }"),
+            test("works", "", "return checked(two());"),
+            test("works", "", "a(); return;"),
+            works.replace("#[test]", "#[tokio::test]"),
+        ] {
+            assert_eq!(in_place(&works, &new), counted, "{new}");
+        }
+        // Neither a comment, the layout nor an attribute for the compiler's lints or the docs.
+        for new in [
+            test("works", "", "a(); // why\n\n    assert!( two() );")
+                .replace("#[test]", "#[test] // spec: QA-1"),
+            test(
+                "works",
+                "#[allow(dead_code)]\n#[doc = \"why\"]\n#[expect(unused)]\n",
+                "a(); assert!(two());",
+            ),
+        ] {
+            assert_eq!(in_place(&works, &new), CLEAN, "{new}");
+        }
+        // Another line names these already.
+        for attr in ["#[ignore]\n", "#[cfg(any())]\n"] {
+            let text = in_place(&works, &test("works", attr, "assert!(one());"));
+            assert!(
+                text.starts_with("Warning") && text.lines().count() == 1,
+                "{text}"
+            );
+        }
+        // Beside one that moved, and one in another file.
+        let gone = test("gone", "", "b();");
+        let text = said(
+            &[
+                ("tests/a.rs", &format!("{works}{gone}")),
+                ("tests/b.rs", &works),
+            ],
+            &[
+                ("tests/a.rs", &test("works", "", "c();")),
+                (
+                    "tests/b.rs",
+                    &format!("{}{gone}", test("works", "", "d();")),
+                ),
+            ],
+        );
+        assert_eq!(
+            text,
+            "Nothing needs approval.\nMoved to another file without a change: 1 tests, and 0 lines with a sleep, a retry or a lint suppression.\n- `tests/b.rs`: 1 tests\nChanged where they stand: 2 tests.\n- `tests/a.rs`: 1 tests\n- `tests/b.rs`: 1 tests"
+        );
+    }
+
     /// A `skip(` or its test case's `when: false`, each when it wasn't there before.
     #[test] // spec: QA-021
     fn a_qml_test_is_switched_off_by_a_new_skip_or_when_false() {
@@ -1249,7 +1479,8 @@ TestCase {
             (("", "go()"), ("when: falsey", "go()")),
             (("", "go()"), ("Binding { when: false }", "go()")),
         ] {
-            assert_eq!(change(old, new), CLEAN, "{new:?}");
+            let text = change(old, new);
+            assert!(!text.contains("Warning"), "{new:?}: {text}");
         }
         // Moved into a test case that never runs.
         let (from, to) = (case("", "go()"), case("when: false", "go()"));
