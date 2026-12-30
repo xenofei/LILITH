@@ -259,6 +259,58 @@ async fn real_runs(real: &Real) {
     assert_eq!(wrong.status.code(), Some(12), "{wrong:?}");
 }
 
+/// The real restic removes an old backup that no rule keeps, and nothing else: of three made on one
+/// day long ago, a run removes the middle one. The last is that month's (the 12 monthly ones), and
+/// restic keeps the first while the rules have room for more. The new backup is there, and what
+/// is left passes restic's own check.
+#[test] // spec: OPS-080
+#[ignore = "restic"]
+fn the_real_restic_removes_an_old_backup_that_no_rule_keeps() {
+    with_the_real_restic("retention", async |real| {
+        let (f, password) = (&real.f, real.password.expose());
+        let repo = f.repo.display().to_string();
+        let restic = |args: &[&str]| {
+            let out = real.restic(password, &[&["--repo", &repo], args].concat());
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            out.stdout
+        };
+        let ids = || -> Vec<String> {
+            let listed: Value = serde_json::from_slice(&restic(&["--json", "snapshots"])).unwrap();
+            let listed = listed.as_array().unwrap().iter();
+            listed
+                .map(|s| s["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let ws_tag = format!("ws-{}", f.ws.id);
+        let note = f.ws.path.join("notes").join("a.txt").display().to_string();
+        for hour in ["10", "11", "12"] {
+            let at = format!("2024-01-10 {hour}:00:00");
+            let host: &str = &f.env.env.machine_id();
+            restic(&[
+                "backup",
+                "--time",
+                &at,
+                "--host",
+                host,
+                "--tag",
+                run::TAG_MANUAL,
+                "--tag",
+                &ws_tag,
+                &note,
+            ]);
+        }
+        let old = ids();
+        assert_eq!(old.len(), 3, "{old:?}");
+
+        let new = run::backup(real.ctx(), DST, run::TAG_MANUAL).await.unwrap();
+        assert_eq!(new.outcome, RunOutcome::Ok, "{new:?}");
+        assert_eq!(new.failed_step, None);
+        let new = new.backup_id.unwrap();
+        assert_eq!(ids(), [old[0].clone(), old[2].clone(), new]);
+        restic(&["check", "--read-data"]);
+    });
+}
+
 /// The words of a command line, a part in double quotes being one.
 fn command_words(line: &str) -> Vec<String> {
     line.split('"')
