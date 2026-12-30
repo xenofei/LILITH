@@ -4340,6 +4340,7 @@ This appendix records the workspace-data names, algorithms and tables that plan 
   - one JSON object per line, ending in `\n`, with `"machine"` and `"seq"` (from 1 per file) first, then the record;
   - each line is one write under `LockFileEx` on the byte range starting at offset 2⁶⁴−2 with length 1 of the log file itself, which `lil` can take too. The lock is requested with `LOCKFILE_FAIL_IMMEDIATELY` and retried by the caller, under the store's retry budget (10 ms doubling to 500 ms, 10 s in all, then `store.busy`);
   - while the lock is held, the file is read, a last line without `\n` is closed with `\n`, and the line's `seq` is computed from that text, so two appenders never write the same `(machine, seq)`;
+  - (plan RF) the line is flushed with `FlushFileBuffers` before the lock is released, so a usage line is on the disk before the row that protects it (CORE-071) is removed. A flush that fails fails the append, and the row stays;
   - readers skip lines that don't parse and dedupe by `(machine, seq)`.
 
   `<machine>` is the computer name, lowercased, with every character outside `[a-z0-9-]` replaced by `-`. On test channels it is `testmachine`. (reservation for plan 6a) Plan 6a replaces it with the per-folder id kept in `.lilith\` (CORE-009). `<yyyy-mm>` is the UTC month of the line.
