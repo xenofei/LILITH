@@ -19,6 +19,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Dialogs
 import Lilith.UiKit
+import "../../core/Paths.js" as Paths
 import "BackupWords.js" as Words
 
 Column {
@@ -170,16 +171,6 @@ Column {
         _call = null
         problemError = null
         problem = stoppedWords
-    }
-
-    // A file: URL as a path: "file:///X:/a" is "X:/a", "file://server/share" is "//server/share".
-    function localPath(url) {
-        const s = String(url)
-        if (s.startsWith("file:///"))
-            return decodeURIComponent(s.slice(8))
-        if (s.startsWith("file://"))
-            return "//" + decodeURIComponent(s.slice(7))
-        return s
     }
 
     function restore() {
@@ -566,7 +557,7 @@ Column {
         active: false
         sourceComponent: FolderDialog {
             title: "Restore from a backup"
-            onAccepted: intoField.text = root.localPath(selectedFolder)
+            onAccepted: intoField.text = Paths.localPath(selectedFolder)
         }
         onLoaded: item.open()
     }

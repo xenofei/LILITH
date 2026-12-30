@@ -16,6 +16,7 @@
 import QtQuick
 import QtQuick.Dialogs
 import Lilith.UiKit
+import "../core/Paths.js" as Paths
 
 LBanner {
     id: root
@@ -166,16 +167,6 @@ LBanner {
             dialogLoader.active = true
     }
 
-    // A file: URL as a path: "file:///D:/art" is "D:/art", "file://server/share" is "//server/share".
-    function localPath(url) {
-        const s = String(url)
-        if (s.startsWith("file:///"))
-            return decodeURIComponent(s.slice(8))
-        if (s.startsWith("file://"))
-            return "//" + decodeURIComponent(s.slice(7))
-        return s
-    }
-
     function folderName(path) {
         const parts = String(path || "").split(/[\\/]/).filter(p => p !== "")
         return parts.length > 0 ? parts[parts.length - 1] : String(path || "")
@@ -187,7 +178,7 @@ LBanner {
             return
         }
         _refusal = ""
-        _call = CoreCall.call(core, "workspace.create", {path: localPath(url), default: true}, {
+        _call = CoreCall.call(core, "workspace.create", {path: Paths.localPath(url), default: true}, {
             owner: root,
             ok: r => {
                 const made = r.structured || {}

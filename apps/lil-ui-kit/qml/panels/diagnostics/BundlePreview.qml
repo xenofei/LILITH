@@ -30,6 +30,7 @@ import QtQuick
 import QtQuick.Dialogs
 import Lilith.Core
 import Lilith.UiKit
+import "../../core/Paths.js" as Paths
 import "DiagnosticsText.js" as Words
 
 Rectangle {
@@ -361,15 +362,6 @@ Rectangle {
         CoreCall.call(core, "diagnostics.bundle_discard", {preview: id}, {owner: root, ok: () => {}, error: () => {}})
     }
 
-    function localPath(url) {
-        const s = String(url || "")
-        if (s.startsWith("file:///"))
-            return decodeURIComponent(s.slice(8))
-        if (s.startsWith("file://"))
-            return "//" + decodeURIComponent(s.slice(7))
-        return s
-    }
-
     // The rectangles a span of `edit`'s text covers, from UTF-16 unit `start` for `len`, line by
     // line as it wraps. `width` and `height` are there so a new layout draws them again.
     function spanRects(edit, start, len, width, height) {
@@ -423,7 +415,7 @@ Rectangle {
             nameFilters: ["ZIP files (*.zip)"]
             defaultSuffix: "zip"
             onAccepted: {
-                root.destination = root.localPath(selectedFile)
+                root.destination = Paths.localPath(selectedFile)
                 root.askDestination()
             }
         }
