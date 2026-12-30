@@ -4,6 +4,8 @@
 
 > Written from the owner's decisions of 2026-12-12 and brought up to date with the spec on 2026-12-19. Paths marked "(read at dispatch)" are fixed by the task's fact gatherer before its implementer starts, as in plan 4c.
 
+> Changed later by plan RF (`2026-12-30-plan-rf-review-fixes.md`): retention also keeps every backup of the last 7 days (`--keep-within 7d`), and the staged copies and the integrity pass check databases in full (`integrity_check`, not `quick_check`). Where this document says otherwise, plan RF and the spec hold.
+
 **Goal:** Encrypted, deduplicated backups, started by the owner in the app, of the workspace, the suite settings and the local data to a second drive, with restore into a side folder, the Backups panel's real state, an idle-time integrity pass, and an optional off-site copy (Backblaze B2 trialled first).
 
 **Architecture:**

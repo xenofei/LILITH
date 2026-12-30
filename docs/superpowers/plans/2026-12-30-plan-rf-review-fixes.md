@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 1.99.0 (MSVC), edition 2024; Qt 6.12.1, cxx-qt 0.10.0; restic 0.20.0 (pinned); rusqlite 0.41. Moves two pins: age to 0.13 and rmcp to 3.17.0 (Task 20).
 
-**Spec:** `docs/superpowers/specs/2026-10-12-lilith-design.md`. Rules changed, each in the task that needs it: ARCH-019, ARCH-022, ARCH-039, ARCH-074's Appendix E part, APP-088, IMG-147, OPS-006, OPS-007, OPS-050, OPS-071, OPS-080, OPS-085, OPS-109, Appendices B.3, E, F, L and M.
+**Spec:** `docs/superpowers/specs/2026-10-12-lilith-design.md`. Rules changed, each in the task that needs it: ARCH-019, ARCH-022, ARCH-039, ARCH-074's Appendix E part, ARCH-079, APP-088, IMG-147, QA-021, QA-086, QA-095, OPS-006, OPS-007, OPS-050, OPS-071, OPS-080, OPS-085, OPS-109, Appendices B.3, E, F, G, H, L and M.
 
 **Execution method:** subagent-driven: a fresh implementer per task, a task review, one integration branch (`plan-rf`), one PR for the plan.
 
