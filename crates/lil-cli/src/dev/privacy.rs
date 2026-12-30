@@ -76,6 +76,11 @@
 //!      a number, and an id right after a review word on the same line (`review`, `finding`,
 //!      `round <n>` and the like; spaces, a comma, a colon, a semicolon or an opening bracket
 //!      may stand between) or further on in a list that starts there;
+//!    - so an id with no hyphen when another word stands between it and the review word (only
+//!      `review comment` and `review found` are known), when the review word is a possessive,
+//!      when only a severity stands before it (`Critical`, `Minor`), and when the review word
+//!      comes after it or at the end of the line before;
+//!    - the name of a private work folder or branch;
 //!    - a finding id in lowercase, but for `m<n>` and `n<n>` right after a review word;
 //!    - a label that starts with capitals, or a capital and a digit, instead of a task number
 //!      (`ABC-some-word`, `X9-some-word`), and a finding id that starts with a review round's

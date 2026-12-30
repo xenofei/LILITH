@@ -164,7 +164,19 @@ fn finding_id_end(s: &[u8], at: usize, prev: Option<u8>) -> Option<usize> {
 
 /// The words that a review's finding ids follow, as [`after_review_word`] reads them; `review`
 /// covers `re-review`, since a word may start after a hyphen.
-const REVIEW_WORDS: [&str; 4] = ["review", "finding", "audit", "re-check"];
+const REVIEW_WORDS: [&str; 11] = [
+    "review",
+    "reviews",
+    "finding",
+    "findings",
+    "audit",
+    "audits",
+    "re-check",
+    "re-checks",
+    "review comment",
+    "review comments",
+    "review found",
+];
 
 /// Whether `before` ends with a review word and what may stand between it and a label: spaces;
 /// a comma, colon or semicolon and spaces; or an opening round or square bracket, with or
@@ -1094,6 +1106,16 @@ mod tests {
             "fix round 2",
             "QA4",
             "T12",
+            // Plurals, and the two words a review's text puts between.
+            "reviews",
+            "Re-reviews",
+            "findings",
+            "Findings",
+            "audits",
+            "re-checks",
+            "review comment",
+            "Review comments",
+            "the review found",
         ] {
             assert_eq!(
                 private_ids(&format!("({word} {id}): a case")),
@@ -1132,6 +1154,9 @@ mod tests {
             "review2 ",
             // Only a label right after the word.
             "review of ",
+            "a comment ",
+            "we found ",
+            "preview found ",
         ] {
             let line = format!("{before}{id} is done");
             assert!(private_ids(&line).is_empty(), "{line}");
