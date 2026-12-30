@@ -1083,11 +1083,14 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
-/// Whether `name` is exactly a temp name as this version writes it (`.<target>.lil-tmp-<pid>-<n>`:
-/// no legacy marker, no leading zero) of a process that no longer runs.
-pub(super) fn is_dead_temp(name: &str) -> bool {
+/// Whether `name` is exactly a zip's temp name as this version writes it
+/// (`.<name>.zip.lil-tmp-<pid>-<n>`: no legacy marker, no leading zero) of a process that no
+/// longer runs.
+pub(super) fn is_dead_zip_temp(name: &str) -> bool {
     parse_leftover(name).is_some_and(|(_, target, pid, n)| {
-        name == format!(".{target}{TMP_MARKER}{pid}-{n}") && !pid_alive(pid)
+        target.to_ascii_lowercase().ends_with(".zip")
+            && name == format!(".{target}{TMP_MARKER}{pid}-{n}")
+            && !pid_alive(pid)
     })
 }
 

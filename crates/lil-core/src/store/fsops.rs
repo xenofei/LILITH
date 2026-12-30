@@ -761,9 +761,9 @@ fn is_day_old_file(entry: &std::fs::DirEntry) -> bool {
 }
 
 /// Removes from `dir`, a folder you picked for a diagnostics bundle, what a save cut short left
-/// there: only plain files with exactly a temp file's name (`.<name>.lil-tmp-<pid>-<n>`), whose
-/// process no longer runs and whose last write is more than a day ago. The day is for a folder
-/// other PCs write to, whose process ids say nothing here.
+/// there: only plain files with exactly the name of a zip's temp file
+/// (`.<name>.zip.lil-tmp-<pid>-<n>`), whose process no longer runs and whose last write is more
+/// than a day ago. The day is for a folder other PCs write to, whose process ids say nothing here.
 ///
 /// In a workspace it removes nothing: a temp file there can hold the only copy of finished work,
 /// and recovery, which compares it first, decides about it at the next open. A folder that can't
@@ -784,7 +784,7 @@ pub fn sweep_dead_temps(dir: &Path) {
         let dead = entry
             .file_name()
             .to_str()
-            .is_some_and(super::write::is_dead_temp);
+            .is_some_and(super::write::is_dead_zip_temp);
         if dead && is_day_old_file(&entry) {
             let _ = super::write::remove_temp(&entry.path());
         }

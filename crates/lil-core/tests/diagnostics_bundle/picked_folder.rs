@@ -136,7 +136,8 @@ async fn two_saves_to_one_name_at_once_dont_share_a_temporary_file() {
 
 /// A save removes what a dead process left in the folder more than a day ago under exactly the
 /// name of a save's temporary file, and nothing else: not a fresh one or one from the future,
-/// not a running process's, no other form of name, no folder and no link. One that can't be
+/// not a running process's, not another file's than a zip's, no other form of name, no folder and
+/// no link. One that can't be
 /// removed doesn't fail the save.
 #[tokio::test] // spec: QA-121
 #[allow(clippy::disallowed_methods)] // the test's own folder, link and open file
@@ -172,6 +173,8 @@ async fn a_save_sweeps_only_its_own_old_leftovers() {
         put(format!(".x.zip{TMP_MARKER}{dead}-10.zip"), old),
         put(format!("x.zip{TMP_MARKER}{dead}-11"), old),
         put(format!(".x.zip.{dead}.tmp"), old),
+        put(format!(".notes.md{TMP_MARKER}{dead}-15"), old),
+        put(format!(".suite.toml{TMP_MARKER}{dead}-16"), old),
         put("notes.txt".into(), old),
     ]);
     let sub = format!(".folder.zip{TMP_MARKER}{dead}-12");
@@ -212,7 +215,7 @@ async fn a_save_into_a_workspace_leaves_its_temporary_files_to_recovery() {
     let picked = folder(&t, "ws/work/shared");
     write_file(&t.root().join("ws").join(WORKSPACE_FILE), b"");
     let (dead, _child) = common::exited_pid();
-    let leftover = format!(".notes.md{TMP_MARKER}{dead}-1");
+    let leftover = format!(".pack.zip{TMP_MARKER}{dead}-1");
     write_file(&picked.join(&leftover), b"the only copy");
     written_at(&picked.join(&leftover), SystemTime::now() - TWO_DAYS);
 
