@@ -1,0 +1,118 @@
+//! The adapters (Appendix H "Model profiles", "Picture jobs"; PFP-R1, PFP-R8): each turns a
+//! profile, its files and a request into the one graph ComfyUI draws. A profile's `adapter` says
+//! which; there is one, [`anima`].
+//!
+//! **Node ids.** 1 to 99 are the nodes all pictures share: the loaders, the texts, the add-ons.
+//! The nodes of picture k are k·100 to k·100 + 99, so a node says which picture it belongs to
+//! ([`picture_of`]). The ids are fixed: what the engine says of a node can be compared between
+//! two runs.
+
+mod anima;
+
+use lil_protocol::{ErrorBody, codes};
+use lil_schema::model_profile::ModelProfile;
+use serde_json::Value;
+
+use super::Installed;
+
+pub use anima::ANIMA_VERSION;
+
+/// The most pictures of one request.
+const MAX_PICTURES: u32 = 8;
+/// How many ids each picture has, and the shared nodes before the first.
+const IDS_EACH: u32 = 100;
+
+/// A request, as a graph needs it. It has no `Debug`: the texts are private and belong in no log.
+pub struct Draft<'a> {
+    pub prompt: &'a str,
+    pub negative: &'a str,
+    pub width: u32,
+    pub height: u32,
+    /// One for each picture, 1 to 8 of them.
+    pub seeds: &'a [u64],
+}
+
+/// The texts as the graph has them. No `Debug`, as for [`Draft`].
+pub struct Texts {
+    pub prompt: String,
+    pub negative: String,
+}
+
+/// The graph that draws one picture for each of the seeds of `d` with `p`'s quick settings.
+///
+/// # Errors
+/// `params.invalid` for more add-ons than the graph has ids for; `core.bug` for what the caller
+/// has to see to: an adapter there is, a file in `files` for each role, and 1 to 8 seeds. No
+/// error holds a text of `d`. The trace id is empty: the job that asks fills it in.
+pub fn draft_graph(p: &ModelProfile, files: &Installed, d: &Draft<'_>) -> Result<Value, ErrorBody> {
+    if d.seeds.is_empty() || d.seeds.len() > MAX_PICTURES as usize {
+        return Err(bug(&format!(
+            "A graph was asked for {} pictures, and it has 1 to {MAX_PICTURES}.",
+            d.seeds.len()
+        )));
+    }
+    match p.adapter.as_str() {
+        "anima" => anima::draft_graph(p, files, d),
+        _ => Err(unknown_adapter(p)),
+    }
+}
+
+/// The version of `p`'s adapter, as a recipe keeps it.
+///
+/// # Errors
+/// `core.bug` for an adapter there isn't. The trace id is empty: the job that asks fills it in.
+pub fn version(p: &ModelProfile) -> Result<u32, ErrorBody> {
+    match p.adapter.as_str() {
+        "anima" => Ok(ANIMA_VERSION),
+        _ => Err(unknown_adapter(p)),
+    }
+}
+
+/// The texts [`draft_graph`] puts into the graph, for the recipe too. What the person wrote is
+/// never changed; the profile's own text stands before it. At a CFG of 1 or less the sampler never
+/// looks at the negative text, so there is none.
+pub fn draft_texts(p: &ModelProfile, prompt: &str, negative: &str) -> Texts {
+    let pass = &p.draft;
+    Texts {
+        prompt: joined(&pass.prefix, prompt),
+        negative: if pass.cfg > 1.0 {
+            joined(&pass.negative, negative)
+        } else {
+            String::new()
+        },
+    }
+}
+
+/// The profile's `own` text, then the `given` one, with a comma between them when both are there.
+fn joined(own: &str, given: &str) -> String {
+    let own = own.trim_end_matches([',', ' ']);
+    let comma = if own.is_empty() || given.is_empty() {
+        ""
+    } else {
+        ", "
+    };
+    format!("{own}{comma}{given}")
+}
+
+/// The picture a node belongs to: 1 for the first. `None` for a shared node, and for what is no
+/// id of a graph made here.
+pub fn picture_of(node: &str) -> Option<u32> {
+    let id: u32 = node.parse().ok()?;
+    let picture = id / IDS_EACH;
+    // The number written again: `0100` and `+100` are read as 100 too.
+    let ours = (1..=MAX_PICTURES).contains(&picture) && id.to_string() == node;
+    ours.then_some(picture)
+}
+
+/// `ModelProfile::parse` lets no such profile through.
+fn unknown_adapter(p: &ModelProfile) -> ErrorBody {
+    bug(&format!("There is no adapter `{}`.", p.adapter))
+}
+
+fn bug(what: &str) -> ErrorBody {
+    ErrorBody::new(
+        &codes::CORE_BUG,
+        format!("{what} This is a bug in LILITH."),
+        "",
+    )
+}
