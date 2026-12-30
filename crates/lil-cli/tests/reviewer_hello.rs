@@ -779,7 +779,7 @@ impl FakeSteps {
                 title: "Add the thing".into(),
                 author: "an-agent".into(),
                 base_ref: "main".into(),
-                head_ref: "p4a-t28-hello".into(),
+                head_ref: "feature/hello".into(),
                 head: "1234567890abcdef1234567890abcdef12345678".into(),
                 files: vec!["crates/lil-cli/src/dev/merge.rs".into(), "README.md".into()],
                 protected: protected.iter().map(|s| s.to_string()).collect(),
@@ -1347,7 +1347,7 @@ fn merge_flow_shows_the_summary_and_the_audit_before_authenticating() {
         assert!(summary.contains("README.md"), "{summary}");
         assert!(summary.contains("every-push"), "{summary}");
         // The title, author, base and head branch, as GitHub reports them.
-        for detail in ["Add the thing", "an-agent", "main", "p4a-t28-hello"] {
+        for detail in ["Add the thing", "an-agent", "main", "feature/hello"] {
             assert!(summary.contains(detail), "{detail}: {summary}");
         }
         for p in protected {

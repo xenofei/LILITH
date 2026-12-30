@@ -270,7 +270,7 @@ fn run(out: PathBuf) -> i32 {
     );
     println!("hands off and when to confirm a Windows Hello prompt.");
     println!(
-        "If you stop it part-way (Ctrl+C), it removes its test key itself; if that ever fails, run:"
+        "If you stop it part-way (Ctrl+C), it removes its test key itself; if that ever fails, run in this checkout's folder:"
     );
     println!("  {CLEANUP_COMMAND}");
     println!("Press Enter to start.");
@@ -339,8 +339,10 @@ fn run(out: PathBuf) -> i32 {
     0
 }
 
-/// The one command that removes the throwaway credential by hand (no prompt), from any folder.
-const CLEANUP_COMMAND: &str = r#"cargo run -q --offline --manifest-path "$env:USERPROFILE\LILITH-work\p4a-t28\Cargo.toml" -p lil-platform --example hello-probe -- cleanup"#;
+/// The one command that removes the throwaway credential by hand (no prompt), run in the folder of
+/// any checkout of this repository.
+const CLEANUP_COMMAND: &str =
+    "cargo run -q --offline -p lil-platform --example hello-probe -- cleanup";
 
 /// Removes the throwaway credential when `run` ends any other way than cleanly: an early
 /// return, an error or a panic (drop runs while unwinding). Says what to run if that fails.
@@ -372,10 +374,10 @@ mod cleanup {
         match hello::kek_remove(CREDENTIAL).and_then(|()| hello::credential_exists(CREDENTIAL)) {
             Ok(false) => eprintln!("hello-probe: {why}; its test key {CREDENTIAL} is removed."),
             Ok(true) => eprintln!(
-                "hello-probe: {why}, and its test key {CREDENTIAL} is still there. Remove it with:\n  {CLEANUP_COMMAND}"
+                "hello-probe: {why}, and its test key {CREDENTIAL} is still there. Remove it, in this checkout's folder, with:\n  {CLEANUP_COMMAND}"
             ),
             Err(e) => eprintln!(
-                "hello-probe: {why}, and removing its test key {CREDENTIAL} failed ({e}). Remove it with:\n  {CLEANUP_COMMAND}"
+                "hello-probe: {why}, and removing its test key {CREDENTIAL} failed ({e}). Remove it, in this checkout's folder, with:\n  {CLEANUP_COMMAND}"
             ),
         }
     }
