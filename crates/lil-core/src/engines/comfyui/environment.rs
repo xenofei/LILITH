@@ -23,7 +23,8 @@
 //! arguments, as ComfyUI runs it (its node replacements applied, as the prompt's checks apply
 //! them: [`super::supervisor::Comfy::graph_info_for_record`]; as submitted before this core run
 //! has read them), or, when its graph is made only once it runs, by `models`, a list of file
-//! names that the job's tool fills in. No model file is read for it: the hashes are the inventory's (CORE-164).
+//! names that the job's tool fills in. No model file is read for it: the hashes are the
+//! inventory's (CORE-164).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

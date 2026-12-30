@@ -14,7 +14,8 @@
 //!   record_part`]). `models` are the model files the run uses, with the hashes the model
 //!   inventory gave them, never read again: those a job's arguments name, whatever its kind (the
 //!   files its graph names, or its list of them); a job whose arguments name none
-//!   (`comfy.inventory`, `comfy.install_node`) and a core start list none. Nodes and models are sorted, so equal environments hash equal.
+//!   (`comfy.inventory`, `comfy.install_node`) and a core start list none. Nodes and models are
+//!   sorted, so equal environments hash equal.
 //! - **No user path, project title or prompt.** No field holds a path: every
 //!   text field goes through one rule. A text with no separator (a version: the driver's, git's,
 //!   PyTorch's, ComfyUI's, the suite's, a Windows build, a node's version or commit) stays as it
