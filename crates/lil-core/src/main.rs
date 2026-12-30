@@ -8,6 +8,9 @@
 //! shuts down (ARCH-021). Startup failures exit with [`CoreExit::code`]; a shutdown exits with
 //! its report's code: 4 after a fatal error (a state actor that died, a pipe instance that
 //! could not be created, a test parent that cannot be watched), else 0.
+//!
+//! `lil-core --launch` does none of this: it is the launcher that starts the core for a client
+//! and ends, so that the core isn't the client's child (ARCH-019, [`lil_platform::launch`]).
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
@@ -16,8 +19,13 @@ use std::time::Duration;
 
 use lil_core::{CoreConfig, CoreExit, claim_pipe, start_claimed};
 use lil_platform::Env;
+use lil_platform::launch::{LAUNCH_ARG, run_launcher};
+use lil_platform::process::SpawnRequest;
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).is_some_and(|a| a == LAUNCH_ARG) {
+        return launch();
+    }
     match run() {
         Ok(code) => ExitCode::from(code),
         Err(exit) => {
@@ -25,6 +33,20 @@ fn main() -> ExitCode {
             ExitCode::from(exit.code())
         }
     }
+}
+
+/// `lil-core --launch`: starts this same executable as the core, with this environment.
+fn launch() -> ExitCode {
+    let Ok(exe) = std::env::current_exe() else {
+        return ExitCode::from(CoreExit::Startup(String::new()).code());
+    };
+    run_launcher(&SpawnRequest {
+        exe,
+        args: Vec::new(),
+        extra_env: Vec::new(),
+        remove_env: Vec::new(),
+    });
+    ExitCode::SUCCESS
 }
 
 /// How long the runtime waits, after the core has stopped, for blocking threads still

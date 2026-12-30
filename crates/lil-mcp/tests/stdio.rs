@@ -6,6 +6,7 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
+use lil_platform::process;
 use lil_protocol::lowering::{assert_injective, mcp_name};
 use lil_testkit::{CoreFixture, McpStdio, RawPipe, TestEnv, ensure_built};
 use serde_json::{Value, json};
@@ -381,6 +382,26 @@ fn server_starts_the_core_and_reconnects() {
     let second = ok(&mut mcp, "lil_status", json!({}));
     assert_eq!(second["status"], "connected", "{second}");
     assert_ne!(second["core"]["pid"].as_u64().unwrap(), first_pid);
+}
+
+/// Claude Code and Claude Desktop close a session with a tree kill, which must not reach the core
+/// `lil-mcp` started: it may be in the middle of a render another program waits for.
+#[test] // spec: ARCH-019
+fn a_tree_kill_of_the_client_leaves_the_core_running() {
+    let env = TestEnv::new();
+    let mut mcp = mcp(&env);
+    let status = ok(&mut mcp, "lil_status", json!({}));
+    let pid = u32::try_from(status["core"]["pid"].as_u64().unwrap()).unwrap();
+    let core = process::open(pid).expect("open the core");
+
+    mcp.tree_kill();
+
+    // The same core still answers.
+    let after = env.lil(&["--no-start", "status"]);
+    assert_eq!(after.code, 0, "the core went with its client: {after:?}");
+    let named = format!("core: running (pid {pid},");
+    assert!(after.stdout.starts_with(&named), "not {named}: {after:?}");
+    assert_eq!(core.exit_code().unwrap(), None);
 }
 
 #[test] // spec: AI-113

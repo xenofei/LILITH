@@ -7,7 +7,9 @@
 //! measurements (QA-031).
 
 use std::collections::BTreeMap;
+use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
@@ -15,9 +17,10 @@ use lil_client::blocking::{self, BlockingClient};
 use lil_client::{
     Client, ClientConfig, ClientError, DrainOutcome, StartFailure, StartPolicy, drain_and_wait,
 };
-use lil_platform::process::{self, ProcessInspector, SystemInspector};
+use lil_platform::Env;
+use lil_platform::process::{self, ProcessInfo, ProcessInspector, SystemInspector};
 use lil_protocol::{CallerKind, EventKind, Outcome, ProtocolVersion, ToolOutput};
-use lil_testkit::{CoreFixture, RawPipe, TestEnv, ensure_built, sha256_file};
+use lil_testkit::{CoreFixture, RawPipe, TestEnv, ensure_built, sha256_file, tree_kill};
 use serde_json::{Map, Value, json};
 
 /// A failure deadline only, never a measurement (QA-031).
@@ -25,11 +28,17 @@ const DEADLINE: Duration = Duration::from_secs(30);
 
 /// The test build of the core, trusted from the test binaries' folder, on `env`'s channel.
 fn config(env: &TestEnv) -> ClientConfig {
+    let mut cfg = config_on(env.env.clone());
+    cfg.spawn_env = env.child_env();
+    cfg
+}
+
+/// [`config`] on the channel of `env`, adding nothing to the core's environment.
+fn config_on(env: Env) -> ClientConfig {
     let bins = ensure_built();
-    let mut cfg = ClientConfig::for_env(env.env.clone(), CallerKind::Cli).expect("for_env");
+    let mut cfg = ClientConfig::for_env(env, CallerKind::Cli).expect("for_env");
     cfg.core_exe = bins.lil_core.clone();
     cfg.server_dirs = vec![bins.dir.clone()];
-    cfg.spawn_env = env.child_env();
     cfg
 }
 
@@ -85,6 +94,17 @@ fn wait_exit(handle: &process::ProcessHandle) -> Option<u32> {
         .and_then(Result::ok)
 }
 
+/// The process that created `core` is not this one, and not a running one: ending a program with
+/// everything it started can't reach the core (ARCH-019).
+fn assert_no_running_parent(core: &ProcessInfo) {
+    let parent = core.parent_pid.expect("Windows records a parent");
+    assert_ne!(parent, std::process::id());
+    // A process that took the id after the parent ended is younger than the core.
+    let runs = process::open(parent).is_ok_and(|p| p.exit_code().unwrap().is_none())
+        && SystemInspector.started(parent).unwrap() <= SystemInspector.started(core.pid).unwrap();
+    assert!(!runs, "the core's parent {parent} still runs");
+}
+
 /// Everything the channel's cores have logged so far.
 fn core_log(env: &TestEnv) -> String {
     let logs = env.env.logs_dir();
@@ -111,12 +131,12 @@ fn starts_core_when_missing_and_connects() {
     assert!(hello.workspace.is_none());
 
     // An on-demand process this client started, from the configured executable: not a
-    // service (ARCH-004), spawned detached by this process (ARCH-019).
+    // service (ARCH-004), and no child of a process that still runs (ARCH-019).
     let info = SystemInspector
         .inspect(hello.core.pid)
         .expect("inspect the core");
     assert_eq!(canonical(&info.image), canonical(&cfg.core_exe));
-    assert_eq!(info.parent_pid, Some(std::process::id()));
+    assert_no_running_parent(&info);
 
     let echoed = ok(client
         .call_tool("test.echo", args(json!({"text": "Ünïcödé space"})), None)
@@ -127,6 +147,55 @@ fn starts_core_when_missing_and_connects() {
     drop(client);
     stop(&cfg);
     assert_eq!(wait_exit(&handle), Some(0));
+}
+
+/// Set for the stand-in program below; without it, `stand_in_client` returns at once.
+const STAND_IN_ENV: &str = "LIL_CLIENT_TEST_STAND_IN";
+
+/// Not a test of its own: the program that `a_tree_kill_of_any_client_leaves_the_core_running`
+/// runs from this test binary. It connects on the channel its environment names, prints the
+/// core's process id and stays until its stdin closes.
+#[test]
+fn stand_in_client() {
+    if std::env::var_os(STAND_IN_ENV).is_none() {
+        return;
+    }
+    let cfg = config_on(Env::from_process().expect("the channel's folders"));
+    let client = BlockingClient::connect(&cfg).unwrap_or_else(|e| panic!("{e}"));
+    println!("\ncore {}", client.hello().core.pid);
+    let _ = std::io::stdin().read_to_end(&mut Vec::new());
+}
+
+/// Any program that starts the core through this crate (an app, `lil`) may be ended with
+/// everything it started, and the core lives on.
+#[test] // spec: ARCH-019
+fn a_tree_kill_of_any_client_leaves_the_core_running() {
+    let env = TestEnv::new();
+    let mut cfg = config(&env);
+    cfg.start = StartPolicy::NoStart;
+    let mut stand_in = Command::new(std::env::current_exe().unwrap())
+        .args(["stand_in_client", "--exact", "--nocapture"])
+        .envs(env.child_env())
+        .env(STAND_IN_ENV, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start the stand-in program");
+    let pid: u32 = BufReader::new(stand_in.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|line| line.strip_prefix("core ")?.parse().ok())
+        .expect("the stand-in program names the core");
+    let core = process::open(pid).expect("open the core");
+
+    tree_kill(&mut stand_in);
+
+    // The same core still answers.
+    let client = BlockingClient::connect(&cfg).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(client.hello().core.pid, pid);
+    assert_eq!(core.exit_code().unwrap(), None);
+    drop(client);
+    stop(&cfg);
 }
 
 #[test] // spec: ARCH-018
@@ -199,7 +268,8 @@ fn racing_starts_yield_one_core() {
 fn a_slow_own_core_that_then_serves_is_not_read_as_untrusted() {
     let env = TestEnv::new();
     let mut cfg = config(&env);
-    cfg.start_timeout = Duration::from_millis(200);
+    // Shorter than the second the start is held up below, with room for the launch it includes.
+    cfg.start_timeout = Duration::from_millis(700);
     cfg.start_hard_cap = DEADLINE;
     // A real `state.db`, made by a core that then stops, and held so the next core waits for it.
     // Wall-clock time despite QA-031: a real core's wait on a real lock has no fake clock to turn.
@@ -275,7 +345,7 @@ fn incompatible_older_core_is_drained_and_replaced() {
     let info = SystemInspector
         .inspect(second_pid)
         .expect("inspect the new core");
-    assert_eq!(info.parent_pid, Some(std::process::id()));
+    assert_no_running_parent(&info);
     drop(second);
     stop(&cfg);
 }

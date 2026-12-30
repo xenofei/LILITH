@@ -8,9 +8,10 @@
 //! engine-process layer (`hw`, `job_object`, `engine_spawn`), the desktop (`desktop`: toasts,
 //! the AUMID shortcut, the handlers, fullscreen, the foreground and the power request; and its
 //! fake, `desktop_fake`), Windows Hello for the reviewer key (`hello`), the shared log setup
-//! (`logs`), the timing lines a failed test prints (`timing`), the ComfyUI inbox's output-folder
-//! scan and watch (`output_watch`), and the one rule that takes the profile folder and every
-//! local path out of a line (`path_text`).
+//! (`logs`), the start of a program that outlives its starter (`launch`), the timing lines a
+//! failed test prints (`timing`), the ComfyUI inbox's output-folder scan and watch
+//! (`output_watch`), and the one rule that takes the profile folder and every local path out of
+//! a line (`path_text`).
 
 mod classes;
 pub mod clock;
@@ -31,6 +32,7 @@ pub mod input_source;
 pub mod interrupt;
 pub mod job_object;
 pub mod known_folders;
+pub mod launch;
 pub mod logs;
 pub mod named_mutex;
 pub mod names;
