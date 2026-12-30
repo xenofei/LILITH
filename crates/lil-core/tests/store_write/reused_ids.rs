@@ -67,6 +67,22 @@ async fn a_lost_rename_under_an_id_given_out_again_is_finished_by_recovery() {
     }
 }
 
+/// The id now belongs to a process that this user can't open, as Windows' own can't, so nothing is
+/// known of its start. The temp was written before Windows itself started, so its writer is gone.
+#[tokio::test(start_paused = true)] // spec: ARCH-074, QA-011
+async fn a_lost_rename_from_before_windows_started_is_finished_whoever_has_the_id() {
+    const SYSTEM: u32 = 4;
+    let ws = workspace();
+    let store = ws.plain();
+    // In 2001.
+    let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let temp = lost_rename(&ws, &store, SYSTEM, at).await;
+    let report = store.recover().await.expect("recover");
+    assert_eq!(report.temps_restored, [p(&temp)], "{report:?}");
+    assert_eq!(ws.read("notes/a.txt"), b"the only copy");
+    assert_eq!(ws.names("notes"), ["a.txt"]);
+}
+
 /// A process that seems to have started a little after the temp was written can still be its
 /// writer, on a clock that was set back: the temp stays.
 #[tokio::test(start_paused = true)] // spec: ARCH-074, QA-011
