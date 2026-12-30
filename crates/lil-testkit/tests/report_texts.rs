@@ -136,7 +136,10 @@ const DEBUGGED: &[(&str, &[&str])] = &[
     ("crates/lil-core/src/store/suite_toml.rs", &["moved_from"]),
     ("crates/lil-core/src/store/versions.rs", &["stays"]),
     ("crates/lil-core/src/store/write.rs", &["unlisted"]),
-    ("crates/lil-core/src/tools/doctor_tools.rs", &["renamed"]),
+    (
+        "crates/lil-core/src/tools/doctor_tools/legacy.rs",
+        &["renamed"],
+    ),
     ("crates/lil-core/src/watch/mod.rs", &["code"]),
     (
         "crates/lil-core/src/workspace.rs",

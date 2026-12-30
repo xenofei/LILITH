@@ -227,6 +227,7 @@ const ALLOW: &[Allow] = &[
             "crates/lil-spec-tests/tests/plugin_hooks.rs",
             "crates/lil-spec-tests/tests/doctor_claude.rs",
             "crates/lil-core/src/tools/doctor_tools.rs",
+            "crates/lil-core/src/tools/doctor_tools/claude_rules.rs",
             "crates/lil-cli/src/user/doctor.rs",
             "crates/lil-cli/tests/doctor_claude.rs",
             "crates/lil-cli/tests/plugin_files.rs",

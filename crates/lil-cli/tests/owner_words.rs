@@ -278,6 +278,7 @@ fn diagnostics_sources() -> Vec<Source> {
     let mut out = whole_folders(&[
         ("apps/lil-ui-kit/qml/panels/diagnostics", &["qml", "js"]),
         ("crates/lil-core/src/diagnostics", &["rs"]),
+        ("crates/lil-core/src/tools/doctor_tools", &["rs"]),
     ]);
     out.extend([
         whole("crates/lil-core/src/tools/doctor_tools.rs", true),
