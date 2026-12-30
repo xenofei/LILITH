@@ -11,7 +11,7 @@
 //   front   (optional) true: its area's front tab in the Default layout, and when a restore docks
 //           it there
 //   wantsStateDir  (optional) true: the panel takes the shell's `stateDir`, if it declares it
-//   sharedState    (optional) true: its state is a shared panel's (`browser.json`, `jobs.json`),
+//   sharedState    (optional) true: its state is a shared panel's (`browser.json`, `jobs.json`, `generate.json`),
 //                  kept for every app in the shell's `sharedStateDir`, `<local dir>\shell`
 //                  (Appendix J "Shared panels keep one state"); the `stateDir` it takes is that one
 //   wantsShown     (optional) true: the panel takes its dock's `shown` (true from the first time
@@ -52,6 +52,9 @@ const all = [
     // Plan 4e (Appendix K, "In the app"): the Point and note panel, a tab of the right area. It
     // isn't the Inspector's Notes tab or Review's notes, which are region notes.
     {id: "notes", title: "Point and note", source: "../notes/NotesPanel.qml", area: "right", action: ""},
+    // Plan FP: the Generate panel, a tab of the right area. Its action has no key (PFP-R19).
+    {id: "generate", title: "Generate", source: "../panels/generate/GeneratePanel.qml", area: "right",
+     action: "panel.generate", wantsStateDir: true, sharedState: true, wantsShown: true},
 ]
 
 function byId(id) {

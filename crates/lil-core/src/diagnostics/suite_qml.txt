@@ -105,6 +105,13 @@ apps/lil-ui-kit/qml/panels/diagnostics/TelemetrySummary.qml
 apps/lil-ui-kit/qml/panels/diagnostics/ThumbCacheCard.qml
 apps/lil-ui-kit/qml/panels/diagnostics/ToolRead.qml
 apps/lil-ui-kit/qml/panels/diagnostics/VersionsCard.qml
+apps/lil-ui-kit/qml/panels/generate/GeneratePanel.qml
+apps/lil-ui-kit/qml/panels/generate/ModelField.qml
+apps/lil-ui-kit/qml/panels/generate/PromptField.qml
+apps/lil-ui-kit/qml/panels/generate/RunStatus.qml
+apps/lil-ui-kit/qml/panels/generate/SeedField.qml
+apps/lil-ui-kit/qml/panels/generate/SizeField.qml
+apps/lil-ui-kit/qml/panels/generate/generateCall.js
 apps/lil-ui-kit/qml/panels/hardware/AlertsStrip.qml
 apps/lil-ui-kit/qml/panels/hardware/ChartTile.qml
 apps/lil-ui-kit/qml/panels/hardware/EnergyTable.qml

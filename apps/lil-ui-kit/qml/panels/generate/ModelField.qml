@@ -1,0 +1,136 @@
+// The Generate panel's model: its name (a choice when there are several), what it is best for, how
+// many add-ons are on, and in plain words whether it can draw now and what to do when it can't. It
+// knows no tool: the panel gives it `image.profiles`' rows and answers `checkAgain`. What the core
+// says goes through Core.shownText (P4a-R8); a file's name, size and folder show as they are.
+import QtQuick
+import Lilith.UiKit
+import "../backups/BackupWords.js" as BackupWords
+
+Column {
+    id: root
+
+    required property var core
+    // `image.profiles`' rows, and the id of the one that is used.
+    property var profiles: []
+    property string profileId
+    readonly property var profile: profiles.find(p => p.id === profileId) || null
+    // The rows were read, and why the last read failed (an ErrorBody), or null.
+    property bool loaded: false
+    property var error: null
+    // No ComfyUI is set up on this PC.
+    property bool unconfigured: false
+
+    // Whether the model can be asked for pictures now.
+    readonly property bool usable: !!profile && (profile.state === "installed" || profile.state === "unchecked")
+    readonly property var missing: profile && profile.state === "missing" ? profile.missing || [] : []
+
+    readonly property string stateText: {
+        if (!profile)
+            return error ? "The list of models can't be read: " + root.shown(error.message, 300)
+                 : !loaded ? "Reading which models there are."
+                 : "There is no model to draw with. It comes with LILITH, so something is wrong: open Diagnostics."
+        switch (profile.state) {
+        case "installed":
+            return "Ready."
+        case "unchecked":
+            return "Ready. Its files are checked once, before the first picture. That can take a few minutes."
+        case "missing":
+            return (missing.length === 1 ? "A file of this model is missing. Download it into the folder named here, below"
+                                         : "Files of this model are missing. Download each into the folder named here, below")
+                   + " ComfyUI's folder “models”, then press “Check again”."
+        default:
+            return unconfigured
+                   ? "ComfyUI isn't set up yet. It is the free program that draws the pictures on this PC. Install it, "
+                     + "write its folder into suite.toml as “root” under [engines.comfyui], then start LILITH again."
+                   : "This model can't be used right now. " + root.shown(profile.why || "", 400)
+                     + " When that is put right, press “Check again”."
+        }
+    }
+
+    readonly property alias box: box
+    readonly property alias checkButton: checkButton
+
+    signal chosen(string id)
+    signal checkAgain()
+
+    function shown(text, max) {
+        return core ? core.shownText(String(text), max) : ""
+    }
+
+    spacing: Theme.spacing / 2
+
+    LineText {
+        tone: "muted"
+        text: "Model"
+    }
+
+    LineText {
+        objectName: "modelName"
+        visible: root.profiles.length === 1
+        text: root.profile ? root.shown(root.profile.name, 80) : ""
+    }
+
+    LComboBox {
+        id: box
+        visible: root.profiles.length > 1
+        width: Math.min(parent.width, 280)
+        label: "Model"
+        model: root.profiles.map(p => ({text: root.shown(p.name, 80), value: p.id}))
+        textRole: "text"
+        valueRole: "value"
+        onActivated: index => root.chosen(root.profiles[index].id)
+
+        function follow() {
+            currentIndex = root.profiles.findIndex(p => p.id === root.profileId)
+        }
+        onModelChanged: follow()
+        Connections {
+            target: root
+            function onProfileIdChanged() { box.follow() }
+        }
+    }
+
+    LineText {
+        objectName: "modelHint"
+        visible: text !== ""
+        tone: "muted"
+        text: root.profile && (root.profile.best_for || []).length > 0
+              ? "Best for " + root.profile.best_for.map(w => root.shown(w, 60)).join(", ") + "." : ""
+    }
+
+    LineText {
+        objectName: "modelAddOns"
+        readonly property int count: root.profile ? (root.profile.add_ons || []).length : 0
+        visible: count > 0
+        tone: "muted"
+        text: count === 1 ? "1 add-on is on." : count + " add-ons are on."
+    }
+
+    LineText {
+        objectName: "modelState"
+        tone: root.usable || (!root.profile && !root.loaded && !root.error) ? "muted" : "warning"
+        text: root.stateText
+    }
+
+    Repeater {
+        model: root.missing
+
+        LineText {
+            required property var modelData
+            objectName: "missingFile"
+            width: root.width
+            text: root.shown(modelData.name, 200) + ", " + BackupWords.sizeText(modelData.size) + ", folder “"
+                  + root.shown(modelData.folder, 80) + "”"
+            wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+        }
+    }
+
+    LButton {
+        id: checkButton
+        visible: !root.usable && (root.loaded || root.error !== null)
+        requiresCore: true
+        core: root.core
+        text: "Check again"
+        onClicked: root.checkAgain()
+    }
+}

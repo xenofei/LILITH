@@ -1204,7 +1204,7 @@ TestCase {
         for (const id of ["browser", "review", "jobs", "settings"])
             compare(shell.docks[id].content.stateDir, shared, id + "'s stateDir is the shared folder")
         compare(shell.docks.home.content.stateDir, dir, "Home keeps the app's")
-        compare(Panels.all.filter(p => p.sharedState).map(p => p.id).sort(), ["browser", "jobs", "review", "settings"])
+        compare(Panels.all.filter(p => p.sharedState).map(p => p.id).sort(), ["browser", "generate", "jobs", "review", "settings"])
     }
 
     // A window that starts minimised shows no panel: `shown` waits until the window is restored.

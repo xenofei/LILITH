@@ -40,6 +40,11 @@ const codes = {
     "confirm.denied": ["declined", "never"],
     "confirm.unknown": ["user_fixable", "never"],
     "confirm.expired": ["cancelled", "after_resolve"],
+    "model.missing": ["user_fixable", "after_resolve"],
+    "comfyui.unreachable": ["external_down", "auto"],
+    "comfyui.execution_failed": ["user_fixable", "after_resolve"],
+    "job.unknown": ["user_fixable", "after_resolve"],
+    "job.not_retryable": ["user_fixable", "never"],
 }
 
 function errorBody(code, message) {
@@ -1159,4 +1164,68 @@ function orphanTrashWill() {
 function restartCoreWill() {
     return "Restart the core. What the core is running is interrupted and not run again: the queued and running "
         + "jobs. Open documents keep working and keep autosaving; AI and workspace actions wait until the core is back."
+}
+
+// ---- the picture tools (Appendix H "Picture tools", "Picture jobs") -------------------------------
+// The spec's shapes: the core's own tools come with a later task of the plan, which checks these
+// against its code.
+
+// A model of `image.profiles`.
+function imageProfile(over) {
+    return Object.assign({id: "anima", name: "Anima", scope: "shipped", is_default: true, best_for: [],
+                          presets: [[1024, 1024], [832, 1216], [1216, 832], [1344, 768]], multiple: 16,
+                          min_side: 512, max_side: 2048, uses_negative: false, add_ons: [],
+                          licence: {name: "Test licence", note: "A note.", read: "2026-12-01"},
+                          state: "installed", missing: [], finish: null}, over || {})
+}
+
+function imageProfiles(rows) {
+    return tool({profiles: rows})
+}
+
+// A file `missing` names.
+function missingFile(name, size, folder) {
+    return {name: name, size: size, folder: folder}
+}
+
+// `why` of a model whose ComfyUI is another program's: the sentence names the port and the folder.
+const elsewhere = "Another ComfyUI runs on port 8188, with its models in D:\\art\\ComfyUI. Close it, and LILITH starts its own."
+
+// `image.generate`'s answer.
+function imageRequested(jobId, assetId, seeds, over) {
+    return tool(Object.assign({job_id: jobId, project: "sketchbook", asset_id: assetId, profile: "anima", seeds: seeds}, over || {}))
+}
+
+// An `image.generate` job's summary.
+function imageJob(id, status, over) {
+    return job(id, status, Object.assign({kind: "image.generate", project: "sketchbook"}, over || {}))
+}
+
+// The same, done: `made` of `requested` pictures, `over` replacing fields of its result.
+function imageJobDone(id, ref, made, requested, over) {
+    const run = "r_20261230_0901"
+    const files = []
+    for (let i = 1; i <= made; ++i)
+        files.push("assets/image/" + run + "_" + i + ".png")
+    return imageJob(id, "succeeded", {result: {structured: Object.assign({run_id: run, ref: ref, files: files,
+                                                                          requested: requested, made: made,
+                                                                          handoff: {refs: [ref]}}, over || {}), artifacts: []}})
+}
+
+// The same, ended by `error` (jobs/runner.rs `job_error`: a job that can be sent again says so).
+function imageJobFailed(id, code, message, over) {
+    const e = errorBody(code, message)
+    if (e.retry !== "never")
+        Object.assign(e, {retry: "after_resolve", fix: {ui_action: {id: "retry_job", label: "Retry the job"}}})
+    return imageJob(id, "failed", Object.assign({error: e}, over || {}))
+}
+
+// A progress event of the engine's, which names the node it is at.
+function jobProgressAt(node, value, max) {
+    return {kind: "progress", value: value, max: max, node: node}
+}
+
+// `job:<id>`'s snapshot of a job the core doesn't know (jobs/mod.rs).
+function jobGone(id) {
+    return {error: errorBody("job.unknown", "There is no job \"" + id + "\" here.")}
 }
