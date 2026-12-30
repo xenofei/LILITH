@@ -40,7 +40,7 @@
 //! 3. A folder that holds a workspace file (`names::workspace_file_in`: `lilith.yaml`, or the
 //!    legacy one, R4) is registered only (`created: false`); the only write in it is the
 //!    workspace id ([`adopt`], QA-038): a `lilith.yaml` without `id` gets its id as a targeted
-//!    edit, and a copy of a registered workspace (ruling R5: its id is that of a registered
+//!    edit, and a copy of a registered workspace (its id is that of a registered
 //!    folder that still exists elsewhere and still carries it) gets its own id, the hash of its
 //!    path, with a warning. A legacy workspace file is never written.
 //! 4. Otherwise the hub opens it and its store writes `projects/gallery/project.yaml` (the
@@ -765,8 +765,8 @@ fn resolve(abs: &Path, shown: &str, trace_id: &str) -> Result<WorkspaceRef, Erro
     })
 }
 
-/// Step 3's one write in a workspace that is registered, not created (QA-038; rulings R3 and
-/// R5), before it is registered: a copy of a registered workspace ([`copy_of`]) gets its own
+/// Step 3's one write in a workspace that is registered, not created (QA-038),
+/// before it is registered: a copy of a registered workspace ([`copy_of`]) gets its own
 /// id, the hash of its path, and the warning that says so; otherwise a `lilith.yaml` without
 /// `id` gets `ws.id` (its path's hash). Returns the workspace with the id it now has. A
 /// `lilith.yaml` whose id can't be added is logged and registered as it is (the first
@@ -897,7 +897,7 @@ async fn fill_restored(
     }
 }
 
-/// The registered workspace folder `ws` is a copy of (ruling R5): another registered folder
+/// The registered workspace folder `ws` is a copy of: another registered folder
 /// (`default_workspace` or a `[[workspaces]]` entry, compared with `folder_key`) that still
 /// exists and whose workspace id is `id`. `None` when there is none or `suite.toml` can't be
 /// read.

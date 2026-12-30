@@ -139,7 +139,7 @@ pub(crate) fn volume_warnings(probe: &dyn Probe, path: &Path) -> Vec<String> {
 /// - `workspace.unsupported`: the id of another registered workspace; the message names the
 ///   default workspace and how to switch;
 /// - `workspace.unknown`: any other id, including a registered workspace whose folder is gone,
-///   and an id two registered folders claim (ruling R5): the message names both, and the core
+///   and an id two registered folders claim: the message names both, and the core
 ///   never guesses.
 ///
 /// # Panics
@@ -1185,7 +1185,7 @@ impl WorkspaceHub {
         }
     }
 
-    /// Step 4a of [`WorkspaceHub::open`]: the workspace id (QA-038, rulings R1 and R3). A
+    /// Step 4a of [`WorkspaceHub::open`]: the workspace id (QA-038). A
     /// failure is logged and never fails the open: the id stays what it was read as.
     async fn record_id(&self, ws: &WorkspaceRef, store: &Store, access: Access) {
         use lil_platform::names::WORKSPACE_FILE;

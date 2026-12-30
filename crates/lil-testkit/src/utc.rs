@@ -1,4 +1,4 @@
-//! UTC date helpers for spec tests (QA-018, ruling R3): today's date and month, the set-aside
+//! UTC date helpers for spec tests (QA-018): today's date and month, the set-aside
 //! suffix pattern and RFC 3339 parsing.
 //!
 //! UTC, proleptic Gregorian, from the system clock. Written independently of

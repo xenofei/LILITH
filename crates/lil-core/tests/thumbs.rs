@@ -3134,7 +3134,7 @@ fn the_original_chunk_changes_no_pixel() {
     }
 }
 
-/// Ruling R8: an open workspace keeps its thumbnails in the local folder of the id it was opened
+/// An open workspace keeps its thumbnails in the local folder of the id it was opened
 /// with, so an `id` edited by hand meanwhile doesn't split the cache; after the next open the
 /// cache follows the new id.
 #[tokio::test(flavor = "multi_thread")] // spec: QA-038, APP-038

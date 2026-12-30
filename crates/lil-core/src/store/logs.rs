@@ -5,8 +5,8 @@
 //! Each line is one write under the append lock of the log file itself (`LockFileEx` on
 //! `[2⁶⁴−2, +1)`, which `lil` can take too), requested with `LOCKFILE_FAIL_IMMEDIATELY` by
 //! `fsops::append_locked` on a blocking thread. While another holder has it, the store polls
-//! with `tokio::time::sleep` from 10 ms doubling to 500 ms, 10 s in all, then `store.busy`
-//! (ruling R13). With the lock held the file is read, a torn last line is closed with `\n`,
+//! with `tokio::time::sleep` from 10 ms doubling to 500 ms, 10 s in all, then `store.busy`.
+//! With the lock held the file is read, a torn last line is closed with `\n`,
 //! and the line's `seq` is the last `seq` of this machine in that text plus one, so two
 //! appenders never write the same `(machine, seq)`. Readers (`lil_schema::logs::read_lines`)
 //! skip lines that don't parse and dedupe by `(machine, seq)`.

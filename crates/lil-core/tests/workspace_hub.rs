@@ -632,7 +632,7 @@ fn old_core_takes(path: &Path) -> Option<lil_platform::fs::LockedFile> {
     fsops::lock_exclusive(path).unwrap()
 }
 
-/// QA-038, rulings R1 and R3: a read-write open writes the workspace id into a `lilith.yaml`
+/// QA-038: a read-write open writes the workspace id into a `lilith.yaml`
 /// without one, as a targeted edit that keeps its comments and order; either access records
 /// the id in the workspace's `suite.toml` entry. A read-only open, a malformed id and a legacy
 /// workspace file are never written.

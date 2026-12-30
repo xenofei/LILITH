@@ -559,7 +559,7 @@ impl Env {
     /// opened with: the same folder rule as [`Env::workspace_local_dir_for_canonical`], without
     /// reading `lilith.yaml` again. Everything an open workspace keeps there (its `state.db`,
     /// `index.db`, thumbnails) follows the id it was opened with, so an `id` edited by hand
-    /// takes effect at the next open (QA-038, ruling R8).
+    /// takes effect at the next open (QA-038).
     pub fn workspace_local_dir_for(&self, canonical: &Path, id: &str) -> Result<PathBuf, EnvError> {
         self.local_dir_under(canonical, id, &self.local_dir(), names::LOCAL_DIR)
     }

@@ -6,7 +6,7 @@
 //!
 //! A registration also records the workspace id (QA-038) in the folder's `[[workspaces]]`
 //! entry (`id = '<16 hex>'`), and moves the entry of a registered workspace whose folder is
-//! gone when the new folder carries its id (ruling R4, [`register_workspace_moving`]). An open
+//! gone when the new folder carries its id ([`register_workspace_moving`]). An open
 //! records the id too ([`record_workspace_id`]).
 //!
 //! An edit is targeted (`lil_schema::suite_edit::register`, through `toml_edit`), so comments,
@@ -108,9 +108,9 @@ pub struct Registered {
 /// [`register_workspace`], also recording the folder's workspace id (`Env::workspace_id`,
 /// QA-038) in its entry. When `path` isn't registered yet and a registered workspace whose
 /// folder is gone has its id (the `id` recorded in its entry, else the hash of its registered
-/// path), that registration moves to `path` (ruling R4): one entry, and a moved default stays
+/// path), that registration moves to `path`: one entry, and a moved default stays
 /// the default. The id is read before the edit; a copy of a registered workspace must have
-/// been given its own id first (ruling R5).
+/// been given its own id first.
 ///
 /// # Errors
 /// As [`register_workspace`].
@@ -248,7 +248,7 @@ pub async fn record_workspace_id(
 /// Sets the workspace id of the workspace folder `ws` to `id` in its `lilith.yaml` (QA-038), as
 /// a targeted edit (`yaml_edit`, ARCH-076) that keeps everything else, when the workspace isn't
 /// open in a store: at `workspace.create` registering an existing workspace and at
-/// `workspace.set_default` (ruling R3), and for a copy's own id (ruling R5). The write is this
+/// `workspace.set_default`, and for a copy's own id. The write is this
 /// module's swap (steps 4–6), hash-checked against the text it edited. With `only_if_absent`,
 /// a file that has an `id` (valid or not) is left as it is. No `lilith.yaml` writes nothing.
 /// Returns whether the file was written.

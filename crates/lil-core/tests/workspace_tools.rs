@@ -1372,7 +1372,7 @@ fn a_moved_workspace_whose_entry_has_no_id_is_still_recognised() {
     session(&env, &new);
 }
 
-/// Ruling R5: a copy of a registered workspace whose folder still exists is given its own id
+/// A copy of a registered workspace whose folder still exists is given its own id
 /// (written to its lilith.yaml), with a warning; the original is untouched. Two registered
 /// folders that claim one id anyway are refused, naming both.
 #[test] // spec: QA-038, CORE-007
@@ -2697,9 +2697,9 @@ fn the_hook_judges_hundreds_of_staged_files_at_once() {
 /// A session holds its workspace while the folder would move. Windows refuses the move while a
 /// core serves the folder (the open holds `.lilith\core.lock` in it, even once the session has
 /// gone), so the folder is never gone under a live cell: the session keeps working on its folder,
-/// and a copy registered meanwhile is its own workspace (R5), never written through the held
+/// and a copy registered meanwhile is its own workspace, never written through the held
 /// session. Once the core has stopped, the move goes through and the next core, once the moved
-/// folder is registered (R4), opens a fresh cell on the new path, with the same id; nothing is
+/// folder is registered, opens a fresh cell on the new path, with the same id; nothing is
 /// written at the old path.
 #[test] // spec: QA-038, CORE-005
 fn a_held_workspace_cant_move_and_the_next_core_serves_the_moved_folder() {
