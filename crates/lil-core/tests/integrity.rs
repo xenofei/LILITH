@@ -3,12 +3,16 @@
 //! even while a step is held mid-hash; each new finding raises one `integrity_mismatch` on
 //! `backups`, and none is repaired; every file that doesn't match is an occurrence of the
 //! workspace's one finding in Diagnostics, in every cycle; an idle step yields to a call and none
-//! runs while a backup holds the backup lock.
+//! runs while a backup holds the backup lock; and nothing is checked over an index that isn't
+//! ready (`integrity/index_not_ready.rs`).
 //!
 //! The cores run in this process over the sample workspace, with a fake clock: the 5 minutes of
 //! idle time are the clock's, moved by the test. The fail point `integrity.mid_hash` holds a step
 //! after a file's first block and counts each file a step reads. Wall-clock durations are
 //! failure deadlines only (QA-031), but for the one window in which nothing may happen.
+
+#[path = "integrity/index_not_ready.rs"]
+mod index_not_ready;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,6 +30,8 @@ use lil_testkit::files::write_file;
 use lil_testkit::owner_words::assert_owner_words;
 use lil_testkit::{FakeClock, RawPipe, TestEnv};
 use serde_json::{Value, json};
+
+use index_not_ready::HeldIndex;
 
 /// Says this test process is the MCP server under Claude Code, so a session that says it is
 /// `mcp` is one.
@@ -60,6 +66,10 @@ const SEALED: usize = 6;
 
 struct Fx {
     core: Option<CoreThread>,
+    /// What the core started with, to start it again ([`Fx::restart_without_an_index`]).
+    cfg: CoreConfig,
+    /// While held, the index's first run doesn't end.
+    index: Arc<HeldIndex>,
     clock: Arc<FakeClock>,
     shared: Shared,
     /// While set, a step waits at `integrity.mid_hash`.
@@ -140,7 +150,8 @@ impl Fx {
         let clock = FakeClock::new();
         let shared = base.backup.clone();
         let mcp_dir = env.root().join("mcp bin");
-        let core = start_in_thread(CoreConfig {
+        let index = Arc::new(HeldIndex::default());
+        let cfg = CoreConfig {
             inspector: Arc::new(McpHere {
                 dir: mcp_dir.clone(),
             }),
@@ -150,6 +161,7 @@ impl Fx {
                 test_app: base.trusted.test_app,
             },
             failpoints: fp,
+            probe: index.clone(),
             clock: clock.clone(),
             backup: shared.clone(),
             test_parent_pid: None,
@@ -158,9 +170,11 @@ impl Fx {
                 ..Timing::default()
             },
             ..base
-        });
+        };
         Fx {
-            core: Some(core),
+            core: Some(start_in_thread(cfg.clone())),
+            cfg,
+            index,
             clock,
             shared,
             hold,
@@ -230,6 +244,7 @@ impl Fx {
 impl Drop for Fx {
     fn drop(&mut self) {
         self.hold.store(false, Ordering::SeqCst);
+        self.index.release();
         drop(self.core.take());
         if !std::thread::panicking() {
             assert!(

@@ -179,6 +179,50 @@ async fn a_first_build_without_the_folder_stays_failed_and_heals() {
     assert!(index.asset("p", "a").await.unwrap().is_some());
 }
 
+/// The list a conclusion may be drawn from is a finished index's only: there is none before the
+/// first build, after one that failed, or while the next one runs. A ready index that is rebuilt
+/// gives the whole list all through the rebuild.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-089, OPS-109
+async fn the_manifests_are_given_only_once_the_index_is_finished() {
+    type Seen = Vec<Option<Vec<WsPath>>>;
+    let fx = fx();
+    put_asset_a(&fx);
+    let probe = FakeProbe::with(|b| b.volume = Volume::Panics);
+    let index = Arc::new(fx.open(probe.clone()));
+    assert_eq!(index.finished_manifests().await.unwrap(), None);
+    assert!(index.rebuild().await.is_err());
+    assert_eq!(index.finished_manifests().await.unwrap(), None);
+    probe.set(|b| b.volume = Volume::Real);
+
+    // Asked in the middle of each run from here on.
+    let seen = Arc::new(Mutex::new(Seen::new()));
+    let (asked, answers) = (Arc::downgrade(&index), seen.clone());
+    let handle = tokio::runtime::Handle::current();
+    let installed = probe.hook.set(Box::new(move |path: &Path| {
+        if name_of(path) == "a.txt"
+            && let Some(index) = asked.upgrade()
+        {
+            let answer = handle.block_on(index.finished_manifests()).unwrap();
+            answers.lock().unwrap().push(answer);
+        }
+    }));
+    assert!(installed.is_ok());
+    let all = Some(vec![p(MANIFEST_A)]);
+    index.rebuild().await.unwrap();
+    assert_eq!(index.finished_manifests().await.unwrap(), all);
+    let first = std::mem::take(&mut *seen.lock().unwrap());
+    assert!(
+        !first.is_empty() && first.iter().all(Option::is_none),
+        "{first:?}"
+    );
+    index.rebuild().await.unwrap();
+    let again = std::mem::take(&mut *seen.lock().unwrap());
+    assert!(
+        !again.is_empty() && again.iter().all(|a| *a == all),
+        "{again:?}"
+    );
+}
+
 /// A cold rebuild lists a recorded file it doesn't find as `missing`, but not one that is being
 /// replaced: that one is parked, and `missing` only once the replace has ended without it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-079, CORE-038

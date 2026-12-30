@@ -1392,6 +1392,23 @@ impl Index {
             .await
     }
 
+    /// [`Index::manifests`], but only of a finished index: `None`, without a wait, until a run over
+    /// the whole workspace has succeeded since the open ([`Index::ready_result`]). Before that the
+    /// list may be empty or old, and nothing may be concluded from what isn't in it.
+    ///
+    /// The readiness is asked first, and the list read then is whole: a ready index never stops
+    /// being ready, and a rebuild that starts in between replaces the rows in one transaction, so
+    /// the list is the one from before it or the one from after it.
+    ///
+    /// # Errors
+    /// [`IndexError::Sql`] when the database fails.
+    pub async fn finished_manifests(&self) -> Result<Option<Vec<WsPath>>, IndexError> {
+        if *self.ready.borrow() != Readiness::Ready {
+            return Ok(None);
+        }
+        self.manifests().await.map(Some)
+    }
+
     /// The first sealed or candidate file with the SHA-256 `sha256` (bare hex), a sealed one
     /// first, then by path; not one that is missing, empty, a working document or under a
     /// `source/` folder (CORE-168; Appendix H "Duplicates"): what `asset.import`'s same-bytes

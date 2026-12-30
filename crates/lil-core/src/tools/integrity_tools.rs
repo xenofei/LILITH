@@ -25,9 +25,11 @@
 //! lock and then queues its job on the same cpu lane, so a job that waited would keep the lane
 //! from it for good. When the lock is held as a step begins, or a step stops for it, the job
 //! saves its place and ends with `cycle_done: false` and the line [`STOPPED_FOR_BACKUP`]; the
-//! idle pass carries the cycle on. One check runs at a time: a run that comes while another check
-//! runs answers at once all the same, and its job's phase reads [`WAITING`] until it starts
-//! ([`CHECKING`] then); an idle-time step yields to it.
+//! idle pass carries the cycle on. While the workspace's index isn't finished
+//! ([`crate::index::Index::finished_manifests`]), the job ends with `state.unavailable` and the
+//! idle steps pass the workspace over; neither waits for it. One check runs at a time: a run that
+//! comes while another check runs answers at once all the same, and its job's phase reads
+//! [`WAITING`] until it starts ([`CHECKING`] then); an idle-time step yields to it.
 //!
 //! **Events.** Each new finding raises one `integrity_mismatch` `{kind, code:
 //! "integrity.mismatch", mismatch, at}` on `backups`, with no path. Nothing is ever repaired.
@@ -60,6 +62,7 @@ use crate::backup::integrity::{
     Status, Stop, Target, Timing, WORKSPACE_DB_PATH,
 };
 use crate::events::{CORE_PROCESS, EventBus, Op, PlaceComponent, PlacedSink, spawn_watched};
+use crate::index::IndexError;
 use crate::jobs::{
     JobCtx, JobDone, JobFailure, JobFuture, JobHandler, JobSpec, JobSummary, Jobs, Lane, Priority,
     cancelled_error,
@@ -275,15 +278,16 @@ impl Integrity {
         }
     }
 
-    /// The open workspace `open`'s target, with its manifests as its index lists them now;
-    /// `None` when they can't be listed.
-    async fn workspace_target(open: &OpenWorkspace) -> Option<Target> {
-        let manifests = match open.index.manifests().await {
-            Ok(m) => m,
-            // No error text: an index error may name a path (module docs).
-            Err(_) => return None,
+    /// The open workspace `open`'s target, with its manifests as its index lists them now; `None`
+    /// while the index isn't finished: a cycle over its list would drop every finding.
+    ///
+    /// # Errors
+    /// The manifests can't be listed.
+    async fn workspace_target(open: &OpenWorkspace) -> Result<Option<Target>, IndexError> {
+        let Some(manifests) = open.index.finished_manifests().await? else {
+            return Ok(None);
         };
-        Some(Target {
+        Ok(Some(Target {
             scope: open.ws.id.clone(),
             files: Some(Files {
                 root: open.ws.path.clone(),
@@ -294,7 +298,7 @@ impl Integrity {
                 path: WORKSPACE_DB_PATH.to_string(),
                 file: open.state.path().to_path_buf(),
             }],
-        })
+        }))
     }
 
     /// Where the pass's own failures are reported (QA-106): the core's own place.
@@ -461,8 +465,11 @@ impl Integrity {
             }
             let target = match &open {
                 Some(open) => match Self::workspace_target(open).await {
-                    Some(target) => target,
-                    None => {
+                    Ok(Some(target)) => target,
+                    // The index reports its own failure; a later step looks again.
+                    Ok(None) => continue,
+                    // No error text: an index error may name a path (module docs).
+                    Err(_) => {
                         if self.first_failure(scope) {
                             tracing::warn!(
                                 "the integrity pass couldn't list a workspace's manifests; its step waits"
@@ -626,8 +633,8 @@ impl Integrity {
                 }
                 let target = match (&workspace, part) {
                     (Some(open), 0) => match Self::workspace_target(open).await {
-                        Some(t) => t,
-                        None => {
+                        Ok(Some(t)) => t,
+                        Ok(None) | Err(_) => {
                             return Err(JobFailure::Final(ErrorBody::new(
                                 &codes::STATE_UNAVAILABLE,
                                 "The workspace's index can't be read, so its sealed files can't be listed.",
